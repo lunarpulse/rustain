@@ -35,6 +35,8 @@ jobs:
     name: Shipped release set (build, size, TLS, smoke)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      RUSTAIN_PACK_RELATIVE_RELOCS: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1

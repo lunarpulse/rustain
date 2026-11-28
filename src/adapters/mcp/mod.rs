@@ -99,20 +99,13 @@ mod arch_guards {
     }
 
     /// AC2 (structural half) / R-3: no per-connection session state may
-    /// participate in task identity. `http.rs` is the transport boundary and
-    /// must forward rmcp's opaque session header; every other MCP production
-    /// module remains forbidden from reading or keying on session state.
+    /// participate in task identity. The SDK owns HTTP session headers.
     #[test]
     fn mcp_adapter_never_reads_session_headers() {
         // Scan production code (comments + the `#[cfg(test)]` module stripped
-        // by `production_code`). The HTTP transport's trait implementation is
-        // the sole exception: it forwards the opaque value but never exposes
-        // it to task identity code.
+        // by `production_code`).
         const SESSION_MARKERS: &[&str] = &["Mcp-Session-Id", "session_id", "sessionId"];
         for (path, source) in mcp_adapter_sources() {
-            if path.file_name().and_then(|name| name.to_str()) == Some("http.rs") {
-                continue;
-            }
             let production = production_code(&source);
             for marker in SESSION_MARKERS {
                 assert!(
@@ -124,41 +117,23 @@ mod arch_guards {
         }
     }
 
-    /// R-1: rmcp's superseded Tasks API is never used — the typed task
-    /// request/result symbols and the deleted client opt-in knob are banned
-    /// from the adapter.
+    /// The captured independent-peer task response must survive the SDK's
+    /// untagged result decoding as a task, rather than an empty completion.
     #[test]
-    fn mcp_adapter_never_touches_rmcp_superseded_task_types() {
-        const BANNED: &[&str] = &[
-            "GetTaskInfoRequest",
-            "CancelTaskRequest",
-            "GetTaskResult",
-            "CancelTaskResult",
-            "CreateTaskResult",
-            "ListTasksRequest",
-            "ListTasksResult",
-            "GetTaskPayloadRequest",
-            "TaskResultRequest",
-            "with_task(",
-        ];
-        for (path, source) in mcp_adapter_sources() {
-            // tasks.rs documents the superseded shapes by name; the ban is
-            // on USE, so scan production code of every OTHER file plus
-            // tasks.rs's non-comment tokens are impractical — restrict to
-            // production code and skip the two files whose raison d'être is
-            // describing the drift (they name the types in doc comments and
-            // in the shim's guard proof test).
-            if path.ends_with("tasks.rs") || path.ends_with("task_transport.rs") {
-                continue;
-            }
-            let production = production_code(&source);
-            for banned in BANNED {
-                assert!(
-                    !production.contains(banned),
-                    "{}: banned superseded Tasks symbol `{banned}` (R-1)",
-                    path.display()
-                );
-            }
+    fn captured_task_response_decodes_as_a_task() {
+        use rmcp::model::{JsonRpcMessage, ServerJsonRpcMessage, ServerResult};
+
+        let message: ServerJsonRpcMessage =
+            serde_json::from_str(include_str!("../../../tests/fixtures/mcp/create_task.json"))
+                .expect("captured task response");
+        match message {
+            JsonRpcMessage::Response(response) => match response.result {
+                ServerResult::CreateTaskResult(task) => {
+                    assert_eq!(task.task.task_id, "task-d797c26a4380af43f1f653b9");
+                }
+                other => panic!("task response decoded as {other:?}"),
+            },
+            other => panic!("expected task response, got {other:?}"),
         }
     }
 }

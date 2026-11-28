@@ -9,21 +9,25 @@
 // trait's object contract, so the manual form is intentional here.
 #![allow(clippy::manual_async_fn)]
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ClientNotification, ClientRequest, Content,
-    CustomRequest, CustomResult, ErrorCode, Implementation, InitializeRequestParams,
-    InitializeResult, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerInfo,
-    ServerResult, Tool, ToolAnnotations,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ClientNotification, ClientRequest,
+    ContentBlock, CustomRequest, CustomResult, DiscoverResult, ErrorCode, Implementation,
+    InitializeRequestParams, InitializeResult, ListToolsResult, PaginatedRequestParams,
+    ProtocolVersion, ServerCapabilities, ServerConfig, ServerResult, SubscriptionFilter, Tool,
+    ToolAnnotations,
 };
-use rmcp::service::{NotificationContext, RequestContext, RoleServer};
+use rmcp::service::{NotificationContext, RequestContext, RoleServer, SubscriptionContext};
 use rmcp::{ErrorData as McpError, Service, ServiceExt};
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
 const CREATED_AT: &str = "2026-07-19T12:05:33Z";
@@ -94,6 +98,9 @@ struct FakeServer {
     next_task: Arc<AtomicU32>,
     /// C-3: `FAKE_MCP_INIT_GATE=<dir>` blocks `initialize` on the FIFO `<dir>/release`.
     init_gate: Option<std::path::PathBuf>,
+    era: String,
+    rejected_version: Arc<AtomicBool>,
+    catalog_changed: Arc<AtomicBool>,
 }
 
 impl FakeServer {
@@ -108,6 +115,9 @@ impl FakeServer {
             arms: Arc::new(Mutex::new(HashMap::new())),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             next_task: Arc::new(AtomicU32::new(1)),
+            era: std::env::var("FAKE_MCP_ERA").unwrap_or_else(|_| "legacy".to_owned()),
+            rejected_version: Arc::new(AtomicBool::new(false)),
+            catalog_changed: Arc::new(AtomicBool::new(false)),
             init_gate: std::env::var_os("FAKE_MCP_INIT_GATE").map(std::path::PathBuf::from),
         }
     }
@@ -416,6 +426,13 @@ impl ServerHandler for FakeServer {
         context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<InitializeResult, McpError>> + Send + '_ {
         async move {
+            if self.era == "modern" {
+                return Err(McpError::new(
+                    ErrorCode::METHOD_NOT_FOUND,
+                    "method not found",
+                    None,
+                ));
+            }
             if let Some(gate) = &self.init_gate {
                 pass_init_gate(gate).await;
             }
@@ -430,6 +447,44 @@ impl ServerHandler for FakeServer {
                 context.peer.set_peer_info(request);
             }
             Ok(ServerHandler::get_info(self))
+        }
+    }
+
+    fn discover(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<DiscoverResult, McpError>> + Send + '_ {
+        async move {
+            if self.era == "legacy" {
+                return Err(McpError::new(
+                    ErrorCode::METHOD_NOT_FOUND,
+                    "method not found",
+                    None,
+                ));
+            }
+            if self.era == "retry-modern" && !self.rejected_version.swap(true, Ordering::SeqCst) {
+                capture(json!({"kind": "response", "id": context.id, "error_code": -32022}));
+                return Err(McpError::unsupported_protocol_version(
+                    ProtocolVersion::V_2026_07_28,
+                    &[ProtocolVersion::V_2026_07_28],
+                ));
+            }
+            let code = match self.era.as_str() {
+                "mismatch" => Some(-32020),
+                "missing-capability" => Some(-32021),
+                _ => None,
+            };
+            if let Some(code) = code {
+                return Err(McpError::new(
+                    ErrorCode(code),
+                    "fixture modern rejection",
+                    None,
+                ));
+            }
+            Ok(DiscoverResult::from_server_info(
+                ServerHandler::supported_protocol_versions(self).into_owned(),
+                ServerHandler::get_info(self),
+            ))
         }
     }
 
@@ -452,7 +507,26 @@ impl ServerHandler for FakeServer {
                 if let Some(path) = std::env::var_os("FAKE_MCP_LISTED_FILE") {
                     let _ = std::fs::write(path, b"listed");
                 }
-                Ok(ListToolsResult::with_all_items(Self::tools()))
+                let mut tools = Self::tools();
+                if enabled("FAKE_MCP_MIXED_CATALOG") {
+                    tools.push(tool(
+                        "group__read",
+                        "Tool requiring namespace escaping",
+                        json!({"type": "object", "properties": {}}),
+                        true,
+                    ));
+                }
+                if self.catalog_changed.load(Ordering::SeqCst) {
+                    tools.push(tool(
+                        "new_tool",
+                        "Added after subscription",
+                        json!({
+                            "type": "object", "properties": { "text": { "type": "string" } }
+                        }),
+                        true,
+                    ));
+                }
+                Ok(ListToolsResult::with_all_items(tools))
             }
         }
     }
@@ -461,21 +535,26 @@ impl ServerHandler for FakeServer {
         &self,
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<CallToolResult, McpError>> + Send + '_ {
+    ) -> impl Future<Output = Result<CallToolResponse, McpError>> + Send + '_ {
         async move {
             if self.hang_call_tool {
-                return std::future::pending::<Result<CallToolResult, McpError>>().await;
+                return std::future::pending::<Result<CallToolResponse, McpError>>().await;
             }
             let name = request.name.as_ref();
             if self.tool_error {
-                return Ok(CallToolResult::error(vec![Content::text(format!(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "error from {name}"
-                ))]));
+                ))])
+                .into());
             }
             let arguments = request.arguments.unwrap_or_default();
             let text = match name {
                 "echo" => format!(
                     "echo: {}",
+                    arguments.get("text").and_then(Value::as_str).unwrap_or("")
+                ),
+                "new_tool" if self.catalog_changed.load(Ordering::SeqCst) => format!(
+                    "new: {}",
                     arguments.get("text").and_then(Value::as_str).unwrap_or("")
                 ),
                 "add" => format!(
@@ -485,7 +564,7 @@ impl ServerHandler for FakeServer {
                 ),
                 other => format!("unknown tool: {other}"),
             };
-            Ok(CallToolResult::success(vec![Content::text(text)]))
+            Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into())
         }
     }
 
@@ -528,15 +607,86 @@ impl ServerHandler for FakeServer {
         }
     }
 
-    fn get_info(&self) -> ServerInfo {
-        InitializeResult::new(
-            ServerCapabilities::builder()
-                .enable_tools()
-                .enable_tool_list_changed()
-                .build(),
-        )
-        .with_protocol_version(rmcp::model::ProtocolVersion::V_2024_11_05)
-        .with_server_info(Implementation::new("fake-mcp-server", "0.1.0"))
+    fn accepted_subscription_filter(
+        &self,
+        requested: &SubscriptionFilter,
+    ) -> Option<SubscriptionFilter> {
+        std::env::var_os("FAKE_MCP_SUBSCRIPTION_TRIGGER")
+            .map(|_| requested.supported_by(&ServerHandler::get_info(self).capabilities))
+    }
+
+    fn listen(
+        &self,
+        context: SubscriptionContext,
+    ) -> impl Future<Output = Result<(), McpError>> + Send + '_ {
+        async move {
+            capture(
+                json!({"kind": "subscription", "requested": context.requested(),
+                "accepted": context.accepted()}),
+            );
+            if let Some(path) = std::env::var_os("FAKE_MCP_SUBSCRIPTION_READY_FILE") {
+                std::fs::write(path, b"ready").expect("fixture subscription ready");
+            }
+            if let Some(path) = std::env::var_os("FAKE_MCP_SUBSCRIPTION_TRIGGER") {
+                loop {
+                    if std::path::Path::new(&path).exists() {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = context.cancelled() => return Ok(()),
+                        _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                    }
+                }
+                self.catalog_changed.store(true, Ordering::SeqCst);
+                context
+                    .sink()
+                    .notify_tool_list_changed()
+                    .await
+                    .map_err(|_| McpError::internal_error("fixture notification failed", None))?;
+                capture(
+                    json!({"kind": "subscription_notification", "method": "notifications/tools/list_changed"}),
+                );
+                if let Some(path) = std::env::var_os("FAKE_MCP_SUBSCRIPTION_SENT_FILE") {
+                    std::fs::write(path, b"sent")
+                        .expect("fixture subscription notification receipt");
+                }
+            }
+            context.cancelled().await;
+            Ok(())
+        }
+    }
+
+    fn get_info(&self) -> ServerConfig {
+        let mut capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_tool_list_changed()
+            .build();
+        if enabled("FAKE_MCP_TASKS") {
+            capabilities.extensions.get_or_insert_default().insert(
+                rmcp::model::TASKS_EXTENSION_ID.to_owned(),
+                serde_json::Map::new(),
+            );
+        }
+        InitializeResult::new(capabilities)
+            .with_protocol_version(rmcp::model::ProtocolVersion::V_2024_11_05)
+            .with_server_info(Implementation::new("fake-mcp-server", "0.1.0"))
+    }
+
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        match self.era.as_str() {
+            "modern" | "retry-modern" | "mismatch" | "missing-capability" => {
+                Cow::Borrowed(&[ProtocolVersion::V_2026_07_28])
+            }
+            "dual" => Cow::Borrowed(&[
+                ProtocolVersion::V_2026_07_28,
+                ProtocolVersion::V_2025_11_25,
+                ProtocolVersion::V_2024_11_05,
+            ]),
+            "legacy" if std::env::var_os("FAKE_MCP_HTTP_READY_FILE").is_some() => {
+                Cow::Borrowed(&[ProtocolVersion::V_2026_07_28, ProtocolVersion::V_2024_11_05])
+            }
+            _ => Cow::Borrowed(&[ProtocolVersion::V_2024_11_05]),
+        }
     }
 }
 
@@ -544,6 +694,7 @@ impl ServerHandler for FakeServer {
 /// its 2025 task variants cannot serialize the 2026 Tasks wire shape. This
 /// service keeps normal MCP traffic on the real handler and only preserves the
 /// task extension's observed bytes at that compatibility boundary.
+#[derive(Clone)]
 struct FakeService(FakeServer);
 
 impl Service<RoleServer> for FakeService {
@@ -553,8 +704,62 @@ impl Service<RoleServer> for FakeService {
         context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ServerResult, McpError>> + Send + '_ {
         async move {
+            let method = request.method().to_owned();
+            let request_id = context.id.clone();
+            let params = match &request {
+                ClientRequest::InitializeRequest(req) => serde_json::to_value(&req.params)
+                    .ok()
+                    .map(|value| public_initialize(&value)),
+                _ => None,
+            };
+            let meta = public_meta(&serde_json::to_value(&context.meta).unwrap_or(Value::Null));
+            capture(
+                json!({"kind": "request", "method": method, "id": context.id,
+                "meta": meta, "initialize": params}),
+            );
+            if self.0.era == "retry-modern"
+                && matches!(&request, ClientRequest::DiscoverRequest(_))
+                && !self.0.rejected_version.swap(true, Ordering::SeqCst)
+            {
+                capture(json!({"kind": "response", "id": request_id, "error_code": -32022}));
+                return Err(McpError::unsupported_protocol_version(
+                    ProtocolVersion::V_2026_07_28,
+                    &[ProtocolVersion::V_2026_07_28],
+                ));
+            }
+            if matches!(&request, ClientRequest::DiscoverRequest(_)) {
+                let code = match self.0.era.as_str() {
+                    "mismatch" => Some(-32020),
+                    "missing-capability" => Some(-32021),
+                    _ => None,
+                };
+                if let Some(code) = code {
+                    capture(json!({"kind": "response", "id": request_id, "error_code": code}));
+                    return Err(McpError::new(
+                        ErrorCode(code),
+                        "fixture modern rejection",
+                        None,
+                    ));
+                }
+            }
+            if self.0.era == "legacy" && matches!(&request, ClientRequest::DiscoverRequest(_)) {
+                capture(json!({"kind": "response", "id": request_id, "error_code": -32601}));
+                return Err(McpError::new(
+                    ErrorCode::METHOD_NOT_FOUND,
+                    "method not found",
+                    None,
+                ));
+            }
+            if self.0.era == "modern" && matches!(&request, ClientRequest::InitializeRequest(_)) {
+                capture(json!({"kind": "response", "id": request_id, "error_code": -32601}));
+                return Err(McpError::new(
+                    ErrorCode::METHOD_NOT_FOUND,
+                    "method not found",
+                    None,
+                ));
+            }
             self.0.emit_list_changed_if_due(&context.peer).await;
-            match request {
+            let result = match request {
                 ClientRequest::CallToolRequest(request) => {
                     let tool_name = request.params.name.to_string();
                     if let Some(script) = self.0.consume_arm(&[&tool_name, "tools/call"]).await {
@@ -575,14 +780,32 @@ impl Service<RoleServer> for FakeService {
                         .await
                     }
                 }
-                ClientRequest::GetTaskInfoRequest(request) => Ok(ServerResult::CustomResult(
+                ClientRequest::GetTaskRequest(request) => Ok(ServerResult::CustomResult(
                     CustomResult::new(self.0.task_get(&request.params.task_id).await),
                 )),
                 ClientRequest::CancelTaskRequest(request) => Ok(ServerResult::CustomResult(
                     CustomResult::new(self.0.task_cancel(&request.params.task_id).await),
                 )),
+                ClientRequest::UpdateTaskRequest(request) => {
+                    Ok(ServerResult::CustomResult(CustomResult::new(
+                        self.0
+                            .task_update(serde_json::to_value(request.params).ok())
+                            .await,
+                    )))
+                }
                 request => Service::<RoleServer>::handle_request(&self.0, request, context).await,
+            };
+            match &result {
+                Ok(value) => {
+                    let body = serde_json::to_value(value).unwrap_or(Value::Null);
+                    capture(json!({"kind": "response", "id": request_id,
+                        "result_type": body.get("resultType"), "protocol_version": body.get("protocolVersion")}));
+                }
+                Err(error) => capture(
+                    json!({"kind": "response", "id": request_id, "error_code": error.code.0}),
+                ),
             }
+            result
         }
     }
 
@@ -592,14 +815,180 @@ impl Service<RoleServer> for FakeService {
         context: NotificationContext<RoleServer>,
     ) -> impl Future<Output = Result<(), McpError>> + Send + '_ {
         async move {
+            if matches!(
+                &notification,
+                ClientNotification::InitializedNotification(_)
+            ) {
+                capture(json!({"kind": "notification", "method": "notifications/initialized"}));
+            }
             self.0.emit_list_changed_if_due(&context.peer).await;
             Service::<RoleServer>::handle_notification(&self.0, notification, context).await
         }
     }
 
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         ServerHandler::get_info(&self.0)
     }
+
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        ServerHandler::supported_protocol_versions(&self.0)
+    }
+}
+
+// Each capture file has one fixture process, but HTTP handlers and the SDK
+// service can write concurrently on different runtime threads.
+static CAPTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+// Only public protocol metadata is recorded; no environment values or bearer tokens.
+fn capture(value: Value) {
+    if let Some(path) = std::env::var_os("FAKE_MCP_CAPTURE_FILE") {
+        let mut record = serde_json::to_vec(&value).expect("serialize fixture capture");
+        record.push(b'\n');
+        let _guard = CAPTURE_LOCK.lock().expect("fixture capture lock");
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .expect("open fixture capture");
+        file.write_all(&record).expect("append fixture capture");
+    }
+}
+
+fn public_meta(meta: &Value) -> Value {
+    let mut public = serde_json::Map::new();
+    for key in [
+        "io.modelcontextprotocol/protocolVersion",
+        "io.modelcontextprotocol/clientInfo",
+        "io.modelcontextprotocol/clientCapabilities",
+    ] {
+        if let Some(value) = meta.get(key) {
+            public.insert(key.to_owned(), value.clone());
+        }
+    }
+    Value::Object(public)
+}
+
+fn public_initialize(params: &Value) -> Value {
+    json!({
+        "protocolVersion": params.get("protocolVersion"),
+        "clientInfo": params.get("clientInfo"),
+        "capabilities": params.get("capabilities")
+    })
+}
+
+async fn capture_http(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let method = request.method().as_str().to_owned();
+    let headers = request.headers();
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    let version = header("mcp-protocol-version");
+    let mcp_method = header("mcp-method");
+    let name = header("mcp-name");
+    let session_present = headers.contains_key("mcp-session-id");
+    let authorization_present = headers.contains_key("authorization");
+    let (parts, body) = request.into_parts();
+    let bytes = axum::body::to_bytes(body, 1024 * 1024)
+        .await
+        .expect("fixture request body");
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    capture(
+        json!({"kind": "http", "http_method": method, "method": body.get("method"),
+        "id": body.get("id"), "meta": public_meta(body.pointer("/params/_meta").unwrap_or(&Value::Null)),
+        "initialize": if body.get("method").and_then(Value::as_str) == Some("initialize") {
+            body.get("params").map(public_initialize)
+        } else { None },
+        "protocol_version": version, "mcp_method": mcp_method, "mcp_name": name,
+        "session_present": session_present, "authorization_present": authorization_present}),
+    );
+    if enabled("FAKE_MCP_HTTP_AUTH_REFUSAL") {
+        capture(json!({"kind": "http_response", "status": 401, "session_present": false}));
+        return axum::response::Response::builder()
+            .status(401)
+            .header("www-authenticate", "Bearer realm=\"mcp\"")
+            .body(axum::body::Body::empty())
+            .expect("fixture auth refusal");
+    }
+    if body.get("method").and_then(Value::as_str) == Some("server/discover") {
+        if let Ok(mode) = std::env::var("FAKE_MCP_HTTP_DISCOVER_REJECTION") {
+            let (content_type, payload) = if mode == "json" {
+                (
+                    "application/json",
+                    json!({"jsonrpc": "2.0", "id": body.get("id"),
+                    "error": {"code": -32601, "message": "method not found"}})
+                    .to_string(),
+                )
+            } else {
+                ("text/plain", "method not found".to_owned())
+            };
+            capture(json!({"kind": "http_response", "method": "server/discover",
+                "id": body.get("id"), "status": 400, "session_present": false}));
+            return axum::response::Response::builder()
+                .status(400)
+                .header("content-type", content_type)
+                .body(axum::body::Body::from(payload))
+                .expect("fixture rejection");
+        }
+    }
+    let response = next
+        .run(axum::extract::Request::from_parts(
+            parts,
+            axum::body::Body::from(bytes),
+        ))
+        .await;
+    let discovery = body.get("method").and_then(Value::as_str) == Some("server/discover");
+    let (parts, response_body) = response.into_parts();
+    let json_response = parts
+        .headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"));
+    if discovery && json_response {
+        let bytes = axum::body::to_bytes(response_body, 1024 * 1024)
+            .await
+            .expect("fixture discovery response body");
+        let response_body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        capture(json!({"kind": "http_response", "method": "server/discover",
+            "id": response_body.get("id"), "status": parts.status.as_u16(),
+            "error_code": response_body.pointer("/error/code"),
+            "session_present": parts.headers.contains_key("mcp-session-id")}));
+        axum::response::Response::from_parts(parts, axum::body::Body::from(bytes))
+    } else {
+        capture(
+            json!({"kind": "http_response", "method": body.get("method"),
+            "status": parts.status.as_u16(),
+            "session_present": parts.headers.contains_key("mcp-session-id")}),
+        );
+        axum::response::Response::from_parts(parts, response_body)
+    }
+}
+
+async fn serve_http(service: FakeService, ready_file: std::path::PathBuf) {
+    use rmcp::transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fixture bind");
+    let address = listener.local_addr().expect("fixture address");
+    let server: StreamableHttpService<FakeServer, LocalSessionManager> = StreamableHttpService::new(
+        move || Ok(service.0.clone()),
+        Default::default(),
+        StreamableHttpServerConfig::default().with_json_response(true),
+    );
+    let router = axum::Router::new()
+        .nest_service("/mcp", server)
+        .layer(axum::middleware::from_fn(capture_http));
+    std::fs::write(ready_file, format!("http://{address}/mcp")).expect("fixture ready file");
+    axum::serve(listener, router)
+        .await
+        .expect("fixture HTTP server");
 }
 
 fn enabled(name: &str) -> bool {
@@ -730,13 +1119,38 @@ async fn main() {
     }
 
     write_env_probe();
+    capture(json!({"kind": "process", "pid": std::process::id()}));
     let fake = FakeServer::from_env();
     fake.start_list_changed_timer();
     let service = FakeService(fake);
-    match service
-        .serve((tokio::io::stdin(), tokio::io::stdout()))
-        .await
-    {
+    if let Some(path) = std::env::var_os("FAKE_MCP_HTTP_READY_FILE") {
+        serve_http(service, path.into()).await;
+        return;
+    }
+    // Capture the wire before the SDK concurrently dispatches requests and
+    // notifications; handler-entry order is not a receipt-order witness.
+    let (reader, mut writer) = tokio::io::duplex(8192);
+    tokio::spawn(async move {
+        let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match stdin.read_until(b'\n', &mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            if let Ok(message) = serde_json::from_slice::<Value>(&line) {
+                if message.get("method").and_then(Value::as_str).is_some() {
+                    capture(json!({"kind": "stdio", "method": message.get("method"),
+                        "id": message.get("id")}));
+                }
+            }
+            if writer.write_all(&line).await.is_err() {
+                break;
+            }
+        }
+    });
+    match service.serve((reader, tokio::io::stdout())).await {
         Ok(running) => {
             let _ = running.waiting().await;
         }

@@ -363,8 +363,8 @@ impl McpTaskRuntime {
                 .await
             {
                 Ok(_) | Err(crate::domain::ports::SupervisedNodesError::NotFound(_)) => {}
-                Err(error) => {
-                    tracing::warn!(%node_id, %error, "MCP task node cascade failed during teardown");
+                Err(_) => {
+                    tracing::warn!("MCP task node cascade failed during teardown");
                 }
             }
         }
@@ -416,6 +416,8 @@ fn terminal_node_state_for(status: &TaskStatus) -> Option<NodeState> {
         TaskStatus::Cancelled => Some(NodeState::Cancelled),
         TaskStatus::Working => None,
         TaskStatus::InputRequired => None,
+        // A newly introduced SDK status must not keep an unsupported task polling.
+        _ => Some(NodeState::Failed),
     }
 }
 
@@ -457,15 +459,14 @@ async fn run_driver(
     match outcome {
         Ok(()) => runtime.unmark_live(&node_id).await,
         Err(error) => {
-            tracing::warn!(%node_id, %task_id, %error, "MCP task driver ended with error");
+            tracing::warn!(%error, "MCP task driver ended with error");
             // P3: never strand a durable node non-terminal. `Waiting → Failed`
             // is illegal, so the finalizer uses the sanctioned
             // `Waiting → Running → Failed` bridge.
             match finalize_failed(&runtime, &node_id).await {
                 Ok(()) => runtime.unmark_live(&node_id).await,
-                Err(finalize_error) => {
+                Err(_) => {
                     tracing::error!(
-                        %node_id, %finalize_error,
                         "MCP task node left non-terminal after driver error; retained for teardown reap"
                     );
                 }
@@ -490,7 +491,7 @@ async fn run_driver_inner(
 ) -> Result<(), McpError> {
     // 1. Materialize: Created -> Running, then journal the task binding.
     drive_state(runtime, node_id, NodeState::Running).await?;
-    if let Err(error) = runtime
+    if runtime
         .room
         .record_event(RoomEvent::McpTaskBound {
             node: node_id.clone(),
@@ -498,8 +499,9 @@ async fn run_driver_inner(
             task: task_id.to_string(),
         })
         .await
+        .is_err()
     {
-        tracing::error!(%node_id, %error, "failed to journal McpTaskBound; continuing with durable node only");
+        tracing::error!("failed to journal McpTaskBound; continuing with durable node only");
     }
     if let Some(terminal) = terminal_node_state_for(&initial.task.status) {
         drive_state(runtime, node_id, terminal).await?;
@@ -517,7 +519,7 @@ async fn run_driver_inner(
         .unwrap_or(runtime.poll.interval);
     let deadline = tokio::time::Instant::now() + runtime.poll.deadline;
     let mut status_updates = 0usize;
-    let mut last_status = initial.task.status.clone();
+    let mut last_status = initial.task.status;
     let mut currently_waiting = false;
     let mut outstanding_requests = BTreeMap::<String, InputRequest>::new();
     let mut active_tickets = BTreeMap::<String, ArtifactId>::new();
@@ -545,9 +547,8 @@ async fn run_driver_inner(
                     outstanding_requests.clear();
                     pending_answered.clear();
                 }
-                Err(error) => {
+                Err(_) => {
                     tracing::warn!(
-                        %node_id, %task_id, %error,
                         "tasks/update was acknowledged but ticket resolution is not durable; retrying"
                     );
                 }
@@ -558,7 +559,7 @@ async fn run_driver_inner(
         let now = tokio::time::Instant::now();
         if now >= deadline {
             let error = McpError::TaskFailed(format!(
-                "task {task_id} exceeded the poll deadline ({:?})",
+                "task exceeded the poll deadline ({:?})",
                 runtime.poll.deadline
             ));
             fail_live_task(
@@ -627,10 +628,10 @@ async fn run_driver_inner(
                             pending_answered.extend(keys);
                         }
                         Ok(AnswerOutcome::Refused { reason }) => {
-                            tracing::warn!(%node_id, %task_id, %reason, "input answer refused; node stays Waiting");
+                            tracing::warn!(%reason, "input answer refused; node stays Waiting");
                         }
                         Err(error) => {
-                            tracing::warn!(%node_id, %task_id, %error, "tasks/update failed; node stays Waiting");
+                            tracing::warn!(%error, "tasks/update failed; node stays Waiting");
                         }
                     }
                 }
@@ -639,7 +640,7 @@ async fn run_driver_inner(
                 let outcome = match poll_once(transport, task_id, runtime.poll.request_timeout).await {
                     Ok(outcome) => outcome,
                     Err(error) => {
-                        tracing::warn!(%node_id, %task_id, %error, "MCP task poll failed; driving node Failed");
+                        tracing::warn!(%error, "MCP task poll failed; driving node Failed");
                         fail_live_task(
                             runtime,
                             node_id,
@@ -705,14 +706,15 @@ async fn run_driver_inner(
                                     .await
                                     .insert(node_id.clone(), answer_tx.clone());
                                 drive_state(runtime, node_id, NodeState::Waiting).await?;
-                                if let Err(error) = runtime
+                                if runtime
                                     .nodes
                                     .stamp_wait_reason(node_id, Some(WaitReason::AwaitingHumanInput))
                                     .await
+                                    .is_err()
                                 {
-                                    let error = McpError::TaskProtocol(format!(
-                                        "durable wait_reason stamp: {error}"
-                                    ));
+                                    let error = McpError::TaskProtocol(
+                                        "durable wait_reason stamp failed".into(),
+                                    );
                                     fail_live_task(
                                         runtime,
                                         node_id,
@@ -747,9 +749,9 @@ async fn run_driver_inner(
                         if status != last_status {
                             status_updates += 1;
                             if status_updates > runtime.poll.max_status_updates {
-                                let error = McpError::TaskFailed(format!(
-                                    "task {task_id} exceeded the status-update cap"
-                                ));
+                                let error = McpError::TaskFailed(
+                                    "task exceeded the status-update cap".into(),
+                                );
                                 fail_live_task(
                                     runtime,
                                     node_id,
@@ -821,15 +823,14 @@ async fn poll_once(
         Ok(Err(error)) => return Err(error),
         Err(_) => {
             return Err(McpError::TaskProtocol(format!(
-                "tasks/get for {task_id} exceeded the request timeout ({request_timeout:?})"
+                "tasks/get exceeded the request timeout ({request_timeout:?})"
             )));
         }
     };
     if reply.task.task_id != task_id {
-        return Err(McpError::TaskProtocol(format!(
-            "tasks/get for {task_id} returned a mismatched taskId {:?}",
-            reply.task.task_id
-        )));
+        return Err(McpError::TaskProtocol(
+            "tasks/get returned a mismatched taskId".into(),
+        ));
     }
     match terminal_node_state_for(&reply.task.status) {
         Some(NodeState::Completed) => {
@@ -840,7 +841,7 @@ async fn poll_once(
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
             if is_error {
-                tracing::info!(%task_id, "MCP task completed with isError:true (tool-level failure)");
+                tracing::info!("MCP task completed with isError:true (tool-level failure)");
             }
             Ok(PollOutcome::Terminal {
                 state: NodeState::Completed,
@@ -852,13 +853,12 @@ async fn poll_once(
         Some(state) => {
             // R-11: do not calculate or enforce ttlMs locally. Expiry is
             // classified only from the server's terminal reply.
-            let reason = reply
+            let expired = reply
                 .task
                 .status_message
-                .clone()
-                .or_else(|| reply.error.as_ref().map(|error| error.message.clone()))
-                .unwrap_or_else(|| format!("remote task entered {state:?}"));
-            let expired = reason.to_ascii_lowercase().contains("expir")
+                .as_deref()
+                .or_else(|| reply.error.as_ref().map(|error| error.message.as_str()))
+                .is_some_and(|message| message.to_ascii_lowercase().contains("expir"))
                 || reply
                     .error
                     .as_ref()
@@ -866,6 +866,11 @@ async fn poll_once(
                     .and_then(|data| data.get("reason"))
                     .and_then(serde_json::Value::as_str)
                     .is_some_and(|reason| reason == "expired");
+            let reason = if expired {
+                "remote task expired".to_owned()
+            } else {
+                format!("remote task entered {state:?}")
+            };
             Ok(PollOutcome::Terminal {
                 state,
                 resolution: if expired {
@@ -878,9 +883,9 @@ async fn poll_once(
         None => {
             let input_requests = reply.input_requests.unwrap_or_default();
             if reply.task.status == TaskStatus::InputRequired && input_requests.is_empty() {
-                return Err(McpError::TaskProtocol(format!(
-                    "tasks/get for {task_id} returned input_required without inputRequests"
-                )));
+                return Err(McpError::TaskProtocol(
+                    "tasks/get returned input_required without inputRequests".into(),
+                ));
             }
             Ok(PollOutcome::Continue {
                 status: reply.task.status,
@@ -895,12 +900,11 @@ async fn poll_once(
 /// server that acks and never transitions still terminates here.
 async fn cooperative_cancel(
     runtime: &Arc<McpTaskRuntime>,
-    node_id: &AgentId,
     task_id: &str,
     transport: &dyn McpTaskTransport,
     reason: &str,
 ) -> Result<(), McpError> {
-    tracing::info!(%node_id, %task_id, %reason, "cancelling MCP task");
+    tracing::info!(%reason, "cancelling MCP task");
     match tokio::time::timeout(
         runtime.poll.request_timeout,
         transport.tasks_cancel(task_id),
@@ -911,7 +915,7 @@ async fn cooperative_cancel(
         Ok(Ok(_ack)) => Ok(()),
         Ok(Err(error)) => Err(error),
         Err(_) => Err(McpError::TaskProtocol(format!(
-            "tasks/cancel for {task_id} exceeded the request timeout ({:?})",
+            "tasks/cancel exceeded the request timeout ({:?})",
             runtime.poll.request_timeout
         ))),
     }
@@ -927,7 +931,7 @@ async fn finish_cancel(
     currently_waiting: bool,
 ) -> Result<(), McpError> {
     runtime.answers.lock().await.remove(node_id);
-    match cooperative_cancel(runtime, node_id, task_id, transport, reason).await {
+    match cooperative_cancel(runtime, task_id, transport, reason).await {
         Ok(()) => {
             resolve_all_tickets(
                 runtime,
@@ -989,9 +993,9 @@ async fn finalize_failed(runtime: &Arc<McpTaskRuntime>, node_id: &AgentId) -> Re
             drive_state(runtime, node_id, NodeState::Failed).await
         }
         Err(TaskNodesError::InvalidTransition { from, .. }) if from.is_terminal() => Ok(()),
-        Err(error) => Err(McpError::TaskProtocol(format!(
-            "node {node_id} failed-state finalization: {error}"
-        ))),
+        Err(_) => Err(McpError::TaskProtocol(
+            "node failed-state finalization failed".into(),
+        )),
     }
 }
 
@@ -1006,8 +1010,8 @@ async fn drive_state(
     match runtime.nodes.try_set_state(node_id, target).await {
         Ok(()) => Ok(()),
         Err(TaskNodesError::InvalidTransition { from, to }) if from == to => Ok(()),
-        Err(error) => Err(McpError::TaskProtocol(format!(
-            "node {node_id} state drive to {target:?}: {error}"
+        Err(_) => Err(McpError::TaskProtocol(format!(
+            "node state drive to {target:?} failed"
         ))),
     }
 }
@@ -1046,7 +1050,7 @@ async fn handle_answer(
     for key in answer.responses.keys() {
         if !outstanding.contains_key(key) {
             return Ok(AnswerOutcome::Refused {
-                reason: format!("answer key {key:?} is not currently outstanding"),
+                reason: "answer key is not currently outstanding".into(),
             });
         }
     }
@@ -1060,16 +1064,14 @@ async fn handle_answer(
                 && schema_requires_content(schema)
             {
                 return Ok(AnswerOutcome::Refused {
-                    reason: format!(
-                        "answer for key {key:?} omits content required by requestedSchema"
-                    ),
+                    reason: "answer omits content required by requestedSchema".into(),
                 });
             }
             if let Some(content) = response.content.as_ref()
                 && !validate_against_schema(content, schema)
             {
                 return Ok(AnswerOutcome::Refused {
-                    reason: format!("answer for key {key:?} does not satisfy requestedSchema"),
+                    reason: "answer does not satisfy requestedSchema".into(),
                 });
             }
         }
@@ -1085,7 +1087,7 @@ async fn handle_answer(
         Ok(Ok(_ack)) => Ok(AnswerOutcome::Accepted { keys }),
         Ok(Err(error)) => Err(error),
         Err(_) => Err(McpError::TaskProtocol(format!(
-            "tasks/update for {task_id} exceeded the request timeout ({:?})",
+            "tasks/update exceeded the request timeout ({:?})",
             runtime.poll.request_timeout
         ))),
     }
@@ -1202,8 +1204,8 @@ async fn ensure_input_request_artifacts(
         let id = sink
             .write_input_request(node_id, node_id, body)
             .await
-            .map_err(|error| McpError::TaskProtocol(error.to_string()))?;
-        tracing::info!(%node_id, request_key = %key, artifact = %id, "input-request ticket journaled");
+            .map_err(|_| McpError::TaskProtocol("input-request ticket journal failed".into()))?;
+        tracing::info!("input-request ticket journaled");
         active_tickets.insert(key.clone(), id);
     }
     Ok(())
@@ -1234,9 +1236,7 @@ async fn resolve_ticket_keys(
                 outcome: outcome.clone(),
             })
             .await
-            .map_err(|error| {
-                McpError::TaskProtocol(format!("ticket resolution journal failed: {error}"))
-            })?;
+            .map_err(|_| McpError::TaskProtocol("ticket resolution journal failed".into()))?;
         active_tickets.remove(&key);
     }
     Ok(())

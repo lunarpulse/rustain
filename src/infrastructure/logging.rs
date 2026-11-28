@@ -2,7 +2,9 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use tracing_appender::non_blocking::WorkerGuard;
-use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{
+    EnvFilter, Layer, filter::filter_fn, fmt, layer::SubscriberExt, util::SubscriberInitExt,
+};
 
 use crate::infrastructure::paths;
 
@@ -44,7 +46,14 @@ pub fn init(log_level: &str) -> Result<WorkerGuard> {
                 .with_writer(non_blocking)
                 .with_ansi(false)
                 .with_target(true)
-                .with_thread_ids(false),
+                .with_thread_ids(false)
+                // rmcp's transport, worker and service targets can emit raw
+                // peer headers, bodies, session IDs and protocol messages.
+                // Keep this independent of RUST_LOG so it cannot be overridden.
+                .with_filter(filter_fn(|metadata| {
+                    let target = metadata.target();
+                    target != "rmcp" && !target.starts_with("rmcp::")
+                })),
         )
         .init();
 

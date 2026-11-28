@@ -6369,7 +6369,7 @@ pub async fn run(
     {
         use crate::adapters::composite_toolset_adapter::CompositeToolsetAdapter;
         if let Some(composite) = tools.as_any().downcast_ref::<CompositeToolsetAdapter>() {
-            crate::adapters::mcp::lifecycle::shutdown_all_clients(composite.mcp_clients()).await;
+            composite.stop_mcp_connections().await;
         }
     }
 

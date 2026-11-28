@@ -348,9 +348,9 @@ croner = { version = "3.0.1", optional = true }
 # Streamable HTTP needs both the transport and its TLS feature. rmcp uses
 # reqwest 0.13 (separate from our 0.12), retaining its platform verifier.
 # `reqwest-tls-no-provider` avoids reqwest's aws-lc fallback; tls_provider
-# installs ring before GuardedHttpClient constructs the HTTPS client.
+# installs ring before constructing the SDK's HTTPS client.
 # MCP HTTPS therefore trusts the OS store, as do unanchored provider clients.
-rmcp = { version = "1.0", default-features = false, features = [
+rmcp = { version = "=3.11.0", default-features = false, features = [
     "client",
     "transport-child-process",
     "transport-streamable-http-client-reqwest",
@@ -371,10 +371,6 @@ rmcp = { version = "1.0", default-features = false, features = [
 # `default-features = false` and add no features: the tree must stay the union
 # rmcp already asked for.
 reqwest13 = { package = "reqwest", version = "0.13", default-features = false, optional = true }
-# Story 9.9 review: name rmcp's already-selected SSE stream types so the
-# guarded HTTP client can delegate GET streams while inspecting raw POST JSON.
-# This is the same unified 0.2 crate rmcp brings; it adds zero packages.
-sse-stream = { version = "0.2", optional = true }
 
 tempfile = "3.0"
 
@@ -441,8 +437,8 @@ models-dev = ["dep:reqwest"]
 # Story 9.9: `reqwest13` is rmcp's own reqwest 0.13 under a second name, needed
 # to name `StreamableHttpError<reqwest::Error>` when classifying HTTP failures
 # (AC6). Adds zero crates — see the dependency comment.
-mcp = ["dep:rmcp", "dep:reqwest13", "dep:sse-stream", "dep:rustls"]
-test-fake-mcp = ["mcp", "rmcp/server"]
+mcp = ["dep:rmcp", "dep:reqwest13", "dep:rustls"]
+test-fake-mcp = ["mcp", "rmcp/server", "rmcp/transport-streamable-http-server", "dep:axum"]
 # DF-17-4a-6: composite_toolset_adapter remains MCP-gated across its lifecycle surface.
 a2a = [
     "mcp",

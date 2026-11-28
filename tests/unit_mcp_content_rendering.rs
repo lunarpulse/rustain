@@ -14,24 +14,9 @@
 
 #![cfg(feature = "mcp")]
 
-use rmcp::model::{
-    CallToolResult, Content, RawAudioContent, RawContent, RawResource, ResourceContents,
-};
+use rmcp::model::{CallToolResult, ContentBlock as Content, Resource, ResourceContents};
 
 use rustain::adapters::mcp::tool_projection::project_rmcp_result;
-
-fn raw_resource(uri: &str, name: &str) -> RawResource {
-    RawResource {
-        uri: uri.into(),
-        name: name.into(),
-        title: None,
-        description: None,
-        mime_type: None,
-        size: None,
-        icons: None,
-        meta: None,
-    }
-}
 
 #[test]
 fn r10_text_resource_renders_as_bracketed_uri() {
@@ -60,7 +45,7 @@ fn r10_blob_resource_renders_as_bracketed_uri() {
 
 #[test]
 fn r10_resource_link_renders_as_bracketed_uri() {
-    let link = raw_resource("https://example.com/handbook", "Handbook");
+    let link = Resource::new("https://example.com/handbook", "Handbook");
     let result = CallToolResult::success(vec![Content::resource_link(link)]);
     let projected = project_rmcp_result(result, "id-link".into());
     assert_eq!(
@@ -71,23 +56,14 @@ fn r10_resource_link_renders_as_bracketed_uri() {
 
 #[test]
 fn r10_audio_renders_as_bracketed_audio_marker() {
-    // No `Content::audio` constructor — build the variant directly.
-    let raw = RawContent::Audio(RawAudioContent {
-        data: "base64-bytes".into(),
-        mime_type: "audio/mpeg".into(),
-    });
-    let content = Content {
-        raw,
-        annotations: None,
-    };
-    let result = CallToolResult::success(vec![content]);
+    let result = CallToolResult::success(vec![Content::audio("base64-bytes", "audio/mpeg")]);
     let projected = project_rmcp_result(result, "id-audio".into());
     assert_eq!(projected.content, "[audio]");
 }
 
 #[test]
 fn r10_mixed_blocks_concatenate_with_newlines_in_order() {
-    let link = raw_resource("res://a/b", "AB");
+    let link = Resource::new("res://a/b", "AB");
     let result = CallToolResult::success(vec![
         Content::text("opening line"),
         Content::image("zzz", "image/png"),

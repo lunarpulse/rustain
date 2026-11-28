@@ -6,39 +6,40 @@ use futures::future::join_all;
 use std::sync::Arc;
 use tokio::time::{Duration, timeout};
 
-/// Gracefully shutdown an MCP client: cancel token, close rmcp service,
-/// wait up to 2s for child exit, then force kill.
+/// Gracefully shut down one MCP client.
 pub async fn shutdown_client(client: &McpClientAdapter) -> Result<(), McpError> {
-    let ct = client.cancel_token();
-    ct.cancel();
-
     client.disconnect().await
 }
 
-/// Shutdown all MCP clients in parallel with a 5s overall timeout (AC-6).
-///
-/// Each client is shut down concurrently. The total time is bounded by the
-/// slowest single client, NOT the sum (per spec AC-6).
+/// Shutdown all MCP clients concurrently, with a five-second graceful budget
+/// followed by a shared one-second forced reap budget.
 pub async fn shutdown_all_clients(clients: &[Arc<McpClientAdapter>]) {
     if clients.is_empty() {
         return;
     }
 
-    let overall_timeout = Duration::from_secs(5);
-
-    let result = timeout(overall_timeout, async {
-        let futures: Vec<_> = clients.iter().map(|c| shutdown_client(c)).collect();
-        let results = join_all(futures).await;
-
-        for (i, result) in results.iter().enumerate() {
-            if let Err(e) = result {
-                tracing::warn!(server = %clients[i].server_id(), error = %e, "MCP client shutdown failed");
+    for client in clients {
+        client.begin_shutdown();
+    }
+    join_all(clients.iter().map(|client| async move {
+        match timeout(Duration::from_secs(5), shutdown_client(client)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(server = %client.server_id(), %error, "MCP shutdown failed");
+                client.signal_shutdown();
+            }
+            Err(_) => {
+                tracing::warn!(server = %client.server_id(), "MCP shutdown timed out; signalling remaining children");
+                client.signal_shutdown();
             }
         }
-    })
-    .await;
-
-    if result.is_err() {
-        tracing::warn!("MCP shutdown timeout — force-killed remaining clients");
-    }
+        client.begin_shutdown();
+        let outcome = client.force_stop_children(Duration::from_secs(1)).await;
+        match outcome {
+            super::client::ChildReap::Gone => tracing::debug!(server = %client.server_id(), "MCP children already gone"),
+            super::client::ChildReap::Killed => tracing::info!(server = %client.server_id(), "MCP children killed"),
+            super::client::ChildReap::Stuck => tracing::error!(server = %client.server_id(), "MCP child did not exit within the shutdown bound"),
+            super::client::ChildReap::Unstopped => tracing::error!(server = %client.server_id(), "MCP child could not be stopped and may still be running"),
+        }
+    })).await;
 }

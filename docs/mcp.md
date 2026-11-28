@@ -4,6 +4,20 @@ Story 9.1 ships the foundational MCP infrastructure: configuration parsing, clie
 
 For per-turn tool exposure (how many of your N MCP tools the model sees on each request), see [docs/profiles.md §`[tools]` table](./profiles.md#tools-table--top-level-config-story-94) and ADR-09-01 v2.2.
 
+## Protocol version
+
+Rustain prefers MCP **2026-07-28** on stdio and Streamable HTTP and uses
+`server/discover` before listing tools. A responsive older server can negotiate
+the legacy `initialize` flow on the same connection. Silent servers are still
+subject to the 10-second connect-and-list budget and the 5-second doctor probe.
+`rustain --version` reports the preferred revision, not the revision negotiated
+with an individual server. There is no protocol-version setting.
+
+Modern HTTP does not require a session ID or a separate event stream. If an
+HTTP request is interrupted or a legacy session expires, rustain does not
+automatically replay the invocation. Check whether it took effect before
+retrying on a fresh connection.
+
 ## Supported Transports
 
 | Transport | Status | Notes |
@@ -46,11 +60,10 @@ before MCP constructs its client. Operator-anchored A2A still disables built-in
 roots and trusts only the supplied anchor. The optional `telegram` feature also
 enables Mozilla roots through teloxide (native ∪ Mozilla); C-2 owns that choice.
 
-⛔ **MCP tasks require stdio.** A server that answers `tools/call` with a
-task-shaped result over HTTP is refused with a named boundary rather than
-silently mis-decoded: the byte-level Tasks shim (`task_transport.rs`) is a stdio
-construct, and over HTTP a task record would meet rmcp's untagged result union
-raw. Run such a server over stdio.
+**Durable MCP tasks require stdio.** Rustain enables the tasks extension only
+for a stdio server when both peers support it and the session can track durable
+tasks. A remote task result over HTTP is refused; ordinary HTTP tool results
+continue to work.
 
 ## Configuration Layers
 
@@ -160,7 +173,9 @@ When zero MCP servers are connected and `include_builtin = false`, the tool cata
 
 ## Refreshing the Catalog
 
-MCP servers that support `notifications/tools/list_changed` (announced during `initialize`) trigger an automatic catalog refresh when their tool list changes. The refresh re-fetches `tools/list` and emits an `McpCatalogChanged` event, which updates the autocomplete dropdown and status panel on the next render tick.
+On modern connections, rustain subscribes to tool-list updates when the server
+advertises support. Older servers can still send `notifications/tools/list_changed`.
+An update re-fetches `tools/list` and refreshes autocomplete and the status panel.
 
 For servers that don't emit the notification, tool lists are cached at connection time and can be refreshed by restarting the server session (future: slash-command refresh per DG 2.6).
 
@@ -177,11 +192,10 @@ For servers that don't emit the notification, tool lists are cached at connectio
   `transport = "http"` with no `url` (or an unparseable one), or
   `transport = "stdio"` with no `command`. Only that entry is affected.
 - **"MCP HTTP transport failed (auth required)"** — the server answered `401`.
-  Set `RUSTAIN_MCP_HTTP_AUTH_TOKEN_<SERVER>` (see *HTTP servers* above); the
-  message quotes the server's own `WWW-Authenticate` challenge.
-- **"MCP tasks require the stdio transport"** — the server replied to
-  `tools/call` with a durable task. Tasks are stdio-only by design (ADR-06-08
-  amendment D1).
+  Set `RUSTAIN_MCP_HTTP_AUTH_TOKEN_<SERVER>` (see *HTTP servers* above). The
+  diagnostic does not repeat the server's raw challenge or the credential.
+- **"MCP tasks require the stdio transport"** — the server returned a durable
+  task over HTTP. Run that server over stdio to use durable tasks.
 - **"composite adapter but no MCP servers"** — The profile was auto-rewritten to `builtin-full`. Add `[tools.config.mcp.*]` tables or create `.claude/mcp.json`.
 
 ## Daemon

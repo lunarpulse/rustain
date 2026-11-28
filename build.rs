@@ -30,6 +30,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    println!("cargo:rerun-if-env-changed=RUSTAIN_PACK_RELATIVE_RELOCS");
     for path in git_watch_paths(&manifest_dir) {
         println!("cargo:rerun-if-changed={}", path.display());
     }
@@ -49,6 +50,15 @@ fn main() {
     // Target triple (set by Cargo during cross-compilation)
     let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
     println!("cargo:rustc-env=TARGET={target}");
+
+    // The published Linux build already requires glibc with DT_RELR support.
+    // Keep ordinary source builds and other targets on the toolchain default.
+    if target == "x86_64-unknown-linux-gnu"
+        && std::env::var("PROFILE").as_deref() == Ok("release")
+        && std::env::var("RUSTAIN_PACK_RELATIVE_RELOCS").as_deref() == Ok("1")
+    {
+        println!("cargo:rustc-link-arg-bin=rustain=-Wl,-z,pack-relative-relocs");
+    }
 }
 
 /// `<rustc> --version` parsed by [`rustc_version_from_output`].

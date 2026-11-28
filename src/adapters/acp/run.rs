@@ -871,3 +871,115 @@ where
         })
         .await
 }
+
+#[cfg(all(test, feature = "mcp", unix))]
+mod mcp_startup_tests {
+    use super::*;
+    use crate::domain::models::{McpServerSource, McpServerSpec, McpTransport};
+
+    #[tokio::test]
+    async fn production_factory_injects_runtime_before_mcp_discovery() {
+        const CHILD: &str = "RUSTAIN_TEST_2310_ACP_DISCOVERY_CHILD";
+        if crate::infrastructure::utils::env_var_trimmed(CHILD).is_none() {
+            let data = tempfile::tempdir_in(env!("HOME")).unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    concat!(
+                        module_path!(),
+                        "::production_factory_injects_runtime_before_mcp_discovery"
+                    )
+                    .split_once("::")
+                    .unwrap()
+                    .1,
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("RUSTAIN_DATA_DIR", data.path())
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed; 0 failed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+            return;
+        }
+
+        let workspace = tempfile::tempdir().unwrap();
+        let capture = workspace.path().join("discover.json");
+        let spec = McpServerSpec {
+            id: "capture".into(),
+            transport: McpTransport::Stdio,
+            command: Some("/bin/sh".into()),
+            args: vec![
+                "-c".into(),
+                "IFS= read -r line; printf '%s\\n' \"$line\" > \"$1\"; cat >/dev/null".into(),
+                "capture".into(),
+                capture.to_string_lossy().into_owned(),
+            ],
+            env: Default::default(),
+            url: None,
+            persistent: false,
+            source: McpServerSource::Workspace,
+        };
+        let factory = acp_core_factory(
+            AppConfig::default(),
+            Arc::new(crate::adapters::noop::NoOpPersona),
+            None,
+        );
+
+        // Starting registers a supervisor before returning, independent of
+        // when the child gets scheduled and writes its discovery frame.
+        let unstarted = factory(workspace.path(), std::slice::from_ref(&spec)).unwrap();
+        let composite = unstarted
+            .tools
+            .as_any()
+            .downcast_ref::<crate::adapters::composite_toolset_adapter::CompositeToolsetAdapter>()
+            .unwrap();
+        assert!(!composite.has_mcp_connection_supervisors());
+        assert!(!composite.mcp_clients()[0].has_task_runtime());
+        composite.stop_mcp_connections().await;
+
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let journal = Arc::new(NodeJournal::open_workspace(workspace.path()).await.unwrap());
+        let tree =
+            NodeTree::with_event_tx(event_tx.clone(), Arc::new(|| 0)).with_journal(journal.clone());
+        let decorated = with_mcp_task_runtime(
+            factory,
+            tree,
+            journal,
+            workspace.path().to_path_buf(),
+            event_tx,
+        );
+        let core = decorated(workspace.path(), &[spec]).unwrap();
+        let composite = core
+            .tools
+            .as_any()
+            .downcast_ref::<crate::adapters::composite_toolset_adapter::CompositeToolsetAdapter>()
+            .unwrap();
+        assert!(composite.mcp_clients()[0].has_task_runtime());
+        assert!(!composite.has_mcp_connection_supervisors());
+        composite.start_mcp_connections();
+        let initialize = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(contents) = tokio::fs::read_to_string(&capture).await {
+                    if !contents.trim().is_empty() {
+                        break contents;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("MCP discovery was not sent");
+        let request: serde_json::Value = serde_json::from_str(&initialize).unwrap();
+        assert_eq!(request["method"], "server/discover");
+        assert!(request.pointer(
+            "/params/_meta/io.modelcontextprotocol~1clientCapabilities/extensions/io.modelcontextprotocol~1tasks"
+        ).is_some(), "durable task capability missing from discovery: {request}");
+        composite.stop_mcp_connections().await;
+    }
+}

@@ -92,14 +92,15 @@ pub struct FakeHttpConfig {
     pub get: GetBehaviour,
     pub list: ListBehaviour,
     pub call: CallBehaviour,
+    /// Answer a tool call with a 307 redirect without executing it.
+    pub call_redirect_to: Option<String>,
     /// Assign a session id at `initialize` (and rotate it on re-initialize).
     pub assign_session: bool,
     /// Answer the first N `initialize` posts with `503` before accepting — the
     /// AC4 positive control: refuse twice, then accept on attempt 3.
     pub refuse_initialize_times: u32,
-    /// After this many successful `tools/call`s, answer the next
-    /// session-attached POST with `404` so rmcp re-initializes and the server
-    /// hands out a DIFFERENT session id (AC7's real rotation).
+    /// After this many successful `tools/call`s, reject the next
+    /// session-attached tool call with `404` to expire the session once.
     pub rotate_after_calls: Option<u32>,
     /// Accept the session-teardown `DELETE` and never answer it — AC5's
     /// "a server which never answers the close" leg.
@@ -140,9 +141,8 @@ struct ServerState {
     config: FakeHttpConfig,
     started: Instant,
     next_token: AtomicU32,
-    /// The rotation must fire EXACTLY ONCE: rmcp replays the 404'd request
-    /// after re-initializing, and a fixture that 404s the replay too would
-    /// expire the brand-new session and loop forever.
+    /// The expiration must fire exactly once, allowing a later independently
+    /// authorized invocation to use a newly negotiated session.
     rotations_served: AtomicU32,
     observations: Mutex<Observations>,
 }
@@ -453,9 +453,14 @@ async fn serve_post(
                 );
                 obs.tool_calls
             };
-            // AC7: expire the session so the REAL client re-initializes and the
-            // server hands out a different token. `404` only means "session
-            // expired" to rmcp when the request carried a session header.
+            if let Some(destination) = &state.config.call_redirect_to {
+                let head = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {destination}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(head.as_bytes()).await?;
+                return stream.flush().await;
+            }
+            // A 404 on a session-attached request reports session expiration.
             if let Some(threshold) = state.config.rotate_after_calls {
                 if calls > threshold
                     && request.has_session_header

@@ -519,6 +519,14 @@ impl CompositeToolsetAdapter {
         self.mcp_settled.send_replace(true);
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn has_mcp_connection_supervisors(&self) -> bool {
+        !self
+            .mcp_connection_tasks
+            .try_lock()
+            .is_ok_and(|tasks| tasks.is_empty())
+    }
+
     /// Wait up to `bound` for the initial connect attempts to finish. `true`
     /// when settled, `false` when the bound elapsed first.
     pub async fn mcp_initial_connect_settled(&self, bound: std::time::Duration) -> bool {
@@ -561,9 +569,7 @@ impl CompositeToolsetAdapter {
         }
     }
 
-    /// First half of [`stop_mcp_connections`](Self::stop_mcp_connections): mark
-    /// the composite closed, then abort and await every connect and reconnect
-    /// supervisor so no reconnect can spawn a child afterwards. Idempotent.
+    /// Abort supervisors after clients have fenced and signalled their transports.
     pub async fn abort_mcp_supervisors(&self) {
         let tasks = {
             let mut tasks = self.mcp_connection_tasks.lock().await;
@@ -582,32 +588,29 @@ impl CompositeToolsetAdapter {
         self.mark_mcp_settled();
     }
 
-    /// Story C-3 (AD-11, C3-01/R2-01/R2-02) — disconnect every client
-    /// CONCURRENTLY, each bounded by `bound`, then attempt to force-stop every
-    /// live spawn attempt (≤ 1 s more, concurrently across clients). Unstopped
-    /// attempts are logged and retained. Returns `(closed, killed)`.
-    ///
-    /// A healthy `disconnect` ends in the transport's bounded 2 s wait and kill
-    /// (stdin close delivers no EOF, pre-existing). But dropping a `disconnect`
-    /// future past its bound does not stop the child (the service task owns its
-    /// transport), and aborting a connect still in `initialize` or `tools/list`
-    /// leaves its child to an asynchronous close. So each client then SIGKILLs
-    /// every still-live attempt's direct child through its pidfd (descendants are
-    /// not stopped), concurrently under one shared deadline
-    /// (`force_stop_children`: no bare pid, no `waitpid`). A client counts as
-    /// killed when the force stop had to kill, or failed to stop
-    /// (`Stuck`/`Unstopped`), a child.
+    /// Fence all clients, disconnect concurrently within `bound`, then reap
+    /// all registered attempts under a shared one-second bound. Returns counts
+    /// of already-gone clients and clients killed by the final reap; failures
+    /// are logged separately and never counted as killed.
     pub async fn shutdown_mcp_clients(&self, bound: std::time::Duration) -> (usize, usize) {
+        for client in &self.mcp_clients {
+            client.begin_shutdown();
+        }
+        self.mcp_closed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let results = futures::future::join_all(self.mcp_clients.iter().map(|client| async move {
             match tokio::time::timeout(bound, client.disconnect()).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     tracing::warn!(server = %client.server_id(), %error, "MCP disconnect failed during daemon shutdown");
+                    client.signal_shutdown();
                 }
                 Err(_) => {
                     tracing::warn!(server = %client.server_id(), "MCP disconnect did not finish within the bound; force-stopping the child");
+                    client.signal_shutdown();
                 }
             }
+            client.begin_shutdown();
             let reap = client
                 .force_stop_children(std::time::Duration::from_secs(1))
                 .await;
@@ -620,11 +623,18 @@ impl CompositeToolsetAdapter {
                 }
                 _ => {}
             }
-            reap == crate::adapters::mcp::client::ChildReap::Gone
+            reap
         }))
         .await;
-        let closed = results.iter().filter(|closed| **closed).count();
-        (closed, results.len() - closed)
+        let closed = results
+            .iter()
+            .filter(|result| **result == crate::adapters::mcp::client::ChildReap::Gone)
+            .count();
+        let killed = results
+            .iter()
+            .filter(|result| **result == crate::adapters::mcp::client::ChildReap::Killed)
+            .count();
+        (closed, killed)
     }
 
     /// Cooperative cancel-then-reap for one session's MCP children. Idempotent:
@@ -632,27 +642,8 @@ impl CompositeToolsetAdapter {
     /// call a no-op. Each child reap is time-bounded so a hung MCP shutdown
     /// cannot stall session teardown.
     pub async fn stop_mcp_connections(&self) {
+        let _ = self.shutdown_mcp_clients(MCP_REAP_TIMEOUT).await;
         self.abort_mcp_supervisors().await;
-        for client in &self.mcp_clients {
-            match tokio::time::timeout(MCP_REAP_TIMEOUT, client.disconnect()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::warn!(
-                    server = %client.server_id(),
-                    %error,
-                    "Failed to reap MCP child during session teardown"
-                ),
-                Err(_) => tracing::warn!(
-                    server = %client.server_id(),
-                    "MCP child reap timed out during teardown; proceeding"
-                ),
-            }
-            // Story 23.1 (review CR231-03): a spawn attempt that never became
-            // the running service (aborted mid-handshake) is stopped too, its
-            // process group first while the leader is alive.
-            let _ = client
-                .force_stop_children(std::time::Duration::from_secs(1))
-                .await;
-        }
     }
 
     async fn dispatch_mcp_call(
@@ -671,7 +662,6 @@ impl CompositeToolsetAdapter {
                 result.tool_use_id = tool_use_id;
                 tracing::debug!(
                     server = %client.server_id(),
-                    tool = %tool_name,
                     "MCP tool call completed"
                 );
                 Ok(result)
@@ -679,7 +669,6 @@ impl CompositeToolsetAdapter {
             Err(e) => {
                 tracing::warn!(
                     server = %client.server_id(),
-                    tool = %tool_name,
                     error = %e,
                     "MCP tool call failed"
                 );
@@ -713,9 +702,11 @@ impl ToolSetPort for CompositeToolsetAdapter {
             if let Some(tools) = client.cached_tools() {
                 let server_id = client.server_id();
                 for tool in &tools {
-                    out.push(crate::adapters::mcp::tool_projection::project_tool(
-                        server_id, tool,
-                    ));
+                    if let Some(projected) =
+                        crate::adapters::mcp::tool_projection::project_tool(server_id, tool)
+                    {
+                        out.push(projected);
+                    }
                 }
             }
         }
@@ -877,7 +868,8 @@ impl ToolSetPort for CompositeToolsetAdapter {
             if !matches!(
                 state,
                 McpConnectionState::Connected { .. } | McpConnectionState::Degraded { .. }
-            ) {
+            ) && !client.reconnectable_after_expiry()
+            {
                 return Err(ToolError::NotFound(format!(
                     "MCP server '{server_id}' is not connected (state: {state:?})"
                 )));
@@ -887,6 +879,9 @@ impl ToolSetPort for CompositeToolsetAdapter {
             return self
                 .dispatch_mcp_call(client, tool_name_inner, input, cancel, synthetic_id, None)
                 .await;
+        }
+        if tool_name.starts_with("mcp__") {
+            return Err(ToolError::NotFound("invalid MCP tool name".into()));
         }
 
         // Story 10.7 — route subagent capabilities to SubagentProvider::invoke().
@@ -960,6 +955,9 @@ impl ToolSetPort for CompositeToolsetAdapter {
                     progress_tx,
                 )
                 .await;
+        }
+        if tool_name.starts_with("mcp__") {
+            return Err(ToolError::NotFound("invalid MCP tool name".into()));
         }
 
         // Story 10.7 — route subagent capabilities to SubagentProvider::invoke().

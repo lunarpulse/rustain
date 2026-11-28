@@ -161,21 +161,12 @@ impl DaemonCore {
 
     /// Story C-3 (AD-11) — close MCP admission, then stop every MCP child.
     ///
-    /// (1) closing the admission means a first activity still in progress can no
-    /// longer start children; (2) the composite's connect/reconnect supervisors
-    /// are aborted so no reconnect respawns a child; (3) every client is
-    /// disconnected concurrently within `bound` (a healthy `disconnect` ends in
-    /// the transport's bounded 2 s wait and kill; stdin close delivers no EOF,
-    /// pre-existing); (4) every still-live spawn attempt of every client is then
-    /// SIGKILLed through its pidfd (Linux 5.3+), its process group first while
-    /// the leader is alive (Story 23.1; `setsid` escapees are not stopped,
-    /// DF-23-1-MCP-SETSID-ESCAPEES-NOT-STOPPED),
-    /// concurrently under ONE shared 1 s deadline, because dropping a `disconnect`
-    /// future past its bound does not stop a child owned by the service task.
-    /// Total worst case `bound` + 1 s. A child that cannot be stopped (no pidfd or
-    /// a failed syscall) is reported and left tracked; PID-file removal then
-    /// proceeds best-effort. A core whose runtime was never built (or whose
-    /// composite has no MCP servers) returns at once.
+    /// Close admission and fence all client launches, then cancel tasks while
+    /// peers remain live and signal registered process groups before stopping
+    /// services or aborting supervisors. Disconnects share `bound`, followed by
+    /// one second for pidfd-based reaping. Unstopped children remain tracked
+    /// and are reported; descendants that escape their process group are not
+    /// stopped. An unbuilt runtime returns immediately.
     pub async fn shutdown_mcp(&self, bound: std::time::Duration) {
         let Some(tools) = self.mcp_admission.close_and_take() else {
             return;
@@ -189,8 +180,8 @@ impl DaemonCore {
         if composite.mcp_server_ids().is_empty() {
             return;
         }
-        composite.abort_mcp_supervisors().await;
         let (closed, killed) = composite.shutdown_mcp_clients(bound).await;
+        composite.abort_mcp_supervisors().await;
         tracing::info!("daemon MCP shutdown: {closed} closed, {killed} killed");
     }
 }

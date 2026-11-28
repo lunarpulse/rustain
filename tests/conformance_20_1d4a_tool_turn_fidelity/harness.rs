@@ -8,7 +8,7 @@
 use crate::conformance_20_1d1b_codex_replay_discovery::common::{GUARD, storage};
 use crate::conformance_20_1d4_gemini_cli::replay::fold;
 use arc_swap::ArcSwap;
-use rmcp::model::{CallToolResult, Content};
+use rmcp::model::{CallToolResult, ContentBlock};
 use rustain::adapters::cli::ask::AskOpts;
 use rustain::adapters::daemon::protocol::{
     ClientFrame, ConnectionTier, DaemonFrame, PROTOCOL_VERSION, read_frame, write_frame,
@@ -145,8 +145,10 @@ impl ToolSetPort for Tools {
         Ok(match tool_name {
             IMAGE_TOOL => {
                 self.echoed.notified().await;
-                let mut content = vec![Content::text(format!("image {}", arg("label")))];
-                content.push(Content::image(IMAGE, "image/png"));
+                let content = vec![
+                    ContentBlock::text(format!("image {}", arg("label"))),
+                    ContentBlock::image(IMAGE, "image/png"),
+                ];
                 let mut result =
                     project_rmcp_result(CallToolResult::success(content), String::new());
                 if !self.images {

@@ -3,7 +3,7 @@
 //! transform rmcp types into rustain domain types.
 
 use crate::domain::models::{McpConnectionState, ToolDefinition, ToolResult};
-use rmcp::model::{CallToolResult, Content, RawContent, Tool};
+use rmcp::model::{CallToolResult, ContentBlock, Tool};
 
 /// Project a single rmcp `Tool` into a rustain `ToolDefinition` with
 /// canonical `mcp__<server>__<tool>` naming per ADR-06-08.
@@ -12,19 +12,11 @@ use rmcp::model::{CallToolResult, Content, RawContent, Tool};
 /// - `description` = `tool.description.clone().unwrap_or_default()`.
 /// - `input_schema` = `tool.input_schema` verbatim (server is the source of truth).
 /// - `parallel_safe` = `tool.annotations.read_only_hint.unwrap_or(false)`.
-pub fn project_tool(server_id: &str, tool: &Tool) -> ToolDefinition {
-    // P-26: Sanitize server_id and tool.name — reject double-underscore
-    // to prevent ambiguous canonical names like mcp__bad__server__tool
-    assert!(
-        !server_id.contains("__"),
-        "MCP server_id must not contain double-underscore: {:?}",
-        server_id
-    );
-    assert!(
-        !tool.name.contains("__"),
-        "MCP tool name must not contain double-underscore: {:?}",
-        tool.name
-    );
+/// Returns `None` when the components cannot be represented without ambiguity.
+pub fn project_tool(server_id: &str, tool: &Tool) -> Option<ToolDefinition> {
+    if !is_representable_mcp_tool_name(server_id, &tool.name) {
+        return None;
+    }
 
     let parallel_safe = tool
         .annotations
@@ -32,7 +24,7 @@ pub fn project_tool(server_id: &str, tool: &Tool) -> ToolDefinition {
         .and_then(|a| a.read_only_hint)
         .unwrap_or(false);
 
-    ToolDefinition {
+    Some(ToolDefinition {
         name: format!("mcp__{}__{}", server_id, tool.name),
         description: tool
             .description
@@ -41,21 +33,30 @@ pub fn project_tool(server_id: &str, tool: &Tool) -> ToolDefinition {
             .unwrap_or_default(),
         input_schema: serde_json::Value::Object((*tool.input_schema).clone()),
         parallel_safe,
-    }
+    })
 }
 
 /// Parse a canonical `mcp__<server>__<tool>` name into `(server_id, tool_name)`.
 ///
-/// Returns `None` if the name doesn't match the expected pattern. The parser
-/// uses `__` (double-underscore) as the separator; a single `_` in server_id
-/// or tool_name does not collide.
+/// Returns `None` if the components cannot be represented unambiguously.
+/// The first `__` separates the server from the tool.
 pub fn parse_mcp_tool_name(name: &str) -> Option<(&str, &str)> {
     let rest = name.strip_prefix("mcp__")?;
     let (server, tool) = rest.split_once("__")?;
-    if server.is_empty() || tool.is_empty() {
+    if !is_representable_mcp_tool_name(server, tool) {
         return None;
     }
     Some((server, tool))
+}
+
+/// Whether concatenating these components round-trips through the MCP parser
+/// without also admitting a different pair of components.
+pub fn is_representable_mcp_tool_name(server: &str, tool: &str) -> bool {
+    !server.is_empty()
+        && !tool.is_empty()
+        && !server.contains("__")
+        && !server.ends_with('_')
+        && !tool.contains("__")
 }
 
 /// Project an rmcp `CallToolResult` into a rustain `ToolResult`.
@@ -69,37 +70,30 @@ pub fn project_rmcp_result(result: CallToolResult, tool_use_id: String) -> ToolR
     let mut text_parts: Vec<String> = Vec::new();
     let mut images = Vec::new();
 
-    for content in &result.content {
-        match &content.raw {
-            RawContent::Text(ct) => {
-                text_parts.push(ct.text.clone());
-            }
-            RawContent::Image(ci) => {
+    for content in result.content {
+        match content {
+            ContentBlock::Text(ct) => text_parts.push(ct.text),
+            ContentBlock::Image(ci) => {
                 text_parts.push(format!("[image: {}]", ci.mime_type));
                 images.push(crate::domain::models::ImageAttachment {
-                    media_type: ci.mime_type.clone(),
-                    data: ci.data.clone(),
+                    media_type: ci.mime_type,
+                    data: ci.data,
                 });
             }
-            RawContent::Resource(cr) => {
-                let label = match &cr.resource {
-                    rmcp::model::ResourceContents::TextResourceContents { uri, .. } => {
-                        format!("[resource: {}]", uri)
-                    }
-                    rmcp::model::ResourceContents::BlobResourceContents { uri, .. } => {
-                        format!("[resource: {}]", uri)
+            ContentBlock::Resource(cr) => {
+                let uri = match cr.resource {
+                    rmcp::model::ResourceContents::TextResourceContents { uri, .. }
+                    | rmcp::model::ResourceContents::BlobResourceContents { uri, .. } => uri,
+                    _ => {
+                        text_parts.push("[resource]".to_string());
+                        continue;
                     }
                 };
-                text_parts.push(label);
+                text_parts.push(format!("[resource: {uri}]"));
             }
-            RawContent::Audio(ca) => {
-                // MCP spec doesn't define duration on Audio, so use a placeholder
-                text_parts.push("[audio]".to_string());
-                let _ = ca; // suppress unused warning
-            }
-            RawContent::ResourceLink(rl) => {
-                text_parts.push(format!("[resource: {}]", rl.uri));
-            }
+            ContentBlock::Audio(_) => text_parts.push("[audio]".to_string()),
+            ContentBlock::ResourceLink(rl) => text_parts.push(format!("[resource: {}]", rl.uri)),
+            _ => text_parts.push("[unsupported content]".to_string()),
         }
     }
 
@@ -192,7 +186,7 @@ mod tests {
     #[test]
     fn test_project_tool_canonical_naming() {
         let tool = make_tool("query", Some("Run a query"), None);
-        let def = project_tool("postgres", &tool);
+        let def = project_tool("postgres", &tool).unwrap();
         assert_eq!(def.name, "mcp__postgres__query");
         assert_eq!(def.description, "Run a query");
         assert!(def.input_schema.is_object());
@@ -201,22 +195,22 @@ mod tests {
     #[test]
     fn test_project_tool_missing_description() {
         let tool = make_tool("list", None, None);
-        let def = project_tool("git", &tool);
+        let def = project_tool("git", &tool).unwrap();
         assert_eq!(def.description, "");
     }
 
     #[test]
     fn test_project_tool_parallel_safe_from_read_only_hint() {
         let tool = make_tool("read", None, Some(true));
-        let def = project_tool("fs", &tool);
+        let def = project_tool("fs", &tool).unwrap();
         assert!(def.parallel_safe);
 
         let tool2 = make_tool("write", None, Some(false));
-        let def2 = project_tool("fs", &tool2);
+        let def2 = project_tool("fs", &tool2).unwrap();
         assert!(!def2.parallel_safe);
 
         let tool3 = make_tool("op", None, None);
-        let def3 = project_tool("fs", &tool3);
+        let def3 = project_tool("fs", &tool3).unwrap();
         assert!(!def3.parallel_safe);
     }
 
@@ -237,6 +231,24 @@ mod tests {
     }
 
     #[test]
+    fn projection_rejects_unrepresentable_components_and_keeps_valid_names() {
+        for (server, tool) in [
+            ("", "read"),
+            ("server", ""),
+            ("bad__server", "read"),
+            ("server_", "read"),
+            ("server", "bad__tool"),
+        ] {
+            assert!(project_tool(server, &make_tool(tool, None, None)).is_none());
+        }
+        for (server, tool) in [("my_server", "read_data"), ("server", "_read")] {
+            let projected = project_tool(server, &make_tool(tool, None, None)).unwrap();
+            assert_eq!(parse_mcp_tool_name(&projected.name), Some((server, tool)));
+        }
+        assert!(parse_mcp_tool_name("mcp__server__bad__tool").is_none());
+    }
+
+    #[test]
     fn test_parse_mcp_tool_name_rejects_malformed() {
         assert_eq!(parse_mcp_tool_name("Bash"), None);
         assert_eq!(parse_mcp_tool_name("mcp_foo"), None);
@@ -247,7 +259,10 @@ mod tests {
 
     #[test]
     fn test_project_rmcp_result_text_concatenation() {
-        let result = CallToolResult::success(vec![Content::text("hello"), Content::text("world")]);
+        let result = CallToolResult::success(vec![
+            ContentBlock::text("hello"),
+            ContentBlock::text("world"),
+        ]);
         let tool_result = project_rmcp_result(result, "id-1".into());
         assert_eq!(tool_result.tool_use_id, "id-1");
         assert_eq!(tool_result.content, "hello\nworld");
@@ -257,8 +272,8 @@ mod tests {
     #[test]
     fn test_project_rmcp_result_image_placeholder() {
         let mut result = CallToolResult::success(vec![
-            Content::text("result: "),
-            Content::image("base64data", "image/png"),
+            ContentBlock::text("result: "),
+            ContentBlock::image("base64data", "image/png"),
         ]);
         result.is_error = None;
         let tool_result = project_rmcp_result(result, "id-2".into());
@@ -267,7 +282,7 @@ mod tests {
 
     #[test]
     fn test_project_rmcp_result_error_flag() {
-        let result = CallToolResult::error(vec![Content::text("not found")]);
+        let result = CallToolResult::error(vec![ContentBlock::text("not found")]);
         let tool_result = project_rmcp_result(result, "id-3".into());
         assert!(tool_result.is_error);
     }

@@ -91,7 +91,7 @@ async fn test_available_tools_projects_mcp_with_prefix() {
     // Use the projection helper directly
     let defs: Vec<_> = tools
         .iter()
-        .map(|t| rustain::adapters::mcp::tool_projection::project_tool("test-svr", t))
+        .filter_map(|t| rustain::adapters::mcp::tool_projection::project_tool("test-svr", t))
         .collect();
 
     let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
@@ -295,11 +295,11 @@ fn test_mcp_catalog_changed_event_variant_exists() {
 #[test]
 fn test_project_tool_parallel_safe_from_read_only_hint() {
     let tool = make_test_tool("read", Some("desc"), Some(true));
-    let def = rustain::adapters::mcp::tool_projection::project_tool("fs", &tool);
+    let def = rustain::adapters::mcp::tool_projection::project_tool("fs", &tool).unwrap();
     assert!(def.parallel_safe);
 
     let tool2 = make_test_tool("write", None, Some(false));
-    let def2 = rustain::adapters::mcp::tool_projection::project_tool("fs", &tool2);
+    let def2 = rustain::adapters::mcp::tool_projection::project_tool("fs", &tool2).unwrap();
     assert!(!def2.parallel_safe);
 }
 

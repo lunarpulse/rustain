@@ -4,7 +4,7 @@
 //! real stdio child process.
 //!
 //! Every scripted case the story enumerates is exercised here through the
-//! production path: `McpClientAdapter::call_tool` → transport shim → node
+//! production path: `McpClientAdapter::call_tool` → typed SDK transport → node
 //! materialization → driver poll loop → `NodeTree` → journal. The fake's
 //! task ids are deterministic per spawned process (`fake-task-1`, …).
 //!
@@ -93,7 +93,7 @@ async fn task_fixture(server_id: &str) -> TaskFixture {
         transport: McpTransport::Stdio,
         command: Some(common::fake_mcp_binary().to_string_lossy().into_owned()),
         args: vec![],
-        env: BTreeMap::new(),
+        env: BTreeMap::from([("FAKE_MCP_TASKS".into(), "1".into())]),
         url: None,
         persistent: false,
         source: McpServerSource::Workspace,

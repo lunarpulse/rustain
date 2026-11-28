@@ -42,6 +42,8 @@ A2A and P2P are off by default for `cargo install`. **Published release assets u
 
 The release pipeline asserts each published binary is **≤ 40 MiB (41,943,040 bytes)** (NFR9, amended by the C-2b measurement). The size check lives in CI, not runtime. The release profile uses LTO, stripping, one codegen unit and abort-on-panic to minimize size.
 
+The published x86_64 Linux GNU binary packs relative ELF relocations (`DT_RELR`) to stay below NFR9. This needs glibc 2.36 or later, below the published Linux artifact's existing glibc 2.39 requirement. The release and nightly shipped-build jobs opt in; macOS, musl and ordinary source builds keep their existing linker settings.
+
 At base `1943331f`, locked Linux release measurements were: four features 38,012,720 B; adding Telegram 39,234,072 B (+1,221,352); adding cron 38,165,896 B (+153,176); both 39,386,672 B (+1,373,952). The six-feature size exceeded the 38 MiB fit threshold of 39,321,600 B, triggering the 40 MiB ceiling. The Linux size guard keeps a 1,966,080 B reserve below the ceiling, a 39,976,960 B warning limit 590,288 B above that measurement. A binary over the warning limit passes with a `::warning::` annotation; only the NFR9 ceiling fails the build. The gate measures the landed build. macOS retains only the NFR9 ceiling.
 
 The workspace crate stays at `opt-level = 3`; cold dependencies use `z`. The reviewed hot list in `Cargo.toml` keeps level 3 for non-generic work per rendered frame, streamed chunk, TLS record/bulk byte, regex/glob match or signed message. Startup, CLI/config, connection setup and QUIC control are cold; generic monomorphizations in rustain keep its level.
@@ -163,6 +165,7 @@ VERSION="0.6.0"
 TARGET="x86_64-unknown-linux-gnu"
 
 # 3. Build release binary
+RUSTAIN_PACK_RELATIVE_RELOCS=1 \
 cargo build --release --target "$TARGET" --features self-update,relay-server,a2a,p2p,telegram,cron,slack
 
 # 4. Stage asset

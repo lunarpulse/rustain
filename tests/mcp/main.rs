@@ -34,6 +34,9 @@ mod conformance_mcp_shutdown_reap;
 #[path = "../conformance_23_1_mcp_sandbox.rs"]
 mod conformance_23_1_mcp_sandbox;
 
+#[path = "../conformance_23_10_mcp_protocol.rs"]
+mod conformance_23_10_mcp_protocol;
+
 #[path = "../conformance_mcp_status_panel.rs"]
 mod conformance_mcp_status_panel;
 

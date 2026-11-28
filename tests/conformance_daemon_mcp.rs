@@ -907,6 +907,63 @@ async fn ac6_daemon_stop_reaps_every_mcp_child_inside_the_stop_budget() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verbose_http_auth_diagnostic_omits_peer_challenge() {
+    use std::sync::Arc;
+
+    const CANARY: &str = "mcp-diagnostic-canary-2310";
+    let requests = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&requests);
+    let router = axum::Router::new().fallback(move || {
+        let seen = Arc::clone(&seen);
+        async move {
+            seen.fetch_add(1, Ordering::SeqCst);
+            (
+                axum::http::StatusCode::UNAUTHORIZED,
+                [(
+                    axum::http::header::WWW_AUTHENTICATE,
+                    "Bearer realm=\"mcp-diagnostic-canary-2310\"",
+                )],
+                "",
+            )
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback MCP peer");
+    let address = listener.local_addr().expect("peer address");
+    let peer = tokio::spawn(async move {
+        axum::serve(listener, router).await.expect("serve MCP peer");
+    });
+
+    let (stub, mut env) = world().await;
+    env.set_extra_env("RUST_LOG", "trace");
+    write_mcp_json(
+        &env,
+        vec![(
+            "authpeer",
+            json!({"type": "http", "url": format!("http://{address}/mcp")}),
+        )],
+    );
+    stub.script(0, Reply::text("AUTH-DIAGNOSTIC-DONE\n"));
+    let mut daemon = spawn_daemon_ready(&env, "coding", START).await;
+    let (attach, _) = first_turn(&env, &stub, "Check the available tools").await;
+    expect_line(&attach, "AUTH-DIAGNOSTIC-DONE").await;
+    wait_log(&env, "normalized MCP authentication diagnostic", |line| {
+        line.contains("authpeer") && line.contains("auth required")
+    })
+    .await;
+    detach(attach).await;
+    stop(&env, &mut daemon).await;
+    peer.abort();
+
+    assert!(requests.load(Ordering::SeqCst) > 0, "peer was contacted");
+    assert!(
+        !log_lines(&env).iter().any(|line| line.contains(CANARY)),
+        "the peer challenge must not appear in the verbose daemon log"
+    );
+}
+
 // ───────────────────────────── AC7 ─────────────────────────────
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -1,29 +1,12 @@
-//! MCP Tasks extension (SEP-2663, 2026-07-28 RC) wire types.
-//!
-//! Hand-rolled from captured reference-implementation bytes — see
-//! `_bmad-output/planning-artifacts/research/mcp-tasks-17-5a-spike-2026-07-19/SPIKE_REPORT.md`
-//! (mcpkit @ `02cfbe0` `examples/tasks-v2`; schema pin ext-tasks @ `2c1425d`).
-//! `rmcp` 1.7.0's `rmcp::model::task` types implement the SUPERSEDED
-//! SEP-1319/SEP-1686 shape and must never touch this wire (ADR-17-5-01 D1).
-//! The one exception is [`rmcp::model::TaskStatus`], whose five snake_case
-//! variants are byte-correct against the RC and the capture.
-//!
-//! Scope (17.5a + 17.5b): `tasks/get`, `tasks/cancel`, and `tasks/update`
-//! (the elicitation resume method — [`InputResponse`] / [`TasksUpdateParams`]).
+//! Durable MCP task models and conversions from rmcp's typed task protocol.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Reused from rmcp — the ONE type verified byte-correct against the RC
-/// (five snake_case statuses: working/input_required/completed/failed/cancelled).
+/// Canonical lifecycle status shared with rmcp.
 pub use rmcp::model::TaskStatus;
-
-/// Wire method names (sent via `ClientRequest::CustomRequest`).
-pub const TASKS_GET_METHOD: &str = "tasks/get";
-pub const TASKS_CANCEL_METHOD: &str = "tasks/cancel";
-pub const TASKS_UPDATE_METHOD: &str = "tasks/update";
 
 /// `resultType` discriminator on a `tools/call` reply that created a task (R-13).
 pub const RESULT_TYPE_TASK: &str = "task";
@@ -31,17 +14,6 @@ pub const RESULT_TYPE_TASK: &str = "task";
 /// `resultType` discriminator on a `tasks/get`/`tasks/cancel` reply (the RC's
 /// value for a settled response; a `tasks/cancel` ack is `{"resultType":"complete"}`).
 pub const RESULT_TYPE_COMPLETE: &str = "complete";
-
-/// Extension id advertised in per-request `_meta` (R-13; SEP-2575 key).
-pub const TASKS_EXTENSION_ID: &str = "io.modelcontextprotocol/tasks";
-/// `_meta` key carrying the per-request client-capabilities override.
-pub const PER_REQUEST_CLIENT_CAPS_META_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
-
-/// Wrapper key inserted by the byte-level transport shim
-/// (`task_transport.rs`) so rmcp's untagged `ServerResult` decode cannot
-/// misclassify a task-shaped payload as its superseded `GetTaskResult`
-/// (ADR-17-5-01 D1 amendment — measured, not theoretical).
-pub const TASK_WRAPPER_KEY: &str = "$rustainMcpTask";
 
 /// Flat task record shared by the creation reply and every `tasks/get` reply.
 ///
@@ -63,6 +35,19 @@ pub struct McpTask {
     pub ttl_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poll_interval_ms: Option<u64>,
+}
+
+/// Convert an SDK task handle without serializing its fields.
+pub fn from_sdk_task(task: rmcp::model::Task) -> McpTask {
+    McpTask {
+        task_id: task.task_id,
+        status: task.status,
+        status_message: task.status_message,
+        created_at: task.created_at,
+        last_updated_at: task.last_updated_at,
+        ttl_ms: task.ttl_ms,
+        poll_interval_ms: task.poll_interval_ms,
+    }
 }
 
 /// Reply to a task-creating `tools/call` (captured: `resultType: "task"` +
@@ -139,16 +124,6 @@ pub struct InputResponse {
     pub content: Option<Value>,
 }
 
-/// Params for `tasks/update` (captured: `{taskId, inputResponses}` + `_meta`).
-/// Serialize-only — rustain only ever SENDS this shape (mirroring
-/// [`TaskIdParams`]). `BTreeMap` keeps wire ordering deterministic.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TasksUpdateParams {
-    pub task_id: String,
-    pub input_responses: BTreeMap<String, InputResponse>,
-}
-
 /// Ack reply for `tasks/cancel` (and, in 17.5b, `tasks/update`).
 /// Captured as `{"resultType": "complete"}` — an empty payload we decode
 /// tolerantly (drift D2: the README's "empty {}" claim is wrong on the wire).
@@ -160,64 +135,10 @@ pub struct TaskAck {
 }
 
 impl TaskAck {
-    /// A genuine cancel ack carries `resultType: "complete"` (drift D2 — the
-    /// README's "empty {}" is wrong on the wire). Anything else (a legacy
-    /// `CancelTaskResult` that the shim wrapped, or a `pending`/task-shaped
-    /// payload whose unknown fields serde silently drops) is NOT an ack and
-    /// must be refused so the driver never forges a `Cancelled` transition.
+    /// Only an explicit complete result may authorize cancellation.
     pub fn is_complete(&self) -> bool {
         self.result_type.as_deref() == Some(RESULT_TYPE_COMPLETE)
     }
-}
-
-/// Params for `tasks/get` and `tasks/cancel` (identical shape: `{taskId}`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TaskIdParams {
-    pub task_id: String,
-}
-
-/// Per-request `_meta` advertising the Tasks extension (R-13). There is no
-/// client opt-in field in `tools/call` params — this `_meta` is the whole
-/// advertisement, and the server decides whether to create a task.
-pub fn tasks_extension_meta() -> Value {
-    serde_json::json!({
-        PER_REQUEST_CLIENT_CAPS_META_KEY: {
-            "extensions": { TASKS_EXTENSION_ID: {} }
-        }
-    })
-}
-
-/// Transport-shim detection: is this response `result` task-shaped?
-///
-/// True when the result is the flat task record — either the creation
-/// discriminator (`resultType == "task"`) or the `tasks/get` shape
-/// (`taskId` + `status` + both timestamps). A plain `CallToolResult`
-/// (`content: [...]`, no task fields) is false and passes through untouched.
-pub fn is_task_shaped_result(result: &Value) -> bool {
-    let Some(obj) = result.as_object() else {
-        return false;
-    };
-    if obj.get("resultType").and_then(Value::as_str) == Some(RESULT_TYPE_TASK) {
-        return true;
-    }
-    obj.contains_key("taskId")
-        && obj.contains_key("status")
-        && obj.contains_key("createdAt")
-        && obj.contains_key("lastUpdatedAt")
-}
-
-/// Wrap a task-shaped result so rmcp's untagged `ServerResult` decode falls
-/// through to `CustomResult` (the wrapper matches no typed variant and fails
-/// `EmptyResult`'s `deny_unknown_fields`).
-pub fn wrap_task_result(result: Value) -> Value {
-    serde_json::json!({ TASK_WRAPPER_KEY: result })
-}
-
-/// Inverse of [`wrap_task_result`]. Returns the raw task payload when the
-/// value carries the wrapper, else `None`.
-pub fn unwrap_task_result(value: &Value) -> Option<Value> {
-    value.get(TASK_WRAPPER_KEY).cloned()
 }
 
 #[cfg(test)]
@@ -347,106 +268,6 @@ mod tests {
     }
 
     #[test]
-    fn task_shaped_detection_accepts_all_task_fixtures() {
-        for name in [
-            "create_task.json",
-            "get_working.json",
-            "get_completed.json",
-            "get_input_required.json",
-            "get_cancelled.json",
-            "get_failed.json",
-            "get_completed_iserror.json",
-        ] {
-            assert!(
-                is_task_shaped_result(&fixture(name)),
-                "{name} must be task-shaped"
-            );
-        }
-    }
-
-    #[test]
-    fn task_shaped_detection_rejects_plain_tool_results_and_acks() {
-        assert!(!is_task_shaped_result(&fixture("call_sync_reply.json")));
-        assert!(!is_task_shaped_result(&fixture("cancel_ack.json")));
-        assert!(!is_task_shaped_result(&serde_json::json!(null)));
-        assert!(!is_task_shaped_result(&serde_json::json!({"content": []})));
-    }
-
-    #[test]
-    fn wrapper_round_trips_and_is_not_task_shaped() {
-        let raw = fixture("get_completed.json");
-        let wrapped = wrap_task_result(raw.clone());
-        // The wrapper itself must NOT match the shim's detection (no top-level
-        // task fields) — otherwise it would double-wrap.
-        assert!(!is_task_shaped_result(&wrapped));
-        assert_eq!(unwrap_task_result(&wrapped), Some(raw));
-        assert_eq!(
-            unwrap_task_result(&serde_json::json!({"content": []})),
-            None
-        );
-    }
-
-    #[test]
-    fn task_id_params_serialize_camel_case() {
-        let params = TaskIdParams {
-            task_id: "task-abc".into(),
-        };
-        assert_eq!(
-            serde_json::to_value(&params).unwrap(),
-            serde_json::json!({"taskId": "task-abc"})
-        );
-    }
-
-    #[test]
-    fn tasks_update_params_round_trip_the_captured_resume_transcript() {
-        // The pinned transcript is the ground truth for the resume wire shape:
-        // serializing `TasksUpdateParams` must reproduce its `params` object
-        // exactly (minus `_meta`, which the transport stamps per request).
-        // Vendored byte-identical from the 17.5a spike capture
-        // (`_bmad-output/.../mcp-tasks-17-5a-spike-2026-07-19/transcripts/22_tasks_update_resume.request.json`)
-        // into `tests/fixtures/mcp/` so the test is hermetic in a standalone
-        // CI checkout — the `_bmad-output/` tree is not part of this repo.
-        let path = format!(
-            "{}/tests/fixtures/mcp/22_tasks_update_resume.request.json",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        let raw =
-            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("transcript {path}: {e}"));
-        let request: Value = serde_json::from_str(&raw).expect("transcript parses");
-        assert_eq!(
-            request.get("method").and_then(Value::as_str),
-            Some(TASKS_UPDATE_METHOD)
-        );
-        let captured_params = request.get("params").cloned().expect("params present");
-        let captured_params = {
-            let mut obj = captured_params
-                .as_object()
-                .expect("params is an object")
-                .clone();
-            obj.remove("_meta").expect("captured params carry _meta");
-            Value::Object(obj)
-        };
-
-        let mut input_responses = BTreeMap::new();
-        input_responses.insert(
-            "elicit-1".to_string(),
-            InputResponse {
-                action: "accept".to_string(),
-                content: Some(serde_json::json!({"confirm": true})),
-            },
-        );
-        let params = TasksUpdateParams {
-            task_id: "task-efa06cd4cfd1c2703c8b857c".to_string(),
-            input_responses,
-        };
-        assert_eq!(
-            serde_json::to_value(&params).expect("serializes"),
-            captured_params,
-            "TasksUpdateParams must serialize to the captured wire bytes"
-        );
-    }
-
-    #[test]
     fn input_response_serializes_action_only_when_content_is_absent() {
         // `decline`/`cancel` answers may carry no content (R-10); the field
         // must be omitted from the wire, not serialized as null.
@@ -469,18 +290,5 @@ mod tests {
         assert_eq!(ack.result_type.as_deref(), Some("complete"));
         let empty: TaskAck = serde_json::from_value(serde_json::json!({})).expect("empty decodes");
         assert_eq!(empty.result_type, None);
-    }
-
-    #[test]
-    fn extension_meta_matches_captured_shape() {
-        let meta = tasks_extension_meta();
-        assert_eq!(
-            meta,
-            serde_json::json!({
-                "io.modelcontextprotocol/clientCapabilities": {
-                    "extensions": { "io.modelcontextprotocol/tasks": {} }
-                }
-            })
-        );
     }
 }

@@ -128,7 +128,7 @@ async fn ac1_http_connects_and_projects_the_same_catalogue_as_stdio() {
             .cached_tools()
             .expect("a connected client caches its tools")
             .iter()
-            .map(|tool| project_tool("remote", tool))
+            .filter_map(|tool| project_tool("remote", tool))
             .map(|def| {
                 (
                     def.name,
@@ -163,18 +163,17 @@ async fn ac1_http_connects_and_projects_the_same_catalogue_as_stdio() {
     http_client.disconnect().await.expect("http disconnect");
 }
 
-/// fix-1 K6: the MCP revision the `--version` block advertises is the one the
-/// handshake sends, as the server sees it. Positive control: exactly one observed
-/// `initialize`.
+/// A legacy HTTP peer sees the fallback offer, while `--version` describes
+/// the preferred modern revision regardless of the connected peer.
 #[tokio::test]
-async fn the_initialize_protocol_version_equals_the_version_block_entry() {
+async fn the_legacy_initialize_offer_does_not_change_the_preferred_version() {
     let server = FakeHttpMcpServer::start(FakeHttpConfig::healthy()).await;
     let (client, _rx) = adapter(http_spec("remote", &server.url()));
     client.connect().await.expect("http connect must succeed");
 
     let observed = server.observations();
     assert_eq!(observed.initialize_posts, 1);
-    assert_eq!(observed.initialize_protocol_versions.len(), 1);
+    assert_eq!(observed.initialize_protocol_versions, ["2025-11-25"]);
     let block = rustain::infrastructure::build_info::protocols();
     let mcp = block
         .iter()
@@ -182,10 +181,8 @@ async fn the_initialize_protocol_version_equals_the_version_block_entry() {
         .expect("mcp on the protocols line");
     assert_eq!(
         mcp.support,
-        rustain::infrastructure::build_info::Support::Version(
-            observed.initialize_protocol_versions[0].clone()
-        ),
-        "the block must advertise what the handshake sent"
+        rustain::infrastructure::build_info::Support::Version("2026-07-28".into()),
+        "the advertised preference must not depend on legacy negotiation"
     );
     client.disconnect().await.expect("http disconnect");
 }
@@ -271,6 +268,36 @@ async fn ac3_http_invocation_round_trips_through_the_shared_projection() {
 
     stdio_client.disconnect().await.expect("stdio disconnect");
     http_client.disconnect().await.expect("http disconnect");
+}
+
+#[tokio::test]
+async fn http_tool_call_redirect_is_terminal_and_not_followed() {
+    let destination = FakeHttpMcpServer::start(FakeHttpConfig::healthy()).await;
+    let server = FakeHttpMcpServer::start(FakeHttpConfig {
+        call_redirect_to: Some(destination.url()),
+        ..FakeHttpConfig::healthy()
+    })
+    .await;
+    let (client, _rx) = adapter(http_spec("remote", &server.url()));
+    client.connect().await.expect("http connect");
+
+    let error = client
+        .call_tool(
+            "echo",
+            serde_json::json!({"text": "hello"}),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("a redirect must be terminal");
+    let diagnostic = error.to_string().to_lowercase();
+    assert!(
+        diagnostic.contains("redirect") || diagnostic.contains("307"),
+        "the error must report the redirect: {diagnostic}"
+    );
+    assert_eq!(server.observations().tool_calls, 1);
+    assert_eq!(destination.observations().tool_calls, 0);
+
+    client.disconnect().await.expect("disconnect");
 }
 
 /// The persisted `AlwaysServer` approval is keyed on the server id and is
@@ -555,13 +582,6 @@ async fn ac5_http_shutdown_enters_no_child_reap_path() {
 
 /// AC5's remaining clause: a server that accepts the session-teardown `DELETE`
 /// and **never answers it** must not push shutdown past NFR24's 5s ceiling.
-///
-/// ⚑ MEASURED, and recorded because it changes what mutant ② is worth: the
-/// ceiling here is doubly bounded — `shutdown_all_clients`' own 5s timeout
-/// (`lifecycle.rs`) AND rmcp's internal 5s `SESSION_CLEANUP_TIMEOUT`
-/// (`streamable_http_client.rs`). Removing the outer timeout therefore does NOT
-/// turn this RED; the clause holds under either bound. That is a structural
-/// fact about the transport, not an untested assertion.
 #[tokio::test]
 async fn ac5_a_server_that_never_answers_the_close_stays_inside_the_budget() {
     let server = FakeHttpMcpServer::start(FakeHttpConfig {
@@ -582,15 +602,18 @@ async fn ac5_a_server_that_never_answers_the_close_stays_inside_the_budget() {
         "NFR24: a server that never answers the close must not extend shutdown past 5s; \
          took {elapsed:?}"
     );
-    // ⚑ MEASURED: the state is NOT reset on this path. `shutdown_all_clients`'
-    // 5s ceiling DROPS the in-flight `disconnect()` future, so the
-    // `set_state(NotConnected)` at its tail never runs. Harmless — the process
-    // is exiting — but pinned here so a future reader does not mistake a
-    // guillotined teardown for a graceful one.
-    assert!(
-        matches!(client.state(), McpConnectionState::Connected { .. }),
-        "expected the last observed state to survive the guillotine, got {:?}",
-        client.state()
+    assert_eq!(server.observations().delete_requests, 1);
+    assert_eq!(client.state(), McpConnectionState::NotConnected);
+    assert!(matches!(
+        client
+            .call_tool("add", serde_json::json!({}), CancellationToken::new())
+            .await,
+        Err(McpError::TransportClosed(_))
+    ));
+    assert_eq!(
+        server.observations().delete_requests,
+        1,
+        "local teardown does not retry the unanswered session close"
     );
 }
 
@@ -669,10 +692,12 @@ async fn ac6_unreachable_auth_and_server_error_are_three_distinct_classes() {
         ),
         "401 must derive from rmcp's AuthRequired, got {auth_error:?}"
     );
+    let auth_message = auth_error.to_string();
     assert!(
-        auth_error.to_string().contains("WWW-Authenticate")
-            && auth_error.to_string().contains("Bearer"),
-        "the auth string must carry the challenge the server sent, got {auth_error}"
+        auth_message.contains("WWW-Authenticate")
+            && !auth_message.contains("invalid_token")
+            && !auth_message.contains("realm="),
+        "the auth diagnostic must name the challenge without copying its value: {auth_message}"
     );
     assert!(
         matches!(
@@ -848,78 +873,114 @@ async fn ac6_configured_bearer_token_reaches_the_http_server() {
 // AC7 — session-identity independence, over a real HTTP capture.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// 🔴 The positive control comes FIRST: "identity survived a session-id
-/// rotation" is trivially true if no rotation happened. The fixture proves,
-/// independently of rustain, that it served two DIFFERENT session tokens in this
-/// run — then, and only then, the identity assertion means something.
-///
-/// The rotation is real, not simulated: the server answers a session-attached
-/// POST with `404`, which drives rmcp's own `reinit_on_expired_session` path and
-/// makes it ask for a new session.
+/// A 404 on an attached session must not cause an implicit replay.
+/// The same composed caller can negotiate a new session for a later,
+/// independently authorized invocation without changing node identity.
 #[tokio::test]
 async fn ac7_identity_survives_a_real_session_rotation() {
+    use rustain::adapters::composite_toolset_adapter::CompositeToolsetAdapter;
+    use rustain::adapters::noop::NoOpToolSet;
+    use rustain::domain::ports::ToolSetPort;
+
     let server = FakeHttpMcpServer::start(FakeHttpConfig {
         assign_session: true,
         rotate_after_calls: Some(1),
         ..FakeHttpConfig::healthy()
     })
     .await;
-    let (client, _rx) = adapter(http_spec("remote", &server.url()));
+    let spec = http_spec("remote", &server.url());
+    let (client, _rx) = adapter(spec.clone());
     client.connect().await.expect("http connect");
+    let composite = CompositeToolsetAdapter::new(
+        Arc::new(NoOpToolSet),
+        vec![client.clone()],
+        vec![spec],
+        false,
+        None,
+        None,
+        None,
+    );
 
-    let before = mint_mcp_node_id("remote", "task-42");
-
-    client
-        .call_tool(
-            "echo",
-            serde_json::json!({"text": "one"}),
+    let first = composite
+        .execute(
+            "mcp__remote__echo",
+            serde_json::json!({"text": "task-42"}),
             CancellationToken::new(),
         )
         .await
         .expect("first call succeeds");
-    // This one is answered 404 → rmcp re-initializes and replays it.
-    client
-        .call_tool(
-            "echo",
-            serde_json::json!({"text": "two"}),
+    assert!(!first.is_error);
+    let before = mint_mcp_node_id(
+        "remote",
+        first.content.strip_prefix("echo: ").expect("echo result"),
+    );
+
+    let before_expiry = server.observations();
+    assert_eq!(before_expiry.tool_calls, 1);
+    assert_eq!(before_expiry.initialize_posts, 1);
+    assert_eq!(before_expiry.issued_session_tokens.len(), 1);
+
+    composite
+        .execute(
+            "mcp__remote__echo",
+            serde_json::json!({"text": "expired"}),
             CancellationToken::new(),
         )
         .await
-        .expect("the replayed call succeeds after re-initialization");
+        .expect_err("expired session must fail without replay");
 
+    let expired = server.observations();
+    assert_eq!(
+        expired.tool_calls, 2,
+        "the expired invocation was sent exactly once"
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if composite
+                .available_tools()
+                .iter()
+                .any(|tool| tool.name == "mcp__remote__echo")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("fresh HTTP catalog is restored without another tool call");
+    assert_eq!(
+        server.observations().tool_calls,
+        2,
+        "rediscovery does not replay the call"
+    );
+
+    let after_call = composite
+        .execute(
+            "mcp__remote__echo",
+            serde_json::json!({"text": "task-42"}),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("new caller-authorized invocation succeeds");
+    assert!(!after_call.is_error);
+    assert_eq!(server.observations().tool_calls, 3);
     let observed = server.observations();
-    assert!(
-        observed.issued_session_tokens.len() >= 2,
-        "POSITIVE CONTROL: the fixture must actually have rotated — it issued {:?}",
-        observed.issued_session_tokens
-    );
+    assert_eq!(observed.initialize_posts, 2);
+    assert_eq!(observed.issued_session_tokens.len(), 2);
     assert_ne!(
-        observed.issued_session_tokens[0], observed.issued_session_tokens[1],
-        "the two session tokens must differ, or nothing rotated"
+        observed.issued_session_tokens[0],
+        observed.issued_session_tokens[1]
     );
-    assert!(
-        observed.initialize_posts >= 2,
-        "a re-initialization must have happened: {observed:?}"
+    let after = mint_mcp_node_id(
+        "remote",
+        after_call
+            .content
+            .strip_prefix("echo: ")
+            .expect("echo result"),
     );
+    assert_eq!(before, after, "node identity excludes the rotated session");
 
-    let after = mint_mcp_node_id("remote", "task-42");
-    assert_eq!(
-        before, after,
-        "node identity must be (server, taskId) alone — a rotated session must not move it"
-    );
-
-    // And across two INDEPENDENTLY constructed clients (17.5a's keystone, now
-    // re-run over the HTTP transport).
-    let (second, _rx2) = adapter(http_spec("remote", &server.url()));
-    second.connect().await.expect("second http connect");
-    assert_eq!(
-        mint_mcp_node_id("remote", "task-42"),
-        before,
-        "two independently constructed clients must mint the same node id"
-    );
-
-    second.disconnect().await.expect("disconnect second");
-    client.disconnect().await.expect("disconnect first");
+    client.disconnect().await.expect("disconnect");
 }
 
 /// Mutant ②/FR147: a stateless server that never sends a session header at all
@@ -1020,12 +1081,9 @@ async fn ac8_hybrid_task_reply_cannot_hide_behind_call_tool_content() {
     );
     client.disconnect().await.expect("disconnect");
 }
-/// Positive control: the SAME task-shaped reply over **stdio** is still
-/// accepted, proving the guard is transport-scoped rather than a blanket kill of
-/// the Tasks path. Mutant: drop the `!= Stdio` condition from the
-/// `materialize_task` guard and this turns RED (as do 17.5a's task keystones).
+/// A stdio task without an injected runtime must not claim to be tracked.
 #[tokio::test]
-async fn ac8_positive_control_a_task_shaped_reply_over_stdio_is_not_refused() {
+async fn ac8_stdio_task_without_runtime_is_not_falsely_tracked() {
     let (client, _rx) = adapter(stdio_spec("local"));
     client.connect().await.expect("stdio connect");
 
@@ -1037,20 +1095,15 @@ async fn ac8_positive_control_a_task_shaped_reply_over_stdio_is_not_refused() {
         .await
         .expect("arming the stdio fake for a task reply");
 
-    let result = client
+    let error = client
         .call_tool(
             "echo",
             serde_json::json!({"text": "hi"}),
             CancellationToken::new(),
         )
         .await
-        .expect("stdio task replies must still be accepted");
-    assert!(
-        result.content.contains("created task"),
-        "with no task runtime wired the stdio path degrades to a descriptive text result \
-         (never the D1 refusal); got {:?}",
-        result.content
-    );
+        .expect_err("an untracked task must not become a success result");
+    assert!(matches!(error, McpError::TaskProtocol(_)), "{error:?}");
     client.disconnect().await.expect("disconnect");
 }
 

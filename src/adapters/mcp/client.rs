@@ -1,8 +1,9 @@
 //! MCP client adapter — thin wrapper around `rmcp` for stdio transport.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::MutexGuard; // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: C3-R5-01, synchronous registration, never held across await
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Global counter for MCP tool_use_id generation to avoid timestamp collisions.
@@ -15,10 +16,14 @@ static PLAINTEXT_NOTICE_SERVERS: std::sync::OnceLock<
     tokio::sync::Mutex<std::collections::HashSet<String>>,
 > = std::sync::OnceLock::new();
 
-use rmcp::ServiceExt;
 use rmcp::handler::client::ClientHandler;
-use rmcp::model::{ListToolsResult, Meta, Tool};
-use rmcp::service::{Peer, RoleClient, RunningService};
+use rmcp::model::{
+    CallToolResponse, ClientCapabilities, ClientConfig, Implementation, ListToolsResult,
+    ProtocolVersion, Tool,
+};
+use rmcp::service::{
+    ClientLifecycleMode, Peer, RoleClient, RunningService, serve_client_with_lifecycle_and_ct,
+};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -29,7 +34,7 @@ use super::child_handle::{ChildHandle, ForceStop};
 use super::error::{HttpFailureKind, McpError};
 use super::http;
 use super::task_driver::McpTaskRuntime;
-use super::task_transport::{PeerTaskTransport, TaskGuardTransport};
+use super::task_transport::PeerTaskTransport;
 use super::tasks::{self, CreateTaskReply};
 
 /// 9.9 AC6 — the failure class of the last connect attempt, stored as a plain
@@ -95,46 +100,169 @@ impl FailureClass {
 
 struct McpClientService {
     adapter: std::sync::Weak<McpClientAdapter>,
+    tasks_capable: bool,
+    generation: u64,
+    owner_cancel: CancellationToken,
+}
+/// Cleans up an unpublished connection before its transport is dropped.
+struct AttemptGuard<'a> {
+    client: &'a McpClientAdapter,
+    generation: u64,
+    token: CancellationToken,
 }
 
-impl McpClientService {
-    fn new(adapter: std::sync::Weak<McpClientAdapter>) -> Self {
-        Self { adapter }
+impl Drop for AttemptGuard<'_> {
+    fn drop(&mut self) {
+        let _attempts = self.client.attempts();
+        if self.client.running_generation.load(Ordering::SeqCst) == self.generation {
+            return;
+        }
+        for (generation, handle) in _attempts.iter() {
+            if *generation == self.generation {
+                handle.kill_group();
+            }
+        }
+        self.token.cancel();
+        if self.client.expired.load(Ordering::SeqCst)
+            && !self.client.is_stopping()
+            && self.client.next_generation.load(Ordering::SeqCst) == self.generation
+            && matches!(self.client.state(), McpConnectionState::Connecting { .. })
+        {
+            self.client.set_state(McpConnectionState::NotConnected);
+        }
     }
 }
 
-/// The MCP protocol revision rustain offers in `initialize`, read from the same
-/// handler the handshake sends (`serve_with_ct` uses `ClientHandler::get_info`), so
-/// the `--version` block cannot drift from the wire. A server may settle on an older
-/// revision.
+struct ShutdownGuard<'a> {
+    client: &'a McpClientAdapter,
+    complete: bool,
+}
+
+impl Drop for ShutdownGuard<'_> {
+    fn drop(&mut self) {
+        if !self.complete {
+            self.client.signal_shutdown();
+        }
+        let _attempts = self.client.attempts();
+        self.client
+            .active_disconnects
+            .fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Drop the guard before dropping an in-flight SDK future and its transport.
+struct GuardedAttempt<'a, F> {
+    _guard: AttemptGuard<'a>,
+    future: std::pin::Pin<Box<F>>,
+}
+
+impl<F: Future> Future for GuardedAttempt<'_, F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        self.future.as_mut().poll(cx)
+    }
+}
+
+impl McpClientService {
+    fn new(
+        adapter: std::sync::Weak<McpClientAdapter>,
+        tasks_capable: bool,
+        generation: u64,
+        owner_cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            adapter,
+            tasks_capable,
+            generation,
+            owner_cancel,
+        }
+    }
+}
+
+/// Preferred protocol revision used by discovery and the version display.
 pub fn offered_protocol_version() -> String {
-    ClientHandler::get_info(&McpClientService::new(std::sync::Weak::new()))
-        .protocol_version
-        .to_string()
+    ProtocolVersion::LATEST.to_string()
+}
+
+fn lifecycle() -> ClientLifecycleMode {
+    ClientLifecycleMode::Auto {
+        preferred_versions: vec![ProtocolVersion::LATEST],
+        legacy_version: Some(ProtocolVersion::LATEST_WITH_INITIALIZE),
+    }
+}
+
+fn is_expired_http_session(error: &rmcp::service::ServiceError) -> bool {
+    matches!(error, rmcp::service::ServiceError::TransportSend(error)
+        if matches!(error.error.downcast_ref::<rmcp::transport::streamable_http_client::StreamableHttpError<reqwest13::Error>>(),
+            Some(rmcp::transport::streamable_http_client::StreamableHttpError::SessionExpired)))
+}
+
+fn safe_init_error(error: rmcp::service::ClientInitializeError) -> McpError {
+    use rmcp::service::ClientInitializeError as E;
+    match error {
+        E::Cancelled => McpError::Cancelled,
+        E::LegacyFallbackFailed { fallback, .. } => safe_init_error(*fallback),
+        E::JsonRpcError(error) => {
+            McpError::HandshakeFailed(format!("peer JSON-RPC error code {}", error.code.0))
+        }
+        E::TransportError { .. } | E::ConnectionClosed(_) => {
+            McpError::HandshakeFailed("transport failure during startup".into())
+        }
+        _ => McpError::HandshakeFailed("invalid or incompatible startup response".into()),
+    }
+}
+
+fn safe_service_detail(error: &rmcp::service::ServiceError) -> String {
+    use rmcp::service::ServiceError as E;
+    match error {
+        E::McpError(error) => format!("peer JSON-RPC error code {}", error.code.0),
+        E::TransportSend(_) | E::TransportClosed => "transport closed".into(),
+        E::Cancelled { .. } => "request cancelled".into(),
+        E::Timeout { .. } => "request timed out".into(),
+        E::SubscriptionLagged { .. } => "subscription lagged".into(),
+        _ => "invalid or unsupported peer response".into(),
+    }
+}
+
+fn safe_service_error(error: rmcp::service::ServiceError, listing: bool) -> McpError {
+    use rmcp::service::ServiceError as E;
+    match error {
+        E::Cancelled { .. } => McpError::Cancelled,
+        E::TransportClosed | E::TransportSend(_) => {
+            McpError::TransportClosed("transport closed".into())
+        }
+        other if listing => McpError::ToolsListFailed(safe_service_detail(&other)),
+        other => McpError::CallToolFailed(safe_service_detail(&other)),
+    }
 }
 
 impl ClientHandler for McpClientService {
+    fn get_info(&self) -> ClientConfig {
+        let mut capabilities = ClientCapabilities::default();
+        if self.tasks_capable {
+            capabilities.extensions = Some(std::collections::BTreeMap::from([(
+                rmcp::model::TASKS_EXTENSION_ID.to_owned(),
+                serde_json::Map::new(),
+            )]));
+        }
+        ClientConfig::new(
+            capabilities,
+            Implementation::new("rustain", env!("CARGO_PKG_VERSION")),
+        )
+        .with_protocol_version(ProtocolVersion::LATEST)
+    }
+
     fn on_tool_list_changed(
         &self,
         _context: rmcp::service::NotificationContext<rmcp::service::RoleClient>,
     ) -> impl std::future::Future<Output = ()> + std::marker::Send + '_ {
         async {
             if let Some(adapter) = self.adapter.upgrade() {
-                // Debounce: skip if refresh ran within last 100ms
-                let last_refresh = adapter.last_refresh_ms.load(Ordering::SeqCst);
-                let now = now_unix();
-                if now.saturating_sub(last_refresh) < 100 {
-                    tracing::debug!(server = %adapter.server_id(), "list_changed debounced");
-                    return;
-                }
-                adapter.last_refresh_ms.store(now, Ordering::SeqCst);
-                if let Err(e) = adapter.refresh_cached_tools().await {
-                    tracing::warn!(
-                        server = %adapter.server_id(),
-                        error = %e,
-                        "Failed to refresh cached tools on list_changed notification"
-                    );
-                }
+                adapter.handle_tool_list_changed(self.generation).await;
             }
         }
     }
@@ -165,16 +293,21 @@ pub struct McpClientAdapter {
     pub(crate) spec: McpServerSpec,
     state: std::sync::RwLock<McpConnectionState>, // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: PERMANENT per ADR-09-01 — quick clone reads for status panel, never held across .await
     cached_tools: std::sync::RwLock<Option<Vec<Tool>>>, // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: PERMANENT per ADR-09-01 — quick clone reads for tool list, never held across .await
+    quarantined_tools: std::sync::RwLock<std::collections::HashSet<String>>, // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: synchronous catalog access, never held across await
     running: tokio::sync::Mutex<Option<RunningService<RoleClient, McpClientService>>>,
     reconnect_attempts: AtomicU32,
     cancel_token: std::sync::RwLock<CancellationToken>, // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: PERMANENT per ADR-09-01 — quick clone for cancel token, never held across .await
     event_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::domain::events::AppEvent>>,
     self_weak: std::sync::RwLock<Option<std::sync::Weak<McpClientAdapter>>>,
-    last_refresh_ms: std::sync::atomic::AtomicU64,
-    /// 17.5a: the task runtime (domain seams + clock), injected once at the
-    /// composition root after the node tree/journal exist. Until set, a
-    /// `resultType: "task"` reply degrades to a text result (no node) —
-    /// observable, never a panic.
+    connect_lock: tokio::sync::Mutex<()>,
+    disconnect_lock: tokio::sync::Mutex<()>,
+    refresh_lock: tokio::sync::Mutex<()>,
+    expired: AtomicBool,
+    expired_generation: AtomicU64,
+    stopping: AtomicBool,
+    active_disconnects: AtomicU32,
+    /// Injected at composition; only connections created with a runtime
+    /// advertise tasks, and unsolicited unnegotiated tasks are refused.
     task_runtime: std::sync::OnceLock<Arc<McpTaskRuntime>>,
     /// 9.9 AC6: the class of the most recent connect failure, so
     /// `health_summary()` can pair the state's metric with a class-specific
@@ -218,12 +351,19 @@ impl McpClientAdapter {
             spec,
             state: std::sync::RwLock::new(McpConnectionState::NotConnected), // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: PERMANENT per ADR-09-01
             cached_tools: std::sync::RwLock::new(None), // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: PERMANENT per ADR-09-01
+            quarantined_tools: std::sync::RwLock::new(std::collections::HashSet::new()),
             running: tokio::sync::Mutex::new(None),
             reconnect_attempts: AtomicU32::new(0),
             cancel_token: std::sync::RwLock::new(CancellationToken::new()), // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: PERMANENT per ADR-09-01
             event_tx,
             self_weak: std::sync::RwLock::new(None),
-            last_refresh_ms: std::sync::atomic::AtomicU64::new(0),
+            connect_lock: tokio::sync::Mutex::new(()),
+            disconnect_lock: tokio::sync::Mutex::new(()),
+            refresh_lock: tokio::sync::Mutex::new(()),
+            expired: AtomicBool::new(false),
+            expired_generation: AtomicU64::new(0),
+            stopping: AtomicBool::new(false),
+            active_disconnects: AtomicU32::new(0),
             task_runtime: std::sync::OnceLock::new(),
             last_failure_class: AtomicU8::new(FailureClass::Generic as u8),
             child_attempts: std::sync::Mutex::new(Vec::new()), // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: C3-R5-01
@@ -286,17 +426,6 @@ impl McpClientAdapter {
                 tracing::warn!(server = %self.spec.id, pid = handle.pid(), "MCP child not confirmed gone after disconnect; kept for shutdown");
             }
         }
-    }
-
-    /// Register one spawn attempt's child. SYNCHRONOUS on purpose (C3-R5-01): the
-    /// caller holds the freshly spawned child with no `.await` between spawn and
-    /// this publication, so an abort can never drop an untracked child. Older
-    /// attempts whose leader already exited are pruned; older LIVE attempts are
-    /// left tracked (settled at disconnect or shutdown), never awaited here.
-    fn register_child(&self, generation: u64, handle: ChildHandle) {
-        let mut attempts = self.attempts();
-        attempts.retain(|(_, existing)| !existing.has_exited());
-        attempts.push((generation, Arc::new(handle)));
     }
 
     /// Story C-3 (AD-11, C3-R3-01/02) — force-stop EVERY live spawn attempt of
@@ -363,12 +492,54 @@ impl McpClientAdapter {
         &self.spec.id
     }
 
+    pub(crate) fn reconnectable_after_expiry(&self) -> bool {
+        self.expired.load(Ordering::SeqCst)
+    }
+
     pub fn state(&self) -> McpConnectionState {
         self.state.read().unwrap().clone()
     }
 
     pub fn cached_tools(&self) -> Option<Vec<Tool>> {
         self.cached_tools.read().unwrap().clone()
+    }
+
+    /// Never silently reuse a read-only authorization for a changed HTTP tool.
+    /// Removed names are also quarantined so stale invocations cannot revive.
+    fn filter_catalog(&self, mut tools: Vec<Tool>, preserve: bool) -> Vec<Tool> {
+        tools.retain(|tool| {
+            crate::adapters::mcp::tool_projection::is_representable_mcp_tool_name(
+                self.server_id(),
+                &tool.name,
+            )
+        });
+        if self.http_local.is_none() {
+            return tools;
+        }
+        let mut blocked = self.quarantined_tools.write().unwrap();
+        if preserve {
+            if let Some(previous) = self.cached_tools.read().unwrap().as_ref() {
+                for old in previous {
+                    let current = tools.iter().find(|tool| tool.name == old.name);
+                    let was_read_only = old
+                        .annotations
+                        .as_ref()
+                        .and_then(|a| a.read_only_hint)
+                        .unwrap_or(false);
+                    let is_read_only = current
+                        .and_then(|tool| tool.annotations.as_ref())
+                        .and_then(|a| a.read_only_hint)
+                        .unwrap_or(false);
+                    if current.is_none() || (was_read_only && !is_read_only) {
+                        blocked.insert(old.name.to_string());
+                    }
+                }
+            }
+        } else {
+            blocked.clear();
+        }
+        tools.retain(|tool| !blocked.contains(tool.name.as_ref()));
+        tools
     }
 
     /// Number of cached tools (0 if not yet connected).
@@ -458,7 +629,7 @@ impl McpClientAdapter {
     /// the `call_tool` decode arm (where a task-shaped reply lands over HTTP,
     /// measured at T0.3(2)) and `materialize_task` (the last line before
     /// `runtime.start_task` mints a durable node). One message, two call sites.
-    fn refuse_task_off_stdio(&self, task_id: Option<&str>) -> McpError {
+    fn refuse_task_off_stdio(&self) -> McpError {
         let transport = match self.spec.transport {
             McpTransport::Stdio => "stdio",
             McpTransport::Http => "http",
@@ -471,7 +642,6 @@ impl McpClientAdapter {
         );
         tracing::warn!(
             server = %self.spec.id,
-            task_id = task_id.unwrap_or("<undecoded>"),
             "{reason}"
         );
         McpError::Unsupported(reason)
@@ -499,6 +669,11 @@ impl McpClientAdapter {
     }
 
     pub async fn connect(&self) -> Result<(), McpError> {
+        let _connect_guard = self.connect_lock.lock().await;
+        self.connect_locked().await
+    }
+
+    async fn connect_locked(&self) -> Result<(), McpError> {
         // P-6: Guard against concurrent invocations
         {
             let current = self.state.read().unwrap();
@@ -517,15 +692,31 @@ impl McpClientAdapter {
         // materializes mid-teardown is refused admission (`start_task` checks
         // `owner_cancel.is_cancelled()`).
         {
+            let _attempts = self.attempts();
+            if self.is_stopping() {
+                return Err(McpError::Cancelled);
+            }
             let mut ct = self.cancel_token.write().unwrap();
-            *ct = CancellationToken::new();
+            if ct.is_cancelled() {
+                *ct = CancellationToken::new();
+            }
         }
 
+        // The supervisor owns the parent across retries. An unpublished attempt
+        // may cancel only its child, while shutdown cancels the parent and all
+        // generations derived from it.
+        let ct = self.cancel_token().child_token();
+        let attempt_generation = self.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let started = now_unix();
         self.set_state(McpConnectionState::Connecting {
             attempt: 1,
             started_at_ms: started,
         });
+        let _attempt_guard = AttemptGuard {
+            client: self,
+            generation: attempt_generation,
+            token: ct.clone(),
+        };
 
         // 9.9 AC2 (A17): the fail-closed gate for a per-entry config fault.
         // The parsers deliberately KEEP a malformed entry so its healthy
@@ -548,17 +739,9 @@ impl McpClientAdapter {
             return Err(McpError::Unsupported(reason.to_string()));
         }
 
-        // Transport-specific preparation. Both arms feed the SAME
-        // `serve_with_ct` below and yield the SAME
-        // `RunningService<RoleClient, McpClientService>` — rmcp's
-        // `RunningService<R, S>` carries no transport type parameter, so
-        // `self.running` needs no change. ⛔ `Box<dyn Transport>` is not an
-        // option: rmcp's `Transport` returns `impl Future` in return position.
-        //
-        // The stdio child is spawned HERE, outside the handshake timeout,
-        // exactly where Story 9.1 put it — moving it inside would change the
-        // attempt accounting the lifecycle conformance suite pins.
-        let mut attempt_generation = 0u64;
+        // Spawn once, before the handshake timeout; Auto uses the same transport
+        // for discovery and any legacy fallback.
+        // Each connection, including HTTP, has an independent generation.
         let stdio_transport = match self.spec.transport {
             McpTransport::Stdio => {
                 // P-14, and 9.9 A2: command validation is STDIO-SPECIFIC. An
@@ -604,37 +787,45 @@ impl McpClientAdapter {
                     return Err(McpError::SpawnFailed(reason));
                 }
 
-                // 17.5a (ADR-17-5-01 D1 amendment): the byte-level transport shim.
-                // rmcp's untagged `ServerResult` decode would silently parse
-                // task-shaped replies into its SUPERSEDED `GetTaskResult` shape,
-                // dropping the inlined result/error/inputRequests. The shim wraps
-                // task-shaped payloads so they arrive as `CustomResult` and decode
-                // through our own serde types. Non-task traffic is byte-identical.
-                let spawned = TaskGuardTransport::spawn(&mut cmd).map_err(|e| {
-                    // Q-6 AC1: the expanded command may carry the value of a
-                    // dedicated server-scoped variable; report the server and
-                    // the OS error kind only.
-                    let reason = format!(
-                        "failed to spawn the command of MCP server '{}': {e}",
-                        self.spec.id
-                    );
-                    self.record_failure_class(FailureClass::Generic);
-                    self.handle_connection_failure(&reason);
-                    McpError::SpawnFailed(reason)
-                })?;
+                // Serialize spawn/registration with disconnect's cancellation and
+                // group signalling; a stopped attempt must not spawn afterwards.
+                let mut attempts = self.attempts();
+                if ct.is_cancelled() || self.is_stopping() {
+                    return Err(McpError::Cancelled);
+                }
+                let spawned =
+                    super::task_transport::StrictStdioTransport::new(cmd).map_err(|e| {
+                        // Q-6 AC1: the expanded command may carry the value of a
+                        // dedicated server-scoped variable; report the server and
+                        // the OS error kind only.
+                        let reason = format!(
+                            "failed to spawn the command of MCP server '{}': {:?}",
+                            self.spec.id,
+                            e.kind()
+                        );
+                        self.record_failure_class(FailureClass::Generic);
+                        self.handle_connection_failure(&reason);
+                        McpError::SpawnFailed(reason)
+                    })?;
                 // C3-R2-01/02, C3-R5-01: take a pidfd handle on the child while it
                 // is still unreaped and register it under a fresh attempt generation
                 // with NO `.await` between the spawn and the publication, so shutdown
                 // can force-stop every live attempt even when the future that owns
                 // its transport is dropped or aborted at any later await.
-                attempt_generation = self.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
-                if let Some(pid) = spawned.child_id() {
-                    self.register_child(attempt_generation, ChildHandle::open(pid));
+                if let Some(pid) = spawned.id() {
+                    attempts.retain(|(_, existing)| !existing.has_exited());
+                    attempts.push((attempt_generation, Arc::new(ChildHandle::open(pid))));
                 }
+                drop(attempts);
                 Some(spawned)
             }
             McpTransport::Http => None,
             McpTransport::Sse => unreachable!("SSE is refused above"),
+        };
+        let _transport_guard = AttemptGuard {
+            client: self,
+            generation: attempt_generation,
+            token: ct.clone(),
         };
 
         // ⚑ THE loopback answer was computed ONCE at adapter construction (A7).
@@ -664,87 +855,123 @@ impl McpClientAdapter {
         };
         let http_local = http_prepared.as_ref().map(|(local, _)| *local);
 
-        let ct = self.cancel_token();
+        if ct.is_cancelled() {
+            return Err(McpError::Cancelled);
+        }
 
-        let result = tokio::time::timeout(Duration::from_secs(10), async {
-            let service =
-                McpClientService::new(self.self_weak.read().unwrap().clone().unwrap_or_default());
-            let running = match self.spec.transport {
-                McpTransport::Stdio => service
-                    .serve_with_ct(stdio_transport.expect("stdio transport prepared above"), ct)
-                    .await
-                    .map_err(|e| McpError::HandshakeFailed(format!("initialize failed: {e:?}")))?,
-                McpTransport::Http => {
-                    // Guaranteed by `validate_transport_fields` above; answered
-                    // rather than unwrapped so a future caller that skips the
-                    // gate degrades instead of panicking.
-                    let Some((local, config)) = http_prepared else {
-                        return Err(McpError::InvalidConfig(format!(
-                            "MCP server '{}': transport = \"http\" requires a `url`",
-                            self.spec.id
-                        )));
-                    };
-                    service
-                        .serve_with_ct(http::build_transport(config), ct)
-                        .await
-                        .map_err(|e| {
-                            let error = http::classify_init_error(e, local);
-                            self.record_failure_class(FailureClass::from_error(&error));
-                            error
-                        })?
-                }
-                McpTransport::Sse => unreachable!("SSE is refused above"),
-            };
-
-            let tools = match running.list_tools(None).await {
-                Ok(ListToolsResult { tools, .. }) => tools,
-                Err(e) if self.spec.transport == McpTransport::Http => {
-                    let error = http::classify_service_error(
-                        e,
-                        http_local.expect("HTTP loopback verdict prepared above"),
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            GuardedAttempt {
+                _guard: AttemptGuard {
+                    client: self,
+                    generation: attempt_generation,
+                    token: ct.clone(),
+                },
+                future: Box::pin(async {
+                    let service = McpClientService::new(
+                        self.self_weak.read().unwrap().clone().unwrap_or_default(),
+                        self.spec.transport == McpTransport::Stdio
+                            && self.task_runtime.get().is_some(),
+                        attempt_generation,
+                        ct.clone(),
                     );
-                    self.record_failure_class(FailureClass::from_error(&error));
-                    return Err(error);
-                }
-                Err(e) => {
-                    let now = now_unix();
-                    let reason = format!("tools/list failed: {e:?}");
-                    // P-7: Set Degraded state and store running service
-                    self.set_state(McpConnectionState::Degraded {
-                        since_ms: now,
-                        reason: reason.clone(),
-                    });
-                    {
-                        let mut running_guard = self.running.lock().await;
-                        *running_guard = Some(running);
-                        self.running_generation
-                            .store(attempt_generation, Ordering::SeqCst);
+                    let running = match self.spec.transport {
+                        McpTransport::Stdio => serve_client_with_lifecycle_and_ct(
+                            service,
+                            stdio_transport.expect("stdio transport prepared above"),
+                            lifecycle(),
+                            ct.clone(),
+                        )
+                        .await
+                        .map_err(safe_init_error)?,
+                        McpTransport::Http => {
+                            // Guaranteed by `validate_transport_fields` above; answered
+                            // rather than unwrapped so a future caller that skips the
+                            // gate degrades instead of panicking.
+                            let Some((local, config)) = http_prepared else {
+                                return Err(McpError::InvalidConfig(format!(
+                                    "MCP server '{}': transport = \"http\" requires a `url`",
+                                    self.spec.id
+                                )));
+                            };
+                            serve_client_with_lifecycle_and_ct(
+                                service,
+                                http::build_transport(config)?,
+                                lifecycle(),
+                                ct.clone(),
+                            )
+                            .await
+                            .map_err(|e| {
+                                let error = http::classify_init_error(e, local);
+                                self.record_failure_class(FailureClass::from_error(&error));
+                                error
+                            })?
+                        }
+                        McpTransport::Sse => unreachable!("SSE is refused above"),
+                    };
+
+                    self.start_list_change_subscription(
+                        running.peer().clone(),
+                        attempt_generation,
+                        ct.clone(),
+                    )
+                    .await;
+                    let tools = match running.list_tools(None).await {
+                        Ok(ListToolsResult { tools, .. }) => tools,
+                        Err(e) if self.spec.transport == McpTransport::Http => {
+                            let error = http::classify_service_error(
+                                e,
+                                http_local.expect("HTTP loopback verdict prepared above"),
+                            );
+                            self.record_failure_class(FailureClass::from_error(&error));
+                            return Err(error);
+                        }
+                        Err(e) => {
+                            if ct.is_cancelled()
+                                || matches!(e, rmcp::service::ServiceError::Cancelled { .. })
+                            {
+                                return Err(McpError::Cancelled);
+                            }
+                            let now = now_unix();
+                            let reason = safe_service_detail(&e);
+                            // P-7: Set Degraded state and store running service
+                            self.set_state(McpConnectionState::Degraded {
+                                since_ms: now,
+                                reason: reason.clone(),
+                            });
+                            {
+                                let mut running_guard = self.running.lock().await;
+                                if ct.is_cancelled() {
+                                    return Err(McpError::Cancelled);
+                                }
+                                *running_guard = Some(running);
+                                self.running_generation
+                                    .store(attempt_generation, Ordering::SeqCst);
+                            }
+                            return Err(McpError::ToolsListFailed(reason));
+                        }
+                    };
+
+                    let mut running_guard = self.running.lock().await;
+                    if ct.is_cancelled() {
+                        return Err(McpError::Cancelled);
                     }
-                    return Err(McpError::ToolsListFailed(reason));
-                }
-            };
+                    let tools = self.filter_catalog(tools, self.expired.load(Ordering::SeqCst));
+                    let tool_count = tools.len();
+                    *self.cached_tools.write().unwrap() = Some(tools);
+                    *running_guard = Some(running);
+                    self.running_generation
+                        .store(attempt_generation, Ordering::SeqCst);
+                    self.expired.store(false, Ordering::SeqCst);
+                    self.set_state(McpConnectionState::Connected {
+                        connected_at_ms: now_unix(),
+                        tool_count,
+                    });
 
-            let tool_count = tools.len();
-            {
-                let mut cache = self.cached_tools.write().unwrap();
-                *cache = Some(tools);
-            }
-
-            let now = now_unix();
-            self.set_state(McpConnectionState::Connected {
-                connected_at_ms: now,
-                tool_count,
-            });
-
-            {
-                let mut running_guard = self.running.lock().await;
-                *running_guard = Some(running);
-                self.running_generation
-                    .store(attempt_generation, Ordering::SeqCst);
-            }
-
-            Ok(())
-        })
+                    Ok(())
+                }),
+            },
+        )
         .await;
 
         match result {
@@ -756,6 +983,7 @@ impl McpClientAdapter {
             Ok(Err(McpError::ToolsListFailed(_))) => {
                 Err(McpError::ToolsListFailed("server in degraded state".into()))
             }
+            Ok(Err(McpError::Cancelled)) => Err(McpError::Cancelled),
             Ok(Err(e)) => {
                 self.handle_connection_failure(&e.to_string());
                 Err(e)
@@ -793,57 +1021,91 @@ impl McpClientAdapter {
         });
     }
 
-    pub async fn disconnect(&self) -> Result<(), McpError> {
-        // 17.5a (D1/AC5): terminalize in-flight task nodes through their
-        // ack-gated cooperative cancel FIRST — `kill_all_tasks` fires each
-        // driver's node cancel and the driver issues a real `tasks/cancel` over
-        // the STILL-LIVE peer, terminalizing on the ack. `tearing_down` (set
-        // inside `kill_all_tasks`) closes the admission window meanwhile.
-        if let Some(runtime) = self.task_runtime.get() {
-            runtime.kill_all_tasks().await;
-        }
+    fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst) || self.active_disconnects.load(Ordering::SeqCst) != 0
+    }
 
-        // Only now cancel the owner token (tears the peer down) and leave it
-        // cancelled through teardown so a late admission is refused;
-        // `connect()` mints a fresh token for the next session.
-        {
-            let ct = self.cancel_token.read().unwrap();
-            ct.cancel();
+    fn begin_disconnect(&self) -> ShutdownGuard<'_> {
+        let _attempts = self.attempts();
+        self.active_disconnects.fetch_add(1, Ordering::SeqCst);
+        self.expired.store(false, Ordering::SeqCst);
+        ShutdownGuard {
+            client: self,
+            complete: false,
         }
+    }
+
+    /// Fence new spawn attempts without closing the live peer.
+    pub(crate) fn begin_shutdown(&self) {
+        let _attempts = self.attempts();
+        self.stopping.store(true, Ordering::SeqCst);
+        self.expired.store(false, Ordering::SeqCst);
+    }
+
+    /// Signal live groups before cancellation can release their leaders.
+    pub(crate) fn signal_shutdown(&self) {
+        let attempts = self.attempts();
+        self.stopping.store(true, Ordering::SeqCst);
+        self.expired.store(false, Ordering::SeqCst);
+        self.signal_attempts_locked(&attempts);
+    }
+
+    fn signal_attempts_locked(&self, attempts: &[(u64, Arc<ChildHandle>)]) {
+        for (_, handle) in attempts.iter() {
+            handle.kill_group();
+        }
+        self.cancel_token().cancel();
+    }
+
+    fn signal_attempts(&self) {
+        let attempts = self.attempts();
+        self.signal_attempts_locked(&attempts);
+    }
+
+    pub async fn disconnect(&self) -> Result<(), McpError> {
+        let mut shutdown_guard = self.begin_disconnect();
+        let _disconnect_guard = self.disconnect_lock.lock().await;
+        // Let task drivers send their cooperative cancels while the peer lives.
+        // A slow driver continues its own cleanup after this bounded grace period.
+        if let Some(runtime) = self.task_runtime.get() {
+            let runtime = Arc::clone(runtime);
+            let mut cleanup = tokio::spawn(async move { runtime.kill_all_tasks().await });
+            if tokio::time::timeout(Duration::from_secs(2), &mut cleanup)
+                .await
+                .is_err()
+            {
+                tracing::warn!(server = %self.spec.id, "MCP task cancellation exceeded its grace period");
+            }
+        }
+        self.signal_attempts();
+        let _connect_guard = self.connect_lock.lock().await;
 
         {
             let mut running_guard = self.running.lock().await;
             if let Some(mut running) = running_guard.take() {
-                // Story 23.1 (AC9): stop the server's process group while its
-                // leader is alive and holds the group id; after the close the
-                // leader is gone and its wrapper descendants could no longer be
-                // reached safely.
-                let generation = self.running_generation.load(Ordering::SeqCst);
-                let leader = self
-                    .attempts()
-                    .iter()
-                    .find(|(existing, _)| *existing == generation)
-                    .map(|(_, handle)| Arc::clone(handle));
-                if let Some(leader) = leader {
-                    leader.kill_group();
-                }
-                let _ = running.close().await;
-                // The transport's close waited for (and if need be killed) THIS
-                // service's direct child; stdin close delivers no EOF
-                // (DF-C-3-MCP-STDIN-SHUTDOWN-NO-EOF). Confirm the child is gone
-                // through its pidfd and forget the attempt only then. Descendants
-                // that left the group (`setsid`) are not stopped
-                // (DF-23-1-MCP-SETSID-ESCAPEES-NOT-STOPPED).
+                let closed = self.running_generation.swap(0, Ordering::SeqCst);
+                let _ = tokio::time::timeout(Duration::from_secs(1), running.close()).await;
+                // Confirm the direct child through its pidfd. Descendants that
+                // left the group (`setsid`) are not stopped.
                 // A newer attempt's child (a retry spawned after this service was
                 // stored) stays registered (C3-R2-02).
-                let closed = self.running_generation.swap(0, Ordering::SeqCst);
                 if closed != 0 {
                     self.settle_generation(closed, Duration::from_secs(1)).await;
                 }
             }
         }
+        match self.force_stop_children(Duration::from_secs(1)).await {
+            ChildReap::Stuck => {
+                tracing::error!(server = %self.spec.id, "MCP child did not exit within the shutdown bound")
+            }
+            ChildReap::Unstopped => {
+                tracing::error!(server = %self.spec.id, "MCP child could not be stopped and remains tracked")
+            }
+            ChildReap::Gone | ChildReap::Killed => {}
+        }
 
         self.set_state(McpConnectionState::NotConnected);
+        shutdown_guard.complete = true;
         Ok(())
     }
 
@@ -879,11 +1141,49 @@ impl McpClientAdapter {
         arguments: serde_json::Value,
         cancel: CancellationToken,
     ) -> Result<crate::domain::models::ToolResult, McpError> {
+        if cancel.is_cancelled() {
+            return Err(McpError::Cancelled);
+        }
+        if !crate::adapters::mcp::tool_projection::is_representable_mcp_tool_name(
+            self.server_id(),
+            tool_name,
+        ) {
+            return Err(McpError::CallToolFailed(
+                "tool cannot be represented in the MCP catalog".into(),
+            ));
+        }
+        if self.expired.load(Ordering::SeqCst) {
+            let _connect_guard = tokio::select! {
+                guard = self.connect_lock.lock() => guard,
+                _ = cancel.cancelled() => return Err(McpError::Cancelled),
+            };
+            if self.expired.load(Ordering::SeqCst) {
+                let result = tokio::select! {
+                    result = self.connect_locked() => result,
+                    _ = cancel.cancelled() => Err(McpError::Cancelled),
+                };
+                result?;
+            }
+        }
         let running_guard = self.running.lock().await;
         let running = running_guard
             .as_ref()
             .ok_or(McpError::TransportClosed("not connected".into()))?;
         let peer = running.peer().clone();
+        let tasks_advertised = running.service().tasks_capable;
+        let owner_cancel = running.service().owner_cancel.clone();
+        if self.http_local.is_some()
+            && !self
+                .cached_tools
+                .read()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|tools| tools.iter().any(|tool| tool.name == tool_name))
+        {
+            return Err(McpError::CallToolFailed(
+                "tool is not in the current MCP catalog".into(),
+            ));
+        }
         drop(running_guard);
 
         let params = if let Some(args) = arguments.as_object().cloned() {
@@ -893,79 +1193,41 @@ impl McpClientAdapter {
                 "arguments must be a JSON object".into(),
             ));
         };
-        // 17.5a (R-13): Tasks are a stdio-only extension. Advertising the
-        // capability over HTTP invites a conforming server to return a task
-        // that this client must then reject at the D1 boundary.
-        let mut params = params;
-        if self.spec.transport == McpTransport::Stdio {
-            params.meta = Some(Meta(
-                tasks::tasks_extension_meta()
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default(),
-            ));
-        }
-
-        let request = rmcp::model::CallToolRequest::new(params);
-
-        let timeout = std::time::Duration::from_secs(60);
-        let call_fut = peer.send_request(rmcp::model::ClientRequest::CallToolRequest(request));
-
         let result = tokio::select! {
-            r = tokio::time::timeout(timeout, call_fut) => match r {
-                Ok(Ok(rmcp::model::ServerResult::CallToolResult(res))) => res,
-                Ok(Ok(rmcp::model::ServerResult::CustomResult(value))) => {
-                    // Both the stdio shim and the guarded HTTP client preserve a
-                    // raw task reply under the same wrapper before rmcp's
-                    // untagged union can discard fields.
-                    let wrapped = tasks::unwrap_task_result(&value.0);
-                    if wrapped.is_some() && self.spec.transport != McpTransport::Stdio {
-                        return Err(self.refuse_task_off_stdio(None));
+            r = tokio::time::timeout(Duration::from_secs(60), peer.call_tool_once(params)) => match r {
+                Ok(Ok(CallToolResponse::Complete(result))) => result,
+                Ok(Ok(CallToolResponse::Task(result))) => {
+                    if self.spec.transport != McpTransport::Stdio {
+                        return Err(self.refuse_task_off_stdio());
                     }
-                    let raw = wrapped.unwrap_or(value.0);
-                    let reply: CreateTaskReply = serde_json::from_value(raw).map_err(|e| {
-                        McpError::TaskProtocol(format!("task creation reply decode: {e}"))
-                    })?;
-                    if !reply.is_task() {
+                    if !tasks_advertised
+                        || !peer.peer_info().is_some_and(|info| info.capabilities.supports_tasks())
+                    {
                         return Err(McpError::TaskProtocol(
-                            "custom result without resultType:task on tools/call".into(),
+                            "server returned a task without mutual task support".into(),
                         ));
                     }
-                    return self.materialize_task(peer, reply).await;
+                    return self.materialize_task(peer, owner_cancel, CreateTaskReply {
+                        result_type: "task".into(),
+                        task: tasks::from_sdk_task(result.task),
+                    }).await;
                 }
-                // 🔴 9.9 AC8 (D1, ruling A5) — MEASURED at T0.3(2): over HTTP,
-                // `guard_response` (the byte-level stdio shim) never runs, so a
-                // task-shaped reply meets rmcp's UNTAGGED `ServerResult` union
-                // raw and decodes into one of its SUPERSEDED task variants,
-                // dropping `resultType`, `result`, `error` and `inputRequests`.
-                // Before this arm existed the operator got
-                // `CallToolFailed("unexpected server result type")`: opaque, and
-                // one field-order change away from becoming a SILENT mis-decode
-                // into `CallToolResult`. Fail closed, and name the boundary.
-                //
-                // ⚑ Detected by SHAPE, through the same `is_task_shaped_result`
-                // predicate `guard_response` uses, rather than by matching the
-                // superseded variants: those symbols are banned from this
-                // directory by 17.5a's R-1 guard, and shape detection is the
-                // stronger test anyway — it holds whichever variant rmcp's
-                // untagged union happens to pick.
-                Ok(Ok(other)) => {
-                    let is_task_shaped = serde_json::to_value(&other)
-                        .is_ok_and(|value| tasks::is_task_shaped_result(&value));
-                    if is_task_shaped {
-                        return Err(self.refuse_task_off_stdio(None));
-                    }
+                Ok(Ok(CallToolResponse::InputRequired(_))) => {
                     return Err(McpError::CallToolFailed(
-                        "unexpected server result type".into()
+                        "tool requires unsupported client input".into(),
                     ));
                 }
+                Ok(Ok(_)) => return Err(McpError::CallToolFailed("unsupported tool response".into())),
                 Ok(Err(e)) => {
-                    // P-25: Distinguish transport-closed from other errors
-                    let err_str = format!("{e}");
-                    if err_str.contains("transport") || err_str.contains("closed") {
-                        return Err(McpError::TransportClosed(err_str));
+                    if let Some(local) = self.http_local {
+                        let expired = is_expired_http_session(&e);
+                        let error = http::classify_service_error(e, local);
+                        if expired {
+                            self.expire_http_connection(&peer).await;
+                        }
+                        return Err(error);
                     }
-                    return Err(McpError::CallToolFailed(err_str));
+                    return Err(safe_service_error(e, false));
                 }
                 Err(_) => return Err(McpError::Timeout(60)),
             },
@@ -980,67 +1242,28 @@ impl McpClientAdapter {
         ))
     }
 
-    /// 17.5a (AC1): a `tools/call` reply with `resultType: "task"` becomes a
-    /// first-class durable node. With the runtime injected (production), the
-    /// node is materialized and its driver spawned; without it (doctor /
-    /// offline probes), degrade to a descriptive text result — observable,
-    /// never a panic, and the non-task path is untouched.
+    /// Materialize a mutually supported stdio task in the durable runtime.
     async fn materialize_task(
         &self,
         peer: Peer<RoleClient>,
+        owner_cancel: CancellationToken,
         reply: CreateTaskReply,
     ) -> Result<crate::domain::models::ToolResult, McpError> {
-        // 9.9 AC8 (D1, ruling A5) — FAIL CLOSED on a task-shaped reply that did
-        // not arrive over stdio. This is a DEFECT GUARD, not a scope cut: the
-        // Tasks wire shapes are protected by `guard_response`
-        // (`task_transport.rs:81-95`), which is a byte-level shim over the
-        // child's stdio and therefore NEVER runs over an rmcp HTTP transport. A
-        // task-shaped reply would meet rmcp's untagged `ServerResult` union raw
-        // — the silent mis-decode into the superseded `GetTaskResult` variant
-        // that `task_transport.rs:1-22` exists to prevent. Refuse BEFORE
-        // `start_task` mints a durable node, and name the boundary.
+        // Refuse HTTP before creating any durable state.
         if self.spec.transport != McpTransport::Stdio {
-            return Err(self.refuse_task_off_stdio(Some(reply.task.task_id.as_str())));
+            return Err(self.refuse_task_off_stdio());
         }
-        let task_id = reply.task.task_id.clone();
-        let Some(runtime) = self.task_runtime.get() else {
-            tracing::warn!(
-                server = %self.spec.id,
-                %task_id,
-                "MCP server returned a task but no task runtime is wired; \
-                 returning a text result without a durable node"
-            );
-            let seq = MCP_TOOL_ID_SEQ.fetch_add(1, Ordering::SeqCst);
-            return Ok(crate::domain::models::ToolResult {
-                tool_use_id: format!("mcp-task-unwired-{seq}"),
-                content: format!(
-                    "MCP server '{}' created task {task_id} but this client has no \
-                 task runtime; the task runs untracked on the server.",
-                    self.spec.id
-                ),
-                is_error: false,
-                images: Vec::new(),
-            });
-        };
+        let runtime = self
+            .task_runtime
+            .get()
+            .ok_or_else(|| McpError::TaskProtocol("task runtime is not available".into()))?;
         let transport = Arc::new(PeerTaskTransport::new(peer));
         runtime
-            .start_task(&self.spec.id, reply, transport, self.cancel_token())
+            .start_task(&self.spec.id, reply, transport, owner_cancel)
             .await
     }
 
-    /// Test hook: is a task runtime wired?
-    #[cfg(test)]
-    pub(crate) fn has_task_runtime(&self) -> bool {
-        self.task_runtime.get().is_some()
-    }
-
-    /// Send an arbitrary JSON-RPC method over the live connection as a
-    /// `CustomRequest`, advertising the Tasks extension in per-request
-    /// `_meta` (R-13). This is the test-arming seam ONLY: 17.5a's tests drive
-    /// the scripted fake through it. Production `tasks/update` rides
-    /// `McpTaskTransport::tasks_update` (task_transport.rs), NOT this path —
-    /// routing production here would bypass the driver's state machine.
-    /// Returns the raw result payload (transport-shim wrapper already removed).
+    /// Send an arbitrary custom request for the integration fixture.
     pub async fn send_custom_request(
         &self,
         method: &str,
@@ -1053,40 +1276,194 @@ impl McpClientAdapter {
         let peer = running.peer().clone();
         drop(running_guard);
 
-        let mut params = params;
-        if let Some(obj) = params.as_object_mut() {
-            obj.insert("_meta".into(), tasks::tasks_extension_meta());
-        }
         let request = rmcp::model::ClientRequest::CustomRequest(rmcp::model::CustomRequest::new(
             method,
             Some(params),
         ));
         match peer.send_request(request).await {
-            Ok(rmcp::model::ServerResult::CustomResult(value)) => {
-                Ok(tasks::unwrap_task_result(&value.0).unwrap_or(value.0))
-            }
-            Ok(_other) => Err(McpError::TaskProtocol(format!(
-                "{method}: server replied in a legacy typed shape"
-            ))),
-            Err(e) => Err(McpError::TaskProtocol(format!("{method}: {e}"))),
+            Ok(result) => serde_json::to_value(result)
+                .map_err(|_| McpError::TaskProtocol("custom response serialization failed".into())),
+            Err(e) => Err(safe_service_error(e, false)),
         }
     }
 
+    // Erase this future at the expiry boundary: rediscovery can install a
+    // subscription whose refresh can itself observe expiry.
+    fn expire_http_connection<'a>(
+        &'a self,
+        peer: &'a Peer<RoleClient>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let mut guard = self.running.lock().await;
+            let same_connection = guard.as_ref().is_some_and(|running| {
+                match (peer.peer_info(), running.peer().peer_info()) {
+                    (Some(old), Some(current)) => Arc::ptr_eq(&old, &current),
+                    _ => false,
+                }
+            });
+            if same_connection {
+                let attempts = self.attempts();
+                if self.is_stopping() {
+                    return;
+                }
+                let expired_generation = self.running_generation.load(Ordering::SeqCst);
+                self.expired_generation
+                    .store(expired_generation, Ordering::SeqCst);
+                self.expired.store(true, Ordering::SeqCst);
+                self.running_generation.store(0, Ordering::SeqCst);
+                self.set_state(McpConnectionState::NotConnected);
+                self.cancel_token().cancel();
+                let old = guard.take();
+                let weak = self.self_weak.read().unwrap().clone().unwrap_or_default();
+                drop(attempts);
+                drop(guard);
+                // Recovery belongs to the generation, not the request that noticed
+                // expiry. It only rediscovers metadata; it never resends a tool call.
+                tokio::spawn(async move {
+                    if let Some(mut running) = old {
+                        let _ = tokio::time::timeout(Duration::from_secs(1), running.close()).await;
+                    }
+                    if let Some(adapter) = weak.upgrade() {
+                        let _guard = adapter.connect_lock.lock().await;
+                        if adapter.expired.load(Ordering::SeqCst)
+                            && adapter.expired_generation.load(Ordering::SeqCst)
+                                == expired_generation
+                            && !adapter.is_stopping()
+                        {
+                            if let Err(error) = adapter.connect_locked().await {
+                                tracing::warn!(server = %adapter.server_id(), %error, "MCP HTTP rediscovery failed");
+                            }
+                        }
+                    }
+                });
+            }
+        })
+    }
+
+    async fn handle_tool_list_changed(&self, generation: u64) {
+        // Wait for the authoritative initial list, then serialize every refresh.
+        // No debounce drops the trailing edge of a burst.
+        let _connect_guard = self.connect_lock.lock().await;
+        if let Err(error) = self.refresh_generation(generation).await {
+            tracing::warn!(server = %self.server_id(), %error, "Failed to refresh cached tools on list_changed notification");
+        }
+    }
+
+    async fn start_list_change_subscription(
+        &self,
+        peer: Peer<RoleClient>,
+        generation: u64,
+        cancel: CancellationToken,
+    ) {
+        let supported = peer.peer_info().is_some_and(|info| {
+            !info.protocol_version.has_initialize()
+                && info
+                    .capabilities
+                    .tools
+                    .as_ref()
+                    .is_some_and(|tools| tools.list_changed == Some(true))
+        });
+        if !supported {
+            return;
+        }
+        let filter = rmcp::model::SubscriptionFilter::builder()
+            .tools_list_changed()
+            .build();
+        let mut subscription = tokio::select! {
+            _ = cancel.cancelled() => return,
+            result = peer.listen(filter) => match result {
+                Ok(subscription) => subscription,
+                Err(error) => {
+                    tracing::warn!(detail = %safe_service_detail(&error), "MCP tool list subscription failed");
+                    return;
+                }
+            },
+        };
+        let weak = self.self_weak.read().unwrap().clone().unwrap_or_default();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    result = subscription.next() => match result {
+                        Ok(Some(rmcp::model::ServerNotification::ToolListChangedNotification(_))) => {
+                            let Some(adapter) = weak.upgrade() else { break };
+                            adapter.handle_tool_list_changed(generation).await;
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            if !matches!(subscription.end(), Some(rmcp::service::SubscriptionEnd::Lagged { .. })) {
+                                break;
+                            }
+                            let Some(adapter) = weak.upgrade() else { break };
+                            let _guard = adapter.connect_lock.lock().await;
+                            if cancel.is_cancelled()
+                                || adapter.running_generation.load(Ordering::SeqCst) != generation
+                            {
+                                break;
+                            }
+                            let filter = rmcp::model::SubscriptionFilter::builder()
+                                .tools_list_changed()
+                                .build();
+                            subscription = tokio::select! {
+                                _ = cancel.cancelled() => break,
+                                result = peer.listen(filter) => match result {
+                                    Ok(subscription) => subscription,
+                                    Err(error) => {
+                                        tracing::warn!(detail = %safe_service_detail(&error), "MCP tool list resubscription failed");
+                                        break;
+                                    }
+                                },
+                            };
+                            if let Err(error) = adapter.refresh_generation(generation).await {
+                                tracing::warn!(server = %adapter.server_id(), %error, "Failed to refresh MCP tools after subscription lag");
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(detail = %safe_service_detail(&error), "MCP tool list subscription ended");
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     pub async fn refresh_cached_tools(&self) -> Result<(), McpError> {
+        let generation = self.running_generation.load(Ordering::SeqCst);
+        self.refresh_generation(generation).await
+    }
+
+    async fn refresh_generation(&self, generation: u64) -> Result<(), McpError> {
+        let _refresh_guard = self.refresh_lock.lock().await;
         let running_guard = self.running.lock().await;
+        if generation == 0 || self.running_generation.load(Ordering::SeqCst) != generation {
+            return Ok(());
+        }
         let running = running_guard
             .as_ref()
             .ok_or(McpError::TransportClosed("not connected".into()))?;
-        let result = running.list_tools(None).await;
+        let peer = running.peer().clone();
         drop(running_guard);
+        let result = peer.list_tools(None).await;
 
         let tools = match result {
             Ok(rmcp::model::ListToolsResult { tools, .. }) => tools,
-            Err(e) => {
-                return Err(McpError::ToolsListFailed(format!("{e:?}")));
+            Err(e) if self.http_local.is_some() => {
+                let expired = is_expired_http_session(&e);
+                let error = http::classify_service_error(e, self.http_local.expect("HTTP verdict"));
+                if expired {
+                    self.expire_http_connection(&peer).await;
+                }
+                return Err(error);
             }
+            Err(e) => return Err(safe_service_error(e, true)),
         };
 
+        let running_guard = self.running.lock().await;
+        if self.running_generation.load(Ordering::SeqCst) != generation || running_guard.is_none() {
+            return Ok(());
+        }
+        let tools = self.filter_catalog(tools, true);
         let tool_count = tools.len();
         {
             let mut cache = self.cached_tools.write().unwrap();
@@ -1102,11 +1479,183 @@ impl McpClientAdapter {
 
         Ok(())
     }
+
+    /// Register one spawn attempt's child. SYNCHRONOUS on purpose (C3-R5-01): the
+    /// caller holds the freshly spawned child with no `.await` between spawn and
+    /// this publication, so an abort can never drop an untracked child. Older
+    /// attempts whose leader already exited are pruned; older LIVE attempts are
+    /// left tracked (settled at disconnect or shutdown), never awaited here.
+    #[cfg(test)]
+    fn register_child(&self, generation: u64, handle: ChildHandle) {
+        let mut attempts = self.attempts();
+        attempts.retain(|(_, existing)| !existing.has_exited());
+        attempts.push((generation, Arc::new(handle)));
+    }
+
+    /// Test hook: is a task runtime wired?
+    #[cfg(test)]
+    pub(crate) fn has_task_runtime(&self) -> bool {
+        self.task_runtime.get().is_some()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lifecycle_client() -> McpClientAdapter {
+        McpClientAdapter::new(
+            McpServerSpec {
+                id: "lifecycle".into(),
+                transport: McpTransport::Stdio,
+                command: Some("true".into()),
+                args: vec![],
+                env: Default::default(),
+                url: None,
+                persistent: false,
+                source: crate::domain::models::McpServerSource::Workspace,
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn failed_attempt_cancels_only_its_child_token() {
+        let client = lifecycle_client();
+        let supervisor = client.cancel_token();
+        let attempt = supervisor.child_token();
+        drop(AttemptGuard {
+            client: &client,
+            generation: 1,
+            token: attempt.clone(),
+        });
+        assert!(attempt.is_cancelled());
+        assert!(!supervisor.is_cancelled());
+        supervisor.cancel();
+        assert!(supervisor.child_token().is_cancelled());
+    }
+
+    #[test]
+    fn concurrent_disconnect_fences_remain_until_last_guard_finishes() {
+        let client = lifecycle_client();
+        let mut first = client.begin_disconnect();
+        let mut second = client.begin_disconnect();
+        assert!(client.is_stopping());
+        first.complete = true;
+        drop(first);
+        assert!(client.is_stopping());
+        second.complete = true;
+        drop(second);
+        assert!(!client.is_stopping());
+        client.begin_shutdown();
+        let mut final_disconnect = client.begin_disconnect();
+        final_disconnect.complete = true;
+        drop(final_disconnect);
+        assert!(client.is_stopping());
+    }
+
+    #[test]
+    fn mixed_catalog_filters_unrepresentable_names_on_initial_and_refresh() {
+        fn tool(name: &str) -> Tool {
+            let mut tool = Tool::default();
+            tool.name = name.to_owned().into();
+            tool
+        }
+        let client = lifecycle_client();
+        let initial = client.filter_catalog(
+            vec![tool("read_data"), tool(""), tool("group__read")],
+            false,
+        );
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].name, "read_data");
+        *client.cached_tools.write().unwrap() = Some(initial);
+        let refreshed = client.filter_catalog(
+            vec![tool("read_data"), tool("new_tool"), tool("group__read")],
+            true,
+        );
+        assert_eq!(refreshed.len(), 2);
+        assert_eq!(refreshed[0].name, "read_data");
+        assert_eq!(refreshed[1].name, "new_tool");
+    }
+
+    #[test]
+    fn http_rediscovery_quarantines_changed_and_removed_tools_until_reset() {
+        fn tool(name: &str, read_only: bool) -> Tool {
+            let mut tool = Tool::default();
+            tool.name = name.to_owned().into();
+            let mut annotations = rmcp::model::ToolAnnotations::default();
+            annotations.read_only_hint = Some(read_only);
+            tool.annotations = Some(annotations);
+            tool
+        }
+        let spec = McpServerSpec {
+            id: "http".into(),
+            transport: McpTransport::Http,
+            command: None,
+            args: vec![],
+            env: Default::default(),
+            url: Some("http://127.0.0.1:1234/mcp".to_string().into()),
+            persistent: false,
+            source: crate::domain::models::McpServerSource::Workspace,
+        };
+        let client = McpClientAdapter::new(spec, None);
+        *client.cached_tools.write().unwrap() = Some(vec![
+            tool("stable", true),
+            tool("changed", true),
+            tool("removed", false),
+        ]);
+        let fresh = client.filter_catalog(vec![tool("stable", true), tool("changed", false)], true);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].name, "stable");
+        *client.cached_tools.write().unwrap() = Some(fresh);
+        let refreshed = client.filter_catalog(
+            vec![
+                tool("stable", true),
+                tool("changed", false),
+                tool("removed", false),
+                tool("group__read", false),
+            ],
+            true,
+        );
+        assert_eq!(refreshed.len(), 1);
+        let reset = client.filter_catalog(
+            vec![
+                tool("changed", false),
+                tool("removed", false),
+                tool("group__read", false),
+            ],
+            false,
+        );
+        assert_eq!(reset.len(), 2);
+    }
+
+    #[test]
+    fn peer_errors_keep_code_but_not_peer_payload() {
+        let peer_error = rmcp::model::ErrorData::new(
+            rmcp::model::ErrorCode::INVALID_PARAMS,
+            "sensitive peer message",
+            Some(serde_json::json!({"secret": "sensitive peer data"})),
+        );
+        let init = safe_init_error(rmcp::service::ClientInitializeError::JsonRpcError(
+            peer_error.clone(),
+        ))
+        .to_string();
+        let request = safe_service_error(rmcp::service::ServiceError::McpError(peer_error), false)
+            .to_string();
+        for message in [init, request] {
+            assert!(message.contains("-32602"));
+            assert!(!message.contains("sensitive"));
+        }
+        assert!(matches!(
+            safe_service_error(
+                rmcp::service::ServiceError::Cancelled {
+                    reason: Some("secret".into())
+                },
+                false
+            ),
+            McpError::Cancelled
+        ));
+    }
 
     #[tokio::test]
     async fn test_call_tool_returns_transport_closed_when_not_running() {
@@ -1146,7 +1695,8 @@ mod tests {
         let service = {
             let client = Arc::new(McpClientAdapter::new(spec, None));
             // set_self_weak not called — simulates a bug where the weak ref is never set
-            let svc = McpClientService::new(Arc::downgrade(&client));
+            let svc =
+                McpClientService::new(Arc::downgrade(&client), false, 1, CancellationToken::new());
             // client is dropped here, so the weak ref becomes dangling
             svc
         };

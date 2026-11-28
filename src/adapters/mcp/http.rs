@@ -20,211 +20,24 @@
 //! `reqwest13` alias in `Cargo.toml` binds rmcp's already-present 0.13 under a
 //! second name for exactly this reason and adds zero crates to any feature set.
 
-use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use futures::{StreamExt as _, stream::BoxStream};
-use reqwest13::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue, WWW_AUTHENTICATE};
-use rmcp::model::{ClientJsonRpcMessage, JsonRpcMessage, ServerJsonRpcMessage};
 use rmcp::service::{ClientInitializeError, RoleClient, ServiceError};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::common::client_side_sse::NeverRetry;
 use rmcp::transport::streamable_http_client::{
-    AuthRequiredError, InsufficientScopeError, StreamableHttpClient,
-    StreamableHttpClientTransportConfig, StreamableHttpError, StreamableHttpPostResponse,
+    StreamableHttpClientTransportConfig, StreamableHttpError,
 };
-use sse_stream::{Error as SseError, Sse, SseStream};
 
 use crate::domain::models::McpServerSpec;
 
 use super::error::{HttpFailureKind, McpError};
 
-/// HTTP client that preserves the raw JSON response long enough to wrap any
-/// task-shaped result before rmcp's untagged `ServerResult` can discard fields.
-#[derive(Clone)]
-pub(crate) struct GuardedHttpClient(reqwest13::Client);
-
-impl GuardedHttpClient {
-    fn new() -> Self {
-        crate::adapters::tls_provider::install_ring_crypto_provider();
-        Self(reqwest13::Client::new())
-    }
-}
-
 /// The rmcp transport rustain actually builds. Named once so the error
 /// downcast in [`classify_init_error`] and the construction site cannot drift
 /// apart — `DynamicTransportError::downcast` compares `TypeId::of::<T>()`, so a
 /// mismatch here would silently degrade every failure to `ServerError`.
-type HttpTransport = StreamableHttpClientTransport<GuardedHttpClient>;
-
-impl StreamableHttpClient for GuardedHttpClient {
-    type Error = reqwest13::Error;
-
-    async fn post_message(
-        &self,
-        uri: Arc<str>,
-        message: ClientJsonRpcMessage,
-        session_id: Option<Arc<str>>,
-        auth_token: Option<String>,
-        custom_headers: HashMap<HeaderName, HeaderValue>,
-    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
-        const JSON: &str = "application/json";
-        const EVENTS: &str = "text/event-stream";
-        const SESSION: &str = "mcp-session-id";
-
-        let mut request = self
-            .0
-            .post(uri.as_ref())
-            .header(ACCEPT, [EVENTS, JSON].join(", "));
-        if let Some(token) = auth_token {
-            request = request.bearer_auth(token);
-        }
-        let session_was_attached = session_id.is_some();
-        if let Some(session_id) = session_id {
-            request = request.header(SESSION, session_id.as_ref());
-        }
-        for (name, value) in custom_headers {
-            request = request.header(name, value);
-        }
-
-        let response = request.json(&message).send().await?;
-        let status = response.status();
-        if status == reqwest13::StatusCode::UNAUTHORIZED
-            && let Some(header) = response.headers().get(WWW_AUTHENTICATE)
-        {
-            let challenge = header
-                .to_str()
-                .map_err(|_| {
-                    StreamableHttpError::UnexpectedServerResponse(Cow::Borrowed(
-                        "invalid www-authenticate header value",
-                    ))
-                })?
-                .to_string();
-            return Err(StreamableHttpError::AuthRequired(AuthRequiredError::new(
-                challenge,
-            )));
-        }
-        if status == reqwest13::StatusCode::FORBIDDEN
-            && let Some(header) = response.headers().get(WWW_AUTHENTICATE)
-        {
-            let challenge = header
-                .to_str()
-                .map_err(|_| {
-                    StreamableHttpError::UnexpectedServerResponse(Cow::Borrowed(
-                        "invalid www-authenticate header value",
-                    ))
-                })?
-                .to_string();
-            return Err(StreamableHttpError::InsufficientScope(
-                InsufficientScopeError::new(challenge, None),
-            ));
-        }
-        if matches!(
-            status,
-            reqwest13::StatusCode::ACCEPTED | reqwest13::StatusCode::NO_CONTENT
-        ) {
-            return Ok(StreamableHttpPostResponse::Accepted);
-        }
-        if status == reqwest13::StatusCode::NOT_FOUND && session_was_attached {
-            return Err(StreamableHttpError::SessionExpired);
-        }
-
-        let content_type = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .map(|value| String::from_utf8_lossy(value.as_bytes()).to_string());
-        let response_session = response
-            .headers()
-            .get(SESSION)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-
-        if !status.is_success() {
-            let body = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "<failed to read response body>".to_string());
-            if content_type
-                .as_deref()
-                .is_some_and(|value| value.as_bytes().starts_with(JSON.as_bytes()))
-                && let Ok(message @ JsonRpcMessage::Error(_)) = decode_guarded_message(&body)
-            {
-                return Ok(StreamableHttpPostResponse::Json(message, response_session));
-            }
-            return Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
-                format!("HTTP {status}: {body}"),
-            )));
-        }
-
-        match content_type.as_deref() {
-            Some(value) if value.as_bytes().starts_with(EVENTS.as_bytes()) => {
-                let stream = SseStream::from_byte_stream(response.bytes_stream()).boxed();
-                Ok(StreamableHttpPostResponse::Sse(stream, response_session))
-            }
-            Some(value) if value.as_bytes().starts_with(JSON.as_bytes()) => {
-                let body = response.text().await?;
-                match decode_guarded_message(&body) {
-                    Ok(message) => Ok(StreamableHttpPostResponse::Json(message, response_session)),
-                    Err(error) => {
-                        tracing::warn!(
-                            "could not parse JSON response as ServerJsonRpcMessage, treating as accepted: {error}"
-                        );
-                        Ok(StreamableHttpPostResponse::Accepted)
-                    }
-                }
-            }
-            _ => Err(StreamableHttpError::UnexpectedContentType(content_type)),
-        }
-    }
-
-    async fn delete_session(
-        &self,
-        uri: Arc<str>,
-        session_id: Arc<str>,
-        auth_token: Option<String>,
-        custom_headers: HashMap<HeaderName, HeaderValue>,
-    ) -> Result<(), StreamableHttpError<Self::Error>> {
-        <reqwest13::Client as StreamableHttpClient>::delete_session(
-            &self.0,
-            uri,
-            session_id,
-            auth_token,
-            custom_headers,
-        )
-        .await
-    }
-
-    async fn get_stream(
-        &self,
-        uri: Arc<str>,
-        session_id: Arc<str>,
-        last_event_id: Option<String>,
-        auth_token: Option<String>,
-        custom_headers: HashMap<HeaderName, HeaderValue>,
-    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
-        <reqwest13::Client as StreamableHttpClient>::get_stream(
-            &self.0,
-            uri,
-            session_id,
-            last_event_id,
-            auth_token,
-            custom_headers,
-        )
-        .await
-    }
-}
-
-fn decode_guarded_message(body: &str) -> Result<ServerJsonRpcMessage, serde_json::Error> {
-    let mut value: serde_json::Value = serde_json::from_str(body)?;
-    if let Some(result) = value.get_mut("result")
-        && super::tasks::is_task_shaped_result(result)
-    {
-        let raw = std::mem::take(result);
-        *result = super::tasks::wrap_task_result(raw);
-    }
-    serde_json::from_value(value)
-}
+type HttpTransport = StreamableHttpClientTransport<reqwest13::Client>;
 
 /// Process-wide fallback for the static auth token (scope cut ①: an env var,
 /// not OAuth). The token is the bare credential — rmcp prepends `Bearer `.
@@ -306,6 +119,8 @@ pub fn transport_config(spec: &McpServerSpec, url: &str) -> StreamableHttpClient
     // response stream underneath us — a second, invisible retry owner.
     // `NeverRetry` is `#[non_exhaustive]`, so `Default` is the only constructor.
     config.retry_config = Arc::new(NeverRetry::default());
+    // Do not replay a POST after session expiry: it may already have executed.
+    config.reinit_on_expired_session = false;
     if let Some(token) = auth_token(&spec.id) {
         config.auth_header = Some(token);
     }
@@ -314,8 +129,16 @@ pub fn transport_config(spec: &McpServerSpec, url: &str) -> StreamableHttpClient
 
 /// Construct the transport. Requires a live Tokio runtime: `WorkerTransport::spawn`
 /// calls `tokio::spawn` immediately.
-pub(crate) fn build_transport(config: StreamableHttpClientTransportConfig) -> HttpTransport {
-    StreamableHttpClientTransport::with_client(GuardedHttpClient::new(), config)
+pub(crate) fn build_transport(
+    config: StreamableHttpClientTransportConfig,
+) -> Result<HttpTransport, McpError> {
+    crate::adapters::tls_provider::install_ring_crypto_provider();
+    let client = reqwest13::Client::builder()
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest13::redirect::Policy::none())
+        .build()
+        .map_err(|_| McpError::Internal("failed to construct MCP HTTP client".into()))?;
+    Ok(StreamableHttpClientTransport::with_client(client, config))
 }
 
 /// Map an rmcp initialize failure onto one of AC6's distinct classes.
@@ -325,26 +148,32 @@ pub(crate) fn build_transport(config: StreamableHttpClientTransportConfig) -> Ht
 pub fn classify_init_error(error: ClientInitializeError, local: bool) -> McpError {
     match error {
         ClientInitializeError::Cancelled => McpError::Cancelled,
-        ClientInitializeError::TransportError { error, context } => {
+        ClientInitializeError::LegacyFallbackFailed { fallback, .. } => {
+            let mut classified = classify_init_error(*fallback, local);
+            if let McpError::Http { detail, .. } = &mut classified {
+                *detail = format!("discovery failed; legacy initialize: {detail}");
+            }
+            classified
+        }
+        ClientInitializeError::TransportError { error, .. } => {
             match error.downcast::<HttpTransport, RoleClient>() {
                 Ok(transport_error) => classify_transport_error(transport_error, local),
-                // Unreachable while `HttpTransport` names the transport we
-                // build; answered rather than panicked because a reachable
-                // panic on the connect path would take the app down.
-                Err(other) => McpError::Http {
+                Err(_) => McpError::Http {
                     kind: HttpFailureKind::ServerError,
                     local,
-                    detail: format!("{other} (while {context})"),
+                    detail: "HTTP transport failed during startup".into(),
                 },
             }
         }
-        // The initialize POST was accepted and the exchange failed afterwards:
-        // a non-response, a JSON-RPC error, a mismatched id, a closed worker.
-        // All of these mean the server answered and answered wrongly.
-        other => McpError::Http {
+        ClientInitializeError::NoCompatibleProtocolVersion { .. } => McpError::Http {
             kind: HttpFailureKind::ServerError,
             local,
-            detail: format!("{other}"),
+            detail: "no compatible MCP protocol version".into(),
+        },
+        _ => McpError::Http {
+            kind: HttpFailureKind::ServerError,
+            local,
+            detail: "MCP protocol startup failed".into(),
         },
     }
 }
@@ -356,10 +185,10 @@ pub fn classify_service_error(error: ServiceError, local: bool) -> McpError {
     match error {
         ServiceError::TransportSend(error) => match error.downcast::<HttpTransport, RoleClient>() {
             Ok(transport_error) => classify_transport_error(transport_error, local),
-            Err(other) => McpError::Http {
+            Err(_) => McpError::Http {
                 kind: HttpFailureKind::ServerError,
                 local,
-                detail: other.to_string(),
+                detail: "HTTP transport failed".into(),
             },
         },
         ServiceError::TransportClosed | ServiceError::Timeout { .. } => McpError::Http {
@@ -368,42 +197,73 @@ pub fn classify_service_error(error: ServiceError, local: bool) -> McpError {
             detail: error.to_string(),
         },
         ServiceError::Cancelled { .. } => McpError::Cancelled,
-        other => McpError::Http {
+        _ => McpError::Http {
             kind: HttpFailureKind::ServerError,
             local,
-            detail: other.to_string(),
+            detail: "MCP protocol request failed".into(),
         },
     }
 }
 
 fn classify_transport_error(error: StreamableHttpError<reqwest13::Error>, local: bool) -> McpError {
     let (kind, detail) = match error {
-        StreamableHttpError::AuthRequired(auth) => (
+        StreamableHttpError::AuthRequired(_) => (
             HttpFailureKind::AuthRequired,
-            format!(
-                "server demands authentication — WWW-Authenticate: {}",
-                auth.www_authenticate_header
-            ),
+            "server demands authentication (WWW-Authenticate challenge)".into(),
         ),
-        StreamableHttpError::InsufficientScope(scope) => (
+        StreamableHttpError::InsufficientScope(_) => (
             HttpFailureKind::AuthRequired,
-            format!(
-                "credential lacks the required scope — WWW-Authenticate: {}",
-                scope.www_authenticate_header
-            ),
+            "credential lacks the required scope (WWW-Authenticate challenge)".into(),
         ),
+        StreamableHttpError::HttpStatus(status) => (
+            HttpFailureKind::ServerError,
+            format!("HTTP {}", status.status),
+        ),
+        StreamableHttpError::SessionExpired => (
+            HttpFailureKind::ServerError,
+            "HTTP session expired; reconnect before a new call".into(),
+        ),
+        // The SDK embeds the untrusted response body after the status. Retain
+        // only a validated status and never the redirect location or body.
+        // A 3xx JSON-RPC error can instead be surfaced by rmcp as a protocol
+        // error without its HTTP status; it remains terminal and redacted.
+        StreamableHttpError::UnexpectedServerResponse(response)
+            if response
+                .strip_prefix("HTTP ")
+                .and_then(|rest| rest.get(..4))
+                .is_some_and(|status| {
+                    status.as_bytes()[0] == b'3'
+                        && status.as_bytes()[1..3].iter().all(u8::is_ascii_digit)
+                        && status.as_bytes()[3] == b' '
+                }) =>
+        {
+            (
+                HttpFailureKind::ServerError,
+                "HTTP redirect refused; redirects are disabled".into(),
+            )
+        }
+        // The SDK includes unchallenged 401/403 status in this variant along
+        // with an untrusted response body. Classify the status, never echo it.
+        StreamableHttpError::UnexpectedServerResponse(response)
+            if response.starts_with("HTTP 401 ") || response.starts_with("HTTP 403 ") =>
+        {
+            (
+                HttpFailureKind::AuthRequired,
+                "server rejected HTTP credentials".into(),
+            )
+        }
         StreamableHttpError::Client(client_error) => {
-            // rmcp has already split HTTP status/protocol failures into the
-            // typed arms above/below. A remaining reqwest client error happened
-            // before a usable response (connect, TLS, reset, or timeout).
             let kind = if looks_like_dns_failure(&client_error) {
                 HttpFailureKind::DnsFailure
             } else {
                 HttpFailureKind::Unreachable
             };
-            (kind, format!("{client_error}"))
+            (kind, "HTTP connection failed".into())
         }
-        other => (HttpFailureKind::ServerError, format!("{other}")),
+        _ => (
+            HttpFailureKind::ServerError,
+            "HTTP transport or protocol failure".into(),
+        ),
     };
     McpError::Http {
         kind,
@@ -441,15 +301,94 @@ fn looks_like_dns_failure(error: &(dyn std::error::Error + 'static)) -> bool {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn sdk_http_transport_builds_after_installing_tls_provider() {
+        let config = StreamableHttpClientTransportConfig::with_uri("https://example.com/mcp");
+        let _transport = build_transport(config).expect("HTTP client should build");
+    }
+
     #[test]
-    fn guarded_http_client_builds_its_tls_client() {
-        // Run this test alone: no startup or other test may install the provider.
-        let client = GuardedHttpClient::new();
-        client
-            .0
-            .get("https://example.com")
-            .build()
-            .expect("HTTPS request must build without a network call");
+    fn fallback_failure_uses_fallback_class_and_redacts_peer_data() {
+        use rmcp::transport::streamable_http_client::AuthRequiredError;
+
+        let fallback = ClientInitializeError::transport::<HttpTransport>(
+            StreamableHttpError::AuthRequired(AuthRequiredError::new("secret".into())),
+            "initialize",
+        );
+        let error = classify_init_error(
+            ClientInitializeError::LegacyFallbackFailed {
+                discover: Box::new(ClientInitializeError::ConnectionClosed("secret".into())),
+                fallback: Box::new(fallback),
+            },
+            true,
+        );
+        assert!(matches!(
+            &error,
+            McpError::Http {
+                kind: HttpFailureKind::AuthRequired,
+                local: true,
+                detail,
+            } if detail.contains("discovery failed") && detail.contains("WWW-Authenticate")
+        ));
+        assert!(!error.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn unchallenged_auth_and_server_status_are_classified_without_response_bodies() {
+        use rmcp::transport::streamable_http_client::HttpStatusError;
+
+        let auth = classify_transport_error(
+            StreamableHttpError::UnexpectedServerResponse("HTTP 403 Forbidden: secret".into()),
+            false,
+        );
+        assert!(matches!(
+            &auth,
+            McpError::Http {
+                kind: HttpFailureKind::AuthRequired,
+                ..
+            }
+        ));
+        assert!(!auth.to_string().contains("secret"));
+
+        let server = classify_transport_error(
+            StreamableHttpError::HttpStatus(HttpStatusError::new(503, None)),
+            false,
+        );
+        assert!(matches!(
+            &server,
+            McpError::Http { kind: HttpFailureKind::ServerError, detail, .. }
+                if detail.contains("503")
+        ));
+
+        let expired = classify_service_error(
+            ServiceError::TransportSend(rmcp::transport::DynamicTransportError::new::<
+                HttpTransport,
+                RoleClient,
+            >(StreamableHttpError::SessionExpired)),
+            true,
+        );
+        assert!(matches!(
+            expired,
+            McpError::Http { kind: HttpFailureKind::ServerError, detail, .. }
+                if detail.contains("session expired") && detail.contains("reconnect")
+        ));
+    }
+
+    #[test]
+    fn redirects_are_terminal_and_redact_peer_data() {
+        for status in [301, 302, 303, 307, 308] {
+            let error = classify_transport_error(
+                StreamableHttpError::UnexpectedServerResponse(
+                    format!("HTTP {status} redirect: secret").into(),
+                ),
+                false,
+            );
+            assert!(matches!(
+                &error,
+                McpError::Http { kind: HttpFailureKind::ServerError, detail, .. }
+                    if detail.contains("redirect") && !detail.contains("secret")
+            ));
+        }
     }
 
     #[test]

@@ -1,216 +1,253 @@
-//! Byte-level stdio transport shim + the narrow task-lifecycle transport seam.
-//!
-//! Two pieces:
-//!
-//! 1. [`TaskGuardTransport`] — a `Transport<RoleClient>` over the child's
-//!    stdio that rewrites task-shaped JSON-RPC response payloads before
-//!    rmcp's typed decode. rmcp 1.7.0 deserializes every response into
-//!    `ServerResult` as an untagged union matched by SHAPE, and its
-//!    superseded `GetTaskResult` variant matches any flat task record —
-//!    silently dropping `resultType`, `result`, `error`, and
-//!    `inputRequests` (ADR-17-5-01 D1 amendment; measured against the
-//!    captured fixtures). Wrapping task-shaped results under
-//!    [`TASK_WRAPPER_KEY`] forces the decode to `CustomResult`, from which
-//!    our own serde types (`tasks.rs`) decode. Every non-task message —
-//!    normal `tools/call` replies, notifications, errors — passes through
-//!    byte-identically.
-//!
-//! 2. [`McpTaskTransport`] — the narrow seam the poll loop drives, mirroring
-//!    `A2aTaskTransport` (`a2a/lifecycle.rs`) so scripted doubles and the
-//!    real peer share one trait. Both methods travel as
-//!    `ClientRequest::CustomRequest`; `tasks/update` rides the same seam
-//!    (`tasks_update`, added in 17.5b — the helper is params-generic).
+//! Narrow task-lifecycle transport seam backed by rmcp's typed protocol.
 
+use std::collections::{BTreeMap, HashSet};
+use std::io;
+use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
 
-use rmcp::model::{ClientRequest, CustomRequest, ServerResult};
-use rmcp::service::{Peer, RoleClient, RxJsonRpcMessage, TxJsonRpcMessage};
-use rmcp::transport::Transport;
-use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use rmcp::model::{ClientJsonRpcMessage, JsonRpcMessage, RequestId, ServerJsonRpcMessage};
+use rmcp::transport::{
+    Transport,
+    async_rw::{AsyncRwTransport, DEFAULT_MAX_LINE_LENGTH},
+};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+
+use rmcp::model::{
+    CancelTaskParams, CancelTaskRequest, ClientRequest, GetTaskParams, GetTaskRequest,
+    ServerResult, TaskPayload, UpdateTaskParams, UpdateTaskRequest,
+};
+use rmcp::service::{Peer, RoleClient, ServiceError};
+use serde_json::Value;
 
 use super::error::McpError;
-use super::tasks::{
-    self, InputResponse, TASKS_CANCEL_METHOD, TASKS_GET_METHOD, TASKS_UPDATE_METHOD, TaskAck,
-    TaskGetReply, TaskIdParams, TasksUpdateParams,
-};
+use super::tasks::{InputRequest, InputResponse, TaskAck, TaskError, TaskGetReply, from_sdk_task};
 
-/// Byte-level stdio transport that guards the Tasks wire shapes.
-///
-/// Owns the child process handle so dropping the transport drops the child
-/// (the spawning `Command` carries `kill_on_drop(true)`, matching the prior
-/// `TokioChildProcess` behavior; stderr is inherited, as rmcp's builder
-/// defaults do).
-pub struct TaskGuardTransport {
-    read: tokio::io::BufReader<tokio::process::ChildStdout>,
-    write: Arc<Mutex<tokio::process::ChildStdin>>,
-    child: Option<tokio::process::Child>,
-    read_buf: Vec<u8>,
+const RAW_TASK_INPUTS: &str = "io.rustain/internal-task-inputs";
+// Entries belong to this transport generation and are consumed by responses.
+// A peer that never answers eventually fails closed rather than growing memory.
+const MAX_PENDING_TASK_GETS: usize = 1024;
+
+/// Stdio transport that checks the JSON-RPC result shape before rmcp decodes
+/// its untagged result union. In rmcp 3.11.0 `EmptyObject` also deserializes
+/// from an empty sequence, so checking the typed result is too late.
+pub(crate) struct StrictStdioTransport {
+    child: Child,
+    transport: AsyncRwTransport<RoleClient, DuplexStream, ChildStdin>,
+    input: JoinHandle<()>,
+    pending: Arc<Mutex<HashSet<RequestId>>>,
 }
 
-impl TaskGuardTransport {
-    /// The child's process id (Story C-3 C3-01): lets the owner keep an
-    /// independent kill-and-reap authority over the child after this transport
-    /// has been moved into rmcp's service task.
-    pub fn child_id(&self) -> Option<u32> {
-        self.child.as_ref().and_then(tokio::process::Child::id)
-    }
-}
-
-impl TaskGuardTransport {
-    /// Spawn `cmd` with piped stdin/stdout and inherited stderr — the exact
-    /// stdio shape rmcp's `TokioChildProcessBuilder` uses by default.
-    pub fn spawn(cmd: &mut tokio::process::Command) -> std::io::Result<Self> {
-        cmd.stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit());
-        let mut child = cmd.spawn()?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| std::io::Error::other("child stdout was already taken"))?;
+impl StrictStdioTransport {
+    pub(crate) fn new(mut command: Command) -> io::Result<Self> {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command.spawn()?;
         let stdin = child
             .stdin
             .take()
-            .ok_or_else(|| std::io::Error::other("child stdin was already taken"))?;
+            .ok_or_else(|| io::Error::other("missing child stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing child stdout"))?;
+        let (reader, mut writer) = tokio::io::duplex(8192);
+        let pending = Arc::new(Mutex::new(HashSet::new()));
+        let input_pending = Arc::clone(&pending);
+        let input = tokio::spawn(async move {
+            let mut stdout = BufReader::new(stdout);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                let count = match (&mut stdout)
+                    .take((DEFAULT_MAX_LINE_LENGTH + 1) as u64)
+                    .read_until(b'\n', &mut line)
+                    .await
+                {
+                    Ok(count) => count,
+                    Err(_) => break,
+                };
+                if count == 0 || count > DEFAULT_MAX_LINE_LENGTH {
+                    break;
+                }
+                if line.last() != Some(&b'\n') {
+                    break;
+                }
+                let Ok(output) = process_input(&line, &input_pending).await else {
+                    break;
+                };
+                if writer
+                    .write_all(output.as_deref().unwrap_or(&line))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         Ok(Self {
-            read: tokio::io::BufReader::new(stdout),
-            write: Arc::new(Mutex::new(stdin)),
-            child: Some(child),
-            read_buf: Vec::new(),
+            child,
+            transport: AsyncRwTransport::new(reader, stdin)
+                .with_max_line_length(DEFAULT_MAX_LINE_LENGTH * 4 + 4096),
+            input,
+            pending,
         })
     }
+
+    pub(crate) fn id(&self) -> Option<u32> {
+        self.child.id()
+    }
 }
 
-/// Wrap a task-shaped response `result` under [`tasks::TASK_WRAPPER_KEY`] in
-/// place. Anything that is not a JSON-RPC response with a task-shaped result
-/// is left untouched.
-fn guard_response(value: &mut Value) {
-    let is_task = value
-        .as_object()
-        .and_then(|obj| obj.get("result"))
-        .is_some_and(tasks::is_task_shaped_result);
-    if !is_task {
-        return;
-    }
-    let Some(obj) = value.as_object_mut() else {
-        return;
+// Reject non-object successful results before rmcp's result union can normalize
+// their shape. Preserve raw keyed inputs only for a correlated tasks/get.
+// Non-JSON and other unrelated envelopes still go to the SDK.
+async fn process_input(
+    line: &[u8],
+    pending: &Mutex<HashSet<RequestId>>,
+) -> Result<Option<Vec<u8>>, ()> {
+    let source = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
+    let Ok(Value::Object(mut object)) = serde_json::from_slice(source) else {
+        return Ok(None);
     };
-    if let Some(raw) = obj.insert("result".into(), Value::Null) {
-        obj.insert("result".into(), tasks::wrap_task_result(raw));
+    if object
+        .get("result")
+        .is_some_and(|result| !result.is_object())
+    {
+        return Err(());
     }
+    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || object.contains_key("method")
+        || (!object.contains_key("result") && !object.contains_key("error"))
+    {
+        return Ok(None);
+    }
+    let id = object
+        .get("id")
+        .and_then(|id| <RequestId as serde::Deserialize>::deserialize(id).ok());
+    let expected = match id {
+        Some(id) => pending.lock().await.remove(&id),
+        None => false,
+    };
+    let Some(result) = object.get_mut("result").and_then(Value::as_object_mut) else {
+        return Ok(None);
+    };
+    // Never trust or expose a peer-supplied copy of the internal carrier.
+    let mut changed = result
+        .get_mut("_meta")
+        .and_then(Value::as_object_mut)
+        .is_some_and(|meta| meta.remove(RAW_TASK_INPUTS).is_some());
+    if expected && result.get("status").and_then(Value::as_str) == Some("input_required") {
+        if let Some(inputs) = result
+            .get_mut("inputRequests")
+            .and_then(Value::as_object_mut)
+        {
+            let original = Value::Object(inputs.clone());
+            for request in inputs.values_mut() {
+                if request.get("method").and_then(Value::as_str) == Some("elicitation/create")
+                    && let Some(schema) = request
+                        .get_mut("params")
+                        .and_then(|params| params.get_mut("requestedSchema"))
+                    && schema.is_object()
+                {
+                    *schema = serde_json::json!({"type":"object","properties":{}});
+                }
+            }
+            let meta = result
+                .entry("_meta")
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(meta) = meta.as_object_mut() {
+                meta.insert(RAW_TASK_INPUTS.into(), original);
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    let mut bytes = serde_json::to_vec(&object).map_err(|_| ())?;
+    bytes.push(b'\n');
+    Ok(Some(bytes))
 }
 
-impl Transport<RoleClient> for TaskGuardTransport {
-    type Error = std::io::Error;
+impl Transport<RoleClient> for StrictStdioTransport {
+    type Error = io::Error;
 
-    #[allow(refining_impl_trait_reachable)]
     fn send(
         &mut self,
-        item: TxJsonRpcMessage<RoleClient>,
+        item: ClientJsonRpcMessage,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        let write = Arc::clone(&self.write);
-        let bytes = serde_json::to_vec(&item).map(|mut b| {
-            b.push(b'\n');
-            b
-        });
-        async move {
-            let bytes =
-                bytes.map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            let mut guard = write.lock().await;
-            guard.write_all(&bytes).await?;
-            guard.flush().await
-        }
-    }
-
-    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
-        loop {
-            self.read_buf.clear();
-            match self.read.read_until(b'\n', &mut self.read_buf).await {
-                Ok(0) => return None, // EOF: child closed stdout
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(%error, "MCP child stdout read failed; closing transport");
-                    return None;
-                }
-            }
-            let line = self.read_buf.as_slice();
-            let mut value: Value = match serde_json::from_slice(line) {
-                Ok(value) => value,
-                Err(error) => {
-                    // Mirror rmcp's recover-from-parse-error: a malformed line
-                    // must not kill the session.
-                    tracing::warn!(%error, "skipping malformed JSON-RPC line from MCP child");
-                    continue;
-                }
-            };
-            guard_response(&mut value);
-            match serde_json::from_value::<RxJsonRpcMessage<RoleClient>>(value) {
-                Ok(message) => return Some(message),
-                Err(error) => {
-                    tracing::warn!(%error, "skipping undecodable JSON-RPC message from MCP child");
-                    continue;
-                }
-            }
-        }
-    }
-
-    #[allow(refining_impl_trait_reachable)]
-    fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        let write = Arc::clone(&self.write);
-        let child = self.child.take();
-        async move {
-            // NOTE (pre-existing, DF-C-3-MCP-STDIN-SHUTDOWN-NO-EOF): Tokio's
-            // `ChildStdin::shutdown` is a no-op on Unix and the extracted stdin is
-            // still held by `self.write`, so this does NOT deliver EOF: a child
-            // that waits for EOF is stopped by the bounded wait + kill below, not
-            // by cooperative cleanup.
+        let id = match &item {
+            JsonRpcMessage::Request(request)
+                if matches!(&request.request, ClientRequest::GetTaskRequest(_)) =>
             {
-                let mut guard = write.lock().await;
-                let _ = guard.shutdown().await;
+                Some(request.id.clone())
             }
-            // AC5 (no leaked child): `kill_on_drop` only *initiates* a kill and
-            // Tokio documents reaping as best-effort, so close explicitly waits
-            // for exit — bounded — and hard-kills + reaps a straggler.
-            if let Some(mut child) = child {
-                match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
-                    Ok(_) => {}
-                    Err(_) => {
-                        let _ = child.start_kill();
-                        let _ = child.wait().await;
-                    }
+            _ => None,
+        };
+        let pending = Arc::clone(&self.pending);
+        let send = self.transport.send(item);
+        async move {
+            if let Some(id) = &id {
+                let mut requests = pending.lock().await;
+                if requests.len() >= MAX_PENDING_TASK_GETS || !requests.insert(id.clone()) {
+                    return Err(io::Error::other(
+                        "task request registry capacity or ID conflict",
+                    ));
                 }
             }
-            Ok(())
+            let result = send.await;
+            if result.is_err()
+                && let Some(id) = &id
+            {
+                pending.lock().await.remove(id);
+            }
+            result
         }
+    }
+
+    async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
+        self.transport.receive().await
+    }
+
+    async fn close(&mut self) -> Result<(), Self::Error> {
+        self.transport.close().await?;
+        match tokio::time::timeout(std::time::Duration::from_secs(3), self.child.wait()).await {
+            Ok(result) => {
+                result?;
+            }
+            Err(_) => {
+                self.child.kill().await?;
+            }
+        }
+        self.input.abort();
+        Ok(())
+    }
+}
+
+impl Drop for StrictStdioTransport {
+    fn drop(&mut self) {
+        self.input.abort();
     }
 }
 
 /// The narrow task-lifecycle seam the MCP task driver polls through.
-/// Production impl is [`PeerTaskTransport`]; tests use scripted doubles
-/// (the `A2aTaskTransport` pattern).
 #[async_trait::async_trait]
 pub trait McpTaskTransport: Send + Sync {
-    /// `tasks/get` — returns OUR decoded reply type, never rmcp's superseded
-    /// `GetTaskResult`.
     async fn tasks_get(&self, task_id: &str) -> Result<TaskGetReply, McpError>;
-    /// `tasks/cancel` — cooperative; the ack is all the driver needs (R-15).
     async fn tasks_cancel(&self, task_id: &str) -> Result<TaskAck, McpError>;
-    /// `tasks/update` — resume a parked task by answering its outstanding
-    /// input requests (FR147 / AC1). Correlation is `taskId` + key (R-6); the
-    /// driver refuses unknown keys before this call. Ack is tolerant (R-1):
-    /// both `{}` and `{"resultType":"complete"}` are accepted — the next
-    /// `tasks/get` observes whether the task actually left `input_required`.
     async fn tasks_update(
         &self,
         task_id: &str,
-        responses: std::collections::BTreeMap<String, InputResponse>,
+        responses: BTreeMap<String, InputResponse>,
     ) -> Result<TaskAck, McpError>;
 }
 
-/// Production [`McpTaskTransport`] over the live rmcp peer.
+/// Production task transport over the live rmcp peer.
 pub struct PeerTaskTransport {
     peer: Peer<RoleClient>,
 }
@@ -220,115 +257,190 @@ impl PeerTaskTransport {
         Self { peer }
     }
 
-    /// Send a `{taskId}`-parametrized Tasks method via `CustomRequest`,
-    /// advertising the extension in per-request `_meta` (R-13). Unwraps the
-    /// transport shim's wrapper; refuses rmcp's typed task variants loudly —
-    /// a legacy (SEP-1686) reply must never decode into the superseded shape.
-    async fn send_task_request(&self, method: &str, task_id: &str) -> Result<Value, McpError> {
-        let params = serde_json::to_value(TaskIdParams {
-            task_id: task_id.to_string(),
-        })
-        .map_err(|e| McpError::TaskProtocol(format!("params serialize: {e}")))?;
-        self.send_task_request_with_params(method, params).await
+    async fn send(&self, method: &str, request: ClientRequest) -> Result<ServerResult, McpError> {
+        self.peer
+            .send_request(request)
+            .await
+            .map_err(|error| task_service_error(method, error))
     }
+}
 
-    /// Send an arbitrary Tasks method whose `params` are caller-built, via
-    /// `CustomRequest`. Stamps the per-request extension `_meta`, sends the
-    /// request, unwraps the transport shim's wrapper, and maps transport
-    /// failures to [`McpError::TransportClosed`]. Used by `tasks/update`
-    /// (17.5b) whose params are `{taskId, inputResponses}`, not `{taskId}`.
-    async fn send_task_request_with_params(
-        &self,
-        method: &str,
-        mut params: Value,
-    ) -> Result<Value, McpError> {
-        if let Some(obj) = params.as_object_mut() {
-            obj.insert("_meta".into(), tasks::tasks_extension_meta());
+// Never render SDK errors: transport sources may contain authorization
+// challenges, and JSON-RPC errors contain peer-controlled messages and data.
+fn task_service_error(method: &str, error: ServiceError) -> McpError {
+    match error {
+        ServiceError::TransportClosed => {
+            McpError::TransportClosed(format!("{method}: transport closed"))
         }
-        let request = ClientRequest::CustomRequest(CustomRequest::new(method, Some(params)));
-        match self.peer.send_request(request).await {
-            Ok(ServerResult::CustomResult(value)) => {
-                Ok(tasks::unwrap_task_result(&value.0).unwrap_or(value.0))
+        ServiceError::TransportSend(_) => {
+            McpError::TransportClosed(format!("{method}: transport send failed"))
+        }
+        ServiceError::McpError(error) => {
+            McpError::TaskProtocol(format!("{method}: JSON-RPC error code {}", error.code.0))
+        }
+        ServiceError::UnexpectedResponse => {
+            McpError::TaskProtocol(format!("{method}: unexpected response"))
+        }
+        ServiceError::SubscriptionLagged { .. } => {
+            McpError::TaskProtocol(format!("{method}: subscription lagged"))
+        }
+        ServiceError::Cancelled { .. } => {
+            McpError::TaskProtocol(format!("{method}: request cancelled"))
+        }
+        ServiceError::Timeout { .. } => {
+            McpError::TaskProtocol(format!("{method}: request timeout"))
+        }
+        ServiceError::InputRequiredRoundsExceeded { .. } => {
+            McpError::TaskProtocol(format!("{method}: input-required round limit exceeded"))
+        }
+        _ => McpError::TaskProtocol(format!("{method}: service error")),
+    }
+}
+
+fn decode_ack(method: &str, result: ServerResult, allow_empty: bool) -> Result<TaskAck, McpError> {
+    match result {
+        ServerResult::TaskAckResult(ack) if ack.result_type.is_complete() => Ok(TaskAck {
+            result_type: Some("complete".into()),
+        }),
+        ServerResult::EmptyResult(_) if allow_empty => Ok(TaskAck { result_type: None }),
+        _ => Err(McpError::TaskProtocol(format!(
+            "{method}: invalid acknowledgement"
+        ))),
+    }
+}
+
+fn decode_get(
+    result: rmcp::model::GetTaskResult,
+    require_original: bool,
+) -> Result<TaskGetReply, McpError> {
+    if !result.result_type.is_complete() {
+        return Err(McpError::TaskProtocol(
+            "tasks/get: invalid result type".into(),
+        ));
+    }
+    let original = result
+        .meta
+        .and_then(|mut meta| meta.0.remove(RAW_TASK_INPUTS));
+    let detailed = result.task;
+    let mut reply = TaskGetReply {
+        result_type: Some("complete".into()),
+        task: from_sdk_task(detailed.task),
+        result: None,
+        error: None,
+        input_requests: None,
+    };
+    match detailed.payload {
+        TaskPayload::Working | TaskPayload::Cancelled => {}
+        TaskPayload::Completed { result } => reply.result = Some(Value::Object(result)),
+        TaskPayload::Failed { mut error } => {
+            let code = error
+                .remove("code")
+                .and_then(|value| value.as_i64())
+                .ok_or_else(|| McpError::TaskProtocol("tasks/get: invalid error code".into()))?;
+            let Some(Value::String(message)) = error.remove("message") else {
+                return Err(McpError::TaskProtocol(
+                    "tasks/get: invalid error message".into(),
+                ));
+            };
+            reply.error = Some(TaskError {
+                code,
+                message,
+                data: error.remove("data").filter(|v| !v.is_null()),
+            });
+        }
+        TaskPayload::InputRequired { input_requests } => {
+            if let Some(original) = original {
+                let requests = serde_json::from_value(original).map_err(|_| {
+                    McpError::TaskProtocol("tasks/get: invalid input requests".into())
+                })?;
+                reply.input_requests = Some(requests);
+                return Ok(reply);
             }
-            Ok(_other) => Err(McpError::TaskProtocol(format!(
-                "{method}: server replied in a legacy typed shape; refusing to decode \
-                 the superseded SEP-1686 form"
-            ))),
-            Err(e) => {
-                let err_str = format!("{e}");
-                if err_str.contains("transport") || err_str.contains("closed") {
-                    Err(McpError::TransportClosed(err_str))
-                } else {
-                    Err(McpError::TaskProtocol(format!("{method}: {err_str}")))
-                }
+            if require_original {
+                return Err(McpError::TaskProtocol(
+                    "tasks/get: original input requests unavailable".into(),
+                ));
             }
+            let requests = input_requests
+                .into_iter()
+                .map(|(key, request)| {
+                    // The SDK input request is a heterogeneous, opaque request union.
+                    let value = serde_json::to_value(request).map_err(|_| {
+                        McpError::TaskProtocol("tasks/get: invalid input request".into())
+                    })?;
+                    let Value::Object(mut object) = value else {
+                        return Err(McpError::TaskProtocol(
+                            "tasks/get: invalid input request".into(),
+                        ));
+                    };
+                    let Some(Value::String(method)) = object.remove("method") else {
+                        return Err(McpError::TaskProtocol(
+                            "tasks/get: missing input method".into(),
+                        ));
+                    };
+                    let request = InputRequest {
+                        method,
+                        params: object.remove("params").unwrap_or(Value::Null),
+                    };
+                    Ok((key, request))
+                })
+                .collect::<Result<_, McpError>>()?;
+            reply.input_requests = Some(requests);
+        }
+        _ => {
+            return Err(McpError::TaskProtocol(
+                "tasks/get: unsupported task payload".into(),
+            ));
         }
     }
+    Ok(reply)
 }
 
 #[async_trait::async_trait]
 impl McpTaskTransport for PeerTaskTransport {
     async fn tasks_get(&self, task_id: &str) -> Result<TaskGetReply, McpError> {
-        let value = self.send_task_request(TASKS_GET_METHOD, task_id).await?;
-        serde_json::from_value(value)
-            .map_err(|e| McpError::TaskProtocol(format!("tasks/get decode: {e}")))
+        let request = GetTaskRequest::new(GetTaskParams::new(task_id));
+        match self
+            .send("tasks/get", ClientRequest::GetTaskRequest(request))
+            .await?
+        {
+            ServerResult::GetTaskResult(result) => decode_get(result, true),
+            _ => Err(McpError::TaskProtocol(
+                "tasks/get: unexpected result".into(),
+            )),
+        }
     }
 
     async fn tasks_cancel(&self, task_id: &str) -> Result<TaskAck, McpError> {
-        let value = self.send_task_request(TASKS_CANCEL_METHOD, task_id).await?;
-        let ack: TaskAck = serde_json::from_value(value)
-            .map_err(|e| McpError::TaskProtocol(format!("tasks/cancel decode: {e}")))?;
-        // R-15 / P9: only a real `resultType:"complete"` ack may gate the local
-        // `Cancelled` transition. A legacy `CancelTaskResult` (wrapped by the
-        // shim) or a `pending` payload decodes into `TaskAck` with unknown
-        // fields dropped — refuse it rather than forge a cancellation.
-        if !ack.is_complete() {
-            return Err(McpError::TaskProtocol(format!(
-                "tasks/cancel for {task_id}: reply is not a `resultType:\"complete\"` ack"
-            )));
-        }
-        Ok(ack)
+        let request = CancelTaskRequest::new(CancelTaskParams::new(task_id));
+        let result = self
+            .send("tasks/cancel", ClientRequest::CancelTaskRequest(request))
+            .await?;
+        decode_ack("tasks/cancel", result, false)
     }
 
     async fn tasks_update(
         &self,
         task_id: &str,
-        responses: std::collections::BTreeMap<String, InputResponse>,
+        responses: BTreeMap<String, InputResponse>,
     ) -> Result<TaskAck, McpError> {
-        let params = serde_json::to_value(TasksUpdateParams {
-            task_id: task_id.to_string(),
-            input_responses: responses,
-        })
-        .map_err(|e| McpError::TaskProtocol(format!("params serialize: {e}")))?;
-        let value = self
-            .send_task_request_with_params(TASKS_UPDATE_METHOD, params)
+        let responses = responses
+            .into_iter()
+            .map(|(key, response)| {
+                let mut object = serde_json::Map::new();
+                object.insert("action".into(), Value::String(response.action));
+                if let Some(content) = response.content {
+                    object.insert("content".into(), content);
+                }
+                (key, Value::Object(object))
+            })
+            .collect();
+        let request = UpdateTaskRequest::new(UpdateTaskParams::new(task_id, responses));
+        let result = self
+            .send("tasks/update", ClientRequest::UpdateTaskRequest(request))
             .await?;
-        decode_tasks_update_ack(task_id, value)
+        decode_ack("tasks/update", result, true)
     }
-}
-
-fn decode_tasks_update_ack(task_id: &str, value: serde_json::Value) -> Result<TaskAck, McpError> {
-    // R-1: accept exactly the two measured ack shapes. Serde's default
-    // unknown-field tolerance must not turn `pending` or arbitrary objects
-    // into an acknowledgement that resumes the node.
-    let Some(object) = value.as_object() else {
-        return Err(McpError::TaskProtocol(
-            "tasks/update ack must be an object".into(),
-        ));
-    };
-    if object.is_empty() {
-        return Ok(TaskAck { result_type: None });
-    }
-    if object.len() == 1
-        && object.get("resultType").and_then(serde_json::Value::as_str) == Some("complete")
-    {
-        return Ok(TaskAck {
-            result_type: Some("complete".into()),
-        });
-    }
-    Err(McpError::TaskProtocol(format!(
-        "tasks/update for {task_id}: reply is neither `{{}}` nor a `resultType:\"complete\"` ack"
-    )))
 }
 
 #[cfg(test)]
@@ -336,126 +448,223 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tasks_update_ack_accepts_only_empty_or_complete() {
-        assert!(decode_tasks_update_ack("task-1", serde_json::json!({})).is_ok());
-        assert!(
-            decode_tasks_update_ack("task-1", serde_json::json!({"resultType": "complete"}))
-                .is_ok()
+    fn task_service_errors_use_typed_summaries() {
+        let error = ServiceError::McpError(rmcp::model::ErrorData::new(
+            rmcp::model::ErrorCode::INVALID_PARAMS,
+            "invalid parameters",
+            None,
+        ));
+        assert!(matches!(
+            task_service_error("tasks/update", error),
+            McpError::TaskProtocol(detail) if detail == "tasks/update: JSON-RPC error code -32602"
+        ));
+        assert!(matches!(
+            task_service_error("tasks/get", ServiceError::TransportClosed),
+            McpError::TransportClosed(detail) if detail == "tasks/get: transport closed"
+        ));
+        assert!(matches!(
+            task_service_error("tasks/cancel", ServiceError::Timeout {
+                timeout: std::time::Duration::from_secs(1),
+            }),
+            McpError::TaskProtocol(detail) if detail == "tasks/cancel: request timeout"
+        ));
+    }
+
+    fn wire(value: Value) -> ServerResult {
+        serde_json::from_value(value).expect("SDK result union decodes")
+    }
+
+    #[tokio::test]
+    async fn correlated_task_reply_preserves_nested_elicitation_schema() {
+        let path = format!(
+            "{}/tests/fixtures/mcp/get_input_required.json",
+            env!("CARGO_MANIFEST_DIR")
         );
-        for malformed in [
-            serde_json::json!({"resultType": "pending"}),
-            serde_json::json!({"unexpected": true}),
-            serde_json::json!({"resultType": "complete", "unexpected": true}),
-            serde_json::json!([]),
+        let mut envelope: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "details": {
+                    "type": "object",
+                    "properties": {"name": {"type": "string", "minLength": 3}}
+                }
+            },
+            "required": ["details"]
+        });
+        envelope["result"]["inputRequests"]["elicit-1"]["params"]["requestedSchema"] =
+            schema.clone();
+        let pending = Mutex::new(HashSet::from([RequestId::Number(8)]));
+        let input = serde_json::to_vec(&envelope).unwrap();
+        let output = process_input(&input, &pending).await.unwrap().unwrap();
+        let message: ServerJsonRpcMessage = serde_json::from_slice(&output).unwrap();
+        let JsonRpcMessage::Response(response) = message else {
+            panic!("expected response");
+        };
+        let ServerResult::GetTaskResult(result) = response.result else {
+            panic!("expected typed task result");
+        };
+        let reply = decode_get(result, true).unwrap();
+        assert_eq!(
+            reply.input_requests.unwrap()["elicit-1"].params["requestedSchema"],
+            schema
+        );
+        assert!(pending.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stdio_result_shape_allows_object_and_rejects_malformed_result() {
+        let pending = Mutex::new(HashSet::new());
+        for (line, valid) in [
+            (r#"{"jsonrpc":"2.0","id":1,"result":{}}"#, true),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete"}}"#,
+                true,
+            ),
+            (r#"{"jsonrpc":"2.0","id":1,"result":null}"#, false),
+            (r#"{"jsonrpc":"2.0","id":1,"result":"invalid"}"#, false),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"failed"}}"#,
+                true,
+            ),
         ] {
-            assert!(
-                decode_tasks_update_ack("task-1", malformed).is_err(),
-                "malformed update ack must be refused"
+            assert_eq!(
+                process_input(line.as_bytes(), &pending).await.is_ok(),
+                valid,
+                "{line}"
             );
         }
     }
-    #[test]
-    fn guard_wraps_task_shaped_results_only() {
-        // tasks/get reply shape: wrapped.
-        let mut get_reply = serde_json::json!({
-            "jsonrpc": "2.0", "id": 5,
-            "result": {"resultType": "complete", "taskId": "task-1", "status": "working",
-                       "createdAt": "t", "lastUpdatedAt": "t"}
-        });
-        guard_response(&mut get_reply);
-        let result = &get_reply["result"];
-        assert!(result.get(tasks::TASK_WRAPPER_KEY).is_some());
 
-        // Creation reply shape: wrapped (resultType discriminator).
-        let mut create_reply = serde_json::json!({
-            "jsonrpc": "2.0", "id": 4,
-            "result": {"resultType": "task", "taskId": "task-1", "status": "working",
-                       "createdAt": "t", "lastUpdatedAt": "t", "ttlMs": 300000}
-        });
-        guard_response(&mut create_reply);
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_result_shape_is_checked_on_real_child_output() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(
+            r#"printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete"}}' '{"jsonrpc":"2.0","id":2,"result":{}}' '{"jsonrpc":"2.0","id":3,"result":null}'"#,
+        );
+        let mut transport = StrictStdioTransport::new(cmd).unwrap();
+        let response = transport.receive().await.expect("valid peer response");
+        let rmcp::model::JsonRpcMessage::Response(response) = response else {
+            panic!("expected response");
+        };
+        assert!(decode_ack("tasks/cancel", response.result, false).is_ok());
+        let rmcp::model::JsonRpcMessage::Response(response) = transport
+            .receive()
+            .await
+            .expect("valid empty update response")
+        else {
+            panic!("expected response");
+        };
+        assert!(decode_ack("tasks/update", response.result, true).is_ok());
         assert!(
-            create_reply["result"]
-                .get(tasks::TASK_WRAPPER_KEY)
-                .is_some()
+            transport.receive().await.is_none(),
+            "malformed response closes input"
         );
     }
 
     #[test]
-    fn guard_passes_non_task_messages_byte_identically() {
-        // A plain tools/call reply: untouched.
-        let mut call_reply = serde_json::json!({
-            "jsonrpc": "2.0", "id": 1,
-            "result": {"content": [{"type": "text", "text": "hi"}], "isError": false}
-        });
-        let before = call_reply.clone();
-        guard_response(&mut call_reply);
-        assert_eq!(call_reply, before);
-
-        // A cancel ack (resultType: complete, no task fields): untouched.
-        let mut ack = serde_json::json!({
-            "jsonrpc": "2.0", "id": 2, "result": {"resultType": "complete"}
-        });
-        let before = ack.clone();
-        guard_response(&mut ack);
-        assert_eq!(ack, before);
-
-        // A JSON-RPC error: untouched.
-        let mut error = serde_json::json!({
-            "jsonrpc": "2.0", "id": 3, "error": {"code": -32601, "message": "method not found"}
-        });
-        let before = error.clone();
-        guard_response(&mut error);
-        assert_eq!(error, before);
-
-        // A server notification: untouched.
-        let mut notif = serde_json::json!({
-            "jsonrpc": "2.0", "method": "notifications/progress", "params": {}
-        });
-        let before = notif.clone();
-        guard_response(&mut notif);
-        assert_eq!(notif, before);
-    }
-
-    /// The load-bearing guarantee (ADR-17-5-01 D1 amendment): after the
-    /// guard, rmcp's untagged `ServerResult` decode lands on `CustomResult`
-    /// for a task-shaped payload — never on the superseded `GetTaskResult`.
-    #[test]
-    fn guarded_task_reply_decodes_as_custom_result_not_get_task_result() {
-        let raw = std::fs::read_to_string(format!(
-            "{}/tests/fixtures/mcp/get_completed.json",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap();
-        let mut envelope: Value = serde_json::from_str(&raw).unwrap();
-        guard_response(&mut envelope);
-        let result = envelope.get("result").cloned().unwrap();
-        let decoded: ServerResult = serde_json::from_value(result).expect("decodes");
-        match decoded {
-            ServerResult::CustomResult(value) => {
-                let raw = tasks::unwrap_task_result(&value.0).expect("wrapped");
-                let reply: TaskGetReply = serde_json::from_value(raw).expect("our type decodes");
-                assert_eq!(reply.task.status, tasks::TaskStatus::Completed);
-                assert!(reply.result.is_some(), "inlined tool result survives");
-            }
-            other => panic!("guard failed: decoded as {other:?}, not CustomResult"),
+    fn task_ack_union_accepts_only_explicit_complete_or_empty_update() {
+        for (value, cancel, update) in [
+            (serde_json::json!({}), false, true),
+            (serde_json::json!({"resultType":"complete"}), true, true),
+            (
+                serde_json::json!({"resultType":"complete","_meta":{"x":1}}),
+                true,
+                true,
+            ),
+            // Reserved subscription metadata selects an earlier SDK union variant.
+            // Reject it rather than mistake a subscription result for an ack.
+            (
+                serde_json::json!({"resultType":"complete","_meta":{"io.modelcontextprotocol/subscriptionId":1}}),
+                false,
+                false,
+            ),
+            (serde_json::json!({"resultType":"pending"}), false, false),
+            (serde_json::json!({"unexpected":true}), false, false),
+            (
+                serde_json::json!({"resultType":"complete","unexpected":true}),
+                false,
+                false,
+            ),
+            (
+                serde_json::json!({"resultType":"complete","content":[]}),
+                false,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                decode_ack("tasks/cancel", wire(value.clone()), false).is_ok(),
+                cancel,
+                "{value}"
+            );
+            assert_eq!(
+                decode_ack("tasks/update", wire(value.clone()), true).is_ok(),
+                update,
+                "{value}"
+            );
         }
     }
 
-    /// Unguarded, the same fixture decodes as rmcp's superseded GetTaskResult
-    /// and loses the inlined result — the exact bug the shim exists to kill.
     #[test]
-    fn unguarded_task_reply_loses_inlined_payload() {
-        let raw = std::fs::read_to_string(format!(
-            "{}/tests/fixtures/mcp/get_completed.json",
+    fn captured_results_pass_through_sdk_union_and_preserve_payloads() {
+        let fixture = |name: &str| {
+            let path = format!("{}/tests/fixtures/mcp/{name}", env!("CARGO_MANIFEST_DIR"));
+            let envelope: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            wire(envelope["result"].clone())
+        };
+        let ServerResult::CreateTaskResult(created) = fixture("create_task.json") else {
+            panic!("captured creation did not decode as CreateTaskResult");
+        };
+        let task = from_sdk_task(created.task);
+        assert!(task.task_id.starts_with("task-"));
+        assert_eq!(task.ttl_ms, Some(300_000));
+        assert!(matches!(
+            fixture("call_sync_reply.json"),
+            ServerResult::CallToolResult(_)
+        ));
+        for name in [
+            "get_working.json",
+            "get_input_required.json",
+            "get_completed.json",
+            "get_completed_iserror.json",
+            "get_failed.json",
+            "get_cancelled.json",
+        ] {
+            let ServerResult::GetTaskResult(result) = fixture(name) else {
+                panic!("{name} did not decode as GetTaskResult");
+            };
+            let reply = decode_get(result, false).expect("converts typed task");
+            match name {
+                "get_input_required.json" => assert!(!reply.input_requests.unwrap().is_empty()),
+                "get_completed.json" => assert!(reply.result.unwrap().get("content").is_some()),
+                "get_completed_iserror.json" => assert_eq!(reply.result.unwrap()["isError"], true),
+                "get_failed.json" => assert_eq!(reply.error.unwrap().code, -32603),
+                _ => {}
+            }
+        }
+        for name in ["cancel_ack.json", "update_ack.json"] {
+            assert!(decode_ack(name, fixture(name), false).is_ok());
+        }
+    }
+
+    #[test]
+    fn captured_resume_decodes_as_typed_update() {
+        let path = format!(
+            "{}/tests/fixtures/mcp/22_tasks_update_resume.request.json",
             env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap();
-        let envelope: Value = serde_json::from_str(&raw).unwrap();
-        let result = envelope.get("result").cloned().unwrap();
-        let decoded: ServerResult = serde_json::from_value(result).expect("decodes");
-        assert!(
-            matches!(decoded, ServerResult::GetTaskResult(_)),
-            "rmcp decodes task-shaped replies into its superseded shape (measured)"
+        );
+        let request: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let request: ClientRequest = serde_json::from_value(request).expect("typed update decodes");
+        let ClientRequest::UpdateTaskRequest(update) = request else {
+            panic!("captured request must be tasks/update");
+        };
+        assert_eq!(
+            update.params.input_responses["elicit-1"]["action"],
+            "accept"
+        );
+        assert_eq!(
+            update.params.input_responses["elicit-1"]["content"]["confirm"],
+            true
         );
     }
 }
