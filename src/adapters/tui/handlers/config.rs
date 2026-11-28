@@ -287,15 +287,15 @@ mod tests {
     use std::sync::Arc;
 
     struct TestConfigStore {
-        inner: std::sync::Mutex<Arc<AppConfig>>,
+        inner: ArcSwap<AppConfig>,
     }
 
     impl ConfigStorePort for TestConfigStore {
         fn load(&self) -> Arc<AppConfig> {
-            self.inner.lock().unwrap().clone()
+            self.inner.load_full()
         }
         fn store(&self, config: AppConfig) {
-            *self.inner.lock().unwrap() = Arc::new(config);
+            self.inner.store(Arc::new(config));
         }
     }
 
@@ -331,8 +331,12 @@ mod tests {
     /// Drive the real two-pass reload handler; `overrides` are the startup
     /// `-c` overrides it re-applies.
     fn reload_outcome(overrides: Option<&serde_json::Value>) -> HandlerOutcome {
+        reload_outcome_with_cli(&test_cli(), overrides)
+    }
+
+    fn reload_outcome_with_cli(cli: &Cli, overrides: Option<&serde_json::Value>) -> HandlerOutcome {
         let store = TestConfigStore {
-            inner: std::sync::Mutex::new(Arc::new(test_config())),
+            inner: ArcSwap::from_pointee(test_config()),
         };
         let profile_swap = Arc::new(ArcSwap::from_pointee(Arc::new(
             crate::adapters::profile_resolver::noop::NoopProfileResolver,
@@ -353,8 +357,7 @@ mod tests {
             assembler: "passthrough".into(),
             skill_exposure: "l1-metadata".into(),
             skill_cache: Arc::new(crate::infrastructure::skill_cache::SkillCache::new_in_memory()),
-            sandbox_adapter: "noop".into(),
-            sandbox_startup_policy: crate::domain::models::sandbox::SandboxPolicy::Permissive,
+            sandbox: crate::domain::models::sandbox::SandboxSession::off(),
             sandbox_slot: Arc::new(arc_swap::ArcSwap::from_pointee(Arc::new(
                 crate::adapters::sandbox::NoOpSandbox,
             )
@@ -375,7 +378,7 @@ mod tests {
             a2a_peers: Vec::new(),
         });
         let ctx = ReloadContext {
-            cli: &test_cli(),
+            cli,
             config_store: &store,
             profile_store: &profile_swap,
             cli_config_overrides: overrides,
@@ -446,26 +449,25 @@ mod tests {
         }
     }
 
-    /// The real producer: a failing reload emits
-    /// `AppEvent::ConfigReloaded { error }`. A startup `-c` override of the
-    /// wrong type fails extraction and quotes its value in the diagnostic (as a
-    /// Rust `Debug` string, which escapes joiners and combining marks, so the
-    /// quoted cluster is a regional-indicator flag: two scalars, one grapheme,
-    /// not escaped), steered until it straddles byte 77.
+    /// The real reload reports a malformed file without echoing its contents.
+    /// Its path supplies a flag grapheme that crosses byte 77.
     #[test]
     fn display_width_reload_failure_event_has_no_cluster_fragment() {
         use crate::adapters::profile_resolver::noop::NoopProfileResolver;
         use unicode_segmentation::UnicodeSegmentation;
 
-        let cli = test_cli();
-        let overrides_for = |pad: usize| serde_json::json!({ "log_max_size_mb": format!("{}{}", "x".repeat(pad), F.repeat(6)) });
-        let (overrides, msg, start) = (0..=40)
+        let dir = tempfile::tempdir_in(".").expect("scratch directory");
+        let relative = std::path::Path::new(dir.path().file_name().unwrap());
+        let (cli, msg, start) = (0..=76)
             .find_map(|pad| {
-                let overrides = overrides_for(pad);
+                let path = relative.join(format!("{}{F}config.toml", "x".repeat(pad)));
+                std::fs::write(&path, "log_max_size_mb = [\n").unwrap();
+                let mut cli = test_cli();
+                cli.config_file = Some(path);
                 let err = crate::infrastructure::config::try_load_with_config_overrides(
                     &cli,
                     &NoopProfileResolver,
-                    Some(&overrides),
+                    None,
                 )
                 .err()?;
                 let msg = err.to_string();
@@ -473,12 +475,12 @@ mod tests {
                     .grapheme_indices(true)
                     .find(|(at, g)| *g == F && *at < 77 && 77 < *at + g.len())
                     .map(|(at, _)| at)?;
-                Some((overrides, msg, start))
+                Some((cli, msg, start))
             })
-            .expect("an override text that puts a flag cluster across byte 77");
+            .expect("a config path that puts a flag cluster across byte 77");
 
         let HandlerOutcome::Notify(AppEvent::ConfigReloaded { success, error, .. }) =
-            reload_outcome(Some(&overrides))
+            reload_outcome_with_cli(&cli, None)
         else {
             panic!("expected Notify(ConfigReloaded)");
         };

@@ -1289,6 +1289,11 @@ async fn acp_composition_fetches_live_while_one_shot_cli_only_seeds() {
     models(&server, 200, json!([{"id":"headless-account-model"}])).await;
     let cfg = remote_config("openai", format!("{}/v1", server.uri()));
     let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir_in(env!("HOME")).unwrap();
+    let workspace_path = std::fs::canonicalize(workspace.path()).unwrap();
+    let data_path = std::fs::canonicalize(data.path()).unwrap();
+    assert!(!data_path.starts_with(&workspace_path) && !workspace_path.starts_with(&data_path));
+    world.set("RUSTAIN_DATA_DIR", data.path());
     let core = rustain::infrastructure::composition::build_acp_core(
         &cfg,
         workspace.path(),

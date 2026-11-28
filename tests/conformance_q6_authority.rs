@@ -125,6 +125,28 @@ fn assert_unspendable(admission: &AuthorityAdmission, why: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn k6_first_initialization_then_verified_restart_preserves_spend() {
+    // Model process exit without unrelated fixtures forking while the lease is open.
+    const CHILD: &str = "RUSTAIN_TEST_Q6_AUTHORITY_RESTART_CHILD";
+    if rustain::infrastructure::utils::env_var_trimmed(CHILD).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "conformance_q6_authority::k6_first_initialization_then_verified_restart_preserves_spend",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success()
+                && String::from_utf8_lossy(&child.stdout).contains("1 passed; 0 failed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+
     let world = world();
 
     // Authorized first initialization: no history, no anchor.

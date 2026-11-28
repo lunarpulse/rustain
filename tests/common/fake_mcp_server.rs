@@ -447,6 +447,11 @@ impl ServerHandler for FakeServer {
                 }
                 std::future::pending::<Result<ListToolsResult, McpError>>().await
             } else {
+                // This records receipt of tools/list only; it does not prove
+                // that the client has installed the returned service.
+                if let Some(path) = std::env::var_os("FAKE_MCP_LISTED_FILE") {
+                    let _ = std::fs::write(path, b"listed");
+                }
                 Ok(ListToolsResult::with_all_items(Self::tools()))
             }
         }

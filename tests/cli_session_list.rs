@@ -25,6 +25,36 @@ fn rustain_cmd() -> Command {
     Command::cargo_bin("rustain").unwrap()
 }
 
+fn session_cmd(workspace: &Path, home: &Path) -> Command {
+    let mut cmd = rustain_cmd();
+    cmd.env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("RUSTAIN_CONFIG_DIR", home.join("config"))
+        .env("RUSTAIN_DATA_DIR", home.join("data"))
+        .current_dir(workspace)
+        .arg("session");
+    cmd
+}
+
+fn activate_store(workspace: &Path, home: &Path) -> PathBuf {
+    let output = session_cmd(workspace, home)
+        .args(["upgrade-store", "--ack-offline"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    stdout
+        .trim()
+        .strip_prefix("Session store active at ")
+        .unwrap()
+        .into()
+}
+
 struct EmptyWorkspaceReader;
 
 #[async_trait]
@@ -133,23 +163,6 @@ fn write_registry(data_dir: &Path, workspaces: &[(&Path, i64)]) {
     .unwrap();
 }
 
-async fn make_workspace_fixture(
-    dir: &Path,
-    id: &str,
-    title: &str,
-    updated_at: i64,
-    message_count: usize,
-) {
-    let sessions_dir = dir.join(".claude").join("sessions");
-    tokio::fs::create_dir_all(&sessions_dir).await.unwrap();
-    write_dir_session(
-        &sessions_dir,
-        id,
-        &meta(id, title, updated_at, message_count),
-    )
-    .await;
-}
-
 // =========================================================================
 // P0-12: offline-safe + no provider construction
 // =========================================================================
@@ -187,34 +200,40 @@ async fn p0_12_run_session_list_all_does_not_construct_provider() {
 #[tokio::test]
 #[serial(session_cli)]
 async fn p0_13_session_list_all_is_read_only() {
-    let data_dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir_in(env!("HOME")).unwrap();
+    let data_dir = home.path().join("data");
     let current = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
-    unsafe {
-        std::env::set_var("RUSTAIN_DATA_DIR", data_dir.path());
-    }
 
-    make_workspace_fixture(current.path(), "curr-sess", "Current", 300, 2).await;
-    make_workspace_fixture(other.path(), "other-sess", "Other", 200, 1).await;
-    write_registry(data_dir.path(), &[(other.path(), 200)]);
-
-    let current_sessions = current.path().join(".claude").join("sessions");
-    let other_sessions = other.path().join(".claude").join("sessions");
+    let current_sessions = activate_store(current.path(), home.path());
+    let other_sessions = activate_store(other.path(), home.path());
+    write_dir_session(
+        &current_sessions,
+        "curr-sess",
+        &meta("curr-sess", "Current", 300, 2),
+    )
+    .await;
+    write_dir_session(
+        &other_sessions,
+        "other-sess",
+        &meta("other-sess", "Other", 200, 1),
+    )
+    .await;
+    write_registry(&data_dir, &[(other.path(), 200)]);
     let (current_paths_before, current_hashes_before) = snapshot_dir(&current_sessions);
     let (other_paths_before, other_hashes_before) = snapshot_dir(&other_sessions);
-    let registry_before = std::fs::read_to_string(registry_path(data_dir.path())).unwrap();
-    let registry_mtime_before = std::fs::metadata(registry_path(data_dir.path()))
+    let registry_before = std::fs::read_to_string(registry_path(&data_dir)).unwrap();
+    let registry_mtime_before = std::fs::metadata(registry_path(&data_dir))
         .unwrap()
         .modified()
         .unwrap();
 
-    let mut cmd = rustain_cmd();
-    cmd.current_dir(current.path())
-        .env("RUSTAIN_DATA_DIR", data_dir.path())
-        .arg("session")
-        .arg("list")
-        .arg("--all");
-    cmd.assert().success();
+    session_cmd(current.path(), home.path())
+        .args(["list", "--all"])
+        .assert()
+        .success()
+        .stdout(contains("Current"))
+        .stdout(contains("Other"));
 
     let (current_paths_after, current_hashes_after) = snapshot_dir(&current_sessions);
     let (other_paths_after, other_hashes_after) = snapshot_dir(&other_sessions);
@@ -224,11 +243,11 @@ async fn p0_13_session_list_all_is_read_only() {
     assert_eq!(other_hashes_before, other_hashes_after);
     assert_eq!(
         registry_before,
-        std::fs::read_to_string(registry_path(data_dir.path())).unwrap()
+        std::fs::read_to_string(registry_path(&data_dir)).unwrap()
     );
     assert_eq!(
         registry_mtime_before,
-        std::fs::metadata(registry_path(data_dir.path()))
+        std::fs::metadata(registry_path(&data_dir))
             .unwrap()
             .modified()
             .unwrap()
@@ -271,14 +290,14 @@ async fn p0_10_flat_and_dir_dedup() {
 #[serial(session_cli)]
 async fn e2e_session_list_human_table() {
     let dir = tempfile::tempdir().unwrap();
-    let sessions_dir = dir.path().join(".claude").join("sessions");
-    tokio::fs::create_dir_all(&sessions_dir).await.unwrap();
+    let home = tempfile::tempdir_in(env!("HOME")).unwrap();
+    let sessions_dir = activate_store(dir.path(), home.path());
 
     write_dir_session(&sessions_dir, "sess-a", &meta("sess-a", "Alpha", 200, 2)).await;
     write_dir_session(&sessions_dir, "sess-b", &meta("sess-b", "Beta", 300, 1)).await;
 
-    let mut cmd = rustain_cmd();
-    cmd.current_dir(dir.path()).arg("session").arg("list");
+    let mut cmd = session_cmd(dir.path(), home.path());
+    cmd.arg("list");
     cmd.assert().success().stdout(contains("Alpha"));
 
     let output = cmd.output().unwrap();
@@ -292,8 +311,8 @@ async fn e2e_session_list_human_table() {
 #[serial(session_cli)]
 async fn e2e_session_list_json_envelope_includes_workspace() {
     let dir = tempfile::tempdir().unwrap();
-    let sessions_dir = dir.path().join(".claude").join("sessions");
-    tokio::fs::create_dir_all(&sessions_dir).await.unwrap();
+    let home = tempfile::tempdir_in(env!("HOME")).unwrap();
+    let sessions_dir = activate_store(dir.path(), home.path());
 
     write_dir_session(
         &sessions_dir,
@@ -302,11 +321,8 @@ async fn e2e_session_list_json_envelope_includes_workspace() {
     )
     .await;
 
-    let mut cmd = rustain_cmd();
-    cmd.current_dir(dir.path())
-        .arg("session")
-        .arg("list")
-        .arg("--json");
+    let mut cmd = session_cmd(dir.path(), home.path());
+    cmd.arg("list").arg("--json");
     cmd.assert().success();
 
     let output = cmd.output().unwrap();
@@ -325,15 +341,27 @@ async fn e2e_session_list_json_envelope_includes_workspace() {
 #[tokio::test]
 #[serial(session_cli)]
 async fn e2e_session_list_all_human_table() {
-    let data_dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir_in(env!("HOME")).unwrap();
     let current = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
     let dead = tempfile::tempdir().unwrap();
 
-    make_workspace_fixture(current.path(), "curr-sess", "Current", 300, 2).await;
-    make_workspace_fixture(other.path(), "other-sess", "Other", 200, 1).await;
+    let current_store = activate_store(current.path(), home.path());
+    let other_store = activate_store(other.path(), home.path());
+    write_dir_session(
+        &current_store,
+        "curr-sess",
+        &meta("curr-sess", "Current", 300, 2),
+    )
+    .await;
+    write_dir_session(
+        &other_store,
+        "other-sess",
+        &meta("other-sess", "Other", 200, 1),
+    )
+    .await;
     write_registry(
-        data_dir.path(),
+        &home.path().join("data"),
         &[
             (current.path(), 300),
             (other.path(), 200),
@@ -341,12 +369,8 @@ async fn e2e_session_list_all_human_table() {
         ],
     );
 
-    let mut cmd = rustain_cmd();
-    cmd.current_dir(current.path())
-        .env("RUSTAIN_DATA_DIR", data_dir.path())
-        .arg("session")
-        .arg("list")
-        .arg("--all");
+    let mut cmd = session_cmd(current.path(), home.path());
+    cmd.arg("list").arg("--all");
     cmd.assert().success();
 
     let output = cmd.output().unwrap();
@@ -372,24 +396,31 @@ async fn e2e_session_list_all_human_table() {
 #[tokio::test]
 #[serial(session_cli)]
 async fn e2e_session_list_all_json_composite_workspace_address() {
-    let data_dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir_in(env!("HOME")).unwrap();
     let current = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
 
-    make_workspace_fixture(current.path(), "same-id", "Current Same", 300, 2).await;
-    make_workspace_fixture(other.path(), "same-id", "Other Same", 200, 1).await;
+    let current_store = activate_store(current.path(), home.path());
+    let other_store = activate_store(other.path(), home.path());
+    write_dir_session(
+        &current_store,
+        "same-id",
+        &meta("same-id", "Current Same", 300, 2),
+    )
+    .await;
+    write_dir_session(
+        &other_store,
+        "same-id",
+        &meta("same-id", "Other Same", 200, 1),
+    )
+    .await;
     write_registry(
-        data_dir.path(),
+        &home.path().join("data"),
         &[(current.path(), 300), (other.path(), 200)],
     );
 
-    let mut cmd = rustain_cmd();
-    cmd.current_dir(current.path())
-        .env("RUSTAIN_DATA_DIR", data_dir.path())
-        .arg("session")
-        .arg("list")
-        .arg("--all")
-        .arg("--json");
+    let mut cmd = session_cmd(current.path(), home.path());
+    cmd.arg("list").arg("--all").arg("--json");
     cmd.assert().success();
 
     let output = cmd.output().unwrap();
@@ -413,21 +444,17 @@ async fn e2e_session_list_all_json_composite_workspace_address() {
 #[serial(session_cli)]
 async fn e2e_session_list_empty_state() {
     let dir = tempfile::tempdir().unwrap();
-    let sessions_dir = dir.path().join(".claude").join("sessions");
-    tokio::fs::create_dir_all(&sessions_dir).await.unwrap();
+    let home = tempfile::tempdir_in(env!("HOME")).unwrap();
+    activate_store(dir.path(), home.path());
 
-    let mut cmd = rustain_cmd();
-    cmd.current_dir(dir.path()).arg("session").arg("list");
+    let mut cmd = session_cmd(dir.path(), home.path());
+    cmd.arg("list");
     cmd.assert()
         .success()
         .stdout(contains("No saved sessions in this workspace yet."));
 
-    let mut cmd_json = rustain_cmd();
-    cmd_json
-        .current_dir(dir.path())
-        .arg("session")
-        .arg("list")
-        .arg("--json");
+    let mut cmd_json = session_cmd(dir.path(), home.path());
+    cmd_json.arg("list").arg("--json");
     cmd_json.assert().success();
 
     let output = cmd_json.output().unwrap();
@@ -445,14 +472,14 @@ async fn e2e_session_list_empty_state() {
 #[serial(session_cli)]
 async fn e2e_session_list_shows_full_id_and_message_count() {
     let dir = tempfile::tempdir().unwrap();
-    let sessions_dir = dir.path().join(".claude").join("sessions");
-    tokio::fs::create_dir_all(&sessions_dir).await.unwrap();
+    let home = tempfile::tempdir_in(env!("HOME")).unwrap();
+    let sessions_dir = activate_store(dir.path(), home.path());
 
     let id = "very-long-session-id-12345";
     write_dir_session(&sessions_dir, id, &meta(id, "Count", 500, 7)).await;
 
-    let mut cmd = rustain_cmd();
-    cmd.current_dir(dir.path()).arg("session").arg("list");
+    let mut cmd = session_cmd(dir.path(), home.path());
+    cmd.arg("list");
     let output = cmd.output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains(id));

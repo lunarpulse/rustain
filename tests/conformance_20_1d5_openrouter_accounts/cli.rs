@@ -550,7 +550,7 @@ async fn pty_paste_flow_evidence() {
         .args(["-qec", &command, "/dev/null"])
         .env_clear()
         .envs(&fixture.env)
-        .current_dir(fixture.home.path())
+        .current_dir(fixture.home.path().join("workspace"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

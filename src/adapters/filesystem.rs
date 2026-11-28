@@ -14,9 +14,12 @@ use crate::domain::errors::StorageError;
 use crate::domain::models::{Conversation, ConversationSummary, ImageReference, SessionMeta};
 use crate::domain::ports::{StoragePort, WorkspaceRegistrarPort};
 
+mod legacy_validation;
 mod scratch;
 mod session_authority;
 mod txn;
+
+pub(crate) use legacy_validation::validate_legacy_staging;
 
 #[cfg(test)]
 mod fence_tests;
@@ -25,6 +28,44 @@ mod scratch_tests;
 
 use session_authority::Intent;
 use txn::Cut;
+// A 64 MiB worker file expands to under 86 MiB in the snapshot envelope.
+const MAX_SNAPSHOT_ENVELOPE: u64 = 96 * 1024 * 1024;
+
+async fn read_snapshot_envelope(path: &Path) -> Result<serde_json::Value, StorageError> {
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| StorageError::IoError(e.to_string()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SNAPSHOT_ENVELOPE + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| StorageError::IoError(e.to_string()))?;
+    if bytes.len() as u64 > MAX_SNAPSHOT_ENVELOPE {
+        return Err(StorageError::SerializationError(
+            "snapshot envelope too large".into(),
+        ));
+    }
+    serde_json::from_slice(&bytes).map_err(|e| StorageError::SerializationError(e.to_string()))
+}
+
+async fn snapshots_have_pending<'a>(
+    paths: impl Iterator<Item = &'a PathBuf>,
+) -> Result<bool, StorageError> {
+    for path in paths {
+        let envelope = read_snapshot_envelope(path).await?;
+        if envelope
+            .get("mutation_pending")
+            .is_some_and(|v| v != false && !v.is_null())
+            || envelope
+                .get("rewind_in_flight")
+                .is_some_and(|v| v != false && !v.is_null())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 /// Compute a content-addressed hash of image bytes for filename generation.
 ///
@@ -108,6 +149,11 @@ pub struct FileSystemStorage {
     /// constructors. Production composition root SHOULD use
     /// [`with_workspace_root`] to pass the real workspace root.
     workspace_root: Option<PathBuf>,
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    file_worker: Option<(
+        Arc<tokio::sync::Mutex<crate::adapters::workspace_worker::WorkspaceWorker>>,
+        PathBuf,
+    )>,
     /// Best-effort session-persistence side-effect for Story 13.5a-1.
     workspace_registrar: Option<Arc<dyn WorkspaceRegistrarPort>>,
     /// Performance throttle only. Correctness lives in the registrar's
@@ -144,6 +190,8 @@ impl FileSystemStorage {
         Self {
             sessions_dir,
             workspace_root: None,
+            #[cfg(all(target_os = "linux", feature = "sandbox"))]
+            file_worker: None,
             workspace_registrar: None,
             last_noted: Arc::new(AtomicU64::new(0)),
             snapshot_retention_count: Some(100),
@@ -158,10 +206,33 @@ impl FileSystemStorage {
         Self {
             sessions_dir,
             workspace_root: Some(workspace_root),
+            #[cfg(all(target_os = "linux", feature = "sandbox"))]
+            file_worker: None,
             workspace_registrar: None,
             last_noted: Arc::new(AtomicU64::new(0)),
             snapshot_retention_count: Some(100),
         }
+    }
+
+    /// Attach a worker verified against this storage's external sessions directory.
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    pub(crate) fn with_file_worker(
+        mut self,
+        checked: crate::adapters::workspace_worker::CheckedWorkspaceWorker,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.sessions_dir == checked.sessions(),
+            "workspace worker was checked for a different session store"
+        );
+        let root = self.workspace_root.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("workspace worker requires an explicit workspace root")
+        })?;
+        anyhow::ensure!(
+            std::fs::canonicalize(root)? == checked.root(),
+            "workspace worker was checked for a different workspace"
+        );
+        self.file_worker = Some((checked.worker(), checked.root().to_path_buf()));
+        Ok(self)
     }
 
     /// Override the snapshot retention count (for tests or CLI override).
@@ -816,6 +887,10 @@ impl StoragePort for FileSystemStorage {
         Ok(self.load_with_base(id).await?.map(|(conv, _)| conv))
     }
 
+    async fn inspect_conversation(&self, id: &str) -> Result<Option<Conversation>, StorageError> {
+        Ok(self.inspect_with_base(id).await?.map(|(conv, _)| conv))
+    }
+
     async fn list_conversations(&self) -> Result<Vec<ConversationSummary>, StorageError> {
         self.list_conversations_inner(true).await
     }
@@ -920,6 +995,12 @@ impl StoragePort for FileSystemStorage {
         path: &std::path::Path,
         content: &[u8],
     ) -> Result<(), StorageError> {
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        if self.file_worker.is_some() {
+            return Err(StorageError::NotSupported(
+                "use authorized snapshot for enforced workspace".into(),
+            ));
+        }
         use sha2::{Digest, Sha256};
 
         // DF-110 (AC4): Stream-encode large files using base64::write::EncoderWriter
@@ -1101,6 +1182,132 @@ impl StoragePort for FileSystemStorage {
         Ok(())
     }
 
+    async fn snapshot_authorized_file(
+        &self,
+        conversation_id: &str,
+        checkpoint: crate::domain::models::checkpoint::CheckpointId,
+        path: &crate::domain::ports::AuthorizedSnapshotPath,
+        original: Option<&[u8]>,
+    ) -> Result<(), StorageError> {
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        {
+            use base64::Engine as _;
+            let absolute = self.authorized_absolute(path.as_path())?;
+            let display = absolute
+                .to_str()
+                .ok_or_else(|| StorageError::NotSupported("non-UTF8 snapshot path".into()))?;
+            let hash = content_hash(absolute.as_os_str().as_encoded_bytes());
+            let dir = self.snapshots_dir(conversation_id);
+            tokio::fs::create_dir_all(&dir)
+                .await
+                .map_err(|e| StorageError::IoError(e.to_string()))?;
+            let dest = dir.join(format!("{}_{}", checkpoint.0, hash));
+            let mut envelope = if tokio::fs::try_exists(&dest)
+                .await
+                .map_err(|e| StorageError::IoError(e.to_string()))?
+            {
+                let existing = read_snapshot_envelope(&dest).await?;
+                if existing.get("path").and_then(|v| v.as_str()) != Some(display) {
+                    return Err(StorageError::NotSupported(
+                        "snapshot path identity mismatch".into(),
+                    ));
+                }
+                if existing
+                    .get("mutation_pending")
+                    .is_some_and(|v| v != false && !v.is_null())
+                    || existing
+                        .get("rewind_in_flight")
+                        .is_some_and(|v| v != false && !v.is_null())
+                {
+                    return Err(StorageError::Indeterminate(
+                        "snapshot has an unresolved mutation".into(),
+                    ));
+                }
+                existing
+            } else {
+                let bytes = original.unwrap_or_default();
+                serde_json::json!({
+                    "schema_version": 3, "conversation_id": conversation_id,
+                    "checkpoint_id": checkpoint.0, "path": display, "path_hash": hash,
+                    "original_hash": format!("sha256:{:x}", Sha256::digest(bytes)),
+                    "original_content_b64": base64::engine::general_purpose::STANDARD.encode(bytes),
+                    "file_existed": original.is_some(), "expected_current_hash": null,
+                    "created_at_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
+                })
+            };
+            envelope["mutation_pending"] = true.into();
+            let data = serde_json::to_vec_pretty(&envelope)
+                .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+            Self::atomic_write(&self.sessions_dir, dest.clone(), data)
+                .await
+                .map_err(|(_, e)| StorageError::IoError(e.to_string()))?;
+            // The tool may mutate only after both the envelope and its directory entry
+            // have reached durable storage. Also persist newly-created directory entries.
+            for path in [Some(dest.as_path()), Some(dir.as_path()), dir.parent()]
+                .into_iter()
+                .flatten()
+            {
+                tokio::fs::File::open(path)
+                    .await
+                    .map_err(|e| StorageError::IoError(e.to_string()))?
+                    .sync_all()
+                    .await
+                    .map_err(|e| StorageError::IoError(e.to_string()))?;
+            }
+            return Ok(());
+        }
+        #[cfg(not(all(target_os = "linux", feature = "sandbox")))]
+        {
+            let _ = (conversation_id, checkpoint, path, original);
+            Err(StorageError::NotSupported(
+                "snapshot_authorized_file".into(),
+            ))
+        }
+    }
+
+    async fn finalize_authorized_snapshot(
+        &self,
+        conversation_id: &str,
+        checkpoint: crate::domain::models::checkpoint::CheckpointId,
+        path: &crate::domain::ports::AuthorizedSnapshotPath,
+        post: Option<&[u8]>,
+    ) -> Result<(), StorageError> {
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        {
+            let absolute = self.authorized_absolute(path.as_path())?;
+            let hash = content_hash(absolute.as_os_str().as_encoded_bytes());
+            let dest = self
+                .snapshots_dir(conversation_id)
+                .join(format!("{}_{}", checkpoint.0, hash));
+            let mut envelope = read_snapshot_envelope(&dest).await?;
+            if envelope.get("path").and_then(|v| v.as_str()) != absolute.to_str()
+                || envelope.get("mutation_pending").and_then(|v| v.as_bool()) != Some(true)
+            {
+                return Err(StorageError::Indeterminate(
+                    "snapshot is not pending for this path".into(),
+                ));
+            }
+            envelope["expected_current_hash"] = serde_json::Value::String(match post {
+                Some(bytes) => format!("sha256:{:x}", Sha256::digest(bytes)),
+                None => "absent".into(),
+            });
+            envelope["mutation_pending"] = false.into();
+            let updated = serde_json::to_vec_pretty(&envelope)
+                .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+            Self::atomic_write(&self.sessions_dir, dest, updated)
+                .await
+                .map_err(|(_, e)| StorageError::IoError(e.to_string()))?;
+            return Ok(());
+        }
+        #[cfg(not(all(target_os = "linux", feature = "sandbox")))]
+        {
+            let _ = (conversation_id, checkpoint, path, post);
+            Err(StorageError::NotSupported(
+                "finalize_authorized_snapshot".into(),
+            ))
+        }
+    }
+
     async fn revert_file_snapshots(
         &self,
         conversation_id: &str,
@@ -1114,10 +1321,15 @@ impl StoragePort for FileSystemStorage {
 
         let snapshots_dir = self.snapshots_dir(conversation_id);
 
-        let log = self
-            .load_checkpoint_log(conversation_id)
-            .await
-            .unwrap_or_default();
+        let log_result = self.load_checkpoint_log(conversation_id).await;
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        let log = if self.file_worker.is_some() {
+            log_result?
+        } else {
+            log_result.unwrap_or_default()
+        };
+        #[cfg(not(all(target_os = "linux", feature = "sandbox")))]
+        let log = log_result.unwrap_or_default();
         let revert_cp_ids: std::collections::HashSet<u64> = log
             .entries
             .iter()
@@ -1133,9 +1345,7 @@ impl StoragePort for FileSystemStorage {
             snapshots_dir.display()
         );
 
-        // When revert_cp_ids is empty (e.g. crash recovery after truncation
-        // pruned the log), fall back to reverting ALL remaining snapshots.
-        let revert_all = revert_cp_ids.is_empty();
+        // An empty set means no checkpoint is after the target, including during recovery.
 
         // 1. Read the snapshots directory. Return empty if it doesn't exist.
         let mut entries = match tokio::fs::read_dir(&snapshots_dir).await {
@@ -1156,7 +1366,6 @@ impl StoragePort for FileSystemStorage {
 
         // 2. Collect snapshot file entries: parse filename to (cp_id, path_hash).
         // Filename format: "{cp_id}_{path_hash}" (no extension).
-        // Include all when reverting from crash recovery, otherwise filter by set.
         let mut candidates: Vec<(u64, String, PathBuf)> = Vec::new();
         while let Ok(Some(entry)) = entries.next_entry().await {
             let fname = entry.file_name().to_string_lossy().to_string();
@@ -1174,7 +1383,7 @@ impl StoragePort for FileSystemStorage {
                 .and_then(|(first, rest)| rest.first().map(|h| (*first, *h)))
             {
                 if let Ok(cp_id) = cp_str.parse::<u64>() {
-                    if revert_all || revert_cp_ids.contains(&cp_id) {
+                    if revert_cp_ids.contains(&cp_id) {
                         candidates.push((cp_id, hash_str.to_string(), entry.path()));
                     }
                 }
@@ -1229,13 +1438,21 @@ impl StoragePort for FileSystemStorage {
 
         // 5. Process each surviving snapshot.
         let mut results: Vec<RevertedFile> = Vec::new();
-        for entry in deduped.values() {
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        let mut worker_resolved = std::collections::HashSet::new();
+        let mut ambient_resolved = std::collections::HashSet::new();
+        let mut pending_paths = std::collections::HashSet::new();
+        for (path_hash, entry) in &deduped {
             let snapshot_path = &entry.restore_from;
 
             // Read the OLDEST snapshot envelope (original content for restoration).
             let envelope_bytes = match tokio::fs::read(snapshot_path).await {
                 Ok(b) => b,
                 Err(e) => {
+                    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+                    if self.file_worker.is_some() {
+                        return Err(StorageError::IoError(format!("read snapshot: {e}")));
+                    }
                     tracing::warn!("Failed to read snapshot {:?}: {}", snapshot_path, e);
                     continue;
                 }
@@ -1243,6 +1460,12 @@ impl StoragePort for FileSystemStorage {
             let envelope: serde_json::Value = match serde_json::from_slice(&envelope_bytes) {
                 Ok(v) => v,
                 Err(e) => {
+                    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+                    if self.file_worker.is_some() {
+                        return Err(StorageError::SerializationError(format!(
+                            "parse snapshot: {e}"
+                        )));
+                    }
                     tracing::warn!("Failed to parse snapshot {:?}: {}", snapshot_path, e);
                     continue;
                 }
@@ -1265,6 +1488,24 @@ impl StoragePort for FileSystemStorage {
                 .to_string();
 
             let file_path = PathBuf::from(&stored_path_str);
+            if snapshots_have_pending(
+                candidates
+                    .iter()
+                    .filter(|(_, hash, _)| hash == path_hash)
+                    .map(|(_, _, path)| path),
+            )
+            .await?
+            {
+                pending_paths.insert(path_hash.clone());
+                results.push(RevertedFile {
+                    path: file_path,
+                    status: RevertStatus::Conflict {
+                        expected_hash: "mutation acknowledgement pending".into(),
+                        actual_hash: "unknown".into(),
+                    },
+                });
+                continue;
+            }
 
             tracing::debug!(
                 "revert_file_snapshots: processing path={}, existed={:?}",
@@ -1297,12 +1538,57 @@ impl StoragePort for FileSystemStorage {
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string())
             };
+            let newest_expected_hash = if self.workspace_root.is_some()
+                && entry.conflict_from != entry.restore_from
+            {
+                let latest = read_snapshot_envelope(&entry.conflict_from).await?;
+                if latest.get("path").and_then(|v| v.as_str()) != Some(stored_path_str.as_str()) {
+                    return Err(StorageError::NotSupported(
+                        "snapshot path identity mismatch".into(),
+                    ));
+                }
+                latest
+                    .get("expected_current_hash")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            } else {
+                newest_expected_hash
+            };
+            #[cfg(all(target_os = "linux", feature = "sandbox"))]
+            let newest_expected_hash = if self.file_worker.is_some()
+                && entry.conflict_from != entry.restore_from
+            {
+                let bytes = tokio::fs::read(&entry.conflict_from)
+                    .await
+                    .map_err(|e| StorageError::IoError(e.to_string()))?;
+                let latest: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+                if latest.get("path").and_then(|v| v.as_str()) != Some(stored_path_str.as_str()) {
+                    return Err(StorageError::NotSupported(
+                        "snapshot path identity mismatch".into(),
+                    ));
+                }
+                latest
+                    .get("expected_current_hash")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            } else {
+                newest_expected_hash
+            };
 
             // Decode the stored content.
             let stored_content =
                 match base64::engine::general_purpose::STANDARD.decode(&stored_content_b64) {
                     Ok(bytes) => bytes,
                     Err(e) => {
+                        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+                        if self.file_worker.is_some() {
+                            return Err(StorageError::SerializationError(format!(
+                                "decode snapshot: {e}"
+                            )));
+                        }
                         tracing::warn!(
                             "Failed to decode snapshot content for {}: {}",
                             stored_path_str,
@@ -1317,6 +1603,96 @@ impl StoragePort for FileSystemStorage {
                 Some(existed) => !existed,
                 None => stored_content_b64.is_empty(), // v1 fallback
             };
+            #[cfg(all(target_os = "linux", feature = "sandbox"))]
+            if self.file_worker.is_some() {
+                let paths: Vec<PathBuf> = candidates
+                    .iter()
+                    .filter(|(_, hash, _)| hash == path_hash)
+                    .map(|(_, _, path)| path.clone())
+                    .collect();
+                let status = self
+                    .worker_revert_snapshot(
+                        &file_path,
+                        &paths,
+                        stored_content,
+                        file_was_absent_pre_checkpoint,
+                        stored_hash,
+                        newest_expected_hash,
+                    )
+                    .await?;
+                if matches!(status, RevertStatus::Restored) {
+                    worker_resolved.insert(path_hash.clone());
+                }
+                results.push(RevertedFile {
+                    path: file_path,
+                    status,
+                });
+                continue;
+            }
+            #[cfg(unix)]
+            if let Some(root) = &self.workspace_root {
+                let root = root.clone();
+                let target = file_path.clone();
+                let expected = newest_expected_hash.clone();
+                let status = tokio::task::spawn_blocking(move || {
+                    let resolved =
+                        crate::adapters::path_confinement::resolve_ambient_rewind_target(
+                            &root, &target,
+                        )
+                        .map_err(|e| {
+                            StorageError::IoError(format!("resolve snapshot target: {e}"))
+                        })?;
+                    let current = resolved.original();
+                    let actual = current
+                        .map(|bytes| format!("sha256:{:x}", Sha256::digest(bytes)))
+                        .unwrap_or_else(|| "absent".into());
+                    if let Some(expected) = &expected {
+                        if expected != &actual {
+                            return Ok::<RevertStatus, StorageError>(RevertStatus::Conflict {
+                                expected_hash: expected.clone(),
+                                actual_hash: actual,
+                            });
+                        }
+                    } else if (file_was_absent_pre_checkpoint && current.is_none())
+                        || (!file_was_absent_pre_checkpoint && actual == stored_hash)
+                    {
+                        return Ok(RevertStatus::Restored);
+                    }
+                    if file_was_absent_pre_checkpoint {
+                        if current.is_some() {
+                            resolved.delete().map_err(|e| {
+                                StorageError::IoError(format!("delete snapshot target: {e}"))
+                            })?;
+                        }
+                    } else {
+                        resolved.commit(&stored_content).map_err(|e| {
+                            StorageError::IoError(format!("restore snapshot target: {e}"))
+                        })?;
+                    }
+                    Ok(RevertStatus::Restored)
+                })
+                .await
+                .map_err(|e| StorageError::Indeterminate(format!("snapshot rewind task: {e}")))??;
+                if matches!(status, RevertStatus::Restored) {
+                    ambient_resolved.insert(path_hash.clone());
+                }
+                results.push(RevertedFile {
+                    path: file_path,
+                    status,
+                });
+                continue;
+            }
+            #[cfg(not(unix))]
+            if let Some(root) = &self.workspace_root {
+                let workspace = std::fs::canonicalize(root).map_err(|e| {
+                    StorageError::IoError(format!("resolve snapshot workspace: {e}"))
+                })?;
+                legacy_validation::validate_snapshot_target(&workspace, &file_path).map_err(
+                    |e| StorageError::NotSupported(format!("unsafe snapshot target: {e}")),
+                )?;
+            }
+            #[cfg(not(all(target_os = "linux", feature = "sandbox")))]
+            let _ = path_hash;
 
             // Read current file content.
             let current_read = tokio::fs::read(&file_path).await;
@@ -1342,10 +1718,13 @@ impl StoragePort for FileSystemStorage {
                             actual_hash: current_hash,
                         }
                     } else {
-                        if let Err(e) = tokio::fs::remove_file(&file_path).await {
-                            tracing::warn!("Failed to delete file {:?}: {}", file_path, e);
+                        match tokio::fs::remove_file(&file_path).await {
+                            Ok(()) => RevertStatus::Restored,
+                            Err(e) => {
+                                tracing::warn!("Failed to delete file {:?}: {}", file_path, e);
+                                RevertStatus::NoSnapshot
+                            }
                         }
-                        RevertStatus::Restored
                     }
                 }
                 Ok(current_bytes) => {
@@ -1420,6 +1799,9 @@ impl StoragePort for FileSystemStorage {
                 file_path.display(),
                 status
             );
+            if matches!(status, RevertStatus::Restored) {
+                ambient_resolved.insert(path_hash.clone());
+            }
 
             results.push(RevertedFile {
                 path: file_path,
@@ -1432,6 +1814,23 @@ impl StoragePort for FileSystemStorage {
         // 6. Delete ALL snapshot files for cp_id >= after_checkpoint (including those
         //    that were deduped-out in step 4).
         for (cp_id, _path_hash, file_path) in &candidates {
+            if pending_paths.contains(_path_hash) {
+                continue;
+            }
+            #[cfg(all(target_os = "linux", feature = "sandbox"))]
+            if self.file_worker.is_some() && !worker_resolved.contains(_path_hash) {
+                continue;
+            }
+            if !ambient_resolved.contains(_path_hash) {
+                #[cfg(all(target_os = "linux", feature = "sandbox"))]
+                if self.file_worker.is_some() {
+                    // Successful worker paths are tracked separately.
+                } else {
+                    continue;
+                }
+                #[cfg(not(all(target_os = "linux", feature = "sandbox")))]
+                continue;
+            }
             let _ = cp_id; // already filtered to >= after_checkpoint above
             if let Err(e) = tokio::fs::remove_file(file_path).await {
                 tracing::warn!("Failed to delete snapshot file {:?}: {}", file_path, e);
@@ -1452,10 +1851,15 @@ impl StoragePort for FileSystemStorage {
         use std::collections::{HashMap, HashSet};
         use std::path::PathBuf;
 
-        let log = self
-            .load_checkpoint_log(conversation_id)
-            .await
-            .unwrap_or_default();
+        let log_result = self.load_checkpoint_log(conversation_id).await;
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        let log = if self.file_worker.is_some() {
+            log_result?
+        } else {
+            log_result.unwrap_or_default()
+        };
+        #[cfg(not(all(target_os = "linux", feature = "sandbox")))]
+        let log = log_result.unwrap_or_default();
         let revert_cp_ids: HashSet<u64> = log
             .entries
             .iter()
@@ -1522,15 +1926,29 @@ impl StoragePort for FileSystemStorage {
         // For each surviving snapshot, check for conflict using the NEWEST
         // snapshot's expected_current_hash (read-only).
         let mut results: Vec<(PathBuf, bool)> = Vec::new();
-        for (lowest_path, highest_path) in deduped.values() {
+        for (path_hash, (lowest_path, highest_path)) in &deduped {
             // Read the lowest snapshot for path display.
             let envelope_bytes = match tokio::fs::read(lowest_path).await {
                 Ok(b) => b,
-                Err(_) => continue,
+                Err(e) => {
+                    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+                    if self.file_worker.is_some() {
+                        return Err(StorageError::IoError(e.to_string()));
+                    }
+                    let _ = e;
+                    continue;
+                }
             };
             let envelope: serde_json::Value = match serde_json::from_slice(&envelope_bytes) {
                 Ok(v) => v,
-                Err(_) => continue,
+                Err(e) => {
+                    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+                    if self.file_worker.is_some() {
+                        return Err(StorageError::SerializationError(e.to_string()));
+                    }
+                    let _ = e;
+                    continue;
+                }
             };
 
             let stored_path_str = envelope
@@ -1559,9 +1977,104 @@ impl StoragePort for FileSystemStorage {
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string())
             };
+            let expected_current_hash = if self.workspace_root.is_some()
+                && highest_path != lowest_path
+            {
+                let latest = read_snapshot_envelope(highest_path).await?;
+                if latest.get("path").and_then(|v| v.as_str()) != Some(stored_path_str.as_str()) {
+                    return Err(StorageError::NotSupported(
+                        "snapshot path identity mismatch".into(),
+                    ));
+                }
+                latest
+                    .get("expected_current_hash")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            } else {
+                expected_current_hash
+            };
+            #[cfg(all(target_os = "linux", feature = "sandbox"))]
+            let expected_current_hash = if self.file_worker.is_some() && highest_path != lowest_path
+            {
+                let bytes = tokio::fs::read(highest_path)
+                    .await
+                    .map_err(|e| StorageError::IoError(e.to_string()))?;
+                let latest: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+                if latest.get("path").and_then(|v| v.as_str()) != Some(stored_path_str.as_str()) {
+                    return Err(StorageError::NotSupported(
+                        "snapshot path identity mismatch".into(),
+                    ));
+                }
+                latest
+                    .get("expected_current_hash")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            } else {
+                expected_current_hash
+            };
 
             let file_path = PathBuf::from(&stored_path_str);
+            if snapshots_have_pending(
+                candidates
+                    .iter()
+                    .filter(|(_, hash, _)| hash == path_hash)
+                    .map(|(_, _, path)| path),
+            )
+            .await?
+            {
+                results.push((file_path, true));
+                continue;
+            }
 
+            #[cfg(all(target_os = "linux", feature = "sandbox"))]
+            if self.file_worker.is_some() {
+                let current = self.worker_read_snapshot_target(&file_path).await?;
+                let actual = current
+                    .as_ref()
+                    .map(|b| format!("sha256:{:x}", Sha256::digest(b)))
+                    .unwrap_or_else(|| "absent".into());
+                let conflict = expected_current_hash
+                    .as_ref()
+                    .is_some_and(|expected| *expected != actual);
+                results.push((file_path, conflict));
+                continue;
+            }
+            #[cfg(unix)]
+            if let Some(root) = &self.workspace_root {
+                let root = root.clone();
+                let target = file_path.clone();
+                let expected = expected_current_hash;
+                let is_conflict = tokio::task::spawn_blocking(move || {
+                    let resolved =
+                        crate::adapters::path_confinement::resolve_ambient_rewind_target(
+                            &root, &target,
+                        )
+                        .map_err(|e| {
+                            StorageError::IoError(format!("resolve snapshot target: {e}"))
+                        })?;
+                    let actual = resolved
+                        .original()
+                        .map(|bytes| format!("sha256:{:x}", Sha256::digest(bytes)))
+                        .unwrap_or_else(|| "absent".into());
+                    Ok::<_, StorageError>(expected.as_ref().is_some_and(|value| value != &actual))
+                })
+                .await
+                .map_err(|e| StorageError::IoError(format!("snapshot preview task: {e}")))??;
+                results.push((file_path, is_conflict));
+                continue;
+            }
+            #[cfg(not(unix))]
+            if let Some(root) = &self.workspace_root {
+                let workspace = std::fs::canonicalize(root).map_err(|e| {
+                    StorageError::IoError(format!("resolve snapshot workspace: {e}"))
+                })?;
+                legacy_validation::validate_snapshot_target(&workspace, &file_path).map_err(
+                    |e| StorageError::NotSupported(format!("unsafe snapshot target: {e}")),
+                )?;
+            }
             let is_conflict = match tokio::fs::read(&file_path).await {
                 Ok(current_bytes) => {
                     let mut h = Sha256::new();
@@ -1614,6 +2127,12 @@ impl StoragePort for FileSystemStorage {
         path: &std::path::Path,
         post_write_content: &[u8],
     ) -> Result<(), crate::domain::errors::StorageError> {
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        if self.file_worker.is_some() {
+            return Err(StorageError::NotSupported(
+                "use authorized snapshot finalization for enforced workspace".into(),
+            ));
+        }
         self.finalize_snapshot_inner(conversation_id, checkpoint, path, post_write_content)
             .await
     }
@@ -1721,6 +2240,175 @@ impl FileSystemStorage {
     /// Path to the snapshots directory for a conversation.
     fn snapshots_dir(&self, id: &str) -> std::path::PathBuf {
         self.session_dir(id).join("snapshots")
+    }
+
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    fn authorized_absolute(&self, relative: &Path) -> Result<PathBuf, StorageError> {
+        let (_, root) = self
+            .file_worker
+            .as_ref()
+            .ok_or_else(|| StorageError::NotSupported("workspace worker not configured".into()))?;
+        if !root.is_absolute()
+            || root.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            })
+        {
+            return Err(StorageError::NotSupported(
+                "invalid trusted workspace root".into(),
+            ));
+        }
+        let path = crate::domain::ports::AuthorizedSnapshotPath::new(relative)?;
+        Ok(root.join(path.as_path()))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    fn worker_relative(&self, path: &Path) -> Result<PathBuf, StorageError> {
+        let (_, root) = self
+            .file_worker
+            .as_ref()
+            .ok_or_else(|| StorageError::NotSupported("workspace worker not configured".into()))?;
+        let relative = path.strip_prefix(root).map_err(|_| {
+            StorageError::NotSupported("snapshot outside workspace authority".into())
+        })?;
+        let relative = crate::domain::ports::AuthorizedSnapshotPath::new(relative)?;
+        self.authorized_absolute(relative.as_path())?;
+        Ok(relative.as_path().to_path_buf())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    async fn worker_read_snapshot_target(
+        &self,
+        path: &Path,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let relative = self.worker_relative(path)?;
+        let worker = self
+            .file_worker
+            .as_ref()
+            .unwrap()
+            .0
+            .clone()
+            .lock_owned()
+            .await;
+        tokio::task::spawn_blocking(move || {
+            let mut worker = worker;
+            worker
+                .read(&relative)
+                .map_err(|e| StorageError::IoError(format!("workspace worker read: {e}")))
+        })
+        .await
+        .map_err(|e| StorageError::IoError(format!("workspace worker task: {e}")))?
+    }
+
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    async fn worker_revert_snapshot(
+        &self,
+        path: &Path,
+        snapshots: &[PathBuf],
+        original: Vec<u8>,
+        absent: bool,
+        original_hash: String,
+        expected: Option<String>,
+    ) -> Result<crate::domain::models::checkpoint::RevertStatus, StorageError> {
+        use crate::domain::models::checkpoint::RevertStatus;
+        let relative = self.worker_relative(path)?;
+        let mut originals = Vec::with_capacity(snapshots.len());
+        for snapshot in snapshots {
+            let bytes = tokio::fs::read(snapshot)
+                .await
+                .map_err(|e| StorageError::IoError(e.to_string()))?;
+            let mut envelope: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+            if envelope.get("path").and_then(|v| v.as_str()) != path.to_str() {
+                return Err(StorageError::NotSupported(
+                    "snapshot path identity mismatch".into(),
+                ));
+            }
+            if envelope.get("rewind_in_flight").and_then(|v| v.as_bool()) == Some(true) {
+                return Err(StorageError::Indeterminate(
+                    "snapshot has an unresolved rewind mutation".into(),
+                ));
+            }
+            envelope["rewind_in_flight"] = true.into();
+            let marked = serde_json::to_vec_pretty(&envelope)
+                .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+            originals.push((snapshot.clone(), bytes, marked));
+        }
+        for (snapshot, _, marked) in &originals {
+            Self::atomic_write(&self.sessions_dir, snapshot.clone(), marked.clone())
+                .await
+                .map_err(|(_, e)| StorageError::IoError(e.to_string()))?;
+        }
+        let worker = self
+            .file_worker
+            .as_ref()
+            .unwrap()
+            .0
+            .clone()
+            .lock_owned()
+            .await;
+        let status = tokio::task::spawn_blocking(move || {
+            let mut worker = worker;
+            let (ticket, current) = worker
+                .prepare(&relative)
+                .map_err(|e| StorageError::IoError(format!("workspace worker prepare: {e}")))?;
+            let actual = current
+                .as_ref()
+                .map(|b| format!("sha256:{:x}", Sha256::digest(b)))
+                .unwrap_or_else(|| "absent".into());
+            if let Some(expected) = &expected {
+                if &actual != expected {
+                    worker.abort(ticket).map_err(|e| {
+                        StorageError::IoError(format!("workspace worker abort: {e}"))
+                    })?;
+                    return Ok(RevertStatus::Conflict {
+                        expected_hash: expected.clone(),
+                        actual_hash: actual,
+                    });
+                }
+            } else if (absent && current.is_none()) || (!absent && actual == original_hash) {
+                worker
+                    .abort(ticket)
+                    .map_err(|e| StorageError::IoError(format!("workspace worker abort: {e}")))?;
+                return Ok(RevertStatus::Restored);
+            }
+            let result = if absent {
+                if current.is_some() {
+                    worker.delete(ticket)
+                } else {
+                    worker.abort(ticket)
+                }
+            } else {
+                worker.commit(ticket, &original)
+            };
+            result.map_err(|e| match e {
+                crate::adapters::workspace_worker::WorkerError::Transport {
+                    outcome_uncertain: true,
+                    ..
+                } => StorageError::Indeterminate(format!("workspace worker mutation: {e}")),
+                _ => StorageError::IoError(format!("workspace worker mutation: {e}")),
+            })?;
+            Ok(RevertStatus::Restored)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            Err(StorageError::Indeterminate(format!(
+                "workspace worker task: {e}"
+            )))
+        });
+        if matches!(
+            &status,
+            Ok(RevertStatus::Conflict { .. }) | Err(StorageError::IoError(_))
+        ) {
+            for (snapshot, bytes, _) in originals {
+                Self::atomic_write(&self.sessions_dir, snapshot, bytes)
+                    .await
+                    .map_err(|(_, e)| StorageError::IoError(e.to_string()))?;
+            }
+        }
+        status
     }
 
     /// Finalize a snapshot after the Write tool completes (DF-111, AC5, schema v3).
@@ -1832,6 +2520,39 @@ impl FileSystemStorage {
         checkpoint: crate::domain::models::checkpoint::CheckpointId,
         path: &std::path::Path,
     ) -> Result<Option<Vec<u8>>, StorageError> {
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        if self.file_worker.is_some() {
+            use base64::Engine as _;
+            let relative = if path.is_absolute() {
+                self.worker_relative(path)?
+            } else {
+                crate::domain::ports::AuthorizedSnapshotPath::new(path)?
+                    .as_path()
+                    .to_path_buf()
+            };
+            let absolute = self.authorized_absolute(&relative)?;
+            let hash = content_hash(absolute.as_os_str().as_encoded_bytes());
+            let snapshot = self
+                .snapshots_dir(conversation_id)
+                .join(format!("{}_{}", checkpoint.0, hash));
+            let bytes = match tokio::fs::read(snapshot).await {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(StorageError::IoError(e.to_string())),
+            };
+            let envelope: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+            let encoded = envelope
+                .get("original_content_b64")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    StorageError::SerializationError("snapshot content missing".into())
+                })?;
+            return base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map(Some)
+                .map_err(|e| StorageError::SerializationError(e.to_string()));
+        }
         // 1. Canonicalize the path the SAME way `snapshot_file` did.
         //
         // Story 19.1 code review: `snapshot_file` runs BEFORE the write, so a
@@ -3216,6 +3937,283 @@ mod tests {
 
     use crate::domain::models::checkpoint::CheckpointId;
     use crate::domain::ports::StoragePort;
+    #[tokio::test]
+    async fn checkpoint_empty_selection_and_legacy_recovery_are_conservative() {
+        use crate::domain::models::checkpoint::CheckpointMeta;
+        use crate::domain::models::transaction::{RewindTxn, RewindTxnPhase};
+        let tmp = TempDir::new().unwrap();
+        let storage = FileSystemStorage::with_workspace_root(
+            tmp.path().join("sessions"),
+            tmp.path().to_path_buf(),
+        );
+        let file = tmp.path().join("file");
+        tokio::fs::write(&file, b"original").await.unwrap();
+        storage
+            .snapshot_file("conv", CheckpointId(1), &file, b"original")
+            .await
+            .unwrap();
+        storage
+            .save_checkpoint_log(
+                "conv",
+                &CheckpointLog {
+                    entries: vec![CheckpointMeta {
+                        id: CheckpointId(1),
+                        message_index: 1,
+                        created_at: 0,
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        tokio::fs::write(&file, b"changed").await.unwrap();
+        assert!(
+            storage
+                .list_snapshot_files("conv", 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            storage
+                .revert_file_snapshots("conv", 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(tokio::fs::read(&file).await.unwrap(), b"changed");
+        let txn = RewindTxn {
+            conversation_id: "conv".into(),
+            target_message_index: 1,
+            phase: RewindTxnPhase::MessagesTruncated,
+            created_at: 0,
+            bound: None,
+            files_begun: false,
+        };
+        let journal = storage.rewind_txn_path("conv");
+        tokio::fs::write(&journal, serde_json::to_vec(&txn).unwrap())
+            .await
+            .unwrap();
+        storage.reconcile_pending_txns().await.unwrap();
+        assert!(journal.exists());
+        assert_eq!(tokio::fs::read(&file).await.unwrap(), b"changed");
+    }
+
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    #[tokio::test]
+    async fn checkpoint_pending_acknowledgement_preserves_original_and_conflicts() {
+        use crate::domain::models::checkpoint::{CheckpointMeta, RevertStatus};
+        use crate::domain::ports::AuthorizedSnapshotPath;
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        fn seed_test_worker(mut storage: FileSystemStorage, root: &Path) -> FileSystemStorage {
+            let worker = crate::adapters::workspace_worker::WorkspaceWorker::from_root(
+                std::fs::File::open(root).unwrap(),
+            );
+            storage.file_worker = Some((
+                Arc::new(tokio::sync::Mutex::new(worker)),
+                root.to_path_buf(),
+            ));
+            storage
+        }
+        let storage = seed_test_worker(
+            FileSystemStorage::with_workspace_root(root.join("sessions"), root.clone()),
+            &root,
+        );
+        let path = AuthorizedSnapshotPath::new(Path::new("file")).unwrap();
+        let file = root.join("file");
+        storage
+            .save_checkpoint_log(
+                "conv",
+                &CheckpointLog {
+                    entries: vec![CheckpointMeta {
+                        id: CheckpointId(1),
+                        message_index: 1,
+                        created_at: 0,
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        storage
+            .snapshot_authorized_file("conv", CheckpointId(1), &path, Some(b"original"))
+            .await
+            .unwrap();
+        storage
+            .finalize_authorized_snapshot("conv", CheckpointId(1), &path, Some(b"first"))
+            .await
+            .unwrap();
+        storage
+            .snapshot_authorized_file("conv", CheckpointId(1), &path, Some(b"first"))
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .snapshot_authorized_file("conv", CheckpointId(1), &path, Some(b"second"))
+                .await
+                .is_err()
+        );
+        tokio::fs::write(&file, b"second").await.unwrap();
+        let snapshot = storage.snapshots_dir("conv").join(format!(
+            "1_{}",
+            content_hash(file.as_os_str().as_encoded_bytes())
+        ));
+        let pending = read_snapshot_envelope(&snapshot).await.unwrap();
+        assert_eq!(pending["original_content_b64"], "b3JpZ2luYWw=");
+        assert_eq!(pending["mutation_pending"], true);
+        assert_eq!(
+            storage.list_snapshot_files("conv", 0).await.unwrap(),
+            vec![(file.clone(), true)]
+        );
+        let reverted = storage.revert_file_snapshots("conv", 0).await.unwrap();
+        assert!(matches!(reverted[0].status, RevertStatus::Conflict { .. }));
+        assert_eq!(tokio::fs::read(&file).await.unwrap(), b"second");
+        assert_eq!(read_snapshot_envelope(&snapshot).await.unwrap(), pending);
+        use crate::domain::models::transaction::{RewindTxn, RewindTxnPhase};
+        let journal = storage.rewind_txn_path("conv");
+        let txn = RewindTxn {
+            conversation_id: "conv".into(),
+            target_message_index: 0,
+            phase: RewindTxnPhase::MessagesTruncated,
+            created_at: 0,
+            bound: None,
+            files_begun: false,
+        };
+        tokio::fs::write(&journal, serde_json::to_vec(&txn).unwrap())
+            .await
+            .unwrap();
+        storage.reconcile_pending_txns().await.unwrap();
+        assert!(journal.exists());
+        assert_eq!(read_snapshot_envelope(&snapshot).await.unwrap(), pending);
+        assert_eq!(tokio::fs::read(&file).await.unwrap(), b"second");
+        storage
+            .finalize_authorized_snapshot("conv", CheckpointId(1), &path, Some(b"second"))
+            .await
+            .unwrap();
+        let finalized = read_snapshot_envelope(&snapshot).await.unwrap();
+        assert_eq!(finalized["original_content_b64"], "b3JpZ2luYWw=");
+        assert_eq!(finalized["mutation_pending"], false);
+        assert_eq!(
+            finalized["expected_current_hash"],
+            format!("sha256:{:x}", Sha256::digest(b"second"))
+        );
+        tokio::fs::remove_file(&snapshot).await.unwrap();
+        let absent_path = AuthorizedSnapshotPath::new(Path::new("created")).unwrap();
+        storage
+            .snapshot_authorized_file("conv", CheckpointId(1), &absent_path, None)
+            .await
+            .unwrap();
+        let created = root.join("created");
+        tokio::fs::write(&created, b"created").await.unwrap();
+        let preview = storage.list_snapshot_files("conv", 0).await.unwrap();
+        assert!(preview.contains(&(created.clone(), true)));
+        let results = storage.revert_file_snapshots("conv", 0).await.unwrap();
+        assert!(results.iter().any(|result| result.path == created
+            && matches!(result.status, RevertStatus::Conflict { .. })));
+        assert_eq!(tokio::fs::read(&created).await.unwrap(), b"created");
+        // An older selected pending checkpoint also blocks a newer finalized one.
+        storage
+            .save_checkpoint_log(
+                "conv",
+                &CheckpointLog {
+                    entries: vec![
+                        CheckpointMeta {
+                            id: CheckpointId(1),
+                            message_index: 1,
+                            created_at: 0,
+                        },
+                        CheckpointMeta {
+                            id: CheckpointId(2),
+                            message_index: 2,
+                            created_at: 0,
+                        },
+                    ],
+                },
+            )
+            .await
+            .unwrap();
+        storage
+            .snapshot_authorized_file("conv", CheckpointId(2), &absent_path, Some(b"created"))
+            .await
+            .unwrap();
+        storage
+            .finalize_authorized_snapshot("conv", CheckpointId(2), &absent_path, Some(b"newer"))
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .list_snapshot_files("conv", 0)
+                .await
+                .unwrap()
+                .contains(&(created.clone(), true))
+        );
+        let results = storage.revert_file_snapshots("conv", 0).await.unwrap();
+        assert!(results.iter().any(|result| result.path == created
+            && matches!(result.status, RevertStatus::Conflict { .. })));
+        assert_eq!(tokio::fs::read(&created).await.unwrap(), b"created");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ambient_rewind_restores_missing_file_and_retains_conflict() {
+        use crate::domain::models::checkpoint::{CheckpointMeta, RevertStatus};
+
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let nested = workspace.join("nested");
+        tokio::fs::create_dir_all(&nested).await.unwrap();
+        let storage =
+            FileSystemStorage::with_workspace_root(tmp.path().join("sessions"), workspace.clone());
+        let missing = nested.join("missing.txt");
+        let changed = nested.join("changed.txt");
+        tokio::fs::write(&missing, b"original").await.unwrap();
+        tokio::fs::write(&changed, b"before").await.unwrap();
+        storage
+            .snapshot_file("conv", CheckpointId(1), &missing, b"original")
+            .await
+            .unwrap();
+        storage
+            .snapshot_file("conv", CheckpointId(1), &changed, b"before")
+            .await
+            .unwrap();
+        storage
+            .finalize_snapshot("conv", CheckpointId(1), &changed, b"tool")
+            .await
+            .unwrap();
+        storage
+            .save_checkpoint_log(
+                "conv",
+                &CheckpointLog {
+                    entries: vec![CheckpointMeta {
+                        id: CheckpointId(1),
+                        message_index: 1,
+                        created_at: 0,
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        tokio::fs::remove_file(&missing).await.unwrap();
+        tokio::fs::write(&changed, b"external").await.unwrap();
+
+        let preview = storage.list_snapshot_files("conv", 0).await.unwrap();
+        assert!(preview.contains(&(missing.clone(), false)));
+        assert!(preview.contains(&(changed.clone(), true)));
+        let results = storage.revert_file_snapshots("conv", 0).await.unwrap();
+        assert!(
+            results
+                .iter()
+                .any(|r| r.path == missing && matches!(r.status, RevertStatus::Restored))
+        );
+        assert!(
+            results
+                .iter()
+                .any(|r| r.path == changed && matches!(r.status, RevertStatus::Conflict { .. }))
+        );
+        assert_eq!(tokio::fs::read(&missing).await.unwrap(), b"original");
+        assert_eq!(tokio::fs::read(&changed).await.unwrap(), b"external");
+        let remaining = storage.list_snapshot_files("conv", 0).await.unwrap();
+        assert_eq!(remaining, vec![(changed, true)]);
+    }
 
     /// P2: `snapshot_file` must reject paths that resolve outside the configured
     /// workspace root. Covers `../` escape via canonicalization.
@@ -3311,6 +4309,19 @@ mod tests {
             .snapshot_file("conv-v2", CheckpointId(1), &file, b"")
             .await
             .expect("empty-content snapshot should succeed");
+        storage
+            .save_checkpoint_log(
+                "conv-v2",
+                &CheckpointLog {
+                    entries: vec![crate::domain::models::checkpoint::CheckpointMeta {
+                        id: CheckpointId(1),
+                        message_index: 1,
+                        created_at: 0,
+                    }],
+                },
+            )
+            .await
+            .unwrap();
 
         // Now the tool creates the file.
         tokio::fs::write(&file, b"created by tool").await.unwrap();

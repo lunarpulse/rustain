@@ -700,8 +700,7 @@ mod local_occlusion {
             skill_cache: Arc::new(
                 rustain::infrastructure::skill_cache::SkillCache::new_in_memory(),
             ),
-            sandbox_adapter: "noop".into(),
-            sandbox_startup_policy: SandboxPolicy::Permissive,
+            sandbox: rustain::domain::models::sandbox::SandboxSession::off(),
             sandbox_slot: Arc::new(ArcSwap::from_pointee(Arc::new(
                 rustain::adapters::sandbox::NoOpSandbox,
             )
@@ -1432,7 +1431,7 @@ mod local_occlusion {
             store.clone(),
             journal,
             f.app.event_bus.clone(),
-            Arc::new(GitPatchApplier),
+            Arc::new(GitPatchApplier::default()),
         ));
         let artifact = merge.capture(
             AgentId::parse("spoke-1").unwrap(), CapabilityTokenId::root(),

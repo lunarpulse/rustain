@@ -541,8 +541,9 @@ fn field_grapheme_edits_and_escape_never_touch_the_stage_or_full_composer() {
             0,
             "typing must not commit body highlights"
         );
+        let tabs = tool_inspector::layout::parts(f.frame_rect()).tabs;
         assert!(
-            f.h.screen_text().contains("qj"),
+            row(f.buffer(), tabs, tabs.y).contains("qj"),
             "the actual child query must paint"
         );
         f.press(Key::Esc);
@@ -553,7 +554,7 @@ fn field_grapheme_edits_and_escape_never_touch_the_stage_or_full_composer() {
             "first Escape exits only the child"
         );
         assert_eq!(context(&f), Context::ToolInspector);
-        assert!(!f.h.screen_text().contains("qj"));
+        assert!(!row(f.buffer(), tabs, tabs.y).contains("qj"));
         type_query(&mut f, "界e\u{301}x");
         f.press(Key::Left);
         f.press(Key::Backspace); // Remove the entire combining grapheme, not just its accent.

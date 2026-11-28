@@ -26,8 +26,19 @@ mod adapters;
 mod domain;
 mod infrastructure;
 
+fn main() {
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    if adapters::workspace_worker::is_worker_invocation() {
+        if adapters::workspace_worker::run_worker().is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
+    run_main();
+}
+
 #[tokio::main]
-async fn main() {
+async fn run_main() {
     // Story 13.3b Task 7 — reset SIGPIPE to default Unix behavior.
     // Rust sets SIGPIPE to SIG_IGN, which causes every stdout write to a closed
     // pipe to return BrokenPipe instead of killing the process. This is the right

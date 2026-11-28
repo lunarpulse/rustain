@@ -370,11 +370,12 @@ async fn serve_connection(mut socket: TcpStream, state: Arc<StubState>) {
 
 /// Isolated directories plus the child environment for one test.
 ///
-/// The root lives directly under `/tmp` with a short prefix so the daemon's
-/// Unix socket path (`<data>/daemons/<hash>.sock`) stays below the 108-byte
-/// `sun_path` limit. It is canonicalised so paths in child diagnostics match.
+/// Workspace and configuration live under `/tmp`; the disjoint trusted data
+/// root lives directly under the real home on a supported filesystem. Both
+/// roots use short names so the daemon's Unix socket path fits in `sun_path`.
 pub struct Env {
     _root: tempfile::TempDir,
+    _data_root: tempfile::TempDir,
     pub workspace: PathBuf,
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
@@ -392,6 +393,10 @@ impl Env {
             .tempdir_in("/tmp")
             .expect("temp root under /tmp");
         let base = root.path().canonicalize().expect("canonical temp root");
+        let data_root = tempfile::Builder::new()
+            .prefix("c2-")
+            .tempdir_in(env!("HOME"))
+            .expect("data root under home");
         let make = |name: &str| {
             let dir = base.join(name);
             std::fs::create_dir_all(&dir).expect("create env dir");
@@ -400,10 +405,14 @@ impl Env {
         Self {
             workspace: make("ws"),
             config_dir: make("cfg"),
-            data_dir: make("data"),
+            data_dir: data_root
+                .path()
+                .canonicalize()
+                .expect("canonical data root"),
             home: make("home"),
             log_path: base.join("product.log"),
             _root: root,
+            _data_root: data_root,
             stub_url: stub.url().to_owned(),
             extra_env: Vec::new(),
         }

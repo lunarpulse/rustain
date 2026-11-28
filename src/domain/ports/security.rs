@@ -44,6 +44,13 @@ pub trait SecurityPort: Send + Sync {
     /// Register a skill directory as a readable path for the current session (Story 5-2 AC7).
     fn add_active_skill_dir(&self, _dir: PathBuf) {}
 
+    /// Open and read only below a held active-skill root. This is a separate
+    /// read authority; permission classification alone does not grant an open.
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    fn read_active_skill_file(&self, _path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+    }
+
     /// Remove a skill directory from the per-session readable-paths set (Story 5-2 AC7).
     fn remove_active_skill_dir(&self, _dir: &Path) {}
 }

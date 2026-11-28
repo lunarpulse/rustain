@@ -5461,7 +5461,7 @@ async fn eval3_acp_writes_one_ledger_row_per_prompt_keyed_by_the_acp_session() {
     const PROMPT: &str = "EVAL3-ACP-CANARY-PROMPT";
     const REPLY: &str = "EVAL3-ACP-CANARY-REPLY";
 
-    let data = tempfile::tempdir().expect("data tempdir");
+    let data = tempfile::tempdir_in(env!("HOME")).unwrap();
     let workspace = tempfile::tempdir().expect("workspace tempdir");
     let original = std::env::var_os("RUSTAIN_DATA_DIR");
     // SAFETY: `#[serial]`; the prior value is restored on drop.
@@ -5672,7 +5672,7 @@ async fn fr41_acp_turn_lists_only_the_trusted_skill_through_build_acp_core() {
         }
     }
 
-    let data = tempfile::tempdir().expect("data tempdir");
+    let data = tempfile::tempdir_in(env!("HOME")).unwrap();
     let workspace = tempfile::tempdir().expect("workspace tempdir");
     let original = std::env::var_os("RUSTAIN_DATA_DIR");
     // SAFETY: `#[serial]`; the prior value is restored on drop.
@@ -5706,7 +5706,33 @@ async fn fr41_acp_turn_lists_only_the_trusted_skill_through_build_acp_core() {
             .kind(),
         SkillExposureKind::L1Metadata
     );
+    // The eager caller can persist before any ACP request dispatcher runs.
+    let saved = rustain::domain::models::Conversation {
+        id: "eager-session".into(),
+        title: "eager session".into(),
+        ..Default::default()
+    };
+    fresh.storage.save_conversation(&saved).await.unwrap();
     drop(fresh);
+    let reopened = build_acp_core(
+        &config,
+        workspace.path(),
+        false,
+        &[],
+        Arc::new(rustain::adapters::noop::NoOpPersona),
+    )
+    .expect("reopen eager ACP store");
+    assert_eq!(
+        reopened
+            .storage
+            .load_conversation(&saved.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .title,
+        saved.title
+    );
+    drop(reopened);
 
     let capture = Arc::new(PromptCapture {
         prompt: parking_lot::Mutex::new(None),

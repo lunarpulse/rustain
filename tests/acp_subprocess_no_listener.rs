@@ -278,7 +278,10 @@ async fn next_response_for_id(
 async fn acp_subprocess_binds_no_listen_socket() {
     let bin = env!("CARGO_BIN_EXE_rustain");
     let workspace = tempfile::tempdir().expect("workspace tempdir");
-    let data = tempfile::tempdir().expect("data tempdir");
+    let data = tempfile::tempdir_in(env!("HOME")).expect("data tempdir");
+    let workspace_path = std::fs::canonicalize(workspace.path()).unwrap();
+    let data_path = std::fs::canonicalize(data.path()).unwrap();
+    assert!(!data_path.starts_with(&workspace_path) && !workspace_path.starts_with(&data_path));
     let cfg = tempfile::tempdir().expect("config tempdir");
 
     let mut cmd = Command::new(bin);

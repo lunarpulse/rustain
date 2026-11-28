@@ -33,11 +33,10 @@ pub async fn run_session_list(
     reader: &Arc<dyn WorkspaceRegistryReaderPort>,
 ) -> Result<()> {
     let current_workspace = canonical_workspace_path(current_workspace);
-    let current_workspace_str = current_workspace.to_string_lossy().to_string();
     let current_rows = current_storage.list_conversations_read_only().await?;
 
     let rows = if all {
-        let mut per_workspace = vec![(current_workspace_str.clone(), current_rows)];
+        let mut per_workspace = vec![(current_workspace.clone(), current_rows)];
         let live_workspaces = match reader.live_workspaces().await {
             Ok(workspaces) => workspaces,
             Err(err) => {
@@ -52,29 +51,27 @@ pub async fn run_session_list(
                 continue;
             }
 
+            let address =
+                crate::infrastructure::session_store::SessionStoreAddress::resolve(&normalized)?;
+            let sessions = address.readable_sessions()?;
             let storage: Arc<dyn StoragePort> = Arc::new(FileSystemStorage::with_workspace_root(
-                crate::infrastructure::paths::sessions_dir(&normalized),
+                sessions,
                 normalized.clone(),
             ));
             match storage.list_conversations_read_only().await {
                 Ok(summaries) => {
-                    per_workspace.push((normalized.to_string_lossy().to_string(), summaries));
+                    per_workspace.push((normalized, summaries));
                 }
-                Err(err) => {
-                    tracing::warn!(
-                        workspace = %normalized.display(),
-                        "skipping workspace during session list --all: {err}"
-                    );
-                }
+                Err(err) => return Err(err.into()),
             }
         }
 
-        build_all_workspace_rows(&current_workspace_str, per_workspace)
+        build_all_workspace_rows(&current_workspace, per_workspace)
     } else {
         build_session_rows(current_rows)
             .into_iter()
             .map(|row| WorkspaceSessionRow {
-                workspace: current_workspace_str.clone(),
+                workspace: current_workspace.clone(),
                 row,
             })
             .collect()
@@ -97,7 +94,10 @@ pub async fn run_session_list(
             );
         }
     } else {
-        println!("{}", render_human(&rows, all, &current_workspace_str));
+        println!(
+            "{}",
+            render_human(&rows, all, &current_workspace.to_string_lossy())
+        );
     }
 
     tracing::info!(subcommand = "session-list", all, sessions = rows.len());
@@ -278,8 +278,8 @@ fn build_workspace_labels(rows: &[WorkspaceSessionRow]) -> Vec<String> {
     }
 }
 
-fn workspace_components(path: &str) -> Vec<String> {
-    let mut parts: Vec<String> = Path::new(path)
+fn workspace_components(path: &Path) -> Vec<String> {
+    let mut parts: Vec<String> = path
         .components()
         .filter_map(|component| match component {
             Component::Normal(part) => Some(part.to_string_lossy().to_string()),
@@ -288,7 +288,7 @@ fn workspace_components(path: &str) -> Vec<String> {
         })
         .collect();
     if parts.is_empty() {
-        parts.push(path.to_string());
+        parts.push(path.to_string_lossy().to_string());
     }
     parts
 }
@@ -497,7 +497,7 @@ impl From<&WorkspaceSessionRow> for SessionRowJson {
             updated_at: row.row.updated_at,
             has_fork_source: row.row.has_fork_source,
             is_default_resume: row.row.is_default_resume,
-            workspace: row.workspace.clone(),
+            workspace: row.workspace.to_string_lossy().to_string(),
         }
     }
 }
@@ -514,7 +514,7 @@ mod tests {
         message_count: usize,
     ) -> WorkspaceSessionRow {
         WorkspaceSessionRow {
-            workspace: workspace.to_string(),
+            workspace: workspace.into(),
             row: crate::adapters::cli::session::rows::SessionRow {
                 index: 1,
                 id: id.to_string(),
@@ -580,7 +580,7 @@ mod tests {
         let rows = vec![
             row("/workspace/one", "sess-1", "Hello", 100, 5),
             WorkspaceSessionRow {
-                workspace: "/workspace/two".to_string(),
+                workspace: "/workspace/two".into(),
                 row: crate::adapters::cli::session::rows::SessionRow {
                     index: 2,
                     id: "sess-2".to_string(),
@@ -655,7 +655,7 @@ mod tests {
     fn p0_3_all_mode_zero_marker_footer_when_current_workspace_missing() {
         let rows = vec![
             WorkspaceSessionRow {
-                workspace: "/home/me/work/api".to_string(),
+                workspace: "/home/me/work/api".into(),
                 row: crate::adapters::cli::session::rows::SessionRow {
                     index: 1,
                     id: "a".to_string(),
@@ -668,7 +668,7 @@ mod tests {
                 },
             },
             WorkspaceSessionRow {
-                workspace: "/home/me/other/docs".to_string(),
+                workspace: "/home/me/other/docs".into(),
                 row: crate::adapters::cli::session::rows::SessionRow {
                     index: 2,
                     id: "b".to_string(),

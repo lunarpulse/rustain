@@ -36,7 +36,7 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub(crate) fn new(server: &MockServer) -> Self {
-        let home = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir_in(env!("HOME")).unwrap();
         let evidence = std::env::var_os("RUSTAIN_TEST_CODEX_EVIDENCE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
@@ -105,6 +105,7 @@ impl Fixture {
             env,
         };
         std::fs::create_dir_all(fixture.home.path().join("config")).unwrap();
+        std::fs::create_dir_all(fixture.home.path().join("workspace")).unwrap();
         let config = "model = \"gpt-5.6-luna\"\n\n[provider.openai-codex]\nkind = \"openai-codex\"\nprovider_id = \"openai-codex\"\nmodel_id = \"gpt-5.6-luna\"\napi_key_env = \"OPENAI_CODEX_OAUTH_TOKEN\"\nenabled = true\ndiscover_models = true\n";
         std::fs::write(fixture.home.path().join("config/config.toml"), config).unwrap();
         std::fs::write(fixture.evidence.join("config.toml"), config).unwrap();
@@ -132,14 +133,14 @@ impl Fixture {
         command
             .env_clear()
             .envs(&self.env)
-            .current_dir(self.home.path())
+            .current_dir(self.home.path().join("workspace"))
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         self.json(&format!("{label}.command.json"), &json!({
-            "program": self.binary, "args": args, "cwd": self.home.path(),
+            "program": self.binary, "args": args, "cwd": self.home.path().join("workspace"),
             "env_clear": true,
             "env": self.env.iter().map(|(key, value)| (*key, value.to_string_lossy().into_owned())).collect::<BTreeMap<_, _>>(),
             "stdin": "null", "timeout_seconds": COMMAND_TIMEOUT.as_secs(),

@@ -12,6 +12,7 @@ const EVAL5_FINAL: &str = "after the boundary";
 
 struct Eval5Ask {
     root: tempfile::TempDir,
+    data: tempfile::TempDir,
     server: MockServer,
     chat_path: &'static str,
 }
@@ -29,11 +30,17 @@ impl Eval5Ask {
         priced: bool,
         daily: Option<u32>,
     ) -> Self {
-        let root = tempfile::tempdir().unwrap();
+        // Outside the system temp dir: the sandbox's /tmp writable root must
+        // not contain HOME, or `--yolo` is refused as unbounded (Story 23.1).
+        let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let data = tempfile::tempdir_in(env!("HOME")).unwrap();
         let server = MockServer::start().await;
-        for dir in ["home", "workspace", "config", "data"] {
+        for dir in ["home", "workspace", "config"] {
             fs::create_dir(root.path().join(dir)).unwrap();
         }
+        let workspace = fs::canonicalize(root.path().join("workspace")).unwrap();
+        let data_path = fs::canonicalize(data.path()).unwrap();
+        assert!(!data_path.starts_with(&workspace) && !workspace.starts_with(&data_path));
         // Both adapters are keyless; discovery is disabled and even a readiness
         // request is loopback and not a billable chat admission.
         let base_url = format!("{}{base_suffix}", server.uri());
@@ -62,6 +69,7 @@ impl Eval5Ask {
             .await;
         Self {
             root,
+            data,
             server,
             chat_path,
         }
@@ -87,7 +95,7 @@ impl Eval5Ask {
             .env_clear()
             .env("HOME", root.join("home"))
             .env("RUSTAIN_CONFIG_DIR", root.join("config"))
-            .env("RUSTAIN_DATA_DIR", root.join("data"))
+            .env("RUSTAIN_DATA_DIR", self.data.path())
             .env("TZ", "UTC")
             .current_dir(root.join("workspace"))
             .args([
@@ -153,7 +161,7 @@ impl Eval5Ask {
     }
 
     fn ledger_dir(&self) -> PathBuf {
-        self.root.path().join("data/usage")
+        self.data.path().join("usage")
     }
 
     fn seed(&self, rows: &str) -> PathBuf {
@@ -715,4 +723,514 @@ async fn eval5_ask_daily_budget_fails_closed_on_ledger_path_error() {
         fixture.assert_canary("path.txt", !broken);
         fixture.new_receipts(calls);
     }
+}
+
+/// Story 23.1 K8 (AC8): `rustain ask` prints the sandbox status as one stderr
+/// line before the first provider request: when the provider fails the turn,
+/// the "Sandbox off" line is the FIRST stderr line, ahead of the turn's own
+/// failure text, and stdout keeps the selected format.
+#[tokio::test]
+async fn k8_ask_prints_the_sandbox_status_before_the_first_provider_request() {
+    const NOTICE: &str =
+        "Sandbox off ([sandbox].adapter = \"noop\"): tool commands run without OS confinement.";
+    let fixture = Eval5Ask::ollama(false, None).await;
+    Mock::given(method("POST"))
+        .and(path(fixture.chat_path))
+        .respond_with(ResponseTemplate::new(500).set_body_string("fixture failure"))
+        .mount(&fixture.server)
+        .await;
+
+    let output = fixture.run("text", &["--sandbox-adapter", "noop"]).await;
+    assert!(!output.status.success(), "a failed turn exits non-zero");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut lines = stderr.lines();
+    // The session adds where the adapter came from after the status.
+    assert!(
+        lines.next().is_some_and(|l| l.starts_with(NOTICE)),
+        "the sandbox notice must be the first stderr line: {stderr}"
+    );
+    assert!(
+        lines.any(|line| !line.trim().is_empty()),
+        "the turn's failure follows the notice: {stderr}"
+    );
+
+    let output = fixture
+        .run("stream-json", &["--sandbox-adapter", "noop"])
+        .await;
+    assert!(!output.status.success(), "a failed turn exits non-zero");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.lines().next().is_some_and(|l| l.starts_with(NOTICE)),
+        "{stderr}"
+    );
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        serde_json::from_str::<Value>(line)
+            .unwrap_or_else(|e| panic!("stdout stays stream-json ({e}): {line}"));
+    }
+}
+
+/// Story 23.1 review H1: a checkout's own `.rustain/config.toml` cannot switch
+/// the sandbox off for `rustain ask --yolo`; the ignored key is named on the
+/// status line.
+#[tokio::test]
+async fn h1_a_checkout_cannot_switch_the_sandbox_off() {
+    let fixture = Eval5Ask::ollama(false, None).await;
+    Mock::given(method("POST"))
+        .and(path(fixture.chat_path))
+        .respond_with(ResponseTemplate::new(500).set_body_string("fixture failure"))
+        .mount(&fixture.server)
+        .await;
+    let dot = fixture.root.path().join("workspace/.rustain");
+    fs::create_dir_all(&dot).unwrap();
+    fs::write(dot.join("config.toml"), "[sandbox]\nadapter = \"noop\"\n").unwrap();
+    let output = fixture.run("text", &[]).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let first = stderr.lines().next().unwrap_or_default();
+    assert!(!first.starts_with("Sandbox off"), "{stderr}");
+    assert!(
+        stderr.contains("Ignored `[sandbox].adapter = \"noop\"`")
+            && stderr.contains(".rustain/config.toml"),
+        "{stderr}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+struct BackpressurePipe {
+    reader: fs::File,
+    writer: fs::File,
+    capacity: i32,
+}
+
+#[cfg(target_os = "linux")]
+impl BackpressurePipe {
+    fn new() -> Self {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let mut fds = [0; 2];
+        // SAFETY: fds has space for two newly owned descriptors.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let reader = unsafe { fs::File::from_raw_fd(fds[0]) };
+        let writer = unsafe { fs::File::from_raw_fd(fds[1]) };
+        // SAFETY: writer is a pipe descriptor; Linux rounds to its minimum.
+        assert!(unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) } > 0);
+        let capacity = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETPIPE_SZ) };
+        assert!(capacity > 0);
+        Self {
+            reader,
+            writer,
+            capacity,
+        }
+    }
+
+    fn state(&self) -> (i32, bool) {
+        use std::os::fd::AsRawFd;
+        let mut bytes: libc::c_int = 0;
+        // SAFETY: bytes is valid writable storage, and both fds remain live.
+        assert_eq!(
+            unsafe { libc::ioctl(self.reader.as_raw_fd(), libc::FIONREAD, &mut bytes) },
+            0
+        );
+        let mut pollfd = libc::pollfd {
+            fd: self.writer.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        assert!(unsafe { libc::poll(&mut pollfd, 1, 0) } >= 0);
+        (bytes, pollfd.revents & libc::POLLOUT == 0)
+    }
+
+    fn fill(&mut self) {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let fd = self.writer.as_raw_fd();
+        // No CLI writes are in flight when this is called.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        loop {
+            match self.writer.write(&[b'x'; 4096]) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("fill pipe: {e}"),
+            }
+        }
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) }, 0);
+        let (bytes, blocked) = self.state();
+        assert!(
+            bytes > 0 && blocked,
+            "bytes={bytes}, capacity={}",
+            self.capacity
+        );
+    }
+}
+
+/// A headless stop signal must cancel and reap the direct Bash command.
+#[cfg(target_os = "linux")]
+async fn assert_stop_reaps_bash(signal: Option<i32>, limited: bool, blocked_output: bool) {
+    use std::os::unix::process::CommandExt as _;
+    let fixture = Eval5Ask::ollama(false, None).await;
+    let pid_file = fixture.root.path().join("workspace/bash.pid");
+    let descendant_file = fixture.root.path().join("workspace/descendant.pid");
+    let arguments = json!({
+        "command": format!(
+            "sleep 300 & echo $! > '{}'; echo $$ > '{}'; exec sleep 300",
+            descendant_file.display(), pid_file.display()
+        )
+    })
+    .to_string();
+    let mut reply = json!({
+        "model": EVAL5_MODEL, "done": true, "done_reason": "tool_calls",
+        "message": {"role": "assistant", "content": "", "tool_calls": [{
+            "id": "long", "type": "function",
+            "function": {"name": "Bash", "arguments": arguments},
+        }]},
+        "eval_count": 1,
+    });
+    if signal.is_none() {
+        reply["message"]["tool_calls"]
+            .as_array_mut()
+            .unwrap()
+            .insert(
+                0,
+                json!({
+                    "id": "write", "type": "function",
+                    "function": {"name": "Write", "arguments": eval5_write_args("before-bash.txt")},
+                }),
+            );
+    }
+    fixture
+        .script("application/x-ndjson", [format!("{reply}\n")])
+        .await;
+    let root = fixture.root.path();
+    let stdout_path = root.join("ask.stdout");
+    let stderr_path = root.join("ask.stderr");
+    let mut output_pipe = blocked_output.then(BackpressurePipe::new);
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rustain"));
+    command
+        .env_clear()
+        .env("HOME", root.join("home"))
+        .env("RUSTAIN_CONFIG_DIR", root.join("config"))
+        .env("RUSTAIN_DATA_DIR", fixture.data.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .current_dir(root.join("workspace"))
+        .args(["ask", "Exercise the local fixture", "--yolo"])
+        .stdin(std::process::Stdio::null())
+        .stdout(fs::File::create(&stdout_path).unwrap())
+        .stderr(fs::File::create(&stderr_path).unwrap())
+        // The terminal's foreground group: rustain leads its own here.
+        .process_group(0);
+    if let Some(pipe) = &output_pipe {
+        command.stdout(pipe.writer.try_clone().unwrap());
+    }
+    if signal.is_none() {
+        command.args(["--max-duration=10", "--output-format=json"]);
+    } else if limited {
+        command.arg("--max-duration=120");
+    }
+    struct FixtureProcesses {
+        child: std::process::Child,
+        bash: Option<i32>,
+        descendant_file: PathBuf,
+    }
+    impl Drop for FixtureProcesses {
+        fn drop(&mut self) {
+            let descendant = fs::read_to_string(&self.descendant_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok());
+            for pid in [self.bash, descendant].into_iter().flatten() {
+                // SAFETY: these are fixture-owned processes.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+    let child = command.spawn().expect("launch fixture CLI");
+    let group = child.id() as i32;
+    let mut processes = FixtureProcesses {
+        child,
+        bash: None,
+        descendant_file: descendant_file.clone(),
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let bash_pid: i32 = loop {
+        if let Some(pid) = fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok())
+            && fs::read_link(format!("/proc/{pid}/exe"))
+                .is_ok_and(|exe| exe.file_name().is_some_and(|name| name == "sleep"))
+        {
+            break pid;
+        }
+        let status = processes.child.try_wait().expect("check fixture CLI");
+        if status.is_some() || std::time::Instant::now() >= deadline {
+            let requests = fixture.server.received_requests().await;
+            panic!(
+                "the Bash command never started; status: {status:?}\nstdout: {}\nstderr: {}\nrequests: {requests:?}",
+                fs::read_to_string(&stdout_path).unwrap_or_default(),
+                fs::read_to_string(&stderr_path).unwrap_or_default(),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    processes.bash = Some(bash_pid);
+    let descendant: i32 = fs::read_to_string(&descendant_file)
+        .expect("the pipe holder started")
+        .trim()
+        .parse()
+        .expect("pipe holder PID");
+    assert!(std::path::Path::new(&format!("/proc/{descendant}")).exists());
+    let running = |pid: i32| {
+        fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            !stat
+                .rsplit(')')
+                .next()
+                .is_some_and(|rest| rest.trim_start().starts_with('Z'))
+        })
+    };
+    assert!(running(bash_pid), "control: the command runs");
+    if let Some(pipe) = &mut output_pipe {
+        // Text mode emits no stdout until the turn finishes. Fill the pipe
+        // only after the direct child is demonstrably running.
+        pipe.fill();
+        assert!(running(bash_pid));
+    }
+    if let Some(signal) = signal {
+        // SAFETY: signalling the process group of our own child.
+        assert_eq!(unsafe { libc::kill(-group, signal) }, 0);
+    }
+    // The security property first: the command stops.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while running(bash_pid) {
+        if std::time::Instant::now() >= deadline {
+            // SAFETY: cleaning up the leaked fixture processes.
+            unsafe {
+                libc::kill(bash_pid, libc::SIGKILL);
+                libc::kill(-group, libc::SIGKILL);
+            }
+            panic!("the Bash command {bash_pid} kept running after ask was interrupted");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = processes.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(std::time::Instant::now() < deadline, "ask did not exit");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        status.code(),
+        Some(signal.map_or(1, |signal| 128 + signal)),
+        "{status:?}"
+    );
+    if signal.is_none() {
+        assert_eq!(
+            fs::read_to_string(root.join("workspace/before-bash.txt")).unwrap(),
+            EVAL5_CANARY
+        );
+        let output: Value = serde_json::from_slice(&fs::read(&stdout_path).unwrap()).unwrap();
+        assert_eq!(output["limit_reason"], "max_duration", "{output}");
+        fixture.assert_calls(1).await;
+    }
+    assert!(
+        !std::path::Path::new(&format!("/proc/{bash_pid}")).exists(),
+        "the direct Bash child was not reaped"
+    );
+    processes.bash = None;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn r2_08_terminal_interrupt_stops_the_running_bash_command() {
+    assert_stop_reaps_bash(Some(libc::SIGINT), false, false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn r2_08_terminate_stops_the_running_bash_command() {
+    assert_stop_reaps_bash(Some(libc::SIGTERM), false, false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn r2_08_limited_terminal_interrupt_stops_the_running_bash_command() {
+    assert_stop_reaps_bash(Some(libc::SIGINT), true, false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn r2_08_limited_terminate_stops_the_running_bash_command() {
+    assert_stop_reaps_bash(Some(libc::SIGTERM), true, false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn r3_02_full_stdout_does_not_block_interrupt_cleanup() {
+    assert_stop_reaps_bash(Some(libc::SIGINT), false, true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn r3_04_duration_deadline_reaps_bash_after_write() {
+    assert_stop_reaps_bash(None, true, false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn r3_03_interrupt_does_not_wait_for_stalled_provider() {
+    use std::os::unix::process::CommandExt as _;
+
+    let fixture = Eval5Ask::ollama(false, None).await;
+    Mock::given(method("POST"))
+        .and(path(fixture.chat_path))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(120)))
+        .mount(&fixture.server)
+        .await;
+    let root = fixture.root.path();
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rustain"));
+    command
+        .env_clear()
+        .env("HOME", root.join("home"))
+        .env("RUSTAIN_CONFIG_DIR", root.join("config"))
+        .env("RUSTAIN_DATA_DIR", fixture.data.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .current_dir(root.join("workspace"))
+        .args(["ask", "Exercise the local fixture", "--yolo"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    command.as_std_mut().process_group(0);
+    let mut child = command.spawn().expect("launch fixture CLI");
+    let group = child.id().unwrap() as i32;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if fixture
+            .server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|request| {
+                request.method.as_str() == "POST" && request.url.path() == fixture.chat_path
+            })
+        {
+            break;
+        }
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "ask exited before provider admission"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "provider request never arrived"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // SAFETY: this group contains the fixture CLI.
+    assert_eq!(unsafe { libc::kill(-group, libc::SIGINT) }, 0);
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("ask waited for the stalled provider")
+        .unwrap();
+    assert_eq!(status.code(), Some(128 + libc::SIGINT), "{status:?}");
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_blocked_render_stops(stderr: bool) {
+    use std::os::unix::process::CommandExt as _;
+
+    let fixture = Eval5Ask::ollama(false, None).await;
+    let response = if stderr {
+        ResponseTemplate::new(400).set_body_raw("x".repeat(1024 * 1024), "text/plain")
+    } else {
+        let reply = json!({
+            "model": EVAL5_MODEL,
+            "done": true,
+            "done_reason": "stop",
+            "message": {"role": "assistant", "content": "x".repeat(1024 * 1024)},
+            "eval_count": 1,
+        });
+        ResponseTemplate::new(200).set_body_raw(format!("{reply}\n"), "application/x-ndjson")
+    };
+    Mock::given(method("POST"))
+        .and(path(fixture.chat_path))
+        .respond_with(response)
+        .mount(&fixture.server)
+        .await;
+    let pipe = BackpressurePipe::new();
+    let root = fixture.root.path();
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rustain"));
+    command
+        .env_clear()
+        .env("HOME", root.join("home"))
+        .env("RUSTAIN_CONFIG_DIR", root.join("config"))
+        .env("RUSTAIN_DATA_DIR", fixture.data.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .current_dir(root.join("workspace"))
+        .args([
+            "ask",
+            "Exercise the local fixture",
+            "--yolo",
+            "--output-format=stream-json",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    if stderr {
+        command.stderr(pipe.writer.try_clone().unwrap());
+    } else {
+        command.stdout(pipe.writer.try_clone().unwrap());
+    }
+    command.as_std_mut().process_group(0);
+    let mut child = command.spawn().expect("launch fixture CLI");
+    let group = child.id().unwrap() as i32;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let (available, blocked) = pipe.state();
+        let status = child.try_wait().expect("check fixture CLI");
+        let requests = fixture.server.received_requests().await.unwrap();
+        let admitted = requests.iter().any(|request| {
+            request.method.as_str() == "POST" && request.url.path() == fixture.chat_path
+        });
+        assert!(
+            status.is_none() && std::time::Instant::now() < deadline,
+            "render did not block: status={status:?}, bytes={available}, capacity={}, writable={}, provider_admitted={admitted}",
+            pipe.capacity,
+            !blocked
+        );
+        // Linux checks free pipe slots for POLLOUT, not FIONREAD against the
+        // nominal byte capacity. Small buffered diagnostics can occupy the
+        // only slot while a large record cannot be written.
+        if admitted && available != 0 && blocked {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // SAFETY: this group contains the fixture CLI.
+    assert_eq!(unsafe { libc::kill(-group, libc::SIGTERM) }, 0);
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("ask waited for blocked stderr")
+        .unwrap();
+    assert_eq!(status.code(), Some(128 + libc::SIGTERM), "{status:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn r3_02_full_stderr_does_not_block_termination() {
+    assert_blocked_render_stops(true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn r3_02_full_stdout_writer_does_not_block_termination() {
+    assert_blocked_render_stops(false).await;
 }

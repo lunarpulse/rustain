@@ -74,9 +74,11 @@ pub(crate) struct SessionCore {
     provider: Arc<dyn StreamingProvider>,
     security: Arc<dyn SecurityPort>,
     pub(crate) tools: Arc<dyn ToolSetPort>,
+    mcp_start_on_admission: bool,
     tool_scheduler: Arc<ToolScheduler>,
     pub(crate) approval: Arc<ApprovalRuntime>,
     storage: Arc<dyn StoragePort>,
+    session_store_activation: Option<crate::infrastructure::composition::SessionStoreActivation>,
     ledger: Arc<dyn UsageLedgerPort>,
     registry: Arc<crate::adapters::provider::ProviderRegistry>,
     router: Arc<crate::adapters::provider::ProviderRouter>,
@@ -92,9 +94,11 @@ impl From<AcpCore> for SessionCore {
             provider,
             security,
             tools,
+            mcp_start_on_admission,
             tool_scheduler,
             approval,
             storage,
+            session_store_activation,
             event_rx,
             ledger,
             registry,
@@ -108,9 +112,11 @@ impl From<AcpCore> for SessionCore {
             provider,
             security,
             tools,
+            mcp_start_on_admission,
             tool_scheduler,
             approval,
             storage,
+            session_store_activation,
             ledger,
             registry,
             router,
@@ -126,11 +132,57 @@ pub(crate) struct SessionState {
     pub cwd: PathBuf,
     pub conversation_id: String,
     pub cancel: CancellationToken,
+    owner: mpsc::Sender<Op>,
     pub core: SessionCore,
     pub selected: Option<(String, String)>,
 }
 
 pub(crate) type SharedSessions = Rc<RefCell<HashMap<String, SessionState>>>;
+
+#[derive(Default)]
+pub(crate) struct AdmissionCleanup {
+    pending: std::cell::Cell<usize>,
+    changed: tokio::sync::Notify,
+}
+
+impl AdmissionCleanup {
+    pub(crate) async fn wait(&self) {
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.pending.get() == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct AdmissionGuard {
+    tree: NodeTree,
+    id: AgentId,
+    owner: mpsc::Sender<Op>,
+    cleanup: Rc<AdmissionCleanup>,
+    committed: bool,
+}
+
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let tree = self.tree.clone();
+            let id = self.id.clone();
+            let owner = self.owner.clone();
+            let cleanup = self.cleanup.clone();
+            cleanup.pending.set(cleanup.pending.get() + 1);
+            tokio::task::spawn_local(async move {
+                tree.deregister_self_session_if(&id, &owner).await;
+                cleanup.pending.set(cleanup.pending.get() - 1);
+                cleanup.changed.notify_waiters();
+            });
+        }
+    }
+}
 
 pub(crate) struct RustainAcpAgent {
     app_config: AppConfig,
@@ -144,8 +196,12 @@ pub(crate) struct RustainAcpAgent {
     session_updates: mpsc::UnboundedSender<SessionNotify>,
     permission_requests: mpsc::UnboundedSender<PermissionAsk>,
     sessions: SharedSessions,
+    restore_locks: RefCell<HashMap<String, std::rc::Weak<tokio::sync::Mutex<()>>>>,
     id_source: Rc<dyn Fn() -> String>,
     node_tree: NodeTree,
+    child_cleanup: crate::adapters::stop_signal::ChildCleanupBarrier,
+    admission_cleanup: Rc<AdmissionCleanup>,
+    mcp_owners: Rc<super::run::McpOwners>,
     auth_store: Arc<dyn AuthStorePort>,
 }
 
@@ -179,6 +235,9 @@ impl RustainAcpAgent {
         sessions: SharedSessions,
         node_tree: NodeTree,
         auth_store: Arc<dyn AuthStorePort>,
+        child_cleanup: crate::adapters::stop_signal::ChildCleanupBarrier,
+        admission_cleanup: Rc<AdmissionCleanup>,
+        mcp_owners: Rc<super::run::McpOwners>,
         id_source: Rc<dyn Fn() -> String>,
     ) -> Self {
         let allowed_workspace = std::fs::canonicalize(&default_workspace)
@@ -193,10 +252,62 @@ impl RustainAcpAgent {
             session_updates,
             permission_requests,
             sessions,
+            restore_locks: RefCell::new(HashMap::new()),
             id_source,
+            child_cleanup,
+            admission_cleanup,
+            mcp_owners,
             node_tree,
             auth_store,
         }
+    }
+
+    fn session_lock(&self, key: &str) -> Rc<tokio::sync::Mutex<()>> {
+        let mut locks = self.restore_locks.borrow_mut();
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        if let Some(lock) = locks.get(key).and_then(std::rc::Weak::upgrade) {
+            return lock;
+        }
+        let lock = Rc::new(tokio::sync::Mutex::new(()));
+        locks.insert(key.to_owned(), Rc::downgrade(&lock));
+        lock
+    }
+
+    fn start_session_mcp(&self, key: &str) {
+        #[cfg(feature = "mcp")]
+        if let Some(state) = self.sessions.borrow().get(key) {
+            if state.core.mcp_start_on_admission {
+                if let Some(composite) = state.core.tools.as_any().downcast_ref::<
+                    crate::adapters::composite_toolset_adapter::CompositeToolsetAdapter,
+                >() {
+                    composite.start_mcp_connections();
+                }
+            }
+        }
+        #[cfg(not(feature = "mcp"))]
+        let _ = key;
+    }
+
+    async fn admit_session(
+        &self,
+        id: AgentId,
+        cancel: CancellationToken,
+    ) -> acp::Result<AdmissionGuard> {
+        // Each handle owns a fresh command channel. Tokio's same_channel
+        // compares the underlying channel identity, including across clones.
+        let handle = Self::dummy_handle(id.clone(), cancel);
+        let owner = handle.command_tx.clone();
+        self.node_tree
+            .register_self_session(id.clone(), handle)
+            .await
+            .map_err(|_| acp::Error::internal_error())?;
+        Ok(AdmissionGuard {
+            tree: self.node_tree.clone(),
+            id,
+            owner,
+            cleanup: self.admission_cleanup.clone(),
+            committed: false,
+        })
     }
 
     /// Canonicalize a peer-controlled ACP cwd against the executor's local
@@ -774,48 +885,51 @@ impl RustainAcpAgent {
         };
 
         let mut approval_rx = approval.subscribe();
-        let turn_handle = tokio::spawn(turn::run_turn(
-            provider,
-            messages,
-            options,
-            event_tx,
-            security,
-            tools.clone(),
-            tool_scheduler.clone(),
-            conversation.id.clone(),
-            storage.clone(),
-            conversation.capture(),
-            activation_set,
-            // Story 19.28 AC5 / A16 item 1 — proven-correct `None`, stated
-            // rather than left silent. Measured at implementation and
-            // re-measured at the 2026-09-13 code review: `grep -n
-            // "ActiveAgent\|agent_snapshot\|active_agent" adapters/acp/agent.rs`
-            // returns ZERO hits — this surface constructs no `ActiveAgent` and
-            // exposes no field through which a client could supply one, so
-            // there is no restriction to thread. ⛔ Not an oversight — the
-            // absence is structural. Load-bearing-ness is proved by mutant
-            // AC5(b), not by this comment: a fabricated `Some([Read])` here
-            // turns this surface's existing suite RED.
-            None,
-            turn_cancel.clone(),
-            ledger,
-            resolved,
-            None,
-            0,
-            None,
-            session_key.clone(),
-            TurnOrigin::Acp {
-                session_id: session_key.clone(),
-            },
-            // Story 18.4a scope boundary, ⚑ stated rather than left silent: the
-            // ACP surface holds **no** `ContextPort` reference at all, so no
-            // peer-origin context can enter an ACP turn and there is no bundle
-            // to derive a taint bit from. ⛔ Not an oversight — peer context
-            // injects on the local operator's interactive turn and nowhere
-            // else, which is what FR151 asks for.
-            false,
-            Some(skill_activator),
-            None,
+        let turn_handle = tokio::spawn(crate::adapters::stop_signal::CHILD_CLEANUP.scope(
+            self.child_cleanup.clone(),
+            turn::run_turn(
+                provider,
+                messages,
+                options,
+                event_tx,
+                security,
+                tools.clone(),
+                tool_scheduler.clone(),
+                conversation.id.clone(),
+                storage.clone(),
+                conversation.capture(),
+                activation_set,
+                // Story 19.28 AC5 / A16 item 1 — proven-correct `None`, stated
+                // rather than left silent. Measured at implementation and
+                // re-measured at the 2026-09-13 code review: `grep -n
+                // "ActiveAgent\|agent_snapshot\|active_agent" adapters/acp/agent.rs`
+                // returns ZERO hits — this surface constructs no `ActiveAgent` and
+                // exposes no field through which a client could supply one, so
+                // there is no restriction to thread. ⛔ Not an oversight — the
+                // absence is structural. Load-bearing-ness is proved by mutant
+                // AC5(b), not by this comment: a fabricated `Some([Read])` here
+                // turns this surface's existing suite RED.
+                None,
+                turn_cancel.clone(),
+                ledger,
+                resolved,
+                None,
+                0,
+                None,
+                session_key.clone(),
+                TurnOrigin::Acp {
+                    session_id: session_key.clone(),
+                },
+                // Story 18.4a scope boundary, ⚑ stated rather than left silent: the
+                // ACP surface holds **no** `ContextPort` reference at all, so no
+                // peer-origin context can enter an ACP turn and there is no bundle
+                // to derive a taint bit from. ⛔ Not an oversight — peer context
+                // injects on the local operator's interactive turn and nowhere
+                // else, which is what FR151 asks for.
+                false,
+                Some(skill_activator),
+                None,
+            ),
         ));
         drop(tools);
         drop(tool_scheduler);
@@ -1151,18 +1265,42 @@ impl RustainAcpAgent {
         mcp_servers: Vec<acp::McpServer>,
         replay_history: bool,
     ) -> acp::Result<Option<Vec<acp::SessionConfigOption>>> {
+        let request_cwd = self.validate_remote_cwd(&request_cwd)?;
         let session_key = session_id.0.to_string();
+        // Serialize replacement of this session without blocking restores of
+        // other sessions. A cancelled waiter drops its lock normally.
+        let restore_lock = self.session_lock(&session_key);
+        let _restore_guard = restore_lock.lock().await;
+        self.admission_cleanup.wait().await;
         // DD-2: resolve the durable conversation id from the wire session id
         // (prefix strip). A non-`acp-` id is an orphan → fail-closed (AC8).
         let conversation_id = super::conversation_id_from_acp_session_id(&session_key)
             .ok_or_else(|| acp::Error::resource_not_found(None))?
             .to_string();
+        let agent_id = AgentId::from_validated(session_key.clone());
+        let cancel = CancellationToken::new();
+        let old_owner = {
+            let sessions = self.sessions.borrow();
+            match sessions.get(&session_key) {
+                Some(state) if state.cwd != request_cwd => {
+                    return Err(acp::Error::resource_not_found(None));
+                }
+                Some(state) => Some(state.owner.clone()),
+                None => None,
+            }
+        };
+        let mut admission = if let Some(previous) = &old_owner {
+            if !self.node_tree.owns_self_session(&agent_id, previous).await {
+                return Err(acp::Error::internal_error());
+            }
+            None
+        } else {
+            Some(self.admit_session(agent_id.clone(), cancel.clone()).await?)
+        };
 
-        // Rebuild the per-session core from the REQUEST cwd (NEVER disk). This
-        // roots storage at `sessions_dir(request_cwd)`, so the load below can
-        // only see conversations under the gated cwd — the store-you-read-is-
-        // the-cwd-you're-gated-on invariant (DD-1/Vex). `build_acp_core` also
-        // reconstructs SecurityAdapter/SkillRegistry/tools against request_cwd,
+        // Rebuild from the gated request cwd, using its external session store;
+        // the store read below is the same cwd the request is authorized against.
+        // Composition also reconstructs SecurityAdapter/SkillRegistry/tools against request_cwd,
         // so a loaded cwd/tool set that would not pass a fresh `new_session`
         // trust posture is likewise not trusted resumed (AC6 fail-closed).
         // Skill trust (SkillActivator.conversation_sets) starts empty after a
@@ -1171,48 +1309,14 @@ impl RustainAcpAgent {
         let core =
             (self.core_factory)(&request_cwd, &forwarded_mcp_servers).map(SessionCore::from)?;
 
-        // Load the conversation from the request-cwd-rooted store. A miss
-        // (orphan / cross-cwd id) is fail-closed `resource_not_found` (AC8).
-        let conversation = match core.storage.load_conversation(&conversation_id).await {
+        // Inspection must not settle a predecessor: replay can still fail. The returned
+        // conversation carries the accepted persistence fence when one exists.
+        let conversation = match core.storage.inspect_conversation(&conversation_id).await {
             Ok(Some(conv)) => conv,
-            _ => return Err(acp::Error::resource_not_found(None)),
+            Ok(None) => return Err(acp::Error::resource_not_found(None)),
+            Err(_) => return Err(acp::Error::internal_error()),
         };
-        // D-24 B: a request-cwd root that holds this session is about to be written by it;
-        // reclaim its abandoned write scratch before any prompt can persist. An orphan or
-        // cross-cwd id fails above without touching the root.
-        core.storage.sweep_session_scratch().await;
-
-        // Idempotent on re-load: if the id is already live, cancel and remove
-        // the old state before replacing it. Otherwise an in-flight old prompt
-        // can keep streaming and race persistence against the restored session.
-        let agent_id = AgentId::from_validated(session_key.clone());
-        let old_state = { self.sessions.borrow_mut().remove(&session_key) };
-        if let Some(old_state) = old_state {
-            old_state.cancel.cancel();
-            self.node_tree
-                .set_state(&agent_id, NodeState::Cancelled)
-                .await;
-            self.node_tree.deregister(&agent_id).await;
-        } else if self
-            .node_tree
-            .list()
-            .await
-            .iter()
-            .any(|e| e.agent_id == agent_id)
-        {
-            self.node_tree
-                .set_state(&agent_id, NodeState::Cancelled)
-                .await;
-            self.node_tree.deregister(&agent_id).await;
-        }
-        let cancel = CancellationToken::new();
-        self.node_tree
-            .register_self_session(
-                agent_id.clone(),
-                Self::dummy_handle(agent_id.clone(), cancel.clone()),
-            )
-            .await
-            .map_err(|_| acp::Error::internal_error())?;
+        // A missing or cross-cwd session returns without publishing or sweeping.
 
         // best-effort model selection (AI-14.9-1: non-blocking). Reintroducing
         // a binding record just to remember a dropdown is rejected; recover
@@ -1243,43 +1347,61 @@ impl RustainAcpAgent {
             Vec::new()
         };
 
-        // Replay history to the client (load only) BEFORE committing the live
-        // session map entry. If replay fails, roll back the registered node so
-        // the client does not see a failed load while the server considers the
-        // session active.
+        // Replay only after this session owns an admission; a failed replay
+        // rolls back a new admission and leaves an existing session intact.
         if replay_history {
             for message in &replay_messages {
                 for update in message_to_replay_updates(message, &request_cwd) {
-                    if let Err(e) = self.send_session_update(session_id.clone(), update).await {
-                        cancel.cancel();
-                        self.node_tree
-                            .set_state(&agent_id, NodeState::Cancelled)
-                            .await;
-                        self.node_tree.deregister(&agent_id).await;
-                        return Err(e);
-                    }
+                    self.send_session_update(session_id.clone(), update).await?;
                 }
             }
         }
-
-        // Insert into the live sessions map only after replay succeeds.
-        self.sessions.borrow_mut().insert(
+        // Replay failure must leave the store untouched.
+        core.storage.sweep_session_scratch().await;
+        let owner = if let Some(previous) = &old_owner {
+            let handle = Self::dummy_handle(agent_id.clone(), cancel.clone());
+            let owner = handle.command_tx.clone();
+            if !self
+                .node_tree
+                .replace_self_session(&agent_id, previous, handle)
+                .await
+            {
+                return Err(acp::Error::internal_error());
+            }
+            owner
+        } else {
+            admission.as_ref().expect("new admission").owner.clone()
+        };
+        let new_tools = Arc::clone(&core.tools);
+        let old_state = self.sessions.borrow_mut().insert(
             session_key.clone(),
             SessionState {
                 cwd: request_cwd,
                 conversation_id,
                 cancel,
+                owner,
                 core,
                 selected,
             },
         );
+        if let Some(admission) = &mut admission {
+            admission.committed = true;
+        }
+        self.start_session_mcp(&session_key);
+        if let Some(old_state) = old_state {
+            let tools = Arc::clone(&old_state.core.tools);
+            drop(old_state);
+            if !Arc::ptr_eq(&tools, &new_tools) {
+                self.mcp_owners.stop(&tools).await;
+            }
+        }
 
         Ok(config_options)
     }
 
     /// Build the `session/list` response for a target cwd (Task 4).
     ///
-    /// The store rooted at `sessions_dir(cwd)` IS the cwd filter — every
+    /// The external store for `cwd` IS the cwd filter — every
     /// conversation under it belongs to `cwd` (DD-1 dissolved). `SessionInfo.cwd`
     /// is the request cwd echoed back, never read from a per-session field.
     /// Sorted `updated_at` desc; opaque cursor = `{updated_at}:{id}` of the
@@ -1289,7 +1411,8 @@ impl RustainAcpAgent {
         cwd: Option<PathBuf>,
         cursor: Option<String>,
     ) -> acp::Result<acp::ListSessionsResponse> {
-        let cwd = cwd.unwrap_or_else(|| self.default_workspace.clone());
+        let requested = cwd.as_deref().unwrap_or(&self.default_workspace);
+        let cwd = self.validate_remote_cwd(requested)?;
         let core = (self.core_factory)(&cwd, &[]).map(SessionCore::from)?;
         let all_summaries = core
             .storage
@@ -1298,7 +1421,12 @@ impl RustainAcpAgent {
             .map_err(|_| acp::Error::internal_error())?;
         let mut summaries = Vec::with_capacity(all_summaries.len());
         for summary in all_summaries {
-            let Ok(Some(conversation)) = core.storage.load_conversation(&summary.id).await else {
+            let Some(conversation) = core
+                .storage
+                .inspect_conversation(&summary.id)
+                .await
+                .map_err(|_| acp::Error::internal_error())?
+            else {
                 continue;
             };
             if conversation.session_id.as_deref()
@@ -1437,25 +1565,19 @@ impl acp::Agent for RustainAcpAgent {
         let cancel = CancellationToken::new();
         let agent_id = AgentId::from_validated(session_id.clone());
         let cwd = self.validate_remote_cwd(&args.cwd)?;
-        self.node_tree
-            .register_self_session(
-                agent_id.clone(),
-                Self::dummy_handle(agent_id.clone(), cancel.clone()),
-            )
-            .await
-            .map_err(|_| acp::Error::internal_error())?;
+        let lock = self.session_lock(&session_id);
+        let _guard = lock.lock().await;
+        self.admission_cleanup.wait().await;
+        let mut admission = self.admit_session(agent_id, cancel.clone()).await?;
         let forwarded_mcp_servers = mcp_servers_from_acp(args.mcp_servers);
-        let core = match (self.core_factory)(&cwd, &forwarded_mcp_servers) {
-            Ok(c) => SessionCore::from(c),
-            Err(e) => {
-                // Rollback: deregister the node we just registered.
-                self.node_tree
-                    .set_state(&agent_id, NodeState::Cancelled)
-                    .await;
-                self.node_tree.deregister(&agent_id).await;
-                return Err(e);
-            }
-        };
+        let core = (self.core_factory)(&cwd, &forwarded_mcp_servers).map(SessionCore::from)?;
+        if let Some(activate) = &core.session_store_activation {
+            activate().map_err(|error| {
+                acp::Error::internal_error().data(serde_json::json!({
+                    "session_store": format!("{error:#}")
+                }))
+            })?;
+        }
         let storage = core.storage.clone();
         let selected =
             Self::initial_model_selection(&core.provider, self.model_override.as_deref());
@@ -1482,10 +1604,13 @@ impl acp::Agent for RustainAcpAgent {
                 cwd,
                 conversation_id,
                 cancel,
+                owner: admission.owner.clone(),
                 core,
                 selected,
             },
         );
+        admission.committed = true;
+        self.start_session_mcp(&session_id);
         // D-24 B: reclaim the request-cwd root's abandoned write scratch before the response
         // tells the client the session id, so a prompt that follows it cannot persist first.
         // The session is registered before this await on purpose: tests (and any client that
@@ -1592,8 +1717,8 @@ impl acp::Agent for RustainAcpAgent {
         args: acp::LoadSessionRequest,
     ) -> Result<acp::LoadSessionResponse, acp::Error> {
         let cwd = args.cwd.clone();
-        // load = restore + replay history to the client (AC2). The resume-trust-
-        // gate is structural (build_acp_core on request cwd) inside restore_session.
+        // load = restore + replay history to the client (AC2); restore gates
+        // the requested cwd before looking up or admitting the session.
         let config_options = self
             .restore_session(&args.session_id, cwd, args.mcp_servers, true)
             .await?;
@@ -1635,6 +1760,8 @@ impl acp::Agent for RustainAcpAgent {
         args: acp::CloseSessionRequest,
     ) -> Result<acp::CloseSessionResponse, acp::Error> {
         let session_id = args.session_id.0.to_string();
+        let lock = self.session_lock(&session_id);
+        let _guard = lock.lock().await;
         let agent_id = AgentId::parse(&session_id)
             .map_err(|error| acp::Error::invalid_params().data(error.to_string()))?;
         let (cancel, was_cancelled, tools) = {
@@ -1662,12 +1789,7 @@ impl acp::Agent for RustainAcpAgent {
         };
         self.node_tree.set_state(&agent_id, terminal).await;
         self.node_tree.deregister(&agent_id).await;
-        if let Some(composite) = tools
-            .as_any()
-            .downcast_ref::<crate::adapters::composite_toolset_adapter::CompositeToolsetAdapter>(
-        ) {
-            composite.stop_mcp_connections().await;
-        }
+        self.mcp_owners.stop(&tools).await;
         self.sessions.borrow_mut().remove(&session_id);
         Ok(acp::CloseSessionResponse::new())
     }

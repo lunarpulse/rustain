@@ -34,15 +34,12 @@ async fn live_holder_inner(workspace: &Path) -> HolderState {
 
     #[cfg(unix)]
     {
-        let pid_path = match paths::daemon_pid_path(workspace) {
-            Ok(p) => p,
-            Err(_) => return HolderState::NoDaemon,
-        };
+        let pid_path = paths::daemon_pid_path_uncreated(workspace);
 
         match pidfile::check_running(&pid_path) {
             GuardOutcome::Free | GuardOutcome::Stale => HolderState::NoDaemon,
             GuardOutcome::Running(pf) => {
-                let socket = match paths::daemon_socket_path(workspace) {
+                let socket = match paths::daemon_socket_path_uncreated(workspace) {
                     Ok(p) => p,
                     Err(_) => return HolderState::Unknown,
                 };
@@ -72,7 +69,7 @@ async fn query_holder(socket: &Path, pid: u32) -> anyhow::Result<HolderState> {
 
     // Server-first challenge handshake (Story 17.1a): prove identity possession
     // before the daemon will even register this probe connection.
-    let signer = IdentityKeyStore::new(paths::data_dir()?).load_or_generate()?;
+    let signer = IdentityKeyStore::new(paths::data_dir_path()?).load()?;
     answer_attach_challenge(
         &mut read_half,
         &mut write_half,
@@ -105,5 +102,20 @@ async fn query_holder(socket: &Path, pid: u32) -> anyhow::Result<HolderState> {
             let _ = write_frame(&mut write_half, &ClientFrame::Detach).await;
             Ok(HolderState::Unknown)
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn holder_lookup_does_not_create_a_runtime_directory() {
+        let workspace = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            DaemonSessionHolder.live_holder(workspace.path()).await,
+            HolderState::NoDaemon
+        ));
+        assert!(!workspace.path().join(".rustain").exists());
     }
 }

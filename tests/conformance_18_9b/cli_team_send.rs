@@ -19,7 +19,7 @@ impl Workspace {
     fn new(host: &ObservedHost) -> Self {
         let this = Self {
             workspace: tempfile::tempdir().unwrap(),
-            data: tempfile::tempdir().unwrap(),
+            data: tempfile::tempdir_in(env!("HOME")).unwrap(),
             config: tempfile::tempdir().unwrap(),
         };
         let dir = this.workspace.path().join(".rustain");

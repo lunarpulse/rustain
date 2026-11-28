@@ -3,22 +3,26 @@
 //! Runs in plain terminal mode — NOT ratatui. Uses println!/print! and
 //! std::io::stdin() for interaction (same pattern as init.rs).
 //!
-//! This is the composition root for the migrate path:
-//!   workspace → sessions_dir → FileSystemStorage → ImporterRegistry → run
+//!   workspace → checked external session store → ImporterRegistry → run
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
+use async_trait::async_trait;
 
 use crate::adapters::filesystem::FileSystemStorage;
 use crate::adapters::importers::claude_code::ClaudeCodeImporter;
 use crate::domain::errors::StorageError;
+use crate::domain::models::{Conversation, ConversationSummary, SessionMeta};
 use crate::domain::ports::StoragePort;
 use crate::domain::services::import::{
     ConversationImporter, ImportCandidate, ImportResult, ImporterRegistry,
 };
 use crate::infrastructure::paths;
+use crate::infrastructure::session_store::SessionStoreAddress;
 use crate::infrastructure::startup::SubcommandExit;
 
 /// Entry point for `rustain migrate --from <from> [--path <path>] [--yes] [--select] [--dry-run]`.
@@ -31,6 +35,7 @@ pub async fn run_migrate(
     yes: bool,
     select: bool,
     dry_run: bool,
+    app_config: crate::domain::models::AppConfig,
 ) -> Result<()> {
     // Build registry and register the Claude Code importer
     let mut registry = ImporterRegistry::new();
@@ -49,13 +54,123 @@ pub async fn run_migrate(
         }
     };
 
-    // Build storage (migrate path: no with_workspace_root — no snapshot_file calls)
     let workspace = paths::workspace_dir().context("Failed to determine workspace directory")?;
-    let sessions_dir = paths::sessions_dir(&workspace);
-    tokio::fs::create_dir_all(&sessions_dir).await.ok();
-    let storage = FileSystemStorage::new(sessions_dir);
+    let address = SessionStoreAddress::resolve(&workspace)?;
+    let sessions = address.readable_sessions()?;
+    let storage = ImportStorage {
+        address,
+        storage: FileSystemStorage::with_workspace_root(sessions, workspace)
+            .with_workspace_registrar(Arc::new(
+                crate::adapters::workspace_registry::FileWorkspaceRegistry::new()?,
+            )),
+        app_config,
+        swept: AtomicBool::new(false),
+    };
 
     run_migrate_with(importer, &storage, path, yes, select, dry_run).await
+}
+
+/// Read without creating the store; publish it only when the importer actually
+/// saves a conversation. Importers can discover empty or duplicate candidates.
+struct ImportStorage {
+    address: SessionStoreAddress,
+    storage: FileSystemStorage,
+    app_config: crate::domain::models::AppConfig,
+    swept: AtomicBool,
+}
+
+impl ImportStorage {
+    fn readable(&self) -> std::result::Result<(), StorageError> {
+        self.address
+            .readable_sessions()
+            .map(|_| ())
+            .map_err(|e| StorageError::Other(format!("{e:#}")))
+    }
+
+    fn writable(&self) -> std::result::Result<(), StorageError> {
+        let verify = || -> Result<()> {
+            use crate::infrastructure::sandbox::{SandboxProbe, resolve_sandbox};
+            let workspace = self.address.workspace();
+            let sandbox = resolve_sandbox(
+                &self.app_config,
+                workspace,
+                crate::domain::models::PermissionMode::Normal,
+                &SandboxProbe::detect(),
+            )?;
+            sandbox.verify_session_store(&self.address, workspace)?;
+            self.address
+                .open_or_create(&sandbox.session.scope.writable_roots)?;
+            sandbox.verify_session_store(&self.address, workspace)
+        };
+        verify().map_err(|e| StorageError::Other(format!("{e:#}")))
+    }
+}
+
+#[async_trait]
+impl StoragePort for ImportStorage {
+    async fn save_conversation(
+        &self,
+        conv: &Conversation,
+    ) -> std::result::Result<(), StorageError> {
+        self.writable()?;
+        if !self.swept.swap(true, Ordering::AcqRel) {
+            self.storage.sweep_session_scratch().await;
+        }
+        self.storage.save_conversation(conv).await
+    }
+
+    async fn load_conversation(
+        &self,
+        id: &str,
+    ) -> std::result::Result<Option<Conversation>, StorageError> {
+        self.readable()?;
+        self.storage.load_conversation(id).await
+    }
+
+    async fn list_conversations(
+        &self,
+    ) -> std::result::Result<Vec<ConversationSummary>, StorageError> {
+        self.list_conversations_read_only().await
+    }
+
+    async fn list_conversations_read_only(
+        &self,
+    ) -> std::result::Result<Vec<ConversationSummary>, StorageError> {
+        self.readable()?;
+        self.storage.list_conversations_read_only().await
+    }
+
+    async fn read_snapshot(
+        &self,
+        id: &str,
+        checkpoint: crate::domain::models::checkpoint::CheckpointId,
+        path: &std::path::Path,
+    ) -> std::result::Result<Option<Vec<u8>>, StorageError> {
+        self.readable()?;
+        self.storage.read_snapshot(id, checkpoint, path).await
+    }
+
+    async fn load_session_meta(
+        &self,
+        id: &str,
+    ) -> std::result::Result<Option<SessionMeta>, StorageError> {
+        self.readable()?;
+        self.storage.load_session_meta(id).await
+    }
+
+    async fn save_session_meta(
+        &self,
+        id: &str,
+        meta: &SessionMeta,
+    ) -> std::result::Result<(), StorageError> {
+        self.writable()?;
+        self.storage.save_session_meta(id, meta).await
+    }
+
+    async fn delete_conversation(&self, id: &str) -> std::result::Result<(), StorageError> {
+        self.writable()?;
+        self.storage.delete_conversation(id).await
+    }
 }
 
 /// Testable core for the migrate path.
@@ -88,7 +203,7 @@ pub async fn run_migrate_with(
     // Filter out already-imported candidates (AC8 — discovery-time idempotency).
     // Thread importer.source_id() to avoid hardcoding "claude-code" (DF-128).
     let (candidates, already_imported_count) =
-        filter_already_imported(all_candidates, storage, importer.source_id()).await;
+        filter_already_imported(all_candidates, storage, importer.source_id()).await?;
 
     // AC3: Handle empty discovery
     if candidates.is_empty() {
@@ -260,19 +375,9 @@ async fn filter_already_imported(
     candidates: Vec<ImportCandidate>,
     storage: &dyn StoragePort,
     source_id: &str,
-) -> (Vec<ImportCandidate>, usize) {
-    // Discovery before confirmation never backfills a sidecar: a declined or previewed
-    // migration writes nothing.
-    let summaries = match storage.list_conversations_read_only().await {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(
-                error = %e,
-                "Failed to list existing conversations for idempotency check — treating all candidates as new"
-            );
-            return (candidates, 0);
-        }
-    };
+) -> Result<(Vec<ImportCandidate>, usize)> {
+    // Discovery before confirmation never backfills a sidecar.
+    let summaries = storage.list_conversations_read_only().await?;
 
     let mut already_imported_ids: std::collections::HashSet<String> =
         std::collections::HashSet::new();
@@ -297,7 +402,7 @@ async fn filter_already_imported(
         .filter(|c| !already_imported_ids.contains(&c.source_session_id))
         .collect();
 
-    (new_candidates, already_count)
+    Ok((new_candidates, already_count))
 }
 
 /// Interactive per-session selection mode (AC7, DF-133).
@@ -468,8 +573,9 @@ mod tests {
         let all = importer_adapter.discover(Some(&source_dir)).await.unwrap();
         assert_eq!(all.len(), 2);
 
-        let (new_candidates, already_count) =
-            filter_already_imported(all, &storage, "claude-code").await;
+        let (new_candidates, already_count) = filter_already_imported(all, &storage, "claude-code")
+            .await
+            .unwrap();
 
         assert_eq!(already_count, 1);
         assert_eq!(new_candidates.len(), 1);

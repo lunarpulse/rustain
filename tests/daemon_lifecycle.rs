@@ -38,7 +38,7 @@ struct Dirs {
 fn dirs() -> Dirs {
     Dirs {
         ws: tempfile::tempdir().unwrap(),
-        data: tempfile::tempdir().unwrap(),
+        data: tempfile::tempdir_in(env!("HOME")).unwrap(),
         cfg: tempfile::tempdir().unwrap(),
     }
 }
@@ -485,15 +485,14 @@ fn start_status_stop_full_lifecycle() {
         .stdout(contains("Daemon started"));
     assert!(d.pid_path().exists(), "start must write the PID file");
 
-    // status → structured snapshot with the AC-2 fields; "Active conversations: 0"
-    // is the honest 12.1a state.
+    // The daemon persists its initial conversation before opening its socket.
     d.cmd()
         .args(["daemon", "status"])
         .assert()
         .success()
         .stdout(contains("Daemon running"))
         .stdout(contains("PID:"))
-        .stdout(contains("Active conversations: 0"))
+        .stdout(contains("Active conversations: 1"))
         .stdout(contains("Resident memory:"));
 
     // status --json → scriptable, running=true.
@@ -502,7 +501,7 @@ fn start_status_stop_full_lifecycle() {
         .assert()
         .success()
         .stdout(contains("\"running\": true"))
-        .stdout(contains("\"active_conversations\": 0"));
+        .stdout(contains("\"active_conversations\": 1"));
 
     // stop → graceful, removes PID file + socket (AC-3).
     d.cmd()

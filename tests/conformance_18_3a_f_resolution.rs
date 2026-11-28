@@ -140,7 +140,7 @@ struct CrashingApplier {
 impl CrashingApplier {
     fn new(hang_after_mutating: bool) -> Self {
         Self {
-            inner: GitPatchApplier,
+            inner: GitPatchApplier::default(),
             calls: Arc::new(AtomicUsize::new(0)),
             hang_after_mutating,
             entered: Arc::new(Notify::new()),
@@ -1336,8 +1336,7 @@ fn resolve_app_state(
         assembler: "passthrough".into(),
         skill_exposure: "l1-metadata".into(),
         skill_cache: Arc::new(rustain::infrastructure::skill_cache::SkillCache::new_in_memory()),
-        sandbox_adapter: "noop".into(),
-        sandbox_startup_policy: rustain::domain::models::sandbox::SandboxPolicy::Permissive,
+        sandbox: rustain::domain::models::sandbox::SandboxSession::off(),
         sandbox_slot: Arc::new(ArcSwap::from_pointee(Arc::new(
             rustain::adapters::sandbox::NoOpSandbox,
         )

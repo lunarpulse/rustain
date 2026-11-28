@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -362,8 +363,8 @@ pub async fn run() -> Result<()> {
     //
     // Pass 1: bootstrap config with NoopProfileResolver to discover active_profile name
     let noop = crate::adapters::profile_resolver::noop::NoopProfileResolver;
-    let bootstrap_config =
-        config::load_with_config_overrides(&cli, &noop, cli_config_overrides.as_ref());
+    let config_snapshot = config::ConfigSnapshot::capture(&cli)?;
+    let bootstrap_config = config_snapshot.load(&cli, &noop, cli_config_overrides.as_ref())?;
 
     // Resolve effective active profile name (CLI > env > config > default "coding")
     let config_dir = paths::config_dir().unwrap_or_else(|_| std::path::PathBuf::from(".rustain"));
@@ -432,8 +433,7 @@ pub async fn run() -> Result<()> {
         }
     };
 
-    let app_config =
-        config::load_with_config_overrides(&cli, &toml_resolver, cli_config_overrides.as_ref());
+    let app_config = config_snapshot.load(&cli, &toml_resolver, cli_config_overrides.as_ref())?;
 
     // Story 9.4 — validate tools.exposure BEFORE AgentCore composition
     if let Err(e) = validate_tools_exposure(&app_config.tools.exposure) {
@@ -506,8 +506,6 @@ pub async fn run() -> Result<()> {
         profile_resolver_arc.clone(),
     ));
 
-    // Replace line: let app_config = config::load(&cli, &NoopProfileResolver);
-
     // 4. Install panic hook
     signals::install_panic_hook();
 
@@ -515,7 +513,7 @@ pub async fn run() -> Result<()> {
     if let Some(Command::Init) = cli.command {
         // The sign-in step lists what `auth login` and the TUI then use.
         let reload = || {
-            config::load_with_config_overrides(
+            config::try_load_with_config_overrides(
                 &cli,
                 &*profile_resolver_arc,
                 cli_config_overrides.as_ref(),
@@ -661,9 +659,41 @@ pub async fn run() -> Result<()> {
     // destructive operation; it carries distinct exit codes.
     if let Some(Command::Session { action }) = &cli.command {
         match action {
+            SessionAction::UpgradeStore { ack_offline } => {
+                use crate::domain::ports::WorkspaceRegistrarPort as _;
+                use crate::infrastructure::session_store::SessionStoreAddress;
+
+                anyhow::ensure!(
+                    *ack_offline,
+                    "stop all session writers and pass --ack-offline"
+                );
+                let address = SessionStoreAddress::resolve(&paths::workspace_dir()?)?;
+                anyhow::ensure!(
+                    !crate::adapters::daemon::has_live_workspace_writer(address.workspace()),
+                    "stop the workspace daemon and any auto-restart before upgrading the session store"
+                );
+                let sandbox = crate::infrastructure::sandbox::resolve_sandbox(
+                    &app_config,
+                    address.workspace(),
+                    PermissionMode::Normal,
+                    &crate::infrastructure::sandbox::SandboxProbe::detect(),
+                )?;
+                sandbox.verify_session_store(&address, address.workspace())?;
+                let target = address.upgrade_quiescent(&sandbox.session.scope.writable_roots)?;
+                if let Err(error) = FileWorkspaceRegistry::new()?
+                    .note_workspace(address.workspace())
+                    .await
+                {
+                    tracing::warn!(%error, "could not update workspace registry after session store activation");
+                }
+                println!("Session store active at {}", target.display());
+                return Ok(());
+            }
             SessionAction::List { json, all } => {
                 let workspace = paths::workspace_dir()?;
-                let sessions_dir = paths::sessions_dir(&workspace);
+                let address =
+                    crate::infrastructure::session_store::SessionStoreAddress::resolve(&workspace)?;
+                let sessions_dir = address.readable_sessions()?;
                 let storage: Arc<dyn StoragePort> = Arc::new(
                     FileSystemStorage::with_workspace_root(sessions_dir, workspace.clone()),
                 );
@@ -675,6 +705,7 @@ pub async fn run() -> Result<()> {
                 .await
                 .map_err(|e| {
                     tracing::error!("Session list subcommand failed: {e}");
+                    eprintln!("Session list failed: {e:#}");
                     SubcommandExit(SubcommandExit::GENERIC).into()
                 });
             }
@@ -689,11 +720,43 @@ pub async fn run() -> Result<()> {
             } => {
                 use std::io::IsTerminal;
                 let workspace_root = paths::workspace_dir()?;
-                let storage_for = |ws: &std::path::Path| -> Arc<dyn StoragePort> {
-                    Arc::new(FileSystemStorage::with_workspace_root(
-                        paths::sessions_dir(ws),
-                        ws.to_path_buf(),
-                    ))
+                let storage_for =
+                    |ws: &std::path::Path| -> Result<(Arc<dyn StoragePort>, PathBuf)> {
+                        let address =
+                            crate::infrastructure::session_store::SessionStoreAddress::resolve(ws)?;
+                        let path = address.readable_sessions()?;
+                        Ok((
+                            Arc::new(FileSystemStorage::with_workspace_root(
+                                path.clone(),
+                                address.workspace().to_path_buf(),
+                            )),
+                            path,
+                        ))
+                    };
+                let verify_write = |ws: &std::path::Path, root: &std::path::Path| -> Result<()> {
+                    use crate::infrastructure::sandbox::{SandboxProbe, resolve_sandbox};
+                    let address =
+                        crate::infrastructure::session_store::SessionStoreAddress::resolve(ws)?;
+                    anyhow::ensure!(
+                        address.readable_sessions()? == root,
+                        "workspace session store changed since delete selection"
+                    );
+                    let target_config = config::ConfigSnapshot::capture_workspace(
+                        &cli,
+                        address.workspace().into(),
+                    )?
+                    .load(
+                        &cli,
+                        profile_resolver_arc.as_ref(),
+                        cli_config_overrides.as_ref(),
+                    )?;
+                    let sandbox = resolve_sandbox(
+                        &target_config,
+                        address.workspace(),
+                        PermissionMode::Normal,
+                        &SandboxProbe::detect(),
+                    )?;
+                    sandbox.verify_session_store(&address, address.workspace())
                 };
                 let reader: Arc<dyn WorkspaceRegistryReaderPort> =
                     Arc::new(FileWorkspaceRegistry::new()?);
@@ -712,6 +775,7 @@ pub async fn run() -> Result<()> {
                     *json,
                     &workspace_root,
                     storage_for,
+                    verify_write,
                     &holder,
                     &*reader,
                     is_tty,
@@ -724,6 +788,7 @@ pub async fn run() -> Result<()> {
                     if e.downcast_ref::<SubcommandExit>().is_some() {
                         e
                     } else {
+                        eprintln!("Session delete failed: {e:#}");
                         SubcommandExit(SubcommandExit::GENERIC).into()
                     }
                 });
@@ -888,6 +953,12 @@ pub async fn run() -> Result<()> {
                 .map(|profile| (profile.mcp_servers.clone(), profile.a2a_peers.clone()))
                 .unwrap_or_default()
         };
+        // Story 23.1 AC8 — the same resolver the session roots use.
+        let sandbox = crate::infrastructure::sandbox::doctor_sandbox_check(
+            &app_config,
+            &paths::workspace_dir()?,
+            &crate::infrastructure::sandbox::SandboxProbe::detect(),
+        );
         return crate::adapters::cli::doctor::run_doctor(
             terminal,
             adapters,
@@ -895,6 +966,7 @@ pub async fn run() -> Result<()> {
             provider_pairs,
             mcp_servers,
             a2a_peers,
+            sandbox,
         )
         .await
         .map_err(|e| {
@@ -910,12 +982,14 @@ pub async fn run() -> Result<()> {
         dry_run,
     }) = cli.command
     {
-        return crate::adapters::cli::migrate::run_migrate(from, path, yes, select, dry_run)
-            .await
-            .map_err(|e| {
-                tracing::error!("Migrate subcommand failed: {e}");
-                SubcommandExit(SubcommandExit::GENERIC).into()
-            });
+        return crate::adapters::cli::migrate::run_migrate(
+            from, path, yes, select, dry_run, app_config,
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!("Migrate subcommand failed: {e}");
+            SubcommandExit(SubcommandExit::GENERIC).into()
+        });
     }
     #[cfg(feature = "openai")]
     if let Some(Command::UpdateCatalog { output, provider }) = cli.command {
@@ -1525,7 +1599,19 @@ pub async fn run() -> Result<()> {
     let plan_injector = Arc::new(DefaultPlanInjector::new());
 
     let initial_mode = app_config.initial_permission_mode();
-    let sandbox_policy = SandboxPolicy::from_mode(initial_mode, &workspace_path);
+    // Story 23.1 — the one sandbox resolver (ADR-23-1-01 §6).
+    let resolved_sandbox = match crate::infrastructure::sandbox::resolve_sandbox(
+        &app_config,
+        &workspace_path,
+        initial_mode,
+        &crate::infrastructure::sandbox::SandboxProbe::detect(),
+    ) {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            eprintln!("Config validation failed: {e}");
+            std::process::exit(1);
+        }
+    };
 
     let usage_ledger: Arc<dyn crate::domain::ports::UsageLedgerPort> =
         Arc::new(FileUsageLedger::new());
@@ -1681,14 +1767,31 @@ pub async fn run() -> Result<()> {
         let _ = plan_manager.ensure_dir().await;
         plan_injector.as_ref().reset_reentry();
     }
-    // Storage must be constructed before ToolSetAdapter (Story 4-3b: tools use storage for snapshots).
-    // Story 4-3b P2: pass the real workspace root so `snapshot_file` can enforce
-    // path-traversal checks without falling back to the sessions_dir grandparent proxy.
-    let tools_sessions_dir = paths::sessions_dir(&workspace_path);
-    let tools_storage: Arc<dyn StoragePort> = Arc::new(
-        FileSystemStorage::with_workspace_root(tools_sessions_dir.clone(), workspace_path.clone())
-            .with_workspace_registrar(Arc::new(FileWorkspaceRegistry::new()?)),
+    // Tools, visible rewind, and interrupted-rewind recovery must share the
+    // same storage and held file authority. CLI retention overrides config.
+    let store_address = Arc::new(
+        crate::infrastructure::session_store::SessionStoreAddress::resolve(&workspace_path)?,
     );
+    resolved_sandbox.verify_session_store(&store_address, &workspace_path)?;
+    let tools_sessions_dir =
+        store_address.open_or_create(&resolved_sandbox.session.scope.writable_roots)?;
+    resolved_sandbox.verify_session_store(&store_address, &workspace_path)?;
+    let storage = Arc::new(
+        resolved_sandbox.bind_workspace_storage(
+            FileSystemStorage::with_workspace_root(
+                tools_sessions_dir.clone(),
+                workspace_path.clone(),
+            )
+            .with_workspace_registrar(Arc::new(FileWorkspaceRegistry::new()?))
+            .with_snapshot_retention(
+                cli.snapshot_retention
+                    .or(app_config.snapshot_retention_count),
+            ),
+            Arc::clone(&security),
+            &store_address,
+        )?,
+    );
+    let tools_storage: Arc<dyn StoragePort> = storage.clone();
     let shared_skill_registry = Arc::new(tokio::sync::RwLock::new(SkillRegistry::new()));
     let skill_activator = Arc::new(SkillActivator::with_registry(shared_skill_registry));
     skill_activator.set_event_tx(domain_tx.clone()).await;
@@ -1701,17 +1804,13 @@ pub async fn run() -> Result<()> {
     let shared_skill_cache = Arc::new(crate::infrastructure::skill_cache::SkillCache::new(
         crate::infrastructure::skill_cache::SkillCacheConfig::default(),
     ));
-    // Story 9.5 — shared sandbox slot and policy ref, created EARLY so
-    // ToolSetAdapter and ComposeContext/AppState share the SAME Arc instances.
-    // The slot starts as NoOpSandbox and is updated after AgentCore::compose().
-    let sandbox_slot: Arc<arc_swap::ArcSwap<Arc<dyn crate::domain::ports::SandboxManager>>> = {
-        use crate::adapters::sandbox::NoOpSandbox;
-        Arc::new(arc_swap::ArcSwap::from_pointee(
-            Arc::new(NoOpSandbox) as Arc<dyn crate::domain::ports::SandboxManager>
-        ))
-    };
+    // Story 9.5 / 23.1 — shared sandbox slot and policy ref holding the
+    // resolved manager, created EARLY so ToolSetAdapter, ComposeContext,
+    // AgentCore and AppState share the SAME Arc instances.
+    let sandbox_slot: Arc<arc_swap::ArcSwap<Arc<dyn crate::domain::ports::SandboxManager>>> =
+        resolved_sandbox.slot();
     let sandbox_policy_ref: Arc<tokio::sync::RwLock<SandboxPolicy>> =
-        Arc::new(tokio::sync::RwLock::new(sandbox_policy.clone()));
+        resolved_sandbox.policy_cell();
 
     let agent_activator = Arc::new(crate::adapters::agent_activation::AgentActivator::new(
         Arc::clone(&security),
@@ -1887,8 +1986,7 @@ pub async fn run() -> Result<()> {
         assembler: app_config.assembler.strategy.clone(),
         skill_exposure: app_config.skill_exposure.kind.clone(),
         skill_cache: Arc::clone(&shared_skill_cache),
-        sandbox_adapter: app_config.sandbox.adapter.clone(),
-        sandbox_startup_policy: sandbox_policy.clone(),
+        sandbox: resolved_sandbox.session.clone(),
         sandbox_slot: Arc::clone(&sandbox_slot),
         sandbox_policy: Arc::clone(&sandbox_policy_ref),
         // Story 11.1 — shared memory slot for the `remember` tool. `build_memory`
@@ -1929,38 +2027,19 @@ pub async fn run() -> Result<()> {
     };
     let compose_snapshot = Arc::new(compose_ctx);
 
-    // Story 9.5 — wire the resolved sandbox adapter into the shared slot
-    // (used by ToolSetAdapter for Bash-tool enforcement) and into AgentCore.
+    // Story 23.1 — the sandbox status reaches the user before the first tool
+    // call (ADR-23-1-01 §7). The rustain process itself is never confined:
+    // the manager confines each spawned command.
     {
-        let resolved = agent_core_inner.sandbox.load_full();
-        sandbox_slot.store(Arc::clone(&resolved));
-    }
-
-    // Story 9.5 — restrict the parent rustain process with Landlock
-    // (NoOp on non-Linux; non-fatal on ABI-too-old fallback).
-    // Must happen AFTER all 10 AgentCore slots are filled AND AFTER
-    // SkillCache warm_up has populated frontmatter (which happens on
-    // first skill_exposure render), but BEFORE the event loop enters.
-    //
-    // Uses the LEAST-RESTRICTIVE plausible policy (WorkspaceWrite + network)
-    // per sandbox.rs docstring: Landlock is one-way restrictive — once
-    // restricted, the process can never regain access. The mode-derived
-    // policy (e.g. ReadOnly in Plan mode) would permanently lock rustain.
-    // Per-call apply() tightens further for individual Bash invocations.
-    {
-        let startup_restrict_policy = SandboxPolicy::WorkspaceWrite {
-            writable_roots: vec![workspace_path.clone()],
-            read_only_paths: vec![workspace_path.join(".git"), workspace_path.join(".rustain")],
-            network: true,
-        };
-        let sandbox = agent_core_inner.sandbox.load_full();
-        if let Err(e) = sandbox.restrict_self(&startup_restrict_policy).await {
-            tracing::warn!(
-                error = %e,
-                "Sandbox restrict_self failed at startup (non-fatal); \
-                 ADR-06-04 §Negative — documented as known limitation"
-            );
-        }
+        crate::adapters::tui::widgets::status_bar::set_sandbox_enforced(
+            compose_snapshot.sandbox.status.is_enforced(),
+        );
+        let notice = compose_snapshot.sandbox.notice();
+        let _ = event_bus.emit_domain(AppEvent::SystemNotice {
+            conversation_id: None,
+            level: notice.level,
+            message: notice.text,
+        });
     }
 
     // Story 8.5 AC-8 — apply startup-time adapter overrides from CLI flags
@@ -2323,8 +2402,13 @@ pub async fn run() -> Result<()> {
                 1024,
             );
 
-            let isolation_provider: Arc<dyn crate::domain::ports::IsolationProvider> =
-                Arc::new(crate::adapters::isolation::CowIsolationProvider::default());
+            let isolation_provider: Arc<dyn crate::domain::ports::IsolationProvider> = Arc::new(
+                // Story 23.1 (review H3): scratch-dir git runs confined.
+                crate::adapters::isolation::CowIsolationProvider::default().with_sandbox(
+                    Arc::clone(&resolved_sandbox.manager),
+                    resolved_sandbox.session.scope.ceiling(),
+                ),
+            );
             let tools_factory_storage = tools_storage.clone();
             let tools_factory_sandbox_slot = sandbox_slot.clone();
             let tools_factory_sandbox_policy = sandbox_policy_ref.clone();
@@ -2332,22 +2416,99 @@ pub async fn run() -> Result<()> {
             let tools_factory_skill_cache = shared_skill_cache.clone();
             let tools_factory_plan_manager = plan_manager.clone();
             let tools_factory_domain_tx = domain_tx.clone();
+            #[cfg(all(target_os = "linux", feature = "sandbox"))]
+            let tools_factory_sessions_dir = tools_sessions_dir.clone();
+            let tools_factory_store_address = Arc::clone(&store_address);
+            let tools_factory_resolved_sandbox = resolved_sandbox.clone();
             let tools_factory: Arc<
-                dyn Fn(&std::path::Path) -> Arc<dyn crate::domain::ports::ToolSetPort>
-                    + Send
+                dyn Fn(
+                        &std::path::Path,
+                    ) -> Result<
+                        Arc<dyn crate::domain::ports::ToolSetPort>,
+                        crate::domain::models::SubagentError,
+                    > + Send
                     + Sync,
             > = Arc::new(move |workspace| {
+                let path = std::fs::canonicalize(workspace).map_err(|error| {
+                    crate::domain::models::SubagentError::Internal(format!(
+                        "isolated workspace canonicalization failed: {error}"
+                    ))
+                })?;
+                tools_factory_store_address
+                    .validate_binding(
+                        &path,
+                        &tools_factory_resolved_sandbox.session.scope.writable_roots,
+                    )
+                    .map_err(|error| {
+                        crate::domain::models::SubagentError::Internal(format!(
+                            "isolated workspace session store validation failed: {error:#}"
+                        ))
+                    })?;
+                let storage = tools_factory_storage.clone();
+                #[cfg(all(target_os = "linux", feature = "sandbox"))]
+                let (storage, isolated) = {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    let manager = tools_factory_sandbox_slot.load();
+                    if manager.workspace_binding().is_some() {
+                        let attach = || -> anyhow::Result<_> {
+                            let path = path.clone();
+                            let root = std::fs::OpenOptions::new()
+                                .read(true)
+                                .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                                .open(&path)?;
+                            tools_factory_resolved_sandbox
+                                .verify_session_store(&tools_factory_store_address, &path)?;
+                            tools_factory_store_address.verify_held_workspace(&path, &root)?;
+                            let binding = crate::adapters::workspace_worker::WorkspaceBinding::new(
+                                path.clone(),
+                                root,
+                            )?;
+                            let checked =
+                                binding.checked_for_store(&tools_factory_store_address)?;
+                            let isolated_storage = FileSystemStorage::with_workspace_root(
+                                tools_factory_sessions_dir.clone(),
+                                path.clone(),
+                            )
+                            .with_file_worker(checked)?;
+                            Ok((Arc::new(isolated_storage) as Arc<dyn StoragePort>, binding))
+                        };
+                        let (storage, binding) = attach().map_err(|error| {
+                            crate::domain::models::SubagentError::Internal(format!(
+                                "isolated workspace file authority unavailable: {error:#}"
+                            ))
+                        })?;
+                        (storage, Some(binding))
+                    } else {
+                        (storage, None)
+                    }
+                };
+                #[cfg(all(target_os = "linux", feature = "sandbox"))]
+                let adapter_workspace = isolated
+                    .as_ref()
+                    .map(|binding| binding.path().to_path_buf())
+                    .unwrap_or_else(|| workspace.to_path_buf());
+                #[cfg(not(all(target_os = "linux", feature = "sandbox")))]
+                let adapter_workspace = workspace.to_path_buf();
                 let mut adapter = crate::adapters::toolset_adapter::ToolSetAdapter::new(
-                    workspace.to_path_buf(),
-                    tools_factory_storage.clone(),
+                    adapter_workspace,
+                    storage,
                     tools_factory_sandbox_slot.clone(),
                     tools_factory_sandbox_policy.clone(),
                 );
+                #[cfg(all(target_os = "linux", feature = "sandbox"))]
+                if let Some(binding) = isolated {
+                    // The isolated runner does not register external skill roots.
+                    adapter.set_file_worker(
+                        binding.worker(),
+                        binding.path().to_path_buf(),
+                        Arc::new(crate::adapters::noop::NoOpSecurity),
+                    );
+                }
                 adapter.set_activator(tools_factory_skill_activator.clone());
                 adapter.set_skill_cache(tools_factory_skill_cache.clone());
                 adapter.set_plan_manager(tools_factory_plan_manager.clone());
                 adapter.set_event_tx(tools_factory_domain_tx.clone());
-                Arc::new(adapter) as Arc<dyn crate::domain::ports::ToolSetPort>
+                Ok(Arc::new(adapter) as Arc<dyn crate::domain::ports::ToolSetPort>)
             });
 
             let artifact_store = Arc::new(crate::adapters::artifact::FileSystemArtifactStore::new(
@@ -2448,7 +2609,11 @@ pub async fn run() -> Result<()> {
                     artifact_store.clone(),
                     node_journal.clone(),
                     event_bus.clone(),
-                    Arc::new(crate::adapters::merge_back::GitPatchApplier),
+                    // Story 23.1 (review H3): workspace git runs confined.
+                    Arc::new(crate::adapters::merge_back::GitPatchApplier::with_sandbox(
+                        Arc::clone(&resolved_sandbox.manager),
+                        resolved_sandbox.session.scope.ceiling(),
+                    )),
                 ));
             patch_apply_executor = Some(patch_merge_back.clone()
                 as std::sync::Arc<dyn crate::domain::ports::PatchApplyExecutor>);
@@ -2650,19 +2815,6 @@ pub async fn run() -> Result<()> {
         app_state.team_proposals = team_proposals;
     }
 
-    // 5d. Use the same storage adapter constructed above for session management.
-    // Both tools and the event loop share one FileSystemStorage instance pointing
-    // to the same sessions directory (Story 4-3b: snapshots are co-located with conversations).
-    let sessions_dir = tools_sessions_dir.clone();
-    // Downcast to FileSystemStorage to access ensure_dir (concrete method).
-    // Mirror the workspace_root configuration from `tools_storage` above.
-    // AC1: CLI --snapshot-retention takes precedence over config file value.
-    let retention = cli
-        .snapshot_retention
-        .or(app_config.snapshot_retention_count);
-    let storage = FileSystemStorage::with_workspace_root(sessions_dir, workspace_path.clone())
-        .with_workspace_registrar(Arc::new(FileWorkspaceRegistry::new()?))
-        .with_snapshot_retention(retention);
     if let Err(e) = storage.ensure_dir().await {
         tracing::warn!("Failed to create sessions directory: {}", e);
         let _ = domain_tx.send(AppEvent::SystemNotice {
@@ -2675,7 +2827,7 @@ pub async fn run() -> Result<()> {
     // D-24 B scratch sweep, then DF-109 (AC3) reconciliation of rewind transactions
     // interrupted by a crash. Both must run before session restoration so that recovered
     // conversations are in a consistent state when we attempt to load them.
-    recover_sessions_store(&storage).await;
+    recover_sessions_store(storage.as_ref()).await;
 
     // Session restoration: --new skips restore, --session <id> loads specific session
     // recovery_prompt: Some((title, token_count)) if crash detected
@@ -2748,8 +2900,7 @@ pub async fn run() -> Result<()> {
         }
     };
 
-    let storage = Arc::new(storage);
-    let storage_port: Arc<dyn StoragePort> = storage.clone();
+    let storage_port = tools_storage;
 
     signals::set_shutdown_sender(app_state.event_bus.domain_tx.clone());
     signals::set_event_bus(app_state.event_bus.clone());
@@ -3214,33 +3365,34 @@ pub fn validate_tools_exposure(exposure: &str) -> Result<(), crate::domain::erro
     }
 }
 
-/// Story 9.5 — validate the `sandbox.adapter` config value at startup.
+/// Story 9.5, amended by Story 23.1 — validate the `sandbox.adapter` config
+/// value at startup.
 ///
-/// Phase A accepts `"noop"` (default on all platforms) and `"landlock"`
-/// (Linux only, gated on `sandbox` cargo feature). On Linux without the
-/// feature, `"landlock"` produces an actionable error pointing at the
-/// `sandbox` cargo feature.
+/// Accepts `"auto"` (the default), `"landlock"` (Linux builds with the
+/// `sandbox` cargo feature only; startup fails when the kernel cannot enforce
+/// it) and `"noop"` (off).
 pub fn validate_sandbox_adapter(adapter: &str) -> Result<(), crate::domain::errors::DomainError> {
     use crate::domain::errors::{ConfigError, DomainError};
     if adapter.is_empty() {
         return Err(DomainError::Config(ConfigError::Invalid {
             field: "sandbox.adapter".into(),
             value: "empty sandbox adapter value is invalid. \
-                    Accepts `\"noop\"` (the default on all platforms) \
-                    or `\"landlock\"` (Linux only, requires `sandbox` cargo feature)."
+                    Accepts `\"auto\"` (the default: Landlock on Linux when the kernel supports it), \
+                    `\"landlock\"` (required: Linux only, requires `sandbox` cargo feature) \
+                    or `\"noop\"` (sandbox off)."
                 .to_string(),
         }));
     }
     match adapter {
-        "noop" => Ok(()),
+        "auto" | "noop" => Ok(()),
         "landlock" => {
             #[cfg(not(all(target_os = "linux", feature = "sandbox")))]
             {
                 return Err(DomainError::Config(ConfigError::Invalid {
                     field: "sandbox.adapter".into(),
                     value: "`landlock` sandbox adapter requires the `sandbox` cargo feature \
-                             AND a Linux build. Rebuild with `--features sandbox` or set \
-                             `[sandbox].adapter = \"noop\"` (the default)."
+                             AND a Linux build. Rebuild with `--features sandbox`, or set \
+                             `[sandbox].adapter = \"auto\"` (the default) or `\"noop\"`."
                         .to_string(),
                 }));
             }
@@ -3250,8 +3402,8 @@ pub fn validate_sandbox_adapter(adapter: &str) -> Result<(), crate::domain::erro
         other => Err(DomainError::Config(ConfigError::Invalid {
             field: "sandbox.adapter".into(),
             value: format!(
-                "unknown sandbox adapter `{}`. Accepts only `\"noop\"` \
-                 (the default) and `\"landlock\"` (Linux + `sandbox` feature only).",
+                "unknown sandbox adapter `{}`. Accepts only `\"auto\"` (the default), \
+                 `\"landlock\"` (Linux + `sandbox` feature only) and `\"noop\"` (sandbox off).",
                 other
             ),
         })),

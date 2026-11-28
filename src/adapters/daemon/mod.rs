@@ -66,6 +66,17 @@ pub(crate) mod urgency;
 #[cfg(unix)]
 pub use lifecycle::{duration_until_next, emit_session_boundary};
 
+/// Read-only preflight for the explicit offline session-store upgrade.
+#[cfg(unix)]
+pub(crate) fn has_live_workspace_writer(workspace: &std::path::Path) -> bool {
+    matches!(
+        pidfile::check_running(&crate::infrastructure::paths::daemon_pid_path_uncreated(
+            workspace
+        )),
+        pidfile::GuardOutcome::Running(_)
+    )
+}
+
 /// An operator-facing daemon refusal whose `Display` is the complete,
 /// already-actionable diagnostic. `run_daemon` returns it instead of printing
 /// and then bailing with a second, generic message, so the single stderr
@@ -525,7 +536,7 @@ async fn run_daemon_foreground(
     // workspace session (most-recent), else start fresh + persist. Re-attach
     // (12.2c) and the boundary loop see this same transcript.
     let conversation = std::sync::Arc::new(tokio::sync::Mutex::new(
-        load_or_new_conversation(core.storage.as_ref()).await,
+        load_or_new_conversation(core.storage.as_ref()).await?,
     ));
 
     // The recall provider stays the offline no-op (a real backend arrives with
@@ -555,6 +566,8 @@ async fn run_daemon_foreground(
             core.peer_topic_store.clone(),
             Vec::new(),
             true,
+            // The channel context builds no tools and spawns nothing.
+            &crate::infrastructure::sandbox::ResolvedSandbox::off(),
         );
         crate::infrastructure::composition::build_channels(chan_name, chan_config, &chan_ctx)
             .map_err(|e| anyhow::anyhow!("composing daemon channel: {e}"))?
@@ -1886,27 +1899,23 @@ fn now_unix() -> u64 {
 #[cfg(unix)]
 async fn load_or_new_conversation(
     storage: &dyn crate::domain::ports::StoragePort,
-) -> crate::domain::models::Conversation {
+) -> Result<crate::domain::models::Conversation> {
     use crate::domain::models::Conversation;
     // D-24 B: reclaim abandoned write scratch before the first restore or save; the scheduler
     // and the socket come up after this returns.
     storage.sweep_session_scratch().await;
-    if let Ok(mut summaries) = storage.list_conversations().await {
-        summaries.sort_by_key(|s| s.updated_at);
-        if let Some(latest) = summaries.last() {
-            match storage.load_conversation(&latest.id).await {
-                Ok(Some(conv)) => {
-                    tracing::info!(id = %conv.id, "daemon: restored per-process conversation");
-                    return conv;
-                }
-                Ok(None) => {
-                    tracing::warn!(id = %latest.id, "daemon: latest conversation not found — starting fresh");
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, id = %latest.id, "daemon: loading latest conversation failed — starting fresh");
-                }
-            }
-        }
+    let summaries = storage
+        .list_conversations()
+        .await
+        .context("list daemon session history")?;
+    if let Some(latest) = summaries.iter().max_by_key(|entry| entry.updated_at) {
+        let conv = storage
+            .load_conversation(&latest.id)
+            .await
+            .with_context(|| format!("restore daemon session {}", latest.id))?
+            .with_context(|| format!("daemon session {} disappeared during restore", latest.id))?;
+        tracing::info!(id = %conv.id, "daemon: restored per-process conversation");
+        return Ok(conv);
     }
     let now = now_unix() as i64;
     let conv = Conversation {
@@ -1916,10 +1925,11 @@ async fn load_or_new_conversation(
         updated_at: now,
         ..Default::default()
     };
-    if let Err(e) = storage.save_conversation(&conv).await {
-        tracing::warn!(error = %e, "daemon: persisting fresh conversation failed");
-    }
-    conv
+    storage
+        .save_conversation(&conv)
+        .await
+        .context("persist initial daemon session")?;
+    Ok(conv)
 }
 
 /// D-24 B: the daemon's foreground start reclaims abandoned session scratch before it restores
@@ -1988,7 +1998,7 @@ mod d24b_sweep_tests {
         };
 
         // Fresh start: no session yet, so the fresh conversation is persisted.
-        let fresh = load_or_new_conversation(&probe).await;
+        let fresh = load_or_new_conversation(&probe).await.unwrap();
         assert_eq!(*probe.at_first_list.lock(), Some(false));
         assert_eq!(*probe.at_first_save.lock(), Some(false));
         assert!(!orphan.exists());
@@ -1996,10 +2006,28 @@ mod d24b_sweep_tests {
         // Restart with a new orphan: the latest session is restored, nothing is saved.
         std::fs::write(&orphan, b"abandoned again").unwrap();
         *probe.at_first_list.lock() = None;
-        let restored = load_or_new_conversation(&probe).await;
+        let restored = load_or_new_conversation(&probe).await.unwrap();
         assert_eq!(*probe.at_first_list.lock(), Some(false));
         assert!(!orphan.exists());
         assert_eq!(restored.id, fresh.id);
+    }
+
+    #[tokio::test]
+    async fn foreground_start_refuses_damaged_history_instead_of_starting_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileSystemStorage::new(dir.path().to_path_buf());
+        let saved = Conversation {
+            id: "original".into(),
+            title: "original".into(),
+            ..Default::default()
+        };
+        store.save_conversation(&saved).await.unwrap();
+        std::fs::write(dir.path().join(".rustain-authority/original.seq"), b"").unwrap();
+        let error = load_or_new_conversation(&store).await.unwrap_err();
+        assert!(format!("{error:#}").contains("restore daemon session original"));
+        let ids = store.list_conversations_read_only().await.unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(ids[0].id, saved.id);
     }
 }
 

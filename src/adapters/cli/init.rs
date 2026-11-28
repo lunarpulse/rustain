@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use futures::future::BoxFuture;
 
 use crate::adapters::cli::init_channel::{self, ChannelFeatures, ChannelOutcome};
+use crate::domain::errors::DomainError;
 use crate::domain::models::AppConfig;
 use crate::domain::ports::AuthStorePort;
 use crate::infrastructure::paths;
@@ -23,7 +24,10 @@ const NOT_A_TERMINAL: &str = "rustain init requires an interactive terminal. Wit
 /// is the startup configuration loader. `requested_profile` is startup's
 /// profile name (`--profile` → `RUSTAIN_PROFILE` → stored `active_profile` →
 /// `coding`), the one the Messaging channel step edits.
-pub async fn run_init(requested_profile: &str, reload: &dyn Fn() -> AppConfig) -> Result<()> {
+pub async fn run_init(
+    requested_profile: &str,
+    reload: &dyn Fn() -> std::result::Result<AppConfig, DomainError>,
+) -> Result<()> {
     run_init_with_paths(None, None, requested_profile, reload).await
 }
 
@@ -32,7 +36,7 @@ pub async fn run_init_with_paths(
     config_dir_override: Option<PathBuf>,
     workspace_override: Option<PathBuf>,
     requested_profile: &str,
-    reload: &dyn Fn() -> AppConfig,
+    reload: &dyn Fn() -> std::result::Result<AppConfig, DomainError>,
 ) -> Result<()> {
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
@@ -145,7 +149,7 @@ const SIGN_IN_SKIPPED: &str = "Skipping provider sign-in (not an interactive ter
 /// stdout and stderr on a terminal (the login prompts on stderr).
 pub async fn run_sign_in_step(
     tty: TtyFlags,
-    reload: &dyn Fn() -> AppConfig,
+    reload: &dyn Fn() -> std::result::Result<AppConfig, DomainError>,
     store: &Arc<dyn AuthStorePort>,
     lines: &mut dyn LineSource,
     out: &mut dyn Write,
@@ -163,7 +167,7 @@ pub async fn run_sign_in_step(
         return Ok(());
     }
     loop {
-        let app = reload();
+        let app = reload()?;
         let targets = crate::adapters::auth::host::login_targets(&app);
         if targets.is_empty() {
             writeln!(out, "No provider to sign in to is enabled.")?;
@@ -286,18 +290,43 @@ fn run_init_with_io<R: BufRead, W: Write>(
         init_channel::skip_without_terminal(&channel_target, output)?
     };
 
-    let sessions_dir = workspace.join(".claude").join("sessions");
+    let sessions =
+        match crate::infrastructure::session_store::SessionStoreAddress::resolve(&workspace) {
+            Ok(address) => {
+                use crate::infrastructure::session_store::SessionStoreStatus;
+                match address.lookup() {
+                    Ok(SessionStoreStatus::Absent) => format!(
+                        "{} (not yet active; init does not create session storage)",
+                        address.sessions().display()
+                    ),
+                    Ok(SessionStoreStatus::Active) => {
+                        format!("{} (active)", address.sessions().display())
+                    }
+                    Ok(SessionStoreStatus::LegacyOnly) => format!(
+                        "{} (legacy sessions require explicit upgrade; run `rustain doctor`)",
+                        address.sessions().display()
+                    ),
+                    Err(error) => session_store_diagnostic(error),
+                }
+            }
+            Err(error) => session_store_diagnostic(error),
+        };
     display_summary(
         &config_toml_path,
         &settings_json_path,
         &interaction_policy_path,
         policy_status,
-        &sessions_dir,
+        &sessions,
         api_key_found,
         &channel_outcome,
         output,
     )?;
     Ok(())
+}
+
+fn session_store_diagnostic(error: anyhow::Error) -> String {
+    tracing::warn!(%error, "init could not inspect the session store");
+    "invalid; run `rustain doctor` for details".into()
 }
 
 /// The `active_profile` stored in `config.toml`, if any (`activeProfile` is
@@ -378,10 +407,6 @@ pub fn create_directories(config_dir: &std::path::Path, workspace: &std::path::P
             claude_dir.display()
         )
     })?;
-
-    let sessions_dir = workspace.join(".claude").join("sessions");
-    std::fs::create_dir_all(&sessions_dir)
-        .with_context(|| format!("Failed to create sessions dir: {}", sessions_dir.display()))?;
 
     Ok(())
 }
@@ -564,7 +589,7 @@ fn display_summary<W: Write>(
     settings_path: &std::path::Path,
     interaction_policy_path: &std::path::Path,
     interaction_policy_status: FileWriteStatus,
-    sessions_path: &std::path::Path,
+    sessions: &str,
     api_key_found: bool,
     channel: &ChannelOutcome,
     output: &mut W,
@@ -587,7 +612,7 @@ fn display_summary<W: Write>(
         interaction_policy_status.as_str(),
         interaction_policy_path.display()
     )?;
-    writeln!(output, "  Sessions dir:     {}", sessions_path.display())?;
+    writeln!(output, "  Sessions store:   {sessions}")?;
     writeln!(output)?;
     writeln!(output, "Settings:")?;
     writeln!(output, "  API key:       {api_status}")?;
@@ -708,7 +733,7 @@ mod tests {
 
         assert!(config_dir.exists());
         assert!(workspace.join(".claude").exists());
-        assert!(workspace.join(".claude").join("sessions").exists());
+        assert!(!workspace.join(".claude").join("sessions").exists());
     }
 
     #[test]
@@ -1063,7 +1088,7 @@ mod tests {
         let store: Arc<dyn AuthStorePort> = Arc::new(
             crate::adapters::auth_store::FileAuthStore::at(tmp.path().join("auth.json")),
         );
-        let reload = || app.clone();
+        let reload = || Ok(app.clone());
         let (calls, recorded) = std::sync::mpsc::channel();
         let mut lines = Answers::new(answers);
         let mut output = Vec::new();

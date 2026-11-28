@@ -155,7 +155,7 @@ impl ProcessWorkspace {
     fn new(provider: &ProviderTransport, host: &ObservedHost) -> Self {
         let this = Self {
             workspace: tempfile::tempdir().expect("process workspace"),
-            data: tempfile::tempdir().expect("process data directory"),
+            data: tempfile::tempdir_in(env!("HOME")).expect("process data directory"),
             config: tempfile::tempdir().expect("process config directory"),
             home: tempfile::tempdir().expect("isolated process home"),
         };

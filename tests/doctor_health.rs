@@ -326,6 +326,17 @@ async fn test_workspace_config_missing_file() {
 // Task 8.6: SessionStorageCheck
 // ──────────────────────────────────────────────────
 
+fn session_data_root() -> tempfile::TempDir {
+    // This read-only diagnostic passes no writable tool roots. Use a local
+    // filesystem independent of both the checkout and the process HOME.
+    let parent = if cfg!(target_os = "linux") {
+        std::path::PathBuf::from("/dev/shm")
+    } else {
+        std::env::temp_dir().canonicalize().unwrap()
+    };
+    tempfile::tempdir_in(parent).unwrap()
+}
+
 // Covers: FR98 (doctor health)
 #[tokio::test]
 async fn test_sessions_empty_directory() {
@@ -334,9 +345,10 @@ async fn test_sessions_empty_directory() {
     let sessions_dir = workspace.join(".claude").join("sessions");
     std::fs::create_dir_all(&sessions_dir).unwrap();
 
+    let data = session_data_root();
     let check = SessionStorageCheck {
         workspace: Some(workspace),
-        config_dir: Some(tmp.path().join("no_config")),
+        data_root: Some(data.path().to_path_buf()),
     };
     let result = check.run().await;
     assert_eq!(result.status, CheckStatus::Pass);
@@ -367,13 +379,15 @@ async fn test_sessions_with_valid_files() {
     )
     .unwrap();
 
+    let data = session_data_root();
     let check = SessionStorageCheck {
         workspace: Some(workspace),
-        config_dir: Some(tmp.path().join("no_config")),
+        data_root: Some(data.path().to_path_buf()),
     };
     let result = check.run().await;
-    assert_eq!(result.status, CheckStatus::Pass);
-    assert!(result.message.contains("3 saved"));
+    assert_eq!(result.status, CheckStatus::Warning, "{}", result.message);
+    assert!(result.message.contains("legacy"));
+    assert!(sessions_dir.join("s1.meta.json").exists());
 }
 
 // Covers: FR98 (doctor health)
@@ -391,47 +405,53 @@ async fn test_sessions_with_corrupted_file() {
     .unwrap();
     std::fs::write(sessions_dir.join("corrupt.meta.json"), "{{invalid").unwrap();
 
+    let data = session_data_root();
     let check = SessionStorageCheck {
         workspace: Some(workspace),
-        config_dir: Some(tmp.path().join("no_config")),
+        data_root: Some(data.path().to_path_buf()),
     };
     let result = check.run().await;
     assert_eq!(result.status, CheckStatus::Warning);
-    assert!(result.message.contains("corrupted"));
+    assert!(result.message.contains("legacy"));
+    assert!(sessions_dir.join("corrupt.meta.json").exists());
 }
 
 // Covers: FR98 (doctor health)
 #[tokio::test]
 async fn test_sessions_missing_dir_when_init_run() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let workspace = tmp.path().join("some_workspace");
+    let workspace = tmp.path().to_path_buf();
     let config_dir = tmp.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::write(config_dir.join("config.toml"), "model = \"test\"").unwrap();
 
+    let data = session_data_root();
     let check = SessionStorageCheck {
         workspace: Some(workspace),
-        config_dir: Some(config_dir),
+        data_root: Some(data.path().to_path_buf()),
     };
     let result = check.run().await;
-    assert_eq!(result.status, CheckStatus::Fail);
-    assert!(result.fix.unwrap().contains("rustain init"));
+    assert_eq!(result.status, CheckStatus::Pass);
+    assert!(result.message.contains("empty"));
+    assert!(!tmp.path().join(".claude").exists());
 }
 
 // Covers: FR98 (doctor health)
 #[tokio::test]
 async fn test_sessions_missing_dir_not_initialized() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let workspace = tmp.path().join("fresh_workspace");
-    // No config.toml → not initialized
+    let workspace = tmp.path().to_path_buf();
+    // No config.toml or session store exists.
 
+    let data = session_data_root();
     let check = SessionStorageCheck {
         workspace: Some(workspace),
-        config_dir: Some(tmp.path().join("empty_config")),
+        data_root: Some(data.path().to_path_buf()),
     };
     let result = check.run().await;
     assert_eq!(result.status, CheckStatus::Pass);
-    assert!(result.message.contains("not initialized"));
+    assert!(result.message.contains("empty"));
+    assert!(!tmp.path().join(".claude").exists());
 }
 
 // ──────────────────────────────────────────────────
@@ -594,9 +614,10 @@ async fn test_full_doctor_flow_valid_workspace() {
     let workspace_check = WorkspaceConfigCheck {
         workspace: Some(workspace.clone()),
     };
+    let data = session_data_root();
     let session_check = SessionStorageCheck {
         workspace: Some(workspace),
-        config_dir: Some(config_dir),
+        data_root: Some(data.path().to_path_buf()),
     };
 
     let config_result = config_check.run().await;
@@ -605,8 +626,13 @@ async fn test_full_doctor_flow_valid_workspace() {
 
     assert_eq!(config_result.status, CheckStatus::Pass);
     assert_eq!(workspace_result.status, CheckStatus::Pass);
-    assert_eq!(session_result.status, CheckStatus::Pass);
-    assert!(session_result.message.contains("1 saved"));
+    assert_eq!(
+        session_result.status,
+        CheckStatus::Warning,
+        "{}",
+        session_result.message
+    );
+    assert!(session_result.message.contains("legacy"));
 }
 
 // Covers: FR98 (doctor health)
@@ -622,9 +648,10 @@ async fn test_full_doctor_flow_missing_config() {
     let workspace_check = WorkspaceConfigCheck {
         workspace: Some(workspace.clone()),
     };
+    let data = session_data_root();
     let session_check = SessionStorageCheck {
         workspace: Some(workspace),
-        config_dir: Some(config_dir),
+        data_root: Some(data.path().to_path_buf()),
     };
 
     let config_result = config_check.run().await;
@@ -633,7 +660,7 @@ async fn test_full_doctor_flow_missing_config() {
 
     assert_eq!(config_result.status, CheckStatus::Fail);
     assert_eq!(workspace_result.status, CheckStatus::Warning);
-    // No init run + no sessions dir → not initialized (Pass)
+    // A workspace without a session store is empty and remains untouched.
     assert_eq!(session_result.status, CheckStatus::Pass);
 }
 
@@ -957,6 +984,7 @@ async fn test_mcp_zero_servers_is_skipped() {
     let check = McpReachabilityCheck {
         servers: vec![],
         per_server_budget: MCP_PER_SERVER_BUDGET,
+        sandbox: None,
     };
     let result = check.run().await;
     assert!(
@@ -982,6 +1010,7 @@ async fn test_mcp_broken_stdio_spawn_failed_is_fail_exit_affecting() {
     let check = McpReachabilityCheck {
         servers: vec![spec],
         per_server_budget: std::time::Duration::from_millis(500),
+        sandbox: None,
     };
     let result = check.run().await;
     assert_eq!(
@@ -1010,6 +1039,7 @@ async fn test_mcp_exit_neutral_negative_control() {
     let check = McpReachabilityCheck {
         servers: vec![spec],
         per_server_budget: MCP_PER_SERVER_BUDGET,
+        sandbox: None,
     };
     let result = check.run().await;
     // Must NOT be Fail or ExitAffecting.
@@ -1034,6 +1064,7 @@ async fn test_mcp_http_without_a_url_is_a_config_fail() {
     let check = McpReachabilityCheck {
         servers: vec![spec],
         per_server_budget: MCP_PER_SERVER_BUDGET,
+        sandbox: None,
     };
     let result = check.run().await;
     assert_eq!(
@@ -1052,6 +1083,7 @@ async fn test_mcp_sse_transport_is_skipped() {
     let check = McpReachabilityCheck {
         servers: vec![spec],
         per_server_budget: MCP_PER_SERVER_BUDGET,
+        sandbox: None,
     };
     let result = check.run().await;
     assert!(
@@ -1080,6 +1112,7 @@ async fn test_mcp_concurrent_bounded_wall_clock() {
     let check = McpReachabilityCheck {
         servers: specs,
         per_server_budget: budget,
+        sandbox: None,
     };
     let start = std::time::Instant::now();
     let _result = check.run().await;
@@ -1119,6 +1152,7 @@ async fn test_mcp_probe_timeout_is_warning_exit_neutral() {
     let check = McpReachabilityCheck {
         servers: vec![spec],
         per_server_budget: std::time::Duration::from_millis(200),
+        sandbox: None,
     };
     let result = check.run().await;
     assert_eq!(

@@ -42,16 +42,25 @@ pub enum ApprovalResumeChange {
 /// An opt-in effect gate for a bounded headless turn. Other callers retain
 /// the scheduler's existing cancellation and admission behavior.
 #[derive(Clone, Copy)]
-pub(crate) struct ToolExecutionBound {
+pub(crate) struct ToolExecutionBound<'a> {
     pub(crate) deadline: Option<tokio::time::Instant>,
+    pub(crate) bash_active: &'a std::sync::atomic::AtomicUsize,
 }
 
-impl ToolExecutionBound {
+impl ToolExecutionBound<'_> {
     fn blocked(self, cancel: &CancellationToken) -> bool {
         cancel.is_cancelled()
             || self
                 .deadline
                 .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+    }
+}
+
+struct BashExecutionGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for BashExecutionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -228,7 +237,7 @@ impl ToolScheduler {
         agent_restriction: Option<&AgentToolRestriction>,
         provenance: crate::domain::models::ProvenanceTag,
         route: Option<crate::domain::models::turn::TurnRoute>,
-        bound: Option<ToolExecutionBound>,
+        bound: Option<ToolExecutionBound<'_>>,
         task_context: crate::domain::models::TaskCallContext,
     ) -> Vec<ToolCall> {
         let all_parallel = batch
@@ -310,7 +319,7 @@ impl ToolScheduler {
         agent_restriction: Option<AgentToolRestriction>,
         provenance: crate::domain::models::ProvenanceTag,
         route: Option<crate::domain::models::turn::TurnRoute>,
-        bound: Option<ToolExecutionBound>,
+        bound: Option<ToolExecutionBound<'_>>,
         task_context: crate::domain::models::TaskCallContext,
     ) -> ToolCall {
         #[cfg(any(test, feature = "test-instrumentation"))]
@@ -357,7 +366,14 @@ impl ToolScheduler {
         self.emit(&conversation_id, &call);
 
         // Phase 3: Permission chain check
-        let plan_file = self.plan_file.read().await.clone();
+        let plan_file = tokio::select! {
+            file = self.plan_file.read() => file.clone(),
+            _ = cancel.cancelled() => {
+                return self.terminal(&conversation_id, ToolCall::Cancelled {
+                    id, request: req, reason: "cancelled-during-policy".into(),
+                });
+            }
+        };
         let decision_fut = permission_chain::check_with_source_and_provenance_and_restriction(
             self.security.as_ref(),
             &req.tool_name,
@@ -533,11 +549,19 @@ impl ToolScheduler {
             parent_ctx_tokens: task_context.parent_ctx_tokens,
             parent_trace: task_context.parent_trace.as_ref(),
         };
-        let progress_tx = self.progress_tx.read().await.clone();
+        let progress_tx = tokio::select! {
+            tx = self.progress_tx.read() => tx.clone(),
+            _ = cancel.cancelled() => {
+                return self.terminal(&conversation_id, ToolCall::Cancelled {
+                    id, request: req, reason: "cancelled-before-execute".into(),
+                });
+            }
+        };
         let input = req.input.clone();
         // Policy, approval and progress setup may all have awaited since the
         // batch was admitted. Check again at the actual side-effect boundary.
-        if bound.is_some_and(|bound| bound.blocked(&cancel)) {
+        let is_bash = matches!(req.tool_name.as_str(), "Bash" | "bash");
+        if bound.is_some_and(|bound| bound.blocked(&cancel)) || (is_bash && cancel.is_cancelled()) {
             return self.terminal(
                 &conversation_id,
                 ToolCall::Cancelled {
@@ -547,14 +571,48 @@ impl ToolScheduler {
                 },
             );
         }
-        let exec = tokio::select! {
-            r = self.tools.execute_invocation(&req.tool_name, &req.id, input, cancel.clone(), progress_tx, &invocation) => r,
-            _ = cancel.cancelled() => {
-                return self.terminal(&conversation_id, ToolCall::Cancelled {
-                    id, request: req, reason: "cancelled-during-execute".into()
-                });
+        let _bash_guard = if is_bash {
+            bound.map(|bound| {
+                bound
+                    .bash_active
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                BashExecutionGuard(bound.bash_active)
+            })
+        } else {
+            None
+        };
+        let execute = self.tools.execute_invocation(
+            &req.tool_name,
+            &req.id,
+            input,
+            cancel.clone(),
+            progress_tx,
+            &invocation,
+        );
+        let exec = if is_bash {
+            // Bash owns a direct child and must observe cancellation itself:
+            // dropping its future here would skip its kill-and-wait path.
+            execute.await
+        } else {
+            tokio::select! {
+                r = execute => r,
+                _ = cancel.cancelled() => {
+                    return self.terminal(&conversation_id, ToolCall::Cancelled {
+                        id, request: req, reason: "cancelled-during-execute".into()
+                    });
+                }
             }
         };
+        if is_bash && cancel.is_cancelled() {
+            return self.terminal(
+                &conversation_id,
+                ToolCall::Cancelled {
+                    id,
+                    request: req,
+                    reason: "cancelled-during-execute".into(),
+                },
+            );
+        }
         let duration_ms = (chrono::Utc::now().timestamp_millis() - started_ms).max(0) as u64;
 
         // Phase 5: Terminal
@@ -1049,6 +1107,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn bounded_effect_rechecks_deadline_after_scheduler_wait() {
+        static BASH_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let sched = make_scheduler(crate::domain::models::PermissionMode::Yolo, false, 0);
         let mut transitions = sched.subscribe();
         // Releasing this gate is what makes the tool eligible to begin.
@@ -1070,6 +1129,7 @@ mod tests {
             None,
             Some(ToolExecutionBound {
                 deadline: Some(deadline),
+                bash_active: &BASH_ACTIVE,
             }),
             crate::domain::models::TaskCallContext::default(),
         ));

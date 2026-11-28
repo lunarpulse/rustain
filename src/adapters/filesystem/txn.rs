@@ -163,11 +163,19 @@ impl FileSystemStorage {
         held: &mut Held,
         plan: Plan,
     ) -> Result<Committed, StorageError> {
-        let seq = match plan.stamp.as_ref().and_then(|s| s.seq) {
+        // An accepted base admitted as a new epoch belongs to another physical store.
+        let captured_seq = plan.stamp.as_ref().and_then(|stamp| {
+            if plan.admit.new_epoch && matches!(stamp.base, Base::Accepted { .. }) {
+                None
+            } else {
+                stamp.seq
+            }
+        });
+        let seq = match captured_seq {
             Some(seq) => seq,
             None => held.issue_seq()?,
         };
-        let next = authority::next_record(held.live(), &plan.admit, plan.stamp.as_ref(), seq);
+        let next = authority::next_record(held.live(), &plan.admit, plan.stamp.as_ref(), seq)?;
         let before = held.live().cloned();
         let mut marker = before.clone().unwrap_or_default();
         marker.prepared = Some(Box::new(Prepared {
@@ -351,6 +359,61 @@ impl FileSystemStorage {
             .map_err(|e| StorageError::SerializationError(e.to_string()))
     }
 
+    /// Inspect only a settled transcript and its authority, without creating or recovering
+    /// anything. Unsettled effects can change the selected layout or transcript, so neither
+    /// the old record nor the prepared successor alone is a safe replay view.
+    pub(super) async fn inspect_with_base(
+        &self,
+        id: &str,
+    ) -> Result<Option<(Conversation, bool)>, StorageError> {
+        let mut held = match authority::acquire_existing(&self.sessions_dir, id).await {
+            Ok(held) => held,
+            Err(StorageError::InvalidId(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if let Some(held) = held.as_ref() {
+            if held
+                .record()
+                .is_some_and(|r| r.prepared.is_some() || !r.pending.is_empty())
+            {
+                return Err(StorageError::Indeterminate(
+                    "session requires recovery before inspection".into(),
+                ));
+            }
+            if held.live().is_some_and(|r| r.tombstone) {
+                return Ok(None);
+            }
+        }
+        let loaded = self.read_inner(id).await?;
+        // No lock file exists for a legacy session. Check again after reading so a writer
+        // that created authority during the read cannot make us label its bytes as legacy.
+        if held.is_none()
+            && authority::acquire_existing(&self.sessions_dir, id)
+                .await?
+                .is_some()
+        {
+            return Err(StorageError::Indeterminate(
+                "session authority appeared during inspection".into(),
+            ));
+        }
+        let Some(Loaded {
+            mut conv,
+            clean_exit,
+            ..
+        }) = loaded
+        else {
+            return Ok(None);
+        };
+        conv.persist = match held.as_mut() {
+            Some(held) => PersistTag::loaded_armed(
+                held.live().map_or(Base::Legacy, Record::base),
+                held.issuer(),
+            ),
+            None => PersistTag::loaded(Base::Legacy),
+        };
+        Ok(Some((conv, clean_exit)))
+    }
+
     /// Load a conversation with the base it was accepted at (consistent with the transcript).
     pub(super) async fn load_with_base(
         &self,
@@ -469,21 +532,18 @@ impl FileSystemStorage {
         let id = id.to_string();
         self.transact(&id.clone(), move |this, mut held| async move {
             this.recover(&mut held).await?;
-            let sid = &id;
-            let effects = match this.detect_layout(sid).await {
-                SessionLayout::Directory => vec![Effect::RemoveDir { path: sid.clone() }],
-                SessionLayout::Flat | SessionLayout::Missing => {
-                    vec![
-                        Effect::Remove {
-                            path: flat_main(sid),
-                        },
-                        Effect::Remove {
-                            path: flat_meta(sid),
-                        },
-                    ]
-                }
-            };
-            let mut tombstone = authority::tombstone_record(held.live());
+            // Mixed legacy sessions may have both layouts, or a flat transcript
+            // with a directory of attachments. Tombstone and remove them together.
+            let effects = vec![
+                Effect::Remove {
+                    path: flat_main(&id),
+                },
+                Effect::Remove {
+                    path: flat_meta(&id),
+                },
+                Effect::RemoveDir { path: id.clone() },
+            ];
+            let mut tombstone = authority::tombstone_record(held.live())?;
             tombstone.pending = effects.clone();
             held.write_record(tombstone.clone()).await?;
             if let Err(error) = held.run_effects(&effects).await {
@@ -1008,10 +1068,15 @@ impl FileSystemStorage {
                 "injected stop after files began".into(),
             )));
         }
-        let reverted = self
-            .revert_file_snapshots(&id, target)
-            .await
-            .unwrap_or_default();
+        let file_result = self.revert_file_snapshots(&id, target).await;
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        let reverted = if self.file_worker.is_some() {
+            file_result.map_err(RewindStep::Truncate)?
+        } else {
+            file_result.unwrap_or_default()
+        };
+        #[cfg(not(all(target_os = "linux", feature = "sandbox")))]
+        let reverted = file_result.unwrap_or_default();
         txn.phase = RewindTxnPhase::FilesReverted;
         self.write_journal(&id, &txn)
             .await
@@ -1221,17 +1286,34 @@ impl FileSystemStorage {
         }
     }
 
-    /// A journal written through the unbound id-only API: the DF-109 recovery, unchanged.
+    /// Legacy unbound journals do not record checkpoint IDs. Never infer "all snapshots"
+    /// from an empty post-truncation checkpoint set; leave ambiguous journals for review.
     async fn reconcile_unbound(&self, id: &str, txn: &RewindTxn) {
         let path = self.rewind_txn_path(id);
         let completed = match txn.phase {
+            #[cfg(all(target_os = "linux", feature = "sandbox"))]
+            RewindTxnPhase::Pending if txn.files_begun && self.file_worker.is_some() => false,
             RewindTxnPhase::Pending | RewindTxnPhase::Committed => true,
             RewindTxnPhase::MessagesTruncated => {
                 match self
                     .revert_file_snapshots(id, txn.target_message_index)
                     .await
                 {
-                    Ok(_) => true,
+                    Ok(results)
+                        if !results.is_empty()
+                            && results.iter().all(|result| {
+                                matches!(
+                                    result.status,
+                                    crate::domain::models::checkpoint::RevertStatus::Restored
+                                )
+                            }) =>
+                    {
+                        true
+                    }
+                    Ok(_) => {
+                        tracing::warn!(conversation_id = %id, "reconcile_pending_txns: no provable completed file reversion; preserving journal");
+                        false
+                    }
                     Err(e) => {
                         tracing::warn!(conversation_id = %id, "reconcile_pending_txns: file revert completion failed: {e}; preserving journal at {}", path.display());
                         false
@@ -1269,4 +1351,98 @@ pub(super) enum Cut {
 /// The validated id the hold was acquired for.
 fn held_id(held: &Held) -> String {
     held.id().to_string()
+}
+
+#[cfg(test)]
+mod inspection_tests {
+    use super::*;
+    use crate::domain::models::{ChatMessage, MessageRole};
+    use crate::domain::ports::StoragePort;
+    use std::collections::BTreeMap;
+    use tempfile::TempDir;
+
+    fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn visit(root: &Path, dir: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    visit(root, &path, files);
+                } else {
+                    files.insert(
+                        path.strip_prefix(root).unwrap().to_path_buf(),
+                        std::fs::read(&path).unwrap(),
+                    );
+                }
+            }
+        }
+        let mut files = BTreeMap::new();
+        visit(root, root, &mut files);
+        files
+    }
+
+    #[tokio::test]
+    async fn inspection_never_settles_unfinished_transitions() {
+        for point in ["prepared", "published", "visible"] {
+            let temp = TempDir::new().unwrap();
+            let root = temp.path().join("sessions");
+            let store =
+                FileSystemStorage::with_workspace_root(root.clone(), temp.path().to_path_buf());
+            let mut conversation = Conversation {
+                id: "s1".into(),
+                title: "test".into(),
+                created_at: 1,
+                updated_at: 1,
+                ..Default::default()
+            };
+            store.save_conversation(&conversation).await.unwrap();
+            conversation.messages.push(ChatMessage {
+                id: "u1".into(),
+                role: MessageRole::User,
+                content: "new".into(),
+                ..Default::default()
+            });
+            session_authority::fault::arm(&root, point, session_authority::fault::Action::Fail);
+            assert!(store.save_conversation(&conversation).await.is_err());
+            let before = tree(&root);
+            assert!(matches!(
+                store.inspect_conversation("s1").await,
+                Err(StorageError::Indeterminate(_))
+            ));
+            assert_eq!(tree(&root), before, "inspection changed state at {point}");
+            // The ordinary writable load retains its recovery behavior.
+            assert!(store.load_conversation("s1").await.unwrap().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn inspection_preserves_missing_store_and_arms_settled_transcript() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("sessions");
+        let store = FileSystemStorage::with_workspace_root(root.clone(), temp.path().to_path_buf());
+        assert!(
+            store
+                .inspect_conversation("missing")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!root.exists());
+        let conversation = Conversation {
+            id: "s1".into(),
+            ..Default::default()
+        };
+        store.save_conversation(&conversation).await.unwrap();
+        let before = tree(&root);
+        let mut inspected = store.inspect_conversation("s1").await.unwrap().unwrap();
+        assert_eq!(tree(&root), before);
+        inspected.title = "accepted successor".into();
+        store.save_conversation(&inspected).await.unwrap();
+        assert_eq!(
+            store.load_conversation("s1").await.unwrap().unwrap().title,
+            "accepted successor"
+        );
+    }
 }

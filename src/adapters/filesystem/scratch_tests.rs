@@ -574,7 +574,10 @@ fn a_creator_cannot_enter_while_a_sweeper_holds_its_label() {
             .is_none(),
         "a second sweeper of the label is refused too"
     );
+    // A concurrently spawning child can retain the same open-file description until exec.
+    let inherited = sweeper.duplicate_descriptor_for_test().unwrap();
     drop(sweeper);
     assert!(creator_could_enter());
     drop(scratch::hold_creator(&root).unwrap());
+    drop(inherited);
 }

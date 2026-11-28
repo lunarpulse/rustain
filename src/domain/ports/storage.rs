@@ -8,6 +8,30 @@ use crate::domain::models::checkpoint::{CheckpointId, CheckpointMeta, RevertedFi
 use crate::domain::models::transaction::{RewindTxn, RewindTxnPhase};
 use crate::domain::models::{Conversation, ConversationSummary, SessionMeta};
 
+/// A validated logical path beneath the workspace authority.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AuthorizedSnapshotPath(std::path::PathBuf);
+
+impl AuthorizedSnapshotPath {
+    pub fn new(relative_workspace_path: &Path) -> Result<Self, StorageError> {
+        use std::path::Component;
+        if relative_workspace_path.as_os_str().is_empty()
+            || !relative_workspace_path
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)))
+        {
+            return Err(StorageError::NotSupported(
+                "invalid workspace-relative snapshot path".into(),
+            ));
+        }
+        Ok(Self(relative_workspace_path.components().collect()))
+    }
+
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+}
+
 /// A rewind applied by a store: the installed conversation and the file reversions.
 pub struct Rewound {
     pub conversation: Conversation,
@@ -36,6 +60,11 @@ pub trait StoragePort: Send + Sync {
         self.save_conversation(conv).await
     }
     async fn load_conversation(&self, id: &str) -> Result<Option<Conversation>, StorageError>;
+    /// Inspect a conversation without creating or recovering storage state.
+    /// Stores must explicitly support this guarantee; a normal load may write.
+    async fn inspect_conversation(&self, _id: &str) -> Result<Option<Conversation>, StorageError> {
+        Err(StorageError::NotSupported("inspect_conversation".into()))
+    }
     async fn list_conversations(&self) -> Result<Vec<ConversationSummary>, StorageError>;
     /// List conversation summaries without performing any migration or repair writes.
     ///
@@ -238,6 +267,37 @@ pub trait StoragePort: Send + Sync {
         _content: &[u8],
     ) -> Result<(), StorageError> {
         Err(StorageError::NotSupported("snapshot_file".to_string()))
+    }
+
+    /// Durably stage a pending mutation immediately before invoking the authorized tool.
+    /// `None` means absent. Preserve the first original for this checkpoint and path;
+    /// reject an already-pending mutation. Cancellation before this boundary must not
+    /// disturb an earlier finalized snapshot. After staging, an unknown outcome remains
+    /// pending and is a rewind conflict, not a legacy hash fallback.
+    async fn snapshot_authorized_file(
+        &self,
+        _conversation_id: &str,
+        _checkpoint: CheckpointId,
+        _path: &AuthorizedSnapshotPath,
+        _original: Option<&[u8]>,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::NotSupported(
+            "snapshot_authorized_file".into(),
+        ))
+    }
+
+    /// Clear the pending acknowledgement and record the authorized post-operation state;
+    /// `None` means absent. Call only after the operation's outcome is definite.
+    async fn finalize_authorized_snapshot(
+        &self,
+        _conversation_id: &str,
+        _checkpoint: CheckpointId,
+        _path: &AuthorizedSnapshotPath,
+        _post: Option<&[u8]>,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::NotSupported(
+            "finalize_authorized_snapshot".into(),
+        ))
     }
 
     /// Revert all file snapshots associated with messages *after* `target_message_index`.

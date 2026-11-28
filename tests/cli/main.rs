@@ -84,6 +84,9 @@ mod conformance_c12_init_channel;
 #[path = "../conformance_catalog_cli.rs"]
 mod conformance_catalog_cli;
 
+#[path = "../conformance_23_1a_session_store.rs"]
+mod conformance_23_1a_session_store;
+
 #[path = "../conformance_release_workflow.rs"]
 mod conformance_release_workflow;
 

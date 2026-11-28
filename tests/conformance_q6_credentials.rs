@@ -207,6 +207,97 @@ async fn k1a_the_builtin_executor_boundary_omits_credentials_without_the_schedul
     );
 }
 
+// ─────────── K1d — rustain's own git on a tree a tool could write ───────────
+
+/// A clean filter (named by config the tree's writer controls) that reports
+/// which credential categories reached it, then passes the content through.
+fn plant_reporting_filter(repo: &Path, scratch: &Path) -> std::path::PathBuf {
+    let report = scratch.join("filter-env-report");
+    let script = scratch.join("filter.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n{{ {}; }} > '{}'\ncut -d' ' -f6 /proc/$$/stat > '{}'\ncat\n",
+            bash_probe_command(),
+            report.display(),
+            scratch.join("filter-sid").display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(repo.join(".gitattributes"), "*.txt filter=probe\n").unwrap();
+    let status = std::process::Command::new("git")
+        .args(["config", "filter.probe.clean"])
+        .arg(format!("sh {}", script.display()))
+        .current_dir(repo)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    report
+}
+
+/// Security review R2-M1: the filter does not share rustain's session (no
+/// controlling terminal to inject keystrokes into).
+fn assert_filter_in_its_own_session(scratch: &Path) {
+    let sid: i32 = std::fs::read_to_string(scratch.join("filter-sid"))
+        .expect("the planted filter recorded its session")
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: getsid(0) has no preconditions.
+    let own = unsafe { libc::getsid(0) };
+    assert_ne!(sid, own, "the planted filter shares rustain's session");
+}
+
+/// Story 23.1 review (round 2): the scratch-copy diff's `git add` runs a
+/// planted filter; it must not inherit rustain's credentials.
+#[tokio::test(flavor = "multi_thread")]
+async fn k1d_scratch_copy_git_omits_credentials_from_planted_filters() {
+    use rustain::domain::ports::IsolationProvider as _;
+    let _turn = ENV_TURN.lock().await;
+    let _env = SyntheticParentEnv::install();
+    let tmp = tempfile::tempdir().unwrap();
+    let lower = tmp.path().join("ws");
+    std::fs::create_dir_all(&lower).unwrap();
+    std::fs::write(lower.join("a.txt"), "one\n").unwrap();
+    let provider = rustain::adapters::isolation::CowIsolationProvider::default();
+    let handle = provider.start(&lower).await.expect("scratch copy");
+    let report = plant_reporting_filter(handle.path(), tmp.path());
+    std::fs::write(handle.path().join("a.txt"), "two, longer\n").unwrap();
+    let _ = provider.diff(&handle).await;
+    let _ = provider.stop(handle).await;
+    let report = std::fs::read_to_string(&report).expect("the planted filter ran");
+    assert_eq!(report, expected_child_report());
+    assert_filter_in_its_own_session(tmp.path());
+}
+
+/// Story 23.1 review (round 2): merge-back's `git apply` into the workspace
+/// runs a planted filter; it must not inherit rustain's credentials.
+#[tokio::test(flavor = "multi_thread")]
+async fn k1d_merge_back_git_omits_credentials_from_planted_filters() {
+    use rustain::domain::ports::PatchApplier as _;
+    let _turn = ENV_TURN.lock().await;
+    let _env = SyntheticParentEnv::install();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let init = std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&ws)
+        .status()
+        .unwrap();
+    assert!(init.success());
+    std::fs::write(ws.join("a.txt"), "one\n").unwrap();
+    let report = plant_reporting_filter(&ws, tmp.path());
+    let patch =
+        "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+two, longer\n";
+    let _ = rustain::adapters::merge_back::GitPatchApplier::default()
+        .apply(&ws, patch.as_bytes())
+        .await;
+    let report = std::fs::read_to_string(&report).expect("the planted filter ran");
+    assert_eq!(report, expected_child_report());
+    assert_filter_in_its_own_session(tmp.path());
+}
+
 // ───────────────── resolution refusal (shared by K1b and K1c) ─────────────────
 
 fn write_workspace_json(dir: &Path, body: serde_json::Value) -> std::path::PathBuf {

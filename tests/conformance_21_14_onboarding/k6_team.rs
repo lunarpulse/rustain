@@ -64,6 +64,18 @@ fn load(workspace: Option<&str>, overrides: &[&str]) -> AppConfig {
     load_in(None, workspace, json!({}), overrides)
 }
 
+fn effective_defaults() -> AppConfig {
+    let config = AppConfig::default();
+    // Startup fills missing bundled prices from the local models.dev cache.
+    #[cfg(feature = "models-dev")]
+    let config = {
+        let mut config = config;
+        rustain::adapters::models_dev::merge_into_config(&mut config);
+        config
+    };
+    config
+}
+
 fn view(config: &AppConfig) -> (bool, ReasoningDisplay, bool, bool) {
     (
         config.default_plan_mode,
@@ -171,7 +183,7 @@ fn startup_seeds_security_and_sandbox_from_the_initial_permission_mode() {
     let text = include_str!("../../src/infrastructure/startup.rs");
     for anchor in [
         "let initial_mode = app_config.initial_permission_mode();",
-        "SandboxPolicy::from_mode(initial_mode, &workspace_path)",
+        "resolve_sandbox(\n        &app_config,\n        &workspace_path,\n        initial_mode,",
         "security_adapter.set_mode(initial_mode);",
     ] {
         assert!(text.contains(anchor), "startup.rs must contain `{anchor}`");
@@ -236,7 +248,7 @@ fn without_the_team_switch_the_defaults_are_byte_for_byte_todays() {
     ] {
         assert_eq!(
             serde_json::to_value(&config).unwrap(),
-            serde_json::to_value(AppConfig::default()).unwrap(),
+            serde_json::to_value(effective_defaults()).unwrap(),
             "no layer leaks without `team`"
         );
     }
@@ -285,7 +297,7 @@ fn a_team_file_with_the_retired_layout_keys_loads_and_onboarding_is_known() {
 #[test]
 fn the_team_defaults_never_loosen_a_permission() {
     let tight = load(Some("[onboarding]\nteam = true"), &[]);
-    let base = AppConfig::default();
+    let base = effective_defaults();
     let (mut tight_json, mut base_json) = (
         serde_json::to_value(&tight).unwrap(),
         serde_json::to_value(&base).unwrap(),

@@ -1018,6 +1018,7 @@ async fn k15_logout_removes_every_row_and_is_idempotent_without_changing_env() {
 }
 
 fn binary_command(temp: &tempfile::TempDir, server: &MockServer) -> tokio::process::Command {
+    std::fs::create_dir_all(temp.path().join("workspace")).unwrap();
     let mut command = tokio::process::Command::new(assert_cmd::cargo::cargo_bin("rustain"));
     command
         .env_clear()
@@ -1028,7 +1029,7 @@ fn binary_command(temp: &tempfile::TempDir, server: &MockServer) -> tokio::proce
         .env("RUSTAIN_TEST_AUTH_ORIGIN", server.uri())
         .env("ANTHROPIC_BASE_URL", server.uri())
         .env("RUSTAIN_MODELS_DEV_URL", server.uri())
-        .current_dir(temp.path())
+        .current_dir(temp.path().join("workspace"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1041,7 +1042,7 @@ fn binary_command(temp: &tempfile::TempDir, server: &MockServer) -> tokio::proce
 async fn k16_debug_binary_login_status_ask_smoke() {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
     let server = MockServer::start().await;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(env!("HOME")).unwrap();
     token_mock(&server,3600,serde_json::json!({"account":{"uuid":"binary-account","email_address":"operator@example.test"},"organization":{"uuid":"binary-org","name":"Smoke Org"}})).await;
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
@@ -1218,7 +1219,7 @@ async fn k16_debug_binary_login_status_ask_smoke() {
 async fn binary_non_tty_method_errors_and_oauth_json_success() {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
     let server = MockServer::start().await;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(env!("HOME")).unwrap();
     for (args, needle) in [
         (vec!["auth", "login", "anthropic"], "--method"),
         (
@@ -1282,7 +1283,7 @@ async fn binary_non_tty_method_errors_and_oauth_json_success() {
 async fn binary_ctrl_c_cancels_and_releases_port() {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
     let server = MockServer::start().await;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let mut child = binary_command(&temp, &server)
         .args(["auth", "login", "anthropic", "--method", "oauth"])
         .spawn()

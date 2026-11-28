@@ -29,7 +29,9 @@ The run executes the frozen run plan `eval4/run-plan.json`:
 
 ## Command sequence
 
-From the repository root at the landed commit:
+From a checkout of the landed eval-4 harness at `511b9962`. Use that harness with this
+v0.6.0 binary: it records sessions in the legacy workspace layout, not the external
+session store used by later binaries and harnesses.
 
 ```sh
 # 0. Build the binary once, off the Docker host if needed.

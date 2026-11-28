@@ -75,7 +75,7 @@ async fn k7_real_debug_binary_ask_then_session_resume_reproduces_the_in_turn_his
         .await;
         for file in ["a", "b", "c"] {
             std::fs::write(
-                fixture.home.path().join(format!("{file}.txt")),
+                fixture.home.path().join("workspace").join(format!("{file}.txt")),
                 format!("contents of {file}\n"),
             )
             .unwrap();
@@ -83,7 +83,8 @@ async fn k7_real_debug_binary_ask_then_session_resume_reproduces_the_in_turn_his
         cli_login(&fixture, &server).await;
 
         let first = fixture
-            .run("k7-ask-1", &["ask", "read the notes", "--yolo"])
+            // History fidelity, not confinement.
+            .run("k7-ask-1", &["ask", "read the notes", "--yolo", "--sandbox-adapter", "noop"])
             .await;
         let first_err = String::from_utf8_lossy(&first.stderr).into_owned();
         let session = first_err
@@ -93,7 +94,7 @@ async fn k7_real_debug_binary_ask_then_session_resume_reproduces_the_in_turn_his
             .trim()
             .to_owned();
         let second = fixture
-            .run("k7-ask-2", &["--session", &session, "ask", "next", "--yolo"])
+            .run("k7-ask-2", &["--session", &session, "ask", "next", "--yolo", "--sandbox-adapter", "noop"])
             .await;
         let stdout = format!(
             "{}{}",

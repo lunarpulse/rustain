@@ -2,17 +2,23 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
-/// Resolve the `~/.rustain/` data directory, creating it if it doesn't exist.
-pub fn data_dir() -> Result<PathBuf> {
-    let override_dir = std::env::var("RUSTAIN_DATA_DIR"); // CONFORMANCE_EXCEPTION: path bootstrap
-    if let Some(dir) = override_dir.ok().filter(|dir| !dir.trim().is_empty()) {
+/// Return the configured data-root spelling without creating anything.
+pub(crate) fn data_dir_path() -> Result<PathBuf> {
+    let override_dir = std::env::var_os("RUSTAIN_DATA_DIR"); // CONFORMANCE_EXCEPTION: path bootstrap
+    if let Some(dir) = override_dir.filter(|dir| !dir.to_str().is_some_and(|s| s.trim().is_empty()))
+    {
         let path = PathBuf::from(dir);
-        std::fs::create_dir_all(&path)?;
+        anyhow::ensure!(path.is_absolute(), "RUSTAIN_DATA_DIR must be absolute");
         return Ok(path);
     }
-    let dir = dirs::home_dir()
+    Ok(dirs::home_dir()
         .context("Could not determine home directory")?
-        .join(".rustain");
+        .join(".rustain"))
+}
+
+/// Resolve the `~/.rustain/` data directory, creating it if it doesn't exist.
+pub fn data_dir() -> Result<PathBuf> {
+    let dir = data_dir_path()?;
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -160,7 +166,12 @@ pub fn workspace_hash(workspace: &std::path::Path) -> String {
 /// Path to the workspace-scoped daemon PID file (Story 12.1a AC-12-1a-8).
 /// `{workspace}/.rustain/daemon.pid`.
 pub fn daemon_pid_path(workspace: &std::path::Path) -> Result<PathBuf> {
-    Ok(rustain_workspace_dir(workspace)?.join("daemon.pid"))
+    rustain_workspace_dir(workspace)?;
+    Ok(daemon_pid_path_uncreated(workspace))
+}
+
+pub(crate) fn daemon_pid_path_uncreated(workspace: &std::path::Path) -> PathBuf {
+    workspace.join(".rustain").join("daemon.pid")
 }
 
 /// Core logic: build socket path from an explicit `data_dir` root.
@@ -169,9 +180,21 @@ fn daemon_socket_path_inner(
     data_dir: &std::path::Path,
     workspace: &std::path::Path,
 ) -> Result<PathBuf> {
-    let dir = data_dir.join("daemons");
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    Ok(dir.join(format!("{}.sock", workspace_hash(workspace))))
+    let path = daemon_socket_at(data_dir, workspace);
+    let dir = path.parent().expect("daemon socket always has a directory");
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(path)
+}
+
+fn daemon_socket_at(data_dir: &std::path::Path, workspace: &std::path::Path) -> PathBuf {
+    data_dir
+        .join("daemons")
+        .join(format!("{}.sock", workspace_hash(workspace)))
+}
+
+#[cfg(unix)]
+pub(crate) fn daemon_socket_path_uncreated(workspace: &std::path::Path) -> Result<PathBuf> {
+    Ok(daemon_socket_at(&data_dir_path()?, workspace))
 }
 
 /// Path to the per-workspace daemon Unix socket (Story 12.1a AC-12-1a-8).

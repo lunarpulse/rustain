@@ -25,7 +25,7 @@ use rustain::domain::services::tool_scheduler::ToolScheduler;
 use rustain::infrastructure::composition::CliCore;
 use tempfile::TempDir;
 
-use super::{default_config, make_dry_run_opts, make_opts};
+use super::{default_config, make_dry_run_opts, make_opts, make_opts_with_format};
 
 /// First call: optionally a tool use; every later call: a final text answer. Before the first
 /// call returns, `competitor` (a second adapter on the same store) commits a newer row.
@@ -263,6 +263,36 @@ async fn a_saved_run_prints_the_resume_hint_and_persists_the_exchange() {
         .unwrap()
         .unwrap();
     assert_eq!(saved.messages.last().unwrap().content, "final answer");
+}
+
+#[tokio::test]
+async fn a_resumed_tui_session_reports_the_persisted_key_in_json() {
+    let dir = TempDir::new().unwrap();
+    let store = store_in(&dir);
+    let id = "resumable-id";
+    store
+        .save_conversation(&Conversation {
+            id: id.into(),
+            session_id: Some("tui-correlation-id".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let provider = Arc::new(Scripted {
+        calls: AtomicUsize::new(0),
+        ask_for_tool: false,
+        competitor: None,
+    });
+    let mut opts =
+        make_opts_with_format("continue", rustain::adapters::cli::ask::OutputFormat::Json);
+    opts.session_id = Some(id.into());
+    let (exit, out, err) = run(provider, store.clone(), opts, dir.path()).await;
+    assert_eq!(exit, ExitCode::SUCCESS, "{err}");
+    let result: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(result["session_id"], id);
+    let saved = store.load_conversation(id).await.unwrap().unwrap();
+    assert_eq!(saved.messages.last().unwrap().content, "final answer");
+    assert_eq!(saved.session_id.as_deref(), Some("tui-correlation-id"));
 }
 
 #[tokio::test]

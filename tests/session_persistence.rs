@@ -119,6 +119,26 @@ async fn test_save_restart_restore_roundtrip() {
     }
 }
 
+#[tokio::test]
+async fn cross_store_session_save_restores_from_the_destination() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let source_dir = tmp.path().join("source");
+    let destination_dir = tmp.path().join("destination");
+    let source = FileSystemStorage::new(source_dir);
+    let conv = make_conversation("conv-copy", "Source history", 3);
+    source.save_conversation(&conv).await.unwrap();
+    let loaded = source.load_conversation(&conv.id).await.unwrap().unwrap();
+
+    {
+        let destination = FileSystemStorage::new(destination_dir.clone());
+        destination.save_conversation(&loaded).await.unwrap();
+    }
+    let reopened = FileSystemStorage::new(destination_dir);
+    let restored = reopened.load_conversation(&conv.id).await.unwrap().unwrap();
+    assert_eq!(restored.title, "Source history");
+    assert_eq!(restored.messages.len(), 3);
+}
+
 // Covers: FR10 (session persistence), NFR20 (persist on completion), NFR24 (shutdown <5s)
 /// 6.7: Integration test — graceful shutdown persists conversation.
 /// Verifies that a conversation saved during shutdown can be loaded by the next session.

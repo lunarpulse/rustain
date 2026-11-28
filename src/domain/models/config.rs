@@ -455,25 +455,41 @@ impl Default for MarkdownConfig {
     }
 }
 
-/// Sandbox enforcement configuration (Story 9.5, ADR-06-04 §Decision).
+/// Sandbox enforcement configuration (Story 9.5 ADR-06-04, amended by
+/// Story 23.1 ADR-23-1-01).
 ///
 /// Threaded through the existing 7-layer Figment stack.
 ///
-/// # Phase A
-///
-/// Accepts `"noop"` (default on all platforms) and `"landlock"` (Linux only,
-/// gated on `sandbox` cargo feature). On Linux without the feature,
-/// `"landlock"` produces an actionable startup error pointing at the
-/// `sandbox` cargo feature.
+/// `adapter`: `"auto"` (default: Landlock on Linux when the kernel has ABI 3+,
+/// otherwise unconfined with a notice and YOLO refused), `"landlock"`
+/// (required: startup fails without it) or `"noop"` (off).
+/// `writable_roots` widen the writable set, `network = false` blocks TCP
+/// bind/connect (Landlock ABI 4+), `deny_read` adds paths tool commands cannot
+/// read. Relative paths resolve against the workspace; `~/` against home.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SandboxConfig {
     #[serde(default = "SandboxConfig::default_adapter")]
     pub adapter: String,
+    #[serde(default)]
+    pub writable_roots: Vec<std::path::PathBuf>,
+    #[serde(default = "SandboxConfig::default_network")]
+    pub network: bool,
+    #[serde(default)]
+    pub deny_read: Vec<std::path::PathBuf>,
+    /// Story 23.1 (review H1): where the effective values came from, filled by
+    /// the config loader. Workspace layers can only tighten `[sandbox]`; their
+    /// ignored weakening attempts are recorded here. Never read from a file.
+    #[serde(skip)]
+    pub provenance: crate::domain::models::sandbox::SandboxProvenance,
 }
 
 impl SandboxConfig {
     fn default_adapter() -> String {
-        "noop".to_string()
+        "auto".to_string()
+    }
+
+    fn default_network() -> bool {
+        true
     }
 }
 
@@ -481,6 +497,10 @@ impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
             adapter: Self::default_adapter(),
+            writable_roots: Vec::new(),
+            network: Self::default_network(),
+            deny_read: Vec::new(),
+            provenance: crate::domain::models::sandbox::SandboxProvenance::default(),
         }
     }
 }
@@ -835,8 +855,8 @@ pub struct AppConfig {
     /// INVERTED from the Tools track which defaults to `static-full`).
     #[serde(default)]
     pub skill_exposure: SkillExposureConfig,
-    /// OS-level sandbox enforcement configuration. Story 9.5.
-    /// Defaults to "noop" on all platforms; "landlock" opt-in on Linux.
+    /// OS-level sandbox enforcement configuration (Story 9.5, Story 23.1).
+    /// Defaults to `"auto"`: Landlock on Linux when the kernel supports it.
     #[serde(default)]
     pub sandbox: SandboxConfig,
     /// Phase B search configuration per ADR-09-02 v2 §Audience Split.

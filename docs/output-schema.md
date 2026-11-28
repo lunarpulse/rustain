@@ -67,7 +67,7 @@ A single pretty-printed JSON object on stdout.
 | `tool_calls[].started_at_ms` | number \| null | Optional start timestamp. |
 | `tool_calls[].completed_at_ms` | number \| null | Optional completion timestamp. |
 | `tool_calls[].status` | string \| null | Optional status chip. |
-| `session_id` | string | Conversation/session ID; consumers should use this instead of scraping the stderr resume hint. |
+| `session_id` | string | Conversation storage key, also used by the `ask` usage ledger. For a saved session, pass this to `rustain --session <id>` instead of scraping the stderr resume hint. |
 | `deny_count` | number | Count of auto-denied tool calls in the turn. |
 | `dry_run` | boolean | `true` when `--dry-run` was specified, `false` otherwise. |
 | `plan` | object \| null | Proposed plan (see `PlanOut` shape), or `null` when no plan was proposed. |

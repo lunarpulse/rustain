@@ -25,6 +25,12 @@ pub enum SessionAction {
         #[arg(long)]
         all: bool,
     },
+    /// Upgrade legacy sessions after all existing writers have been stopped.
+    UpgradeStore {
+        /// Acknowledge that all session writers are offline.
+        #[arg(long, required = true)]
+        ack_offline: bool,
+    },
     /// Delete persisted sessions.
     ///
     /// This is an irreversible, scriptable destructive operation. The guard can
@@ -64,6 +70,19 @@ mod tests {
     use super::SessionAction;
     use crate::adapters::cli::commands::{Cli, Command};
     use clap::{Parser, error::ErrorKind};
+
+    #[test]
+    fn upgrade_requires_offline_acknowledgement() {
+        assert!(Cli::try_parse_from(["rustain", "session", "upgrade-store"]).is_err());
+        let cli =
+            Cli::try_parse_from(["rustain", "session", "upgrade-store", "--ack-offline"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Session {
+                action: SessionAction::UpgradeStore { ack_offline: true }
+            })
+        ));
+    }
 
     #[test]
     fn hyphen_session_ids_parse_without_losing_flags() {

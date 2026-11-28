@@ -26,7 +26,8 @@ pub struct InProcessSubagentRunner {
     tools: Arc<dyn crate::domain::ports::ToolSetPort>,
     isolation: Arc<dyn IsolationProvider>,
     workspace_path: PathBuf,
-    tools_factory: Arc<dyn Fn(&std::path::Path) -> Arc<dyn ToolSetPort> + Send + Sync>,
+    tools_factory:
+        Arc<dyn Fn(&std::path::Path) -> Result<Arc<dyn ToolSetPort>, SubagentError> + Send + Sync>,
     /// P11: true only after `with_isolation(...)` configured a real workspace
     /// path + re-rooting factory. An `isolated: true` launch on the default
     /// (parent-rooted) factory is refused fail-closed rather than silently
@@ -64,8 +65,9 @@ impl InProcessSubagentRunner {
         root_authority: CapabilityToken,
     ) -> Self {
         let default_tools = tools.clone();
-        let tools_factory: Arc<dyn Fn(&std::path::Path) -> Arc<dyn ToolSetPort> + Send + Sync> =
-            Arc::new(move |_| default_tools.clone());
+        let tools_factory: Arc<
+            dyn Fn(&std::path::Path) -> Result<Arc<dyn ToolSetPort>, SubagentError> + Send + Sync,
+        > = Arc::new(move |_| Ok(default_tools.clone()));
         let isolation: Arc<dyn IsolationProvider> =
             Arc::new(crate::adapters::isolation::CowIsolationProvider::default());
         Self {
@@ -108,7 +110,9 @@ impl InProcessSubagentRunner {
         mut self,
         workspace_path: PathBuf,
         isolation: Arc<dyn IsolationProvider>,
-        tools_factory: Arc<dyn Fn(&std::path::Path) -> Arc<dyn ToolSetPort> + Send + Sync>,
+        tools_factory: Arc<
+            dyn Fn(&std::path::Path) -> Result<Arc<dyn ToolSetPort>, SubagentError> + Send + Sync,
+        >,
     ) -> Self {
         self.workspace_path = workspace_path;
         self.isolation = isolation;
@@ -273,7 +277,16 @@ impl SubagentRunner for InProcessSubagentRunner {
                     return Err(error.into());
                 }
             };
-            let tools = (self.tools_factory)(handle.path());
+            let tools = match (self.tools_factory)(handle.path()) {
+                Ok(tools) => tools,
+                Err(error) => {
+                    let _ = self.authority.settle(&child_token.id).await;
+                    if let Err(stop_error) = isolation_provider.stop(handle).await {
+                        tracing::warn!(error = %stop_error, "failed to stop isolation after tool construction failure");
+                    }
+                    return Err(error);
+                }
+            };
             let security = Arc::new(crate::adapters::security_adapter::SecurityAdapter::new(
                 handle.path().to_path_buf(),
             )) as Arc<dyn crate::domain::ports::SecurityPort>;
@@ -4328,14 +4341,19 @@ mod tests {
             crate::domain::models::SandboxPolicy::Permissive,
         ));
         let tools_factory: Arc<
-            dyn Fn(&std::path::Path) -> Arc<dyn crate::domain::ports::ToolSetPort> + Send + Sync,
+            dyn Fn(
+                    &std::path::Path,
+                )
+                    -> Result<Arc<dyn crate::domain::ports::ToolSetPort>, SubagentError>
+                + Send
+                + Sync,
         > = Arc::new(move |p| {
-            Arc::new(ToolSetAdapter::new(
+            Ok(Arc::new(ToolSetAdapter::new(
                 p.to_path_buf(),
                 factory_storage.clone(),
                 factory_sandbox.clone(),
                 factory_policy.clone(),
-            )) as Arc<dyn crate::domain::ports::ToolSetPort>
+            )) as Arc<dyn crate::domain::ports::ToolSetPort>)
         });
         let runner = runner.with_isolation(
             tmp.path().to_path_buf(),
@@ -4387,14 +4405,19 @@ mod tests {
             crate::domain::models::SandboxPolicy::Permissive,
         ));
         let tools_factory: Arc<
-            dyn Fn(&std::path::Path) -> Arc<dyn crate::domain::ports::ToolSetPort> + Send + Sync,
+            dyn Fn(
+                    &std::path::Path,
+                )
+                    -> Result<Arc<dyn crate::domain::ports::ToolSetPort>, SubagentError>
+                + Send
+                + Sync,
         > = Arc::new(move |p| {
-            Arc::new(ToolSetAdapter::new(
+            Ok(Arc::new(ToolSetAdapter::new(
                 p.to_path_buf(),
                 factory_storage.clone(),
                 factory_sandbox.clone(),
                 factory_policy.clone(),
-            )) as Arc<dyn crate::domain::ports::ToolSetPort>
+            )) as Arc<dyn crate::domain::ports::ToolSetPort>)
         });
         let runner = runner.with_isolation(
             tmp.path().to_path_buf(),
@@ -4451,6 +4474,90 @@ mod tests {
             "the retry must fail at the isolation stage again. Got: {second_msg}"
         );
     }
+    struct FactoryFailureIsolation {
+        stopped: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl IsolationProvider for FactoryFailureIsolation {
+        async fn start(
+            &self,
+            lower: &std::path::Path,
+        ) -> Result<crate::domain::models::IsolationHandle, crate::domain::models::IsolationError>
+        {
+            let temp = tempfile::tempdir_in(lower).unwrap();
+            crate::domain::models::IsolationHandle::new(
+                temp,
+                crate::domain::models::ProvisioningTier::ScratchCopy,
+                0,
+            )
+        }
+
+        async fn diff(
+            &self,
+            _: &crate::domain::models::IsolationHandle,
+        ) -> Result<crate::domain::models::UnifiedDiff, crate::domain::models::IsolationError>
+        {
+            panic!("failed construction must not capture a diff")
+        }
+
+        async fn stop(
+            &self,
+            handle: crate::domain::models::IsolationHandle,
+        ) -> Result<(), crate::domain::models::IsolationError> {
+            let path = handle.path().to_path_buf();
+            handle.mark_stopped();
+            assert!(!path.exists());
+            self.stopped
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_isolated_factory_settles_authority_and_stops_scratch() {
+        let (runner, tmp) = make_runner().await;
+        let isolation = Arc::new(FactoryFailureIsolation {
+            stopped: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let factory_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = factory_calls.clone();
+        let runner = runner.with_isolation(
+            tmp.path().to_path_buf(),
+            isolation.clone(),
+            Arc::new(move |_| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(SubagentError::Internal("factory refused workspace".into()))
+            }),
+        );
+        let id = AgentId::from_validated("factory-failure-retry");
+        for _ in 0..2 {
+            let spec = AgentLaunchSpec {
+                prompt: "iso".into(),
+                effective_model: "m".into(),
+                tier: crate::domain::models::ModelTier::Flagship,
+                tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
+                parent_ctx_tokens: 0,
+                sandbox_override: None,
+                parent_trace: None,
+                isolated: true,
+                delegation: DelegationProfile::Child,
+                inherited_skill_restriction: None,
+            };
+            let result = runner
+                .launch(spec, CancellationToken::new(), None, id.clone())
+                .await;
+            assert!(
+                matches!(&result, Err(SubagentError::Internal(message)) if message == "factory refused workspace")
+            );
+        }
+        assert_eq!(factory_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            isolation.stopped.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+    }
+
     struct PanicIfInvokedProvider;
 
     #[async_trait::async_trait]
@@ -4867,7 +4974,10 @@ mod tests {
             let factory_policy = parent_policy.clone();
             let factory_domain_tx = domain_tx.clone();
             let tools_factory: Arc<
-                dyn Fn(&std::path::Path) -> Arc<dyn crate::domain::ports::ToolSetPort>
+                dyn Fn(
+                        &std::path::Path,
+                    )
+                        -> Result<Arc<dyn crate::domain::ports::ToolSetPort>, SubagentError>
                     + Send
                     + Sync,
             > = Arc::new(move |path| {
@@ -4878,7 +4988,7 @@ mod tests {
                     factory_policy.clone(),
                 );
                 adapter.set_event_tx(factory_domain_tx.clone());
-                Arc::new(adapter) as Arc<dyn crate::domain::ports::ToolSetPort>
+                Ok(Arc::new(adapter) as Arc<dyn crate::domain::ports::ToolSetPort>)
             });
             runner.with_isolation(
                 workspace.to_path_buf(),
@@ -5371,7 +5481,7 @@ mod tests {
             store.clone(),
             journal.clone(),
             Arc::new(merge_bus),
-            Arc::new(crate::adapters::merge_back::GitPatchApplier),
+            Arc::new(crate::adapters::merge_back::GitPatchApplier::default()),
         ));
         let executor = crate::infrastructure::orchestrator::ForkJoinExecutor::new(
             Arc::new(runner),
@@ -5532,7 +5642,7 @@ mod tests {
             store.clone(),
             journal.clone(),
             Arc::new(merge_bus),
-            Arc::new(crate::adapters::merge_back::GitPatchApplier),
+            Arc::new(crate::adapters::merge_back::GitPatchApplier::default()),
         ));
         let executor = Arc::new(
             crate::infrastructure::orchestrator::ForkJoinExecutor::new(
@@ -6224,7 +6334,7 @@ mod tests {
                         store.clone(),
                         journal.clone(),
                         Arc::new(merge_bus),
-                        Arc::new(crate::adapters::merge_back::GitPatchApplier),
+                        Arc::new(crate::adapters::merge_back::GitPatchApplier::default()),
                     ));
                 let executor = Arc::new(
                     crate::infrastructure::orchestrator::ForkJoinExecutor::new(
@@ -7448,7 +7558,7 @@ mod tests {
             store.clone(),
             journal.clone(),
             Arc::new(merge_bus),
-            Arc::new(crate::adapters::merge_back::GitPatchApplier),
+            Arc::new(crate::adapters::merge_back::GitPatchApplier::default()),
         ));
         let executor = build_real_executor(runner, ledger, root)
             .with_journal(journal)
@@ -7599,7 +7709,7 @@ mod tests {
             store.clone(),
             journal.clone(),
             Arc::new(merge_bus),
-            Arc::new(crate::adapters::merge_back::GitPatchApplier),
+            Arc::new(crate::adapters::merge_back::GitPatchApplier::default()),
         ));
         let security = Arc::new(SecurityAdapter::new(workspace.path().to_path_buf()))
             as Arc<dyn crate::domain::ports::SecurityPort>;
@@ -8585,7 +8695,7 @@ mod tests {
             store.clone(),
             journal.clone(),
             Arc::new(merge_bus),
-            Arc::new(crate::adapters::merge_back::GitPatchApplier),
+            Arc::new(crate::adapters::merge_back::GitPatchApplier::default()),
         ));
         let executor = crate::infrastructure::orchestrator::ForkJoinExecutor::new(
             runner.clone(),

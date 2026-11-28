@@ -210,7 +210,7 @@ impl Run {
     fn new() -> Self {
         Self {
             workspace: tempfile::tempdir().expect("workspace"),
-            data_dir: tempfile::tempdir().expect("data dir"),
+            data_dir: tempfile::tempdir_in(env!("HOME")).expect("data dir"),
             config_dir: tempfile::tempdir().expect("config dir"),
             home: tempfile::tempdir().expect("home"),
             peers: PeerFixture::new(),

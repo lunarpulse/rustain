@@ -2269,6 +2269,18 @@ prompt = "nope"
         .unwrap();
         assert_eq!(adapter.jobs.load().len(), 1);
         adapter.start_loop().await.unwrap();
+        // The loop reports Healthy as its first action; before the spawned
+        // task has run once the adapter is still the initial "idle"
+        // (Degraded). Wait for that start rather than assume the runtime
+        // polled it during the awaits below: on a busy runner those awaits
+        // can complete without yielding to it (DF-CRON-RELOAD-HEALTH-FLAKE).
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while adapter.health_snapshot().level != crate::domain::models::HealthLevel::Healthy {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the scheduler loop never started");
         tokio::fs::write(
             &cron_path,
             "[[jobs]]\nname='two'\nschedule='0 10 * * *'\nprompt='b'\n",

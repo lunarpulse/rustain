@@ -773,6 +773,7 @@ async fn finish_turn(
     call_usage_rx: tokio::sync::mpsc::UnboundedReceiver<CallBoundary>,
     turn: Option<tokio::task::JoinHandle<()>>,
     limited: bool,
+    interrupt: &CancellationToken,
 ) -> ExitCode {
     cancel.cancel();
     // The tap stops waiting for a boundary nobody takes.
@@ -780,11 +781,13 @@ async fn finish_turn(
     if let Some(mut turn) = turn {
         if limited {
             let _ = turn.await;
-        } else if tokio::time::timeout(TURN_DRAIN_GRACE, &mut turn)
-            .await
-            .is_err()
-        {
-            turn.abort();
+        } else {
+            tokio::select! {
+                biased;
+                _ = interrupt.cancelled() => { let _ = turn.await; }
+                _ = &mut turn => {}
+                _ = tokio::time::sleep(TURN_DRAIN_GRACE) => turn.abort(),
+            }
         }
     }
     exit
@@ -885,6 +888,33 @@ pub async fn run_ask_core(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> ExitCode {
+    run_ask_core_with_interrupt(
+        provider,
+        core,
+        opts,
+        app_config,
+        workspace,
+        out,
+        err,
+        CancellationToken::new(),
+        crate::adapters::stop_signal::ChildCleanupBarrier::default(),
+        None,
+    )
+    .await
+}
+
+async fn run_ask_core_with_interrupt(
+    provider: Arc<dyn StreamingProvider>,
+    core: CliCore,
+    opts: AskOpts,
+    app_config: &AppConfig,
+    workspace: &std::path::Path,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    interrupt: CancellationToken,
+    children: crate::adapters::stop_signal::ChildCleanupBarrier,
+    activate: Option<crate::infrastructure::composition::SessionStoreActivation>,
+) -> ExitCode {
     // Destructure core up front; clone Arcs we need after the turn.
     let CliCore {
         provider: _,
@@ -930,14 +960,19 @@ pub async fn run_ask_core(
         );
     }
 
-    // D-24 B: a writable `ask` (fresh or resumed) reclaims abandoned write scratch before it
-    // loads or pre-saves anything. A dry run takes no session write path, so it never sweeps.
-    if !opts.dry_run {
+    // A writable resume sweeps the already resolved store before recovery.
+    // Scanning an absent store is a no-op and does not activate it.
+    if !opts.dry_run && opts.session_id.is_some() {
         storage.sweep_session_scratch().await;
     }
 
     let mut conversation = if let Some(ref sid) = opts.session_id {
-        match storage.load_conversation(sid).await {
+        let loaded = if opts.dry_run {
+            storage.inspect_conversation(sid).await
+        } else {
+            storage.load_conversation(sid).await
+        };
+        match loaded {
             Ok(Some(conv)) => conv,
             Ok(None) => {
                 return emit_cli_error(
@@ -980,6 +1015,23 @@ pub async fn run_ask_core(
             persist: Default::default(),
         }
     };
+    if !opts.dry_run {
+        if let Some(activate) = activate {
+            if let Err(error) = activate() {
+                return emit_cli_error(
+                    output_format,
+                    limited,
+                    out,
+                    err,
+                    &format!("initializing session store: {error:#}"),
+                    false,
+                );
+            }
+        }
+        if opts.session_id.is_none() {
+            storage.sweep_session_scratch().await;
+        }
+    }
 
     let file_prefix = message_builder::build_file_context_prefix(&opts.files);
     let user_text = if file_prefix.is_empty() {
@@ -1049,12 +1101,8 @@ pub async fn run_ask_core(
     };
     let model_used = options.model.clone();
 
-    let session_id = conversation
-        .session_id
-        .clone()
-        .unwrap_or_else(|| conversation.id.clone());
-
-    let turn_cancel = CancellationToken::new();
+    // The front door's interrupt cancels the turn and its direct Bash child.
+    let turn_cancel = interrupt.child_token();
 
     let mut approval_rx = approval.subscribe();
     let approval_arc = approval.clone();
@@ -1120,43 +1168,47 @@ pub async fn run_ask_core(
         (None, None)
     };
 
-    let turn_task = tokio::spawn(turn::run_turn(
-        provider,
-        messages,
-        options,
-        event_tx,
-        security,
-        tools,
-        tool_scheduler,
-        conv_id,
-        turn_storage,
-        conversation_snapshot,
-        None,
-        // Story 19.28 AC5 / A16 item 1 — proven-correct `None`, stated rather
-        // than left silent. Measured at implementation and re-measured at the
-        // 2026-09-13 code review: `grep -n
-        // "ActiveAgent\|agent_snapshot\|active_agent" adapters/cli/ask.rs`
-        // returns ZERO hits — `rustain ask` has no agent-selection flag and
-        // constructs no `ActiveAgent`, so there is no restriction to thread.
-        // ⛔ Not an oversight — the absence is structural. Load-bearing-ness is
-        // proved by mutant AC5(b): a fabricated `Some([Read])` at this exact
-        // site turns the `ask` tests RED (receipted as MUTANT 20).
-        None,
-        turn_cancel,
-        ledger,
-        resolved,
-        None,
-        0,
-        None,
-        session_id,
-        TurnOrigin::Interactive,
-        // Story 18.4a scope boundary: `rustain ask` composes its own turn
-        // without the TUI's `inject_assembled_context` seam, so no
-        // `ContextBundle` exists here and no peer-origin entry can be present.
-        // ⛔ Not a suppressed taint — the absence is structural.
-        false,
-        None,
-        execution,
+    let turn_task = tokio::spawn(crate::adapters::stop_signal::CHILD_CLEANUP.scope(
+        children,
+        turn::run_turn(
+            provider,
+            messages,
+            options,
+            event_tx,
+            security,
+            tools,
+            tool_scheduler,
+            conv_id,
+            turn_storage,
+            conversation_snapshot,
+            None,
+            // Story 19.28 AC5 / A16 item 1 — proven-correct `None`, stated rather
+            // than left silent. Measured at implementation and re-measured at the
+            // 2026-09-13 code review: `grep -n
+            // "ActiveAgent\|agent_snapshot\|active_agent" adapters/cli/ask.rs`
+            // returns ZERO hits — `rustain ask` has no agent-selection flag and
+            // constructs no `ActiveAgent`, so there is no restriction to thread.
+            // ⛔ Not an oversight — the absence is structural. Load-bearing-ness is
+            // proved by mutant AC5(b): a fabricated `Some([Read])` at this exact
+            // site turns the `ask` tests RED (receipted as MUTANT 20).
+            None,
+            turn_cancel,
+            ledger,
+            resolved,
+            None,
+            0,
+            None,
+            // The usage ledger and resume output use the persisted conversation key.
+            conversation.id.clone(),
+            TurnOrigin::Interactive,
+            // Story 18.4a scope boundary: `rustain ask` composes its own turn
+            // without the TUI's `inject_assembled_context` seam, so no
+            // `ContextBundle` exists here and no peer-origin entry can be present.
+            // ⛔ Not a suppressed taint — the absence is structural.
+            false,
+            None,
+            execution,
+        ),
     ));
     let mut turn_task = Some(turn_task);
 
@@ -1227,6 +1279,7 @@ pub async fn run_ask_core(
                             call_usage_rx,
                             turn_task,
                             limited,
+                            &interrupt,
                         )
                         .await;
                     }
@@ -1236,6 +1289,16 @@ pub async fn run_ask_core(
         } else {
             tokio::select! {
                 biased;
+                _ = interrupt.cancelled() => {
+                    // Release any producer waiting at a usage boundary, then
+                    // join it: Bash cancellation kills and waits for the child.
+                    drop(pending_boundary);
+                    drop(call_usage_rx);
+                    if let Some(task) = turn_task.take() {
+                        let _ = task.await;
+                    }
+                    return ExitCode::FAILURE;
+                }
                 Some(result) = async {
                     match turn_task.as_mut() {
                         Some(task) => Some(task.await),
@@ -1280,6 +1343,7 @@ pub async fn run_ask_core(
                                 call_usage_rx,
                                 turn_task,
                                 limited,
+                                &interrupt,
                             )
                             .await;
                         }
@@ -1319,6 +1383,7 @@ pub async fn run_ask_core(
                                 call_usage_rx,
                                 turn_task,
                                 limited,
+                                &interrupt,
                             )
                             .await;
                         }
@@ -1367,6 +1432,7 @@ pub async fn run_ask_core(
                                 call_usage_rx,
                                 turn_task,
                                 limited,
+                                &interrupt,
                             )
                             .await;
                         }
@@ -1483,6 +1549,7 @@ pub async fn run_ask_core(
             call_usage_rx,
             turn_task,
             limited,
+            &interrupt,
         )
         .await;
     }
@@ -1508,7 +1575,15 @@ pub async fn run_ask_core(
             let msg = "✗ No provider available (offline). Use --dry-run for plan-only, or configure a local LLM.";
             drain_cancel.cancel();
             let exit = emit_cli_error(output_format, limited, out, err, msg, opts.dry_run);
-            return finish_turn(exit, drain_cancel, call_usage_rx, turn_task, limited).await;
+            return finish_turn(
+                exit,
+                drain_cancel,
+                call_usage_rx,
+                turn_task,
+                limited,
+                &interrupt,
+            )
+            .await;
         }
         begin_exit(
             &drain_cancel,
@@ -1522,6 +1597,7 @@ pub async fn run_ask_core(
             call_usage_rx,
             turn_task,
             limited,
+            &interrupt,
         )
         .await;
     }
@@ -1540,6 +1616,7 @@ pub async fn run_ask_core(
             call_usage_rx,
             turn_task,
             limited,
+            &interrupt,
         )
         .await;
     }
@@ -1567,10 +1644,7 @@ pub async fn run_ask_core(
         limit_reason,
         turn_usage: usage_total,
         model: model_used,
-        session_id: conversation
-            .session_id
-            .clone()
-            .unwrap_or_else(|| conversation.id.clone()),
+        session_id: conversation.id.clone(),
         deny_count: approval.rejected_count() as u32,
         dry_run: opts.dry_run,
         proposed_plan,
@@ -1588,6 +1662,7 @@ pub async fn run_ask_core(
             call_usage_rx,
             turn_task,
             limited,
+            &interrupt,
         )
         .await;
     }
@@ -1648,8 +1723,64 @@ pub async fn run_ask_core(
         call_usage_rx,
         turn_task,
         limited,
+        &interrupt,
     )
     .await
+}
+
+struct AskStopSupervisor {
+    finished: CancellationToken,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AskStopSupervisor {
+    fn start(
+        interrupt: CancellationToken,
+        children: crate::adapters::stop_signal::ChildCleanupBarrier,
+    ) -> Result<Self> {
+        let finished = CancellationToken::new();
+        let worker_finished = finished.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let thread = std::thread::Builder::new()
+            .name("ask-stop".into())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("create ask signal runtime");
+                runtime.block_on(async move {
+                    tokio::select! {
+                        biased;
+                        signo = crate::adapters::stop_signal::next_stop_signal() => {
+                            crate::adapters::stop_signal::exit_on_second_signal();
+                            interrupt.cancel();
+                            children.close_and_wait().await;
+                            std::process::exit(128 + signo);
+                        }
+                        _ = async {
+                            let _ = ready_tx.send(());
+                            worker_finished.cancelled().await;
+                        } => {}
+                    }
+                });
+            })?;
+        ready_rx
+            .recv()
+            .map_err(|_| anyhow::anyhow!("ask signal supervisor failed to start"))?;
+        Ok(Self {
+            finished,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for AskStopSupervisor {
+    fn drop(&mut self) {
+        self.finished.cancel();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 pub async fn run_ask(
@@ -1666,7 +1797,12 @@ pub async fn run_ask(
     model_override: Option<String>,
     persona: Arc<dyn crate::domain::ports::PersonaPort>,
 ) -> Result<()> {
-    let workspace = std::env::current_dir()?;
+    // The supervisor has its own executor: a blocked synchronous output
+    // write must not prevent the first signal from closing child admission.
+    let interrupt = CancellationToken::new();
+    let children = crate::adapters::stop_signal::ChildCleanupBarrier::default();
+    let _supervisor = AskStopSupervisor::start(interrupt.clone(), children.clone())?;
+    let workspace = std::fs::canonicalize(std::env::current_dir()?)?;
 
     let resolved_output_format = OutputFormat::parse(&output_format).unwrap_or(OutputFormat::Text);
     let limited = ask_limits_configured(limits, &app_config);
@@ -1718,9 +1854,30 @@ pub async fn run_ask(
 
     let effective_session = if force_new { None } else { session_id };
 
-    let core =
-        crate::infrastructure::composition::build_cli_core(&app_config, &workspace, yolo, persona)
-            .map_err(|e| anyhow::anyhow!("Failed to initialize: {}", e))?;
+    let (core, sandbox, activate) =
+        match crate::infrastructure::composition::build_cli_core_deferred(
+            &app_config,
+            &workspace,
+            yolo,
+            persona,
+            &crate::infrastructure::sandbox::SandboxProbe::detect(),
+        ) {
+            Ok(composed) => composed,
+            // Story 23.1 AC7 — a `[sandbox]` refusal (YOLO without a usable
+            // sandbox, or Landlock required but missing) exits non-zero with the
+            // notice, before any provider request.
+            Err(
+                e @ (crate::domain::errors::AdapterCompositionError::Sandbox(_)
+                | crate::domain::errors::AdapterCompositionError::AdapterConstructionFailed {
+                    port: crate::domain::models::PortDimension::Session,
+                    ..
+                }),
+            ) => exit_with_cli_error(resolved_output_format, limited, &e.to_string(), dry_run),
+            Err(e) => return Err(anyhow::anyhow!("Failed to initialize: {}", e)),
+        };
+    // Story 23.1 AC8 — one stderr line with the sandbox status before the
+    // first provider request; stdout keeps the selected format.
+    eprintln!("{}", sandbox.notice().text);
 
     let provider = core.provider.clone();
 
@@ -1735,17 +1892,28 @@ pub async fn run_ask(
         dry_run,
         limits,
     };
-    let exit_code = run_ask_core(
-        provider,
-        core,
-        opts,
-        &app_config,
-        &workspace,
-        &mut std::io::stdout(),
-        &mut std::io::stderr(),
-    )
-    .await;
-
+    // Keep synchronous output off Tokio's workers, including on a one-worker
+    // runtime, so the child owner can always run while a pipe is full.
+    let exit_code = tokio::task::spawn_blocking(move || {
+        let mut stdout = std::io::stdout();
+        let mut stderr = std::io::stderr();
+        tokio::runtime::Handle::current().block_on(run_ask_core_with_interrupt(
+            provider,
+            core,
+            opts,
+            &app_config,
+            &workspace,
+            &mut stdout,
+            &mut stderr,
+            interrupt,
+            children,
+            Some(activate),
+        ))
+    })
+    .await?;
+    // Join the supervisor before any hard exit: it may already be draining
+    // direct children for a concurrently delivered signal.
+    drop(_supervisor);
     if exit_code != ExitCode::SUCCESS {
         std::process::exit(1);
     }

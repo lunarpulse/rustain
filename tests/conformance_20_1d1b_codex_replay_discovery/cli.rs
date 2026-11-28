@@ -44,7 +44,11 @@ async fn k08_debug_binary_login_discovers_then_two_turn_ask_replays_reasoning() 
             "{transcript}"
         );
 
-        let ask = fixture.run("k08-ask", &["ask", "use the tool", "--output-format", "json", "--yolo"]).await;
+        // Provider fidelity, not confinement: the temporary HOME sits under the
+        // temp dir, which the sandbox treats as unbounded and refuses `--yolo`.
+        let ask = fixture
+            .run("k08-ask", &["ask", "use the tool", "--output-format", "json", "--yolo", "--sandbox-adapter", "noop"])
+            .await;
         let stdout = String::from_utf8_lossy(&ask.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&ask.stderr).into_owned();
         assert!(!mentions(&stdout, MARK) && !mentions(&stderr, MARK), "{stdout}");

@@ -65,6 +65,7 @@ pub mod skill_activation;
 pub mod skill_exposure;
 pub mod skill_provider;
 pub mod skill_registry;
+pub mod stop_signal;
 pub mod subagent;
 pub mod template;
 pub mod tls_provider;
@@ -72,6 +73,8 @@ pub mod tool_exposure;
 pub mod toolset_adapter;
 pub mod tui;
 pub mod workspace_registry;
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+pub mod workspace_worker;
 
 // Story 11.3a — local semantic-search memory adapter. Feature-gated so the
 // default build pulls neither fastembed/ort nor bincode (NFR9 preserved).

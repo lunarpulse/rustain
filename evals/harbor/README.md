@@ -11,9 +11,9 @@ rustain ask --yolo --sandbox-adapter noop --output-format stream-json [--max-cos
 ```
 
 - The provider key is read from the host environment and uploaded as a private file. The runner reads it into rustain's environment and deletes the file. The key is not passed through `env` or the command of a Harbor exec call, because Harbor's Docker backend puts those on a `docker compose exec` command line.
-- rustain's shell tool inherits that environment, so the agent can read the key and a command such as `env` prints it. The runner replaces the key with `[redacted:<VARIABLE>]` in the stream, the session and stderr when the run ends, and the adapter does the same for a trial that was killed first. Until then the trial logs hold the key, and the model has seen it; use a key you can rotate.
-- rustain's config and data live under `/installed-agent/rustain-state`. The sessions a run saves in `./.claude/sessions` are moved to the trial logs, so the verifier sees only what the agent did to the workspace. Sessions that were there before stay. A session that cannot be copied stays too, and the run then exits 3.
-- Token usage comes from the `call_usage` lines of the stream (schema 1.2+, see `docs/output-schema.md`). A trial that fails or times out still reports the calls that reported usage. A stream without such a line leaves the token and cost fields empty and sets `usage_observed` to false: unknown is not zero.
+- Rustain's shell tool inherits the provider key. Use a restricted, rotatable key. The runner captures raw output privately and publishes only sanitized artifacts on normal completion. If it is killed before sanitization, those artifacts may be absent rather than partially published.
+- Configuration lives under `/installed-agent/rustain-state`. Each trial gets a private external data root on `/dev/shm`; pre-existing workspace sessions are untouched. The collector exports sanitized session files without following links and does not export store authority. If collection fails, sanitized recovery files can remain in the container; the runner returns `3` if `ask` otherwise succeeded.
+- Token usage comes from the `call_usage` lines of the published stream (schema 1.2+, see `docs/output-schema.md`). A missing stream or a stream without those entries leaves token and cost fields empty and sets `usage_observed` to false: unknown is not zero.
 - From schema 1.3 every provider's counts are disjoint (`input_tokens` excludes cache reads, `output_tokens` includes reasoning), and the adapter prices them that way. A 1.2 stream keeps the per-provider table in `agent.py`: providers on the Chat transport counted cache hits inside `input_tokens`. That table marks `openrouter` as inclusive, but OpenRouter's default transport is Responses, whose 1.2 counts were already disjoint, and a 1.2 stream does not say which transport served it. For such a run the adapter subtracts the cache hits a second time, so cached rows are **under-priced** and the first-call prompt size is understated; do not trust the cost of a 1.2 OpenRouter run. 1.3 streams are not affected.
 - Cost comes from the dated price table `rustain_harbor/prices-2026-11-26.json`, call by call. The adapter reads the table from disk; Harbor's LiteLLM price map is not used. A model missing from the table reports tokens and no cost, and is listed in `unpriced_models`. The adapter also renders the table's rates as a `[pricing]` entry in rustain's config, so `--max-cost` (agent option `max_cost_usd`) prices calls the way the harness does.
 - A bounded stop (schema 1.4) is recorded as `limit_reason` in the trial metadata.
@@ -34,7 +34,7 @@ A binary older than schema 1.2 reports the last provider call only; the adapter 
 
 ## Run
 
-Task containers need Docker, and the devcontainer has none, so the run happens on a machine with Docker. The eval-4 run, with its plan, owner commands and outputs, is described in [README-eval4.md](README-eval4.md). In short:
+Task containers need Docker and Python 3 for collection; the adapter installs Python if needed. The eval-4 plan uses the older binary and its matching harness checkout, documented in [README-eval4.md](README-eval4.md). From that checkout:
 
 ```sh
 evals/harbor/run-baseline.sh check <static-rustain-binary> <jobs-dir> <run-id>   # offline

@@ -900,6 +900,14 @@ impl NodeTree {
             )));
         }
         if let Some(existing) = guard.nodes.get(&agent_id) {
+            // An ACP Self root is never a resumable subagent and must not
+            // adopt a parked node belonging to another runtime.
+            if matches!(ownership, OwnershipKind::Self_(_)) {
+                return Err(SubagentError::Internal(format!(
+                    "duplicate agent_id: {:?}",
+                    agent_id
+                )));
+            }
             // Story 17.2d-b (AC-b2): a spoke parked on dependencies was
             // registered at park time as `Suspended` + `AwaitingUpstreamArtifact`
             // under its full nonce-qualified id. Its real launch MUST adopt that
@@ -1394,6 +1402,109 @@ impl NodeTree {
             NodeOrigin::Interactive,
         )
         .await
+    }
+
+    /// Check the exact ACP owner, not merely the wire session id.
+    pub(crate) async fn owns_self_session(&self, id: &AgentId, owner: &mpsc::Sender<Op>) -> bool {
+        let guard = self.inner.read().await;
+        matches!(guard.nodes.get(id), Some(node) if matches!(node.ownership, OwnershipKind::Self_(_)))
+            && matches!(guard.handles.get(id), Some(NodeHandle::Local { command_tx, .. }) if command_tx.same_channel(owner))
+    }
+
+    /// Transfer an ACP identity without releasing its capacity.
+    pub(crate) async fn replace_self_session(
+        &self,
+        id: &AgentId,
+        previous: &mpsc::Sender<Op>,
+        handle: AgentHandle,
+    ) -> bool {
+        let mut guard = self.inner.write().await;
+        if !matches!(guard.nodes.get(id), Some(node) if matches!(node.ownership, OwnershipKind::Self_(_)))
+        {
+            return false;
+        }
+        let Some(NodeHandle::Local {
+            cancel_token,
+            command_tx,
+        }) = guard.handles.get(id)
+        else {
+            return false;
+        };
+        if !command_tx.same_channel(previous) {
+            return false;
+        }
+        cancel_token.cancel();
+        let children = guard
+            .parent_of
+            .iter()
+            .filter(|(_, parent)| *parent == id)
+            .map(|(child, _)| child.clone())
+            .collect();
+        self.remove_admitted_subtree(&mut guard, children);
+        let (status_tx, status_rx) = watch::channel(NodeState::Created);
+        if let Some(node) = guard.nodes.get_mut(id) {
+            node.state = NodeState::Created;
+            node.token = handle.token;
+            node.effective_model.clear();
+            node.tokens_in = 0;
+            node.tokens_out = 0;
+            node.turns = 0;
+        }
+        guard.status_rx.insert(id.clone(), status_rx);
+        guard.status_senders.insert(id.clone(), status_tx);
+        guard.handles.insert(
+            id.clone(),
+            NodeHandle::Local {
+                cancel_token: handle.cancel_token,
+                command_tx: handle.command_tx,
+            },
+        );
+        guard.metrics_rx.insert(id.clone(), handle.metrics);
+        guard
+            .mailbox_budgets
+            .insert(id.clone(), handle.mailbox_budget);
+        true
+    }
+
+    /// Roll back only the exact ACP admission under one mutation lock.
+    pub(crate) async fn deregister_self_session_if(&self, id: &AgentId, owner: &mpsc::Sender<Op>) {
+        let mut guard = self.inner.write().await;
+        if !matches!(guard.nodes.get(id), Some(node) if matches!(node.ownership, OwnershipKind::Self_(_)))
+            || !matches!(guard.handles.get(id), Some(NodeHandle::Local { command_tx, .. }) if command_tx.same_channel(owner))
+        {
+            return;
+        }
+        self.remove_admitted_subtree(&mut guard, std::collections::VecDeque::from([id.clone()]));
+    }
+
+    fn remove_admitted_subtree(
+        &self,
+        guard: &mut NodeTreeInner,
+        mut queue: std::collections::VecDeque<AgentId>,
+    ) {
+        while let Some(current) = queue.pop_front() {
+            queue.extend(
+                guard
+                    .parent_of
+                    .iter()
+                    .filter(|(_, parent)| **parent == current)
+                    .map(|(child, _)| child.clone()),
+            );
+            guard.nodes.remove(&current);
+            guard.handles.remove(&current);
+            guard.recovered_inboxes.remove(&current);
+            guard.awaiting_resume.remove(&current);
+            guard.parent_of.remove(&current);
+            guard.status_rx.remove(&current);
+            guard.status_senders.remove(&current);
+            guard.metrics_rx.remove(&current);
+            guard.mailbox_budgets.remove(&current);
+            guard.tearing_down.remove(&current);
+            guard.isolated_agents.remove(&current);
+            self.emit_capability_event(CapabilityEvent::Deregistered {
+                capability: self.capability_for(&current),
+            });
+        }
     }
 
     fn capability_for(&self, agent_id: &AgentId) -> RegisteredCapability {

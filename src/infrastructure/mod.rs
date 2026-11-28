@@ -19,8 +19,11 @@ pub mod profile_resolution;
 pub mod provider_availability;
 pub mod provider_factory;
 pub mod runtime;
+pub mod sandbox;
 #[cfg(feature = "meta-search")]
 pub mod search;
+#[cfg(unix)]
+pub mod session_store;
 pub mod signals;
 pub mod skill_cache;
 pub mod startup;

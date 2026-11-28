@@ -7,7 +7,7 @@
 //! * `<id>.lock`: the lock inode. `flock(LOCK_EX)` between processes, a registry mutex
 //!   between tasks. Never replaced or unlinked.
 //! * `<id>.seq`: eight bytes, memory-mapped by every process: the cross-process capture
-//!   sequence counter (one atomic `fetch_add`, no lock, never blocks the capturing thread).
+//!   sequence counter (an atomic checked increment, never blocks the capturing thread).
 //! * `<id>.auth.json`: the [`Record`]: incarnation, accepted version, accepted sequence,
 //!   tombstone, and at most one prepared operation.
 //!
@@ -28,6 +28,126 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::domain::errors::StorageError;
+#[cfg(unix)]
+use std::os::unix::io::{AsRawFd, FromRawFd};
+
+#[cfg(unix)]
+fn invalid(message: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(unix)]
+fn same_mount(a: &std::fs::File, b: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    if a.metadata()?.dev() != b.metadata()?.dev() {
+        return Ok(false);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        fn mount_id(file: &std::fs::File) -> std::io::Result<String> {
+            let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?;
+            info.lines()
+                .find_map(|l| l.strip_prefix("mnt_id:"))
+                .map(|s| s.trim().to_owned())
+                .ok_or_else(|| invalid("cannot identify authority mount"))
+        }
+        return Ok(mount_id(a)? == mount_id(b)?);
+    }
+    #[cfg(not(target_os = "linux"))]
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn validate_object(
+    file: &std::fs::File,
+    root: &std::fs::File,
+    directory: bool,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    if meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o022 != 0
+        || (directory && !meta.is_dir())
+        || (!directory && (!meta.is_file() || meta.nlink() != 1))
+        || !same_mount(file, root)?
+    {
+        return Err(invalid(
+            "invalid authority object owner, mode, type, links or mount",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn open_at(
+    dir: &std::fs::File,
+    name: &str,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> std::io::Result<std::fs::File> {
+    let name = std::ffi::CString::new(name).map_err(|_| invalid("invalid authority name"))?;
+    // SAFETY: the directory descriptor and NUL-terminated name are valid.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            mode,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a fresh owned descriptor.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+pub(super) fn authority_dir(
+    root: &Path,
+    create: bool,
+) -> std::io::Result<Option<(std::fs::File, std::fs::File)>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let root = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root)?;
+    if create {
+        let name = std::ffi::CString::new(AUTHORITY_DIR).unwrap();
+        // SAFETY: the directory descriptor and name are valid.
+        if unsafe { libc::mkdirat(root.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(e);
+            }
+        }
+    }
+    let dir = match open_at(&root, AUTHORITY_DIR, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    validate_object(&dir, &root, true)?;
+    Ok(Some((root, dir)))
+}
+
+#[cfg(unix)]
+pub(super) fn open_object(
+    dir: &std::fs::File,
+    root: &std::fs::File,
+    name: &str,
+    flags: libc::c_int,
+) -> std::io::Result<Option<std::fs::File>> {
+    match open_at(dir, name, flags, 0o600) {
+        Ok(file) => {
+            validate_object(&file, root, false)?;
+            Ok(Some(file))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
 use crate::domain::models::persist_fence::{Base, SequenceIssuer, Stamp};
 
 /// Directory (inside the sessions root) holding every authority file.
@@ -223,12 +343,17 @@ pub(crate) fn next_record(
     admit: &Admit,
     stamp: Option<&Stamp>,
     seq: u64,
-) -> Record {
+) -> Result<Record, StorageError> {
+    if !admit.new_epoch && record.is_some_and(|r| r.version >= u64::MAX - 1) {
+        return Err(StorageError::Indeterminate(
+            "authority version exhausted".into(),
+        ));
+    }
     let writer = stamp.map(|s| WriterOp {
         lineage: s.lineage.to_string(),
         op: s.op,
     });
-    match record {
+    Ok(match record {
         // An id-only checkpoint names no writer and leaves the transcript's rows alone: the
         // version advances, and the last stamped writer's run continues through it. Any other
         // lineage is refused by the base it no longer matches.
@@ -266,16 +391,23 @@ pub(crate) fn next_record(
             prepared: None,
             pending: Vec::new(),
         },
-    }
+    })
 }
 
 /// The tombstone that replaces a live record on delete.
-pub(crate) fn tombstone_record(record: Option<&Record>) -> Record {
+pub(crate) fn tombstone_record(record: Option<&Record>) -> Result<Record, StorageError> {
     let (epoch, version, accepted_seq) = match record {
-        Some(r) => (r.epoch.clone(), r.version + 1, r.accepted_seq),
+        Some(r) => (
+            r.epoch.clone(),
+            r.version
+                .checked_add(1)
+                .filter(|v| *v < u64::MAX)
+                .ok_or_else(|| StorageError::Indeterminate("authority version exhausted".into()))?,
+            r.accepted_seq,
+        ),
         None => (nanoid::nanoid!(), 1, None),
     };
-    Record {
+    Ok(Record {
         epoch,
         version,
         tombstone: true,
@@ -284,7 +416,7 @@ pub(crate) fn tombstone_record(record: Option<&Record>) -> Record {
         run_start: version - 1,
         prepared: None,
         pending: Vec::new(),
-    }
+    })
 }
 
 // ── sequence cell ────────────────────────────────────────────────────────────
@@ -306,25 +438,42 @@ unsafe impl Sync for SeqCell {}
 
 #[cfg(unix)]
 impl SeqCell {
-    fn open(path: &Path, create: bool) -> std::io::Result<Option<Self>> {
-        use std::os::unix::fs::OpenOptionsExt;
-        use std::os::unix::io::AsRawFd;
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(create)
-            .mode(0o600)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
+    fn open(
+        dir: &std::fs::File,
+        root: &std::fs::File,
+        name: &str,
+        create: bool,
+    ) -> std::io::Result<Option<Self>> {
+        let (file, fresh) = if create {
+            match open_at(
+                dir,
+                name,
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+                0o600,
+            ) {
+                Ok(file) => (file, true),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (
+                    open_object(dir, root, name, libc::O_RDWR)?
+                        .ok_or_else(|| invalid("sequence disappeared"))?,
+                    false,
+                ),
+                Err(e) => return Err(e),
+            }
+        } else {
+            match open_object(dir, root, name, libc::O_RDWR)? {
+                Some(file) => (file, false),
+                None => return Ok(None),
+            }
         };
+        validate_object(&file, root, false)?;
         let fd = file.as_raw_fd();
-        // SAFETY: `fd` is valid for the call; growing a file to eight bytes is idempotent
-        // and race-free between processes (a concurrent grow to the same size is a no-op).
-        if file.metadata()?.len() < 8 && unsafe { libc::ftruncate(fd, 8) } != 0 {
-            return Err(std::io::Error::last_os_error());
+        if fresh {
+            // SAFETY: fd is a newly created file held exclusively by this authority.
+            if unsafe { libc::ftruncate(fd, 8) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        } else if file.metadata()?.len() != 8 {
+            return Err(invalid("invalid sequence cell length"));
         }
         // SAFETY: maps eight bytes of a file we just sized to eight bytes; the mapping
         // outlives the descriptor (MAP_SHARED keeps the file referenced).
@@ -344,11 +493,22 @@ impl SeqCell {
         Ok(Some(Self { ptr: ptr.cast() }))
     }
 
-    fn next(&self) -> u64 {
-        // SAFETY: `ptr` is an eight-byte, eight-aligned (page-aligned) shared mapping.
+    fn next(&self) -> Option<u64> {
+        // SAFETY: `ptr` is an eight-byte, eight-aligned shared mapping.
         unsafe { std::sync::atomic::AtomicU64::from_ptr(self.ptr) }
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1
+            .fetch_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |n| n.checked_add(1).filter(|v| *v < u64::MAX),
+            )
+            .ok()
+            .and_then(|n| n.checked_add(1))
+    }
+
+    fn current(&self) -> u64 {
+        // SAFETY: ptr is an aligned shared atomic word.
+        unsafe { std::sync::atomic::AtomicU64::from_ptr(self.ptr) }
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -370,8 +530,19 @@ impl SeqCell {
         }))
     }
 
-    fn next(&self) -> u64 {
-        self.local.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+    fn next(&self) -> Option<u64> {
+        self.local
+            .fetch_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |n| n.checked_add(1).filter(|v| *v < u64::MAX),
+            )
+            .ok()
+            .and_then(|n| n.checked_add(1))
+    }
+
+    fn current(&self) -> u64 {
+        self.local.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -383,7 +554,7 @@ pub(crate) struct Issuer {
 
 impl SequenceIssuer for Issuer {
     fn issue(&self) -> Option<u64> {
-        Some(self.cell.next())
+        self.cell.next()
     }
 }
 
@@ -393,7 +564,6 @@ type Key = (PathBuf, String);
 type Registry<T> = LazyLock<Mutex<HashMap<Key, Weak<T>>>>;
 
 static MUTEXES: Registry<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
-static CELLS: Registry<SeqCell> = LazyLock::new(Default::default);
 
 fn shared<T>(
     registry: &Registry<T>,
@@ -423,20 +593,17 @@ enum Lock {
 }
 
 #[cfg(unix)]
-fn flock(path: &Path, create: bool, wait: bool) -> std::io::Result<Lock> {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::AsRawFd;
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(create)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => return Ok(Lock::Missing),
-        Err(e) => return Err(e),
+fn flock(
+    dir: &std::fs::File,
+    root: &std::fs::File,
+    name: &str,
+    create: bool,
+    wait: bool,
+) -> std::io::Result<Lock> {
+    let flags = libc::O_RDWR | if create { libc::O_CREAT } else { 0 };
+    let file = match open_object(dir, root, name, flags)? {
+        Some(file) => file,
+        None => return Ok(Lock::Missing),
     };
     let op = if wait {
         libc::LOCK_EX
@@ -484,6 +651,10 @@ pub(crate) struct Held {
     id: String,
     record: Option<Record>,
     cell: Option<Arc<SeqCell>>,
+    #[cfg(unix)]
+    root_fd: std::fs::File,
+    #[cfg(unix)]
+    dir_fd: std::fs::File,
     _task: tokio::sync::OwnedMutexGuard<()>,
     _flock: Option<LockFile>,
 }
@@ -498,7 +669,7 @@ async fn key_for(sessions_dir: &Path, id: &str, create: bool) -> Result<Option<K
         .map_err(|_| StorageError::InvalidId(id.chars().take(64).collect()))?
         .to_string();
     if create {
-        tokio::fs::create_dir_all(sessions_dir.join(AUTHORITY_DIR))
+        tokio::fs::create_dir_all(sessions_dir)
             .await
             .map_err(|e| io_err("create authority dir", e))?;
     }
@@ -534,11 +705,49 @@ async fn open(sessions_dir: &Path, id: &str, how: Open) -> Result<Opened, Storag
     } else {
         mutex.lock_owned().await
     };
-    let lock_path = key.0.join(AUTHORITY_DIR).join(format!("{}.lock", key.1));
-    let locked = tokio::task::spawn_blocking(move || flock(&lock_path, create, wait))
+    #[cfg(unix)]
+    let (root_fd, dir_fd) =
+        match authority_dir(&key.0, create).map_err(|e| io_err("open authority directory", e))? {
+            Some(pair) => pair,
+            None => return Ok(Opened::Absent),
+        };
+    #[cfg(unix)]
+    let locked = {
+        let root = root_fd
+            .try_clone()
+            .map_err(|e| io_err("clone sessions root", e))?;
+        let dir = dir_fd
+            .try_clone()
+            .map_err(|e| io_err("clone authority directory", e))?;
+        let id = key.1.clone();
+        tokio::task::spawn_blocking(move || {
+            let lock = flock(&dir, &root, &format!("{id}.lock"), false, wait)?;
+            if !matches!(lock, Lock::Missing) {
+                return Ok(lock);
+            }
+            for suffix in ["auth.json", "seq"] {
+                if open_object(&dir, &root, &format!("{id}.{suffix}"), libc::O_RDONLY)?.is_some() {
+                    return Err(invalid("authority lock missing for existing state"));
+                }
+            }
+            if create {
+                flock(&dir, &root, &format!("{id}.lock"), true, wait)
+            } else {
+                Ok(Lock::Missing)
+            }
+        })
         .await
         .map_err(|e| io_err("authority lock task", e))?
-        .map_err(|e| io_err("lock session authority", e))?;
+        .map_err(|e| io_err("lock session authority", e))?
+    };
+    #[cfg(not(unix))]
+    let locked = {
+        let lock_path = key.0.join(AUTHORITY_DIR).join(format!("{}.lock", key.1));
+        tokio::task::spawn_blocking(move || flock(&lock_path, create, wait))
+            .await
+            .map_err(|e| io_err("authority lock task", e))?
+            .map_err(|e| io_err("lock session authority", e))?
+    };
     let locked = match locked {
         Lock::Held(locked) => locked,
         Lock::Missing => return Ok(Opened::Absent),
@@ -549,10 +758,54 @@ async fn open(sessions_dir: &Path, id: &str, how: Open) -> Result<Opened, Storag
         id: key.1,
         record: None,
         cell: None,
+        #[cfg(unix)]
+        root_fd,
+        #[cfg(unix)]
+        dir_fd,
         _task: guard,
         _flock: Some(locked),
     };
     held.record = held.read_record().await?;
+    let highwater = held.cell(false)?.map(|cell| cell.current());
+    if highwater == Some(u64::MAX) {
+        return Err(StorageError::Indeterminate(
+            "authority sequence exhausted".into(),
+        ));
+    }
+    if let Some(record) = &held.record {
+        let validate = |rec: &Record| -> Result<(), StorageError> {
+            if rec.epoch.is_empty()
+                || rec.version == 0
+                || rec.version == u64::MAX
+                || rec.run_start >= rec.version
+                || (!rec.tombstone && rec.accepted_seq.is_none())
+            {
+                return Err(StorageError::Indeterminate(
+                    "invalid or exhausted authority record".into(),
+                ));
+            }
+            if let Some(accepted) = rec.accepted_seq {
+                if accepted == 0 || !highwater.is_some_and(|n| n >= accepted) {
+                    return Err(StorageError::Indeterminate(
+                        "invalid authority sequence highwater".into(),
+                    ));
+                }
+            }
+            Ok(())
+        };
+        if record.epoch.is_empty() {
+            if record.version != 0 || record.accepted_seq.is_some() || record.tombstone {
+                return Err(StorageError::Indeterminate(
+                    "invalid uncommitted authority marker".into(),
+                ));
+            }
+        } else {
+            validate(record)?;
+        }
+        if let Some(prepared) = &record.prepared {
+            validate(&prepared.next)?;
+        }
+    }
     Ok(Opened::Held(held))
 }
 
@@ -607,6 +860,7 @@ impl Held {
         self.record.as_ref()
     }
 
+    #[cfg(not(unix))]
     fn record_path(&self) -> PathBuf {
         self.root
             .join(AUTHORITY_DIR)
@@ -614,22 +868,119 @@ impl Held {
     }
 
     async fn read_record(&self) -> Result<Option<Record>, StorageError> {
-        match tokio::fs::read(self.record_path()).await {
-            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| {
-                StorageError::Indeterminate(format!(
-                    "authority record for {} is unreadable: {e}",
-                    self.id
-                ))
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(io_err("read authority record", e)),
-        }
+        #[cfg(unix)]
+        let bytes = {
+            use std::io::Read;
+            let Some(mut file) = open_object(
+                &self.dir_fd,
+                &self.root_fd,
+                &format!("{}.auth.json", self.id),
+                libc::O_RDONLY,
+            )
+            .map_err(|e| io_err("open authority record", e))?
+            else {
+                return Ok(None);
+            };
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)
+                .map_err(|e| io_err("read authority record", e))?;
+            bytes
+        };
+        #[cfg(not(unix))]
+        let bytes = match tokio::fs::read(self.record_path()).await {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_err("read authority record", e)),
+        };
+        serde_json::from_slice(&bytes).map(Some).map_err(|e| {
+            StorageError::Indeterminate(format!(
+                "authority record for {} is unreadable: {e}",
+                self.id
+            ))
+        })
     }
 
     /// Replace the record (atomic rename) and remember it.
     pub(crate) async fn write_record(&mut self, record: Record) -> Result<(), StorageError> {
         let bytes = serde_json::to_vec(&record)
             .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            let dir = self
+                .dir_fd
+                .try_clone()
+                .map_err(|e| io_err("clone authority directory", e))?;
+            let root_fd = self
+                .root_fd
+                .try_clone()
+                .map_err(|e| io_err("clone sessions root", e))?;
+            let root = self.root.clone();
+            let target = format!("{}.auth.json", self.id);
+            let expected = self.record.is_some();
+            tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                use std::io::Write;
+                use std::sync::atomic::Ordering;
+                let _guard = super::scratch::hold_creator(&root)?;
+                let existing = open_object(&dir, &root_fd, &target, libc::O_RDONLY)?;
+                if existing.is_some() != expected {
+                    return Err(invalid("authority record changed unexpectedly"));
+                }
+                for _ in 0..1024 {
+                    let tmp = format!(
+                        ".rustain-{}-{}.tmp",
+                        std::process::id(),
+                        super::TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+                    );
+                    let mut file = match open_at(
+                        &dir,
+                        &tmp,
+                        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+                        0o600,
+                    ) {
+                        Ok(file) => file,
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => return Err(e),
+                    };
+                    let tmp_name = std::ffi::CString::new(tmp).unwrap();
+                    let target_name = std::ffi::CString::new(target.as_str()).unwrap();
+                    let result = validate_object(&file, &root_fd, false)
+                        .and_then(|()| file.write_all(&bytes))
+                        .and_then(|()| {
+                            #[cfg(test)]
+                            super::scratch::hook::fire(
+                                &root,
+                                &root.join(AUTHORITY_DIR).join(tmp_name.to_str().unwrap()),
+                            );
+                            // SAFETY: both names and the held directory descriptor are valid.
+                            if unsafe {
+                                libc::renameat(
+                                    dir.as_raw_fd(),
+                                    tmp_name.as_ptr(),
+                                    dir.as_raw_fd(),
+                                    target_name.as_ptr(),
+                                )
+                            } == 0
+                            {
+                                Ok(())
+                            } else {
+                                Err(std::io::Error::last_os_error())
+                            }
+                        });
+                    if result.is_err() {
+                        // SAFETY: removes only the scratch name created above.
+                        unsafe {
+                            libc::unlinkat(dir.as_raw_fd(), tmp_name.as_ptr(), 0);
+                        }
+                    }
+                    return result;
+                }
+                Err(std::io::Error::other("no free temporary file name"))
+            })
+            .await
+            .map_err(|e| io_err("authority write task", e))?
+            .map_err(|e| io_err("write authority record", e))?;
+        }
+        #[cfg(not(unix))]
         super::FileSystemStorage::atomic_write(&self.root, self.record_path(), bytes)
             .await
             .map_err(|(_, e)| io_err("write authority record", e))?;
@@ -641,27 +992,24 @@ impl Held {
         if let Some(cell) = &self.cell {
             return Ok(Some(cell.clone()));
         }
-        let key = (self.root.clone(), self.id.clone());
-        let path = self
-            .root
-            .join(AUTHORITY_DIR)
-            .join(format!("{}.seq", self.id));
-        let found = {
-            let map = CELLS.lock();
-            map.get(&key).and_then(Weak::upgrade)
-        };
-        let cell = match found {
-            Some(cell) => Some(cell),
-            None => {
-                match SeqCell::open(&path, create).map_err(|e| io_err("open sequence cell", e))? {
-                    Some(opened) => Some(
-                        shared(&CELLS, &key, || Ok(opened))
-                            .map_err(|e| io_err("sequence registry", e))?,
-                    ),
-                    None => None,
-                }
-            }
-        };
+        #[cfg(unix)]
+        let opened = SeqCell::open(
+            &self.dir_fd,
+            &self.root_fd,
+            &format!("{}.seq", self.id),
+            create,
+        );
+        #[cfg(not(unix))]
+        let opened = SeqCell::open(
+            &self
+                .root
+                .join(AUTHORITY_DIR)
+                .join(format!("{}.seq", self.id)),
+            create,
+        );
+        let cell = opened
+            .map_err(|e| io_err("open sequence cell", e))?
+            .map(Arc::new);
         self.cell.clone_from(&cell);
         Ok(cell)
     }
@@ -669,7 +1017,7 @@ impl Held {
     /// A sequence for an unarmed capture, issued under the lock at admission.
     pub(crate) fn issue_seq(&mut self) -> Result<u64, StorageError> {
         self.cell(true)?
-            .map(|cell| cell.next())
+            .and_then(|cell| cell.next())
             .ok_or_else(|| StorageError::Other("sequence cell unavailable".into()))
     }
 
@@ -835,7 +1183,7 @@ mod tests {
 
     #[test]
     fn a_deleted_session_refuses_everything_but_explicit_creation() {
-        let tomb = tombstone_record(None);
+        let tomb = tombstone_record(None).unwrap();
         let absent = stamp(&PersistTag::loaded(Base::Absent));
         let old = stamp(&PersistTag::loaded(tomb.base()));
         assert!(matches!(
@@ -972,9 +1320,10 @@ mod tests {
         let mut held = acquire(&root, "s1").await.unwrap();
         let first = held.issue_seq().unwrap();
         // A second, independent mapping of the same file (as a second process has).
-        let path = held.root().join(AUTHORITY_DIR).join("s1.seq");
-        let other = SeqCell::open(&path, false).unwrap().unwrap();
-        let second = other.next();
+        let other = SeqCell::open(&held.dir_fd, &held.root_fd, "s1.seq", false)
+            .unwrap()
+            .unwrap();
+        let second = other.next().unwrap();
         let third = held.issue_seq().unwrap();
         assert!(first < second && second < third, "{first} {second} {third}");
     }
@@ -993,6 +1342,7 @@ mod tests {
             held.write_record(Record {
                 epoch: "e".into(),
                 version: 1,
+                tombstone: true,
                 ..Default::default()
             })
             .await?;

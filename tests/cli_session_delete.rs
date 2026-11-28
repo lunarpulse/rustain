@@ -26,6 +26,49 @@ fn rustain_cmd() -> Command {
     Command::cargo_bin("rustain").unwrap()
 }
 
+fn session_cmd(workspace: &Path, home: &Path) -> Command {
+    let mut cmd = rustain_cmd();
+    cmd.env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("RUSTAIN_CONFIG_DIR", home.join("config"))
+        .env("RUSTAIN_DATA_DIR", home.join("data"))
+        .current_dir(workspace)
+        .arg("session");
+    cmd
+}
+
+fn activate_store(workspace: &Path, home: &Path) -> std::path::PathBuf {
+    let output = session_cmd(workspace, home)
+        .args(["upgrade-store", "--ack-offline"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    stdout
+        .trim()
+        .strip_prefix("Session store active at ")
+        .unwrap()
+        .into()
+}
+
+fn assert_deleted(sessions_dir: &Path, id: &str) {
+    for entry in [
+        id.to_owned(),
+        format!("{id}.meta.json"),
+        format!("{id}.session.json"),
+    ] {
+        assert!(
+            !sessions_dir.join(&entry).exists(),
+            "active {entry} survived deletion"
+        );
+    }
+}
+
 struct EmptyWorkspaceReader;
 
 #[async_trait]
@@ -37,10 +80,14 @@ impl WorkspaceRegistryReaderPort for EmptyWorkspaceReader {
     }
 }
 
-fn storage_for_path(path: &Path) -> Arc<dyn StoragePort> {
-    Arc::new(FileSystemStorage::with_workspace_root(
-        path.join(".claude").join("sessions"),
-        path.to_path_buf(),
+fn storage_for_path(path: &Path) -> anyhow::Result<(Arc<dyn StoragePort>, std::path::PathBuf)> {
+    let sessions = path.join(".claude").join("sessions");
+    Ok((
+        Arc::new(FileSystemStorage::with_workspace_root(
+            sessions.clone(),
+            path.to_path_buf(),
+        )),
+        sessions,
     ))
 }
 
@@ -203,6 +250,7 @@ async fn p0_1_deleted_id_matches_confirmed_id() {
         false,
         dir.path(),
         storage_for_path,
+        |_, _| Ok(()),
         &no_daemon(),
         &EmptyWorkspaceReader,
         true,
@@ -216,7 +264,7 @@ async fn p0_1_deleted_id_matches_confirmed_id() {
     assert!(stdout.contains("sess-abc"));
     assert!(stdout.contains("Alpha"));
 
-    let storage = storage_for_path(dir.path());
+    let storage = storage_for_path(dir.path()).unwrap().0;
     let summaries = storage.list_conversations_read_only().await.unwrap();
     assert!(summaries.is_empty());
 }
@@ -246,6 +294,7 @@ async fn p0_2_exact_id_wins_over_prefix() {
         false,
         dir.path(),
         storage_for_path,
+        |_, _| Ok(()),
         &no_daemon(),
         &EmptyWorkspaceReader,
         true,
@@ -255,7 +304,7 @@ async fn p0_2_exact_id_wins_over_prefix() {
     .await;
     assert!(result.is_ok());
 
-    let storage = storage_for_path(dir.path());
+    let storage = storage_for_path(dir.path()).unwrap().0;
     let summaries = storage.list_conversations_read_only().await.unwrap();
     assert_eq!(summaries.len(), 1);
     assert_eq!(summaries[0].id, "abcdef");
@@ -282,6 +331,7 @@ async fn p0_2_ambiguous_prefix_refuses() {
         false,
         dir.path(),
         storage_for_path,
+        |_, _| Ok(()),
         &no_daemon(),
         &EmptyWorkspaceReader,
         false,
@@ -291,7 +341,7 @@ async fn p0_2_ambiguous_prefix_refuses() {
     .await;
     assert!(result.is_err());
 
-    let storage = storage_for_path(dir.path());
+    let storage = storage_for_path(dir.path()).unwrap().0;
     let summaries = storage.list_conversations_read_only().await.unwrap();
     assert_eq!(summaries.len(), 2);
 }
@@ -315,6 +365,7 @@ async fn p0_2_not_found_refuses() {
         false,
         dir.path(),
         storage_for_path,
+        |_, _| Ok(()),
         &no_daemon(),
         &EmptyWorkspaceReader,
         false,
@@ -350,6 +401,7 @@ async fn p0_2_empty_session_deletes_by_full_id() {
         false,
         dir.path(),
         storage_for_path,
+        |_, _| Ok(()),
         &no_daemon(),
         &EmptyWorkspaceReader,
         true,
@@ -359,7 +411,7 @@ async fn p0_2_empty_session_deletes_by_full_id() {
     .await;
     assert!(result.is_ok());
 
-    let storage = storage_for_path(dir.path());
+    let storage = storage_for_path(dir.path()).unwrap().0;
     let summaries = storage.list_conversations_read_only().await.unwrap();
     assert!(summaries.is_empty());
 }
@@ -389,6 +441,7 @@ async fn p0_3_held_target_refused_even_with_force() {
         false,
         dir.path(),
         storage_for_path,
+        |_, _| Ok(()),
         &holder,
         &EmptyWorkspaceReader,
         false,
@@ -398,7 +451,7 @@ async fn p0_3_held_target_refused_even_with_force() {
     .await;
     assert!(result.is_err());
 
-    let storage = storage_for_path(dir.path());
+    let storage = storage_for_path(dir.path()).unwrap().0;
     let summaries = storage.list_conversations_read_only().await.unwrap();
     assert_eq!(summaries.len(), 1);
 
@@ -439,6 +492,7 @@ async fn p0_3_held_other_target_succeeds() {
         false,
         dir.path(),
         storage_for_path,
+        |_, _| Ok(()),
         &holder,
         &EmptyWorkspaceReader,
         false,
@@ -448,7 +502,7 @@ async fn p0_3_held_other_target_succeeds() {
     .await;
     assert!(result.is_ok());
 
-    let storage = storage_for_path(dir.path());
+    let storage = storage_for_path(dir.path()).unwrap().0;
     let summaries = storage.list_conversations_read_only().await.unwrap();
     assert_eq!(summaries.len(), 1);
     assert_eq!(summaries[0].id, "other-id");
@@ -480,6 +534,7 @@ async fn p0_3b_unknown_fail_closed_force_deletes() {
         false,
         dir.path(),
         storage_for_path,
+        |_, _| Ok(()),
         &unknown(),
         &EmptyWorkspaceReader,
         false,
@@ -502,6 +557,7 @@ async fn p0_3b_unknown_fail_closed_force_deletes() {
         false,
         dir.path(),
         storage_for_path,
+        |_, _| Ok(()),
         &unknown(),
         &EmptyWorkspaceReader,
         false,
@@ -511,7 +567,7 @@ async fn p0_3b_unknown_fail_closed_force_deletes() {
     .await;
     assert!(result.is_ok());
 
-    let storage = storage_for_path(dir.path());
+    let storage = storage_for_path(dir.path()).unwrap().0;
     let summaries = storage.list_conversations_read_only().await.unwrap();
     assert!(summaries.is_empty());
 }
@@ -547,6 +603,7 @@ async fn p0_4_delete_does_not_construct_provider() {
         false,
         dir.path(),
         storage_for_path,
+        |_, _| Ok(()),
         &no_daemon(),
         &EmptyWorkspaceReader,
         false,
@@ -590,6 +647,7 @@ async fn p0_5_others_untouched() {
         false,
         dir.path(),
         storage_for_path,
+        |_, _| Ok(()),
         &no_daemon(),
         &EmptyWorkspaceReader,
         false,
@@ -664,6 +722,7 @@ async fn p0_6_count_drift_guard_rejects_wrong_count() {
         false,
         dir.path(),
         storage_for_path,
+        |_, _| Ok(()),
         &no_daemon(),
         &EmptyWorkspaceReader,
         true,
@@ -673,7 +732,7 @@ async fn p0_6_count_drift_guard_rejects_wrong_count() {
     .await;
     assert!(result.is_ok(), "wrong count should cancel, not error");
 
-    let storage = storage_for_path(dir.path());
+    let storage = storage_for_path(dir.path()).unwrap().0;
     let summaries = storage.list_conversations_read_only().await.unwrap();
     assert_eq!(summaries.len(), 4, "nothing should have been deleted");
 }
@@ -702,6 +761,7 @@ async fn p0_7_json_shape() {
         true,
         dir.path(),
         storage_for_path,
+        |_, _| Ok(()),
         &no_daemon(),
         &EmptyWorkspaceReader,
         false,
@@ -753,6 +813,7 @@ async fn p0_9_dry_run_deletes_nothing() {
         false,
         dir.path(),
         storage_for_path,
+        |_, _| Ok(()),
         &no_daemon(),
         &EmptyWorkspaceReader,
         false,
@@ -777,51 +838,56 @@ async fn p0_9_dry_run_deletes_nothing() {
 #[serial(session_cli)]
 async fn e2e_delete_single_with_force() {
     let dir = tempfile::tempdir().unwrap();
-    let sessions_dir = dir.path().join(".claude").join("sessions");
-    tokio::fs::create_dir_all(&sessions_dir).await.unwrap();
+    let home = tempfile::tempdir_in(env!("HOME")).unwrap();
+    let sessions_dir = activate_store(dir.path(), home.path());
     write_dir_session(&sessions_dir, "cli-id", &meta("cli-id", "CLI", 300, 1)).await;
 
-    let mut cmd = rustain_cmd();
-    cmd.current_dir(dir.path())
-        .arg("session")
-        .arg("delete")
-        .arg("cli-id")
-        .arg("--force");
+    let mut cmd = session_cmd(dir.path(), home.path());
+    cmd.arg("delete").arg("cli-id").arg("--force");
     cmd.assert().success();
 
-    let storage = storage_for_path(dir.path());
-    let summaries = storage.list_conversations_read_only().await.unwrap();
-    assert!(summaries.is_empty());
+    let storage = FileSystemStorage::new(sessions_dir.clone());
+    assert!(
+        storage
+            .list_conversations_read_only()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_deleted(&sessions_dir, "cli-id");
 }
 
 #[tokio::test]
 #[serial(session_cli)]
 async fn e2e_delete_all_with_force() {
     let dir = tempfile::tempdir().unwrap();
-    let sessions_dir = dir.path().join(".claude").join("sessions");
-    tokio::fs::create_dir_all(&sessions_dir).await.unwrap();
+    let home = tempfile::tempdir_in(env!("HOME")).unwrap();
+    let sessions_dir = activate_store(dir.path(), home.path());
     write_dir_session(&sessions_dir, "a", &meta("a", "A", 100, 1)).await;
     write_dir_session(&sessions_dir, "b", &meta("b", "B", 200, 1)).await;
 
-    let mut cmd = rustain_cmd();
-    cmd.current_dir(dir.path())
-        .arg("session")
-        .arg("delete")
-        .arg("--all")
-        .arg("--force");
+    let mut cmd = session_cmd(dir.path(), home.path());
+    cmd.arg("delete").arg("--all").arg("--force");
     cmd.assert().success();
 
-    let storage = storage_for_path(dir.path());
-    let summaries = storage.list_conversations_read_only().await.unwrap();
-    assert!(summaries.is_empty());
+    let storage = FileSystemStorage::new(sessions_dir.clone());
+    assert!(
+        storage
+            .list_conversations_read_only()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_deleted(&sessions_dir, "a");
+    assert_deleted(&sessions_dir, "b");
 }
 
 #[tokio::test]
 #[serial(session_cli)]
 async fn e2e_delete_json_output() {
     let dir = tempfile::tempdir().unwrap();
-    let sessions_dir = dir.path().join(".claude").join("sessions");
-    tokio::fs::create_dir_all(&sessions_dir).await.unwrap();
+    let home = tempfile::tempdir_in(env!("HOME")).unwrap();
+    let sessions_dir = activate_store(dir.path(), home.path());
     write_dir_session(
         &sessions_dir,
         "json-cli",
@@ -829,9 +895,7 @@ async fn e2e_delete_json_output() {
     )
     .await;
 
-    let output = rustain_cmd()
-        .current_dir(dir.path())
-        .arg("session")
+    let output = session_cmd(dir.path(), home.path())
         .arg("delete")
         .arg("json-cli")
         .arg("--force")
@@ -843,6 +907,7 @@ async fn e2e_delete_json_output() {
     let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(parsed["schema_version"].as_str().unwrap(), "1.0");
     assert_eq!(parsed["deleted"].as_array().unwrap().len(), 1);
+    assert_deleted(&sessions_dir, "json-cli");
 }
 
 // ---------------------------------------------------------------------------
@@ -913,6 +978,7 @@ async fn p0_5b_symlink_escape_refused_victim_survives() {
         false,
         dir.path(),
         storage_for_path,
+        |_, _| Ok(()),
         &no_daemon(),
         &EmptyWorkspaceReader,
         false,
@@ -989,6 +1055,7 @@ async fn p0_6b_cross_workspace_same_id_isolation() {
         false,
         ws_a.path(),
         storage_for_path,
+        |_, _| Ok(()),
         &no_daemon(),
         &reader,
         false,
@@ -999,7 +1066,7 @@ async fn p0_6b_cross_workspace_same_id_isolation() {
     assert!(result.is_ok(), "delete in workspace A must succeed");
 
     // Workspace A: session gone.
-    let storage_a = storage_for_path(ws_a.path());
+    let storage_a = storage_for_path(ws_a.path()).unwrap().0;
     let summaries_a = storage_a.list_conversations_read_only().await.unwrap();
     assert!(
         summaries_a.is_empty(),
@@ -1049,6 +1116,7 @@ async fn p0_7b_json_refused_in_use_holder_shape() {
         true, // json
         dir.path(),
         storage_for_path,
+        |_, _| Ok(()),
         &holder,
         &EmptyWorkspaceReader,
         false,
@@ -1103,6 +1171,7 @@ async fn p0_6c_count_drift_correct_count_deletes_all() {
         false,
         dir.path(),
         storage_for_path,
+        |_, _| Ok(()),
         &no_daemon(),
         &EmptyWorkspaceReader,
         true, // is_tty
@@ -1112,7 +1181,7 @@ async fn p0_6c_count_drift_correct_count_deletes_all() {
     .await;
     assert!(result.is_ok(), "correct count must succeed");
 
-    let storage = storage_for_path(dir.path());
+    let storage = storage_for_path(dir.path()).unwrap().0;
     let summaries = storage.list_conversations_read_only().await.unwrap();
     assert!(summaries.is_empty(), "all sessions must be deleted");
 }
@@ -1153,6 +1222,7 @@ async fn d24b_confirmed_single_delete_sweeps_the_selected_root_only() {
         false,
         ws_a.path(),
         storage_for_path,
+        |_, _| Ok(()),
         &no_daemon(),
         &EmptyWorkspaceReader,
         false,
@@ -1165,6 +1235,8 @@ async fn d24b_confirmed_single_delete_sweeps_the_selected_root_only() {
     assert!(!orphan_a.exists(), "the selected root was swept");
     assert!(orphan_b.exists(), "an unselected root is untouched");
     let left = storage_for_path(ws_a.path())
+        .unwrap()
+        .0
         .list_conversations_read_only()
         .await
         .unwrap();
@@ -1194,6 +1266,7 @@ async fn d24b_preview_and_refusal_leave_the_whole_tree_alone() {
         false,
         ws.path(),
         storage_for_path,
+        |_, _| Ok(()),
         &no_daemon(),
         &EmptyWorkspaceReader,
         false,
@@ -1216,6 +1289,7 @@ async fn d24b_preview_and_refusal_leave_the_whole_tree_alone() {
         false,
         ws.path(),
         storage_for_path,
+        |_, _| Ok(()),
         &no_daemon(),
         &EmptyWorkspaceReader,
         false,
@@ -1228,6 +1302,8 @@ async fn d24b_preview_and_refusal_leave_the_whole_tree_alone() {
 
     // `session list` is read-only too.
     let _ = storage_for_path(ws.path())
+        .unwrap()
+        .0
         .list_conversations_read_only()
         .await
         .unwrap();
@@ -1276,6 +1352,7 @@ async fn d24b_all_workspaces_sweeps_each_selected_root_and_no_other() {
         false,
         ws_a.path(),
         storage_for_path,
+        |_, _| Ok(()),
         &no_daemon(),
         &reader,
         false,
@@ -1300,6 +1377,7 @@ async fn d24b_all_workspaces_sweeps_each_selected_root_and_no_other() {
         false,
         ws_a.path(),
         storage_for_path,
+        |_, _| Ok(()),
         &no_daemon(),
         &reader,
         false,
@@ -1311,4 +1389,90 @@ async fn d24b_all_workspaces_sweeps_each_selected_root_and_no_other() {
     assert!(!orphans[0].exists(), "selected root A swept");
     assert!(!orphans[1].exists(), "selected root B swept");
     assert!(orphans[2].exists(), "an unselected root is untouched");
+}
+
+#[tokio::test]
+async fn delete_reuses_the_resolved_storage_for_single_and_bulk() {
+    for bulk in [false, true] {
+        let workspace = tempfile::tempdir().unwrap();
+        let sessions = workspace.path().join(".claude").join("sessions");
+        tokio::fs::create_dir_all(&sessions).await.unwrap();
+        write_dir_session(&sessions, "first", &meta("first", "First", 300, 1)).await;
+        write_dir_session(&sessions, "second", &meta("second", "Second", 200, 1)).await;
+
+        let calls = AtomicUsize::new(0);
+        let storage_for = |path: &Path| {
+            if calls.fetch_add(1, Ordering::SeqCst) != 0 {
+                anyhow::bail!("workspace storage was resolved more than once");
+            }
+            storage_for_path(path)
+        };
+        run_session_delete(
+            (!bulk).then(|| "first".to_string()),
+            bulk,
+            false,
+            None,
+            true,
+            false,
+            false,
+            workspace.path(),
+            storage_for,
+            |_, _| Ok(()),
+            &no_daemon(),
+            &EmptyWorkspaceReader,
+            false,
+            &mut Cursor::new(""),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!sessions.join("first").exists());
+        assert_eq!(sessions.join("second").exists(), !bulk);
+    }
+}
+
+#[tokio::test]
+async fn delete_verifies_write_only_after_confirmation_and_before_mutation() {
+    for bulk in [false, true] {
+        for (dry_run, answer, expected_calls) in
+            [(true, "", 0), (false, "no\n", 0), (false, "yes\n", 1)]
+        {
+            let workspace = tempfile::tempdir().unwrap();
+            let sessions = workspace.path().join(".claude").join("sessions");
+            tokio::fs::create_dir_all(&sessions).await.unwrap();
+            write_dir_session(&sessions, "first", &meta("first", "First", 300, 1)).await;
+            let orphan = plant_orphan(&sessions);
+            let calls = AtomicUsize::new(0);
+            let canonical_workspace = std::fs::canonicalize(workspace.path()).unwrap();
+            let verify_write = |target: &Path, root: &Path| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(target, canonical_workspace);
+                assert_eq!(root, sessions);
+                anyhow::bail!("write destination refused")
+            };
+            let result = run_session_delete(
+                (!bulk).then(|| "first".to_string()),
+                bulk,
+                false,
+                None,
+                false,
+                dry_run,
+                false,
+                workspace.path(),
+                storage_for_path,
+                verify_write,
+                &no_daemon(),
+                &EmptyWorkspaceReader,
+                true,
+                &mut Cursor::new(answer),
+                &mut Vec::new(),
+            )
+            .await;
+            assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+            assert_eq!(result.is_err(), expected_calls == 1);
+            assert!(sessions.join("first").exists());
+            assert!(orphan.exists());
+        }
+    }
 }

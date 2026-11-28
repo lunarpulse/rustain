@@ -1963,8 +1963,7 @@ fn artifact_app_state(
         assembler: "passthrough".into(),
         skill_exposure: "l1-metadata".into(),
         skill_cache: Arc::new(rustain::infrastructure::skill_cache::SkillCache::new_in_memory()),
-        sandbox_adapter: "noop".into(),
-        sandbox_startup_policy: rustain::domain::models::sandbox::SandboxPolicy::Permissive,
+        sandbox: rustain::domain::models::sandbox::SandboxSession::off(),
         sandbox_slot: Arc::new(ArcSwap::from_pointee(Arc::new(
             rustain::adapters::sandbox::NoOpSandbox,
         )
@@ -2066,7 +2065,7 @@ impl VerdictHarness {
             store.clone(),
             journal.clone(),
             std::sync::Arc::new(event_bus),
-            std::sync::Arc::new(rustain::adapters::merge_back::GitPatchApplier),
+            std::sync::Arc::new(rustain::adapters::merge_back::GitPatchApplier::default()),
         ));
         // 🔴 Policy OFF, deliberately and assertedly: a captured patch carries
         // non-empty provenance, so under production's `true` a non-self-originated

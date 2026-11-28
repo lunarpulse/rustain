@@ -2,10 +2,10 @@
 
 use clap::CommandFactory;
 
-/// Ratchet: EXPECTED_SESSION_SUBCOMMANDS = 2 (`list`, `delete`).
+/// Ratchet: the session family includes list, delete, and offline store upgrade.
 #[test]
-fn test_session_subcommand_count_is_two() {
-    const EXPECTED_SESSION_SUBCOMMANDS: usize = 2;
+fn test_session_subcommand_count_is_three() {
+    const EXPECTED_SESSION_SUBCOMMANDS: usize = 3;
     let cmd = rustain::adapters::cli::commands::Cli::command();
     let session_cmd = cmd
         .find_subcommand("session")
@@ -13,8 +13,27 @@ fn test_session_subcommand_count_is_two() {
     let subcommand_count = session_cmd.get_subcommands().count();
     assert_eq!(
         subcommand_count, EXPECTED_SESSION_SUBCOMMANDS,
-        "Expected {EXPECTED_SESSION_SUBCOMMANDS} session subcommand(s) (list, delete), found {subcommand_count}."
+        "Expected {EXPECTED_SESSION_SUBCOMMANDS} session subcommand(s) (list, delete, upgrade-store), found {subcommand_count}."
     );
+}
+
+#[test]
+fn test_session_upgrade_store_requires_offline_acknowledgement() {
+    use clap::Parser;
+    use rustain::adapters::cli::commands::Cli;
+
+    let cmd = Cli::command();
+    let upgrade = cmd
+        .find_subcommand("session")
+        .and_then(|session| session.find_subcommand("upgrade-store"))
+        .expect("'session upgrade-store' subcommand should exist");
+    assert!(
+        upgrade
+            .get_arguments()
+            .any(|arg| arg.get_id() == "ack_offline" && arg.is_required_set())
+    );
+    assert!(Cli::try_parse_from(["rustain", "session", "upgrade-store"]).is_err());
+    assert!(Cli::try_parse_from(["rustain", "session", "upgrade-store", "--ack-offline"]).is_ok());
 }
 
 /// Ratchet: `session list` subcommand exists and exposes local `--json` + `--all`.

@@ -149,7 +149,7 @@ mod imp {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
 
     use super::{Retain, SweepReport};
@@ -159,9 +159,24 @@ mod imp {
     /// Bounded retries when a guard file is replaced between open and lock.
     const GUARD_RETRIES: usize = 16;
 
-    /// A held scratch guard (the `flock` ends when this drops).
+    /// Owns the scratch lock, independently of transient inherited descriptors.
     pub(crate) struct Guard {
-        _file: File,
+        file: File,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            // Closing the file alone can leave the lock with a child between fork and exec.
+            // SAFETY: `self.file` owns this valid descriptor and its flock.
+            unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+
+    #[cfg(test)]
+    impl Guard {
+        pub(crate) fn duplicate_descriptor_for_test(&self) -> io::Result<File> {
+            self.file.try_clone()
+        }
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -172,28 +187,33 @@ mod imp {
         TryExclusive,
     }
 
-    fn guard_path(root: &Path, pid: u32) -> PathBuf {
-        root.join(AUTHORITY_DIR)
-            .join(format!(".scratch-{pid}.guard"))
+    fn guard_name(pid: u32) -> String {
+        format!(".scratch-{pid}.guard")
     }
 
     /// Lock the guard of `pid`'s label under `root`. `Ok(None)` only for a refused
     /// [`Hold::TryExclusive`]. The locked inode is re-checked against the name afterwards, so
     /// a guard removed and recreated meanwhile is never trusted.
     pub(super) fn hold(root: &Path, pid: u32, how: Hold) -> io::Result<Option<Guard>> {
-        let path = guard_path(root, pid);
+        let Some((root, dir)) = session_authority::authority_dir(root, true)? else {
+            return Err(io::Error::other("cannot create scratch guard directory"));
+        };
+        hold_in(&root, &dir, &guard_name(pid), how, true)
+    }
+
+    fn hold_in(
+        root: &File,
+        dir: &File,
+        name: &str,
+        how: Hold,
+        create: bool,
+    ) -> io::Result<Option<Guard>> {
+        let component = cstring(name.as_bytes())?;
+        let flags = libc::O_RDWR | if create { libc::O_CREAT } else { 0 };
         for _ in 0..GUARD_RETRIES {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&path)?;
+            let Some(file) = session_authority::open_object(dir, root, name, flags)? else {
+                return Ok(None);
+            };
             let op = match how {
                 Hold::Shared => libc::LOCK_SH,
                 Hold::TryExclusive => libc::LOCK_EX | libc::LOCK_NB,
@@ -210,10 +230,11 @@ mod imp {
                     _ => return Err(error),
                 }
             }
-            let held = file.metadata()?;
-            match std::fs::symlink_metadata(&path) {
-                Ok(named) if named.dev() == held.dev() && named.ino() == held.ino() => {
-                    return Ok(Some(Guard { _file: file }));
+            let guard = Guard { file };
+            let held = guard.file.metadata()?;
+            match stat_at(dir, &component) {
+                Ok(named) if identity(&named) == (held.dev(), held.ino()) => {
+                    return Ok(Some(guard));
                 }
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -313,7 +334,7 @@ mod imp {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    fn stat_at(dir: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
+    fn stat_at(dir: &impl AsRawFd, name: &CStr) -> io::Result<libc::stat> {
         // SAFETY: a zeroed `stat` is a valid out-parameter; `name` is NUL-terminated.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         let rc = unsafe {
@@ -342,7 +363,7 @@ mod imp {
     }
 
     /// Entry names of an open directory (without `.` and `..`).
-    fn list(dir: &OwnedFd) -> io::Result<Vec<Vec<u8>>> {
+    fn list(dir: &impl AsRawFd) -> io::Result<Vec<Vec<u8>>> {
         // SAFETY: `fdopendir` takes ownership of the duplicate, which `closedir` releases.
         let dup = unsafe { libc::dup(dir.as_raw_fd()) };
         if dup < 0 {
@@ -595,17 +616,23 @@ mod imp {
     /// locked inode against the name). This process's own label stays.
     fn reap_guards(root: &Path) {
         let own = std::process::id();
-        let Ok(entries) = std::fs::read_dir(root.join(AUTHORITY_DIR)) else {
+        let Ok(Some((root, dir))) = session_authority::authority_dir(root, false) else {
             return;
         };
-        for entry in entries.flatten() {
-            let Some(pid) = entry.file_name().to_str().and_then(guard_pid) else {
+        let Ok(entries) = list(&dir) else {
+            return;
+        };
+        for entry in entries {
+            let Ok(name) = std::str::from_utf8(&entry) else {
                 continue;
             };
+            let Some(pid) = guard_pid(name) else { continue };
             if pid != own
-                && let Ok(Some(_held)) = hold(root, pid, Hold::TryExclusive)
+                && let Ok(Some(_held)) = hold_in(&root, &dir, name, Hold::TryExclusive, false)
+                && let Ok(component) = cstring(&entry)
             {
-                let _ = std::fs::remove_file(guard_path(root, pid));
+                // SAFETY: the held directory and the checked guard label are live for the call.
+                unsafe { libc::unlinkat(dir.as_raw_fd(), component.as_ptr(), 0) };
             }
         }
     }

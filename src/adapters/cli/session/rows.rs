@@ -5,6 +5,7 @@
 //! merge logic on top without changing the single-workspace contract.
 
 use std::cmp::Reverse;
+use std::path::{Path, PathBuf};
 
 use crate::domain::models::ConversationSummary;
 
@@ -35,7 +36,7 @@ pub struct SessionRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceSessionRow {
     /// Canonical absolute workspace path.
-    pub workspace: String,
+    pub workspace: PathBuf,
     pub row: SessionRow,
 }
 
@@ -76,8 +77,8 @@ pub fn build_session_rows(summaries: Vec<ConversationSummary>) -> Vec<SessionRow
 
 /// Merge per-workspace rows into a single global listing.
 pub fn build_all_workspace_rows(
-    current_workspace: &str,
-    per_workspace: Vec<(String, Vec<ConversationSummary>)>,
+    current_workspace: &Path,
+    per_workspace: Vec<(PathBuf, Vec<ConversationSummary>)>,
 ) -> Vec<WorkspaceSessionRow> {
     let mut rows: Vec<WorkspaceSessionRow> = per_workspace
         .into_iter()
@@ -227,21 +228,21 @@ mod tests {
     #[test]
     fn p0_1_all_workspace_rows_global_total_order() {
         let rows = build_all_workspace_rows(
-            "/ws-b",
+            Path::new("/ws-b"),
             vec![
                 (
-                    "/ws-a".to_string(),
+                    "/ws-a".into(),
                     vec![
                         summary("id-2", "Two", 300, 0, 1, false),
                         summary("id-1", "One", 300, 0, 1, false),
                     ],
                 ),
                 (
-                    "/ws-b".to_string(),
+                    "/ws-b".into(),
                     vec![summary("id-3", "Three", 400, 0, 1, false)],
                 ),
                 (
-                    "/ws-c".to_string(),
+                    "/ws-c".into(),
                     vec![summary("id-4", "Four", 300, 0, 1, false)],
                 ),
             ],
@@ -249,7 +250,13 @@ mod tests {
 
         let order: Vec<_> = rows
             .iter()
-            .map(|row| (row.workspace.as_str(), row.row.id.as_str(), row.row.index))
+            .map(|row| {
+                (
+                    row.workspace.to_str().unwrap(),
+                    row.row.id.as_str(),
+                    row.row.index,
+                )
+            })
             .collect();
         assert_eq!(
             order,
@@ -265,17 +272,17 @@ mod tests {
     #[test]
     fn p0_2_all_workspace_excludes_per_workspace_empties() {
         let rows = build_all_workspace_rows(
-            "/ws-a",
+            Path::new("/ws-a"),
             vec![
                 (
-                    "/ws-a".to_string(),
+                    "/ws-a".into(),
                     vec![
                         summary("keep-a", "Keep A", 200, 0, 2, false),
                         summary("drop-a", "Drop A", 100, 0, 0, false),
                     ],
                 ),
                 (
-                    "/ws-b".to_string(),
+                    "/ws-b".into(),
                     vec![
                         summary("drop-b", "Drop B", 300, 0, 0, false),
                         summary("keep-b", "Keep B", 150, 0, 1, false),
@@ -293,30 +300,24 @@ mod tests {
     #[test]
     fn p0_3_single_current_workspace_marker_under_all() {
         let rows = build_all_workspace_rows(
-            "/ws-b",
+            Path::new("/ws-b"),
             vec![
+                ("/ws-a".into(), vec![summary("a1", "A1", 300, 0, 1, false)]),
                 (
-                    "/ws-a".to_string(),
-                    vec![summary("a1", "A1", 300, 0, 1, false)],
-                ),
-                (
-                    "/ws-b".to_string(),
+                    "/ws-b".into(),
                     vec![
                         summary("b1", "B1", 200, 0, 1, false),
                         summary("b2", "B2", 100, 0, 1, false),
                     ],
                 ),
-                (
-                    "/ws-c".to_string(),
-                    vec![summary("c1", "C1", 400, 0, 1, false)],
-                ),
+                ("/ws-c".into(), vec![summary("c1", "C1", 400, 0, 1, false)]),
             ],
         );
 
         let marked: Vec<_> = rows
             .iter()
             .filter(|row| row.row.is_default_resume)
-            .map(|row| (row.workspace.as_str(), row.row.id.as_str()))
+            .map(|row| (row.workspace.to_str().unwrap(), row.row.id.as_str()))
             .collect();
         assert_eq!(marked, vec![("/ws-b", "b1")]);
     }
@@ -324,16 +325,10 @@ mod tests {
     #[test]
     fn p0_3_zero_markers_when_current_workspace_not_listed() {
         let rows = build_all_workspace_rows(
-            "/ws-missing",
+            Path::new("/ws-missing"),
             vec![
-                (
-                    "/ws-a".to_string(),
-                    vec![summary("a1", "A1", 200, 0, 1, false)],
-                ),
-                (
-                    "/ws-b".to_string(),
-                    vec![summary("b1", "B1", 100, 0, 1, false)],
-                ),
+                ("/ws-a".into(), vec![summary("a1", "A1", 200, 0, 1, false)]),
+                ("/ws-b".into(), vec![summary("b1", "B1", 100, 0, 1, false)]),
             ],
         );
 
@@ -345,7 +340,7 @@ mod tests {
 
     #[test]
     fn p0_4_id_tokens_preserved_through_merge() {
-        let current_workspace = "/ws-a";
+        let current_workspace = Path::new("/ws-a");
         let standalone = build_session_rows(vec![
             summary("keep-a", "Keep A", 200, 0, 2, false),
             summary("keep-b", "Keep B", 100, 0, 1, false),
@@ -353,7 +348,7 @@ mod tests {
         let merged = build_all_workspace_rows(
             current_workspace,
             vec![(
-                current_workspace.to_string(),
+                current_workspace.to_path_buf(),
                 vec![
                     summary("keep-a", "Keep A", 200, 0, 2, false),
                     summary("keep-b", "Keep B", 100, 0, 1, false),
@@ -369,14 +364,14 @@ mod tests {
     #[test]
     fn p0_5_same_id_in_two_workspaces_not_deduped() {
         let rows = build_all_workspace_rows(
-            "/ws-a",
+            Path::new("/ws-a"),
             vec![
                 (
-                    "/ws-a".to_string(),
+                    "/ws-a".into(),
                     vec![summary("same-id", "A", 200, 0, 1, false)],
                 ),
                 (
-                    "/ws-b".to_string(),
+                    "/ws-b".into(),
                     vec![summary("same-id", "B", 100, 0, 1, false)],
                 ),
             ],
@@ -386,5 +381,35 @@ mod tests {
         assert_eq!(rows[0].row.id, "same-id");
         assert_eq!(rows[1].row.id, "same-id");
         assert_ne!(rows[0].workspace, rows[1].workspace);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn distinct_non_utf8_workspaces_keep_identity_and_order() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let first = PathBuf::from(std::ffi::OsString::from_vec(b"/ws-\x80".to_vec()));
+        let second = PathBuf::from(std::ffi::OsString::from_vec(b"/ws-\x81".to_vec()));
+        assert_eq!(first.to_string_lossy(), second.to_string_lossy());
+        for current in [&first, &second] {
+            let rows = build_all_workspace_rows(
+                current,
+                vec![
+                    (second.clone(), vec![summary("b", "B", 100, 0, 1, false)]),
+                    (first.clone(), vec![summary("a", "A", 100, 0, 1, false)]),
+                ],
+            );
+            assert_eq!(&rows[0].workspace, &first);
+            assert_eq!(&rows[1].workspace, &second);
+            assert_eq!(rows.iter().filter(|r| r.row.is_default_resume).count(), 1);
+            assert_eq!(
+                &rows
+                    .iter()
+                    .find(|r| r.row.is_default_resume)
+                    .unwrap()
+                    .workspace,
+                current
+            );
+        }
     }
 }

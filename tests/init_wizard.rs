@@ -90,8 +90,8 @@ fn test_init_helpers_create_valid_artifacts() {
         ".claude dir should exist"
     );
     assert!(
-        workspace.join(".claude").join("sessions").exists(),
-        "Sessions dir should exist"
+        !workspace.join(".claude").join("sessions").exists(),
+        "Init must not create legacy session storage"
     );
 
     // Verify config.toml exists and is valid

@@ -9,9 +9,8 @@
 # rustain sandbox (`--sandbox-adapter noop`): the task container isolates it.
 #
 # stdout of rustain (stream-json) goes to <logs-dir>/rustain.stream.jsonl and
-# stderr to <logs-dir>/rustain.stderr.txt. The sessions this run saves under
-# ./.claude/sessions are moved to <logs-dir>/sessions, so the task verifier sees
-# only what the agent did to the workspace. Exit status: rustain's, or 3 when
+# stderr to <logs-dir>/rustain.stderr.txt. Only this trial's session files are
+# collected from its private external store. Exit status: rustain's, or 3 when
 # rustain succeeded and a session could not be collected.
 set -uo pipefail
 
@@ -23,51 +22,32 @@ if [ -n "${RUSTAIN_HARBOR_KEY_FILE:-}" ]; then
     rm -f -- "$RUSTAIN_HARBOR_KEY_FILE"
 fi
 
-had_claude=0
-[ -e .claude ] && had_claude=1
-had_sessions=0
-[ -e .claude/sessions ] && had_sessions=1
-sessions_before="$(ls -A .claude/sessions 2>/dev/null)"
-
-ask=(rustain ask --yolo --sandbox-adapter noop --output-format stream-json)
-[ -n "${RUSTAIN_HARBOR_MAX_COST:-}" ] && ask+=(--max-cost "$RUSTAIN_HARBOR_MAX_COST")
-"${ask[@]}" "$(cat "$instruction_file")" \
-    >"$logs/rustain.stream.jsonl" 2>"$logs/rustain.stderr.txt"
-status=$?
-
-# Collect the sessions this run added. One that cannot be copied stays where
-# it is: losing it would lose the transcript.
-uncollected=()
-while IFS= read -r name; do
-    [ -n "$name" ] || continue
-    grep -Fxq -- "$name" <<<"$sessions_before" && continue
-    if mkdir -p "$logs/sessions" && cp -r -- ".claude/sessions/$name" "$logs/sessions/"; then
-        rm -rf -- ".claude/sessions/$name"
-    else
-        echo "run-ask.sh: could not collect session $name; it stays in the workspace" >&2
-        uncollected+=(".claude/sessions/$name")
-    fi
-done < <(ls -A .claude/sessions 2>/dev/null)
-if [ "$had_sessions" = 0 ]; then
-    rmdir .claude/sessions 2>/dev/null
-    [ "$had_claude" = 0 ] && rmdir .claude 2>/dev/null
+# The container's work tree can be on overlayfs, which the session store
+# doesn't support. Use a private local tmpfs for this offline-sandbox trial.
+data_dir="$(mktemp -d /dev/shm/rustain-harbor.XXXXXXXX)" || exit 3
+if ! mkdir -m 700 -- "$data_dir/raw-logs"; then
+    rmdir -- "$data_dir"
+    exit 3
 fi
 
-# rustain's shell tool inherits this environment, so an agent command such as
-# `env` puts the provider key into the stream and the saved session. Keep it
-# out of everything this run wrote.
-while IFS='=' read -r name value; do
-    case "$name" in *_API_KEY) ;; *) continue ;; esac
-    [ "${#value}" -ge 8 ] || continue
-    while IFS= read -r file; do
-        content="$(<"$file")"
-        printf '%s\n' "${content//"$value"/"[redacted:$name]"}" >"$file"
-    done < <(grep -rlIF -- "$value" "$logs" ${uncollected[@]+"${uncollected[@]}"} 2>/dev/null)
-done < <(env)
+# Terminal-Bench tasks install packages in their container; the evaluation
+# is sandbox off, container-isolated, with a private session data root.
+ask=(rustain ask --yolo --sandbox-adapter noop --output-format stream-json)
+[ -n "${RUSTAIN_HARBOR_MAX_COST:-}" ] && ask+=(--max-cost "$RUSTAIN_HARBOR_MAX_COST")
+RUSTAIN_DATA_DIR="$data_dir" RUSTAIN_LOG_PATH="$data_dir/raw-logs/rustain.log" \
+    "${ask[@]}" "$(cat "$instruction_file")" \
+    >"$data_dir/raw-logs/rustain.stream.jsonl" 2>"$data_dir/raw-logs/rustain.stderr.txt"
+status=$?
 
-# Harbor classifies provider failures from the command output.
-tail -c 2000 "$logs/rustain.stderr.txt" >&2
-if [ "$status" = 0 ] && [ "${#uncollected[@]}" -gt 0 ]; then
+# The collector exports only sanitized files. On failure it retains its
+# sanitized staging copy, not the raw trial data or task-supplied path names.
+python3 "${BASH_SOURCE[0]%/*}/collect-session-logs.py" "$logs" "$data_dir"
+collection_status=$?
+if ! rm -r --one-file-system -- "$data_dir" 2>/dev/null; then
+    echo "run-ask.sh: unable to remove private trial data" >&2
+    collection_status=3
+fi
+if [ "$status" = 0 ] && [ "$collection_status" != 0 ]; then
     exit 3
 fi
 exit "$status"

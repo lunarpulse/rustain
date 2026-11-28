@@ -594,12 +594,17 @@ pub async fn run_turn(
                 }
 
                 if stop_reason == StopReason::ToolUse {
-                    let tool_bound = limited.then_some(ToolExecutionBound { deadline });
+                    // Held while the scheduler owns an executing Bash call.
+                    let bash_active = std::sync::atomic::AtomicUsize::new(0);
+                    let tool_bound = limited.then_some(ToolExecutionBound {
+                        deadline,
+                        bash_active: &bash_active,
+                    });
                     let scoped_cancel = limited.then(|| turn_cancel.child_token());
                     let tool_cancel = scoped_cancel.as_ref().unwrap_or(&turn_cancel);
                     let tool_interrupted =
                         || limited && (deadline_elapsed(deadline) || tool_cancel.is_cancelled());
-                    let mut scheduled_tools = false;
+                    let scheduled_tools = std::sync::atomic::AtomicBool::new(false);
                     let tool_work = async {
                         // Execute tool calls and continue the loop
                         if tool_calls.is_empty() {
@@ -842,7 +847,8 @@ pub async fn run_turn(
                                     if tool_interrupted() {
                                         return false;
                                     }
-                                    scheduled_tools = true;
+                                    scheduled_tools
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
                                     let mut one = {
                                         let skill_restriction =
                                             activation_set.as_ref().and_then(|s| {
@@ -865,6 +871,9 @@ pub async fn run_turn(
                                             )
                                             .await
                                     };
+                                    if tool_interrupted() {
+                                        return false;
+                                    }
                                     let activated = one.iter().any(|call| {
                                         matches!(
                                             call,
@@ -891,7 +900,7 @@ pub async fn run_turn(
                                         s.active_skills(),
                                     )
                                 });
-                                scheduled_tools = true;
+                                scheduled_tools.store(true, std::sync::atomic::Ordering::Relaxed);
                                 tool_scheduler
                                     .clone()
                                     .schedule_with_provenance_and_restriction_until(
@@ -907,6 +916,9 @@ pub async fn run_turn(
                                     )
                                     .await
                             };
+                            if tool_interrupted() {
+                                return false;
+                            }
                             if terminal.iter().any(|call| {
                                 matches!(
                                     call,
@@ -1048,15 +1060,39 @@ pub async fn run_turn(
 
                         true
                     };
-                    let result = if limited {
-                        interruptible(deadline, Some(&turn_cancel), tool_work).await
-                    } else {
-                        Ok(tool_work.await)
+                    let mut child_cleanup = None;
+                    let result = {
+                        tokio::pin!(tool_work);
+                        if limited {
+                            let result =
+                                interruptible(deadline, Some(&turn_cancel), &mut tool_work).await;
+                            if result.is_err()
+                                && bash_active.load(std::sync::atomic::Ordering::Relaxed) != 0
+                            {
+                                tool_cancel.cancel();
+                                if let Ok(barrier) = crate::adapters::stop_signal::CHILD_CLEANUP
+                                    .try_with(Clone::clone)
+                                {
+                                    // Drop the batch before waiting: only the
+                                    // independently owned child is mandatory.
+                                    child_cleanup = Some(barrier);
+                                } else {
+                                    // Non-headless callers have no scoped owner.
+                                    let _ = tool_work.as_mut().await;
+                                }
+                            }
+                            result
+                        } else {
+                            Ok(tool_work.as_mut().await)
+                        }
                     };
+                    if let Some(children) = child_cleanup {
+                        children.close_and_wait().await;
+                    }
                     if let Some(execution) = &mut ask_execution {
                         if result.is_err() || tool_interrupted() {
                             tool_cancel.cancel();
-                            if scheduled_tools {
+                            if scheduled_tools.load(std::sync::atomic::Ordering::Relaxed) {
                                 tool_scheduler
                                     .cancel_ask_approvals(
                                         &turn_origin.approval_source(&conversation_id),

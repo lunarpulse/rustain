@@ -20,13 +20,12 @@ use chrono::{DateTime, Local};
 use serde::Serialize;
 
 use super::list::sanitize_title;
-use crate::adapters::cli::session::rows::{build_all_workspace_rows, build_session_rows};
+use crate::adapters::cli::session::rows::build_session_rows;
 use crate::adapters::cli::util::{Confirm, prompt_typed_count, prompt_yes_no, truncate};
 use crate::domain::models::ConversationSummary;
 use crate::domain::ports::{
     HeldSession, HolderState, SessionHolderPort, StoragePort, WorkspaceRegistryReaderPort,
 };
-use crate::infrastructure::paths;
 use crate::infrastructure::startup::SubcommandExit;
 use crate::infrastructure::utils::sanitize_id;
 
@@ -51,10 +50,11 @@ const EXIT_STORAGE_ERROR: i32 = 8;
 
 /// Run `rustain session delete`.
 ///
-/// `storage_for` receives the target workspace path and returns a storage
-/// adapter rooted at that workspace. `holder` answers whether a session is
-/// currently held by a daemon in the workspace. `reader` enumerates registered
-/// workspaces for cross-workspace bulk and for the "found elsewhere" hint.
+/// `storage_for` returns a validated read-only adapter and its sessions path for
+/// the target workspace. `verify_write` checks the captured workspace and sessions
+/// root before mutation. `holder` answers whether a session is currently held
+/// by a daemon in the workspace. `reader` enumerates registered workspaces for
+/// cross-workspace bulk and for the "found elsewhere" hint.
 ///
 /// # Errors
 ///
@@ -70,7 +70,8 @@ pub async fn run_session_delete(
     dry_run: bool,
     json: bool,
     current_workspace: &Path,
-    storage_for: impl Fn(&Path) -> Arc<dyn StoragePort>,
+    storage_for: impl Fn(&Path) -> Result<(Arc<dyn StoragePort>, PathBuf)>,
+    verify_write: impl Fn(&Path, &Path) -> Result<()>,
     holder: &dyn SessionHolderPort,
     reader: &dyn WorkspaceRegistryReaderPort,
     is_tty: bool,
@@ -114,6 +115,7 @@ pub async fn run_session_delete(
             json,
             &current_workspace,
             storage_for,
+            &verify_write,
             holder,
             is_tty,
             inp,
@@ -129,6 +131,7 @@ pub async fn run_session_delete(
             json,
             &current_workspace,
             storage_for,
+            &verify_write,
             holder,
             reader,
             is_tty,
@@ -148,6 +151,7 @@ pub async fn run_session_delete(
         json,
         &current_workspace,
         storage_for,
+        &verify_write,
         holder,
         reader,
         is_tty,
@@ -168,7 +172,8 @@ async fn delete_single(
     force: bool,
     json: bool,
     current_workspace: &Path,
-    storage_for: impl Fn(&Path) -> Arc<dyn StoragePort>,
+    storage_for: impl Fn(&Path) -> Result<(Arc<dyn StoragePort>, PathBuf)>,
+    verify_write: &impl Fn(&Path, &Path) -> Result<()>,
     holder: &dyn SessionHolderPort,
     reader: &dyn WorkspaceRegistryReaderPort,
     is_tty: bool,
@@ -179,8 +184,25 @@ async fn delete_single(
         .map(canonical_workspace_path)
         .unwrap_or_else(|| current_workspace.to_path_buf());
 
-    let storage = storage_for(&target_workspace);
-    let sessions_dir = paths::sessions_dir(&target_workspace);
+    let (storage, sessions_dir) = match storage_for(&target_workspace) {
+        Ok(storage) => storage,
+        Err(err) => {
+            render_storage_refusal(
+                RefusedRow {
+                    id: id_arg.to_string(),
+                    title: String::new(),
+                    workspace: target_workspace.to_string_lossy().to_string(),
+                    reason: "storage_error".to_string(),
+                    holder: None,
+                },
+                &format!("{err:#}"),
+                dry_run,
+                json,
+                out,
+            )?;
+            return Err(SubcommandExit(EXIT_STORAGE_ERROR).into());
+        }
+    };
 
     let summaries = storage
         .list_conversations_read_only()
@@ -220,7 +242,7 @@ async fn delete_single(
         Resolution::NotFound => {
             // Read-only cross-workspace hint.
             let hint =
-                find_in_other_workspaces(id_arg, &target_workspace, reader, &storage_for).await;
+                find_in_other_workspaces(id_arg, &target_workspace, reader, &storage_for).await?;
             if json {
                 let refused = vec![RefusedRow {
                     id: id_arg.to_string(),
@@ -264,6 +286,7 @@ async fn delete_single(
     let target = DeleteTarget {
         workspace: target_workspace.clone(),
         sessions_dir: sessions_dir.clone(),
+        storage: storage.clone(),
         id: summary.id.clone(),
         title: summary.title.clone(),
         message_count: summary.message_count,
@@ -388,6 +411,22 @@ async fn delete_single(
         return Ok(());
     }
 
+    assert_path_confined(&sessions_dir, &target.id)
+        .await
+        .map_err(|_| anyhow::Error::from(SubcommandExit(EXIT_PATH_ESCAPE)))?;
+    if let Err(e) = verify_write(&target.workspace, &target.sessions_dir) {
+        render_refusal(
+            &[DeleteResult::Refused(
+                target,
+                RefuseReason::StorageError(e.to_string()),
+            )],
+            false,
+            json,
+            out,
+        )?;
+        return Err(SubcommandExit(EXIT_STORAGE_ERROR).into());
+    }
+
     // D-24 B: the delete is confirmed; reclaim this root's abandoned write scratch first.
     storage.sweep_session_scratch().await;
     storage
@@ -425,14 +464,14 @@ async fn delete_all_current_workspace(
     force: bool,
     json: bool,
     current_workspace: &Path,
-    storage_for: impl Fn(&Path) -> Arc<dyn StoragePort>,
+    storage_for: impl Fn(&Path) -> Result<(Arc<dyn StoragePort>, PathBuf)>,
+    verify_write: &impl Fn(&Path, &Path) -> Result<()>,
     holder: &dyn SessionHolderPort,
     is_tty: bool,
     inp: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> Result<()> {
-    let storage = storage_for(current_workspace);
-    let sessions_dir = paths::sessions_dir(current_workspace);
+    let (storage, sessions_dir) = storage_for(current_workspace)?;
 
     let summaries = storage
         .list_conversations_read_only()
@@ -460,6 +499,7 @@ async fn delete_all_current_workspace(
         .map(|row| DeleteTarget {
             workspace: current_workspace.to_path_buf(),
             sessions_dir: sessions_dir.clone(),
+            storage: storage.clone(),
             id: row.id,
             title: row.title,
             message_count: row.message_count,
@@ -543,7 +583,7 @@ async fn delete_all_current_workspace(
         }
     }
 
-    execute_bulk(targets, dry_run, force, json, &storage_for, holder, out).await
+    execute_bulk(targets, dry_run, force, json, verify_write, holder, out).await
 }
 
 // ---------------------------------------------------------------------------
@@ -555,7 +595,8 @@ async fn delete_all_workspaces(
     force: bool,
     json: bool,
     current_workspace: &Path,
-    storage_for: impl Fn(&Path) -> Arc<dyn StoragePort>,
+    storage_for: impl Fn(&Path) -> Result<(Arc<dyn StoragePort>, PathBuf)>,
+    verify_write: &impl Fn(&Path, &Path) -> Result<()>,
     holder: &dyn SessionHolderPort,
     reader: &dyn WorkspaceRegistryReaderPort,
     is_tty: bool,
@@ -578,38 +619,64 @@ async fn delete_all_workspaces(
         }
     };
 
-    let mut per_workspace: Vec<(PathBuf, Vec<ConversationSummary>)> = vec![];
-    // Always include current workspace first.
-    let current_storage = storage_for(current_workspace);
-    match current_storage.list_conversations_read_only().await {
-        Ok(s) => per_workspace.push((current_workspace.to_path_buf(), s)),
-        Err(e) => return Err(storage_error(e, "listing current workspace")),
-    }
+    let mut targets = Vec::new();
+    // Always include the current workspace first.
+    let (current_storage, current_sessions_dir) = storage_for(current_workspace)?;
+    let summaries = current_storage
+        .list_conversations_read_only()
+        .await
+        .map_err(|e| storage_error(e, "listing current workspace"))?;
+    targets.extend(
+        build_session_rows(summaries)
+            .into_iter()
+            .map(|row| DeleteTarget {
+                workspace: current_workspace.to_path_buf(),
+                sessions_dir: current_sessions_dir.clone(),
+                storage: current_storage.clone(),
+                id: row.id,
+                title: row.title,
+                message_count: row.message_count,
+                updated_at: row.updated_at,
+            }),
+    );
 
     for entry in workspaces {
-        let normalized = canonical_workspace_path(&entry.path);
+        let Ok(normalized) = std::fs::canonicalize(&entry.path) else {
+            continue;
+        };
+        if normalized != entry.path {
+            continue;
+        }
         if normalized == *current_workspace {
             continue;
         }
-        let storage = storage_for(&normalized);
-        match storage.list_conversations_read_only().await {
-            Ok(s) => per_workspace.push((normalized, s)),
-            Err(e) => {
-                tracing::warn!(workspace = %entry.path.display(), "skipping workspace during delete --all-workspaces: {e}");
-            }
-        }
+        let (storage, sessions_dir) = storage_for(&normalized)?;
+        let summaries = storage
+            .list_conversations_read_only()
+            .await
+            .map_err(|e| storage_error(e, "listing workspace"))?;
+        targets.extend(
+            build_session_rows(summaries)
+                .into_iter()
+                .map(|row| DeleteTarget {
+                    workspace: normalized.clone(),
+                    sessions_dir: sessions_dir.clone(),
+                    storage: storage.clone(),
+                    id: row.id,
+                    title: row.title,
+                    message_count: row.message_count,
+                    updated_at: row.updated_at,
+                }),
+        );
     }
+    targets.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.workspace.cmp(&b.workspace))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
-    let current_ws_str = current_workspace.to_string_lossy().to_string();
-    let global_rows = build_all_workspace_rows(
-        &current_ws_str,
-        per_workspace
-            .iter()
-            .map(|(p, s)| (p.to_string_lossy().to_string(), s.clone()))
-            .collect(),
-    );
-
-    if global_rows.is_empty() {
+    if targets.is_empty() {
         if !json {
             writeln!(
                 out,
@@ -625,19 +692,6 @@ async fn delete_all_workspaces(
             writeln!(out, "{}", serde_json::to_string_pretty(&out_json)?)?;
         }
         return Ok(());
-    }
-
-    let mut targets = Vec::with_capacity(global_rows.len());
-    for ws_row in global_rows {
-        let sessions_dir = paths::sessions_dir(Path::new(&ws_row.workspace));
-        targets.push(DeleteTarget {
-            workspace: PathBuf::from(&ws_row.workspace),
-            sessions_dir,
-            id: ws_row.row.id,
-            title: ws_row.row.title,
-            message_count: ws_row.row.message_count,
-            updated_at: ws_row.row.updated_at,
-        });
     }
 
     if !force && !dry_run {
@@ -711,7 +765,7 @@ async fn delete_all_workspaces(
         }
     }
 
-    execute_bulk(targets, dry_run, force, json, &storage_for, holder, out).await
+    execute_bulk(targets, dry_run, force, json, verify_write, holder, out).await
 }
 
 // ---------------------------------------------------------------------------
@@ -723,7 +777,7 @@ async fn execute_bulk(
     dry_run: bool,
     force: bool,
     json: bool,
-    storage_for: &impl Fn(&Path) -> Arc<dyn StoragePort>,
+    verify_write: &impl Fn(&Path, &Path) -> Result<()>,
     holder: &dyn SessionHolderPort,
     out: &mut dyn Write,
 ) -> Result<()> {
@@ -752,11 +806,17 @@ async fn execute_bulk(
         if dry_run {
             results.push(DeleteResult::WouldDelete(target));
         } else {
-            let storage = storage_for(&target.workspace);
-            if swept.insert(target.workspace.clone()) {
-                storage.sweep_session_scratch().await;
+            if let Err(e) = verify_write(&target.workspace, &target.sessions_dir) {
+                results.push(DeleteResult::Refused(
+                    target,
+                    RefuseReason::StorageError(e.to_string()),
+                ));
+                continue;
             }
-            match storage.delete_conversation(&target.id).await {
+            if swept.insert(target.workspace.clone()) {
+                target.storage.sweep_session_scratch().await;
+            }
+            match target.storage.delete_conversation(&target.id).await {
                 Ok(()) => results.push(DeleteResult::Deleted(target)),
                 Err(e) => results.push(DeleteResult::Refused(
                     target,
@@ -901,30 +961,36 @@ async fn find_in_other_workspaces(
     id_arg: &str,
     exclude: &Path,
     reader: &dyn WorkspaceRegistryReaderPort,
-    storage_for: &impl Fn(&Path) -> Arc<dyn StoragePort>,
-) -> Option<(PathBuf, String)> {
+    storage_for: &impl Fn(&Path) -> Result<(Arc<dyn StoragePort>, PathBuf)>,
+) -> Result<Option<(PathBuf, String)>> {
     let workspaces = match reader.live_workspaces().await {
         Ok(ws) => ws,
-        Err(_) => return None,
+        Err(_) => return Ok(None),
     };
 
     for entry in workspaces {
-        let path = canonical_workspace_path(&entry.path);
+        let Ok(path) = std::fs::canonicalize(&entry.path) else {
+            continue;
+        };
+        if path != entry.path {
+            continue;
+        }
         if path == exclude {
             continue;
         }
-        let storage = storage_for(&path);
-        if let Ok(summaries) = storage.list_conversations_read_only().await {
-            if let Resolution::Exact(id) | Resolution::UniquePrefix(id) =
-                resolve_id(id_arg, &summaries)
-            {
-                if let Some(summary) = summaries.iter().find(|s| s.id == id) {
-                    return Some((path, summary.title.clone()));
-                }
+        let (storage, _) = storage_for(&path)?;
+        let summaries = storage
+            .list_conversations_read_only()
+            .await
+            .map_err(|e| storage_error(e, "listing workspace"))?;
+        if let Resolution::Exact(id) | Resolution::UniquePrefix(id) = resolve_id(id_arg, &summaries)
+        {
+            if let Some(summary) = summaries.iter().find(|s| s.id == id) {
+                return Ok(Some((path, summary.title.clone())));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------
@@ -1104,8 +1170,38 @@ fn render_refusal(
                     "--force skips this check — but it will NEVER delete a session that a responsive daemon reports as in use."
                 )?;
             }
+            DeleteResult::Refused(_, RefuseReason::StorageError(reason)) => {
+                writeln!(
+                    out,
+                    "Refused — unable to verify the workspace write destination: {reason}"
+                )?;
+            }
             _ => {}
         }
+    }
+    Ok(())
+}
+
+fn render_storage_refusal(
+    refused: RefusedRow,
+    reason: &str,
+    dry_run: bool,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<()> {
+    if json {
+        let output = SessionDeleteJson {
+            schema_version: SESSION_DELETE_SCHEMA_VERSION,
+            dry_run,
+            deleted: vec![],
+            refused: vec![refused],
+        };
+        writeln!(out, "{}", serde_json::to_string_pretty(&output)?)?;
+    } else {
+        writeln!(
+            out,
+            "Refused — unable to verify the workspace write destination: {reason}"
+        )?;
     }
     Ok(())
 }
@@ -1159,10 +1255,11 @@ struct HolderJson {
 // Internal target / result types
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct DeleteTarget {
     workspace: PathBuf,
     sessions_dir: PathBuf,
+    storage: Arc<dyn StoragePort>,
     id: String,
     title: String,
     message_count: usize,
@@ -1189,7 +1286,7 @@ enum RefuseReason {
     StorageError(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum DeleteResult {
     Deleted(DeleteTarget),
     WouldDelete(DeleteTarget),
@@ -1293,4 +1390,75 @@ fn canonical_workspace_path(workspace: &Path) -> PathBuf {
             .join(workspace)
     };
     std::fs::canonicalize(&absolute).unwrap_or(absolute)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::ports::{WorkspaceEntry, WorkspaceRegistryError};
+
+    struct UnusedPorts;
+
+    #[async_trait::async_trait]
+    impl SessionHolderPort for UnusedPorts {
+        async fn live_holder(&self, _: &Path) -> HolderState {
+            panic!("invalid store must not query the holder")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl WorkspaceRegistryReaderPort for UnusedPorts {
+        async fn live_workspaces(&self) -> Result<Vec<WorkspaceEntry>, WorkspaceRegistryError> {
+            panic!("invalid store must not query the registry")
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_explicit_store_is_a_storage_refusal_without_mutation() {
+        let workspace = Path::new("/invalid-target-workspace");
+        for json in [false, true] {
+            let mut output = Vec::new();
+            let mut input = io::Cursor::new(Vec::<u8>::new());
+            let error = run_session_delete(
+                Some("session-id".to_string()),
+                false,
+                false,
+                Some(workspace.to_path_buf()),
+                true,
+                false,
+                json,
+                Path::new("/current-workspace"),
+                |path| {
+                    assert_eq!(path, workspace);
+                    Err(anyhow::anyhow!("invalid store identity"))
+                },
+                |_, _| panic!("invalid store must not reach write verification"),
+                &UnusedPorts,
+                &UnusedPorts,
+                false,
+                &mut input,
+                &mut output,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<SubcommandExit>().unwrap().0,
+                EXIT_STORAGE_ERROR
+            );
+            let output = String::from_utf8(output).unwrap();
+            if json {
+                let value: serde_json::Value = serde_json::from_str(&output).unwrap();
+                assert_eq!(value["refused"][0]["id"], "session-id");
+                assert_eq!(
+                    value["refused"][0]["workspace"],
+                    "/invalid-target-workspace"
+                );
+                assert_eq!(value["refused"][0]["reason"], "storage_error");
+                assert_eq!(value["deleted"].as_array().unwrap().len(), 0);
+            } else {
+                assert!(output.contains("Refused"));
+                assert!(output.contains("invalid store identity"));
+            }
+        }
+    }
 }

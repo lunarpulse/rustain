@@ -41,6 +41,7 @@ _REMOTE_DIR = "/installed-agent"
 _STATE_DIR = f"{_REMOTE_DIR}/rustain-state"
 _KEY_FILE = f"{_STATE_DIR}/api-key"
 _RUNNER = Path(__file__).with_name("run-ask.sh")
+_COLLECTOR = Path(__file__).with_name("collect-session-logs.py")
 STREAM_LOG = "rustain.stream.jsonl"
 PRICE_TABLE = prices.load()
 
@@ -176,9 +177,10 @@ class RustainAgent(BaseInstalledAgent):
     @override
     async def install(self, environment: BaseEnvironment) -> None:
         binary = self._binary()
-        await self.ensure_system_dependencies(environment, ("bash", "ca_certificates"))
+        await self.ensure_system_dependencies(environment, ("bash", "ca_certificates", "python3"))
         await environment.upload_file(binary, f"{_REMOTE_DIR}/rustain")
         await environment.upload_file(_RUNNER, f"{_REMOTE_DIR}/run-ask.sh")
+        await environment.upload_file(_COLLECTOR, f"{_REMOTE_DIR}/collect-session-logs.py")
         await self.exec_as_root(
             environment,
             command=(
@@ -228,8 +230,6 @@ class RustainAgent(BaseInstalledAgent):
             "RUSTAIN_HARBOR_KEY_ENV": api_key_env,
             "RUSTAIN_HARBOR_KEY_FILE": _KEY_FILE,
             "RUSTAIN_CONFIG_DIR": f"{_STATE_DIR}/config",
-            "RUSTAIN_DATA_DIR": f"{_STATE_DIR}/data",
-            "RUSTAIN_LOG_PATH": f"{logs}/rustain.log",
         }
         if self.options.max_cost_usd is not None:
             env["RUSTAIN_HARBOR_MAX_COST"] = repr(self.options.max_cost_usd)
@@ -242,9 +242,8 @@ class RustainAgent(BaseInstalledAgent):
     def _redact_api_key(self) -> None:
         """Removes the provider key from the collected logs.
 
-        rustain's shell tool inherits the key, so an agent command such as
-        `env` writes it into the stream and the saved session. The runner
-        redacts on a normal exit; this covers trials that were killed first.
+        The runner publishes sanitized files. This also checks what Harbor
+        downloaded if the trial ended before the runner completed.
         """
         try:
             provider_id, _ = self._provider_and_model()

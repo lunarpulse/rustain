@@ -2172,14 +2172,11 @@ async fn test_toctou_conflict_detected_and_reported() {
 
 // ── Story 4-6 AC3: Rewind Transaction Primitive (DF-109) ─────────────────────
 
-/// AC3: A partial rewind transaction (`MessagesTruncated` phase) is completed
-/// on next startup via `reconcile_pending_txns`.
-///
-/// This simulates a crash between `truncate_conversation` and
-/// `revert_file_snapshots`: the journal is left at `MessagesTruncated`.
-/// `reconcile_pending_txns` should complete the file revert and remove the journal.
+/// Legacy `MessagesTruncated` journals without a surviving checkpoint cannot
+/// establish which file mutations to replay. Retain both the journal and file
+/// bytes for explicit recovery rather than applying all available snapshots.
 #[tokio::test]
-async fn test_rewind_transaction_resumes_after_crash() {
+async fn test_rewind_restart_preserves_unproven_legacy_journal() {
     use rustain::domain::models::transaction::RewindTxnPhase;
     use rustain::domain::ports::StoragePort as _;
 
@@ -2237,20 +2234,10 @@ async fn test_rewind_transaction_resumes_after_crash() {
     // Simulate startup: reconcile_pending_txns runs.
     storage.reconcile_pending_txns().await.unwrap();
 
-    // After reconciliation:
-    // 1. File should be restored to original content.
-    let file_after = tokio::fs::read(&file).await.unwrap();
-    assert_eq!(
-        file_after, original,
-        "reconciliation must have reverted file to original content"
-    );
+    assert_eq!(tokio::fs::read(&file).await.unwrap(), tool_written);
 
-    // 2. Journal file should be removed.
-    let txn_after = storage.load_rewind_txn(&conv_id).await.unwrap();
-    assert!(
-        txn_after.is_none(),
-        "journal must be removed after reconciliation completes"
-    );
+    let txn_after = storage.load_rewind_txn(&conv_id).await.unwrap().unwrap();
+    assert_eq!(txn_after.phase, RewindTxnPhase::MessagesTruncated);
 }
 
 /// AC3: A `Pending` transaction (no ops done) is cleanly aborted on reconciliation.

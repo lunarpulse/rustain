@@ -19,7 +19,6 @@ fn setup_temp_config_dir() -> (tempfile::TempDir, PathBuf) {
     std::fs::write(
         config_dir.join("config.toml"),
         r#"
-[model]
 model = "claude-3-5-sonnet-20241022"
 "#,
     )

@@ -21,8 +21,49 @@ struct WorkspaceRegistryFile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WorkspaceRegistryRecord {
-    path: String,
+    path: WorkspaceRegistryPath,
     last_seen: i64,
+}
+
+// Existing UTF-8 paths remain JSON strings; other Unix paths keep their bytes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged)]
+enum WorkspaceRegistryPath {
+    Text(String),
+    #[cfg(unix)]
+    Bytes {
+        unix_bytes: Vec<u8>,
+    },
+}
+
+impl WorkspaceRegistryPath {
+    fn from_path(path: &Path) -> Result<Self, WorkspaceRegistryError> {
+        if let Some(text) = path.to_str() {
+            return Ok(Self::Text(text.to_owned()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            Ok(Self::Bytes {
+                unix_bytes: path.as_os_str().as_bytes().to_vec(),
+            })
+        }
+        #[cfg(not(unix))]
+        Err(WorkspaceRegistryError::Serialize(
+            "workspace path is not UTF-8".into(),
+        ))
+    }
+
+    fn into_path(self) -> PathBuf {
+        match self {
+            Self::Text(text) => PathBuf::from(text),
+            #[cfg(unix)]
+            Self::Bytes { unix_bytes } => {
+                use std::os::unix::ffi::OsStringExt;
+                PathBuf::from(std::ffi::OsString::from_vec(unix_bytes))
+            }
+        }
+    }
 }
 
 pub struct FileWorkspaceRegistry {
@@ -45,7 +86,7 @@ impl FileWorkspaceRegistry {
     }
 
     fn registry_path() -> Result<PathBuf, WorkspaceRegistryError> {
-        paths::data_dir()
+        paths::data_dir_path()
             .map(|dir| dir.join("workspaces.json"))
             .map_err(|e| WorkspaceRegistryError::Io(e.to_string()))
     }
@@ -183,7 +224,9 @@ impl WorkspaceRegistrarPort for FileWorkspaceRegistry {
     async fn note_workspace(&self, workspace: &Path) -> Result<(), WorkspaceRegistryError> {
         let normalized = Self::normalize_workspace_path(workspace)?;
         let now = clock_util::now_unix();
-        let path = Self::registry_path()?;
+        let path = paths::data_dir()
+            .map_err(|e| WorkspaceRegistryError::Io(e.to_string()))?
+            .join("workspaces.json");
 
         {
             let write_state = self.write_state.lock().await;
@@ -195,17 +238,17 @@ impl WorkspaceRegistrarPort for FileWorkspaceRegistry {
             }
         }
 
+        let registry_path = WorkspaceRegistryPath::from_path(&normalized)?;
         Self::modify_locked(&path, |file| {
-            let normalized_string = normalized.to_string_lossy().to_string();
             if let Some(existing) = file
                 .workspaces
                 .iter_mut()
-                .find(|entry| entry.path == normalized_string)
+                .find(|entry| entry.path == registry_path)
             {
                 existing.last_seen = now;
             } else {
                 file.workspaces.push(WorkspaceRegistryRecord {
-                    path: normalized_string,
+                    path: registry_path,
                     last_seen: now,
                 });
             }
@@ -241,12 +284,16 @@ impl WorkspaceRegistryReaderPort for FileWorkspaceRegistry {
 
         let mut live = Vec::with_capacity(file.workspaces.len());
         for entry in file.workspaces {
-            let path = PathBuf::from(entry.path);
-            let sessions_dir = path.join(".claude").join("sessions");
-            let is_live = tokio::fs::metadata(&sessions_dir)
-                .await
-                .map(|meta| meta.is_dir())
-                .unwrap_or(false);
+            let path = entry.path.into_path();
+            // Registry entries are canonical hints, not aliases to a new target.
+            // A path replaced by a symlink must not redirect a later operation.
+            let is_live = match tokio::fs::canonicalize(&path).await {
+                Ok(canonical) if canonical == path => tokio::fs::metadata(&path)
+                    .await
+                    .map(|meta| meta.is_dir())
+                    .unwrap_or(false),
+                _ => false,
+            };
             if is_live {
                 live.push(WorkspaceEntry {
                     path,
@@ -338,9 +385,7 @@ mod tests {
         unsafe {
             std::env::set_var("RUSTAIN_DATA_DIR", data_dir.path());
         }
-        tokio::fs::create_dir_all(live_workspace.path().join(".claude").join("sessions"))
-            .await
-            .unwrap();
+        std::fs::remove_dir(dead_workspace.path()).unwrap();
 
         let path = FileWorkspaceRegistry::registry_path().unwrap();
         std::fs::write(
@@ -349,11 +394,11 @@ mod tests {
                 schema_version: WORKSPACE_REGISTRY_SCHEMA_VERSION.to_string(),
                 workspaces: vec![
                     WorkspaceRegistryRecord {
-                        path: live_workspace.path().to_string_lossy().to_string(),
+                        path: WorkspaceRegistryPath::from_path(live_workspace.path()).unwrap(),
                         last_seen: 20,
                     },
                     WorkspaceRegistryRecord {
-                        path: dead_workspace.path().to_string_lossy().to_string(),
+                        path: WorkspaceRegistryPath::from_path(dead_workspace.path()).unwrap(),
                         last_seen: 10,
                     },
                 ],

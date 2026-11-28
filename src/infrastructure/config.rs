@@ -17,10 +17,13 @@
 //! 6. **Active profile defaults** — via `ProfileResolver` (Story 8.2; no-op until then)
 //! 7. **Built-in defaults** — `AppConfig::default()` serialized into the merge chain
 
+#[cfg(test)]
 use std::path::Path;
 
 use figment::Figment;
-use figment::providers::{Env, Format, Json, Serialized, Toml};
+use figment::providers::{Env, Serialized};
+#[cfg(test)]
+use figment::providers::{Format, Json, Toml};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -273,31 +276,312 @@ impl From<&Cli> for CliOverrides {
         }
     }
 }
-
-/// Load application configuration via the layered figment merge chain.
-///
-/// Returns `AppConfig::default()` if no config files are present and no
-/// figment errors occur. Malformed files trigger a `tracing::error!` and
-/// fall through to the next layer (file is skipped, not fatal).
-pub fn load(cli: &Cli, profile_resolver: &dyn ProfileResolver) -> AppConfig {
-    load_with_config_overrides(cli, profile_resolver, None)
+/// Immutable file and environment inputs shared by the bootstrap and final
+/// profile passes. A file is parsed once so trust and merge see the same data.
+pub(crate) struct ConfigSnapshot {
+    layers: Vec<(
+        crate::adapters::cli::config_cmd::LayerDescriptor,
+        Option<SnapshotFile>,
+    )>,
+    env: Value,
+    workspace: std::path::PathBuf,
+    host: crate::infrastructure::sandbox::HostPaths,
 }
 
-pub fn load_with_config_overrides(
-    cli: &Cli,
-    profile_resolver: &dyn ProfileResolver,
-    cli_config_overrides: Option<&Value>,
-) -> AppConfig {
-    match try_load_with_config_overrides(cli, profile_resolver, cli_config_overrides) {
-        Ok(config) => config,
-        Err(e) => {
-            tracing::error!(
-                "Layered config extraction failed: {:?}. Falling back to defaults. \
-                 Run `rustain doctor` to diagnose.",
-                e
-            );
-            AppConfig::default()
+struct SnapshotFile {
+    raw: figment::value::Dict,
+    view: Value,
+}
+
+/// Captured values retain their source identity without reopening the file.
+struct CapturedFile<'a> {
+    path: &'a std::path::Path,
+    value: &'a figment::value::Dict,
+}
+
+impl figment::Provider for CapturedFile<'_> {
+    fn metadata(&self) -> figment::Metadata {
+        figment::Metadata::named("configuration file").source(self.path)
+    }
+
+    fn data(
+        &self,
+    ) -> Result<figment::value::Map<figment::Profile, figment::value::Dict>, figment::Error> {
+        Ok(figment::Profile::Default.collect(self.value.clone()))
+    }
+}
+
+fn config_error(reason: impl std::fmt::Display) -> DomainError {
+    DomainError::Config(ConfigError::Extract {
+        reason: reason.to_string(),
+    })
+}
+fn extraction_error(error: figment::Error) -> DomainError {
+    let key = if error.path.is_empty() {
+        "<root>".to_string()
+    } else {
+        error.path.join(".")
+    };
+    let source = error
+        .metadata
+        .as_ref()
+        .and_then(|m| m.source.as_ref())
+        .and_then(|source| match source {
+            figment::Source::File(path) => Some(path.display().to_string()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "configuration overrides or defaults".to_string());
+    config_error(format!("invalid configuration at {key} in {source}"))
+}
+
+impl ConfigSnapshot {
+    pub(crate) fn capture(cli: &Cli) -> Result<Self, DomainError> {
+        let workspace = crate::infrastructure::paths::workspace_dir().map_err(config_error)?;
+        Self::capture_workspace(cli, workspace)
+    }
+
+    pub(crate) fn capture_workspace(
+        cli: &Cli,
+        workspace: std::path::PathBuf,
+    ) -> Result<Self, DomainError> {
+        let layers = crate::adapters::cli::config_cmd::config_layer_paths_for(cli, &workspace)
+            .map_err(config_error)?;
+        let env = Figment::from(Env::prefixed("RUSTAIN_").split("__"))
+            .extract::<Value>()
+            .map_err(config_error)?;
+        Self::from_layers(
+            &layers,
+            env,
+            workspace,
+            crate::infrastructure::sandbox::HostPaths::detect(),
+        )
+    }
+
+    fn from_layers(
+        layers: &[crate::adapters::cli::config_cmd::LayerDescriptor],
+        env: Value,
+        workspace: std::path::PathBuf,
+        host: crate::infrastructure::sandbox::HostPaths,
+    ) -> Result<Self, DomainError> {
+        let mut snapshot = Vec::with_capacity(layers.len());
+        for layer in layers {
+            let value = if let Some(path) = &layer.path {
+                match std::fs::read_to_string(path) {
+                    Ok(content) => {
+                        let raw: figment::value::Dict = if layer.priority == LOCAL_OVERRIDE_PRIORITY
+                        {
+                            serde_json::from_str(&content).map_err(|e: serde_json::Error| {
+                                config_error(format!(
+                                    "{}: malformed JSON at line {}, column {}",
+                                    path.display(),
+                                    e.line(),
+                                    e.column()
+                                ))
+                            })?
+                        } else {
+                            toml::from_str(&content).map_err(|e: toml::de::Error| {
+                                let offset =
+                                    e.span().map_or(0, |span| span.start).min(content.len());
+                                let line = content.as_bytes()[..offset]
+                                    .iter()
+                                    .filter(|&&b| b == b'\n')
+                                    .count()
+                                    + 1;
+                                config_error(format!(
+                                    "{}: malformed TOML at line {line}",
+                                    path.display()
+                                ))
+                            })?
+                        };
+                        let view = serde_json::to_value(&raw).map_err(|_| {
+                            config_error(format!("{}: invalid configuration value", path.display()))
+                        })?;
+                        Some(SnapshotFile { raw, view })
+                    }
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            && std::fs::symlink_metadata(path)
+                                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                    {
+                        None
+                    }
+                    Err(e) => return Err(config_error(format!("{}: {e}", path.display()))),
+                }
+            } else {
+                None
+            };
+            snapshot.push((layer.clone(), value));
         }
+        Ok(Self {
+            layers: snapshot,
+            env,
+            workspace,
+            host,
+        })
+    }
+
+    pub(crate) fn load(
+        &self,
+        cli: &Cli,
+        resolver: &dyn ProfileResolver,
+        overrides: Option<&Value>,
+    ) -> Result<AppConfig, DomainError> {
+        let profile_raw = resolver.resolve_active_profile_defaults();
+        let profile = profile_raw
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(config_error)?;
+        let cli_value = serde_json::to_value(CliOverrides::from(cli)).map_err(config_error)?;
+        let mut roots = Vec::new();
+        for value in self
+            .layers
+            .iter()
+            .filter_map(|(_, v)| v.as_ref().map(|v| &v.view))
+            .chain(profile.iter())
+            .chain(std::iter::once(&self.env))
+            .chain(std::iter::once(&cli_value))
+            .chain(overrides)
+        {
+            if let Some(paths) = value
+                .pointer("/sandbox/writable_roots")
+                .and_then(Value::as_array)
+            {
+                roots.extend(
+                    paths
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(std::path::PathBuf::from),
+                );
+            }
+        }
+        let roots =
+            crate::infrastructure::sandbox::exposure_roots(&self.workspace, &self.host, roots);
+        let untrusted = |layer: &crate::adapters::cli::config_cmd::LayerDescriptor| {
+            layer.priority == ACTIVE_PROFILE_PRIORITY
+                || layer.priority == LOCAL_OVERRIDE_PRIORITY
+                || (layer.priority == WORKSPACE_CONFIG_PRIORITY && cli.config_file.is_none())
+                || layer
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| crate::infrastructure::sandbox::config_exposed(p, &roots))
+        };
+        let merge = |trusted_only: bool, team: bool| {
+            let mut figment = Figment::new();
+            for (layer, file) in self.layers.iter().rev() {
+                match layer.priority {
+                    BUILT_IN_DEFAULTS_PRIORITY => {
+                        figment = figment.merge(Serialized::defaults(AppConfig::default()))
+                    }
+                    ACTIVE_PROFILE_PRIORITY => {
+                        if !trusted_only {
+                            if let Some(value) = &profile_raw {
+                                figment = figment.merge(Serialized::defaults(value));
+                            }
+                        }
+                        if team {
+                            figment = figment.merge(Serialized::defaults(team_defaults()));
+                        }
+                    }
+                    USER_GLOBAL_CONFIG_PRIORITY
+                    | WORKSPACE_CONFIG_PRIORITY
+                    | LOCAL_OVERRIDE_PRIORITY => {
+                        if !trusted_only || !untrusted(layer) {
+                            if let (Some(value), Some(path)) = (file, &layer.path) {
+                                figment = figment.merge(CapturedFile {
+                                    path,
+                                    value: &value.raw,
+                                });
+                            }
+                        }
+                    }
+                    ENV_VARS_PRIORITY => figment = figment.merge(Serialized::defaults(&self.env)),
+                    CLI_FLAGS_PRIORITY => figment = figment.merge(Serialized::globals(&cli_value)),
+                    _ => {}
+                }
+            }
+            if let Some(value) = overrides {
+                figment = figment.merge(Serialized::globals(value));
+            }
+            figment
+        };
+        let initial = merge(false, false);
+        let team = initial
+            .extract_inner::<bool>("onboarding.team")
+            .unwrap_or(false);
+        let mut config: AppConfig = if team { merge(false, true) } else { initial }
+            .extract()
+            .map_err(extraction_error)?;
+        let trusted = merge(true, team);
+        let mut sandbox: crate::domain::models::SandboxConfig =
+            trusted.extract_inner("sandbox").map_err(extraction_error)?;
+        let trusted_sandbox = sandbox.clone();
+        let mut provenance = crate::domain::models::SandboxProvenance {
+            adapter_source: "built-in default".to_string(),
+            ignored: Vec::new(),
+            trusted_files: self
+                .layers
+                .iter()
+                .filter(|(l, v)| !untrusted(l) && v.is_some())
+                .filter_map(|(l, _)| l.path.clone())
+                .collect(),
+        };
+        for (layer, value) in self.layers.iter().rev() {
+            if !untrusted(layer) {
+                if value
+                    .as_ref()
+                    .and_then(|v| v.view.pointer("/sandbox/adapter"))
+                    .is_some()
+                {
+                    if let Some(path) = &layer.path {
+                        provenance.adapter_source = path.display().to_string();
+                    }
+                }
+                continue;
+            }
+            let table = if layer.priority == ACTIVE_PROFILE_PRIORITY {
+                profile.as_ref()
+            } else {
+                value.as_ref().map(|v| &v.view)
+            };
+            if let Some(table) = table.and_then(|v| v.get("sandbox")) {
+                let label = layer
+                    .path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "the active profile".to_string());
+                tighten_sandbox(&mut sandbox, &mut provenance, &label, table);
+            }
+        }
+        let explicit_adapter = if overrides
+            .and_then(|v| v.pointer("/sandbox/adapter"))
+            .is_some()
+        {
+            Some("-c sandbox.adapter")
+        } else if cli.sandbox_adapter.is_some() {
+            Some("--sandbox-adapter")
+        } else if self.env.pointer("/sandbox/adapter").is_some() {
+            Some("RUSTAIN_SANDBOX__ADAPTER")
+        } else {
+            None
+        };
+        if let Some(source) = explicit_adapter {
+            sandbox.adapter = trusted_sandbox.adapter;
+            provenance.adapter_source = source.to_string();
+        }
+        if overrides
+            .and_then(|v| v.pointer("/sandbox/network"))
+            .is_some()
+            || self.env.pointer("/sandbox/network").is_some()
+        {
+            sandbox.network = trusted_sandbox.network;
+        }
+        sandbox.provenance = provenance;
+        config.sandbox = sandbox;
+        register_configured_credential_names(&config);
+        #[cfg(feature = "models-dev")]
+        crate::adapters::models_dev::merge_into_config(&mut config);
+        Ok(config)
     }
 }
 
@@ -316,25 +600,7 @@ pub fn try_load_with_config_overrides(
     profile_resolver: &dyn ProfileResolver,
     cli_config_overrides: Option<&Value>,
 ) -> Result<AppConfig, DomainError> {
-    let figment = build_figment(cli, profile_resolver, cli_config_overrides);
-
-    let config: AppConfig = figment.extract().map_err(|e| {
-        DomainError::Config(ConfigError::Extract {
-            reason: e.to_string(),
-        })
-    })?;
-    register_configured_credential_names(&config);
-
-    // models.dev live pricing: overlay the cached snapshot onto the bundled +
-    // user-merged `config.pricing` (config wins, models.dev fills gaps). No
-    // network here — the background refresh task keeps the disk cache fresh.
-    #[cfg(feature = "models-dev")]
-    let config = {
-        let mut config = config;
-        crate::adapters::models_dev::merge_into_config(&mut config);
-        config
-    };
-    Ok(config)
+    ConfigSnapshot::capture(cli)?.load(cli, profile_resolver, cli_config_overrides)
 }
 
 /// The team defaults layer (Story 21.14 D16): what `[onboarding] team = true` supplies below
@@ -350,6 +616,7 @@ pub fn team_defaults() -> Value {
     })
 }
 
+#[cfg(test)]
 /// Build the full config figment chain.
 ///
 /// File-layer paths are derived from `config_layer_paths()` (the shared
@@ -360,7 +627,13 @@ fn build_figment(
     profile_resolver: &dyn ProfileResolver,
     cli_config_overrides: Option<&Value>,
 ) -> Figment {
-    let layers = match crate::adapters::cli::config_cmd::config_layer_paths(cli) {
+    let layers = config_layers(cli);
+    layered_figment(cli, &layers, profile_resolver, cli_config_overrides, None)
+}
+
+#[cfg(test)]
+fn config_layers(cli: &Cli) -> Vec<crate::adapters::cli::config_cmd::LayerDescriptor> {
+    match crate::adapters::cli::config_cmd::config_layer_paths(cli) {
         Ok(layers) => layers,
         Err(e) => {
             tracing::error!("Failed to resolve config layer paths: {e}");
@@ -368,10 +641,61 @@ fn build_figment(
             // (if default-only) configuration rather than panicking.
             Vec::new()
         }
-    };
-    layered_figment(cli, &layers, profile_resolver, cli_config_overrides, None)
+    }
 }
 
+/// Apply one untrusted layer's `[sandbox]` table: tightening only.
+fn tighten_sandbox(
+    sandbox: &mut crate::domain::models::SandboxConfig,
+    provenance: &mut crate::domain::models::SandboxProvenance,
+    label: &str,
+    table: &Value,
+) {
+    let rank = |adapter: &str| match adapter {
+        "noop" => Some(0),
+        "auto" => Some(1),
+        "landlock" => Some(2),
+        _ => None,
+    };
+    let ignored = |key: &str, provenance: &mut crate::domain::models::SandboxProvenance| {
+        provenance.ignored.push(format!(
+            "Ignored `[sandbox].{key}` in {label}: exposed configuration can only tighten the \
+             sandbox."
+        ));
+    };
+    if let Some(adapter) = table.get("adapter").and_then(Value::as_str) {
+        match (rank(adapter), rank(&sandbox.adapter)) {
+            (Some(new), Some(current)) if new > current => {
+                sandbox.adapter = adapter.to_string();
+                provenance.adapter_source = label.to_string();
+            }
+            (Some(new), Some(current)) if new == current => {}
+            _ => ignored(&format!("adapter = \"{adapter}\""), provenance),
+        }
+    }
+    match table.get("network").and_then(Value::as_bool) {
+        Some(false) => sandbox.network = false,
+        Some(true) if !sandbox.network => ignored("network = true", provenance),
+        _ => {}
+    }
+    if let Some(paths) = table.get("deny_read").and_then(Value::as_array) {
+        for path in paths.iter().filter_map(Value::as_str) {
+            let path = std::path::PathBuf::from(path);
+            if !sandbox.deny_read.contains(&path) {
+                sandbox.deny_read.push(path);
+            }
+        }
+    }
+    if table
+        .get("writable_roots")
+        .and_then(Value::as_array)
+        .is_some_and(|roots| !roots.is_empty())
+    {
+        ignored("writable_roots", provenance);
+    }
+}
+
+#[cfg(test)]
 /// Merge `layers` once; when the result says `onboarding.team = true` (from a file, the
 /// environment or `-c`), merge them again with the team defaults layer directly above the
 /// active-profile layer. One extra in-memory pass at load and reload, never per draw. `env` is
@@ -418,21 +742,14 @@ pub fn load_from_explicit_layers(
     cli_config_overrides: Option<&Value>,
     env: &Value,
 ) -> Result<AppConfig, DomainError> {
-    let config: AppConfig = layered_figment(
-        cli,
+    let workspace = crate::infrastructure::paths::workspace_dir().map_err(config_error)?;
+    ConfigSnapshot::from_layers(
         layers,
-        profile_resolver,
-        cli_config_overrides,
-        Some(env),
-    )
-    .extract()
-    .map_err(|e| {
-        DomainError::Config(ConfigError::Extract {
-            reason: e.to_string(),
-        })
-    })?;
-    register_configured_credential_names(&config);
-    Ok(config)
+        env.clone(),
+        workspace,
+        crate::infrastructure::sandbox::HostPaths::detect(),
+    )?
+    .load(cli, profile_resolver, cli_config_overrides)
 }
 
 /// Q-6 AC1: the resolved provider selectors' credential variable names join the
@@ -445,6 +762,7 @@ fn register_configured_credential_names(config: &AppConfig) {
     );
 }
 
+#[cfg(test)]
 fn merge_layers(
     cli: &Cli,
     layers: &[crate::adapters::cli::config_cmd::LayerDescriptor],
@@ -504,37 +822,7 @@ fn merge_layers(
     figment
 }
 
-/// Back-compat entry point for code that hasn't migrated to the new signature.
-/// Used during the transitional period of Story 8.1's ArcSwap migration.
-pub fn load_default() -> AppConfig {
-    let cli = Cli {
-        log_level: Some("info".to_string()),
-        command: None,
-        new: false,
-        session: None,
-        snapshot_retention: None,
-        config_file: None,
-        model: None,
-        config_override: Vec::new(),
-        profile: None,
-        persona: None,
-        memory: None,
-        session_adapter: None,
-        tools: None,
-        channels: None,
-        scheduler: None,
-        context: None,
-        tool_exposure: None,
-        skill_exposure: None,
-        sandbox_adapter: None,
-        serve_a2a: None,
-    };
-    load(
-        &cli,
-        &crate::adapters::profile_resolver::noop::NoopProfileResolver,
-    )
-}
-
+#[cfg(test)]
 /// Merge a TOML file into the figment if it exists AND parses.
 fn merge_toml_if_valid(figment: Figment, path: &Path, label: &str) -> Figment {
     if !path.exists() {
@@ -570,6 +858,7 @@ fn merge_toml_if_valid(figment: Figment, path: &Path, label: &str) -> Figment {
     figment.merge(Toml::file(path))
 }
 
+#[cfg(test)]
 /// Merge a JSON file into the figment if it exists AND parses.
 /// Story 8.1 AC-4 — CC-compatible `rustain-settings.json` override layer.
 fn merge_json_if_valid(figment: Figment, path: &Path, label: &str) -> Figment {

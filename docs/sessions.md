@@ -1,16 +1,24 @@
 # Session management
 
-Rustain stores conversation sessions per workspace under `.claude/sessions/`,
-next to the project they belong to (git-repo-local, like `.git`). Cross-
-workspace `session list --all` uses a separate hint registry at
-`~/.rustain/workspaces.json` populated on the first successful save per workspace.
+Rustain stores conversation sessions outside the workspace at
+`$RUSTAIN_DATA_DIR/session-stores/v1/<workspace-key>/sessions/` (default data
+directory: `~/.rustain`). The key is the full BLAKE3 hash of the canonical
+workspace pathname; aliases of the same directory share an address. Moving a
+workspace changes its address; a matching directory name is not a restore
+key. Use the same data root across the TUI, daemon, `ask`, and ACP clients.
+`session list --all` uses a workspace hint registry at
+`$RUSTAIN_DATA_DIR/workspaces.json`, populated after activation or a successful
+save.
 
 ## Ordering and shared writers
 
 Several Rustain processes (a TUI, the daemon, `ask`, an ACP client) may open and
 write the same session. Every writer coordinates through one authority per
-session: `.claude/sessions/.rustain-authority/<id>.{lock,seq,auth.json}`, outside
+session: `sessions/.rustain-authority/<id>.{lock,seq,auth.json}`, outside
 both transcript layouts and outside the deletable `<id>/` directory.
+Rustain refuses authority files or scratch guards that are redirected, shared
+by hard link, or writable by another user. Exhausted authority counters return
+an error rather than wrapping; neither condition is treated as a missing session.
 
 - **Capture and refusal.** A conversation is loaded or created against a base
   (an incarnation plus an accepted version). Every clone of it is a capture that
@@ -48,15 +56,29 @@ both transcript layouts and outside the deletable `<id>/` directory.
   is a memory-mapped counter. A network or overlay filesystem is not supported
   for shared writers; there is no process-local fallback that pretends
   otherwise. Windows is not a supported platform.
-- Upgraded writers coordinate with each other. An **old** Rustain does not know
-  the authority and writes unlocked, so an upgrade must never overlap old and
-  new writers on one store: stop every Rustain process (including the daemon)
-  that uses the sessions directory, upgrade, then start; to roll back, stop
-  all processes again before starting the old build. Alternatively run the two
-  builds on separate sessions directories. The new authority cannot stop an old
-  binary.
-- The first upgraded write of an existing session adopts it: its transcript is
-  kept and a new authority record starts at version 1.
+- For a workspace with a legacy `.claude/sessions` directory, stop every
+  Rustain writer first: TUI, daemon and automatic restart, `ask`, ACP, and
+  scheduled jobs. In that workspace run
+  `rustain session upgrade-store --ack-offline`, then start current writers.
+  The acknowledgement affirms no old writer is still running or will restart
+  against that source. A new workspace with no history needs no upgrade.
+- Upgrade validates the legacy history before publishing the new store. An
+  invalid or unsettled record can block activation. The old source is kept
+  untouched and is no longer read or written once the new store is active.
+  Do not downgrade against that stale source expecting later writes to appear.
+  For backup, quiesce writers and back up the active bucket with its identity,
+  completion record, and authority directory.
+- If upgrade is interrupted before publication, retry the same offline command.
+  A `.stage-<workspace-key>-*` directory is never opened as an active bucket.
+  Keep it while any upgrade might be running; it is not a backup.
+- With sandbox enforcement, put the external store outside every writable
+  root granted to tools, including configured extra roots and temporary and
+  cache locations. When that separation cannot be established, startup
+  refuses the binding instead of falling back. Sandbox-off runs use the same
+  external layout without claiming kernel-enforced write isolation.
+  Explicit file rewind without the worker still resolves targets through held
+  workspace directories and refuses symlink traversal. This is not a sandbox
+  or an atomic conflict check against another unrestricted process.
 
 ### Abandoned write scratch
 

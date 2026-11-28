@@ -119,7 +119,15 @@ fn test_e2e_migrate_without_from_is_clap_error() {
 
 #[tokio::test]
 async fn test_e2e_migrate_unknown_source_errors() {
-    let result = run_migrate("aider".to_string(), None, false, false, false).await;
+    let result = run_migrate(
+        "aider".to_string(),
+        None,
+        false,
+        false,
+        false,
+        Default::default(),
+    )
+    .await;
     let err = result.expect_err("unknown source must fail");
     let exit = err
         .downcast_ref::<rustain::infrastructure::startup::SubcommandExit>()

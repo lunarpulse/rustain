@@ -13,6 +13,8 @@ use crate::domain::ports::SecurityPort;
 
 pub struct SecurityAdapter {
     workspace_path: PathBuf,
+    /// `workspace_path` resolved once, at construction: the path rule's root.
+    confinement_root: PathBuf,
     blocked_commands: Vec<String>,
     blocked_paths: Vec<String>,
     mode: Arc<AtomicU8>,
@@ -27,6 +29,9 @@ pub struct SecurityAdapter {
     /// runtime benefit. This exception is INTENTIONAL and PERMANENT, not a
     /// to-fix item. See ADR-07-01 (Epic 7 retro AI-7.5, closes DF-158).
     active_skill_dirs: std::sync::RwLock<std::collections::HashSet<PathBuf>>, // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: PERMANENT per ADR-07-01 (closes DF-158); short critical sections, never across await.
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    active_skill_roots:
+        std::sync::RwLock<std::collections::HashMap<PathBuf, (PathBuf, Arc<std::fs::File>)>>, // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: short registry work only, no file I/O under lock.
 }
 
 impl SecurityAdapter {
@@ -49,11 +54,17 @@ impl SecurityAdapter {
             .collect();
 
         Self {
+            // Resolved once (Story 23.1 security review R2-H1): a root later
+            // swapped for a symlink must not move the confinement boundary.
+            confinement_root: std::fs::canonicalize(&workspace_path)
+                .unwrap_or_else(|_| workspace_path.clone()),
             workspace_path,
             blocked_commands,
             blocked_paths,
             mode: Arc::new(AtomicU8::new(PermissionMode::Normal as u8)),
             active_skill_dirs: std::sync::RwLock::new(std::collections::HashSet::new()), // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: PERMANENT per ADR-07-01 (closes DF-158); short critical sections, never across await.
+            #[cfg(all(target_os = "linux", feature = "sandbox"))]
+            active_skill_roots: Default::default(),
         }
     }
 
@@ -106,7 +117,7 @@ impl SecurityAdapter {
         provenance: FileContextProvenance,
     ) -> Result<PathAccessType, PermissionError> {
         crate::adapters::path_confinement::confine(
-            &self.workspace_path,
+            &self.confinement_root,
             &self.blocked_paths,
             path,
             op,
@@ -153,7 +164,22 @@ impl SecurityPort for SecurityAdapter {
     }
 
     fn add_active_skill_dir(&self, dir: PathBuf) {
-        let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+        let canonical = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            if let Ok(root) = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(&canonical)
+            {
+                if let Ok(mut roots) = self.active_skill_roots.write() {
+                    roots
+                        .entry(canonical.clone())
+                        .or_insert_with(|| (dir, Arc::new(root)));
+                }
+            }
+        }
         if let Ok(mut dirs) = self.active_skill_dirs.write() {
             dirs.insert(canonical);
         }
@@ -164,6 +190,71 @@ impl SecurityPort for SecurityAdapter {
         if let Ok(mut dirs) = self.active_skill_dirs.write() {
             dirs.remove(&canonical);
         }
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        if let Ok(mut roots) = self.active_skill_roots.write() {
+            roots.retain(|path, (registered, _)| path != &canonical && registered != dir);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    fn read_active_skill_file(&self, path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+        use crate::adapters::path_confinement::{WORKSPACE_FILE_LIMIT, open_regular_read_beneath};
+        use std::io::{Error, ErrorKind, Read as _};
+
+        let denied = || Error::from(ErrorKind::PermissionDenied);
+        if path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err(denied());
+        }
+        let absolute = self.confinement_root.join(path);
+        let blocked = |candidate: &Path| {
+            self.blocked_paths
+                .iter()
+                .any(|prefix| candidate.starts_with(prefix))
+        };
+        if blocked(&absolute) {
+            return Err(denied());
+        }
+        let canonical = std::fs::canonicalize(&absolute).ok();
+        let (root, relative) = {
+            let roots = self.active_skill_roots.read().map_err(|_| denied())?;
+            // A direct name of an approved root is relative to the held root.
+            // A workspace alias may name a skill only if its resolved spelling
+            // identifies a root that was separately registered, not a new one.
+            let locate = |candidate: &Path| {
+                if blocked(candidate) {
+                    return None;
+                }
+                roots
+                    .iter()
+                    .filter_map(|(prefix, (_, root))| {
+                        let relative = candidate.strip_prefix(prefix).ok()?;
+                        (!relative.as_os_str().is_empty()).then_some((prefix, root, relative))
+                    })
+                    .max_by_key(|(prefix, _, _)| prefix.as_os_str().len())
+                    .map(|(_, root, relative)| (Arc::clone(root), relative.to_path_buf()))
+            };
+            locate(&absolute)
+                .or_else(|| canonical.as_deref().and_then(locate))
+                .ok_or_else(denied)?
+        };
+        let file = match open_regular_read_beneath(&root, &relative) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut bytes = Vec::new();
+        file.take(WORKSPACE_FILE_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > WORKSPACE_FILE_LIMIT {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "skill file exceeds 64 MiB",
+            ));
+        }
+        Ok(Some(bytes))
     }
 
     fn current_mode(&self) -> PermissionMode {
@@ -219,6 +310,10 @@ impl SecurityPort for HeadlessSecurityAdapter {
     }
     fn add_active_skill_dir(&self, dir: PathBuf) {
         self.0.add_active_skill_dir(dir)
+    }
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    fn read_active_skill_file(&self, path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+        self.0.read_active_skill_file(path)
     }
     fn remove_active_skill_dir(&self, dir: &Path) {
         self.0.remove_active_skill_dir(dir)

@@ -679,7 +679,7 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub(crate) fn new(server: &MockServer) -> Self {
-        let home = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir_in(env!("HOME")).unwrap();
         let evidence = std::env::var_os("RUSTAIN_TEST_GEMINI_CLI_EVIDENCE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
@@ -749,6 +749,7 @@ impl Fixture {
             held,
         };
         std::fs::create_dir_all(fixture.home.path().join("config")).unwrap();
+        std::fs::create_dir_all(fixture.home.path().join("workspace")).unwrap();
         let config = "model = \"gemini-3.1-pro-preview\"\n\n[provider.gemini]\nkind = \"google-gemini-cli\"\nprovider_id = \"google-gemini-cli\"\nmodel_id = \"gemini-3.1-pro-preview\"\napi_key_env = \"\"\nenabled = true\ndiscover_models = true\n";
         fixture.config(config);
         fixture.json("binary.json", &json!({
@@ -785,14 +786,14 @@ impl Fixture {
         command
             .env_clear()
             .envs(&self.env)
-            .current_dir(self.home.path())
+            .current_dir(self.home.path().join("workspace"))
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         self.json(&format!("{label}.command.json"), &json!({
-            "program": self.binary, "args": args, "cwd": self.home.path(),
+            "program": self.binary, "args": args, "cwd": self.home.path().join("workspace"),
             "env_clear": true,
             "env": self.env.iter().map(|(key, value)| (*key, value.to_string_lossy().into_owned())).collect::<BTreeMap<_, _>>(),
             "stdin": "null", "timeout_seconds": COMMAND_TIMEOUT.as_secs(),
@@ -1091,9 +1092,12 @@ async fn k12_real_debug_binary_login_status_two_turn_ask_logout() {
         let status_json: Value = serde_json::from_slice(&status.stdout).unwrap();
         assert_eq!(provider_row(&status_json, PROVIDER)["source"], "oauth");
 
-        // A real built-in tool, run non-interactively inside the temporary HOME.
-        std::fs::write(fixture.home.path().join("notes.txt"), format!("{NOTE}\n")).unwrap();
-        let ask = fixture.run("ask", &["ask", "read the notes", "--output-format", "json", "--yolo"]).await;
+        // A real built-in tool, run non-interactively inside the fixture workspace.
+        std::fs::write(fixture.home.path().join("workspace/notes.txt"), format!("{NOTE}\n")).unwrap();
+        // Provider fidelity, not confinement.
+        let ask = fixture
+            .run("ask", &["ask", "read the notes", "--output-format", "json", "--yolo", "--sandbox-adapter", "noop"])
+            .await;
         let ask_out = String::from_utf8_lossy(&ask.stdout).into_owned();
         let ask_err = String::from_utf8_lossy(&ask.stderr).into_owned();
         for marker in SIGNATURES.iter().copied().chain(["thoughtSignature", "gemini_parts", "GEMINI-THOUGHT-MARK"]) {

@@ -18,7 +18,8 @@ use crate::domain::ports::AuthStorePort;
 use crate::infrastructure::subagent::{NodeJournal, NodeTree};
 
 use super::agent::{
-    AcpCoreFactory, CoreFactory, PermissionAsk, RustainAcpAgent, SessionNotify, SharedSessions,
+    AcpCoreFactory, AdmissionCleanup, CoreFactory, PermissionAsk, RustainAcpAgent, SessionNotify,
+    SharedSessions,
 };
 
 /// Deterministic checkpoints for the real session bridge and SDK pump.
@@ -95,6 +96,28 @@ pub fn deterministic_acp_id_source() -> Rc<dyn Fn() -> String> {
         n.to_string()
     })
 }
+/// Observe a closed Unix input pipe without competing with the SDK reader.
+/// POLLHUP is reported even when unread input remains in the pipe.
+#[cfg(unix)]
+async fn stdin_hangup() {
+    loop {
+        let mut fd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: 0,
+            revents: 0,
+        };
+        // SAFETY: fd points to one initialized pollfd; a zero timeout does not block.
+        if unsafe { libc::poll(&mut fd, 1, 0) } > 0 && fd.revents & libc::POLLHUP != 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(not(unix))]
+async fn stdin_hangup() {
+    std::future::pending().await
+}
 
 /// Run rustain as an ACP agent over process stdio.
 pub async fn run_acp(
@@ -106,16 +129,58 @@ pub async fn run_acp(
 ) -> Result<()> {
     let outgoing = tokio::io::stdout().compat_write();
     let incoming = tokio::io::stdin().compat();
-    serve_acp_with_io(
+    tracing::debug!(target: "acp", ?client_profile, "ACP client profile selected; R1 profiles are behavior-identical");
+    // Story 23.1 (code review CR231-03, R2-03, R2-04): SIGINT/SIGTERM is
+    // raced against the whole protocol IO, not observed through stdin, so a
+    // client that stops reading stdout cannot hide it. The serve loop then
+    // stops every MCP owner it composed and returns; exit 128 + signo.
+    let signalled = Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let eof_timeout = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let until = {
+        let signalled = signalled.clone();
+        let eof_timeout = eof_timeout.clone();
+        Box::pin(async move {
+            tokio::select! {
+                signo = crate::adapters::stop_signal::next_stop_signal() => {
+                    tracing::info!(target: "acp", signo, "interrupted: stopping sessions and MCP servers");
+                    signalled.store(signo, std::sync::atomic::Ordering::Relaxed);
+                    crate::adapters::stop_signal::exit_on_second_signal();
+                }
+                () = async {
+                    stdin_hangup().await;
+                    // Allow the SDK to drain input and responses normally. This
+                    // matches the existing five-second MCP shutdown grace.
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                } => {
+                    eof_timeout.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }) as LocalBoxFuture<'static, ()>
+    };
+    let core_factory = acp_core_factory(app_config.clone(), persona, None);
+    let result = serve_acp_factory_until(
         outgoing,
         incoming,
         app_config,
         workspace,
         model_override,
-        client_profile,
-        persona,
+        core_factory,
+        until,
     )
-    .await
+    .await;
+    let signo = signalled.load(std::sync::atomic::Ordering::Relaxed);
+    if signo != 0 {
+        // Sessions and every composed MCP owner are already stopped. Exit
+        // now: the blocking stdin read still pending on the runtime's thread
+        // pool would otherwise hold the runtime's shutdown.
+        std::process::exit(128 + signo);
+    }
+    if eof_timeout.load(std::sync::atomic::Ordering::Relaxed) {
+        // A blocked Tokio stdout worker must not keep the process alive after
+        // the owned-session cleanup has completed.
+        std::process::exit(1);
+    }
+    result
 }
 
 /// Serve ACP over caller-provided byte streams with production composition.
@@ -137,20 +202,7 @@ where
     R: AsyncRead + Unpin + 'static,
 {
     tracing::debug!(target: "acp", ?client_profile, "ACP client profile selected; R1 profiles are behavior-identical");
-    let factory_config = app_config.clone();
-    let core_factory: AcpCoreFactory = Rc::new(move |cwd, mcp_servers| {
-        crate::infrastructure::composition::build_acp_core(
-            &factory_config,
-            cwd,
-            false,
-            mcp_servers,
-            Arc::clone(&persona),
-        )
-        .map_err(|e| {
-            tracing::error!("ACP build_acp_core failed: {e:#}");
-            acp::Error::internal_error()
-        })
-    });
+    let core_factory = acp_core_factory(app_config.clone(), persona, None);
     serve_acp_with_acp_core_factory(
         outgoing,
         incoming,
@@ -160,6 +212,48 @@ where
         core_factory,
     )
     .await
+}
+
+/// The production per-session ACP factory over an unstarted composition
+/// (`probe = None`: the running host). A `[sandbox]` refusal (Landlock
+/// required but unavailable) reaches the operator as a stderr line and the
+/// client as the protocol error's data, never only the log (Story 23.1 review
+/// CR231-07).
+///
+pub fn acp_core_factory(
+    app_config: AppConfig,
+    persona: Arc<dyn crate::domain::ports::PersonaPort>,
+    probe: Option<crate::infrastructure::sandbox::SandboxProbe>,
+) -> AcpCoreFactory {
+    Rc::new(move |cwd, mcp_servers| {
+        let probe = probe
+            .clone()
+            .unwrap_or_else(crate::infrastructure::sandbox::SandboxProbe::detect);
+        crate::infrastructure::composition::build_acp_core_unstarted_with_probe(
+            &app_config,
+            cwd,
+            false,
+            mcp_servers,
+            Arc::clone(&persona),
+            &probe,
+        )
+        .map_err(|e| {
+            tracing::error!("ACP build_acp_core failed: {e:#}");
+            match e {
+                crate::domain::errors::AdapterCompositionError::Sandbox(notice) => {
+                    eprintln!("{notice}");
+                    acp::Error::internal_error().data(serde_json::json!({ "sandbox": notice }))
+                }
+                crate::domain::errors::AdapterCompositionError::AdapterConstructionFailed {
+                    port: crate::domain::models::PortDimension::Session,
+                    source,
+                    ..
+                } => acp::Error::internal_error()
+                    .data(serde_json::json!({ "session_store": source.to_string() })),
+                _ => acp::Error::internal_error(),
+            }
+        })
+    })
 }
 
 /// Serve ACP over caller-provided byte streams with injected turn composition.
@@ -246,6 +340,34 @@ where
     W: AsyncWrite + Unpin + 'static,
     R: AsyncRead + Unpin + 'static,
 {
+    serve_acp_factory_until(
+        outgoing,
+        incoming,
+        app_config,
+        workspace,
+        model_override,
+        core_factory,
+        Box::pin(std::future::pending()),
+    )
+    .await
+}
+
+/// [`serve_acp_with_acp_core_factory`], also ending when `until` completes
+/// (the stdio front door's stop signal): whatever the transport is doing,
+/// sessions and every composed MCP owner are stopped before it returns.
+async fn serve_acp_factory_until<W, R>(
+    outgoing: W,
+    incoming: R,
+    app_config: AppConfig,
+    workspace: PathBuf,
+    model_override: Option<String>,
+    core_factory: AcpCoreFactory,
+    until: LocalBoxFuture<'static, ()>,
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin + 'static,
+    R: AsyncRead + Unpin + 'static,
+{
     let clock = Arc::new(SystemClock::default());
     let now_fn = {
         let clock = clock.clone();
@@ -269,7 +391,9 @@ where
         workspace.clone(),
         domain_tx,
     );
-    let result = serve_acp_with_acp_core_factory_and_node_tree(
+    let auth_store: Arc<dyn AuthStorePort> =
+        Arc::new(crate::adapters::auth_store::FileAuthStore::new());
+    let result = serve_acp_inner(
         outgoing,
         incoming,
         app_config,
@@ -278,6 +402,8 @@ where
         node_tree,
         workspace,
         default_acp_id_source(),
+        auth_store,
+        until,
     )
     .await;
     event_observer.abort();
@@ -415,9 +541,171 @@ where
     W: AsyncWrite + Unpin + 'static,
     R: AsyncRead + Unpin + 'static,
 {
+    serve_acp_inner(
+        outgoing,
+        incoming,
+        app_config,
+        model_override,
+        core_factory,
+        node_tree,
+        default_workspace,
+        id_source,
+        auth_store,
+        Box::pin(std::future::pending()),
+    )
+    .await
+}
+
+/// All composed tool sets stay owned until their cleanup task finishes.
+#[derive(Default)]
+pub(crate) struct McpOwners {
+    closed: Cell<bool>,
+    tools: RefCell<Vec<McpOwner>>,
+    drains: RefCell<tokio::task::JoinSet<()>>,
+}
+
+struct McpOwner {
+    tools: Arc<dyn crate::domain::ports::ToolSetPort>,
+    stopping: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+impl McpOwners {
+    /// `factory`, recording each core it composes; refused once closed.
+    fn admit(self: &Rc<Self>, factory: AcpCoreFactory) -> AcpCoreFactory {
+        let owners = Rc::clone(self);
+        Rc::new(move |cwd, mcp_servers| {
+            if owners.closed.get() {
+                return Err(acp::Error::internal_error());
+            }
+            // Record the core before its request can yield, including cores
+            // that never reach the session map.
+            let core = factory(cwd, mcp_servers)?;
+            let mut entries = owners.tools.borrow_mut();
+            if let Some(entry) = entries
+                .iter()
+                .find(|entry| Arc::ptr_eq(&entry.tools, &core.tools))
+            {
+                if entry.stopping.is_some() {
+                    return Err(acp::Error::internal_error());
+                }
+            } else {
+                entries.push(McpOwner {
+                    tools: Arc::clone(&core.tools),
+                    stopping: None,
+                });
+            }
+            Ok(core)
+        })
+    }
+
+    /// Run each stop in an owned task: cancelling the caller must not discard
+    /// drained supervisor handles or interrupt child reaping.
+    pub(crate) async fn stop(self: &Rc<Self>, tools: &Arc<dyn crate::domain::ports::ToolSetPort>) {
+        let mut done = {
+            let mut entries = self.tools.borrow_mut();
+            let Some(entry) = entries
+                .iter_mut()
+                .find(|entry| Arc::ptr_eq(&entry.tools, tools))
+            else {
+                return;
+            };
+            if let Some(done) = &entry.stopping {
+                done.clone()
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(false);
+                entry.stopping = Some(rx.clone());
+                let tools = Arc::clone(tools);
+                let owners = Rc::clone(self);
+                let mut drains = self.drains.borrow_mut();
+                while let Some(result) = drains.try_join_next() {
+                    if let Err(error) = result {
+                        tracing::error!(%error, "ACP MCP cleanup task failed");
+                    }
+                }
+                drains.spawn_local(async move {
+                    stop_mcp_owner(&tools).await;
+                    owners
+                        .tools
+                        .borrow_mut()
+                        .retain(|entry| !Arc::ptr_eq(&entry.tools, &tools));
+                    tx.send_replace(true);
+                });
+                rx
+            }
+        };
+        while !*done.borrow_and_update() {
+            if done.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    async fn stop_orphans(self: &Rc<Self>) {
+        loop {
+            let orphan = self
+                .tools
+                .borrow()
+                .iter()
+                .find(|entry| entry.stopping.is_none() && Arc::strong_count(&entry.tools) == 1)
+                .map(|entry| Arc::clone(&entry.tools));
+            let Some(tools) = orphan else { break };
+            self.stop(&tools).await;
+        }
+    }
+
+    async fn stop_all(self: &Rc<Self>) {
+        self.closed.set(true);
+        let all: Vec<_> = self
+            .tools
+            .borrow()
+            .iter()
+            .map(|entry| Arc::clone(&entry.tools))
+            .collect();
+        for tools in all {
+            self.stop(&tools).await;
+        }
+        let mut drains = std::mem::take(&mut *self.drains.borrow_mut());
+        while let Some(result) = drains.join_next().await {
+            if let Err(error) = result {
+                tracing::error!(%error, "ACP MCP cleanup task failed");
+            }
+        }
+    }
+}
+
+async fn stop_mcp_owner(tools: &Arc<dyn crate::domain::ports::ToolSetPort>) {
+    if let Some(composite) = tools
+        .as_any()
+        .downcast_ref::<crate::adapters::composite_toolset_adapter::CompositeToolsetAdapter>(
+    ) {
+        composite.stop_mcp_connections().await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_acp_inner<W, R>(
+    outgoing: W,
+    incoming: R,
+    app_config: AppConfig,
+    model_override: Option<String>,
+    core_factory: AcpCoreFactory,
+    node_tree: NodeTree,
+    default_workspace: PathBuf,
+    id_source: Rc<dyn Fn() -> String>,
+    auth_store: Arc<dyn AuthStorePort>,
+    until: LocalBoxFuture<'static, ()>,
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin + 'static,
+    R: AsyncRead + Unpin + 'static,
+{
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async move {
+            let owners = Rc::new(McpOwners::default());
+            let child_cleanup = crate::adapters::stop_signal::ChildCleanupBarrier::default();
+            let admission_cleanup = Rc::new(AdmissionCleanup::default());
+            let core_factory = owners.admit(core_factory);
             let sessions: SharedSessions = Rc::new(RefCell::new(HashMap::new()));
             let cleanup_sessions = sessions.clone();
             let cleanup_tree = node_tree.clone();
@@ -434,14 +722,44 @@ where
                 sessions,
                 node_tree,
                 auth_store,
+                child_cleanup.clone(),
+                admission_cleanup.clone(),
+                owners.clone(),
                 id_source,
             );
+            // The SDK spawns a dispatcher and detached request handlers.
+            // Track them so shutdown can stop and join them before the
+            // session and MCP ownership snapshots are taken.
+            let request_tasks = Rc::new(RefCell::new(
+                HashMap::<u64, tokio::task::JoinHandle<()>>::new(),
+            ));
+            let spawned_tasks = Rc::clone(&request_tasks);
+            let next_task = Cell::new(0_u64);
+            let task_owners = Rc::clone(&owners);
             let (conn, handle_io) = acp::AgentSideConnection::new(
                 agent,
                 outgoing,
                 incoming,
-                |fut: LocalBoxFuture<'static, ()>| {
-                    tokio::task::spawn_local(fut);
+                move |fut: LocalBoxFuture<'static, ()>| {
+                    let id = next_task.get();
+                    next_task.set(id.wrapping_add(1));
+                    let tasks = Rc::clone(&spawned_tasks);
+                    let task_owners = Rc::clone(&task_owners);
+                    let handle = tokio::task::spawn_local(async move {
+                        struct RemoveTask(
+                            Rc<RefCell<HashMap<u64, tokio::task::JoinHandle<()>>>>,
+                            u64,
+                        );
+                        impl Drop for RemoveTask {
+                            fn drop(&mut self) {
+                                self.0.borrow_mut().remove(&self.1);
+                            }
+                        }
+                        let _remove = RemoveTask(tasks, id);
+                        fut.await;
+                        task_owners.stop_orphans().await;
+                    });
+                    spawned_tasks.borrow_mut().insert(id, handle);
                 },
             );
             let conn = Rc::new(conn);
@@ -483,7 +801,27 @@ where
             #[cfg(not(feature = "test-instrumentation"))]
             tokio::task::spawn_local(permission_pump);
 
-            let result = handle_io.await.map_err(anyhow::Error::from);
+            // The stop signal ends serving whatever the transport is doing (a
+            // blocked stdout write included); then no new core is admitted
+            // before the cleanup snapshot (code review R2-03, R2-04).
+            let result = tokio::select! {
+                result = handle_io => result.map_err(anyhow::Error::from),
+                () = until => Ok(()),
+            };
+            owners.closed.set(true);
+            // Direct-child ownership is supervised independently of session,
+            // approval, and MCP cleanup work.
+            let child_cleanup_task = tokio::task::spawn_local(async move {
+                child_cleanup.close_and_wait().await;
+            });
+            let tasks = std::mem::take(&mut *request_tasks.borrow_mut());
+            for task in tasks.values() {
+                task.abort();
+            }
+            for (_, task) in tasks {
+                let _ = task.await;
+            }
+            admission_cleanup.wait().await;
             // The session map is the ownership ledger for this ACP server.
             // Never infer transport membership from NodeTree ownership: the
             // tree may be shared with unrelated Self-rooted runtimes.
@@ -496,11 +834,10 @@ where
                         state.cancel.clone(),
                         Arc::clone(&state.core.approval),
                         state.conversation_id.clone(),
-                        Arc::clone(&state.core.tools),
                     )
                 })
                 .collect();
-            for (session_id, cancel, approval, conversation_id, tools) in cleanup {
+            for (session_id, cancel, approval, conversation_id) in cleanup {
                 let was_cancelled = cancel.is_cancelled();
                 // EOF must cancel execution before the LocalSet is dropped.
                 // Settle here as well: the scheduler need not be polled again
@@ -526,12 +863,10 @@ where
                 };
                 cleanup_tree.set_state(&agent_id, terminal_state).await;
                 cleanup_tree.deregister(&agent_id).await;
-                if let Some(composite) = tools.as_any().downcast_ref::<
-                    crate::adapters::composite_toolset_adapter::CompositeToolsetAdapter,
-                >() {
-                    composite.stop_mcp_connections().await;
-                }
             }
+            // Stop and join all owners, including displaced and in-flight cores.
+            owners.stop_all().await;
+            child_cleanup_task.await.map_err(anyhow::Error::from)?;
             result
         })
         .await

@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -13,9 +14,16 @@ SECRET = "sk-test-0123456789abcdef"
 STUB_RUSTAIN = r"""#!/bin/sh
 printf '%s\n' "$@" > "$(dirname "$0")/argv"
 printf '{"type":"tool_result","content":"HOME=/root DEEPSEEK_API_KEY=%s PATH=/bin"}\n' "$DEEPSEEK_API_KEY"
-mkdir -p .claude/sessions/s1
-printf '{"content":"DEEPSEEK_API_KEY=%s"}\n' "$DEEPSEEK_API_KEY" > .claude/sessions/s1/conversation.json
+bucket=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+store="$RUSTAIN_DATA_DIR/session-stores/v1/$bucket/sessions"
+mkdir -p "$store/s1" "$store/.rustain-authority"
+printf '{"content":"DEEPSEEK_API_KEY=%s"}\n' "$DEEPSEEK_API_KEY" > "$store/s1/conversation.json"
+printf '{"content":"DEEPSEEK_API_KEY=%s"}\n' "$DEEPSEEK_API_KEY" > "$store/s2.meta.json"
+printf 'internal state\n' > "$store/.rustain-authority/s1.lock"
+printf 'unrelated trial data\n' > "$RUSTAIN_DATA_DIR/unrelated.txt"
 echo "warning: key=$DEEPSEEK_API_KEY" >&2
+printf '%s\n' "$RUSTAIN_DATA_DIR" > "$(dirname "$0")/trial-data"
+exit "${STUB_EXIT:-0}"
 """
 
 
@@ -34,9 +42,9 @@ def run(tmp_path):
     key_file = tmp_path / "api-key"
     key_file.write_text(SECRET)
 
-    def invoke(**extra_env):
+    def invoke(runner=RUNNER, **extra_env):
         return subprocess.run(
-            ["bash", str(RUNNER), str(logs), str(instruction)],
+            ["bash", str(runner), str(logs), str(instruction)],
             cwd=workspace,
             env={
                 "PATH": f"{bin_dir}:{os.environ['PATH']}",
@@ -50,6 +58,7 @@ def run(tmp_path):
 
     invoke.workspace, invoke.logs, invoke.key_file = workspace, logs, key_file
     invoke.argv = bin_dir / "argv"
+    invoke.data_path = bin_dir / "trial-data"
     return invoke
 
 
@@ -88,8 +97,13 @@ def test_provider_key_never_reaches_the_collected_logs(run):
     assert "[redacted:DEEPSEEK_API_KEY]" in collected[
         run.logs / "sessions" / "s1" / "conversation.json"
     ]
+    assert "[redacted:DEEPSEEK_API_KEY]" in collected[
+        run.logs / "sessions" / "s2.meta.json"
+    ]
     assert not run.key_file.exists()
     assert not (run.workspace / ".claude").exists()
+    assert not (run.logs / "sessions" / ".rustain-authority").exists()
+    assert not (run.logs / "unrelated.txt").exists()
 
 
 def test_sessions_already_in_the_workspace_stay_there(run):
@@ -106,13 +120,33 @@ def test_sessions_already_in_the_workspace_stay_there(run):
     assert not (run.logs / "sessions" / "earlier").exists()
 
 
-def test_a_session_that_cannot_be_collected_is_kept_and_reported(run):
+@pytest.mark.parametrize(("ask_exit", "expected"), [(0, 3), (9, 9)])
+def test_failed_collection_retains_only_redacted_recovery(run, ask_exit, expected):
     # A file where the sessions directory should go makes the copy fail.
     (run.logs / "sessions").write_text("in the way")
 
-    result = run()
+    result = run(STUB_EXIT=str(ask_exit))
+    assert result.returncode == expected
+    assert "artifact collection incomplete" in result.stderr
+    assert SECRET not in result.stderr
+    line = next(line for line in result.stderr.splitlines() if "retained at " in line)
+    retained = Path(line.split("retained at ", 1)[1])
+    assert retained.parent == Path("/dev/shm") and retained.name.startswith("rustain-recovery.")
+    try:
+        for path in (retained / "s1" / "conversation.json", retained / "s2.meta.json"):
+            text = path.read_text()
+            assert SECRET not in text and "[redacted:DEEPSEEK_API_KEY]" in text
+        assert not Path(run.data_path.read_text().strip()).exists()
+        assert not (run.workspace / ".claude").exists()
+    finally:
+        shutil.rmtree(retained)
 
+
+def test_collector_startup_failure_publishes_no_raw_logs(run, tmp_path):
+    runner = tmp_path / RUNNER.name
+    shutil.copyfile(RUNNER, runner)
+    result = run(runner=runner)
     assert result.returncode == 3
-    assert "could not collect session s1" in result.stderr
-    kept = run.workspace / ".claude" / "sessions" / "s1" / "conversation.json"
-    assert "[redacted:DEEPSEEK_API_KEY]" in kept.read_text()
+    assert SECRET not in result.stderr
+    assert not list(run.logs.iterdir())
+    assert not Path(run.data_path.read_text().strip()).exists()

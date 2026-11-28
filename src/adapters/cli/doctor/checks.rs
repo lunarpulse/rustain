@@ -507,8 +507,8 @@ impl HealthCheck for TerminalDetailCheck {
 /// Check session storage directory, count sessions, detect corruption.
 pub struct SessionStorageCheck {
     pub workspace: Option<std::path::PathBuf>,
-    /// Override config dir for testability (to check if init has been run).
-    pub config_dir: Option<std::path::PathBuf>,
+    /// Optional data directory for a scoped diagnostic.
+    pub data_root: Option<std::path::PathBuf>,
 }
 
 #[async_trait]
@@ -536,80 +536,84 @@ impl HealthCheck for SessionStorageCheck {
             },
         };
 
-        let sessions_dir = paths::sessions_dir(&workspace);
+        use crate::infrastructure::session_store::{SessionStoreAddress, SessionStoreStatus};
 
-        if !sessions_dir.exists() {
-            // Check if init has been run (config.toml exists)
-            let init_run = match &self.config_dir {
-                Some(dir) => dir.join("config.toml").exists(),
-                None => paths::config_dir()
-                    .map(|d| d.join("config.toml").exists())
-                    .unwrap_or(false),
-            };
-
-            return if init_run {
-                CheckResult {
-                    name: self.name().to_string(),
-                    category: "session".to_string(),
-                    status: CheckStatus::Fail,
-                    message: "session directory missing".to_string(),
-                    fix: Some("Run 'rustain init' to create session storage".to_string()),
-                    latency: None,
-                    tier: CheckTier::ExitAffecting,
-                }
-            } else {
-                CheckResult {
-                    name: self.name().to_string(),
-                    category: "session".to_string(),
-                    status: CheckStatus::Pass,
-                    message: "not initialized".to_string(),
-                    fix: None,
-                    latency: None,
-                    tier: CheckTier::ExitAffecting,
-                }
-            };
-        }
-
-        let mut session_count: usize = 0;
-        let mut total_size: u64 = 0;
-        let mut corrupted: usize = 0;
-
-        match std::fs::read_dir(&sessions_dir) {
-            Ok(entries) => {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.ends_with(".meta.json"))
-                    {
-                        session_count += 1;
-                        if let Ok(meta) = std::fs::metadata(&path) {
-                            total_size += meta.len();
-                        }
-                        // Check valid JSON structure (not full deserialization)
-                        if let Ok(content) = std::fs::read_to_string(&path) {
-                            if serde_json::from_str::<serde_json::Value>(&content).is_err() {
-                                corrupted += 1;
-                            }
-                        } else {
-                            corrupted += 1;
-                        }
-                    }
-                }
-            }
-            Err(_) => {
+        let resolved = match &self.data_root {
+            Some(data_root) => SessionStoreAddress::resolve_at(&workspace, data_root.clone()),
+            None => SessionStoreAddress::resolve(&workspace),
+        };
+        let address = match resolved {
+            Ok(address) => address,
+            Err(error) => {
                 return CheckResult {
                     name: self.name().to_string(),
                     category: "session".to_string(),
                     status: CheckStatus::Fail,
-                    message: "cannot read session directory".to_string(),
-                    fix: Some("Check directory permissions".to_string()),
+                    message: format!("invalid session store address: {error:#}"),
+                    fix: Some(
+                        "Check the workspace and data directory configuration and permissions"
+                            .to_string(),
+                    ),
                     latency: None,
                     tier: CheckTier::ExitAffecting,
                 };
             }
+        };
+        match address.lookup() {
+            Ok(SessionStoreStatus::Absent) => {
+                return CheckResult {
+                    name: self.name().to_string(),
+                    category: "session".to_string(),
+                    status: CheckStatus::Pass,
+                    message: format!(
+                        "empty (no sessions yet); store: {}",
+                        address.sessions().display()
+                    ),
+                    fix: None,
+                    latency: None,
+                    tier: CheckTier::ExitAffecting,
+                };
+            }
+            Ok(SessionStoreStatus::LegacyOnly) => {
+                return CheckResult {
+                    name: self.name().to_string(),
+                    category: "session".to_string(),
+                    status: CheckStatus::Warning,
+                    message: "legacy session storage exists; no external store is active".to_string(),
+                    fix: Some("Upgrade the legacy store explicitly before using sessions; no automatic migration was performed".to_string()),
+                    latency: None,
+                    tier: CheckTier::ExitAffecting,
+                };
+            }
+            Err(error) => {
+                return CheckResult {
+                    name: self.name().to_string(),
+                    category: "session".to_string(),
+                    status: CheckStatus::Fail,
+                    message: format!("invalid session store: {error:#}"),
+                    fix: Some("Inspect the external session store and its permissions".to_string()),
+                    latency: None,
+                    tier: CheckTier::ExitAffecting,
+                };
+            }
+            Ok(SessionStoreStatus::Active) => {}
         }
+
+        let (session_count, total_size, corrupted) =
+            match crate::adapters::daemon::status::inspect_sessions(address.sessions(), true) {
+                Ok(stats) => stats,
+                Err(error) => {
+                    return CheckResult {
+                        name: self.name().to_string(),
+                        category: "session".to_string(),
+                        status: CheckStatus::Fail,
+                        message: format!("cannot read session store: {error:#}"),
+                        fix: Some("Check external session store permissions".to_string()),
+                        latency: None,
+                        tier: CheckTier::ExitAffecting,
+                    };
+                }
+            };
 
         let size_display = if total_size >= 1_048_576 {
             format!("{:.1} MB", total_size as f64 / 1_048_576.0)
@@ -640,7 +644,10 @@ impl HealthCheck for SessionStorageCheck {
                     "{} saved, {} corrupted ({})",
                     session_count, corrupted, size_display
                 ),
-                fix: Some("Remove corrupted session files from .claude/sessions/".to_string()),
+                fix: Some(format!(
+                    "Inspect corrupted session files in {}",
+                    address.sessions().display()
+                )),
                 latency: None,
                 tier: CheckTier::ExitAffecting,
             }
@@ -1074,6 +1081,174 @@ impl HealthCheck for SystemInfoCheck {
     }
 }
 
+/// Story 23.1 AC8 — the sandbox tuple (ADR-06-04 mitigation, ADR-23-1-01 §7):
+/// adapter, status, ABI, writable set, network, unprotected and missing paths.
+/// Informational: it never changes `doctor`'s exit code.
+pub struct SandboxCheck {
+    /// `[sandbox].adapter` as configured.
+    pub adapter: String,
+    /// The resolved session, or the startup error `[sandbox]` produces.
+    pub outcome: Result<crate::domain::models::SandboxSession, String>,
+    /// The MCP probe's sandbox: the resolved manager and ceiling policy, so
+    /// `doctor` spawns servers as a session does; `Err` when `[sandbox]`
+    /// refused the session, so no server is started at all.
+    pub mcp: McpProbeSandbox,
+}
+
+/// What the `doctor` MCP probe may spawn under (Story 23.1, review
+/// CR231-01): `Ok(Some(..))` confined, `Ok(None)` unconfined (sandbox off or
+/// unavailable under `auto`), `Err(reason)` nothing.
+pub type McpProbeSandbox = Result<
+    Option<(
+        std::sync::Arc<dyn crate::domain::ports::SandboxManager>,
+        crate::domain::models::SandboxPolicy,
+    )>,
+    String,
+>;
+
+/// The MCP reachability row when the sandbox the configuration requires is
+/// unavailable: configured servers are not started (Story 23.1, CR231-01).
+pub struct McpProbeRefused {
+    pub reason: String,
+}
+
+#[async_trait]
+impl HealthCheck for McpProbeRefused {
+    fn name(&self) -> &str {
+        "MCP server reachability"
+    }
+
+    async fn run(&self) -> CheckResult {
+        CheckResult {
+            name: self.name().to_string(),
+            category: "mcp".to_string(),
+            status: CheckStatus::Skipped(
+                "configured servers were not started: the sandbox is unavailable".to_string(),
+            ),
+            message: format!(
+                "configured MCP servers were not started, because they would run unconfined: {}",
+                self.reason
+            ),
+            fix: None,
+            latency: None,
+            tier: CheckTier::Info,
+        }
+    }
+}
+
+#[async_trait]
+impl HealthCheck for SandboxCheck {
+    fn name(&self) -> &str {
+        "Sandbox"
+    }
+
+    async fn run(&self) -> CheckResult {
+        use crate::domain::models::SandboxStatus;
+        let join = |paths: &[std::path::PathBuf]| {
+            paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let (status, message, fix) = match &self.outcome {
+            Err(error) => (
+                CheckStatus::Fail,
+                format!("adapter {}: {error}", self.adapter),
+                Some(
+                    "Use a Linux kernel with Landlock ABI 3 or later (6.2+), or set \
+                     [sandbox].adapter = \"auto\" or \"noop\"."
+                        .to_string(),
+                ),
+            ),
+            Ok(session) => match &session.status {
+                SandboxStatus::Enforced {
+                    abi,
+                    network_enforced,
+                    unprotected,
+                    missing_roots,
+                    ipc_scoped,
+                    broad_roots,
+                    credentials_unprotected,
+                    exposed_config,
+                } => {
+                    let network = match (session.scope.network, network_enforced) {
+                        (true, _) => "on".to_string(),
+                        (false, true) => "off (TCP bind/connect blocked)".to_string(),
+                        (false, false) => format!("off requested, not enforced (ABI {abi} < 4)"),
+                    };
+                    let mut message = format!(
+                        "adapter {}: Landlock ABI {abi} enforced; writable: {}; network: {network}; \
+                         signals and abstract sockets {}",
+                        self.adapter,
+                        join(&session.scope.writable_roots),
+                        if *ipc_scoped {
+                            "scoped"
+                        } else {
+                            "not scoped (ABI < 6)"
+                        }
+                    );
+                    if !broad_roots.is_empty() {
+                        message.push_str(&format!(
+                            "; covers the home directory (YOLO refused): {}",
+                            join(broad_roots)
+                        ));
+                    }
+                    if !exposed_config.is_empty() {
+                        message.push_str(&format!(
+                            "; trusted config writable by tool commands (YOLO refused): {}",
+                            join(exposed_config)
+                        ));
+                    }
+                    if *credentials_unprotected {
+                        message.push_str("; credential store readable");
+                    }
+                    if !unprotected.is_empty() {
+                        message.push_str(&format!("; unprotected: {}", join(unprotected)));
+                    }
+                    if !missing_roots.is_empty() {
+                        message.push_str(&format!("; skipped (missing): {}", join(missing_roots)));
+                    }
+                    if !session.provenance.ignored.is_empty() {
+                        message.push_str(&format!("; {}", session.provenance.ignored.join(" ")));
+                    }
+                    let status = if unprotected.is_empty()
+                        && *network_enforced
+                        && broad_roots.is_empty()
+                        && exposed_config.is_empty()
+                        && !credentials_unprotected
+                        && session.provenance.ignored.is_empty()
+                    {
+                        CheckStatus::Pass
+                    } else {
+                        CheckStatus::Warning
+                    };
+                    (status, message, None)
+                }
+                SandboxStatus::Unavailable { .. } => (
+                    CheckStatus::Warning,
+                    format!("adapter {}: {}", self.adapter, session.notice().text),
+                    None,
+                ),
+                SandboxStatus::Off | SandboxStatus::NotSupported { .. } => (
+                    CheckStatus::Info,
+                    format!("adapter {}: {}", self.adapter, session.notice().text),
+                    None,
+                ),
+            },
+        };
+        CheckResult {
+            name: self.name().to_string(),
+            category: "sandbox".to_string(),
+            status,
+            message,
+            fix,
+            latency: None,
+            tier: CheckTier::Info,
+        }
+    }
+}
+
 /// Resolve the active profile's Tools adapter name, or `None` if resolution fails.
 /// Doctor must never fail over an informational hint, so every error → `None`.
 fn resolve_active_tools_adapter(active: &str, config_dir: &std::path::Path) -> Option<String> {
@@ -1226,15 +1401,22 @@ impl HealthCheck for GitCheck {
     }
 
     async fn run(&self) -> CheckResult {
-        let output = tokio::process::Command::new("git")
-            .args(["rev-parse", "--is-inside-work-tree"])
-            .output()
-            .await;
-
-        let message = match output {
-            Ok(o) if o.status.success() => "available, inside git repo".to_string(),
-            Ok(_) => "available, not inside git repo".to_string(),
-            Err(_) => "git not found on PATH".to_string(),
+        // Story 23.1 (review H3): the workspace `.git/config` is writable by
+        // sandboxed commands, so doctor runs no git at all: it looks for an
+        // executable `git` on PATH and a plausible `.git` marker at or above
+        // the working directory (code review R2-06).
+        let on_path = std::env::var_os("PATH").is_some_and(|paths| git_on_path(&paths));
+        let message = if !on_path {
+            "no executable git on PATH".to_string()
+        } else {
+            match std::env::current_dir() {
+                Ok(dir) if inside_git_work_tree(&dir) =>
+                    "executable on PATH; a .git marker with HEAD found at or above the working directory".to_string(),
+                Ok(_) =>
+                    "executable on PATH; no .git marker with HEAD at or above the working directory".to_string(),
+                Err(_) =>
+                    "executable on PATH; working directory unavailable, .git marker not checked".to_string(),
+            }
         };
 
         CheckResult {
@@ -1247,6 +1429,78 @@ impl HealthCheck for GitCheck {
             tier: CheckTier::Info,
         }
     }
+}
+
+/// Whether a directory on `paths` holds an executable `git` (not run).
+fn git_on_path(paths: &std::ffi::OsStr) -> bool {
+    std::env::split_paths(paths).any(|dir| executable_file(&dir.join("git")))
+}
+
+fn executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+/// Whether an ancestor has a `.git` directory with `HEAD`, or a `.git` file
+/// whose `gitdir:` target has one. This is a marker heuristic, not git validation.
+fn inside_git_work_tree(dir: &std::path::Path) -> bool {
+    dir.ancestors().any(|d| {
+        let marker = d.join(".git");
+        let Ok(meta) = std::fs::symlink_metadata(&marker) else {
+            return false;
+        };
+        if meta.is_dir() {
+            return marker.join("HEAD").is_file();
+        }
+        meta.is_file() && gitdir_marker_has_head(&marker, d)
+    })
+}
+
+fn gitdir_marker_has_head(marker: &std::path::Path, parent: &std::path::Path) -> bool {
+    use std::io::Read as _;
+
+    const MAX_MARKER_BYTES: usize = 4096;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Check the opened object even if the marker changed after the stat.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let Ok(file) = options.open(marker) else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+
+    let mut text = String::new();
+    if file
+        .take((MAX_MARKER_BYTES + 1) as u64)
+        .read_to_string(&mut text)
+        .is_err()
+        || text.len() > MAX_MARKER_BYTES
+    {
+        return false;
+    }
+    text.lines()
+        .next()
+        .and_then(|line| line.strip_prefix("gitdir:"))
+        .is_some_and(|target| {
+            let target = target.trim();
+            !target.is_empty() && parent.join(target).join("HEAD").is_file()
+        })
 }
 
 /// Check for local skill directories in workspace.
@@ -1473,6 +1727,12 @@ mod mcp_check {
     pub struct McpReachabilityCheck {
         pub servers: Vec<McpServerSpec>,
         pub per_server_budget: std::time::Duration,
+        /// Story 23.1 (AC9): the probe spawns servers like a session does,
+        /// under the session ceiling (`None`: unconfined).
+        pub sandbox: Option<(
+            std::sync::Arc<dyn crate::domain::ports::SandboxManager>,
+            crate::domain::models::SandboxPolicy,
+        )>,
     }
 
     #[async_trait]
@@ -1508,13 +1768,17 @@ mod mcp_check {
                 let per_budget = budget;
                 let server_id = spec.id.clone();
                 let limit = concurrency_limit.clone();
+                let sandbox = self.sandbox.clone();
                 join_set.spawn(async move {
                     let _permit = limit.acquire().await.expect("semaphore never closed");
                     // Doctor path: adapter is NOT Arc-wrapped; self_weak is None.
                     // This means ClientHandler callbacks get a dangling weak ref.
                     // Acceptable for doctor (no callbacks needed), but fragile.
                     // P4: If callbacks become needed, wrap in Arc + call set_self_weak.
-                    let adapter = McpClientAdapter::new(spec, None);
+                    let mut adapter = McpClientAdapter::new(spec, None);
+                    if let Some((manager, policy)) = sandbox {
+                        adapter = adapter.with_sandbox(manager, policy);
+                    }
                     let res = tokio::time::timeout(per_budget, adapter.connect()).await;
                     let (connect_result, tool_count) = match res {
                         Ok(inner) => {
@@ -1702,6 +1966,117 @@ impl HealthCheck for UpdateHealthCheck {
             latency: None,
             tier: CheckTier::Info,
         }
+    }
+}
+
+#[cfg(test)]
+mod sandbox_check_tests {
+    use super::*;
+    use crate::domain::models::{SandboxScope, SandboxSession, SandboxStatus};
+    use std::path::PathBuf;
+
+    async fn run(outcome: Result<SandboxSession, String>) -> CheckResult {
+        SandboxCheck {
+            adapter: "auto".into(),
+            outcome,
+            mcp: Ok(None),
+        }
+        .run()
+        .await
+    }
+
+    #[tokio::test]
+    async fn enforced_prints_the_tuple() {
+        let r = run(Ok(SandboxSession {
+            scope: SandboxScope {
+                writable_roots: vec![PathBuf::from("/w"), PathBuf::from("/tmp")],
+                network: false,
+                off: false,
+            },
+            status: SandboxStatus::Enforced {
+                abi: 6,
+                network_enforced: true,
+                unprotected: vec![],
+                missing_roots: vec![PathBuf::from("/home/u/.npm")],
+                ipc_scoped: true,
+                broad_roots: vec![],
+                credentials_unprotected: false,
+                exposed_config: vec![],
+            },
+            ..SandboxSession::off()
+        }))
+        .await;
+        assert_eq!(r.status, CheckStatus::Pass);
+        assert_eq!(r.tier, CheckTier::Info);
+        assert_eq!(
+            r.message,
+            "adapter auto: Landlock ABI 6 enforced; writable: /w, /tmp; network: off (TCP \
+             bind/connect blocked); signals and abstract sockets scoped; skipped (missing): \
+             /home/u/.npm"
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_warns_and_a_refusal_fails_with_a_fix() {
+        let r = run(Ok(SandboxSession {
+            scope: SandboxScope::off(),
+            status: SandboxStatus::Unavailable {
+                reason: "Landlock is not built into this kernel".into(),
+            },
+            ..SandboxSession::off()
+        }))
+        .await;
+        assert_eq!(r.status, CheckStatus::Warning);
+        assert!(r.message.contains("Sandbox unavailable"), "{}", r.message);
+        let r = run(Err("required".into())).await;
+        assert_eq!(r.status, CheckStatus::Fail);
+        assert!(r.fix.is_some());
+        let r = run(Ok(SandboxSession::off())).await;
+        assert_eq!(r.status, CheckStatus::Info);
+        assert!(r.message.contains("Sandbox off"), "{}", r.message);
+    }
+
+    #[test]
+    fn the_git_check_finds_a_repo_without_running_git() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("a/b");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert!(!inside_git_work_tree(&nested));
+        // A dangling `gitdir:` marker is not a repository (code review R2-06).
+        std::fs::write(root.path().join(".git"), "gitdir: elsewhere\n").unwrap();
+        assert!(!inside_git_work_tree(&nested));
+        std::fs::create_dir_all(root.path().join("elsewhere")).unwrap();
+        std::fs::write(root.path().join("elsewhere/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(inside_git_work_tree(&nested));
+        std::fs::write(
+            root.path().join(".git"),
+            format!("gitdir: elsewhere\n{}", " ".repeat(4096)),
+        )
+        .unwrap();
+        assert!(
+            !inside_git_work_tree(&nested),
+            "oversized marker is not confirmed"
+        );
+        // An empty `.git` directory is not one either.
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir(other.path().join(".git")).unwrap();
+        assert!(!inside_git_work_tree(other.path()));
+    }
+
+    #[test]
+    fn the_git_check_needs_an_executable_git() {
+        let bin = tempfile::tempdir().unwrap();
+        let git = bin.path().join("git");
+        std::fs::write(&git, "#!/bin/sh\n").unwrap();
+        let paths = std::env::join_paths([bin.path()]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(!git_on_path(&paths), "a non-executable file is not git");
+            std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(git_on_path(&paths));
     }
 }
 

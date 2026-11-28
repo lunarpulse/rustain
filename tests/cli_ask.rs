@@ -3669,7 +3669,7 @@ fn usage_of_call_line(call: &serde_json::Value) -> UsageInfo {
 #[tokio::test]
 #[serial_test::serial]
 async fn eval3_ask_writes_one_ledger_row_per_provider_call() {
-    let data = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir_in(env!("HOME")).unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let _env = data_dir_guard(data.path());
     let t0 = chrono::Utc::now().timestamp_millis();
@@ -3688,11 +3688,10 @@ async fn eval3_ask_writes_one_ledger_row_per_provider_call() {
     );
     let session = &stems[0];
     // A turn with a tool round saves in the directory layout (`<id>/conversation.json`).
-    let session_file = workspace
-        .path()
-        .join(".claude/sessions")
-        .join(session)
-        .join("conversation.json");
+    let address =
+        rustain::infrastructure::session_store::SessionStoreAddress::resolve(workspace.path())
+            .unwrap();
+    let session_file = address.sessions().join(session).join("conversation.json");
     let saved = std::fs::read_to_string(&session_file)
         .unwrap_or_else(|e| panic!("the ledger stem names the saved session: {e}"));
     assert!(
@@ -3787,7 +3786,7 @@ async fn eval3_ask_writes_one_ledger_row_per_provider_call() {
 #[tokio::test]
 #[serial_test::serial]
 async fn eval3_ask_json_session_id_is_the_ledger_session_id() {
-    let data = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir_in(env!("HOME")).unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let _env = data_dir_guard(data.path());
     let provider = Arc::new(ScriptedProvider::new(eval3_two_call_script()));
@@ -3812,7 +3811,7 @@ async fn eval3_ask_json_session_id_is_the_ledger_session_id() {
 #[tokio::test]
 #[serial_test::serial]
 async fn eval3_ask_dry_run_records_its_provider_calls() {
-    let data = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir_in(env!("HOME")).unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let _env = data_dir_guard(data.path());
     let provider = Arc::new(ScriptedProvider::new(vec![vec![
@@ -4257,7 +4256,7 @@ async fn fr41_ask_system_prompt_is_the_bare_persona_with_skills_on_disk() {
         }
     }
 
-    let data = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir_in(env!("HOME")).unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let _env = data_dir_guard(data.path());
     let skill_dir = workspace.path().join(".agents/skills/fr41-ask");

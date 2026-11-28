@@ -58,15 +58,13 @@ pub struct ComposeContext {
     /// Passed to both L1MetadataExposure and StaticFullExposure constructors,
     /// and to ToolSetAdapter for the skill_view builtin tool.
     pub skill_cache: std::sync::Arc<crate::infrastructure::skill_cache::SkillCache>,
-    /// Story 9.5 — sandbox adapter name from AppConfig.sandbox.adapter.
-    /// Phase A: "noop" (default on all platforms) or "landlock" (Linux + feature).
-    pub sandbox_adapter: String,
-    /// Story 9.5 — startup sandbox policy for `restrict_self()` parent-process
-    /// call. Derived from `SandboxPolicy::from_mode(initial_mode, workspace)`.
-    pub sandbox_startup_policy: crate::domain::models::sandbox::SandboxPolicy,
-    /// Story 9.5 — sandbox manager ArcSwap slot, initialized to NoOpSandbox
-    /// and updated to the real adapter after AgentCore::compose. Threaded
-    /// through to ToolSetAdapter for Bash-tool enforcement.
+    /// Story 23.1 — the session's sandbox scope (writable set, network, off)
+    /// and status, from `infrastructure::sandbox::resolve_sandbox`. Re-derives
+    /// the Bash policy on mode change and gives MCP servers their ceiling.
+    pub sandbox: crate::domain::models::sandbox::SandboxSession,
+    /// Story 9.5 — sandbox manager ArcSwap slot holding the resolved manager.
+    /// Threaded through to ToolSetAdapter for Bash-tool enforcement and to
+    /// MCP stdio clients.
     pub sandbox_slot: Arc<arc_swap::ArcSwap<Arc<dyn SandboxManager>>>,
     /// Story 9.5 — sandbox policy shared reference for Bash-tool enforcement.
     /// Mirrors the AppState.sandbox_policy field; read at spawn time.
@@ -169,8 +167,11 @@ impl AgentCore {
         let tool_exposure = build_tool_exposure(selection, ctx)?;
         let skill_exposure = build_skill_exposure(selection, ctx)?;
         let sandbox = build_sandbox(selection, ctx)?;
-        let isolation: Arc<dyn crate::domain::ports::IsolationProvider> =
-            Arc::new(crate::adapters::isolation::CowIsolationProvider::default());
+        // Story 23.1 (review H3): scratch-dir git runs under the session ceiling.
+        let isolation: Arc<dyn crate::domain::ports::IsolationProvider> = Arc::new(
+            crate::adapters::isolation::CowIsolationProvider::default()
+                .with_sandbox(Arc::clone(&sandbox), ctx.sandbox.scope.ceiling()),
+        );
 
         let elapsed = started.elapsed();
         tracing::info!(
@@ -700,6 +701,12 @@ pub fn build_tools(
                     let client = crate::adapters::mcp::client::McpClientAdapter::new(
                         spec.clone(),
                         ctx.domain_tx.clone(),
+                    )
+                    // Story 23.1 (AC9): stdio servers run under the session
+                    // ceiling through the same manager as the Bash tool.
+                    .with_sandbox(
+                        Arc::clone(&ctx.sandbox_slot.load()),
+                        ctx.sandbox.scope.ceiling(),
                     );
                     let arc = Arc::new(client);
                     arc.set_self_weak(Arc::downgrade(&arc));
@@ -1164,69 +1171,16 @@ pub fn build_skill_exposure(
     }
 }
 
-/// Story 9.5 — build the sandbox manager from active config + platform/feature.
-///
-/// Resolution order:
-/// 1. `ctx.sandbox_adapter` (Figment-resolved from `[sandbox].adapter`)
-/// 2. If `"noop"`: bind `NoOpSandbox`.
-/// 3. If `"landlock"` AND `#[cfg(all(target_os = "linux", feature = "sandbox"))]`:
-///     attempt `LandlockSandbox::new(&startup_policy)`. On `Ok`: bind. On
-///     `Err(AbiTooOld | RulesetBuildFailed | ...)`: log `tracing::warn!` and
-///     fall back to `NoOpSandbox`.
-/// 4. If `"landlock"` AND not Linux OR without `sandbox` feature:
-///     `Err(AdapterCompositionError::UnknownAdapter)` — defense-in-depth;
-///     `startup::validate_sandbox_adapter` runs BEFORE this factory and
-///     converts the same configuration error into an actionable startup
-///     message.
-///
-/// # Coupling with `validate_sandbox_adapter`
-///
-/// `startup::validate_sandbox_adapter` runs BEFORE this factory and rejects
-/// `"landlock"` with an actionable error pointing at the `sandbox` cargo
-/// feature when the build is missing it. This factory's `Err` arm is
-/// defense-in-depth.
+/// Story 9.5, amended by Story 23.1 — the sandbox manager `AgentCore` binds:
+/// the one already resolved into `ctx.sandbox_slot` by
+/// `infrastructure::sandbox::resolve_sandbox`, which is the only place that
+/// picks an adapter (ADR-23-1-01 §6). AgentCore and the tools therefore hold
+/// the same manager.
 pub fn build_sandbox(
     _selection: &ProfileSelection,
     ctx: &ComposeContext,
 ) -> Result<Arc<dyn SandboxManager>, AdapterCompositionError> {
-    use crate::adapters::sandbox::NoOpSandbox;
-
-    match ctx.sandbox_adapter.as_str() {
-        "noop" => Ok(Arc::new(NoOpSandbox)),
-
-        #[cfg(all(target_os = "linux", feature = "sandbox"))]
-        "landlock" => {
-            use crate::adapters::sandbox::LandlockSandbox;
-            match LandlockSandbox::new(&ctx.sandbox_startup_policy) {
-                Ok(sb) => Ok(Arc::new(sb)),
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "Landlock sandbox construction failed; falling back to NoOpSandbox \
-                         (ADR-06-04 §Negative — documented as known limitation per NFR33)"
-                    );
-                    Ok(Arc::new(NoOpSandbox))
-                }
-            }
-        }
-
-        #[cfg(not(all(target_os = "linux", feature = "sandbox")))]
-        "landlock" => Err(AdapterCompositionError::UnknownAdapter {
-            port: PortDimension::Tools, // re-use; no new PortDimension Phase A
-            name: "landlock requires the `sandbox` cargo feature on Linux".into(),
-            available: vec!["noop".into()],
-        }),
-
-        other => Err(AdapterCompositionError::UnknownAdapter {
-            port: PortDimension::Tools,
-            name: other.to_string(),
-            available: vec![
-                "noop".into(),
-                #[cfg(all(target_os = "linux", feature = "sandbox"))]
-                "landlock".into(),
-            ],
-        }),
-    }
+    Ok(Arc::clone(&ctx.sandbox_slot.load()))
 }
 
 // ── BuiltAdapter — typed dispatch enum for per-port adapter construction ──
@@ -1325,8 +1279,7 @@ pub fn build_daemon_memory(
         skill_cache: Arc::new(crate::infrastructure::skill_cache::SkillCache::new(
             crate::infrastructure::skill_cache::SkillCacheConfig::default(),
         )),
-        sandbox_adapter: "noop".into(),
-        sandbox_startup_policy: crate::domain::models::sandbox::SandboxPolicy::Permissive,
+        sandbox: crate::domain::models::sandbox::SandboxSession::off(),
         sandbox_slot: Arc::new(arc_swap::ArcSwap::from_pointee(
             Arc::new(NoOpSandbox) as Arc<dyn SandboxManager>
         )),
@@ -1402,8 +1355,10 @@ pub(crate) fn daemon_compose_context(
     // parity-rule result.
     mcp_servers: Vec<crate::domain::models::McpServerSpec>,
     include_builtin_tools: bool,
+    // Story 23.1 — resolved once per daemon boot by `build_daemon_core` from
+    // `[sandbox]` (closes DF-C-3-DAEMON-IGNORES-SANDBOX-CONFIG).
+    sandbox: &crate::infrastructure::sandbox::ResolvedSandbox,
 ) -> ComposeContext {
-    use crate::adapters::sandbox::NoOpSandbox;
     ComposeContext {
         workspace_path: workspace_path.to_path_buf(),
         config_dir: config_dir.to_path_buf(),
@@ -1420,14 +1375,9 @@ pub(crate) fn daemon_compose_context(
         skill_cache: Arc::new(crate::infrastructure::skill_cache::SkillCache::new(
             crate::infrastructure::skill_cache::SkillCacheConfig::default(),
         )),
-        sandbox_adapter: "noop".into(),
-        sandbox_startup_policy: crate::domain::models::sandbox::SandboxPolicy::Permissive,
-        sandbox_slot: Arc::new(arc_swap::ArcSwap::from_pointee(
-            Arc::new(NoOpSandbox) as Arc<dyn SandboxManager>
-        )),
-        sandbox_policy: Arc::new(tokio::sync::RwLock::new(
-            crate::domain::models::sandbox::SandboxPolicy::Permissive,
-        )),
+        sandbox: sandbox.session.clone(),
+        sandbox_slot: sandbox.slot(),
+        sandbox_policy: sandbox.policy_cell(),
         memory_slot: Arc::new(arc_swap::ArcSwap::from_pointee(
             Arc::new(NoOpMemory) as Arc<dyn MemoryPort>
         )),
@@ -1501,6 +1451,10 @@ pub fn build_daemon_core(
     use crate::adapters::daemon::runtime::{DaemonCore, DaemonTurnRuntime};
     use crate::adapters::filesystem::FileSystemStorage;
     use crate::adapters::security_adapter::HeadlessSecurityAdapter;
+
+    let canonical_workspace =
+        std::fs::canonicalize(workspace).map_err(|error| session_store_error(error.into()))?;
+    let workspace = canonical_workspace.as_path();
 
     let snapshot = config.load();
     let assembler_name = snapshot.assembler.strategy.clone();
@@ -1577,11 +1531,6 @@ pub fn build_daemon_core(
 
     // ── Eager parts (cheap, connection-free) ────────────────────────────────
     let memory = build_daemon_memory(workspace, memory_adapter)?;
-    let sessions_dir = crate::infrastructure::paths::sessions_dir(workspace);
-    let storage: Arc<dyn StoragePort> = Arc::new(
-        FileSystemStorage::with_workspace_root(sessions_dir.clone(), workspace.to_path_buf())
-            .with_workspace_registrar(build_workspace_registrar()?),
-    );
     // Headless security policy — permanently Normal (AC6).
     // `HeadlessSecurityAdapter` ignores `set_mode` so Yolo is structurally
     // unreachable, not just administratively avoided.
@@ -1592,6 +1541,42 @@ pub fn build_daemon_core(
     // ⛔ Not inside `daemon_compose_context`: that runs again on first activity,
     // so a store built there would be a second log the transport never writes.
     let peer_topic_store = Arc::new(crate::adapters::rap::PeerTopicStore::new());
+    // Story 23.1 — `[sandbox]` resolved once per boot for the daemon's
+    // permanently-Normal tools (closes DF-C-3-DAEMON-IGNORES-SANDBOX-CONFIG);
+    // the status goes to the daemon log before any turn.
+    let sandbox = resolve_headless_sandbox(
+        &snapshot,
+        workspace,
+        crate::domain::models::PermissionMode::Normal,
+        &crate::infrastructure::sandbox::SandboxProbe::detect(),
+    )?;
+    let address = crate::infrastructure::session_store::SessionStoreAddress::resolve(workspace)
+        .map_err(session_store_error)?;
+    sandbox
+        .verify_session_store(&address, workspace)
+        .map_err(session_store_error)?;
+    let sessions_dir = address
+        .open_or_create(&sandbox.session.scope.writable_roots)
+        .map_err(session_store_error)?;
+    let fs_storage = Arc::new(
+        sandbox
+            .bind_workspace_storage(
+                FileSystemStorage::with_workspace_root(sessions_dir, workspace.to_path_buf())
+                    .with_workspace_registrar(build_workspace_registrar()?),
+                Arc::clone(&security),
+                &address,
+            )
+            .map_err(session_store_error)?,
+    );
+    let storage: Arc<dyn StoragePort> = fs_storage.clone();
+    {
+        let notice = sandbox.session.notice();
+        if notice.level == crate::domain::models::NoticeLevel::Info {
+            tracing::info!(target: "rustain::sandbox", "{}", notice.text);
+        } else {
+            tracing::warn!(target: "rustain::sandbox", "{}", notice.text);
+        }
+    }
     let eager_ctx = daemon_compose_context(
         workspace,
         config_dir,
@@ -1602,6 +1587,7 @@ pub fn build_daemon_core(
         Arc::clone(&peer_topic_store),
         Vec::new(),
         true,
+        &sandbox,
     );
     let persona = compose_persona(
         &persona_ref,
@@ -1614,11 +1600,13 @@ pub fn build_daemon_core(
         let workspace = workspace.to_path_buf();
         let config = config.clone();
         let storage = storage.clone();
+        let fs_storage = fs_storage.clone();
         let security = security.clone();
         let domain_tx = domain_tx.clone();
         let channel_turn_tx = channel_turn_tx.clone();
         let factory_topic_store = Arc::clone(&peer_topic_store);
         let factory_config_dir = config_dir.to_path_buf();
+        let factory_sandbox = sandbox.clone();
         // AD-9 — the persona file is read once, at boot; the factory reuses the
         // eager `Arc` so a file edited or deleted afterwards cannot change it.
         let factory_persona = Arc::clone(&persona);
@@ -1642,6 +1630,7 @@ pub fn build_daemon_core(
                     Arc::clone(&factory_topic_store),
                     factory_mcp.mcp_servers.clone(),
                     factory_mcp.include_builtin,
+                    &factory_sandbox,
                 );
                 // Live, connection-holding parts — first activity only.
                 let provider: Arc<dyn StreamingProvider> = {
@@ -1736,13 +1725,6 @@ pub fn build_daemon_core(
                     approval.clone(),
                     raw_capacity,
                 );
-                let fs_storage = Arc::new(
-                    FileSystemStorage::with_workspace_root(
-                        crate::infrastructure::paths::sessions_dir(&workspace),
-                        workspace.clone(),
-                    )
-                    .with_workspace_registrar(build_workspace_registrar()?),
-                );
                 // Story C-3 (AD-3) — start the MCP servers LAST: every fallible
                 // factory step above has succeeded, so an `Err` can no longer
                 // leave children running behind a factory that never produced a
@@ -1769,7 +1751,7 @@ pub fn build_daemon_core(
                     ))),
                     context: Arc::new(arc_swap::ArcSwap::from_pointee(context)),
                     storage: storage.clone(),
-                    fs_storage,
+                    fs_storage: fs_storage.clone(),
                     usage_ledger: Arc::new(crate::adapters::ledger::FileUsageLedger::new()),
                     telemetry: crate::infrastructure::telemetry::ActiveRatioWindow::new_in_memory(),
                     plan_injector: Arc::new(
@@ -1820,13 +1802,19 @@ pub struct CliCore {
     pub persona: Arc<dyn PersonaPort>,
 }
 
+/// Deferred authorization to publish a writable session store.
+pub type SessionStoreActivation = Box<dyn Fn() -> anyhow::Result<()> + Send + Sync>;
+
 pub struct AcpCore {
     pub provider: Arc<dyn StreamingProvider>,
     pub security: Arc<dyn SecurityPort>,
     pub tools: Arc<dyn ToolSetPort>,
+    /// Whether ACP admission must start the composite after committing ownership.
+    pub mcp_start_on_admission: bool,
     pub tool_scheduler: Arc<crate::domain::services::tool_scheduler::ToolScheduler>,
     pub approval: Arc<crate::domain::services::approval_runtime::ApprovalRuntime>,
     pub storage: Arc<dyn StoragePort>,
+    pub session_store_activation: Option<SessionStoreActivation>,
     pub event_tx: tokio::sync::mpsc::UnboundedSender<crate::domain::events::AppEvent>,
     pub event_rx: tokio::sync::mpsc::UnboundedReceiver<crate::domain::events::AppEvent>,
     pub ledger: Arc<dyn crate::domain::ports::UsageLedgerPort>,
@@ -1864,8 +1852,10 @@ impl From<CliCore> for AcpCore {
             security,
             tools,
             tool_scheduler,
+            mcp_start_on_admission: false,
             approval,
             storage,
+            session_store_activation: None,
             event_tx,
             event_rx,
             ledger,
@@ -1879,16 +1869,71 @@ impl From<CliCore> for AcpCore {
     }
 }
 
+/// The `ask` composition over the probed host. See
+/// [`build_cli_core_with_sandbox`].
 pub fn build_cli_core(
     app_config: &crate::domain::models::AppConfig,
     workspace: &std::path::Path,
     yolo: bool,
     persona: Arc<dyn PersonaPort>,
 ) -> Result<CliCore, AdapterCompositionError> {
+    build_cli_core_with_sandbox(
+        app_config,
+        workspace,
+        yolo,
+        persona,
+        &crate::infrastructure::sandbox::SandboxProbe::detect(),
+    )
+    .map(|(core, _)| core)
+}
+
+/// Story 23.1 — the `ask` composition with the sandbox probe injected
+/// (production: `SandboxProbe::detect()`). Returns the core and the session's
+/// sandbox facts, whose status `ask` prints before the first provider
+/// request. `yolo` with the sandbox unavailable is refused here.
+pub fn build_cli_core_with_sandbox(
+    app_config: &crate::domain::models::AppConfig,
+    workspace: &std::path::Path,
+    yolo: bool,
+    persona: Arc<dyn PersonaPort>,
+    probe: &crate::infrastructure::sandbox::SandboxProbe,
+) -> Result<(CliCore, crate::domain::models::sandbox::SandboxSession), AdapterCompositionError> {
+    let (core, session, activate) =
+        build_cli_core_deferred(app_config, workspace, yolo, persona, probe)?;
+    activate().map_err(session_store_error)?;
+    Ok((core, session))
+}
+
+pub(crate) fn build_cli_core_deferred(
+    app_config: &crate::domain::models::AppConfig,
+    workspace: &std::path::Path,
+    yolo: bool,
+    persona: Arc<dyn PersonaPort>,
+    probe: &crate::infrastructure::sandbox::SandboxProbe,
+) -> Result<
+    (
+        CliCore,
+        crate::domain::models::sandbox::SandboxSession,
+        SessionStoreActivation,
+    ),
+    AdapterCompositionError,
+> {
     use crate::adapters::filesystem::FileSystemStorage;
     use crate::adapters::noop::NoOpApprovalPersistence;
-    use crate::adapters::sandbox::NoOpSandbox;
     use crate::adapters::security_adapter::SecurityAdapter;
+    use crate::domain::models::PermissionMode;
+
+    let canonical_workspace =
+        std::fs::canonicalize(workspace).map_err(|error| session_store_error(error.into()))?;
+    let workspace = canonical_workspace.as_path();
+
+    let mode = if yolo {
+        PermissionMode::Yolo
+    } else {
+        PermissionMode::Normal
+    };
+    let sandbox = resolve_headless_sandbox(app_config, workspace, mode, probe)?;
+    let (sessions_dir, address, activate) = headless_session_store(workspace, &sandbox)?;
 
     let raw_capacity = app_config.runtime.event_bus.raw_capacity;
 
@@ -1896,7 +1941,6 @@ pub fn build_cli_core(
 
     let provider_layer = crate::infrastructure::startup::init_provider_layer(app_config);
     let provider: Arc<dyn StreamingProvider> = provider_layer.router as Arc<dyn StreamingProvider>;
-
     let security: Arc<dyn SecurityPort> = {
         let adapter = SecurityAdapter::new(workspace.to_path_buf());
         if yolo {
@@ -1905,10 +1949,15 @@ pub fn build_cli_core(
         Arc::new(adapter)
     };
 
-    let sessions_dir = crate::infrastructure::paths::sessions_dir(workspace);
     let storage: Arc<dyn StoragePort> = Arc::new(
-        FileSystemStorage::with_workspace_root(sessions_dir, workspace.to_path_buf())
-            .with_workspace_registrar(build_workspace_registrar()?),
+        sandbox
+            .bind_workspace_storage(
+                FileSystemStorage::with_workspace_root(sessions_dir, workspace.to_path_buf())
+                    .with_workspace_registrar(build_workspace_registrar()?),
+                Arc::clone(&security),
+                &address,
+            )
+            .map_err(session_store_error)?,
     );
 
     let ctx = ComposeContext {
@@ -1927,14 +1976,9 @@ pub fn build_cli_core(
         skill_cache: Arc::new(crate::infrastructure::skill_cache::SkillCache::new(
             crate::infrastructure::skill_cache::SkillCacheConfig::default(),
         )),
-        sandbox_adapter: "noop".into(),
-        sandbox_startup_policy: crate::domain::models::sandbox::SandboxPolicy::Permissive,
-        sandbox_slot: Arc::new(arc_swap::ArcSwap::from_pointee(
-            Arc::new(NoOpSandbox) as Arc<dyn SandboxManager>
-        )),
-        sandbox_policy: Arc::new(tokio::sync::RwLock::new(
-            crate::domain::models::sandbox::SandboxPolicy::Permissive,
-        )),
+        sandbox: sandbox.session.clone(),
+        sandbox_slot: sandbox.slot(),
+        sandbox_policy: sandbox.policy_cell(),
         memory_slot: Arc::new(arc_swap::ArcSwap::from_pointee(Arc::new(
             crate::adapters::noop::NoOpMemory,
         )
@@ -1965,18 +2009,80 @@ pub fn build_cli_core(
     let ledger: Arc<dyn crate::domain::ports::UsageLedgerPort> =
         Arc::new(crate::adapters::ledger::FileUsageLedger::new());
 
-    Ok(CliCore {
-        provider,
-        security,
-        tools,
-        tool_scheduler,
-        approval,
-        storage,
-        event_tx,
-        event_rx,
-        ledger,
-        persona,
-    })
+    Ok((
+        CliCore {
+            provider,
+            security,
+            tools,
+            tool_scheduler,
+            approval,
+            storage,
+            event_tx,
+            event_rx,
+            ledger,
+            persona,
+        },
+        sandbox.session,
+        activate,
+    ))
+}
+
+fn session_store_error(error: anyhow::Error) -> AdapterCompositionError {
+    AdapterCompositionError::AdapterConstructionFailed {
+        port: PortDimension::Session,
+        name: "external session store".into(),
+        source: error.into_boxed_dyn_error(),
+    }
+}
+
+fn headless_session_store(
+    workspace: &std::path::Path,
+    sandbox: &crate::infrastructure::sandbox::ResolvedSandbox,
+) -> Result<
+    (
+        std::path::PathBuf,
+        Arc<crate::infrastructure::session_store::SessionStoreAddress>,
+        SessionStoreActivation,
+    ),
+    AdapterCompositionError,
+> {
+    let address = Arc::new(
+        crate::infrastructure::session_store::SessionStoreAddress::resolve(workspace)
+            .map_err(session_store_error)?,
+    );
+    sandbox
+        .verify_session_store(&address, workspace)
+        .map_err(session_store_error)?;
+    let sessions = address.readable_sessions().map_err(session_store_error)?;
+    let sandbox = sandbox.clone();
+    let workspace = workspace.to_path_buf();
+    let activation_address = Arc::clone(&address);
+    let activate = Box::new(move || {
+        sandbox.verify_session_store(&activation_address, &workspace)?;
+        activation_address.open_or_create(&sandbox.session.scope.writable_roots)?;
+        Ok(())
+    });
+    Ok((sessions, address, activate))
+}
+
+/// Story 23.1 — resolve the sandbox for a headless root (`ask`, ACP, daemon)
+/// and apply the one YOLO decision: a `[sandbox]` refusal or a YOLO session
+/// without a usable sandbox is an [`AdapterCompositionError::Sandbox`]
+/// carrying the notice.
+pub(crate) fn resolve_headless_sandbox(
+    app_config: &crate::domain::models::AppConfig,
+    workspace: &std::path::Path,
+    mode: crate::domain::models::PermissionMode,
+    probe: &crate::infrastructure::sandbox::SandboxProbe,
+) -> Result<crate::infrastructure::sandbox::ResolvedSandbox, AdapterCompositionError> {
+    let resolved =
+        crate::infrastructure::sandbox::resolve_sandbox(app_config, workspace, mode, probe)
+            .map_err(|e| AdapterCompositionError::Sandbox(e.to_string()))?;
+    if mode == crate::domain::models::PermissionMode::Yolo {
+        crate::domain::models::sandbox::yolo_permitted(&resolved.session)
+            .map_err(|notice| AdapterCompositionError::Sandbox(notice.text))?;
+    }
+    Ok(resolved)
 }
 
 pub fn build_acp_core(
@@ -1986,10 +2092,76 @@ pub fn build_acp_core(
     mcp_servers: &[crate::domain::models::McpServerSpec],
     persona: Arc<dyn PersonaPort>,
 ) -> Result<AcpCore, AdapterCompositionError> {
+    build_acp_core_with_probe(
+        app_config,
+        workspace,
+        yolo,
+        mcp_servers,
+        persona,
+        &crate::infrastructure::sandbox::SandboxProbe::detect(),
+    )
+}
+
+/// [`build_acp_core`] with the sandbox probe injected (Story 23.1).
+pub fn build_acp_core_with_probe(
+    app_config: &crate::domain::models::AppConfig,
+    workspace: &std::path::Path,
+    yolo: bool,
+    mcp_servers: &[crate::domain::models::McpServerSpec],
+    persona: Arc<dyn PersonaPort>,
+    probe: &crate::infrastructure::sandbox::SandboxProbe,
+) -> Result<AcpCore, AdapterCompositionError> {
+    let mut core = build_acp_core_unstarted_with_probe(
+        app_config,
+        workspace,
+        yolo,
+        mcp_servers,
+        persona,
+        probe,
+    )?;
+    if let Some(activate) = core.session_store_activation.take() {
+        activate().map_err(session_store_error)?;
+    }
+    #[cfg(feature = "mcp")]
+    if let Some(composite) =
+        core.tools
+            .as_any()
+            .downcast_ref::<crate::adapters::composite_toolset_adapter::CompositeToolsetAdapter>()
+    {
+        composite.start_mcp_connections();
+    }
+    core.mcp_start_on_admission = false;
+    Ok(core)
+}
+
+/// Compose without connecting; ACP starts MCP only after session ownership commits.
+pub(crate) fn build_acp_core_unstarted_with_probe(
+    app_config: &crate::domain::models::AppConfig,
+    workspace: &std::path::Path,
+    yolo: bool,
+    mcp_servers: &[crate::domain::models::McpServerSpec],
+    persona: Arc<dyn PersonaPort>,
+    probe: &crate::infrastructure::sandbox::SandboxProbe,
+) -> Result<AcpCore, AdapterCompositionError> {
     use crate::adapters::filesystem::FileSystemStorage;
     use crate::adapters::noop::NoOpApprovalPersistence;
-    use crate::adapters::sandbox::NoOpSandbox;
     use crate::adapters::security_adapter::SecurityAdapter;
+    use crate::domain::models::PermissionMode;
+
+    let canonical_workspace =
+        std::fs::canonicalize(workspace).map_err(|error| session_store_error(error.into()))?;
+    let workspace = canonical_workspace.as_path();
+
+    let mode = if yolo {
+        PermissionMode::Yolo
+    } else {
+        PermissionMode::Normal
+    };
+    let sandbox = resolve_headless_sandbox(app_config, workspace, mode, probe)?;
+    let (sessions_dir, address, activate) = headless_session_store(workspace, &sandbox)?;
+    // Story 23.1 AC8 — ACP: stdout is the protocol, so the notice is a stderr
+    // line, before the session's first tool call.
+    eprintln!("{}", sandbox.session.notice().text);
 
     let raw_capacity = app_config.runtime.event_bus.raw_capacity;
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2011,10 +2183,15 @@ pub fn build_acp_core(
         Arc::new(adapter)
     };
 
-    let sessions_dir = crate::infrastructure::paths::sessions_dir(workspace);
     let storage: Arc<dyn StoragePort> = Arc::new(
-        FileSystemStorage::with_workspace_root(sessions_dir, workspace.to_path_buf())
-            .with_workspace_registrar(build_workspace_registrar()?),
+        sandbox
+            .bind_workspace_storage(
+                FileSystemStorage::with_workspace_root(sessions_dir, workspace.to_path_buf())
+                    .with_workspace_registrar(build_workspace_registrar()?),
+                Arc::clone(&security),
+                &address,
+            )
+            .map_err(session_store_error)?,
     );
 
     let skill_registry = crate::adapters::skill_registry::SkillRegistry::discover(
@@ -2042,14 +2219,9 @@ pub fn build_acp_core(
         skill_cache: Arc::new(crate::infrastructure::skill_cache::SkillCache::new(
             crate::infrastructure::skill_cache::SkillCacheConfig::default(),
         )),
-        sandbox_adapter: "noop".into(),
-        sandbox_startup_policy: crate::domain::models::sandbox::SandboxPolicy::Permissive,
-        sandbox_slot: Arc::new(arc_swap::ArcSwap::from_pointee(
-            Arc::new(NoOpSandbox) as Arc<dyn SandboxManager>
-        )),
-        sandbox_policy: Arc::new(tokio::sync::RwLock::new(
-            crate::domain::models::sandbox::SandboxPolicy::Permissive,
-        )),
+        sandbox: sandbox.session.clone(),
+        sandbox_slot: sandbox.slot(),
+        sandbox_policy: sandbox.policy_cell(),
         memory_slot: Arc::new(arc_swap::ArcSwap::from_pointee(Arc::new(
             crate::adapters::noop::NoOpMemory,
         )
@@ -2077,6 +2249,10 @@ pub fn build_acp_core(
                         let client = crate::adapters::mcp::client::McpClientAdapter::new(
                             spec.clone(),
                             ctx.domain_tx.clone(),
+                        )
+                        .with_sandbox(
+                            Arc::clone(&ctx.sandbox_slot.load()),
+                            ctx.sandbox.scope.ceiling(),
                         );
                         let arc = Arc::new(client);
                         arc.set_self_weak(Arc::downgrade(&arc));
@@ -2093,7 +2269,6 @@ pub fn build_acp_core(
                         Some(ctx.skill_activator.clone()),
                         None,
                     );
-                adapter.start_mcp_connections();
                 Arc::new(adapter) as Arc<dyn ToolSetPort>
             }
         }
@@ -2141,9 +2316,11 @@ pub fn build_acp_core(
         provider,
         security,
         tools,
+        mcp_start_on_admission: true,
         tool_scheduler,
         approval,
         storage,
+        session_store_activation: Some(activate),
         event_tx,
         event_rx,
         ledger,
@@ -2178,8 +2355,7 @@ mod tests {
             assembler: "passthrough".into(),
             skill_exposure: "l1-metadata".into(),
             skill_cache: Arc::new(crate::infrastructure::skill_cache::SkillCache::new_in_memory()),
-            sandbox_adapter: "noop".into(),
-            sandbox_startup_policy: crate::domain::models::sandbox::SandboxPolicy::Permissive,
+            sandbox: crate::domain::models::sandbox::SandboxSession::off(),
             sandbox_slot: Arc::new(arc_swap::ArcSwap::from_pointee(
                 Arc::new(NoOpSandbox) as Arc<dyn SandboxManager>
             )),

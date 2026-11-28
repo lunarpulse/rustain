@@ -21,7 +21,7 @@ impl Fixture {
     fn new() -> Self {
         Self {
             workspace: tempfile::tempdir().unwrap(),
-            data: tempfile::tempdir().unwrap(),
+            data: tempfile::tempdir_in(env!("HOME")).unwrap(),
             config: tempfile::tempdir().unwrap(),
         }
     }

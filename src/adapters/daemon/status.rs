@@ -17,8 +17,11 @@ pub struct StatusSnapshot {
     pub profile: String,
     /// Connected channels. Empty in 12.1a (only `terminal` → `NoOpChannel`).
     pub channels: Vec<String>,
-    /// Always 0 in 12.1a (no message runtime — see module docs).
-    pub active_conversations: u64,
+    /// Persisted conversation count, or `None` if the store cannot be inspected.
+    pub active_conversations: Option<u64>,
+    /// Present when the persisted conversation count cannot be determined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_store_error: Option<String>,
     /// Resident set size in KiB, or `None` where the platform can't report it.
     pub rss_kb: Option<u64>,
     /// Last-activity Unix seconds. In 12.1a (no messages) this equals start time.
@@ -38,6 +41,11 @@ impl StatusSnapshot {
     pub fn gather(pf: &DaemonPidFile, config: &AppConfig) -> Self {
         let now = now_unix();
         let uptime_secs = now.saturating_sub(pf.started_at_unix);
+        let (active_conversations, session_store_error) =
+            match count_persisted_conversations(&pf.workspace) {
+                Ok(count) => (Some(count), None),
+                Err(error) => (None, Some(format!("{error:#}"))),
+            };
         StatusSnapshot {
             running: true,
             pid: pf.pid,
@@ -49,7 +57,8 @@ impl StatusSnapshot {
             // after each turn). `status` runs out-of-process, so this reflects the
             // on-disk session count rather than a live socket query.
             channels: vec![ChannelKind::Terminal.as_prefix().to_string()],
-            active_conversations: count_persisted_conversations(&pf.workspace),
+            active_conversations,
+            session_store_error,
             rss_kb: read_rss_kb(pf.pid),
             last_activity_unix: pf.started_at_unix,
             socket_path: pf.socket_path.display().to_string(),
@@ -92,6 +101,15 @@ impl StatusSnapshot {
                     .join(", ")
             )
         };
+        let conversations = match self.active_conversations {
+            Some(count) => count.to_string(),
+            None => format!(
+                "unavailable ({})",
+                self.session_store_error
+                    .as_deref()
+                    .unwrap_or("session store error")
+            ),
+        };
         format!(
             "Daemon running\n\
              PID:                  {}\n\
@@ -107,7 +125,7 @@ impl StatusSnapshot {
             fmt_uptime(self.uptime_secs),
             self.profile,
             channels,
-            self.active_conversations,
+            conversations,
             rss,
             // 12.1a: no message source, so last activity == start → "uptime" ago.
             fmt_uptime(self.uptime_secs),
@@ -176,18 +194,64 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-/// Story 12.2b AC4 — count persisted conversations in the workspace session store
-/// (each conversation is a subdirectory under `sessions_dir`). Best-effort: a
-/// missing/unreadable dir reads as `0` (honest for a never-used workspace).
-fn count_persisted_conversations(workspace: &std::path::Path) -> u64 {
-    let dir = crate::infrastructure::paths::sessions_dir(workspace);
-    std::fs::read_dir(&dir)
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .filter(|e| e.path().is_dir() && !e.file_name().to_string_lossy().starts_with('.'))
-                .count() as u64
-        })
-        .unwrap_or(0)
+/// Count persisted conversations without creating or modifying the store.
+fn count_persisted_conversations(workspace: &std::path::Path) -> anyhow::Result<u64> {
+    use crate::infrastructure::session_store::{SessionStoreAddress, SessionStoreStatus};
+
+    let address = SessionStoreAddress::resolve(workspace)?;
+    match address.lookup()? {
+        SessionStoreStatus::Absent => Ok(0),
+        SessionStoreStatus::LegacyOnly => anyhow::bail!(
+            "legacy session storage requires an explicit upgrade; run `rustain doctor`"
+        ),
+        SessionStoreStatus::Active => Ok(inspect_sessions(address.sessions(), false)?.0 as u64),
+    }
+}
+
+/// Count main conversation files once per ID, preferring directory layout.
+/// Sidecars, attachment-only directories and the authority directory are not sessions.
+pub(crate) fn inspect_sessions(
+    dir: &std::path::Path,
+    check_contents: bool,
+) -> anyhow::Result<(usize, u64, usize)> {
+    use anyhow::Context;
+    use std::collections::BTreeMap;
+
+    let mut files = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let kind = entry.file_type()?;
+        if kind.is_file() {
+            if let Some(id) = name.strip_suffix(".meta.json").filter(|id| !id.is_empty()) {
+                files.entry(id.to_owned()).or_insert_with(|| entry.path());
+            }
+        } else if kind.is_dir() && !name.starts_with('.') {
+            let conversation = entry.path().join("conversation.json");
+            match std::fs::metadata(&conversation) {
+                Ok(metadata) if metadata.is_file() => {
+                    files.insert(name.to_owned(), conversation);
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    let mut size = 0;
+    let mut corrupted = 0;
+    if check_contents {
+        for path in files.values() {
+            let content =
+                std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+            size += content.len() as u64;
+            if serde_json::from_slice::<serde_json::Value>(&content).is_err() {
+                corrupted += 1;
+            }
+        }
+    }
+    Ok((files.len(), size, corrupted))
 }
 
 /// Read resident set size in KiB for `pid` (AC-12-1a-4 / NFR46). Linux reads
@@ -213,6 +277,19 @@ pub fn read_rss_kb(_pid: u32) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspect_sessions_counts_both_layouts_once_and_ignores_attachments() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("flat.meta.json"), "{}").unwrap();
+        std::fs::write(tmp.path().join("both.meta.json"), "{}").unwrap();
+        std::fs::create_dir(tmp.path().join("both")).unwrap();
+        std::fs::write(tmp.path().join("both/conversation.json"), "broken").unwrap();
+        std::fs::create_dir(tmp.path().join("attachments")).unwrap();
+        std::fs::create_dir(tmp.path().join(".rustain-authority")).unwrap();
+        assert_eq!(inspect_sessions(tmp.path(), true).unwrap(), (2, 8, 1));
+        assert_eq!(inspect_sessions(tmp.path(), false).unwrap().0, 2);
+    }
 
     #[test]
     fn fmt_uptime_buckets() {
@@ -256,7 +333,8 @@ mod tests {
         ] {
             assert!(json.contains(field), "json missing {field}: {json}");
         }
-        assert_eq!(snap.active_conversations, 0);
+        assert_eq!(snap.active_conversations, None);
+        assert!(snap.session_store_error.is_some());
         assert!(snap.uptime_secs >= 10);
         assert!(snap.last_crash.is_none());
         assert!(json.contains("\"last_crash\": null"));
@@ -272,7 +350,8 @@ mod tests {
             uptime_secs: 100,
             profile: "default".into(),
             channels: vec!["terminal".into()],
-            active_conversations: 0,
+            active_conversations: Some(0),
+            session_store_error: None,
             rss_kb: Some(50_000),
             last_activity_unix: 100,
             socket_path: "/tmp/s.sock".into(),
@@ -295,7 +374,8 @@ mod tests {
             uptime_secs: 100,
             profile: "default".into(),
             channels: vec!["terminal".into()],
-            active_conversations: 0,
+            active_conversations: Some(0),
+            session_store_error: None,
             rss_kb: Some(50_000),
             last_activity_unix: 100,
             socket_path: "/tmp/s.sock".into(),
@@ -329,7 +409,8 @@ mod tests {
             uptime_secs: 0,
             profile: "test".into(),
             channels: vec![],
-            active_conversations: 0,
+            active_conversations: Some(0),
+            session_store_error: None,
             rss_kb: None,
             last_activity_unix: 0,
             socket_path: "/s".into(),

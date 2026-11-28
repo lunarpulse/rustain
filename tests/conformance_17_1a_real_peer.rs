@@ -200,7 +200,7 @@ async fn expect_feed_fork(stream: &mut UnixStream, env: Box<AgentEnvelope<Value>
 #[tokio::test]
 async fn real_daemon_accepts_signed_envelope_and_rejects_mutations() {
     let workspace = tempfile::tempdir().expect("workspace tempdir");
-    let data_dir = tempfile::tempdir().expect("data tempdir");
+    let data_dir = tempfile::tempdir_in(env!("HOME")).expect("data tempdir");
     let config_dir = tempfile::tempdir().expect("config tempdir");
 
     let socket = daemon_socket_path(data_dir.path(), workspace.path());

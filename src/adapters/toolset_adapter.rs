@@ -27,6 +27,46 @@ use crate::domain::models::{SandboxPolicy, ToolDefinition, ToolProgressConfig, T
 use crate::domain::ports::{StoragePort, ToolSetPort};
 use crate::domain::services::plan_manager::PlanManager;
 
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+pub type FileWorker = Arc<tokio::sync::Mutex<crate::adapters::workspace_worker::WorkspaceWorker>>;
+
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+async fn worker_call<T: Send + 'static>(
+    mut worker: tokio::sync::OwnedMutexGuard<crate::adapters::workspace_worker::WorkspaceWorker>,
+    call: impl FnOnce(
+        &mut crate::adapters::workspace_worker::WorkspaceWorker,
+    ) -> Result<T, crate::adapters::workspace_worker::WorkerError>
+    + Send
+    + 'static,
+) -> Result<
+    (
+        tokio::sync::OwnedMutexGuard<crate::adapters::workspace_worker::WorkspaceWorker>,
+        T,
+    ),
+    ToolError,
+> {
+    let (worker, result) = tokio::task::spawn_blocking(move || {
+        let result = call(&mut worker);
+        (worker, result)
+    })
+    .await
+    .map_err(|e| {
+        ToolError::ExecutionFailed(format!(
+            "Workspace worker task failed; operation outcome may be uncertain: {e}"
+        ))
+    })?;
+    let result =
+        result.map_err(|e| ToolError::ExecutionFailed(format!("Workspace worker: {e}")))?;
+    Ok((worker, result))
+}
+
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+struct AuthorizedFilePlan {
+    path: String,
+    relative: PathBuf,
+    original: Option<Option<Vec<u8>>>,
+}
+
 /// Lines `Read` returns when the model gives no `limit`; the Stage's `Read`
 /// range display (Story 21.9 D12) uses the same value, so there is one owner.
 pub const READ_DEFAULT_LIMIT: usize = 2000;
@@ -46,6 +86,15 @@ struct ToolExecutionContext {
 #[derive(Clone)]
 pub struct ToolSetAdapter {
     workspace_path: PathBuf,
+    /// `workspace_path` resolved once, at construction: the Write/Edit
+    /// confinement root (Story 23.1 security review R2-H1).
+    confinement_root: PathBuf,
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    file_worker: Option<FileWorker>,
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    file_worker_required: bool,
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    read_authority: Option<Arc<dyn crate::domain::ports::SecurityPort>>,
     write_locks: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
     storage: Arc<dyn StoragePort>,
     /// Active checkpoint context for the current tool-executing turn.
@@ -223,7 +272,30 @@ impl ToolSetAdapter {
         sandbox: Arc<arc_swap::ArcSwap<Arc<dyn crate::domain::ports::SandboxManager>>>,
         sandbox_policy: Arc<tokio::sync::RwLock<SandboxPolicy>>,
     ) -> Self {
+        let canonical_workspace = std::fs::canonicalize(&workspace_path);
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        let (file_worker_required, file_worker, read_authority) = {
+            let manager = sandbox.load_full();
+            match manager.workspace_binding() {
+                Some(binding)
+                    if canonical_workspace
+                        .as_ref()
+                        .is_ok_and(|path| path.as_path() == binding.path()) =>
+                {
+                    (true, Some(binding.worker()), binding.skill_reads())
+                }
+                Some(_) => (true, None, None),
+                None => (false, None, None),
+            }
+        };
         Self {
+            confinement_root: canonical_workspace.unwrap_or_else(|_| workspace_path.clone()),
+            #[cfg(all(target_os = "linux", feature = "sandbox"))]
+            file_worker,
+            #[cfg(all(target_os = "linux", feature = "sandbox"))]
+            file_worker_required,
+            #[cfg(all(target_os = "linux", feature = "sandbox"))]
+            read_authority,
             workspace_path,
             write_locks: Arc::new(Mutex::new(HashMap::new())),
             storage,
@@ -243,6 +315,393 @@ impl ToolSetAdapter {
             #[cfg(feature = "meta-search")]
             meta_search_engine: None,
         }
+    }
+
+    /// Install the single shared authority used by enforced workspace operations.
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    pub fn set_file_worker(
+        &mut self,
+        worker: FileWorker,
+        workspace_root: PathBuf,
+        read_authority: Arc<dyn crate::domain::ports::SecurityPort>,
+    ) {
+        self.file_worker_required = true;
+        self.file_worker = Some(worker);
+        self.confinement_root = workspace_root;
+        self.read_authority = Some(read_authority);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    fn require_file_worker(&self) -> Result<(), ToolError> {
+        if self.file_worker_required && self.file_worker.is_none() {
+            return Err(ToolError::ExecutionFailed(
+                "Enforced workspace file authority is unavailable for this workspace".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    fn worker_relative_path(&self, path: &str) -> Result<PathBuf, ToolError> {
+        use std::path::{Component, Path};
+        let path = Path::new(path);
+        if path.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(ToolError::InvalidInput("Path traversal not allowed".into()));
+        }
+        let relative = if path.is_absolute() {
+            path.strip_prefix(&self.workspace_path)
+                .or_else(|_| path.strip_prefix(&self.confinement_root))
+                .map_err(|_| {
+                    ToolError::ExecutionFailed("Path is outside workspace authority".into())
+                })?
+        } else {
+            path
+        };
+        let absolute = self.confinement_root.join(relative);
+        let absolute_text = absolute.to_string_lossy();
+        if crate::adapters::path_confinement::DEFAULT_BLOCKED_PATH_PREFIXES
+            .iter()
+            .any(|prefix| absolute_text.starts_with(prefix))
+        {
+            return Err(ToolError::ExecutionFailed(
+                "Access to blocked path is not allowed".into(),
+            ));
+        }
+        let relative: PathBuf = relative
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(part) => Some(part),
+                _ => None,
+            })
+            .collect();
+        if relative.as_os_str().is_empty() {
+            return Err(ToolError::InvalidInput(
+                "Expected a workspace file path".into(),
+            ));
+        }
+        Ok(relative)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    async fn worker_read(
+        &self,
+        relative: PathBuf,
+        cancel: &CancellationToken,
+        skill_path: Option<PathBuf>,
+    ) -> Result<Option<Vec<u8>>, ToolError> {
+        let worker = self.file_worker.as_ref().expect("worker selected").clone();
+        let guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ToolError::Cancelled),
+            guard = worker.lock_owned() => guard,
+        };
+        let (_, result) = worker_call(guard, move |worker| Ok(worker.read(&relative))).await?;
+        if cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        match result {
+            Ok(bytes) => Ok(bytes),
+            Err(crate::adapters::workspace_worker::WorkerError::Operation(error))
+                if error.raw_os_error() == Some(libc::EXDEV) && skill_path.is_some() =>
+            {
+                let original = ToolError::ExecutionFailed(format!(
+                    "Workspace worker: {}",
+                    crate::adapters::workspace_worker::WorkerError::Operation(error)
+                ));
+                self.read_active_skill(skill_path.expect("checked above"), cancel)
+                    .await?
+                    .map(Some)
+                    .ok_or(original)
+            }
+            Err(error) => Err(ToolError::ExecutionFailed(format!(
+                "Workspace worker: {error}"
+            ))),
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    async fn read_active_skill(
+        &self,
+        path: PathBuf,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Vec<u8>>, ToolError> {
+        if cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let authority = self
+            .read_authority
+            .as_ref()
+            .ok_or_else(|| {
+                ToolError::ExecutionFailed("Active-skill read authority is unavailable".into())
+            })?
+            .clone();
+        let display = path.display().to_string();
+        let result = tokio::task::spawn_blocking(move || authority.read_active_skill_file(&path))
+            .await
+            .map_err(|e| ToolError::ExecutionFailed(format!("Skill read task failed: {e}")))?
+            .map_err(|e| ToolError::ExecutionFailed(format!("Failed to read '{display}': {e}")))?;
+        if cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        Ok(result)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    async fn worker_preflight(
+        &self,
+        relative: PathBuf,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Vec<u8>>, ToolError> {
+        let worker = self.file_worker.as_ref().expect("worker selected").clone();
+        let guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ToolError::Cancelled),
+            guard = worker.lock_owned() => guard,
+        };
+        let (guard, (ticket, original)) =
+            worker_call(guard, move |worker| worker.prepare(&relative)).await?;
+        worker_call(guard, move |worker| worker.abort(ticket)).await?;
+        if cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        Ok(original)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    async fn worker_apply(
+        &self,
+        plan: AuthorizedFilePlan,
+        cancel: &CancellationToken,
+        transform: impl FnOnce(Option<&[u8]>) -> Result<Option<Vec<u8>>, ToolError> + Send,
+    ) -> Result<(), ToolError> {
+        use crate::domain::ports::AuthorizedSnapshotPath;
+        let worker = self.file_worker.as_ref().expect("worker selected").clone();
+        let guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ToolError::Cancelled),
+            guard = worker.lock_owned() => guard,
+        };
+        let relative = plan.relative.clone();
+        let (guard, (ticket, original)) =
+            worker_call(guard, move |worker| worker.prepare(&relative)).await?;
+        if plan
+            .original
+            .as_ref()
+            .is_some_and(|expected| *expected != original)
+        {
+            let _ = worker_call(guard, move |worker| worker.abort(ticket)).await;
+            return Err(ToolError::ExecutionFailed(format!(
+                "'{}' changed since validation; no change was made to this file",
+                plan.path
+            )));
+        }
+        let post = match transform(original.as_deref()) {
+            Ok(post) => post.map(Arc::new),
+            Err(error) => {
+                let _ = worker_call(guard, move |worker| worker.abort(ticket)).await;
+                return Err(error);
+            }
+        };
+        if post.as_ref().is_some_and(|bytes| {
+            bytes.len() > crate::adapters::path_confinement::WORKSPACE_FILE_LIMIT
+        }) {
+            let _ = worker_call(guard, move |worker| worker.abort(ticket)).await;
+            return Err(ToolError::ExecutionFailed(
+                "Workspace file exceeds size limit".into(),
+            ));
+        }
+        let snapshot_path = match AuthorizedSnapshotPath::new(&plan.relative) {
+            Ok(path) => path,
+            Err(e) => {
+                let _ = worker_call(guard, move |worker| worker.abort(ticket)).await;
+                return Err(ToolError::ExecutionFailed(format!(
+                    "Invalid snapshot path: {e}"
+                )));
+            }
+        };
+        let ctx = self.current_context.lock().await.clone();
+        if cancel.is_cancelled() {
+            let _ = worker_call(guard, move |worker| worker.abort(ticket)).await;
+            return Err(ToolError::Cancelled);
+        }
+        if let Some(ctx) = &ctx {
+            if let Err(e) = self
+                .storage
+                .snapshot_authorized_file(
+                    &ctx.conversation_id,
+                    ctx.checkpoint,
+                    &snapshot_path,
+                    original.as_deref(),
+                )
+                .await
+            {
+                let _ = worker_call(guard, move |worker| worker.abort(ticket)).await;
+                return Err(ToolError::ExecutionFailed(format!(
+                    "Could not snapshot '{}': {e}",
+                    plan.path
+                )));
+            }
+        }
+        let to_write = post.clone();
+        let (guard, ()) = worker_call(guard, move |worker| match to_write {
+            Some(bytes) => worker.commit(ticket, &bytes),
+            None => worker.delete(ticket),
+        })
+        .await?;
+        if let Some(ctx) = &ctx {
+            self.storage
+                .finalize_authorized_snapshot(
+                    &ctx.conversation_id,
+                    ctx.checkpoint,
+                    &snapshot_path,
+                    post.as_deref().map(Vec::as_slice),
+                )
+                .await
+                .map_err(|e| {
+                    ToolError::ExecutionFailed(format!(
+                        "'{}' was changed but its snapshot could not be finalized: {e}",
+                        plan.path
+                    ))
+                })?;
+        }
+        drop(guard);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    async fn worker_patch(
+        &self,
+        patch: crate::adapters::apply_patch::ParsedPatch,
+        tool_use_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<ToolResult, ToolError> {
+        struct Entry {
+            path: String,
+            relative: PathBuf,
+            original: Option<Vec<u8>>,
+            current: Option<Vec<u8>>,
+            deleted: bool,
+        }
+        let mut entries: Vec<Entry> = Vec::new();
+        for hunk in patch.hunks {
+            let path = match &hunk {
+                PatchHunk::AddFile { path, .. }
+                | PatchHunk::DeleteFile { path }
+                | PatchHunk::UpdateFile { path, .. } => path,
+            };
+            let relative = self.worker_relative_path(path)?;
+            let index =
+                if let Some(index) = entries.iter().position(|entry| entry.relative == relative) {
+                    index
+                } else {
+                    let original = self.worker_preflight(relative.clone(), cancel).await?;
+                    entries.push(Entry {
+                        path: path.clone(),
+                        relative,
+                        current: original.clone(),
+                        original,
+                        deleted: false,
+                    });
+                    entries.len() - 1
+                };
+            let entry = &mut entries[index];
+            match hunk {
+                PatchHunk::AddFile { path, new_text } => {
+                    if entry.current.is_some() || entry.deleted {
+                        return Err(ToolError::InvalidInput(format!(
+                            "apply_patch Add File '{}' already exists or appears more than once",
+                            path
+                        )));
+                    }
+                    entry.current = Some(new_text.into_bytes());
+                }
+                PatchHunk::DeleteFile { path } => {
+                    if entry.current.is_none() {
+                        return Err(ToolError::InvalidInput(format!(
+                            "apply_patch Delete File '{}' does not exist",
+                            path
+                        )));
+                    }
+                    entry.current = None;
+                    entry.deleted = true;
+                }
+                PatchHunk::UpdateFile {
+                    path,
+                    old_text,
+                    new_text,
+                } => {
+                    if old_text.is_empty() {
+                        return Err(ToolError::InvalidInput(format!(
+                            "apply_patch Update File '{}' old text must be non-empty",
+                            path
+                        )));
+                    }
+                    let bytes = entry.current.as_deref().ok_or_else(|| {
+                        ToolError::InvalidInput(format!(
+                            "apply_patch Update File '{}' does not exist or was deleted",
+                            path
+                        ))
+                    })?;
+                    let content = std::str::from_utf8(bytes).map_err(|_| {
+                        ToolError::ExecutionFailed(format!(
+                            "Failed to patch '{}': file is not valid UTF-8",
+                            path
+                        ))
+                    })?;
+                    let ending = line_ending_of(content);
+                    let old = adapt_line_endings(&old_text, ending);
+                    let count = content.matches(old.as_str()).count();
+                    if count != 1 {
+                        return Err(ToolError::InvalidInput(format!(
+                            "apply_patch Update File '{}' hunk must match exactly once; found {} matches",
+                            path, count
+                        )));
+                    }
+                    let new = adapt_line_endings(&new_text, ending);
+                    entry.current = Some(content.replacen(old.as_str(), &new, 1).into_bytes());
+                }
+            }
+        }
+        for entry in &entries {
+            if entry.current.as_ref().is_some_and(|bytes| {
+                bytes.len() > crate::adapters::path_confinement::WORKSPACE_FILE_LIMIT
+            }) {
+                return Err(ToolError::ExecutionFailed(format!(
+                    "Workspace file '{}' exceeds size limit",
+                    entry.path
+                )));
+            }
+        }
+        let mut touched = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let path = entry.path;
+            if entry.original.is_none() && entry.current.is_none() {
+                touched.push(path);
+                continue;
+            }
+            let plan = AuthorizedFilePlan {
+                path: path.clone(),
+                relative: entry.relative,
+                original: Some(entry.original),
+            };
+            if let Err(error) = self.worker_apply(plan, cancel, |_| Ok(entry.current)).await {
+                if touched.is_empty() || matches!(error, ToolError::Cancelled) {
+                    return Err(error);
+                }
+                return Err(ToolError::ExecutionFailed(format!(
+                    "Patch stopped after changing {}: {}",
+                    touched.join(", "),
+                    error
+                )));
+            }
+            touched.push(path);
+        }
+        Ok(ToolResult {
+            tool_use_id: tool_use_id.to_string(),
+            content: format!("Applied patch to {}", touched.join(", ")),
+            is_error: false,
+            images: Vec::new(),
+        })
     }
 
     pub fn hide_activate_skill_tool(&mut self) {
@@ -366,7 +825,21 @@ impl ToolSetAdapter {
 
         // Q-6 AC1: the final command-construction boundary. The child never
         // inherits an app-owned credential, whatever the permission mode.
+        crate::adapters::child_env::new_session(&mut child);
         crate::adapters::child_env::omit_app_credentials(&mut child);
+        if cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let barrier = crate::adapters::stop_signal::CHILD_CLEANUP
+            .try_with(Clone::clone)
+            .ok();
+        let registration = match barrier {
+            Some(barrier) => {
+                let permit = barrier.register().ok_or(ToolError::Cancelled)?;
+                Some((permit, barrier.stop_token()))
+            }
+            None => None,
+        };
 
         let mut child = child
             .spawn()
@@ -402,44 +875,99 @@ impl ToolSetAdapter {
             spawn_instant,
             emit_enabled,
         };
-        let stdout_task = tokio::spawn(stream_lines(
+        let mut stdout_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(stream_lines(
             child_stdout.map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
             ctx.clone(),
-        ));
-        let stderr_task = tokio::spawn(stream_lines(
+        )));
+        let mut stderr_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(stream_lines(
             child_stderr.map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
             StreamLinesContext {
                 accumulator: stderr_lines.clone(),
                 ..ctx
             },
-        ));
+        )));
 
-        let wait = child.wait();
-        let timed = tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), wait);
-
-        let mut wait_error = None;
-        let (exit_status, was_cancelled) = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                child.kill().await.ok();
-                (None, true)
-            }
-            res = timed => match res {
-                Ok(Ok(status)) => (Some(status), false),
-                Ok(Err(e)) => {
-                    wait_error = Some(ToolError::ExecutionFailed(format!("wait: {e}")));
-                    (None, false)
+        async fn wait_child(
+            mut child: tokio::process::Child,
+            cancel: CancellationToken,
+            stop: Option<CancellationToken>,
+            timeout_ms: u64,
+        ) -> (Option<std::process::ExitStatus>, bool, Option<ToolError>) {
+            let timed =
+                tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), child.wait());
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    (None, true, None)
                 }
-                Err(_) => {
-                    child.kill().await.ok();
-                    (None, false)
+                _ = async {
+                    match stop {
+                        Some(stop) => stop.cancelled().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    (None, true, None)
+                }
+                res = timed => match res {
+                    Ok(Ok(status)) => (Some(status), false, None),
+                    Ok(Err(e)) => (None, false, Some(ToolError::ExecutionFailed(format!("wait: {e}")))),
+                    Err(_) => {
+                        let _ = child.start_kill();
+                        let _ = child.wait().await;
+                        (None, false, None)
+                    }
                 }
             }
+        }
+        let (exit_status, was_cancelled, wait_error) = match registration {
+            Some((permit, stop)) => {
+                // The owner outlives a dropped turn and releases the permit
+                // immediately after waiting for the direct child, not pipe EOF.
+                let child_cancel = cancel.clone();
+                tokio::spawn(async move {
+                    let outcome = wait_child(child, child_cancel, Some(stop), timeout_ms).await;
+                    drop(permit);
+                    outcome
+                })
+                .await
+                .map_err(|e| ToolError::ExecutionFailed(format!("child owner: {e}")))?
+            }
+            None => wait_child(child, cancel.clone(), None, timeout_ms).await,
         };
 
-        // Join reader tasks AFTER wait() returns to drain remaining buffered lines (AC8 step 6).
-        // Do NOT abort first — that drops in-flight buffered data.
-        let (stdout_res, stderr_res) = tokio::join!(stdout_task, stderr_task);
+        if was_cancelled {
+            stdout_task.abort();
+            stderr_task.abort();
+            let _ = tokio::join!(stdout_task, stderr_task);
+            return Err(ToolError::Cancelled);
+        }
+
+        // On cancellation the direct child has been killed and reaped.
+        // A descendant can still hold a pipe open, so do not wait for EOF.
+        // Otherwise preserve the normal complete-output drain.
+        let stdout_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                stdout_task.abort();
+                stderr_task.abort();
+                let _ = tokio::join!(stdout_task, stderr_task);
+                return Err(ToolError::Cancelled);
+            }
+            result = &mut stdout_task => result,
+        };
+        let stderr_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                stderr_task.abort();
+                let _ = stderr_task.await;
+                return Err(ToolError::Cancelled);
+            }
+            result = &mut stderr_task => result,
+        };
         if let Err(ref e) = stdout_res {
             tracing::warn!("stdout reader task failed: {}", e);
         }
@@ -447,9 +975,6 @@ impl ToolSetAdapter {
             tracing::warn!("stderr reader task failed: {}", e);
         }
 
-        if was_cancelled {
-            return Err(ToolError::Cancelled);
-        }
         if let Some(e) = wait_error {
             return Err(e);
         }
@@ -488,6 +1013,8 @@ impl ToolSetAdapter {
         input: &serde_json::Value,
         cancel: CancellationToken,
     ) -> Result<ToolResult, ToolError> {
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        self.require_file_worker()?;
         let file_path = input
             .get("file_path")
             .and_then(|v| v.as_str())
@@ -505,16 +1032,47 @@ impl ToolSetAdapter {
             self.workspace_path.join(file_path)
         };
 
-        let read_fut = tokio::fs::read(&path);
-
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        let bytes = if self.file_worker.is_some() {
+            if std::path::Path::new(file_path)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(ToolError::InvalidInput("Path traversal not allowed".into()));
+            }
+            match self.worker_relative_path(file_path) {
+                Ok(relative) => self
+                    .worker_read(relative, &cancel, Some(path.clone()))
+                    .await?
+                    .ok_or_else(|| {
+                        ToolError::ExecutionFailed(format!(
+                            "Failed to read '{}': file not found",
+                            file_path
+                        ))
+                    })?,
+                Err(error)
+                    if path.is_absolute()
+                        && !path.starts_with(&self.workspace_path)
+                        && !path.starts_with(&self.confinement_root) =>
+                {
+                    self.read_active_skill(path, &cancel).await?.ok_or(error)?
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ToolError::Cancelled),
+                res = tokio::fs::read(&path) => res.map_err(|e| ToolError::ExecutionFailed(format!("Failed to read '{}': {}", file_path, e)))?,
+            }
+        };
+        #[cfg(not(all(target_os = "linux", feature = "sandbox")))]
         let bytes = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ToolError::Cancelled),
-            res = read_fut => res.map_err(|e| {
-                ToolError::ExecutionFailed(format!("Failed to read '{}': {}", file_path, e))
-            })?,
+            res = tokio::fs::read(&path) => res.map_err(|e| ToolError::ExecutionFailed(format!("Failed to read '{}': {}", file_path, e)))?,
         };
-        let content = String::from_utf8_lossy(&bytes).into_owned();
+        let content = String::from_utf8_lossy(&bytes);
 
         let lines: Vec<&str> = content.lines().collect();
         let total = lines.len();
@@ -551,7 +1109,7 @@ impl ToolSetAdapter {
     /// permission boundary, for a model-suggested write target.
     fn confine_write_target(&self, file_path: &str) -> Result<(), ToolError> {
         crate::adapters::path_confinement::confine(
-            &self.workspace_path,
+            &self.confinement_root,
             crate::adapters::path_confinement::DEFAULT_BLOCKED_PATH_PREFIXES,
             std::path::Path::new(file_path),
             crate::domain::models::FileOperation::Write,
@@ -568,6 +1126,8 @@ impl ToolSetAdapter {
         tool_use_id: &str,
         cancel: CancellationToken,
     ) -> Result<ToolResult, ToolError> {
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        self.require_file_worker()?;
         let file_path = input
             .get("file_path")
             .and_then(|v| v.as_str())
@@ -577,6 +1137,28 @@ impl ToolSetAdapter {
             .get("content")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::ExecutionFailed("Missing 'content' parameter".into()))?;
+
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        if self.file_worker.is_some() {
+            let relative = self.worker_relative_path(file_path)?;
+            let plan = AuthorizedFilePlan {
+                path: file_path.to_owned(),
+                relative,
+                original: None,
+            };
+            self.worker_apply(plan, &cancel, |_| Ok(Some(new_content.as_bytes().to_vec())))
+                .await?;
+            return Ok(ToolResult {
+                tool_use_id: tool_use_id.to_string(),
+                content: format!(
+                    "Successfully wrote {} bytes to {}",
+                    new_content.len(),
+                    file_path
+                ),
+                is_error: false,
+                images: Vec::new(),
+            });
+        }
 
         // Q-6 AC2: the executor applies the permission boundary's own
         // confinement rule to the path it will actually use, before the write
@@ -758,6 +1340,8 @@ impl ToolSetAdapter {
         tool_use_id: &str,
         cancel: CancellationToken,
     ) -> Result<ToolResult, ToolError> {
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        self.require_file_worker()?;
         let file_path = input
             .get("file_path")
             .and_then(|v| v.as_str())
@@ -780,6 +1364,51 @@ impl ToolSetAdapter {
             return Err(ToolError::InvalidInput(
                 "old_string and new_string must differ for Edit".into(),
             ));
+        }
+
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        if self.file_worker.is_some() {
+            let relative = self.worker_relative_path(file_path)?;
+            let plan = AuthorizedFilePlan {
+                path: file_path.to_owned(),
+                relative,
+                original: None,
+            };
+            let mut written = 0;
+            self.worker_apply(plan, &cancel, |original| {
+                let bytes = original.ok_or_else(|| {
+                    ToolError::ExecutionFailed(format!(
+                        "Failed to read '{}': file not found",
+                        file_path
+                    ))
+                })?;
+                let content = std::str::from_utf8(bytes).map_err(|_| {
+                    ToolError::ExecutionFailed(format!(
+                        "Failed to edit '{}': file is not valid UTF-8",
+                        file_path
+                    ))
+                })?;
+                let ending = line_ending_of(content);
+                let old = adapt_line_endings(old_string, ending);
+                let count = content.matches(old.as_str()).count();
+                if count != 1 {
+                    return Err(ToolError::InvalidInput(format!(
+                        "Edit old_string must match exactly once in '{}'; found {} matches",
+                        file_path, count
+                    )));
+                }
+                let new = adapt_line_endings(new_string, ending);
+                let result = content.replacen(old.as_str(), &new, 1).into_bytes();
+                written = result.len();
+                Ok(Some(result))
+            })
+            .await?;
+            return Ok(ToolResult {
+                tool_use_id: tool_use_id.to_string(),
+                content: format!("Successfully wrote {} bytes to {}", written, file_path),
+                is_error: false,
+                images: Vec::new(),
+            });
         }
 
         // Q-6 AC2: confine before the initial read, not only before the write.
@@ -831,11 +1460,17 @@ impl ToolSetAdapter {
         tool_use_id: &str,
         cancel: CancellationToken,
     ) -> Result<ToolResult, ToolError> {
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        self.require_file_worker()?;
         let patch = input
             .get("patch")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::ExecutionFailed("Missing 'patch' parameter".into()))?;
         let parsed = parse_apply_patch(patch)?;
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        if self.file_worker.is_some() {
+            return self.worker_patch(parsed, tool_use_id, &cancel).await;
+        }
 
         // Per-file plan. Multiple hunks for the same path fold onto ONE evolving
         // buffer (read once, replace each hunk's old->new against the running
@@ -874,6 +1509,7 @@ impl ToolSetAdapter {
                     plan.push((path, resolved, FilePlan::Create { content: new_text }));
                 }
                 PatchHunk::DeleteFile { path } => {
+                    self.confine_write_target(&path)?;
                     let resolved = resolve_workspace_path(&self.workspace_path, &path)?;
                     let on_disk = tokio::fs::metadata(&resolved).await.is_ok();
                     if !on_disk && !added_paths.contains(&path) {
