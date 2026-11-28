@@ -173,10 +173,14 @@ def _b_world(stack, root, evidence, name, scene=PERMISSION_SCENE):
     gate = os.open(ws / "gate", os.O_RDWR | os.O_NONBLOCK)
     stack.callback(os.close, gate)
     stub = stack.enter_context(SceneStub(scene, evidence / f"{name}-requests.jsonl"))
+    # D-44: leased private data root outside the workspace and /tmp, shared by this world's
+    # daemon and TUIs, removed once the stack has stopped them.
+    data = Path(stack.enter_context(tempfile.TemporaryDirectory(
+        prefix=".r216-", dir=harness.PROTECTED_DATA_PARENT)))
     env = {**os.environ, **stub.env("operator", home),
            "XDG_CONFIG_HOME": str(home / "config"), "XDG_DATA_HOME": str(home / "data"),
            "RUSTAIN_CONFIG_DIR": str(ws / ".rustain"),
-           "RUSTAIN_DATA_DIR": str(root / name / "data"),
+           "RUSTAIN_DATA_DIR": str(data),
            "RUSTAIN_LOG_PATH": str(evidence / f"{name}-runtime.log")}
     return ws, env, gate, stub
 

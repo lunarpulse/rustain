@@ -6327,6 +6327,7 @@ dependencies = [
  "landlock",
  "libc",
  "lru 0.16.3",
+ "mime",
  "minisign",
  "minisign-verify",
  "mockito",

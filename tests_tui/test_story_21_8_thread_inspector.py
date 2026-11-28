@@ -561,7 +561,8 @@ def test_leg_a_attached(tmp_path, stub, scene_env, monkeypatch):
 
     # A Unix socket path is capped near 108 bytes: keep the daemon's data
     # directory (which holds its socket) short, and share it with the clients.
-    data_dir = Path(tempfile.mkdtemp(prefix="r21-8-", dir="/tmp"))
+    data_tmp = tempfile.TemporaryDirectory(prefix=".r21-8-", dir=harness.PROTECTED_DATA_PARENT)
+    data_dir = Path(data_tmp.name)
     scene_env = {**scene_env, "RUSTAIN_DATA_DIR": str(data_dir)}
     env = _load_env()
     env["RUSTAIN_CONFIG_DIR"] = str(workspace / ".rustain")
@@ -617,6 +618,6 @@ def test_leg_a_attached(tmp_path, stub, scene_env, monkeypatch):
             [str(binary), "daemon", "stop"],
             cwd=workspace, env=env, capture_output=True, timeout=60,
         )
-        shutil.rmtree(data_dir, ignore_errors=True)
+        data_tmp.cleanup()
 
 

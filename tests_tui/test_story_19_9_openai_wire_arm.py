@@ -88,7 +88,7 @@ def _env(stub_url: str, home: Path, *, key: str) -> dict[str, str]:
 
 
 def _ledger_rows(tui: RustainTUI) -> list[dict]:
-    usage_dir = tui.wp / ".rustain_data" / "usage"
+    usage_dir = tui.data_root / "usage"
     if not usage_dir.exists():
         return []
     return [

@@ -258,6 +258,7 @@ def _live(monkeypatch):
     evidence = Path(tempfile.mkdtemp(prefix="a-", dir=evidence_parent))
     manifest = {"leg": "a", "started": datetime.now(timezone.utc).isoformat(), "status": "FAIL"}
     ws = None
+    data_root = None
     stub = None
     tui = None
     try:
@@ -265,9 +266,11 @@ def _live(monkeypatch):
         assert binary.is_file() and binary.parent.name == "debug", "debug binary required"
         manifest.update(binary=str(binary), binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
         ws = Path(tempfile.mkdtemp(prefix="i-", dir=scratch))
-        # Never silently fall back to /tmp when the scoped TMPDIR is too long.
-        assert len(os.fsencode(ws / ".rustain_data/daemons" / ("0"*16+".sock"))) < 108, "shorten TMPDIR for AF_UNIX"
         home = ws / "home"; home.mkdir()
+        # D-44: private data root outside the workspace and /tmp; removed after the child stops.
+        data_root = Path(tempfile.mkdtemp(prefix=".r215-", dir=harness.PROTECTED_DATA_PARENT))
+        # Never silently fall back to /tmp when the data root is too long.
+        assert len(os.fsencode(data_root / "daemons" / ("0"*16+".sock"))) < 108, "shorten the data parent for AF_UNIX"
         (ws / ".env").write_text("")
         (ws / ".rustain").mkdir()
         (ws / ".rustain/config.toml").write_text('[permissions]\nalways_tools = ["Bash", "Edit", "Write"]\n')
@@ -278,7 +281,7 @@ def _live(monkeypatch):
         env.update({"XDG_CONFIG_HOME": str(home / "config"), "XDG_DATA_HOME": str(home / "data"),
                     "RUSTAIN_LOG_PATH": str(ws / "runtime.log"), "RUST_LOG": "debug",
                     "RUSTAIN_CONFIG_DIR": str(ws / ".rustain"),
-                    "RUSTAIN_DATA_DIR": str(ws / ".rustain_data"),
+                    "RUSTAIN_DATA_DIR": str(data_root),
                     "RUSTAIN_CLIPBOARD": "file",
                     "RUSTAIN_PROFILE": "", "DEEPSEEK_API_KEY": "", "STUBAI_API_KEY": ""})
         original_spawn = pexpect.spawn
@@ -338,6 +341,7 @@ def _live(monkeypatch):
             ("terminal", tui.stop if tui is not None else None),
             ("stub", stub.stop if stub is not None else None),
             ("workspace", (lambda: shutil.copytree(ws, evidence / "workspace", ignore=sockets_only)) if ws is not None else None),
+            ("data root", (lambda: shutil.rmtree(data_root)) if data_root is not None else None),
         ]:
             if cleanup is not None:
                 try:

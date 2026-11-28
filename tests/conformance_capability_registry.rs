@@ -507,6 +507,8 @@ async fn test_builtin_provider_discover_returns_expected_tools() {
         "Bash",
         "Edit",
         "Read",
+        #[cfg(feature = "web-fetch")]
+        "WebFetch",
         "Write",
         "apply_patch",
         "activate_skill",
@@ -736,16 +738,17 @@ async fn test_registry_holds_all_three_protocols() {
     let mcp_count = snap.iter().filter(|c| c.protocol == "mcp").count();
     let builtin_count = snap.iter().filter(|c| c.protocol == "builtin").count();
     let skill_count = snap.iter().filter(|c| c.protocol == "skill").count();
+    let expected_builtins = 11
+        + usize::from(cfg!(feature = "web-fetch"))
+        + 2 * usize::from(cfg!(feature = "meta-search"));
 
     assert_eq!(mcp_count, 2, "fake MCP server has echo + add tools");
     assert_eq!(
-        builtin_count,
-        11 + 2 * cfg!(feature = "meta-search") as usize,
-        "ToolSetAdapter builtin tools (incl. Edit/apply_patch from 14.11, skill_view from 9.6, remember from 11.1, remember_fact from 11.2, search_skills + search_tools from 9.7d)"
+        builtin_count, expected_builtins,
+        "each built-in is registered once"
     );
     assert_eq!(skill_count, 3, "SkillRegistry has 3 programmatic skills");
-    // 11 builtin + 2 MCP + 3 skill (+ search_skills + search_tools with meta-search).
-    assert_eq!(snap.len(), 16 + 2 * cfg!(feature = "meta-search") as usize);
+    assert_eq!(snap.len(), expected_builtins + 2 + 3);
 }
 
 #[cfg(feature = "mcp")]
@@ -951,14 +954,17 @@ async fn test_catalog_delta_added_removed_correctness() {
         None,
     );
 
-    // Initial populate: version=1, registry has 11 builtin (incl. Edit/apply_patch from 14.11, skill_view from 9.6, remember from 11.1, remember_fact from 11.2) + 2 MCP = 13 (15 with meta-search)
+    // Initial populate: the two MCP tools join the feature-dependent built-ins.
     composite.populate_registry().await.unwrap();
     assert_eq!(composite.catalog_version(), 1);
     let snap1 = composite.capability_registry().snapshot();
+    let initial_count = 13
+        + usize::from(cfg!(feature = "web-fetch"))
+        + 2 * usize::from(cfg!(feature = "meta-search"));
     assert_eq!(
         snap1.len(),
-        13 + 2 * cfg!(feature = "meta-search") as usize,
-        "11 builtin + 2 MCP tools (+ search_skills + search_tools with meta-search)"
+        initial_count,
+        "built-in tools plus the two MCP tools"
     );
 
     // Emit another delta with no changes: version=2, added=0 removed=0
@@ -967,7 +973,7 @@ async fn test_catalog_delta_added_removed_correctness() {
     let snap2 = composite.capability_registry().snapshot();
     assert_eq!(
         snap2.len(),
-        13 + 2 * cfg!(feature = "meta-search") as usize,
+        initial_count,
         "no tools added or removed — registry unchanged"
     );
 
@@ -995,11 +1001,7 @@ async fn test_catalog_delta_added_removed_correctness() {
 
     // Verify registry grew by 1
     let snap3 = composite.capability_registry().snapshot();
-    assert_eq!(
-        snap3.len(),
-        14 + 2 * cfg!(feature = "meta-search") as usize,
-        "added multiply tool (11 builtin + 2 MCP + 1 extra, + search_skills + search_tools with meta-search)"
-    );
+    assert_eq!(snap3.len(), initial_count + 1, "added multiply tool");
 
     // Emit delta: version=3, should detect 1 added
     composite.emit_catalog_delta().await.unwrap();
@@ -1015,7 +1017,7 @@ async fn test_catalog_delta_added_removed_correctness() {
     );
     assert_eq!(
         snap4.len(),
-        14 + 2 * cfg!(feature = "meta-search") as usize,
+        initial_count + 1,
         "registry unchanged after delta emit"
     );
 }

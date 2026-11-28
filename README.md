@@ -591,6 +591,10 @@ Layer  2: MCP            Tool-level interop via external servers (stdio/Streamab
 Layer  3: A2A            Agent-to-agent delegation (localhost/LAN/internet)
 ```
 
+- **WebFetch** retrieves public HTTP(S) pages as UTF-8 text, up to 64 KiB.
+  It does not execute page content or use provider credentials or proxies.
+  It follows the existing elevated-tool approval rules and is blocked when
+  the effective [sandbox](#sandbox) policy disables network access.
 - **Agent Skills** follow the open standard at agentskills.io — any skill from
   Claude Code, Codex, Gemini CLI, or Cursor works in Rustain without
   modification. Discovery paths: `.agents/skills/`, `.rustain/skills/`,

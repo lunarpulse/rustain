@@ -66,6 +66,7 @@ const FEATURES: &[Feature] = features![
     "test-instrumentation" test_only = true,
     "vector-search",
     "wasm-sandbox",
+    "web-fetch",
 ];
 
 pub fn features() -> &'static [Feature] {

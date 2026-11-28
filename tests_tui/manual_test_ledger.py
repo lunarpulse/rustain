@@ -2,7 +2,7 @@
 
 Starts ``fixtures/scene_provider.py`` on an ephemeral port, drives one turn through
 the real binary under pexpect, and prints the usage-ledger rows *this run* minted —
-from the harness workspace (``tui.wp/.rustain_data/usage``), never from ``$HOME``.
+from the harness's isolated data root (``tui.data_root / "usage"``).
 
     python3 tests_tui/manual_test_ledger.py
 
@@ -53,14 +53,15 @@ def main() -> int:
                 # The row is minted at turn end and can trail the Ready render by a
                 # moment — poll briefly instead of globbing once.
                 deadline = time.monotonic() + 10
+                usage_dir = tui.data_root / "usage"
                 rows: list[Path] = []
                 while time.monotonic() < deadline:
-                    rows = sorted((tui.wp / ".rustain_data" / "usage").glob("*.jsonl"))
+                    rows = sorted(usage_dir.glob("*.jsonl"))
                     if rows and any(path.read_text().strip() for path in rows):
                         break
                     time.sleep(0.25)
                 if not rows:
-                    print(f"FAIL: no ledger file under {tui.wp / '.rustain_data' / 'usage'}")
+                    print(f"FAIL: no ledger file under {usage_dir}")
                     return 1
                 print("=== usage ledger (product-minted) ===")
                 count = 0
@@ -85,7 +86,7 @@ def main() -> int:
         if status != 0:
             print("FAIL: the scene desynced or an unknown path was hit")
             return 1
-    print(f"OK — {count} ledger row(s) from this run's workspace")
+    print(f"OK — {count} ledger row(s) from this run's isolated data root")
     return 0
 
 

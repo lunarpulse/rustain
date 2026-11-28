@@ -44,8 +44,8 @@ def _wait_for(predicate, timeout: float = 15.0, interval: float = 0.25):
 
 
 def _ledger_rows(tui: RustainTUI) -> list[dict]:
-    """Usage-ledger rows from THIS run's workspace (never `$HOME`)."""
-    usage = tui.wp / ".rustain_data" / "usage"
+    """Usage-ledger rows from THIS run's data root (never `$HOME`)."""
+    usage = tui.data_root / "usage"
     if not usage.exists():
         return []
     return [

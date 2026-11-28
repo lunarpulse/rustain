@@ -536,9 +536,11 @@ def _exercise_s2(binary, evidence, root, monkeypatch):
                        COLORTERM="truecolor")
             return env
 
-        data_r, data_b = root / "dr", root / "db"
-        data_r.mkdir()
-        data_b.mkdir()
+        # Protected store (D-44): data roots live outside the workspace and /tmp, private, short for the socket.
+        data_r = Path(stack.enter_context(tempfile.TemporaryDirectory(
+            prefix=".r211r-", dir=harness.PROTECTED_DATA_PARENT)))
+        data_b = Path(stack.enter_context(tempfile.TemporaryDirectory(
+            prefix=".r211b-", dir=harness.PROTECTED_DATA_PARENT)))
         tags = {"r1": ("r", data_r), "r2": ("r", data_r), "b": ("b", data_b)}
         envs = {tag: environment(tag, workspaces[ws], data) for tag, (ws, data) in tags.items()}
         terminals = {tag: stack.enter_context((evidence / f"{tag}.terminal.txt").open("w")) for tag in tags}
@@ -580,10 +582,11 @@ def _exercise_s2(binary, evidence, root, monkeypatch):
         tui.send(ENTER)
         _wait(tui, lambda s: "S2 reply crash" in s and "Ready" in harness.status_row(s), "the first reply")
 
-        sessions = workspaces["r"] / ".claude" / "sessions"  # `paths::sessions_dir(workspace)`
-
         def persisted(_screen):
-            return any(b"S2 reply crash" in path.read_bytes() for path in sessions.rglob("*.json"))
+            sessions = harness.protected_sessions_dir(data_r, workspaces["r"])
+            return sessions is not None and any(
+                b"S2 reply crash" in path.read_bytes() for path in sessions.rglob("*.json")
+            )
 
         _wait(tui, persisted, "the conversation on disk before the crash", timeout=20)
         os.kill(tui.child.pid, signal.SIGKILL)  # an unclean exit: no clean-exit marker is written

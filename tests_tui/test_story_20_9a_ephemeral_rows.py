@@ -138,15 +138,20 @@ def _message_texts(body):
     return json.dumps(body.get("messages", []), ensure_ascii=False)
 
 
-def _exercise(binary, evidence, root, monkeypatch):
+def _store_dir(data, workspace):
+    sessions = harness.protected_sessions_dir(data, workspace)
+    assert sessions is not None, f"no session bucket for {workspace} under {data}"
+    return sessions
+
+
+def _exercise(binary, evidence, root, data, monkeypatch):
     monkeypatch.setattr(harness, "TERM_COLS", 80)
     monkeypatch.setattr(harness, "TERM_ROWS", 24)
     workspace, home = root / "workspace", root / "home"
     workspace.mkdir()
     home.mkdir()
-    config, data = workspace / ".rustain", home / "data"
+    config = workspace / ".rustain"
     config.mkdir()
-    data.mkdir()
     # Prevent the shared harness from copying the developer's .env into the workspace.
     (workspace / ".env").write_text("")
     errors = queue.Queue()
@@ -355,7 +360,7 @@ def _exercise(binary, evidence, root, monkeypatch):
         assert closed, "quit did not close its provider stream"
         check_server()
 
-        store = workspace / ".claude" / "sessions"
+        store = _store_dir(data, workspace)
         # `.rustain-authority` holds the per-session write locks, not a session.
         ids = sorted({p.name[:-len(".meta.json")] if p.name.endswith(".meta.json") else p.name
                       for p in store.iterdir()
@@ -435,8 +440,12 @@ def test_ephemeral_rows_cancel_quit_and_restart_80x24(monkeypatch):
     manifest = {"binary": str(binary), "sha256": digest, "viewport": [80, 24],
                 "started_at": datetime.now(timezone.utc).isoformat(), "result": "RUNNING"}
     try:
-        with tempfile.TemporaryDirectory(prefix="r20-9a-") as root:
-            _exercise(binary, evidence, Path(root), monkeypatch)
+        with tempfile.TemporaryDirectory(prefix="r20-9a-") as root, \
+                tempfile.TemporaryDirectory(
+                    prefix=".r209a-", dir=harness.PROTECTED_DATA_PARENT) as data:
+            # D-44: the trusted session store lives outside the workspace and /tmp;
+            # the same root serves the first run and the `--session` restart.
+            _exercise(binary, evidence, Path(root), Path(data), monkeypatch)
         assert hashlib.sha256(binary.read_bytes()).hexdigest() == digest
         manifest["result"] = "PASS"
     except BaseException:

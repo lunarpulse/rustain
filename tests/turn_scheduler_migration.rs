@@ -87,8 +87,12 @@ impl StreamingProvider for MockProvider {
         })
     }
 }
+/// Calls `source` (untrusted-content tool), then Bash `command`, then ends.
 struct TaintProvider {
     call_count: AtomicUsize,
+    source: &'static str,
+    source_input: serde_json::Value,
+    command: &'static str,
 }
 
 #[async_trait]
@@ -106,8 +110,8 @@ impl StreamingProvider for TaintProvider {
             0 => vec![
                 StreamChunk::ToolUse {
                     id: "remote".into(),
-                    name: "a2a__peer__skill".into(),
-                    input: serde_json::json!({"message": "delegate"}),
+                    name: self.source.into(),
+                    input: self.source_input.clone(),
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::ToolUse,
@@ -117,7 +121,7 @@ impl StreamingProvider for TaintProvider {
                 StreamChunk::ToolUse {
                     id: "sink".into(),
                     name: "Bash".into(),
-                    input: serde_json::json!({"command": "echo destructive"}),
+                    input: serde_json::json!({"command": self.command}),
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::ToolUse,
@@ -206,12 +210,18 @@ impl ToolSetPort for MockToolSet {
         })
     }
 }
-struct RemoteThenBashTools;
+/// Transport-only tool set: `source` returns a canned (optionally
+/// tool-reported error) result; Bash returns a canned local result and never
+/// runs a shell.
+struct RemoteThenBashTools {
+    source: &'static str,
+    source_is_error: bool,
+}
 
 #[async_trait]
 impl ToolSetPort for RemoteThenBashTools {
     fn available_tools(&self) -> Vec<ToolDefinition> {
-        ["a2a__peer__skill", "Bash"]
+        [self.source, "Bash"]
             .into_iter()
             .map(|name| ToolDefinition {
                 name: name.to_owned(),
@@ -228,15 +238,16 @@ impl ToolSetPort for RemoteThenBashTools {
         _input: serde_json::Value,
         _cancel: CancellationToken,
     ) -> Result<ToolResult, rustain::domain::errors::ToolError> {
+        let is_source = tool_name == self.source;
         Ok(ToolResult {
             tool_use_id: String::new(),
-            content: if tool_name.starts_with("a2a__") {
+            content: if is_source {
                 "remote-controlled content"
             } else {
                 "local result"
             }
             .to_owned(),
-            is_error: false,
+            is_error: is_source && self.source_is_error,
             images: Vec::new(),
         })
     }
@@ -411,13 +422,26 @@ async fn turn_scheduler_migration() {
         "expected at least one RawEventKind::Tool on raw_rx"
     );
 }
-#[tokio::test]
-async fn successful_a2a_result_taints_next_main_turn_dispatch() {
+/// Drives `run_turn` through `source` (a tool whose result is untrusted
+/// content) then Bash `command`, returning whether the Bash call was held for
+/// approval (`true`) or ran to completion (`false`).
+async fn bash_after_source_awaits_approval(
+    source: &'static str,
+    source_input: serde_json::Value,
+    source_is_error: bool,
+    command: &'static str,
+) -> bool {
     let provider: Arc<dyn StreamingProvider> = Arc::new(TaintProvider {
         call_count: AtomicUsize::new(0),
+        source,
+        source_input,
+        command,
     });
     let security: Arc<dyn SecurityPort> = Arc::new(MockSecurity);
-    let tools: Arc<dyn ToolSetPort> = Arc::new(RemoteThenBashTools);
+    let tools: Arc<dyn ToolSetPort> = Arc::new(RemoteThenBashTools {
+        source,
+        source_is_error,
+    });
     let approval_runtime = rustain::domain::services::approval_runtime::ApprovalRuntime::new(
         16,
         Arc::new(rustain::adapters::noop::NoOpApprovalPersistence),
@@ -431,7 +455,7 @@ async fn successful_a2a_result_taints_next_main_turn_dispatch() {
         provider,
         vec![Message {
             role: MessageRole::User,
-            content: "delegate then act".into(),
+            content: "fetch then act".into(),
             images: vec![],
             tool_results: vec![],
             tool_uses: vec![],
@@ -473,26 +497,72 @@ async fn successful_a2a_result_taints_next_main_turn_dispatch() {
         None,
     ));
 
-    tokio::time::timeout(Duration::from_secs(1), async {
+    let awaited = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let transition = transitions.recv().await.expect("scheduler transition");
-            if matches!(
-                transition.call,
-                ToolCall::AwaitingApproval { ref request, .. }
-                    if request.tool_name == "Bash"
-            ) {
-                break;
+            match transition.call {
+                ToolCall::AwaitingApproval { ref request, .. } if request.tool_name == "Bash" => {
+                    return true;
+                }
+                ToolCall::Success { ref request, .. } if request.tool_name == "Bash" => {
+                    return false;
+                }
+                _ => {}
             }
         }
     })
-    .await
-    .expect("remote output must gate the next destructive dispatch");
+    .await;
 
     turn_cancel.cancel();
-    tokio::time::timeout(Duration::from_secs(1), turn)
+    tokio::time::timeout(Duration::from_secs(2), turn)
         .await
         .expect("turn exits after cancellation")
         .expect("turn task joins");
+    awaited.expect("Bash dispatch must either await approval or complete")
+}
+
+#[tokio::test]
+async fn successful_a2a_result_taints_next_main_turn_dispatch() {
+    assert!(
+        bash_after_source_awaits_approval(
+            "a2a__peer__skill",
+            serde_json::json!({"message": "delegate"}),
+            false,
+            "echo destructive",
+        )
+        .await,
+        "remote output must gate the next destructive dispatch"
+    );
+}
+
+#[cfg(feature = "web-fetch")]
+#[tokio::test]
+async fn successful_webfetch_result_taints_next_main_turn_dispatch() {
+    assert!(
+        bash_after_source_awaits_approval(
+            "WebFetch",
+            serde_json::json!({"url": "https://example.com/"}),
+            false,
+            "true",
+        )
+        .await,
+        "public web output must gate the next dispatch"
+    );
+}
+
+#[cfg(feature = "web-fetch")]
+#[tokio::test]
+async fn failed_webfetch_result_does_not_taint_next_main_turn_dispatch() {
+    assert!(
+        !bash_after_source_awaits_approval(
+            "WebFetch",
+            serde_json::json!({"url": "https://example.com/"}),
+            true,
+            "true",
+        )
+        .await,
+        "a refused or failed fetch adds no public content and must not gate"
+    );
 }
 
 /// A provider whose single stream is scripted and ends without a terminal.

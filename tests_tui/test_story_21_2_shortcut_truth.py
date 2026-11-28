@@ -224,9 +224,6 @@ def _exercise(binary, evidence, root, monkeypatch):
     for ws in (ws_local, ws_att):
         (ws / ".rustain").mkdir(parents=True)
         (ws / ".env").write_text("")  # keep the shared harness from copying a developer .env
-    assert len(str(root / "da" / "daemons" / ("a" * 16 + ".sock"))) <= 90
-    (root / "dl").mkdir()
-    (root / "da").mkdir()
 
     def check_server():
         try:
@@ -346,9 +343,16 @@ def _exercise(binary, evidence, root, monkeypatch):
             return env
 
         (root / "home").mkdir()
-        envs = {"local": environment("local", ws_local, root / "dl"),
-                "daemon": environment("daemon", ws_att, root / "da"),
-                "attach": environment("attach", ws_att, root / "da")}
+        # Protected store (D-44): private data roots outside the workspace and /tmp; the daemon and its
+        # attach share one root, the local world has its own. Short prefixes keep the socket under SUN_LEN.
+        data_local = Path(stack.enter_context(tempfile.TemporaryDirectory(
+            prefix=".r212l-", dir=harness.PROTECTED_DATA_PARENT)))
+        data_att = Path(stack.enter_context(tempfile.TemporaryDirectory(
+            prefix=".r212a-", dir=harness.PROTECTED_DATA_PARENT)))
+        assert len(str(data_att / "daemons" / ("a" * 16 + ".sock"))) <= 90
+        envs = {"local": environment("local", ws_local, data_local),
+                "daemon": environment("daemon", ws_att, data_att),
+                "attach": environment("attach", ws_att, data_att)}
         terminals = {tag: stack.enter_context((evidence / f"{tag}.terminal.txt").open("w"))
                      for tag in ("local", "attach")}
         screens = {tag: stack.enter_context((evidence / f"{tag}.screens.jsonl").open("w"))

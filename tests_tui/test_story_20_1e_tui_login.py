@@ -99,16 +99,14 @@ def _launch_target(port):
     finally:
         connection.close()
 
-def _exercise(binary, evidence, root, monkeypatch):
+def _exercise(binary, evidence, root, data, monkeypatch):
     monkeypatch.setattr(harness, "TERM_COLS", 80)
     monkeypatch.setattr(harness, "TERM_ROWS", 24)
     workspace = root / "fresh-cwd"
     workspace.mkdir()
     home = root / "home"
     config = home / "config"
-    data = home / "data"
     config.mkdir(parents=True)
-    data.mkdir()
     bin_dir = root / "bin"
     bin_dir.mkdir()
     opener_log = evidence / "opener.log"
@@ -349,8 +347,11 @@ def test_tui_login_bloom_and_browser_cancel_80x24(monkeypatch):
         assert binary.is_file() and "debug" in binary.parts and "release" not in binary.parts, binary
         manifest.update(binary=str(binary), binary_sha256=_sha256(binary))
         (evidence / "run.json").write_text(json.dumps(manifest, indent=2) + "\n")
-        with tempfile.TemporaryDirectory(prefix="r20-1e-") as root:
-            _exercise(binary, evidence, Path(root), monkeypatch)
+        with tempfile.TemporaryDirectory(prefix="r20-1e-") as root, \
+                tempfile.TemporaryDirectory(
+                    prefix=".r201e-", dir=harness.PROTECTED_DATA_PARENT) as data:
+            # D-44: the trusted session store lives outside the workspace and /tmp.
+            _exercise(binary, evidence, Path(root), Path(data), monkeypatch)
         assert _sha256(binary) == manifest["binary_sha256"], "binary changed during native smoke"
         manifest["result"] = "PASS"
     except BaseException:

@@ -48,6 +48,7 @@ from keys import (
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BINARY = PROJECT_ROOT / "target" / "debug" / "rustain"
 ENV_FILE = PROJECT_ROOT / ".env"
+PROTECTED_DATA_PARENT = Path.home()
 LOG_DIR = Path.home() / ".rustain"
 
 # Terminal dimensions for the spawned PTY.
@@ -66,6 +67,24 @@ REWIND_SETTLE = 3.0
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
+
+def protected_sessions_dir(data_root: Path, workspace: Path) -> Path | None:
+    """Locate this workspace's external sessions by its canonical identity."""
+    version_dir = data_root / "session-stores" / "v1"
+    expected = b"rustain-session-store\0\x01" + os.fsencode(workspace.resolve())
+    try:
+        for bucket in version_dir.iterdir():
+            if not bucket.is_dir():
+                continue
+            try:
+                if (bucket / "identity").read_bytes() == expected:
+                    return bucket / "sessions"
+            except FileNotFoundError:
+                continue
+    except FileNotFoundError:
+        pass
+    return None
+
 
 def wait_until(predicate, diagnostic, timeout=30):
     """Return the observed value, with a diagnostic on a bounded wait."""
@@ -489,6 +508,9 @@ class RustainTUI:
         default=None, init=False, repr=False
     )
     _workspace_path: Path | None = field(default=None, init=False, repr=False)
+    _data_tmpdir: tempfile.TemporaryDirectory | None = field(
+        default=None, init=False, repr=False
+    )
     _screen: pyte.Screen | None = field(default=None, init=False, repr=False)
     _stream: pyte.Stream | None = field(default=None, init=False, repr=False)
     _binary: Path | None = field(default=None, init=False, repr=False)
@@ -555,7 +577,15 @@ class RustainTUI:
         # ApprovalRuntime::load_session() reads from the test's
         # .rustain/config.toml instead of the developer's ~/.config/rustain/.
         env["RUSTAIN_CONFIG_DIR"] = str(self._workspace_path / ".rustain")
-        env["RUSTAIN_DATA_DIR"] = str(self._workspace_path / ".rustain_data")
+        # Protected session storage (D-44) refuses data roots inside the
+        # workspace, /tmp and group-writable build mounts. Use the test runner's
+        # home, not the synthetic HOME of the child. Caller-owned data is kept.
+        if not (self.env_overrides and "RUSTAIN_DATA_DIR" in self.env_overrides):
+            if self._data_tmpdir is None:
+                self._data_tmpdir = tempfile.TemporaryDirectory(
+                    prefix=".rustain_tui_data_", dir=PROTECTED_DATA_PARENT
+                )
+            env["RUSTAIN_DATA_DIR"] = self._data_tmpdir.name
         # Isolate logs per test (P0 flakiness fix: prevents cross-test log pollution)
         env["RUSTAIN_LOG_PATH"] = str(self._workspace_path / "rustain.log")
         # Ensure RUST_LOG is set to debug for E2E tests since assertions check debug-level logs.
@@ -601,15 +631,27 @@ class RustainTUI:
                 self._child.close(force=True)
             except Exception:
                 pass
-        if self._tmpdir:
-            self._tmpdir.cleanup()
-            self._tmpdir = None
+        self._release_workspace()
 
     def __enter__(self) -> "RustainTUI":
         return self.start()
 
+    def _release_workspace(self) -> None:
+        """Clean test-owned resources: the temporary workspace, and the data
+        root once the workspace it belongs to is gone."""
+        if self._tmpdir:
+            self._tmpdir.cleanup()
+            self._tmpdir = None
+            self._release_data_root()
+
+    def _release_data_root(self) -> None:
+        if self._data_tmpdir:
+            self._data_tmpdir.cleanup()
+            self._data_tmpdir = None
+
     def __exit__(self, *exc) -> None:
         self.stop()
+        self._release_data_root()
 
     # ── Low-level I/O ────────────────────────────────────────────────────
 
@@ -1315,9 +1357,19 @@ class RustainTUI:
 
     # ── Session Inspection ───────────────────────────────────────────────
 
-    def sessions_dir(self) -> Path:
-        """Path to .claude/sessions/ under the workspace."""
-        return self.wp / ".claude" / "sessions"
+    @property
+    def data_root(self) -> Path:
+        """The product data root of this run: an explicit ``RUSTAIN_DATA_DIR``
+        override, else the harness-owned directory outside the workspace."""
+        if self.env_overrides and "RUSTAIN_DATA_DIR" in self.env_overrides:
+            return Path(self.env_overrides["RUSTAIN_DATA_DIR"])
+        if self._data_tmpdir is None:
+            raise RuntimeError("TUI not started — call .start() first")
+        return Path(self._data_tmpdir.name)
+
+    def sessions_dir(self) -> Path | None:
+        """Return the workspace's protected external sessions, if published."""
+        return protected_sessions_dir(self.data_root, self.wp)
 
     def session_ids(self) -> list[str]:
         """List all session IDs in the workspace.
@@ -1327,7 +1379,7 @@ class RustainTUI:
         - Flat layout (text-only):        {sessions_dir}/{id}.meta.json file
         """
         sd = self.sessions_dir()
-        if not sd.exists():
+        if sd is None or not sd.exists():
             return []
         ids: set[str] = set()
         for entry in sd.iterdir():
@@ -1340,7 +1392,7 @@ class RustainTUI:
     def checkpoints_exist(self, session_id: str | None = None) -> bool:
         """Check if any session has a checkpoints.json file."""
         sd = self.sessions_dir()
-        if not sd.exists():
+        if sd is None or not sd.exists():
             return False
         if session_id:
             return (sd / session_id / "checkpoints.json").exists()
@@ -1349,7 +1401,7 @@ class RustainTUI:
     def snapshot_count(self, session_id: str | None = None) -> int:
         """Count snapshot files across sessions (or in a specific one)."""
         sd = self.sessions_dir()
-        if not sd.exists():
+        if sd is None or not sd.exists():
             return 0
         total = 0
         dirs = [sd / session_id] if session_id else [sd / s for s in self.session_ids()]
@@ -1401,9 +1453,7 @@ class StructuralTUI(RustainTUI):
                 except pexpect.TIMEOUT:
                     self.child.terminate(force=True)
             self.child.close(force=True)
-        if self._tmpdir:
-            self._tmpdir.cleanup()
-            self._tmpdir = None
+        self._release_workspace()
 
 
 # ── Convenience Context Manager ──────────────────────────────────────────────

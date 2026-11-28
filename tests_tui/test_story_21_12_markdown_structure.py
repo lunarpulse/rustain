@@ -110,7 +110,7 @@ def _envelopes(raw_text, url):
     return pattern, list(pattern.finditer(raw_text))
 
 
-def _spawn_case(name, binary, evidence, root, original_spawn, monkeypatch, expected):
+def _spawn_case(name, binary, evidence, root, data, original_spawn, monkeypatch, expected):
     """One spawn: returns the OSC 8 byte count of the link reply's paint."""
     workspace = root / "fresh-cwd"
     workspace.mkdir()
@@ -118,9 +118,7 @@ def _spawn_case(name, binary, evidence, root, original_spawn, monkeypatch, expec
     (workspace / ".env").write_text("")
     home = root / "home"
     config = home / "config"
-    data = home / "data"
     config.mkdir(parents=True)
-    data.mkdir()
     stub = SceneStub(SCENE, evidence / f"{name}.requests.jsonl").start()
     try:
         loaded = harness._load_env()
@@ -235,9 +233,12 @@ def test_markdown_structure_and_stage_links_at_80x24(monkeypatch):
             ("b-screen", {"TERM": "xterm-256color", "TERM_PROGRAM": "", "TMUX": "", "STY": "21-12"}),
         ]
         for name, expected in cases:
-            with tempfile.TemporaryDirectory(prefix=f"r21-12-{name}-") as root:
+            with tempfile.TemporaryDirectory(prefix=f"r21-12-{name}-") as root, \
+                    tempfile.TemporaryDirectory(
+                        prefix=".r2112-", dir=harness.PROTECTED_DATA_PARENT) as data:
+                # D-44: the trusted session store lives outside the workspace and /tmp.
                 manifest[f"{name}_osc8_bytes_link_reply"] = _spawn_case(
-                    name, binary, evidence, Path(root), original_spawn, monkeypatch, expected)
+                    name, binary, evidence, Path(root), Path(data), original_spawn, monkeypatch, expected)
         assert manifest["a-herdr_osc8_bytes_link_reply"] > 0
         assert manifest["b-screen_osc8_bytes_link_reply"] == 0
         assert _sha256(binary) == manifest["binary_sha256"], "binary changed during native smoke"

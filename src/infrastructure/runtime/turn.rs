@@ -926,7 +926,10 @@ pub async fn run_turn(
                                         request,
                                         result,
                                         ..
-                                    } if request.tool_name.starts_with("a2a__") && !result.is_error
+                                    } if (request.tool_name.starts_with("a2a__")
+                                        || (cfg!(feature = "web-fetch")
+                                            && request.tool_name == "WebFetch"))
+                                        && !result.is_error
                                 )
                             }) {
                                 context_tainted = true;

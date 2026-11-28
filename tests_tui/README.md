@@ -313,8 +313,8 @@ config layer is `dirs::home_dir()/.config/rustain/config.toml`, `RUSTAIN_CONFIG_
 does **not** move it, and a developer's `[provider.openrouter] enabled = true` there
 makes the binary take the config provider path and ignore `ANTHROPIC_BASE_URL`
 entirely. Assert product-side: the stub's request log, the usage ledger under
-`tui.wp/.rustain_data/usage`, the session files — never on prose the stub was told to
-serve.
+`tui.data_root / "usage"` in the harness's isolated data directory, and the
+session files — never on prose the stub was told to serve.
 
 `RUSTAIN_TUI_BINARY=<path>` makes the harness spawn that binary instead of building
 `target/debug/rustain` (a release-profile capture uses this). A path that does not

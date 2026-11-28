@@ -214,6 +214,7 @@ tracing-appender = "0.2"
 # One TLS stack: rustls + ring; native roots preserve the OS trust store.
 # Keep charset/system-proxy explicitly, but not http2 (streaming stays HTTP/1.1).
 reqwest = { version = "0.12", default-features = false, features = ["stream", "json", "rustls-tls-native-roots", "charset", "system-proxy"], optional = true }
+mime = { version = "0.3", optional = true }
 axum = { version = "0.8", optional = true }
 # Shared server TLS and explicit process provider for MCP, A2A and relay.
 # Disable defaults so aws-lc cannot become a second crypto provider.
@@ -422,7 +423,7 @@ rcgen = "0.14"
 procfs = "0.17"
 
 [features]
-default = ["anthropic", "openai", "ollama", "clipboard", "mcp", "meta-search", "models-dev", "sandbox"]
+default = ["anthropic", "openai", "ollama", "clipboard", "mcp", "meta-search", "models-dev", "sandbox", "web-fetch"]
 # Candidate read-only Visit UI; durable private event recognition is unconditional.
 session-visit = []
 anthropic = ["dep:reqwest"]
@@ -434,6 +435,8 @@ ollama = ["dep:reqwest"]
 # models.dev live pricing catalog fetch. reqwest is the HTTP client; the
 # resolver + disk-cache logic compile unconditionally (pure serde/fs).
 models-dev = ["dep:reqwest"]
+# FR23: WebFetch uses its own client settings on the existing HTTP/TLS stack.
+web-fetch = ["dep:mime", "dep:reqwest"]
 # Story 9.9: `reqwest13` is rmcp's own reqwest 0.13 under a second name, needed
 # to name `StreamableHttpError<reqwest::Error>` when classifying HTTP failures
 # (AC6). Adds zero crates — see the dependency comment.

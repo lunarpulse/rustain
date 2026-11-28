@@ -130,45 +130,25 @@ mod tests {
         let caps = provider.discover().await.unwrap();
         let mut names: Vec<String> = caps.into_iter().map(|c| c.name).collect();
         names.sort();
-        #[cfg(not(feature = "meta-search"))]
-        {
-            assert_eq!(
-                names,
-                vec![
-                    "Bash",
-                    "Edit",
-                    "Read",
-                    "Write",
-                    "activate_skill",
-                    "apply_patch",
-                    "exit_plan_mode",
-                    "propose_plan",
-                    "remember",
-                    "remember_fact",
-                    "skill_view",
-                ]
-            );
-        }
-        #[cfg(feature = "meta-search")]
-        {
-            assert_eq!(
-                names,
-                vec![
-                    "Bash",
-                    "Edit",
-                    "Read",
-                    "Write",
-                    "activate_skill",
-                    "apply_patch",
-                    "exit_plan_mode",
-                    "propose_plan",
-                    "remember",
-                    "remember_fact",
-                    "search_skills",
-                    "search_tools",
-                    "skill_view",
-                ]
-            );
-        }
+        let expected = [
+            "Bash",
+            "Edit",
+            "Read",
+            #[cfg(feature = "web-fetch")]
+            "WebFetch",
+            "Write",
+            "activate_skill",
+            "apply_patch",
+            "exit_plan_mode",
+            "propose_plan",
+            "remember",
+            "remember_fact",
+            #[cfg(feature = "meta-search")]
+            "search_skills",
+            #[cfg(feature = "meta-search")]
+            "search_tools",
+            "skill_view",
+        ];
+        assert_eq!(names, expected);
     }
 }

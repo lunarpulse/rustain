@@ -72,6 +72,8 @@ pub mod tls_provider;
 pub mod tool_exposure;
 pub mod toolset_adapter;
 pub mod tui;
+#[cfg(feature = "web-fetch")]
+mod web_fetch;
 pub mod workspace_registry;
 #[cfg(all(target_os = "linux", feature = "sandbox"))]
 pub mod workspace_worker;

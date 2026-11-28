@@ -114,7 +114,7 @@ def _wait_idle(observe, tui, timeout: float = 30.0, stable: float = 1.0) -> None
         assert now < deadline, f"the TUI never settled to the YOLO idle row:\n{screen}"
 
 
-def _exercise(binary: Path, evidence: Path, scratch: Path, home: Path, monkeypatch) -> None:
+def _exercise(binary: Path, evidence: Path, scratch: Path, home: Path, data: Path, monkeypatch) -> None:
     monkeypatch.setattr(harness, "TERM_COLS", 80)
     monkeypatch.setattr(harness, "TERM_ROWS", 24)
 
@@ -147,7 +147,7 @@ def _exercise(binary: Path, evidence: Path, scratch: Path, home: Path, monkeypat
             **stub.env("operator", home),
             "NO_COLOR": "1",
             "RUSTAIN_CONFIG_DIR": str(config),
-            "RUSTAIN_DATA_DIR": str(workspace / ".rustain_data"),
+            "RUSTAIN_DATA_DIR": str(data),
             # The permission chain is under test, not the sandbox: the
             # harness keeps the config dir in the workspace, which the
             # sandbox treats as writable trusted config and refuses YOLO for.
@@ -245,8 +245,11 @@ def test_redirect_under_a_command_pattern_is_refused_80x24(monkeypatch):
         # HOME outside /tmp: a sandbox writable root (/tmp) that contains HOME
         # makes writes unbounded, and YOLO is refused (Story 23.1).
         with tempfile.TemporaryDirectory(prefix="s19-29-", dir="/tmp") as scratch, \
-                tempfile.TemporaryDirectory(prefix="s19-29-home-", dir="/var/tmp") as home:
-            _exercise(binary, evidence, Path(scratch), Path(home), monkeypatch)
+                tempfile.TemporaryDirectory(prefix="s19-29-home-", dir="/var/tmp") as home, \
+                tempfile.TemporaryDirectory(
+                    prefix=".r1929-", dir=harness.PROTECTED_DATA_PARENT) as data:
+            # D-44: the trusted session store lives outside the workspace and /tmp.
+            _exercise(binary, evidence, Path(scratch), Path(home), Path(data), monkeypatch)
         assert _sha256(binary) == manifest["binary_sha256"], "binary changed during smoke"
         manifest["result"] = "PASS"
     except BaseException:

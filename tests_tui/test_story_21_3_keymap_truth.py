@@ -19,7 +19,6 @@ from pathlib import Path
 import re
 import tempfile
 import shlex
-import shutil
 import signal
 import socket
 import subprocess
@@ -122,8 +121,9 @@ def test_keymap_truth_attached_permission_card_takes_chat_focus_80x24(tmp_path, 
     with _world(tmp_path, "Bash", invocation, evidence) as (stack, ws, stub, env):
         assert env["ANTHROPIC_API_KEY"] == "operator" and env["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1:")
         # A daemon socket path must stay under SUN_LEN: the pytest tmp tree is too long on a deep TMPDIR.
-        data = Path(tempfile.mkdtemp(prefix="r213d-"))
-        stack.callback(shutil.rmtree, data, ignore_errors=True)
+        # D-44: the data root must be private and outside the workspace and /tmp: use the runner's home.
+        data = Path(stack.enter_context(tempfile.TemporaryDirectory(
+            prefix=".r213d-", dir=harness.PROTECTED_DATA_PARENT)))
         env["RUSTAIN_DATA_DIR"] = str(data)
         _permission_daemon(stack, ws, env, tmp_path)
         tui = _PermissionTUI(build=False, fresh=False, workspace=ws, allowed_tools=[], env_overrides=env)

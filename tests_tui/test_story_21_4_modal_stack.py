@@ -920,7 +920,7 @@ def _run_modal_stack_smoke():
             root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="r214-", dir=scratch)))
             (root / "home").mkdir()
             origin = f"http://127.0.0.1:{server.server_port}"
-            def environment(tag, ws):
+            def environment(tag, ws, data):
                 config = ws / ".rustain"; config.mkdir(parents=True)
                 settings = "[notifications]\ninfo_ttl_secs = 30\n"
                 if tag == "local":
@@ -929,12 +929,17 @@ def _run_modal_stack_smoke():
                 (ws / ".env").write_text(""); (config / "config.toml").write_text(settings)
                 return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8", "TERM": "xterm-256color",
                         "HOME": str(root / "home"), "XDG_CONFIG_HOME": str(root / "config"), "XDG_DATA_HOME": str(root / "xdg-data"),
-                        "XDG_CACHE_HOME": str(root / "cache"), "RUSTAIN_CONFIG_DIR": str(config), "RUSTAIN_DATA_DIR": str(ws / "data"),
+                        "XDG_CACHE_HOME": str(root / "cache"), "RUSTAIN_CONFIG_DIR": str(config), "RUSTAIN_DATA_DIR": str(data),
                         "RUSTAIN_LOG_PATH": str(evidence / f"{tag}.runtime.log"), "RUST_LOG": "debug",
                         "ANTHROPIC_API_KEY": KEY, "ANTHROPIC_BASE_URL": origin, "RUSTAIN_MODELS_DEV_URL": origin, "NO_PROXY": "*"}
             for tag in ("local", "attached"):
-                ws = root / ("l" if tag == "local" else "a"); env = environment(tag, ws)
-                assert len(os.fsencode(ws / "data/daemons" / ("0"*16+".sock"))) < 108
+                ws = root / ("l" if tag == "local" else "a")
+                # D-44: leased private data root outside the workspace and /tmp, one per host,
+                # shared by that host's daemon and TUI, removed after both stop.
+                data = Path(stack.enter_context(tempfile.TemporaryDirectory(
+                    prefix=".r214-", dir=harness.PROTECTED_DATA_PARENT)))
+                env = environment(tag, ws, data)
+                assert len(os.fsencode(data / "daemons" / ("0"*16+".sock"))) < 108
                 if tag == "attached":
                     daemon_env = {**env, "RUSTAIN_LOG_PATH": str(evidence / "daemon.runtime.log")}
                     _daemon(stack, binary, ws, daemon_env, evidence)

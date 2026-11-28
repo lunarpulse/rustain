@@ -1974,6 +1974,19 @@ async fn run_child(
                             outcomes.push(label);
                         }
                     }
+                    // Successful (non-error) WebFetch output is external content entering
+                    // the child's model messages: mark the registry taint before the next
+                    // provider completion so the following action is SelfOriginated.
+                    if cfg!(feature = "web-fetch")
+                        && matches!(
+                            &call,
+                            crate::domain::models::ToolCall::Success { request, result, .. }
+                                if !result.is_error && request.tool_name == "WebFetch"
+                        )
+                        && !registry.is_tainted(&agent_id).await
+                    {
+                        registry.mark_tainted(&agent_id).await;
+                    }
                     let (id, content, is_error, images) = match call {
                         crate::domain::models::ToolCall::Success { id, result, .. } => {
                             (id, result.output, result.is_error, result.images)
@@ -9759,6 +9772,307 @@ mod tests {
             assert_eq!(offered, vec!["Read"]);
             assert_eq!(executed.len(), 1);
             assert_eq!(executed[0].0, "Read");
+        }
+    }
+
+    /// How the scripted toolset answers the child's WebFetch call.
+    #[derive(Clone, Copy)]
+    enum FetchOutcome {
+        Success,
+        ErrorResult,
+        ExecutionFailure,
+    }
+
+    /// Offers WebFetch (scripted outcome) and a benign mock Bash that only
+    /// records its execution; no shell is ever run.
+    struct FetchTools {
+        outcome: FetchOutcome,
+        executed: Arc<tokio::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::domain::ports::ToolSetPort for FetchTools {
+        fn available_tools(&self) -> Vec<crate::domain::models::ToolDefinition> {
+            ["WebFetch", "Bash"]
+                .into_iter()
+                .map(|name| crate::domain::models::ToolDefinition {
+                    name: name.to_string(),
+                    description: name.to_string(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                    parallel_safe: false,
+                })
+                .collect()
+        }
+
+        async fn execute(
+            &self,
+            tool_name: &str,
+            _input: serde_json::Value,
+            _cancel: CancellationToken,
+        ) -> Result<crate::domain::models::ToolResult, crate::domain::errors::ToolError> {
+            self.executed.lock().await.push(tool_name.to_string());
+            if tool_name == "Bash" {
+                return Ok(crate::domain::models::ToolResult {
+                    tool_use_id: String::new(),
+                    content: "mock bash ok".into(),
+                    is_error: false,
+                    images: Vec::new(),
+                });
+            }
+            match self.outcome {
+                FetchOutcome::Success | FetchOutcome::ErrorResult => {
+                    Ok(crate::domain::models::ToolResult {
+                        tool_use_id: String::new(),
+                        content: "fetched page body".into(),
+                        is_error: matches!(self.outcome, FetchOutcome::ErrorResult),
+                        images: Vec::new(),
+                    })
+                }
+                FetchOutcome::ExecutionFailure => Err(
+                    crate::domain::errors::ToolError::ExecutionFailed("refused".into()),
+                ),
+            }
+        }
+    }
+
+    /// Completion 0 requests one WebFetch, completion 1 a benign Bash `true`,
+    /// completion 2 ends the turn.
+    struct FetchTaintProvider {
+        calls: std::sync::atomic::AtomicU32,
+        observed_authority_denial: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl StreamingProvider for FetchTaintProvider {
+        async fn stream_completion(
+            &self,
+            messages: Vec<Message>,
+            _options: CompletionOptions,
+        ) -> Result<BoxStream<'static, StreamChunk>, crate::domain::errors::ProviderError> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call == 2 {
+                self.observed_authority_denial.store(
+                    messages.last().is_some_and(|message| {
+                        message.tool_results.iter().any(|result| {
+                            result.tool_use_id == "bash-1"
+                                && result.is_error
+                                && result.content.starts_with("Blocked by authority:")
+                        })
+                    }),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            let tool_use = |id: &str, name: &str, input: serde_json::Value| {
+                Box::pin(futures::stream::iter(vec![
+                    StreamChunk::ToolUse {
+                        id: id.into(),
+                        name: name.into(),
+                        input,
+                    },
+                    StreamChunk::TurnComplete {
+                        stop_reason: crate::domain::models::StopReason::ToolUse,
+                    },
+                ])) as BoxStream<'static, StreamChunk>
+            };
+            match call {
+                0 => Ok(tool_use(
+                    "fetch-1",
+                    "WebFetch",
+                    serde_json::json!({"url": "https://example.com/"}),
+                )),
+                1 => Ok(tool_use(
+                    "bash-1",
+                    "Bash",
+                    serde_json::json!({"command": "true"}),
+                )),
+                _ => Ok(Box::pin(futures::stream::iter(vec![
+                    StreamChunk::Text {
+                        content: "done".into(),
+                        parent_tool_use_id: None,
+                    },
+                    StreamChunk::TurnComplete {
+                        stop_reason: crate::domain::models::StopReason::EndTurn,
+                    },
+                ]))),
+            }
+        }
+
+        async fn abort(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+
+        fn provider_id(&self) -> String {
+            "fetch-taint".into()
+        }
+
+        fn list_models(&self) -> Vec<ModelDescriptor> {
+            Vec::new()
+        }
+
+        async fn health_check(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+
+        async fn connectivity_probe(
+            &self,
+        ) -> Result<crate::domain::ports::ProbeOutcome, crate::domain::errors::ProviderError>
+        {
+            Ok(crate::domain::ports::ProbeOutcome {
+                latency: std::time::Duration::ZERO,
+            })
+        }
+    }
+
+    /// What the real approval gate and the mock toolset saw for the Bash call
+    /// that follows one WebFetch.
+    struct FetchGateObservation {
+        /// `(tool, source_is_foreground_subagent_of_child)` per `Requested`.
+        requested: Vec<(String, bool)>,
+        executed: Vec<String>,
+        authority_denied: bool,
+    }
+
+    /// Real `InProcessSubagentRunner` child loop over the real scheduler and a
+    /// test-owned `ApprovalRuntime` (`Ask`, no UI): the test subscribes,
+    /// resolves any `Requested` as an operator, and reports what the gate
+    /// prompted and what the mock toolset executed.
+    async fn gate_after_fetch(outcome: FetchOutcome) -> FetchGateObservation {
+        use crate::domain::ports::{SecurityPort as _, SubagentRunner as _};
+        use crate::domain::services::approval_runtime::ApprovalRuntimeEvent;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = Arc::new(NodeTree::new());
+        let agent_id = crate::domain::models::AgentId::new();
+        let provider = Arc::new(FetchTaintProvider {
+            calls: std::sync::atomic::AtomicU32::new(0),
+            observed_authority_denial: std::sync::atomic::AtomicBool::new(false),
+        });
+        let storage = Arc::new(FileSystemStorage::new(tmp.path().to_path_buf()))
+            as Arc<dyn crate::domain::ports::StoragePort>;
+        let security_adapter = Arc::new(SecurityAdapter::new(tmp.path().to_path_buf()));
+        security_adapter.set_mode(crate::domain::models::PermissionMode::Yolo);
+        let security = security_adapter as Arc<dyn crate::domain::ports::SecurityPort>;
+        let executed = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let tool_port = Arc::new(FetchTools {
+            outcome,
+            executed: executed.clone(),
+        }) as Arc<dyn crate::domain::ports::ToolSetPort>;
+        let approval = ApprovalRuntime::new_with_subagent_policy(
+            32,
+            Arc::new(NoOpApprovalPersistence),
+            crate::domain::models::AutoApprovePolicy::Ask,
+        );
+        let mut approval_events = approval.subscribe();
+        let scheduler =
+            ToolScheduler::new(security.clone(), tool_port.clone(), approval.clone(), 32);
+        let (event_bus, _event_rx) = EventBus::new(32);
+        let spool = Arc::new(SubagentSpool::new(tmp.path().join("spool")).await.unwrap());
+        let (authority, root_authority) = authority_pair();
+        let runner = InProcessSubagentRunner::new(
+            provider.clone(),
+            storage,
+            security,
+            tool_port,
+            approval.clone(),
+            scheduler,
+            Arc::new(event_bus),
+            registry,
+            Arc::new(tokio::sync::RwLock::new(
+                crate::domain::models::SandboxPolicy::Permissive,
+            )),
+            spool,
+            authority,
+            root_authority,
+        );
+        let spec = AgentLaunchSpec {
+            prompt: "fetch one page".into(),
+            effective_model: "test-model".into(),
+            tier: crate::domain::models::ModelTier::CheapAgentic,
+            tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
+            parent_ctx_tokens: 0,
+            sandbox_override: None,
+            parent_trace: None,
+            isolated: false,
+            delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
+            inherited_skill_restriction: None,
+        };
+        let handle = runner
+            .launch(spec, CancellationToken::new(), None, agent_id.clone())
+            .await
+            .unwrap();
+        let mut status = handle.status_rx;
+        let mut requested = Vec::new();
+        let mut observe = |event: ApprovalRuntimeEvent| {
+            if let ApprovalRuntimeEvent::Requested {
+                id, source, tool, ..
+            } = event
+            {
+                let from_child = matches!(
+                    &source,
+                    crate::domain::models::tool_call::ApprovalSource::ForegroundSubagent {
+                        conversation_id, ..
+                    } if conversation_id == agent_id.as_str()
+                );
+                requested.push((tool, from_child));
+                Some(id)
+            } else {
+                None
+            }
+        };
+        tokio::time::timeout(HANG_BACKSTOP, async {
+            loop {
+                tokio::select! {
+                    event = approval_events.recv() => {
+                        if let Some(id) = observe(event.expect("approval event stream open")) {
+                            approval
+                                .resolve(
+                                    &id,
+                                    crate::domain::models::ApprovalOutcome::Once,
+                                    crate::domain::models::PermissionResolution::Operator,
+                                )
+                                .await;
+                        }
+                    }
+                    state = status.recv() => {
+                        let state = state.expect("child status stream ended before terminal");
+                        if state.is_terminal() {
+                            assert_eq!(state, NodeState::Completed);
+                            return;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("child completed");
+        // Requests are broadcast before the child can finish; drain any the
+        // select left unread when the terminal status won the race.
+        while let Ok(event) = approval_events.try_recv() {
+            observe(event);
+        }
+        let executed = executed.lock().await.clone();
+        FetchGateObservation {
+            requested,
+            executed,
+            authority_denied: provider
+                .observed_authority_denial
+                .load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    /// Fetch consumes the child's single delegated use. No later action may
+    /// reach approval or execution, regardless of how WebFetch settled.
+    #[tokio::test]
+    async fn web_fetch_does_not_extend_child_authority() {
+        for outcome in [
+            FetchOutcome::Success,
+            FetchOutcome::ErrorResult,
+            FetchOutcome::ExecutionFailure,
+        ] {
+            let observed = gate_after_fetch(outcome).await;
+            assert_eq!(observed.executed, vec!["WebFetch"]);
+            assert!(observed.requested.is_empty());
+            assert!(observed.authority_denied);
         }
     }
 }

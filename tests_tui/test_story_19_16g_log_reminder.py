@@ -9,7 +9,6 @@ from __future__ import annotations
 import fcntl
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,6 +20,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 
 from fixtures.scene_provider import SceneStub
+import harness
 from harness import RustainTUI, _load_env, _resolve_binary
 from keys import CTRL_X
 
@@ -230,7 +230,8 @@ def test_attached_slash_log_is_local_and_reachable_read_only(tmp_path, stub, sce
 
     # A Unix socket path is capped near 108 bytes: keep the daemon's data
     # directory (which holds its socket) short, and share it with the clients.
-    data_dir = Path(tempfile.mkdtemp(prefix="r16g-", dir="/tmp"))
+    data_tmp = tempfile.TemporaryDirectory(prefix=".r16g-", dir=harness.PROTECTED_DATA_PARENT)
+    data_dir = Path(data_tmp.name)
     scene_env = {**scene_env, "RUSTAIN_DATA_DIR": str(data_dir)}
     binary, _ = _resolve_binary()
     env = _load_env()
@@ -322,7 +323,7 @@ def test_attached_slash_log_is_local_and_reachable_read_only(tmp_path, stub, sce
             capture_output=True,
             timeout=60,
         )
-        shutil.rmtree(data_dir, ignore_errors=True)
+        data_tmp.cleanup()
 
 
 def _try_start(client: RustainTUI) -> bool:
