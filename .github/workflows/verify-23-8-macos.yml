@@ -44,9 +44,9 @@ jobs:
           test "$actual_sha" = "$EXPECTED_SHA"
           test "$os" = "Darwin"
           test "$arch" = "$EXPECTED_ARCH"
-          # Rosetta would report x86_64 from an arm64 host: reject translation.
-          translated="$(sysctl -in sysctl.proc_translated 2>/dev/null || echo 0)"
-          test "$translated" = "0"
+          # Intel may omit the OID entirely; Rosetta reports 1.
+          translated="$(sysctl -in sysctl.proc_translated 2>/dev/null)"
+          test "${translated:-0}" = "0"
           host="$(rustc -vV | sed -n 's/^host: //p')"
           echo "rust host=$host"
           case "$EXPECTED_ARCH" in

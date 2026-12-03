@@ -87,13 +87,14 @@ pub(super) fn open_at(
     mode: libc::mode_t,
 ) -> std::io::Result<std::fs::File> {
     let name = std::ffi::CString::new(name).map_err(|_| invalid("invalid authority name"))?;
-    // SAFETY: the directory descriptor and NUL-terminated name are valid.
+    // SAFETY: the descriptor and NUL-terminated name are valid. The permission
+    // bits fit in c_int, including on Darwin where mode_t is promoted in varargs.
     let fd = unsafe {
         libc::openat(
             dir.as_raw_fd(),
             name.as_ptr(),
             flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-            mode,
+            mode as libc::c_int,
         )
     };
     if fd < 0 {
