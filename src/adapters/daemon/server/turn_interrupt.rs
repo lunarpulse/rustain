@@ -35,6 +35,7 @@
 //! event projection and persistence fold run exactly as for any cancelled turn.
 use super::*;
 use crate::adapters::daemon::protocol::{InterruptOutcome, InterruptRefusal, TurnGeneration};
+use crate::domain::ports::local_trace::TraceRecorder;
 
 /// What kind of turn holds the slot. Only a terminal-origin turn is
 /// interruptible from an attachment; its token never leaves the slot except
@@ -279,7 +280,7 @@ impl AttachServer {
 
     /// Build the runtime (first activity), spawn the approval gate once, drive
     /// the turn. The turn emits to the daemon bus; the forwarder fans out + folds.
-    pub(super) async fn drive_user_turn(&self, text: String) {
+    pub(super) async fn drive_user_turn(&self, text: String, recording: Option<TraceRecorder>) {
         if text.trim() == "/clear" {
             let _turn_guard = self.turn_serial.lock().await;
             let _action_guard = self.peer_reply_serial.lock().await;
@@ -310,10 +311,17 @@ impl AttachServer {
             return;
         }
         let _ = self
-            .drive_user_turn_inner(text, ChannelKind::Terminal, None, TurnOrigin::Interactive)
+            .drive_user_turn_inner(
+                text,
+                ChannelKind::Terminal,
+                None,
+                TurnOrigin::Interactive,
+                recording,
+            )
             .await;
     }
 
+    /// Channel-origin work never carries trace authority.
     pub(super) async fn drive_channel_turn(&self, req: ChannelTurnRequest) {
         let _ = self
             .drive_user_turn_inner(
@@ -321,6 +329,7 @@ impl AttachServer {
                 req.origin,
                 Some(req.response_tx),
                 TurnOrigin::Channel,
+                None,
             )
             .await;
     }
@@ -334,6 +343,7 @@ impl AttachServer {
         origin: ChannelKind,
         response_tx: Option<tokio::sync::oneshot::Sender<String>>,
         turn_origin: TurnOrigin,
+        recording: Option<TraceRecorder>,
     ) -> Result<(), String> {
         let _turn_guard = self.turn_serial.lock().await;
         let cancel = CancellationToken::new();
@@ -345,7 +355,7 @@ impl AttachServer {
             .await
             .begin_turn(terminal.then_some(&cancel));
         let result = self
-            .run_serialized_turn(text, origin, response_tx, turn_origin, cancel)
+            .run_serialized_turn(text, origin, response_tx, turn_origin, cancel, recording)
             .await;
         self.registry.lock().await.end_turn(generation);
         result
@@ -358,6 +368,7 @@ impl AttachServer {
         response_tx: Option<tokio::sync::oneshot::Sender<String>>,
         turn_origin: TurnOrigin,
         cancel: CancellationToken,
+        recording: Option<TraceRecorder>,
     ) -> Result<(), String> {
         *self.active_channel_origin.lock().await = origin;
         *self.pending_channel_response_tx.lock().await =
@@ -403,13 +414,14 @@ impl AttachServer {
 
         let mut handle = {
             let mut conv = self.conversation.lock().await;
-            rt.drive_turn(
+            rt.drive_turn_recorded(
                 text,
                 origin,
                 &mut conv,
                 &self.domain_tx,
                 turn_origin,
                 cancel.clone(),
+                recording,
             )
             .await
         };

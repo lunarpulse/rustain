@@ -42,6 +42,7 @@ mod focus;
 pub mod invocation_fingerprint;
 pub mod isolation;
 pub mod launch_spec;
+pub mod local_trace;
 pub mod mcp_server_spec;
 pub mod mcp_server_state;
 pub mod memory_entry;

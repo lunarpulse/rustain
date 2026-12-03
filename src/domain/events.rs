@@ -27,6 +27,13 @@ pub enum AppEvent {
         producer_id: u64,
         chunk: StreamChunk,
     },
+    /// Internal local-TUI ingress: the producer's own provider-open failure (an Error notice
+    /// from its channel). Generation-fenced like `LocalProviderChunk`; never serialized.
+    LocalProviderOpenFailure {
+        conversation_id: ConversationId,
+        producer_id: u64,
+        message: String,
+    },
     /// Host-attributed inbound turn chunks; never operator commit-buffer input.
     PeerProviderChunk {
         node: std::sync::Arc<crate::domain::models::AgentId>,
@@ -164,6 +171,14 @@ pub enum AppEvent {
         conversation_id: ConversationId,
         text: String,
         synthetic: bool,
+    },
+    /// Internal local-TUI follow-up of a direct operator `@Agents/<name> <text>`
+    /// input. Created only by the event loop's vetted operator branches; never
+    /// serialized or carried over daemon/ACP. Consumed like `AgentThenSubmit`
+    /// with `synthetic: false`, but its variant alone grants local recording.
+    LocalAgentThenSubmit {
+        conversation_id: ConversationId,
+        text: String,
     },
 
     /// The Act 1 distribution board finished assembling (Story 19.16b). A

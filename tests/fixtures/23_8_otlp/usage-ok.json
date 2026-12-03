@@ -1,0 +1,46 @@
+{
+  "request": {
+    "resourceLogs": [
+      {
+        "scopeLogs": [
+          {
+            "scope": {
+              "name": "rustain.export"
+            },
+            "logRecords": [
+              {
+                "timeUnixNano": "1700000000000000000",
+                "body": {
+                  "stringValue": "rustain.usage"
+                },
+                "attributes": [
+                  {
+                    "key": "tokensIn",
+                    "value": {
+                      "intValue": "7"
+                    }
+                  },
+                  {
+                    "key": "tokensOut",
+                    "value": {
+                      "intValue": "2"
+                    }
+                  },
+                  {
+                    "key": "provenance",
+                    "value": {
+                      "stringValue": "observed"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "response": {
+    "partialSuccess": {}
+  }
+}

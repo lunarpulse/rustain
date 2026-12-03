@@ -211,6 +211,22 @@ impl LocalTurnDriver {
     /// This is the relocated body of the former `start_turn_inner`, preserved
     /// verbatim — `run_turn` (`turn.rs:33`) is called unchanged (AC6).
     pub async fn submit(&self, sub: UserSubmission, view: TurnViewState<'_>) {
+        self.submit_recorded(sub, view, None).await
+    }
+
+    /// [`submit`](Self::submit) with a per-turn local trace recorder.
+    ///
+    /// `recording` is `Some` only when a direct trusted input handler
+    /// originated the turn (`event_loop`'s `submit_turn!(direct; ..)`); every
+    /// other caller reaches this through `submit` and gets `None`. The driver
+    /// never derives it from `synthetic`, mode or origin, and never stores it:
+    /// it is moved into this turn's `run_turn_recorded` task only.
+    pub(crate) async fn submit_recorded(
+        &self,
+        sub: UserSubmission,
+        view: TurnViewState<'_>,
+        recording: Option<crate::domain::ports::local_trace::TraceRecorder>,
+    ) {
         // Per-call inputs.
         let UserSubmission {
             text,
@@ -801,7 +817,7 @@ impl LocalTurnDriver {
             resolved.model.clone(),
             domain_tx.clone(),
         );
-        let handle = tokio::spawn(turn::run_turn(
+        let handle = tokio::spawn(turn::run_turn_recorded(
             provider.clone(),
             messages,
             options,
@@ -825,6 +841,7 @@ impl LocalTurnDriver {
             context_tainted,
             Some(skill_activator.clone()),
             None,
+            recording,
         ));
         lifecycle.install_task(&conversation.id, producer_id, handle);
 

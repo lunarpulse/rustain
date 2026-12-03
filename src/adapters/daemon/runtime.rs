@@ -35,6 +35,7 @@ use crate::domain::models::{
     ProvenancedEntry, Relevance, RetrievalMethod, SkillActivationSet, StopReason, StreamChunk,
     TurnOrigin, generate_message_id,
 };
+use crate::domain::ports::local_trace::TraceRecorder;
 use crate::domain::ports::{
     ContextAssemblerPort, ContextPort, MemoryPort, PersonaPort, SecurityPort, StoragePort,
     StreamingProvider, ToolSetPort, UsageLedgerPort,
@@ -352,6 +353,32 @@ impl DaemonTurnRuntime {
         turn_origin: TurnOrigin,
         turn_cancel: CancellationToken,
     ) -> tokio::task::JoinHandle<()> {
+        self.drive_turn_recorded(
+            text,
+            origin,
+            conversation,
+            domain_tx,
+            turn_origin,
+            turn_cancel,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::drive_turn`] carrying the explicit per-turn local-trace authority
+    /// (23-8). The daemon server alone issues `Some`, and only for a direct
+    /// trusted-local read-write `UserMessage`; cron, channel, peer and replayed
+    /// work use [`Self::drive_turn`] / `None`.
+    pub(crate) async fn drive_turn_recorded(
+        &self,
+        text: String,
+        origin: ChannelKind,
+        conversation: &mut Conversation,
+        domain_tx: &mpsc::UnboundedSender<AppEvent>,
+        turn_origin: TurnOrigin,
+        turn_cancel: CancellationToken,
+        recording: Option<TraceRecorder>,
+    ) -> tokio::task::JoinHandle<()> {
         let interactive_operator =
             matches!(&turn_origin, TurnOrigin::Interactive) && origin == ChannelKind::Terminal;
         let user_turn_id = generate_message_id();
@@ -383,13 +410,14 @@ impl DaemonTurnRuntime {
             false
         };
 
-        self.spawn_turn(
+        self.spawn_turn_recorded(
             messages,
             conversation,
             domain_tx,
             turn_origin,
             turn_cancel,
             context_tainted,
+            recording,
         )
     }
 
@@ -558,6 +586,29 @@ impl DaemonTurnRuntime {
         turn_cancel: CancellationToken,
         context_tainted: bool,
     ) -> tokio::task::JoinHandle<()> {
+        self.spawn_turn_recorded(
+            messages,
+            conversation,
+            domain_tx,
+            turn_origin,
+            turn_cancel,
+            context_tainted,
+            None,
+        )
+    }
+
+    /// [`Self::spawn_turn`] with the explicit per-turn trace authority. `None`
+    /// (every pre-existing caller) records nothing.
+    fn spawn_turn_recorded(
+        &self,
+        messages: Vec<Message>,
+        conversation: &Conversation,
+        domain_tx: &mpsc::UnboundedSender<AppEvent>,
+        turn_origin: TurnOrigin,
+        turn_cancel: CancellationToken,
+        context_tainted: bool,
+        recording: Option<TraceRecorder>,
+    ) -> tokio::task::JoinHandle<()> {
         // System prompt (persona; no per-turn skill activation headless).
         // `None` catalog: a daemon turn has no skill source (DF-FR41-DAEMON-ASK-NO-SKILL-SOURCE).
         let persona_prompt = self.persona.system_prompt(&self.workspace);
@@ -629,7 +680,7 @@ impl DaemonTurnRuntime {
                 return;
             }
             options.tools = tools.available_tools();
-            turn::run_turn(
+            turn::run_turn_recorded(
                 provider,
                 messages,
                 options,
@@ -662,6 +713,10 @@ impl DaemonTurnRuntime {
                 context_tainted,
                 None,
                 None,
+                // 23-8: the per-turn local-trace authority. `Some` only for a turn
+                // the server granted from a direct trusted-local `UserMessage` on
+                // an explicitly enabled daemon; every other path is `None`.
+                recording,
             )
             .await
         })
@@ -1498,5 +1553,347 @@ mod tests {
         assert!(reaped_within(pid, 5).await);
         // The gate is closed for good: a later start spawns nothing.
         assert!(!admission.start_if_open(&tools, || panic!("must not start after shutdown")));
+    }
+
+    // ---- Story 23-8 W1: only a direct operator turn may carry trace authority ----
+    //
+    // A loopback scripted provider and an in-memory usage ledger prove each routed turn did real
+    // work (one admitted call, one observed 7/2 ledger row). The sink under test is a counting
+    // `LocalTraceRecorder`; `drive_turn` and `drive_preloaded_turn` (the entries cron, channel and
+    // peer turns use) take no recorder, so they must produce zero spans. The control is the same
+    // runtime and script through `drive_turn_recorded(Some(..))`, the entry the server uses only for
+    // a direct trusted-local `UserMessage` on a flagged daemon: it must record exactly one span, so
+    // absence elsewhere cannot be an inert recorder.
+
+    struct ScriptedProvider {
+        calls: AtomicUsize,
+        /// The second call announces itself on `entered`, then waits for `release` before it
+        /// returns its stream, so a test can inspect the world while that call is admitted.
+        hold_second: bool,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl StreamingProvider for ScriptedProvider {
+        async fn stream_completion(
+            &self,
+            _messages: Vec<Message>,
+            _options: CompletionOptions,
+        ) -> Result<
+            futures::stream::BoxStream<'static, StreamChunk>,
+            crate::domain::errors::ProviderError,
+        > {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.hold_second && call == 1 {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(Box::pin(futures::stream::iter([
+                StreamChunk::Text {
+                    content: "synthetic reply".into(),
+                    parent_tool_use_id: None,
+                },
+                StreamChunk::Usage {
+                    usage: crate::domain::models::UsageInfo {
+                        input_tokens: 7,
+                        output_tokens: 2,
+                        cache_creation_input_tokens: None,
+                        cache_read_input_tokens: None,
+                        reasoning_tokens: None,
+                        counters_observed: true,
+                    },
+                    session_id: None,
+                },
+                StreamChunk::TurnComplete {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ])))
+        }
+
+        async fn abort(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+
+        fn provider_id(&self) -> String {
+            "scripted-loopback".into()
+        }
+
+        fn list_models(&self) -> Vec<crate::domain::models::provider::ModelDescriptor> {
+            Vec::new()
+        }
+
+        async fn health_check(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+
+        async fn connectivity_probe(
+            &self,
+        ) -> Result<crate::domain::ports::ProbeOutcome, crate::domain::errors::ProviderError>
+        {
+            Ok(crate::domain::ports::ProbeOutcome {
+                latency: std::time::Duration::ZERO,
+            })
+        }
+    }
+
+    /// In-memory ledger: `(ledger session key, tokens in, tokens out, provenance)` per append.
+    #[derive(Default)]
+    struct RowLedger {
+        rows: tokio::sync::Mutex<
+            Vec<(
+                String,
+                u32,
+                u32,
+                Option<crate::domain::models::UsageProvenance>,
+            )>,
+        >,
+    }
+
+    #[async_trait::async_trait]
+    impl UsageLedgerPort for RowLedger {
+        async fn append(
+            &self,
+            entry: crate::domain::models::UsageLedgerEntry,
+        ) -> Result<(), crate::domain::errors::StorageError> {
+            self.rows.lock().await.push((
+                entry.session_id,
+                entry.usage.tokens_in,
+                entry.usage.tokens_out,
+                entry.provenance,
+            ));
+            Ok(())
+        }
+
+        async fn read_session(
+            &self,
+            _session_id: &str,
+        ) -> Result<Vec<crate::domain::models::UsageLedgerEntry>, crate::domain::errors::StorageError>
+        {
+            Ok(Vec::new())
+        }
+
+        async fn read_since(
+            &self,
+            _since_unix_ms: i64,
+            _mode: crate::domain::ports::LedgerReadMode,
+        ) -> Result<Vec<crate::domain::models::UsageLedgerEntry>, crate::domain::errors::StorageError>
+        {
+            Ok(Vec::new())
+        }
+    }
+
+    struct SpanCounter {
+        tx: mpsc::UnboundedSender<(String, crate::domain::models::local_trace::ProviderSpan)>,
+    }
+
+    impl crate::domain::ports::local_trace::LocalTraceRecorder for SpanCounter {
+        fn record(&self, session_id: &str, span: crate::domain::models::local_trace::ProviderSpan) {
+            let _ = self.tx.send((session_id.into(), span));
+        }
+    }
+
+    /// A fresh runtime over the scripted provider and in-memory ledger.
+    fn scripted_runtime(
+        workspace: PathBuf,
+    ) -> (
+        Arc<DaemonTurnRuntime>,
+        Arc<ScriptedProvider>,
+        Arc<RowLedger>,
+    ) {
+        let provider = Arc::new(ScriptedProvider {
+            calls: AtomicUsize::new(0),
+            hold_second: true,
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let ledger = Arc::new(RowLedger::default());
+        let mut rt = noop_runtime(workspace);
+        {
+            let rt = Arc::get_mut(&mut rt).unwrap();
+            rt.provider = provider.clone();
+            rt.usage_ledger = ledger.clone();
+        }
+        (rt, provider, ledger)
+    }
+
+    /// A real `AttachServer` over the scripted runtime, launched with a recorder exactly as a
+    /// flagged daemon is (`enable_local_trace_recording`). A channel request enters through the
+    /// server's own channel receiver (`drive_channel_turn`); a direct `UserMessage` enters over the
+    /// real Unix socket as an authenticated `TrustedLocal` + `ReadWrite` connection. Both share one
+    /// runtime, one ledger and one recorder, and `turn_serial` runs them one after the other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flagged_server_records_the_direct_user_message_but_not_the_channel_turn() {
+        use crate::adapters::daemon::protocol::{
+            AttachMode, ClientFrame, ConnectionTier, DaemonFrame, answer_attach_challenge,
+            read_frame, write_frame,
+        };
+        use crate::adapters::daemon::server::AttachServer;
+        use crate::domain::models::ChannelTurnRequest;
+
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().to_path_buf();
+        let storage: Arc<dyn StoragePort> = Arc::new(FileSystemStorage::with_workspace_root(
+            crate::infrastructure::paths::sessions_dir(&ws),
+            ws.clone(),
+        ));
+        let (mut rt, provider, ledger) = scripted_runtime(ws.clone());
+        Arc::get_mut(&mut rt).unwrap().storage = storage.clone();
+        let core = Arc::new(DaemonCore::new(
+            ws.clone(),
+            Arc::new(ArcSwap::from_pointee(AppConfig::default())),
+            Arc::new(crate::adapters::noop::NoOpMemory),
+            storage,
+            Arc::new(NoOpSecurity),
+            Arc::new(NoOpPersona),
+            Arc::new(crate::adapters::rap::PeerTopicStore::new()),
+            Box::new(move || Ok(rt.clone())),
+        ));
+        let (bus, domain_rx) = crate::infrastructure::runtime::event_bus::EventBus::new(64);
+        let server = AttachServer::new(
+            core,
+            Arc::new(tokio::sync::Mutex::new(Conversation {
+                id: "w1-attach".into(),
+                session_id: Some("w1-attach-session".into()),
+                ..Default::default()
+            })),
+            bus.domain_tx.clone(),
+        );
+        let (span_tx, mut span_rx) = mpsc::unbounded_channel();
+        let recorder = Arc::new(SpanCounter { tx: span_tx });
+        server.enable_local_trace_recording(recorder as TraceRecorder);
+        let socket = ws.join("w1.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (channel_tx, channel_rx) = mpsc::unbounded_channel::<ChannelTurnRequest>();
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(server.clone().run(
+            listener,
+            domain_rx,
+            Some(channel_rx),
+            None,
+            shutdown.clone(),
+        ));
+
+        // 1. A channel turn on the flagged server: real provider work and ledger row, no span.
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+        channel_tx
+            .send(ChannelTurnRequest {
+                text: "synthetic channel prompt".into(),
+                origin: ChannelKind::Telegram,
+                response_tx,
+            })
+            .unwrap();
+        let response = tokio::time::timeout(LIMIT, response_rx)
+            .await
+            .expect("channel response deadline")
+            .expect("channel response");
+        assert!(response.contains("synthetic reply"), "{response}");
+        assert_eq!(
+            provider.calls.load(Ordering::SeqCst),
+            1,
+            "channel turn made one call"
+        );
+
+        // 2. The positive control on the same server, ledger and recorder.
+        let mut stream = tokio::time::timeout(LIMIT, tokio::net::UnixStream::connect(&socket))
+            .await
+            .expect("connect deadline")
+            .expect("connect");
+        let signer = crate::adapters::rap::AgentSigner::from_signing_key(
+            ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]),
+        );
+        {
+            let (mut read, mut write) = stream.split();
+            tokio::time::timeout(
+                LIMIT,
+                answer_attach_challenge(
+                    &mut read,
+                    &mut write,
+                    false,
+                    ConnectionTier::TrustedLocal,
+                    &signer,
+                ),
+            )
+            .await
+            .expect("handshake deadline")
+            .expect("signed attach");
+        }
+        match tokio::time::timeout(LIMIT, read_frame::<_, DaemonFrame>(&mut stream))
+            .await
+            .expect("ack deadline")
+            .expect("decode ack")
+            .expect("connection open")
+        {
+            DaemonFrame::AttachAck { granted_mode, .. } => {
+                assert_eq!(granted_mode, AttachMode::ReadWrite);
+            }
+            other => panic!("AttachAck expected, got {other:?}"),
+        }
+        tokio::time::timeout(
+            LIMIT,
+            write_frame(
+                &mut stream,
+                &ClientFrame::UserMessage {
+                    text: "synthetic direct prompt".into(),
+                    images: Vec::new(),
+                },
+            ),
+        )
+        .await
+        .expect("send deadline")
+        .expect("send UserMessage");
+
+        // The direct provider call is admitted and held. `turn_serial` means the channel turn
+        // was fully drained before it started, so a span now could only be the channel's.
+        tokio::time::timeout(LIMIT, provider.entered.notified())
+            .await
+            .expect("the direct turn's provider call was never admitted");
+        assert!(
+            matches!(span_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "the channel turn recorded no span on the flagged server"
+        );
+        assert_eq!(
+            ledger.rows.lock().await.len(),
+            1,
+            "only the channel turn has settled"
+        );
+        provider.release.notify_one();
+
+        // The span is recorded after the direct turn's ledger append; wait for it structurally.
+        let span = tokio::time::timeout(LIMIT, span_rx.recv())
+            .await
+            .expect("the direct turn's span was never recorded")
+            .expect("the recorder channel stays open");
+
+        shutdown.cancel();
+        tokio::time::timeout(LIMIT, task)
+            .await
+            .expect("server stops")
+            .expect("server task");
+
+        // The channel turn ran to completion before the direct one started (`turn_serial`), so any
+        // span it recorded would already be here: exactly one span, belonging to the direct turn.
+        assert_eq!(
+            provider.calls.load(Ordering::SeqCst),
+            2,
+            "two admitted calls"
+        );
+        let rows = ledger.rows.lock().await;
+        assert_eq!(rows.len(), 2, "both turns settled a usage row");
+        assert!(rows.iter().all(|r| (r.1, r.2) == (7, 2)));
+        assert!(
+            matches!(span_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "only the direct UserMessage recorded"
+        );
+        assert_eq!(
+            span.0, rows[1].0,
+            "span keyed by the direct turn's ledger key"
+        );
+        assert_eq!(
+            span.1.outcome(),
+            crate::domain::models::local_trace::OperationOutcome::Ok
+        );
+        span.1.validate().expect("a well-formed measured span");
     }
 }

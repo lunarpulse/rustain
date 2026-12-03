@@ -113,3 +113,6 @@ mod session_persistence;
 
 #[path = "../startup_panic.rs"]
 mod startup_panic;
+
+#[path = "../conformance_23_8_trace_export.rs"]
+mod conformance_23_8_trace_export;

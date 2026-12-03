@@ -1,0 +1,39 @@
+{
+  "request": {
+    "resourceSpans": [
+      {
+        "scopeSpans": [
+          {
+            "scope": {
+              "name": "rustain.export"
+            },
+            "spans": [
+              {
+                "traceId": "10000000000000000000000000000001",
+                "spanId": "2000000000000002",
+                "startTimeUnixNano": "1700000000000000000",
+                "endTimeUnixNano": "1700000000001000000",
+                "name": "rustain.provider.stream_completion",
+                "kind": 3,
+                "status": {
+                  "code": 1
+                },
+                "attributes": [
+                  {
+                    "key": "outcome",
+                    "value": {
+                      "stringValue": "ok"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "response": {
+    "partialSuccess": {}
+  }
+}

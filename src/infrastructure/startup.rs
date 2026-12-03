@@ -5,7 +5,8 @@ use anyhow::Result;
 
 use crate::adapters::approval_persistence_toml::ApprovalPersistenceToml;
 use crate::adapters::cli::commands::{
-    AuthAction, Cli, Command, ConfigAction, DaemonAction, ProfileAction,
+    AuthAction, Cli, CliParseFailure, Command, ConfigAction, DaemonAction, ParsedCli,
+    ProfileAction, parse_cli_from,
 };
 use crate::adapters::cli::session::SessionAction;
 use crate::adapters::filesystem::FileSystemStorage;
@@ -302,16 +303,37 @@ pub async fn run() -> Result<()> {
     // installs later (~line 245) and superseds this one via AtomicBool.
     signals::install_startup_panic_hook();
     // 1. Parse CLI args — augment with rich long_version (FR109)
-    let cli = {
-        use clap::{CommandFactory, FromArgMatches};
+    // Early protected path: an `export` or `--record-local-traces` argument
+    // error prints one fixed usage (no argument echoed) and exits 2 before
+    // logging, config, directories or any provider. Help/version are normal.
+    let ParsedCli {
+        cli,
+        record_local_traces,
+    } = {
         // Leak the version string to get a 'static str required by clap's API.
         // This runs once at startup; the allocation is intentionally permanent.
         let long_ver: &'static str =
             Box::leak(crate::infrastructure::build_info::long_version().into_boxed_str());
-        let cmd = Cli::command().long_version(long_ver);
-        let matches = cmd.get_matches();
-        Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
+        match parse_cli_from(std::env::args_os(), long_ver) {
+            Ok(parsed) => parsed,
+            Err(CliParseFailure::Clap(e)) => e.exit(),
+            Err(CliParseFailure::Usage(text)) => {
+                eprintln!("{text}");
+                std::process::exit(2);
+            }
+        }
     };
+
+    // Story 23.8 AC4 — `export` dispatches before logging, config, paths,
+    // provider or UI setup, and never records.
+    if let Some(Command::Export {
+        session_id,
+        file,
+        otlp_endpoint,
+    }) = cli.command
+    {
+        return dispatch_export(session_id, file, otlp_endpoint).await;
+    }
 
     // 2. Initialize logging BEFORE config load so parse warnings are captured
     let _log_guard = logging::init(cli.log_level.as_deref().unwrap_or("info"))?;
@@ -1364,7 +1386,7 @@ pub async fn run() -> Result<()> {
         if matches!(action, DaemonAction::Start { .. } | DaemonAction::Run) {
             ensure_a2a_feature_enabled(&a2a_peers, false)?;
         }
-        return crate::adapters::daemon::run_daemon(
+        return crate::adapters::daemon::run_daemon_recorded(
             action,
             workspace,
             app_config,
@@ -1374,6 +1396,9 @@ pub async fn run() -> Result<()> {
             cli.serve_a2a.clone(),
             p2p_listen,
             resolved_mcp,
+            // Consent for this daemon process only; `start` forwards it to the
+            // detached child through the daemon adapter's internal route.
+            record_local_traces,
         )
         .await
         .map_err(|e| {
@@ -1471,12 +1496,15 @@ pub async fn run() -> Result<()> {
             eprintln!("Adapter composition failed: {e}");
             std::process::exit(2);
         });
-        return crate::adapters::acp::run_acp(
+        let recording = record_local_traces
+            .then(crate::adapters::ledger::local_trace::FileTraceRecorder::for_run);
+        return crate::adapters::acp::run::run_acp_recorded(
             app_config,
             workspace,
             cli.model.clone(),
             client,
             persona,
+            recording,
         )
         .await
         .map_err(|e| {
@@ -1511,7 +1539,9 @@ pub async fn run() -> Result<()> {
             eprintln!("Adapter composition failed: {e}");
             std::process::exit(2);
         });
-        return crate::adapters::cli::ask::run_ask(
+        let recording = (record_local_traces && !dry_run)
+            .then(crate::adapters::ledger::local_trace::FileTraceRecorder::for_run);
+        return crate::adapters::cli::ask::run_ask_recorded(
             query,
             file,
             yolo,
@@ -1524,6 +1554,7 @@ pub async fn run() -> Result<()> {
             cli.new,
             cli.model.clone(),
             persona,
+            recording,
         )
         .await
         .map_err(|e| {
@@ -2983,6 +3014,8 @@ pub async fn run() -> Result<()> {
         });
     }
 
+    let recording =
+        record_local_traces.then(crate::adapters::ledger::local_trace::FileTraceRecorder::for_run);
     let result = event_loop::run(
         &mut tui,
         domain_rx,
@@ -3007,6 +3040,7 @@ pub async fn run() -> Result<()> {
         live,
         #[cfg(feature = "mcp")]
         mcp_task_runtimes,
+        recording,
     )
     .await;
 
@@ -3407,5 +3441,40 @@ pub fn validate_sandbox_adapter(adapter: &str) -> Result<(), crate::domain::erro
                 other
             ),
         })),
+    }
+}
+
+/// `rustain export`: runs the blocking exporter off the async workers and maps
+/// the outcome. Success prints counts only; every failure is a sanitized
+/// one-line stderr message and exit 1.
+async fn dispatch_export(
+    session_id: String,
+    file: Option<PathBuf>,
+    otlp_endpoint: Option<String>,
+) -> Result<()> {
+    let outcome = tokio::task::spawn_blocking(move || {
+        crate::adapters::cli::export::run_export(
+            &session_id,
+            file.as_deref(),
+            otlp_endpoint.as_deref(),
+        )
+    })
+    .await;
+    match outcome {
+        Ok(Ok(counts)) => {
+            println!(
+                "exported {} usage record(s) and {} span(s)",
+                counts.usage, counts.spans
+            );
+            Ok(())
+        }
+        Ok(Err(error)) => {
+            eprintln!("rustain: export failed: {error}");
+            Err(SubcommandExit(SubcommandExit::GENERIC).into())
+        }
+        Err(_) => {
+            eprintln!("rustain: export failed");
+            Err(SubcommandExit(SubcommandExit::GENERIC).into())
+        }
     }
 }

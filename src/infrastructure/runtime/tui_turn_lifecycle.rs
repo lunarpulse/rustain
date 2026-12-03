@@ -20,6 +20,8 @@ struct Producer {
     identity: u64,
     cancel: CancellationToken,
     model: String,
+    /// One-shot model fallback may retry this producer's failure. Cleared on a replacement.
+    fallback_allowed: bool,
     task: Option<JoinHandle<()>>,
     task_abort: Option<tokio::task::AbortHandle>,
     forwarder: Option<JoinHandle<()>>,
@@ -49,6 +51,22 @@ impl TuiTurnLifecycle {
 
     pub fn is_live(&self, conversation_id: &str) -> bool {
         self.producers.contains_key(conversation_id)
+    }
+
+    /// The admitted resolved model of this conversation's LIVE producer when its open failure
+    /// may arm the one-shot model fallback; `None` once disabled or when no producer is live.
+    pub fn fallback_pin(&self, conversation_id: &str) -> Option<String> {
+        self.producers
+            .get(conversation_id)
+            .filter(|producer| producer.fallback_allowed)
+            .map(|producer| producer.model.clone())
+    }
+
+    /// Mark the live producer as a fallback replacement: its own failure never falls back.
+    pub fn disable_fallback(&mut self, conversation_id: &str) {
+        if let Some(producer) = self.producers.get_mut(conversation_id) {
+            producer.fallback_allowed = false;
+        }
     }
 
     /// Register before spawning `run_turn`. Every chunk is attributed at its
@@ -156,6 +174,15 @@ impl TuiTurnLifecycle {
                             chunk,
                         }
                     }
+                    AppEvent::SystemNotice {
+                        conversation_id: Some(conversation_id),
+                        level: crate::domain::models::NoticeLevel::Error,
+                        message,
+                    } if conversation_id == owner => AppEvent::LocalProviderOpenFailure {
+                        conversation_id,
+                        producer_id: identity,
+                        message,
+                    },
                     other => other,
                 };
                 if domain_tx.send(event).is_err() {
@@ -169,6 +196,7 @@ impl TuiTurnLifecycle {
                 identity,
                 cancel,
                 model,
+                fallback_allowed: true,
                 task: None,
                 task_abort: None,
                 forwarder: Some(forwarder),
@@ -250,6 +278,22 @@ impl TuiTurnLifecycle {
                     model,
                 ))
             }
+            AppEvent::LocalProviderOpenFailure {
+                conversation_id,
+                producer_id,
+                message,
+            } => self
+                .producers
+                .get(&conversation_id)
+                .is_some_and(|producer| producer.identity == producer_id)
+                .then_some((
+                    AppEvent::LocalProviderOpenFailure {
+                        conversation_id,
+                        producer_id,
+                        message,
+                    },
+                    None,
+                )),
             other => Some((other, None)),
         }
     }
@@ -398,5 +442,103 @@ mod visit_custody_tests {
         assert!(history.commit_link(key("root-a"), owned).await.is_err());
         assert!(history.admits(&other), "another root's grant is untouched");
         assert!(history.commit_link(key("root-b"), other).await.is_ok());
+    }
+}
+
+#[cfg(test)]
+mod fallback_eligibility_tests {
+    use super::*;
+    use crate::domain::models::NoticeLevel;
+
+    fn notice(conversation: Option<&str>, level: NoticeLevel) -> AppEvent {
+        AppEvent::SystemNotice {
+            conversation_id: conversation.map(str::to_owned),
+            level,
+            message: "The model m does not exist".into(),
+        }
+    }
+
+    /// Only the live producer's own Error notice for its conversation becomes a typed open
+    /// failure; global, other-conversation and non-Error notices stay generic notices.
+    #[tokio::test]
+    async fn only_the_producers_own_error_notice_becomes_an_open_failure() {
+        let mut lifecycle = TuiTurnLifecycle::default();
+        let (domain_tx, mut domain_rx) = mpsc::unbounded_channel();
+        let (_id, producer_tx) = lifecycle.register(
+            "c1".into(),
+            CancellationToken::new(),
+            "pinned".into(),
+            domain_tx,
+        );
+        for event in [
+            notice(None, NoticeLevel::Error),
+            notice(Some("c1"), NoticeLevel::Warning),
+            notice(Some("other"), NoticeLevel::Error),
+            notice(Some("c1"), NoticeLevel::Error),
+        ] {
+            producer_tx.send(event).unwrap();
+        }
+        drop(producer_tx);
+        let mut seen = Vec::new();
+        while let Some(event) = domain_rx.recv().await {
+            seen.push(event);
+        }
+        assert!(matches!(
+            seen[0],
+            AppEvent::SystemNotice {
+                conversation_id: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            seen[1],
+            AppEvent::SystemNotice {
+                level: NoticeLevel::Warning,
+                ..
+            }
+        ));
+        assert!(matches!(seen[2], AppEvent::SystemNotice { .. }));
+        assert!(matches!(seen[3], AppEvent::LocalProviderOpenFailure { .. }));
+        // A generic notice is forwarded intact and carries no fallback eligibility.
+        assert!(matches!(
+            lifecycle.admit(notice(Some("c1"), NoticeLevel::Error)),
+            Some((AppEvent::SystemNotice { .. }, None))
+        ));
+    }
+
+    /// An obsolete producer's failure is fenced; a replacement producer is ineligible
+    /// once disabled, independent of the model it resolved to.
+    #[tokio::test]
+    async fn obsolete_and_replacement_producers_are_not_fallback_eligible() {
+        let mut lifecycle = TuiTurnLifecycle::default();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (old, _old_tx) = lifecycle.register(
+            "c1".into(),
+            CancellationToken::new(),
+            "pinned".into(),
+            tx.clone(),
+        );
+        assert_eq!(lifecycle.fallback_pin("c1").as_deref(), Some("pinned"));
+        lifecycle.retire("c1");
+        assert_eq!(
+            lifecycle.fallback_pin("c1"),
+            None,
+            "no live producer, no eligibility"
+        );
+        let (new, _new_tx) =
+            lifecycle.register("c1".into(), CancellationToken::new(), "pinned".into(), tx);
+        let failure = |producer_id| AppEvent::LocalProviderOpenFailure {
+            conversation_id: "c1".into(),
+            producer_id,
+            message: "x".into(),
+        };
+        assert!(
+            lifecycle.admit(failure(old)).is_none(),
+            "stale failure never reaches the loop"
+        );
+        assert!(lifecycle.admit(failure(new)).is_some());
+        // Same model as the pin, yet disabled: the replacement can never re-enter fallback.
+        lifecycle.disable_fallback("c1");
+        assert_eq!(lifecycle.fallback_pin("c1"), None);
     }
 }

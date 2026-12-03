@@ -404,6 +404,65 @@ jobs:
         run: |
           sh tests/install_script/harness.sh
           INSTALL_SH=zsh sh tests/install_script/harness.sh
+  trace-export-macos-native:
+    name: Story 23.8 trace export (${{ matrix.runner }} native ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Assert event SHA and native Darwin architecture
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          actual_sha="$(git rev-parse HEAD)"
+          os="$(uname -s)"
+          arch="$(uname -m)"
+          echo "sha=$actual_sha os=$os arch=$arch runner=$RUNNER_OS/$RUNNER_ARCH image=${ImageOS:-unknown}"
+          test "$actual_sha" = "$EXPECTED_SHA"
+          test "$os" = "Darwin"
+          test "$arch" = "$EXPECTED_ARCH"
+          # Rosetta would report x86_64 from an arm64 host: reject translation.
+          translated="$(sysctl -in sysctl.proc_translated 2>/dev/null || echo 0)"
+          test "$translated" = "0"
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          echo "rust host=$host"
+          case "$EXPECTED_ARCH" in
+            arm64) test "$host" = "aarch64-apple-darwin" ;;
+            x86_64) test "$host" = "x86_64-apple-darwin" ;;
+          esac
+
+      - name: Run Story 23.8 native export and trace authority tests
+        shell: bash
+        run: |
+          run_tests() {
+            cargo test --locked "$@" 2>&1 | tee trace-test.log
+            grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' trace-test.log
+          }
+          run_tests --lib export_file::tests
+          run_tests --lib record_authority::tests
+          run_tests --test cli conformance_23_8_trace_export
+          rm trace-test.log
+
   tui-tests:
     name: Python TUI Tests (core lane)
     runs-on: ubuntu-latest

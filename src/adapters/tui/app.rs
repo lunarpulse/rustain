@@ -2342,7 +2342,12 @@ fn submit_message(state: &mut TuiState) -> InputAction {
         if state.agent_registry.find(agent_name).is_none() {
             if !state.agent_registry.is_discovered() {
                 state.pending_agent_activation =
-                    Some((agent_name.to_string(), then_submit.clone()));
+                    Some(crate::adapters::tui::state::PendingAgentActivation {
+                        origin: None,
+                        name: agent_name.to_string(),
+                        then_submit: then_submit.clone(),
+                        direct: false,
+                    });
                 return InputAction::AgentDiscoveryPending {
                     name: agent_name.to_string(),
                     then_submit,
@@ -5167,7 +5172,12 @@ mod tests {
         );
         assert_eq!(
             state.pending_agent_activation,
-            Some(("foo".to_string(), None))
+            Some(crate::adapters::tui::state::PendingAgentActivation {
+                origin: None,
+                name: "foo".to_string(),
+                then_submit: None,
+                direct: false,
+            })
         );
     }
 

@@ -37,6 +37,7 @@ mod inbound_peer_runtime;
 #[allow(unused_imports)]
 mod isolation_provider;
 mod ledger_journal_sink;
+pub mod local_trace;
 #[allow(unused_imports)]
 mod memory;
 #[allow(unused_imports)]

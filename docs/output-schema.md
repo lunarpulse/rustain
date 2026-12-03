@@ -287,6 +287,53 @@ admission unless a higher-priority deadline has already expired.
 | `1` | A bounded stop or an operational error. |
 | `2` | Arguments rejected by the CLI parser. |
 
+## Local trace recording and export (Story 23.8)
+
+Neither feature changes the `ask` output above: no field, event or `schema_version` is added, and nothing about recording appears on `ask` stdout. Accounting stays incomplete by design; the bundle states only what was recorded, never totals or "complete".
+
+### Recording: `--record-local-traces`
+
+```
+rustain --record-local-traces ask "…"        # also: rustain --record-local-traces, acp, daemon start [--foreground]
+```
+
+- Off by default. The flag goes **before** the subcommand and is accepted only for the terminal UI (no subcommand), `ask QUERY` (not `--dry-run`), `acp` and `daemon start`. Everywhere else (`daemon attach`, `export`, `install`, other subcommands, standalone `--serve-a2a`) it exits 2 with a fixed usage text.
+- Lifetime: this process only. Nothing is persisted or read from config, profile, environment, a service unit, the wire or a reload; a restart without the flag records nothing. `daemon start` hands the choice only to the daemon process it starts.
+- Scope: a span is recorded only for provider operations of a turn the operator started from that flagged process: the typed ask, TUI input, a direct ACP `prompt`, or a direct `UserMessage` on an authenticated local read-write daemon connection. ACP and daemon establish where the request came from, not who wrote it. Automatic, scheduled, peer, channel, delegated and auxiliary work is never recorded.
+- Content: one span per admitted provider call: fixed name `rustain.provider.stream_completion`, random trace and span IDs, start/end Unix nanoseconds, and an outcome (`ok`, `provider_error`, `cancelled`, `deadline`, `incomplete`, `aborted`). Never the prompt, model, provider, tool, path or response.
+- Store: `<data dir>/traces/<session-id>.jsonl`, private (directory `0700`, file `0600`), one span per line, keyed by the same session key as the usage ledger (`<data dir>/usage/`). Caps: 1 MiB and 2048 rows per session file, 64 session files. Nothing is evicted or overwritten; once a cap is reached further spans are dropped with one static warning per run. A recording failure never changes the provider result, and a crash can lose the last span.
+- Retention: files stay until you delete them. With every recorder stopped, remove one session's trace file or the whole `traces` directory by hand; this is independent of the usage ledger and of exports. Running without the flag leaves existing trace files untouched.
+
+### Export: `rustain export`
+
+```
+rustain export --session-id ID --file PATH
+rustain export --session-id ID --otlp-endpoint https://collector.example:4318
+```
+
+Exactly one session and one destination. There is no `--all`, stdout dump or env/config default, and the command never records. It runs before logging, configuration, directory creation or any provider. Reads only that session's usage and trace files, read-only, as a bounded snapshot; the sources are never changed. A malformed, oversize, unsafe or mismatched source is an error, not skipped. A missing file is an empty signal; if both are empty the command exits 1 with "no records for selected session".
+
+Exit status: `0` success (stdout prints the usage and span counts only), `1` runtime failure (fixed, sanitized message), `2` bad `export` or `--record-local-traces` arguments (fixed usage text, no argument echoed).
+
+The export is a settled snapshot, not a live view: it contains what the local usage and trace files held when they were read, for both `--file` and OTLP. An operation whose application completion was already rendered may not yet be present if its accounting had not settled, so the bundle must not be treated as complete.
+
+`--file PATH` writes one new private (`0600`) file; `PATH` must not exist, its parent must exist, be yours and not be writable by others, and symlinks are refused. It is written whole or not at all and never overwrites. It needs no network or credentials. The content is one JSON line:
+
+```json
+{"v":1,"usage":[{"timestampMs":1,"provenance":"observed","tokensIn":7,"tokensOut":2}],
+ "spans":[{"v":1,"name":"rustain.provider.stream_completion","traceId":"<32 hex>","spanId":"<16 hex>","startUnixNano":"1","endUnixNano":"2","outcome":"ok"}]}
+```
+
+- `usage[]` is one object per recorded ledger row, in file order. `provenance` is `observed`, `unknown` or `legacy` (row has none). `tokensIn`/`tokensOut` and the optional `cacheReadTokens`, `cacheCreationTokens`, `reasoningTokens` are copied as stored: absent stays absent, an unknown or legacy zero is never reported as observed, and nothing is summed or estimated. Counts follow the schema 1.3 meaning for current rows; pre-1.3 rows keep the convention they were stored with.
+- `spans[]` is the stored spans in file order. Usage rows and spans are not joined: a row carries no trace ID, and no correlation is inferred. Usage-only, trace-only and mixed exports are valid.
+- A ledger row is one recorded row, not necessarily one billed attempt, and missing history cannot be seen from the bundle.
+
+`--otlp-endpoint HTTPS_ORIGIN` sends the same rows as OTLP/HTTP JSON to your own collector: logs first (`POST /v1/logs`, one log record `rustain.usage` per usage row, attributes `provenance` and the present counts), then traces (`POST /v1/traces`, kind CLIENT, one `outcome` attribute, status code 1 for `ok` and 2 otherwise; no resource attributes). The endpoint is an `https` origin only: host and optional port, no user info, path, query or fragment. Trust is the system native root store; there are no credentials, auth headers, proxy or `OTEL_*` overrides, redirects, retries or insecure-TLS options. Success needs HTTP 200, `application/json` and a complete response of at most 16 KiB; a `partialSuccess` with rejected items is a delivery failure that names counts only, and a warning-only reply prints `collector returned a warning` on stderr. The first failure stops the export; an earlier acknowledged signal is reported as delivered and a request whose outcome is unknown as unknown. Delivery is not exactly-once and nothing is promised about the collector's retention. A build without the `otlp-http` feature exits 1 with `OTLP/HTTP unavailable in this build; use --file or enable otlp-http`.
+
+Do not put credentials, tokens or URLs with user info on the command line or in an exported path; neither command stores or sends them, and arguments are never echoed in errors.
+
+Export location: `--file` writes only where Rustain verifies primary authority for the destination as disjoint from its input directories. Use a private directory on the same verified local mount, outside the usage and trace directories. Every directory on the path, including the final parent and the starting directory, must pass the owner, mode and no-symlink checks plus an access-control-list check; proof that cannot be obtained is a refusal, never a best-effort write.
+
 ## Stdout/stderr discipline
 
 - **stdout** carries only the rendered output for the selected format.

@@ -33,3 +33,9 @@ mod conformance_c2b_release_features;
 
 #[path = "../daemon_channel_link.rs"]
 mod daemon_channel_link;
+
+#[path = "../conformance_23_8_daemon_trace.rs"]
+mod conformance_23_8_daemon_trace;
+
+#[path = "../conformance_23_8_daemon_background.rs"]
+mod conformance_23_8_daemon_background;
