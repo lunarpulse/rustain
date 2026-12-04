@@ -2759,7 +2759,6 @@ impl TuiState {
 }
 
 impl TuiState {
-    #[allow(dead_code)]
     pub fn new(width: u16, height: u16) -> Self {
         Self::with_capability(width, height, ColorCapability::TrueColor)
     }

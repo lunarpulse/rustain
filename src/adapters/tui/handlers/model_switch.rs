@@ -25,8 +25,6 @@
 //! instead of `&AppState` + `&ProviderRouter`. Dispatch arm constructs
 //! `AppContext::new(&app_state, &router)` and passes it as the port.
 
-#![allow(dead_code)]
-
 use tokio::sync::mpsc;
 
 use crate::adapters::tui::notifications::{self, NoticeSource};

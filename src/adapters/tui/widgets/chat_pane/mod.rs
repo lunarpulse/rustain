@@ -1869,7 +1869,7 @@ pub fn render(
 /// socket-sourced unified scrollback (Story 12.2c AC2).
 /// Withheld input is keyed by tool call id and replaces each input summary.
 /// An empty map preserves trusted-local rendering.
-#[allow(clippy::too_many_arguments, dead_code)]
+#[allow(clippy::too_many_arguments)]
 pub fn render_attached(
     frame: &mut Frame,
     area: Rect,

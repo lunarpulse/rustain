@@ -19,8 +19,6 @@
 //! `&ProviderRouter` to satisfy AC-5 domain isolation. Dispatch arm constructs
 //! `AppContext::new(&app_state, &router)` and passes it as the port.
 
-#![allow(dead_code)] // dispatch arms wired in this Phase 2 prototype task
-
 use std::sync::Arc;
 use std::time::Duration;
 

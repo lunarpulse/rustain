@@ -4,8 +4,6 @@
 //! authoritative; list count and TUI scroll fields are presentation mirrors.
 //! Serial saves hold the exclusive Stage borrow and roll back on failure.
 
-#![allow(dead_code)]
-
 use crate::adapters::tui::app;
 use crate::adapters::tui::notifications::{self, NoticeSource};
 use crate::adapters::tui::presentation::{self, Surface, reducer};

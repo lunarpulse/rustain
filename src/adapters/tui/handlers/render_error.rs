@@ -6,8 +6,6 @@
 //!
 //! 6 call sites in `event_loop.rs` dispatch arms (after each `render()` call).
 
-#![allow(dead_code)]
-
 use crate::adapters::tui::notifications::{self, NoticeSource};
 use crate::adapters::tui::state::TuiState;
 use crate::adapters::tui::terminal::Tui;

@@ -91,7 +91,6 @@ fn port_name(port: PortDimension) -> &'static str {
     }
 }
 
-#[allow(dead_code)]
 pub async fn handle_profile_switch_requested(
     state: &mut TuiState,
     agent_core: &Arc<AgentCore>,
