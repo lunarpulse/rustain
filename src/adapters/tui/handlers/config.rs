@@ -8,8 +8,6 @@
 //! Returns `AppEvent::ConfigReloaded { success, error }` so telemetry
 //! subscribers receive truthful outcome data (AC-15).
 
-#![allow(dead_code)]
-
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;

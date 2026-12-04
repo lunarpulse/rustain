@@ -9,8 +9,6 @@
 //! from 2 event_loop.rs dispatch arms (for Top/Bottom scroll deltas that
 //! bypass the anchor gate). DGI-A pattern (helper, not handler).
 
-#![allow(dead_code)]
-
 use crate::adapters::tui::state::TuiState;
 use crate::domain::events::AppEvent;
 use crate::domain::models::tab::TabManager;

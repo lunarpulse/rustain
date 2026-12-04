@@ -74,7 +74,6 @@ pub mod wave_overlay;
 ///
 /// Adding a 5th variant requires preserving this invariant — or amending
 /// ADR-08-01 with an explicit justification for why it no longer holds.
-#[allow(dead_code)] // populated by Phase 2+ extractions; full use in Phase 4
 pub enum HandlerOutcome {
     /// Pure state mutation; no side-effect to perform.
     Quiet,
@@ -193,7 +192,6 @@ pub enum AuthWork {
 ///     // body that was in spawn_compaction (lines 9577-9612), preserved verbatim
 /// })
 /// ```
-#[allow(dead_code)]
 pub struct CompactionPayload {
     pub provider: Arc<dyn StreamingProvider>,
     pub model: String,

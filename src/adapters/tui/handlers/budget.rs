@@ -11,8 +11,6 @@
 //! - `recompute_daily_budget` — uses `&dyn UsageLedgerPort` for entry reads
 //!   (domain port — satisfies AC-5 isolation without `&AppState` import)
 
-#![allow(dead_code)]
-
 use crate::adapters::tui::decision_queue::{self, Arrival, DecisionDraft, DecisionKind};
 use crate::adapters::tui::state::{DailyBudgetState, TuiState};
 use crate::domain::models::AppConfig;

@@ -10,8 +10,6 @@
 //! AppEvent variant — these are state-mutation helpers triggered by chunk
 //! processing in `ChunkAction::TurnComplete` paths.
 
-#![allow(dead_code)]
-
 use crate::adapters::tui::decision_queue::{self, Arrival, DecisionDraft, DecisionKind};
 use crate::adapters::tui::keymap::Context;
 use crate::adapters::tui::keymap::render::{key_text, rail_key};

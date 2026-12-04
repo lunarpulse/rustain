@@ -370,7 +370,6 @@ pub enum InputAction {
     ClearActiveAgent {
         then_submit: Option<String>,
     },
-    #[allow(dead_code)]
     UnknownAgent(String),
     /// Agent mention submitted before background discovery finished.
     /// The name and optional trailing text are queued in TuiState.

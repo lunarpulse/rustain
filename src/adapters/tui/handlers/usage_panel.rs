@@ -10,8 +10,6 @@
 //! to populate `context_window_tokens`). Dispatch arm provides both:
 //! `&*app_state.usage_ledger` + `&app_context`.
 
-#![allow(dead_code)]
-
 use crate::adapters::tui::presentation::{Surface, reducer};
 use crate::adapters::tui::state::{SessionUsageSummary, TuiState, TurnUsageRow};
 use crate::domain::models::{AppConfig, Conversation, MessageRole, SessionManager, SessionState};
