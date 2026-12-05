@@ -493,6 +493,21 @@ async fn help_and_version_still_work_and_name_the_export_surface() {
 // ───────────────────────── AC4 / AC5 / W3: native file export of usage ─────────────────────────
 
 #[tokio::test]
+async fn export_accepts_a_generated_session_id_starting_with_a_hyphen() {
+    const SESSION: &str = "-hf48_demo9jb98g2f3ka";
+    let fx = Fx::bare();
+    let row = usage_row(SESSION, 1_700_000_000_001, Some("observed"), 7, 2, &[]);
+    fx.seed_usage(SESSION, &lines(std::slice::from_ref(&row)));
+    let target = fx.out("leading-hyphen.json");
+    let output = run(fx.export_file(SESSION, &target)).await;
+    assert_exit(&output, 0);
+    assert_eq!(
+        assert_file_published(&target),
+        json!({"v": 1, "usage": [expect_usage(&row, "observed")], "spans": []})
+    );
+}
+
+#[tokio::test]
 async fn file_export_projects_usage_exactly_and_leaves_inputs_alone() {
     let fx = Fx::bare();
     let rows = [

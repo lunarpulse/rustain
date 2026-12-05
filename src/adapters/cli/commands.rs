@@ -409,7 +409,7 @@ pub enum Command {
     ))]
     Export {
         /// The one session to export (the id `ask` reports)
-        #[arg(long, value_name = "ID")]
+        #[arg(long, value_name = "ID", allow_hyphen_values = true)]
         session_id: String,
         /// New private file to write; must not exist
         #[arg(long, value_name = "PATH")]
