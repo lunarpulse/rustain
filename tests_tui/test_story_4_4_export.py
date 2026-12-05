@@ -1,57 +1,55 @@
-"""Story 4-4: Export to Markdown.
+"""Exercise the TUI's Markdown export against a scripted local conversation."""
 
-AC11: /export [filename] writes conversation to a markdown file in the workspace.
-Coverage gap tests for Epic 4 — part of Story 5-0 contract test upgrade.
-"""
+import re
+from pathlib import Path
 
-import pytest
-
+import harness
+from fixtures.scene_provider import SceneStub
 from harness import RustainTUI
-from keys import ENTER
 
 
-@pytest.mark.requires_api
-class TestExportToMarkdown:
-    """AC11: /export command creates a markdown file with conversation content."""
+def test_scene_export_writes_conversation_to_workspace(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    home.mkdir()
+    workspace.mkdir()
+    monkeypatch.setattr(harness, "TERM_ROWS", 24)
+    monkeypatch.setattr(harness, "TERM_COLS", 80)
+    # Do not copy a checkout .env or forward ambient provider configuration.
+    monkeypatch.setattr(harness, "ENV_FILE", tmp_path / "no-dotenv")
+    monkeypatch.setattr(harness, "_load_env", lambda: {"TERM": "xterm-256color"})
+    scene = Path(__file__).resolve().parent / "fixtures" / "scenes" / "smoke.json"
+    filename = "test_export.md"
+    target = workspace / ".rustain" / "exports" / filename
 
-    def test_export_creates_markdown_file_in_workspace(self, tui: RustainTUI):
-        """Typing /export <name> creates the file under .rustain/exports/."""
-        export_filename = "test_export.md"
+    with SceneStub(scene, tmp_path / "requests.jsonl") as stub:
+        with RustainTUI(
+            build=False, workspace=workspace, allowed_tools=[],
+            env_overrides=stub.env("scene-ci", home),
+        ) as tui:
+            assert tui._child.getwinsize() == (24, 80)
+            tui.send_message("scene ping")
+            tui.wait_until(
+                lambda screen: "scene pong" in screen and "Ready" in harness.status_row(screen),
+                "the scripted reply and ready status", timeout=30,
+            )
+            assert not target.exists()
+            tui.send_message(f"/export {filename}")
+            assert tui.wait_for_export_file(filename), tui.get_screen_text()
+            sections = re.split(
+                rb"^## (User|Assistant|System) \([^\n]+\)\n\n",
+                target.read_bytes(), flags=re.MULTILINE,
+            )
+            assert sections[1:] == [
+                b"User",
+                b"scene ping\n\n---\n\n",
+                b"Assistant",
+                "scene pong — this sentence is in the scene file, not in a model\n\n---\n\n".encode(),
+            ]
 
-        # Use a neutral, non-tool-triggering prompt so the conversation has
-        # content but the turn completes quickly without waiting on tools.
-        tui.send_message("Reply with exactly: OK")
-        tui.wait_for_idle()
-
-        # Trigger export via slash command — /export <filename>
-        tui.send_message(f"/export {export_filename}")
-
-        # /export writes to {workspace}/.rustain/exports/<filename>, not workspace root.
-        # Poll for the file instead of a fixed wait — the command runs through
-        # spawn_blocking and may trail by more than 3s under load.
-        assert tui.wait_for_export_file(export_filename, timeout=10.0), (
-            f"Export file '{export_filename}' should exist under .rustain/exports/ after /export"
-        )
-
-    def test_export_file_contains_conversation_content(self, tui: RustainTUI):
-        """The exported markdown file contains the conversation messages."""
-        export_filename = "test_export_content.md"
-        unique_marker = "unique-export-test-string-42"
-
-        # Send a distinctive message so we can verify it appears in the export.
-        # Pinning the exact reply keeps the turn fast and deterministic.
-        tui.send_message(f"Reply with exactly: {unique_marker}")
-        tui.wait_for_idle()
-
-        tui.send_message(f"/export {export_filename}")
-
-        assert tui.wait_for_export_file(export_filename, timeout=10.0), (
-            f"Export file should exist under .rustain/exports/"
-        )
-
-        content = tui.export_file_content(export_filename)
-        assert len(content) > 0, "Exported file should not be empty"
-        assert unique_marker in content, (
-            f"Exported markdown should contain the unique marker '{unique_marker}'. "
-            f"First 500 chars: {content[:500]}"
-        )
+        turns = [row for row in stub.rows() if "turn" in row]
+        assert len(turns) == 1, stub.rows()
+        turn = turns[0]
+        assert turn["path"] == "/v1/messages" and turn["stream"] is True
+        assert turn["persona"] == "scene-ci" and turn["last_user"] == "scene ping"
+        assert turn["desync"] is False

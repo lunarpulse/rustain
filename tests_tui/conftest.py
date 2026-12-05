@@ -22,36 +22,6 @@ import harness
 from harness import RustainTUI, PROJECT_ROOT, BINARY, CTRL_X
 
 
-# ── Guards ───────────────────────────────────────────────────────────────────
-
-
-def pytest_collection_modifyitems(config, items):
-    """Auto-skip requires_api tests when ANTHROPIC_API_KEY is not set."""
-    has_key = bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"))
-
-    # Also check .env file
-    env_file = PROJECT_ROOT / ".env"
-    if not has_key and env_file.exists():
-        for line in env_file.read_text().splitlines():
-            line = line.strip().removeprefix("export ").strip()
-            if line.startswith("ANTHROPIC_API_KEY=") or line.startswith("ANTHROPIC_AUTH_TOKEN="):
-                val = line.split("=", 1)[1].strip()
-                if val and val != '""' and val != "''":
-                    has_key = True
-                    break
-
-    for item in items:
-        if "requires_api" in item.keywords:
-            # Serialize all API tests to the same xdist worker to avoid
-            # hammering the provider with parallel requests (rate-limit
-            # flakiness under api.z.ai / glm-4.5-Air).
-            item.add_marker(pytest.mark.xdist_group("api"))
-            if not has_key:
-                item.add_marker(
-                    pytest.mark.skip(reason="No API key — set ANTHROPIC_API_KEY or add to .env")
-                )
-
-
 # ── Fixtures ─────────────────────────────────────────────────────────────────
 
 _TUI_ROOT = Path(__file__).resolve().parent
@@ -150,8 +120,6 @@ def tui(build_binary):
 
     The TUI starts with --new (fresh conversation) and uses a
     temporary workspace so tests are isolated from each other.
-
-    Requires @pytest.mark.requires_api for tests that send messages.
     """
     harness = RustainTUI(fresh=True, build=False)
     harness.start()
@@ -367,12 +335,6 @@ def tui_with_mcp(build_binary, request):
     # would be present, which fails to construct in the default test build
     # (`openai` feature not enabled). Setting enabled=false on openrouter
     # overrides the user's inherited config so it doesn't poison the registry.
-    #
-    # Effect for tests without API keys: rustain will warn that the provider
-    # can't reach the endpoint, but the deterministic tier doesn't depend on
-    # the provider working — only `@requires_api` tests do, and those skip
-    # cleanly via the existing collection-modify hook + the runtime
-    # `_skip_if_provider_unreachable` helper.
     config_toml = config_dir / "config.toml"
     config_toml.write_text(
         "[permissions]\n"
@@ -412,36 +374,6 @@ def tui_with_mcp(build_binary, request):
         tmp.cleanup()
 
 
-# ── Subagent fixtures (Epic 10) ───────────────────────────────────────────────
-
-def _write_subagent_provider_config(config_dir: Path, allowed_tools: list[str]) -> None:
-    """Write config.toml registering an anthropic provider (env-var auth) plus
-    the composite tools adapter so the SubagentProvider + `task` tool are wired.
-
-    Mirrors the provider block in ``tui_with_mcp``: the default test build lacks
-    the ``openai`` feature, so any user-inherited ``[provider.openrouter]`` is
-    disabled to avoid poisoning the registry, and the anthropic provider is
-    registered from ``ANTHROPIC_AUTH_TOKEN`` (loaded by the harness from .env).
-    """
-    config_dir.mkdir(parents=True, exist_ok=True)
-    (config_dir / "config.toml").write_text(
-        "[permissions]\n"
-        f"always_tools = {json.dumps(allowed_tools)}\n"
-        "\n"
-        "[provider.openrouter]\n"
-        "enabled = false\n"
-        'provider_id = "openrouter"\n'
-        'model_id = "unused"\n'
-        'api_key_env = "OPENROUTER_API_KEY"\n'
-        "\n"
-        "[provider.anthropic]\n"
-        'provider_id = "anthropic"\n'
-        'model_id = "glm-4.7"\n'
-        'api_key_env = "ANTHROPIC_AUTH_TOKEN"\n'
-        "enabled = true\n"
-        'kind = "anthropic"\n'
-    )
-
 
 def _write_subagent_profile(config_dir: Path, profile_name: str = "tests-subagent") -> None:
     """Write a profile selecting the composite tools adapter so the
@@ -458,55 +390,3 @@ def _write_subagent_profile(config_dir: Path, profile_name: str = "tests-subagen
         "[tools]\n"
         'adapter = "composite"\n'
     )
-
-
-@pytest.fixture
-def tui_with_subagent(build_binary):
-    """Provide a RustainTUI wired so a live LLM can delegate to a subagent.
-
-    Behavior:
-      * Isolated temp workspace (auto-cleaned).
-      * A custom agent ``.claude/agents/echo-agent.md`` is pre-populated so the
-        SubagentProvider discovers a delegation target named ``echo-agent``.
-      * A ``tests-subagent`` profile with ``[tools] adapter = "composite"`` is
-        written into ``RUSTAIN_CONFIG_DIR/profiles/`` and selected via
-        ``RUSTAIN_PROFILE`` so the `task` tool is registered.
-      * An ``anthropic`` provider is registered from env-var auth so the
-        live-LLM ``@requires_api`` tests can reach a model (skip cleanly if not).
-    """
-    import tempfile as _tempfile
-
-    from fixtures.agents import write_custom_agent
-
-    allowed_tools = ["Read", "Glob", "Grep", "task"]
-
-    tmp = _tempfile.TemporaryDirectory(prefix="rustain_subagent_test_")
-    ws = Path(tmp.name)
-
-    # Delegation target: a minimal, deterministic echo-style agent.
-    write_custom_agent(
-        ws,
-        "echo-agent",
-        "Echoes back a single requested word for E2E smoke testing.",
-        body="You are a deterministic echo agent. Reply with exactly the word "
-        "the caller asks for and nothing else.\n",
-        allowed_tools=["Read"],
-    )
-
-    config_dir = ws / ".rustain"
-    _write_subagent_provider_config(config_dir, allowed_tools)
-    _write_subagent_profile(config_dir, profile_name="tests-subagent")
-
-    harness = RustainTUI(
-        fresh=True,
-        build=False,
-        workspace=ws,
-        allowed_tools=allowed_tools,
-        env_overrides={"RUSTAIN_PROFILE": "tests-subagent"},
-    )
-    harness.start()
-    try:
-        yield harness
-    finally:
-        harness.stop()
-        tmp.cleanup()

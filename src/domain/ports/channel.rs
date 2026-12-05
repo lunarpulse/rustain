@@ -37,4 +37,16 @@ pub trait ChannelPort: Send + Sync {
     async fn notify(&self, _text: &str) -> Result<(), crate::domain::errors::TransitionError> {
         Ok(())
     }
+    /// Push a completion notice. `summary` is status-only text (no prompt, reply
+    /// or tool output); `scheduled_reply` is a result the owner explicitly chose
+    /// to forward. The default sends the reply when present, else the summary,
+    /// exactly as `notify` always did; an adapter whose destination must never
+    /// receive model output overrides this to send only `summary`.
+    async fn notify_completion(
+        &self,
+        summary: &str,
+        scheduled_reply: Option<&str>,
+    ) -> Result<(), crate::domain::errors::TransitionError> {
+        self.notify(scheduled_reply.unwrap_or(summary)).await
+    }
 }

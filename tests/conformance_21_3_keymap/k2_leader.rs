@@ -10,7 +10,7 @@ use rustain::adapters::tui::presentation::{Surface, is_open};
 use rustain::adapters::tui::state::TuiState;
 use rustain::domain::models::FocusState;
 
-use super::support::{is_inert, press};
+use super::support::{is_inert, paint_screen, press};
 
 /// A wide state: panels are available (>= 120 columns).
 fn wide() -> TuiState {
@@ -382,4 +382,60 @@ fn the_leader_is_untimed_across_ticks() {
     }
     assert!(state.pending_leader.is_some(), "no timeout closes the menu");
     assert_eq!(press(&mut state, Key::Char('h')), InputAction::OpenHistory);
+}
+
+#[test]
+fn which_key_frame_is_painted_then_a_chord_key_dismisses_it() {
+    // Ctrl+X paints the bordered which-key frame; the literal `a` is the bound Adapters chord:
+    // the leader consumes it (it never reaches the composer draft) and the frame leaves the screen.
+    let mut state = TuiState::new(80, 24);
+    state.input_buffer = "draft".into();
+    state.cursor_position = 3;
+    assert_eq!(press(&mut state, Key::Ctrl('x')), InputAction::Consumed);
+    let open = paint_screen(&state);
+    let lines: Vec<&str> = open.lines().collect();
+    let top = lines
+        .iter()
+        .position(|l| l.starts_with("\u{250c} Ctrl+X \u{2500}") && l.ends_with('\u{2510}'))
+        .unwrap_or_else(|| panic!("bordered `Ctrl+X` heading missing:\n{open}"));
+    let bottom = lines[top..]
+        .iter()
+        .position(|l| l.starts_with('\u{2514}') && l.ends_with('\u{2518}'))
+        .map(|n| top + n)
+        .unwrap_or_else(|| panic!("frame bottom border missing:\n{open}"));
+    let inside = |item: &str| {
+        lines[top + 1..bottom]
+            .iter()
+            .any(|l| l.starts_with('\u{2502}') && l.ends_with('\u{2502}') && l.contains(item))
+    };
+    assert!(
+        inside("[P] Profile"),
+        "`[P] Profile` inside the frame:\n{open}"
+    );
+    assert!(
+        inside("[A] Adapters"),
+        "`[A] Adapters` inside the frame:\n{open}"
+    );
+
+    assert_eq!(
+        press(&mut state, Key::Char('a')),
+        InputAction::OpenAdapters,
+        "`a` runs the Adapters chord"
+    );
+    assert!(
+        state.pending_leader.is_none(),
+        "the chord closed the leader"
+    );
+    assert_eq!(
+        state.input_buffer, "draft",
+        "`a` did not leak into the draft"
+    );
+    assert_eq!(state.cursor_position, 3, "cursor untouched");
+    let closed = paint_screen(&state);
+    assert!(
+        !closed.contains("\u{250c} Ctrl+X ")
+            && !closed.contains("[P] Profile")
+            && !closed.contains("[A] Adapters"),
+        "which-key frame gone after the chord:\n{closed}"
+    );
 }

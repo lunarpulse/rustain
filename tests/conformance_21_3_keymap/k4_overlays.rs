@@ -39,7 +39,7 @@ use rustain::domain::services::cross_search::CrossSearchResult;
 use rustain::domain::services::session_index::SessionIndex;
 use tokio_util::sync::CancellationToken;
 
-use super::support::{decode, fresh, is_inert, press};
+use super::support::{decode, fresh, is_inert, paint_screen, press};
 use super::witness::{Case, W, local, local_door, printable, run, w, wp};
 
 /// CrossSearch opened through its real front door: `/` in the History window (21-7 7-E; the
@@ -159,6 +159,176 @@ fn help_rows_by_value_and_every_other_key_is_inert() {
         )
     };
     run(&local(Context::Help, setup, salient, HELP));
+}
+
+const HELP_TITLE: &str = "Help — Rustain Keybindings";
+
+/// The first Help category heading: real catalogue content that sits below the intro and stays
+/// on screen while the viewport scrolls a couple of rows.
+fn help_anchor() -> &'static str {
+    rustain::adapters::tui::keymap::render_help::help_groups()[0].name
+}
+
+/// Screen row (line index) of the first line containing `needle`.
+fn row_of(screen: &str, needle: &str) -> usize {
+    screen
+        .lines()
+        .position(|line| line.contains(needle))
+        .unwrap_or_else(|| panic!("`{needle}` not painted in\n{screen}"))
+}
+
+/// Default Input focus, the real Esc to Chat, then `?`, all through the front door; returns
+/// the state and the painted Help.
+fn help_from_chat() -> (TuiState, String) {
+    let mut s = fresh();
+    assert_eq!(s.focus, FocusState::Input);
+    press(&mut s, Key::Esc);
+    assert_eq!(s.focus, FocusState::Chat, "Esc leaves Input for Chat");
+    let before = paint_screen(&s);
+    assert!(
+        !before.contains(HELP_TITLE) && !before.contains(help_anchor()),
+        "no Help before `?`:\n{before}"
+    );
+    press(&mut s, Key::Char('?'));
+    assert!(is_open(&s, Surface::Help));
+    let opened = paint_screen(&s);
+    assert!(opened.contains(HELP_TITLE), "`?` paints Help:\n{opened}");
+    (s, opened)
+}
+
+/// The painted-journey leg of the retired Help overlay story: `?` paints Help, `j j k` keep it
+/// painted while its content moves exactly one row per key, Esc removes it.
+/// Catches a Help that opens only in state, a scroll that never reaches the paint, or an Esc that leaves the frame.
+#[test]
+fn help_paints_scrolls_with_j_k_and_esc_removes_the_painted_frame() {
+    let (mut s, opened) = help_from_chat();
+    assert_eq!(s.help_overlay.scroll_offset, 0);
+    let anchor = help_anchor();
+    let top = row_of(&opened, anchor);
+
+    assert_eq!(press(&mut s, Key::Char('j')), InputAction::Consumed);
+    let one = paint_screen(&s);
+    assert_eq!(press(&mut s, Key::Char('j')), InputAction::Consumed);
+    let two = paint_screen(&s);
+    assert_eq!(press(&mut s, Key::Char('k')), InputAction::Consumed);
+    let back = paint_screen(&s);
+
+    for frame in [&one, &two, &back] {
+        assert!(frame.contains(HELP_TITLE), "Help stays painted:\n{frame}");
+    }
+    assert_eq!(
+        row_of(&one, anchor),
+        top - 1,
+        "j moves the content up one row"
+    );
+    assert_eq!(
+        row_of(&two, anchor),
+        top - 2,
+        "a second j moves it one more"
+    );
+    assert_eq!(
+        row_of(&back, anchor),
+        top - 1,
+        "k moves it back down one row"
+    );
+    assert_eq!(s.help_overlay.scroll_offset, 1);
+
+    assert_eq!(press(&mut s, Key::Esc), InputAction::Consumed);
+    assert!(!is_open(&s, Surface::Help));
+    assert_eq!(s.focus, FocusState::Chat);
+    let closed = paint_screen(&s);
+    assert!(
+        !closed.contains(HELP_TITLE) && !closed.contains(anchor),
+        "Esc removes the painted Help:\n{closed}"
+    );
+}
+
+/// `?` is a toggle: after a painted open, a second `?` removes the frame by itself (no Esc).
+/// Catches a `?` that only opens, or one that closes in state while the frame stays painted.
+#[test]
+fn help_second_question_mark_closes_the_painted_frame() {
+    let (mut s, opened) = help_from_chat();
+    assert!(
+        opened.contains(help_anchor()),
+        "Help content painted:\n{opened}"
+    );
+    assert_eq!(press(&mut s, Key::Char('?')), InputAction::Consumed);
+    assert!(!is_open(&s, Surface::Help));
+    assert_eq!(s.focus, FocusState::Chat);
+    let closed = paint_screen(&s);
+    assert!(
+        !closed.contains(HELP_TITLE) && !closed.contains(help_anchor()),
+        "a second `?` removes the painted Help:\n{closed}"
+    );
+}
+
+/// The painted-journey leg of the retired Command Palette story: a real Ctrl+P over a typed
+/// draft paints the bordered palette with its own rail inside the frame, and Esc removes the
+/// whole frame while the draft survives. The palette's entry list is filled by the runtime's
+/// populate gate (not the key route), so the real rail row is the in-frame content here.
+/// Catches a Ctrl+P that opens only in state, a frame without its border or rail, or an Esc
+/// that leaves the frame painted or loses the draft.
+#[test]
+fn command_palette_ctrl_p_paints_the_bordered_frame_and_esc_removes_it() {
+    const TITLE: &str = " Command Palette ";
+    // The painted close leg of the palette rail: the Esc row's own label, then its verb.
+    let rail = "Esc close";
+
+    let mut s = fresh();
+    assert_eq!(s.focus, FocusState::Input);
+    for c in "zq9".chars() {
+        press(&mut s, Key::Char(c));
+    }
+    assert_eq!(s.input_buffer.as_str(), "zq9");
+    let before = paint_screen(&s);
+    assert!(
+        !before.contains(TITLE) && !before.contains(&rail),
+        "no palette before Ctrl+P:\n{before}"
+    );
+
+    assert_eq!(press(&mut s, Key::Ctrl('p')), InputAction::Consumed);
+    assert!(is_open(&s, Surface::CommandPalette));
+    let opened = paint_screen(&s);
+    assert!(
+        opened.contains(TITLE),
+        "Ctrl+P paints the palette:\n{opened}"
+    );
+
+    // The title sits on the frame's top border and the rail row lies between its side borders.
+    let rows: Vec<Vec<char>> = opened.lines().map(|l| l.chars().collect()).collect();
+    let top = row_of(&opened, TITLE);
+    let title_col = opened.lines().nth(top).unwrap().find(TITLE).unwrap();
+    let title_col = opened.lines().nth(top).unwrap()[..title_col]
+        .chars()
+        .count();
+    let left = rows[top][..title_col]
+        .iter()
+        .rposition(|c| *c == '┌')
+        .unwrap_or_else(|| panic!("palette title is not on a top border:\n{opened}"));
+    let right = left
+        + rows[top][left..]
+            .iter()
+            .position(|c| *c == '┐')
+            .unwrap_or_else(|| panic!("palette top border has no corner:\n{opened}"));
+    let foot = row_of(&opened, &rail);
+    assert!(foot > top, "the rail sits below the title:\n{opened}");
+    assert_eq!(rows[foot][left], '│', "rail row left border:\n{opened}");
+    assert_eq!(rows[foot][right], '│', "rail row right border:\n{opened}");
+    let inside: String = rows[foot][left + 1..right].iter().collect();
+    assert!(
+        inside.contains(&rail),
+        "the rail is painted inside the frame:\n{opened}"
+    );
+
+    assert_eq!(press(&mut s, Key::Esc), InputAction::Consumed);
+    assert!(!is_open(&s, Surface::CommandPalette));
+    assert_eq!(s.focus, FocusState::Input);
+    assert_eq!(s.input_buffer.as_str(), "zq9", "Esc keeps the draft");
+    let closed = paint_screen(&s);
+    assert!(
+        !closed.contains(TITLE) && !closed.contains(&rail),
+        "Esc removes the painted palette:\n{closed}"
+    );
 }
 
 #[rustfmt::skip]

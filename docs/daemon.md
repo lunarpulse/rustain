@@ -350,8 +350,12 @@ a chunk that fails to post is not retried (its outcome may be unknown, and a ret
 could duplicate it); the rest of that reply is dropped. The WebSocket does not
 follow `HTTPS_PROXY`; the Web API calls do.
 
-Slack never carries unattended output: cron results are not forwarded to Slack,
-even with `forward = true`; they stay persisted and visible on attach.
+To receive completion notices in an app DM you control, set
+`notification_dm_channel_id = "D012ABCDEF"` in `[channels.config]`. This is
+optional and separate from the user ID allowlist for incoming messages. Slack
+receives only a completion summary, never the underlying scheduled result. A
+scheduled job also needs `forward = true`. With no DM destination, Slack sends
+no unattended notices.
 
 The link reports a health state of `connecting`, `connected`, `reconnecting` or
 `offline`. In an attached session, `Ctrl+X, A` shows that state (trusted-local
@@ -411,11 +415,12 @@ Reload after editing `cron.toml`:
 kill -HUP $(cat <workspace>/.rustain/daemon.pid)
 ```
 
-`forward = true` is best-effort and uses the loaded channel adapter's default
-destination (for example, Telegram's first allowed chat); without a channel,
-results are still persisted and visible on attach. Completed results include all
-response text and public tool-use labels, not tool results. Timeouts and failures
-produce visible `[cron: ...]` markers with any partial reply. Provider, runtime
+`forward = true` is best-effort. Telegram sends the result to its first allowed
+chat, including response text and public tool-use labels but no tool results.
+Slack sends only a completion summary, and only to an explicitly configured
+notification DM. With forwarding off or no configured destination, results
+still persist and completion notices appear for local attachments. Timeouts
+and failures produce visible `[cron: ...]` markers with any partial reply. Provider, runtime
 and ledger error details are logged locally rather than included in those
 markers. Daemon shutdown signals cron immediately, stops admission of new jobs,
 keeps its own five-second grace, and saves a shutdown marker without forwarding.

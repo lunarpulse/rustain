@@ -404,6 +404,184 @@ jobs:
         run: |
           sh tests/install_script/harness.sh
           INSTALL_SH=zsh sh tests/install_script/harness.sh
+  trace-export-macos-native:
+    name: Story 23.8 trace export (${{ matrix.runner }} native ${{ matrix.arch }})
+    # D-57: the integration release gate is the only native APFS proof.
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/gate/') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Assert event SHA and native Darwin architecture
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          actual_sha="$(git rev-parse HEAD)"
+          os="$(uname -s)"
+          arch="$(uname -m)"
+          echo "sha=$actual_sha os=$os arch=$arch runner=$RUNNER_OS/$RUNNER_ARCH image=${ImageOS:-unknown}"
+          test "$actual_sha" = "$EXPECTED_SHA"
+          test "$os" = "Darwin"
+          test "$arch" = "$EXPECTED_ARCH"
+          # Intel may omit the OID entirely; Rosetta reports 1.
+          translated="$(sysctl -in sysctl.proc_translated 2>/dev/null)"
+          test "${translated:-0}" = "0"
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          echo "rust host=$host"
+          case "$EXPECTED_ARCH" in
+            arm64) test "$host" = "aarch64-apple-darwin" ;;
+            x86_64) test "$host" = "x86_64-apple-darwin" ;;
+          esac
+
+      - name: Run Story 23.8 native export and trace authority unit tests
+        shell: bash
+        run: |
+          run_tests() {
+            cargo test --locked "$@" 2>&1 | tee trace-test.log
+            grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' trace-test.log
+          }
+          run_tests --lib export_file::tests
+          run_tests --lib record_authority::tests
+          rm trace-test.log
+
+      # The CLI fixtures need an owner-private test home directory on a volume
+      # mounted exactly once. Provision one disposable APFS image for this step
+      # only, attach it once with ownership enforced, and pass the test process
+      # (cargo test only) a private runner-owned directory on it via
+      # RUSTAIN_TRACE_TEST_HOME. The runner's HOME environment variable, the
+      # workspace and the runner temp directory are not changed; HOME is used only
+      # as the parent of the scratch directory. Cleanup detaches without force and,
+      # only once the detach is proved from structured `hdiutil info -plist`
+      # output, removes the explicitly owned files and empty directories. Any
+      # state it cannot prove fails the job and leaves the scratch directory on
+      # the disposable runner.
+      - name: Run Story 23.8 native CLI tests on a dedicated APFS volume
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          scratch=""
+          image=""
+          mnt=""
+          log=""
+
+          fail() { echo "::error::$1"; exit 1; }
+
+          # Scratch is still a canonical, runner-owned, private, non-symlink directory.
+          scratch_ok() {
+            [[ -d "$scratch" && ! -L "$scratch" && -O "$scratch" ]] || return 1
+            local canon mode
+            canon="$(cd "$scratch" && pwd -P)" || return 1
+            mode="$(stat -f %Lp "$scratch")" || return 1
+            [[ "$canon" == "$scratch" && "$mode" == 700 ]]
+          }
+
+          # Prints "attached" (exactly one entry for $image whose only mount point
+          # is $mnt) or "absent" (no entry); any hdiutil/parser error or other
+          # shape fails.
+          attach_state() {
+            hdiutil info -plist | python3 -c '
+          import plistlib, sys
+          img, mnt = sys.argv[1:]
+          m = [i for i in plistlib.loads(sys.stdin.buffer.read())["images"] if i.get("image-path") == img]
+          if not m:
+              print("absent")
+          elif len(m) == 1 and [e["mount-point"] for e in m[0].get("system-entities", []) if e.get("mount-point")] == [mnt]:
+              print("attached")
+          else:
+              sys.exit("unexpected attachment state for " + img)
+          ' "$image" "$mnt"
+          }
+
+          cleanup() {
+            rc=$?
+            trap - EXIT
+            [ -n "$scratch" ] || exit "$rc"
+            s="$(attach_state)" || fail "cannot determine attachment; $scratch left in place"
+            if [ "$s" = attached ]; then
+              # No -force: a busy volume must fail the job, not be torn down.
+              for _ in 1 2 3 4 5; do
+                if hdiutil detach "$mnt"; then break; fi
+                sleep 2
+              done
+              s="$(attach_state)" || fail "cannot verify detach; $scratch left in place"
+            fi
+            [ "$s" = absent ] || fail "$image still attached; $scratch left in place"
+            mounts="$(mount)"
+            case "$mounts" in *" on $mnt ("*) fail "$mnt still mounted; $scratch left in place" ;; esac
+            scratch_ok || fail "$scratch is no longer canonical, owner-private and non-symlink; not removing"
+            rm -f "$log" "$image" || fail "could not remove owned files in $scratch"
+            # After detach $mnt is either gone or an empty directory.
+            if [[ -e "$mnt" || -L "$mnt" ]]; then rmdir "$mnt" || fail "could not remove $mnt"; fi
+            rmdir "$scratch" || fail "could not remove $scratch"
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          trap 'exit 129' HUP
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+
+          # Fresh scratch under the canonical form of the runner user's home.
+          home_dir="$(cd "$HOME" && pwd -P)"
+          scratch="$(mktemp -d "$home_dir/rustain-trace-vol.XXXXXX")"
+          image="$scratch/trace.dmg"
+          mnt="$scratch/mnt"
+          log="$scratch/trace-test.log"
+          scratch_ok || fail "scratch $scratch is not canonical, owner-private and non-symlink"
+          mkdir -m 700 "$mnt"
+
+          # -uid/-gid/-mode make the image root writable by, and only by, this user.
+          hdiutil create -size 1g -fs APFS -volname RustainTrace -layout GPTSPUD \
+            -uid "$(id -u)" -gid "$(id -g)" -mode 700 "$image"
+          [[ -f "$image" && -O "$image" ]] || fail "$image is not a runner-owned file"
+
+          # Attached exactly once; a failed attach is cleaned up by the trap.
+          hdiutil attach "$image" -nobrowse -noautoopen -owners on -mountpoint "$mnt"
+          [[ "$(attach_state)" == attached ]] || fail "image not attached solely at $mnt"
+
+          # Exactly one mount at $mnt, APFS, ownership enforced, root owned by us.
+          mount_line="$(mount | grep -F " on $mnt (")"
+          test "$(printf '%s\n' "$mount_line" | wc -l | tr -d ' ')" = "1"
+          case "$mount_line" in *"(apfs,"*) ;; *) fail "not APFS: $mount_line" ;; esac
+          case "$mount_line" in *noowners*) fail "ownership not enforced: $mount_line" ;; esac
+          echo "$mount_line"
+          mode="$(stat -f %Lp "$mnt")"
+          [[ -O "$mnt" && "$mode" == 700 ]] || fail "$mnt is not a runner-owned mode 700 root"
+
+          trace_home="$mnt/trace-home"
+          mkdir -m 700 "$trace_home"
+          trace_home="$(cd "$trace_home" && pwd -P)"
+          mode="$(stat -f %Lp "$trace_home")"
+          [[ -O "$trace_home" && ! -L "$trace_home" && "$mode" == 700 ]] || fail "$trace_home is not a runner-owned mode 700 directory"
+          scratch_dev="$(stat -f %d "$scratch")"
+          mnt_dev="$(stat -f %d "$mnt")"
+          home_dev="$(stat -f %d "$trace_home")"
+          [[ "$home_dev" == "$mnt_dev" && "$mnt_dev" != "$scratch_dev" ]] || fail "$trace_home is not on the dedicated volume"
+
+          RUSTAIN_TRACE_TEST_HOME="$trace_home" \
+            cargo test --locked --test cli conformance_23_8_trace_export 2>&1 | tee "$log"
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$log"
+
   tui-tests:
     name: Python TUI Tests (core lane)
     runs-on: ubuntu-latest

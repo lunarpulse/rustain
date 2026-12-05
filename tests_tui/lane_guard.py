@@ -3,7 +3,7 @@
 Lanes: ``core`` runs per push (``ci.yml``), ``governance`` runs in
 ``nightly-proofs.yml``, ``native_nightly`` runs in ``nightly-tui.yml``, the
 integrator's parity leg and the named nightly-proofs capture jobs, ``manual`` is
-never selected, and ``requires_api`` tests form the API lane (never in ``lanes.json``).
+never selected by a lane. Live-provider cases cannot bypass the lane table.
 
 The plugin is loaded by ``conftest.py`` (``pytest_plugins``). Its hook runs
 ``tryfirst``, so it sees every collected item before ``-m``, ``-k`` and
@@ -35,7 +35,7 @@ CAPABILITY = frozenset({"a2a_binary", "p2p_binary"})
 API = "requires_api"
 KINDS = (
     "unassigned",
-    "api_listed",
+    "live_provider_marker",
     "capability_in_core",
     "lane_marker_in_source",
     "stale",
@@ -138,7 +138,7 @@ _MODULE_SCOPE = pytest.StashKey[_ModuleScope]()
 
 
 def lane_violations(rows, modules, tests, manual, *, root, full):
-    """``rows`` = ``[(rel, nodeid, marker_names)]`` -> ``({nodeid: lane|"api"}, {kind: {entry}})``."""
+    """``rows`` = ``[(rel, nodeid, marker_names)]`` -> ``({nodeid: lane}, {kind: {entry}})``."""
     lanes = {}
     bad = {kind: set() for kind in KINDS}
     used = set()
@@ -147,12 +147,7 @@ def lane_violations(rows, modules, tests, manual, *, root, full):
         if LANE_MARKERS & marks:
             bad["lane_marker_in_source"].add(key)
         if API in marks:
-            lanes[nodeid] = "api"
-            for entry in (tests, manual):
-                if key in entry:
-                    bad["api_listed"].add(key)
-                    used.add(key)
-            continue
+            bad["live_provider_marker"].add(key)
         if key in tests:
             lane, hit = tests[key], key
         elif key in manual:
@@ -244,7 +239,7 @@ def pytest_collection_modifyitems(config, items):
     lanes, bad = lane_violations(rows, modules, tests, manual, root=HERE, full=full)
     for item, _ in owned:
         lane = lanes.get(item.nodeid)
-        if lane and lane != "api":
+        if lane:
             item.add_marker(getattr(pytest.mark, lane))
     lines = violation_lines(bad) + [
         f"symlink_escape: {item.nodeid} (collected under tests_tui/, target outside it)" for item in escaped

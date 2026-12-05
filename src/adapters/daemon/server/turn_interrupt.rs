@@ -35,6 +35,7 @@
 //! event projection and persistence fold run exactly as for any cancelled turn.
 use super::*;
 use crate::adapters::daemon::protocol::{InterruptOutcome, InterruptRefusal, TurnGeneration};
+use crate::domain::ports::local_trace::TraceRecorder;
 
 /// What kind of turn holds the slot. Only a terminal-origin turn is
 /// interruptible from an attachment; its token never leaves the slot except
@@ -49,9 +50,37 @@ enum TurnKind {
     Other,
 }
 
+/// How the turn's provider stream has settled so far. Success is only an
+/// `EndTurn`; any error, cancellation or token-limit stop is sticky, so a turn
+/// can never be reported as completed after one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnSettle {
+    Open,
+    Completed,
+    Unsuccessful,
+}
+
+/// How an accepted turn ended, for the body-free completion notice. A turn that
+/// never reached a provider terminal (no admission, initialization or fence
+/// failure) has no settlement and is never announced.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Settlement {
+    Completed,
+    Unsuccessful,
+}
+
+/// What the ended turn looked like, read under the same registry guard that
+/// clears the slot: how it settled and whether a live trusted-local
+/// read-write writer (the foreground terminal) existed at that instant.
+pub(super) struct SettledTurn {
+    pub(super) settlement: Option<Settlement>,
+    pub(super) foreground_writer: bool,
+}
+
 struct ActiveTurn {
     generation: TurnGeneration,
     kind: TurnKind,
+    settle: TurnSettle,
 }
 
 /// The active-turn slot. Mutated only through [`ConnRegistry`] methods, i.e.
@@ -73,20 +102,59 @@ impl ActiveTurnSlot {
             },
             None => TurnKind::Other,
         };
-        self.current = Some(ActiveTurn { generation, kind });
+        self.current = Some(ActiveTurn {
+            generation,
+            kind,
+            settle: TurnSettle::Open,
+        });
         generation
     }
 
+    /// Fold one provider chunk into the active turn's settle state.
+    fn observe(&mut self, chunk: &StreamChunk) {
+        let Some(turn) = self.current.as_mut() else {
+            return;
+        };
+        match chunk {
+            StreamChunk::Error { .. } => turn.settle = TurnSettle::Unsuccessful,
+            StreamChunk::TurnComplete { stop_reason } => match stop_reason {
+                StopReason::EndTurn if turn.settle != TurnSettle::Unsuccessful => {
+                    turn.settle = TurnSettle::Completed;
+                }
+                StopReason::ToolUse => {}
+                _ => turn.settle = TurnSettle::Unsuccessful,
+            },
+            _ => {}
+        }
+    }
+
+    /// A provider turn that was admitted and ran to its handle's end without
+    /// any provider terminal (for example an open-time `SystemNotice(Error)`)
+    /// did not complete. Only an `Open` slot of this generation changes.
+    fn close_open_unsuccessful(&mut self, generation: TurnGeneration) {
+        if let Some(turn) = self.current.as_mut()
+            && turn.generation == generation
+            && turn.settle == TurnSettle::Open
+        {
+            turn.settle = TurnSettle::Unsuccessful;
+        }
+    }
+
     /// Clear only if the slot still holds `generation`. Returns whether the
-    /// cleared turn was terminal-origin.
-    fn end(&mut self, generation: TurnGeneration) -> Option<bool> {
+    /// cleared turn was terminal-origin and how it settled.
+    fn end(&mut self, generation: TurnGeneration) -> Option<(bool, Option<Settlement>)> {
         let current = self.current.as_ref()?;
         if current.generation != generation {
             return None;
         }
         let terminal = matches!(current.kind, TurnKind::Terminal { .. });
+        let settlement = match current.settle {
+            TurnSettle::Open => None,
+            TurnSettle::Completed => Some(Settlement::Completed),
+            TurnSettle::Unsuccessful => Some(Settlement::Unsuccessful),
+        };
         self.current = None;
-        Some(terminal)
+        Some((terminal, settlement))
     }
 
     fn terminal_generation(&self) -> Option<TurnGeneration> {
@@ -157,12 +225,29 @@ impl ConnRegistry {
         generation
     }
 
+    /// Record one operator provider chunk against the active turn.
+    pub(super) fn observe_turn_chunk(&mut self, chunk: &StreamChunk) {
+        self.active_turn.observe(chunk);
+    }
+
+    /// Mark an admitted turn that ended with no provider terminal as
+    /// unsuccessful, before [`Self::end_turn`] reads the settlement.
+    pub(super) fn close_open_turn_unsuccessful(&mut self, generation: TurnGeneration) {
+        self.active_turn.close_open_unsuccessful(generation);
+    }
+
     /// End the slot if it still holds `generation`, telling the writer that no
-    /// terminal turn is live any more.
-    pub(super) fn end_turn(&mut self, generation: TurnGeneration) {
-        if self.active_turn.end(generation) == Some(true) {
+    /// terminal turn is live any more. `None` when the slot moved on.
+    pub(super) fn end_turn(&mut self, generation: TurnGeneration) -> Option<SettledTurn> {
+        let foreground_writer = self.interrupt_writer().is_some();
+        let (terminal, settlement) = self.active_turn.end(generation)?;
+        if terminal {
             self.project_to_writer(DaemonFrame::ActiveTurn { generation: None });
         }
+        Some(SettledTurn {
+            settlement,
+            foreground_writer,
+        })
     }
 
     /// A freshly registered writer learns the live terminal turn at once.
@@ -279,7 +364,7 @@ impl AttachServer {
 
     /// Build the runtime (first activity), spawn the approval gate once, drive
     /// the turn. The turn emits to the daemon bus; the forwarder fans out + folds.
-    pub(super) async fn drive_user_turn(&self, text: String) {
+    pub(super) async fn drive_user_turn(&self, text: String, recording: Option<TraceRecorder>) {
         if text.trim() == "/clear" {
             let _turn_guard = self.turn_serial.lock().await;
             let _action_guard = self.peer_reply_serial.lock().await;
@@ -310,10 +395,17 @@ impl AttachServer {
             return;
         }
         let _ = self
-            .drive_user_turn_inner(text, ChannelKind::Terminal, None, TurnOrigin::Interactive)
+            .drive_user_turn_inner(
+                text,
+                ChannelKind::Terminal,
+                None,
+                TurnOrigin::Interactive,
+                recording,
+            )
             .await;
     }
 
+    /// Channel-origin work never carries trace authority.
     pub(super) async fn drive_channel_turn(&self, req: ChannelTurnRequest) {
         let _ = self
             .drive_user_turn_inner(
@@ -321,6 +413,7 @@ impl AttachServer {
                 req.origin,
                 Some(req.response_tx),
                 TurnOrigin::Channel,
+                None,
             )
             .await;
     }
@@ -334,8 +427,9 @@ impl AttachServer {
         origin: ChannelKind,
         response_tx: Option<tokio::sync::oneshot::Sender<String>>,
         turn_origin: TurnOrigin,
+        recording: Option<TraceRecorder>,
     ) -> Result<(), String> {
-        let _turn_guard = self.turn_serial.lock().await;
+        let turn_guard = self.turn_serial.lock().await;
         let cancel = CancellationToken::new();
         let terminal =
             origin == ChannelKind::Terminal && matches!(turn_origin, TurnOrigin::Interactive);
@@ -344,10 +438,53 @@ impl AttachServer {
             .lock()
             .await
             .begin_turn(terminal.then_some(&cancel));
+        let channel_turn = matches!(turn_origin, TurnOrigin::Channel);
+        let interactive_turn = matches!(turn_origin, TurnOrigin::Interactive);
         let result = self
-            .run_serialized_turn(text, origin, response_tx, turn_origin, cancel)
+            .run_serialized_turn(text, origin, response_tx, turn_origin, cancel, recording)
             .await;
-        self.registry.lock().await.end_turn(generation);
+        // The operator fence has already drained every provider chunk, so an
+        // admitted run still `Open` here ended without a provider terminal.
+        if matches!(result, Ok(true)) {
+            self.registry
+                .lock()
+                .await
+                .close_open_turn_unsuccessful(generation);
+        }
+        let result = result.map(|_| ());
+        let settled = self.registry.lock().await.end_turn(generation);
+        // Settlement is done: never hold the operator turn mutex across a
+        // notice sink (the configured channel post can take seconds).
+        drop(turn_guard);
+        if result.is_ok()
+            && let Some(settled) = settled
+            && let Some(settlement) = settled.settlement
+        {
+            let (level, status) = match settlement {
+                Settlement::Completed => (crate::domain::models::NoticeLevel::Info, "completed."),
+                Settlement::Unsuccessful => (
+                    crate::domain::models::NoticeLevel::Advisory,
+                    "did not complete.",
+                ),
+            };
+            match origin {
+                ChannelKind::Telegram | ChannelKind::Slack if channel_turn => {
+                    // The origin already has its direct reply; only local
+                    // readers hear that channel-driven work settled.
+                    self.notify_local_completion(level, format!("Channel request {status}"))
+                        .await;
+                }
+                ChannelKind::Terminal if interactive_turn && !settled.foreground_writer => {
+                    // The originating terminal detached: local readers (for
+                    // example a read-only spectator) hear it, then the
+                    // configured channel; never an inferred recipient.
+                    let summary = format!("Terminal request {status}");
+                    self.notify_local_completion(level, summary.clone()).await;
+                    self.notify_configured_completion(&summary).await;
+                }
+                _ => {}
+            }
+        }
         result
     }
 
@@ -358,7 +495,8 @@ impl AttachServer {
         response_tx: Option<tokio::sync::oneshot::Sender<String>>,
         turn_origin: TurnOrigin,
         cancel: CancellationToken,
-    ) -> Result<(), String> {
+        recording: Option<TraceRecorder>,
+    ) -> Result<bool, String> {
         *self.active_channel_origin.lock().await = origin;
         *self.pending_channel_response_tx.lock().await =
             response_tx.map(|tx| PendingChannelReply {
@@ -395,7 +533,7 @@ impl AttachServer {
                 if let Some(refusal) = refusal {
                     self.resolve_pending_channel_response(&refusal).await;
                     self.settle_turn_state().await;
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
@@ -403,13 +541,14 @@ impl AttachServer {
 
         let mut handle = {
             let mut conv = self.conversation.lock().await;
-            rt.drive_turn(
+            rt.drive_turn_recorded(
                 text,
                 origin,
                 &mut conv,
                 &self.domain_tx,
                 turn_origin,
                 cancel.clone(),
+                recording,
             )
             .await
         };
@@ -428,7 +567,7 @@ impl AttachServer {
                     self.close_interrupted_turn().await;
                     self.await_operator_fence().await;
                     self.settle_turn_state().await;
-                    return Ok(());
+                    return Ok(false);
                 }
                 joined
             }
@@ -441,7 +580,7 @@ impl AttachServer {
             return Err(e.to_string());
         }
         self.settle_turn_state().await;
-        Ok(())
+        Ok(true)
     }
 
     async fn await_operator_fence(&self) {

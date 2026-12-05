@@ -127,6 +127,27 @@ pub async fn run_acp(
     client_profile: AcpClientProfile,
     persona: Arc<dyn crate::domain::ports::PersonaPort>,
 ) -> Result<()> {
+    run_acp_recorded(
+        app_config,
+        workspace,
+        model_override,
+        client_profile,
+        persona,
+        None,
+    )
+    .await
+}
+
+/// [`run_acp`] with an optional local provider-trace recorder, scoped to
+/// directly admitted stdio `session/prompt` turns.
+pub(crate) async fn run_acp_recorded(
+    app_config: AppConfig,
+    workspace: PathBuf,
+    model_override: Option<String>,
+    client_profile: AcpClientProfile,
+    persona: Arc<dyn crate::domain::ports::PersonaPort>,
+    recording: Option<crate::domain::ports::local_trace::TraceRecorder>,
+) -> Result<()> {
     let outgoing = tokio::io::stdout().compat_write();
     let incoming = tokio::io::stdin().compat();
     tracing::debug!(target: "acp", ?client_profile, "ACP client profile selected; R1 profiles are behavior-identical");
@@ -166,6 +187,7 @@ pub async fn run_acp(
         model_override,
         core_factory,
         until,
+        recording,
     )
     .await;
     let signo = signalled.load(std::sync::atomic::Ordering::Relaxed);
@@ -348,6 +370,7 @@ where
         model_override,
         core_factory,
         Box::pin(std::future::pending()),
+        None,
     )
     .await
 }
@@ -363,6 +386,7 @@ async fn serve_acp_factory_until<W, R>(
     model_override: Option<String>,
     core_factory: AcpCoreFactory,
     until: LocalBoxFuture<'static, ()>,
+    recording: Option<crate::domain::ports::local_trace::TraceRecorder>,
 ) -> Result<()>
 where
     W: AsyncWrite + Unpin + 'static,
@@ -404,6 +428,7 @@ where
         default_acp_id_source(),
         auth_store,
         until,
+        recording,
     )
     .await;
     event_observer.abort();
@@ -552,6 +577,7 @@ where
         id_source,
         auth_store,
         Box::pin(std::future::pending()),
+        None,
     )
     .await
 }
@@ -694,6 +720,7 @@ async fn serve_acp_inner<W, R>(
     id_source: Rc<dyn Fn() -> String>,
     auth_store: Arc<dyn AuthStorePort>,
     until: LocalBoxFuture<'static, ()>,
+    recording: Option<crate::domain::ports::local_trace::TraceRecorder>,
 ) -> Result<()>
 where
     W: AsyncWrite + Unpin + 'static,
@@ -726,6 +753,7 @@ where
                 admission_cleanup.clone(),
                 owners.clone(),
                 id_source,
+                recording,
             );
             // The SDK spawns a dispatcher and detached request handlers.
             // Track them so shutdown can stop and join them before the

@@ -12,6 +12,11 @@ use super::*;
 use crate::adapters::channel::slack::SlackChannelAdapter;
 use crate::adapters::channel::slack::fixture::{FakeSlack, socket};
 use crate::adapters::channel::slack::{SocketEvent, proto::MAX_SLACK_INPUT_LEN};
+use crate::adapters::daemon::protocol::{
+    ClientFrame, ConnectionTier, DaemonFrame, read_frame, write_frame,
+};
+use crate::adapters::daemon::server::tests::{attach_with_proof, test_signer};
+use crate::domain::events::AppEvent;
 use crate::domain::ports::ChannelPort;
 use parking_lot::Mutex as StdMutex;
 use std::time::Instant;
@@ -20,6 +25,7 @@ const ALICE: &str = "U111AAAA";
 const BOB: &str = "U222BBBB";
 const DM_ALICE: &str = "D0ALICE01";
 const DM_BOB: &str = "D0BOB0001";
+const NOTICE_WITNESS: &str = "FR191-SLACK-WITNESS";
 const WHOLE_TURN: &str = "Checking.\n[tool use: read_file (id: t1)]\nAnswer: 42";
 
 /// Scripts the C-2b tool turn for call 0/1 of each request pair and records what
@@ -112,6 +118,7 @@ struct SlackRig {
     conversation: Arc<Mutex<Conversation>>,
     shutdown: CancellationToken,
     run: tokio::task::JoinHandle<()>,
+    socket: std::path::PathBuf,
     _bus: EventBus,
     _workspace: tempfile::TempDir,
 }
@@ -173,7 +180,8 @@ impl SlackRig {
         }));
         let (bus, domain_rx) = EventBus::new(64);
         let (channel_tx, channel_rx) = mpsc::unbounded_channel();
-        let listener = UnixListener::bind(ws.join("c12-slack.sock")).unwrap();
+        let socket = ws.join("c12-slack.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
         let server = AttachServer::new(core, conversation.clone(), bus.domain_tx.clone());
         let shutdown = CancellationToken::new();
         let run = tokio::spawn({
@@ -198,9 +206,31 @@ impl SlackRig {
             conversation,
             shutdown,
             run,
+            socket,
             _bus: bus,
             _workspace: workspace,
         }
+    }
+
+    async fn attach(&self, seed: u8, tier: ConnectionTier) -> UnixStream {
+        let mut stream = UnixStream::connect(&self.socket).await.unwrap();
+        let read_only_ok = tier == ConnectionTier::Peer;
+        match attach_with_proof(&mut stream, read_only_ok, tier, &test_signer(seed)).await {
+            Some(DaemonFrame::AttachAck { .. }) => stream,
+            other => panic!("expected AttachAck, got {other:?}"),
+        }
+    }
+
+    /// A bus event both tiers receive, after everything sent before it.
+    fn witness(&self) {
+        self._bus
+            .domain_tx
+            .send(AppEvent::SystemNotice {
+                conversation_id: None,
+                level: crate::domain::models::NoticeLevel::Info,
+                message: NOTICE_WITNESS.to_owned(),
+            })
+            .expect("forwarder running");
     }
 
     async fn finish(self) {
@@ -434,5 +464,154 @@ async fn oversize_text_is_bounded_before_the_provider_sees_it() {
         .unwrap();
     assert_eq!(row.content.chars().count(), MAX_SLACK_INPUT_LEN);
     drop(conversation);
+    rig.finish().await;
+}
+
+// ── FR191: completion notices for settled channel turns ─────────────────────
+
+async fn frame(stream: &mut UnixStream) -> DaemonFrame {
+    tokio::time::timeout(DEADLINE, read_frame::<_, DaemonFrame>(stream))
+        .await
+        .expect("a frame within the hang-guard deadline")
+        .unwrap()
+        .expect("connection stays open")
+}
+
+fn system_notice(frame: &DaemonFrame) -> Option<(crate::domain::models::NoticeLevel, String)> {
+    match frame {
+        DaemonFrame::Event(raw) => match &raw.kind {
+            RawEventKind::SystemNotice { level, message } => Some((*level, message.clone())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Every SystemNotice before the bus witness, the witness excluded.
+async fn notices_until_witness(
+    stream: &mut UnixStream,
+) -> Vec<(crate::domain::models::NoticeLevel, String)> {
+    let mut notices = Vec::new();
+    loop {
+        if let Some((level, message)) = system_notice(&frame(stream).await) {
+            if message == NOTICE_WITNESS {
+                return notices;
+            }
+            notices.push((level, message));
+        }
+    }
+}
+
+/// The first completion notice (anything but the witness).
+async fn next_completion_notice(
+    stream: &mut UnixStream,
+) -> (crate::domain::models::NoticeLevel, String) {
+    loop {
+        if let Some((level, message)) = system_notice(&frame(stream).await) {
+            assert_ne!(
+                message, NOTICE_WITNESS,
+                "the witness is sent after the notice"
+            );
+            return (level, message);
+        }
+    }
+}
+
+/// A settled Slack turn: reply unchanged (one whole-turn post), exactly one
+/// body-free notice for the trusted-local attachment, none for a peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settled_slack_turn_replies_unchanged_and_notifies_only_trusted_local_once_without_body() {
+    use crate::domain::models::NoticeLevel;
+    let rig = SlackRig::start(&[ALICE]).await;
+    let mut local = rig.attach(71, ConnectionTier::TrustedLocal).await;
+    let mut peer = rig.attach(72, ConnectionTier::Peer).await;
+    let (frames, step) = socket();
+    rig.fake.push(step);
+    rig.adapter.start_loop().await.unwrap();
+    frames.send(hello()).unwrap();
+    frames
+        .send(dm_frame(
+            "env-n1",
+            DM_ALICE,
+            ALICE,
+            "SLACK-BODY-CANARY question",
+            "6.1",
+        ))
+        .unwrap();
+    wait_posts(&rig.fake, 1).await;
+    assert_eq!(
+        rig.fake.posts(),
+        [(DM_ALICE.to_string(), WHOLE_TURN.to_string())],
+        "the Slack reply is unchanged"
+    );
+    assert_eq!(rig.provider.calls.load(Ordering::SeqCst), 2);
+
+    let (level, message) = next_completion_notice(&mut local).await;
+    assert_eq!(level, NoticeLevel::Info);
+    assert_eq!(message, "Channel request completed.");
+    for body in [
+        "SLACK-BODY-CANARY",
+        "Answer: 42",
+        "Checking.",
+        "read_file",
+        "tool use",
+        ALICE,
+        DM_ALICE,
+        "BEGIN SLACK DM",
+    ] {
+        assert!(!message.contains(body), "notice leaked {body:?}: {message}");
+    }
+    assert!(!message.trim().is_empty());
+
+    // Positive witness: both tiers receive it, after the notice. The local
+    // stream holds no second notice; the peer stream holds none at all.
+    rig.witness();
+    assert_eq!(
+        notices_until_witness(&mut local).await,
+        Vec::new(),
+        "local duplicate"
+    );
+    assert_eq!(notices_until_witness(&mut peer).await, Vec::new(), "peer");
+    rig.finish().await;
+}
+
+/// The attached operator's own approved foreground turn is not background work:
+/// no completion notice for it, for either tier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attached_foreground_turn_gets_no_background_completion_notice() {
+    let rig = SlackRig::start(&[ALICE]).await;
+    let mut local = rig.attach(73, ConnectionTier::TrustedLocal).await;
+    let mut peer = rig.attach(74, ConnectionTier::Peer).await;
+    write_frame(
+        &mut local,
+        &ClientFrame::UserMessage {
+            text: "foreground question".into(),
+            images: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    // The turn is over when its terminal (non-tool-use) event arrives.
+    loop {
+        if let DaemonFrame::Event(raw) = frame(&mut local).await {
+            if let RawEventKind::Provider(StreamChunk::TurnComplete { stop_reason }) = raw.kind {
+                if stop_reason != StopReason::ToolUse {
+                    break;
+                }
+            }
+        }
+    }
+    assert_eq!(rig.provider.calls.load(Ordering::SeqCst), 2);
+    assert!(
+        rig.fake.posts().is_empty(),
+        "no channel reply for a local turn"
+    );
+    rig.witness();
+    assert_eq!(
+        notices_until_witness(&mut local).await,
+        Vec::new(),
+        "local foreground"
+    );
+    assert_eq!(notices_until_witness(&mut peer).await, Vec::new(), "peer");
     rig.finish().await;
 }

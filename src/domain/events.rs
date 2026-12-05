@@ -5,6 +5,14 @@ use crate::domain::models::{
 };
 use crate::domain::services::cross_search::CrossSearchResult;
 
+/// Exact identity of one local plan-task dispatch: the plan and the unique
+/// dispatch nonce issued by `PlanRuntime`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanDispatch {
+    pub plan_id: String,
+    pub dispatch_id: u64,
+}
+
 /// Domain-level application events flowing through the event loop.
 /// crossterm types MUST NOT appear here — the adapter converts them to DomainInputEvent.
 #[allow(dead_code)]
@@ -26,6 +34,13 @@ pub enum AppEvent {
         conversation_id: ConversationId,
         producer_id: u64,
         chunk: StreamChunk,
+    },
+    /// Internal local-TUI ingress: the producer's own provider-open failure (an Error notice
+    /// from its channel). Generation-fenced like `LocalProviderChunk`; never serialized.
+    LocalProviderOpenFailure {
+        conversation_id: ConversationId,
+        producer_id: u64,
+        message: String,
     },
     /// Host-attributed inbound turn chunks; never operator commit-buffer input.
     PeerProviderChunk {
@@ -164,6 +179,17 @@ pub enum AppEvent {
         conversation_id: ConversationId,
         text: String,
         synthetic: bool,
+        /// Set only for a plan task's local turn: the exact dispatch that may
+        /// start it. `None` for every other submit.
+        plan_dispatch: Option<PlanDispatch>,
+    },
+    /// Internal local-TUI follow-up of a direct operator `@Agents/<name> <text>`
+    /// input. Created only by the event loop's vetted operator branches; never
+    /// serialized or carried over daemon/ACP. Consumed like `AgentThenSubmit`
+    /// with `synthetic: false`, but its variant alone grants local recording.
+    LocalAgentThenSubmit {
+        conversation_id: ConversationId,
+        text: String,
     },
 
     /// The Act 1 distribution board finished assembling (Story 19.16b). A

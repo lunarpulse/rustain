@@ -128,6 +128,173 @@ fn parse_ask_duration(value: &str) -> Result<Duration, &'static str> {
     }
     Ok(duration)
 }
+/// Long name of the per-invocation local-trace consent flag. It is read from
+/// the parse matches, never stored in `Cli`, config, env or a profile.
+pub const RECORD_LOCAL_TRACES: &str = "record-local-traces";
+
+/// Fixed usage for any `export` argument error; never echoes arguments.
+pub const EXPORT_USAGE: &str = "usage: rustain export --session-id ID (--file PATH | --otlp-endpoint HTTPS_ORIGIN)\nrun `rustain export --help` for details";
+
+/// Fixed usage for any `--record-local-traces` misuse; never echoes arguments.
+pub const RECORD_USAGE: &str = "usage: rustain --record-local-traces [ask QUERY | acp | daemon start [--foreground]]\nthe flag goes before the subcommand and is not valid with `ask --dry-run`, `daemon attach`, `export` or other commands\nrun `rustain --help` for details";
+
+/// The CLI grammar: the derived `Cli` plus the consent flag, which is added
+/// here (a root-only, non-global flag) so it exists only before the subcommand.
+pub fn cli_command() -> clap::Command {
+    use clap::CommandFactory;
+    Cli::command().arg(
+        clap::Arg::new(RECORD_LOCAL_TRACES)
+            .long(RECORD_LOCAL_TRACES)
+            .action(clap::ArgAction::SetTrue)
+            .help(
+                "Record local provider-operation spans for this run only (timing, outcome and random IDs; no prompt, model or content)",
+            )
+            .long_help(
+                "Record local provider-operation spans for this run only: timing, outcome and random IDs; never prompt, model or content. \
+                 Written to <data-dir>/traces/<session-id>.jsonl (private, capped at 1 MiB and 2048 rows per session, 64 sessions) \
+                 until you delete them; export with `rustain export`. Lifetime: this process only; a restart without the flag records nothing, \
+                 and nothing is persisted or read from config, profile or environment. Valid before `ask QUERY` (not `--dry-run`), `acp`, \
+                 `daemon start` and the plain TUI; refused elsewhere.",
+            ),
+    )
+}
+
+/// A parsed command line plus this invocation's consent.
+pub struct ParsedCli {
+    pub cli: Cli,
+    pub record_local_traces: bool,
+}
+
+/// Why parsing did not yield a command line.
+pub enum CliParseFailure {
+    /// Ordinary clap outcome (help, version, other errors): the caller calls `exit()`.
+    Clap(clap::Error),
+    /// A protected `export`/`--record-local-traces` error: print this fixed text
+    /// to stderr and exit 2. It never contains any argument.
+    Usage(&'static str),
+}
+
+/// Parse `args` (including `argv[0]`) without printing or exiting.
+pub fn parse_cli_from<I, T>(
+    args: I,
+    long_version: &'static str,
+) -> Result<ParsedCli, CliParseFailure>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString>,
+{
+    use clap::FromArgMatches;
+    let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    let cmd = cli_command().long_version(long_version);
+    let matches = cmd
+        .clone()
+        .try_get_matches_from(&args)
+        .map_err(|e| protect(&cmd, &args, e))?;
+    let cli = Cli::from_arg_matches(&matches).map_err(|e| protect(&cmd, &args, e))?;
+    let record_local_traces = matches.get_flag(RECORD_LOCAL_TRACES);
+    if record_local_traces && !record_eligible(&cli) {
+        return Err(CliParseFailure::Usage(RECORD_USAGE));
+    }
+    if cli.serve_a2a.is_some() && matches!(cli.command, Some(Command::Export { .. })) {
+        // Export never serves; refuse with the fixed usage, echoing nothing.
+        return Err(CliParseFailure::Usage(EXPORT_USAGE));
+    }
+    Ok(ParsedCli {
+        cli,
+        record_local_traces,
+    })
+}
+
+/// Commands that may carry consent: the plain TUI, `ask` (not `--dry-run`),
+/// `acp`, and `daemon start` plus its internal child. Standalone `--serve-a2a`
+/// has no turn path, so it is refused too.
+fn record_eligible(cli: &Cli) -> bool {
+    match &cli.command {
+        None => cli.serve_a2a.is_none(),
+        Some(Command::Ask { dry_run, .. }) => !dry_run,
+        Some(Command::Acp { .. }) => true,
+        Some(Command::Daemon {
+            action: DaemonAction::Start { .. } | DaemonAction::Run,
+        }) => true,
+        Some(_) => false,
+    }
+}
+
+fn protect(
+    cmd: &clap::Command,
+    args: &[std::ffi::OsString],
+    error: clap::Error,
+) -> CliParseFailure {
+    if !error.use_stderr() {
+        return CliParseFailure::Clap(error);
+    }
+    if invokes_export(cmd, args) {
+        CliParseFailure::Usage(EXPORT_USAGE)
+    } else if mentions_record_flag(args) {
+        CliParseFailure::Usage(RECORD_USAGE)
+    } else {
+        CliParseFailure::Clap(error)
+    }
+}
+
+fn mentions_record_flag(args: &[std::ffi::OsString]) -> bool {
+    let needle = format!("--{RECORD_LOCAL_TRACES}");
+    args.iter()
+        .skip(1)
+        .take_while(|arg| arg.as_encoded_bytes() != b"--")
+        .any(|arg| arg.as_encoded_bytes().starts_with(needle.as_bytes()))
+}
+
+/// Whether the first subcommand token (after root options and their values) is `export`.
+fn invokes_export(cmd: &clap::Command, args: &[std::ffi::OsString]) -> bool {
+    let mut built = cmd.clone();
+    built.build();
+    let takes_next = |arg: Option<&clap::Arg>| {
+        arg.is_some_and(|arg| {
+            !arg.is_require_equals_set()
+                && arg.get_num_args().is_some_and(|range| range.takes_values())
+        })
+    };
+    let mut tokens = args.iter().skip(1);
+    while let Some(token) = tokens.next() {
+        let bytes = token.as_encoded_bytes();
+        if bytes == b"--" {
+            return false;
+        }
+        if let Some(long) = bytes.strip_prefix(b"--") {
+            if long.contains(&b'=') {
+                continue;
+            }
+            let arg = built
+                .get_arguments()
+                .find(|arg| arg.get_long().is_some_and(|name| name.as_bytes() == long));
+            if takes_next(arg) {
+                tokens.next();
+            }
+        } else if bytes.len() == 2 && bytes[0] == b'-' {
+            let arg = built.get_arguments().find(|arg| {
+                arg.get_short()
+                    .is_some_and(|short| short as u32 == bytes[1] as u32)
+            });
+            if takes_next(arg) {
+                tokens.next();
+            }
+        } else if !bytes.starts_with(b"-") {
+            if bytes == b"export" {
+                return true;
+            }
+            // A known subcommand other than `export` ends the scan; any other
+            // bare token is the value of an unknown root option, so keep going.
+            let is_subcommand = token
+                .to_str()
+                .is_some_and(|name| built.find_subcommand(name).is_some());
+            if is_subcommand {
+                return false;
+            }
+        }
+    }
+    false
+}
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
@@ -228,6 +395,28 @@ pub enum Command {
         dry_run: bool,
         #[command(flatten)]
         limits: AskLimits,
+    },
+    /// Export one session's recorded usage and local provider spans, on request.
+    /// Writes a new private file or posts to your own HTTPS OTLP collector.
+    /// Reads only that session's usage ledger and trace file; sends no content.
+    ///
+    /// Exit codes: 0 for success (counts only), 1 for a runtime failure, 2 for invalid arguments.
+    #[command(group(
+        clap::ArgGroup::new("destination")
+            .required(true)
+            .multiple(false)
+            .args(["file", "otlp_endpoint"])
+    ))]
+    Export {
+        /// The one session to export (the id `ask` reports)
+        #[arg(long, value_name = "ID")]
+        session_id: String,
+        /// New private file to write; must not exist
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+        /// HTTPS origin of an OTLP/HTTP collector (host and optional port only)
+        #[arg(long, value_name = "HTTPS_ORIGIN")]
+        otlp_endpoint: Option<String>,
     },
     /// Check for updates or update rustain to the latest version.
     /// Verifies cryptographic signatures and checksums before replacing the binary.

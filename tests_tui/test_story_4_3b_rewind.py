@@ -1,197 +1,186 @@
-"""Story 4-3b: Rewind with File Snapshot & Rollback.
+"""Exercise checkpoint rewind against real tool writes and an external edit."""
 
-AC1: Rewind trigger (R key) opens confirmation card
-AC2: Checkpoint creation before tool execution
-AC3: Rewind execution — truncate messages & revert files
-AC4: Fork-instead path (f key in rewind overlay)
-AC5: Conflict handling — externally modified files
-"""
+import base64
+import hashlib
+import json
+from pathlib import Path
 
-import pytest
-
+import harness
+from decision_frame_helpers import rows, wait_frame
+from fixtures.scene_provider import SceneStub
 from harness import RustainTUI
+from keys import ESC, Chat
 
 
-# ── AC1: Rewind Trigger ─────────────────────────────────────────────────────
+# ── Hermetic scene proof: durable first-user rewind ─────────────────────────
 
-@pytest.mark.requires_api
-class TestRewindTrigger:
-    """AC1: R key in Chat focus opens the rewind confirmation card."""
-
-    def test_rewind_cancel_does_not_revert(self, tui: RustainTUI):
-        """Pressing R then n cancels the rewind — no side effects."""
-        tui.send_message("Write 'cancel test' to rewind_cancel.txt")
-        # Tools are auto-allowed via .claude/settings.json in temp workspace.
-        tui.wait_for_idle()
-        assert tui.file_exists("rewind_cancel.txt")
-
-        tui.chat_mode()
-        tui.jump_top()
-        tui.rewind_cancel()
-
-        # File must still exist — rewind was cancelled.
-        assert tui.file_exists("rewind_cancel.txt")
-        tui.remove_file("rewind_cancel.txt")
+def _tool_write(name, content):
+    return {"type": "tool_use", "name": "Write", "input": {"file_path": name, "content": content}}
 
 
-# ── AC2 + AC3: Checkpoint & Revert ──────────────────────────────────────────
-
-@pytest.mark.requires_api
-class TestRewindRevert:
-    """AC2 + AC3: Checkpoint is created before tool execution; rewind reverts files."""
-
-    def test_rewind_deletes_tool_created_file(self, tui_write_only: RustainTUI):
-        """Tool creates a new file. Rewind deletes it (file didn't exist before)."""
-        tui_write_only.send_message("Write the text 'hello rewind' to rewind_created.txt")
-        # Tools are auto-allowed via .claude/settings.json in temp workspace.
-        tui_write_only.wait_for_idle()
-        assert tui_write_only.file_exists("rewind_created.txt")
-
-        tui_write_only.chat_mode()
-        tui_write_only.jump_top()
-        tui_write_only.rewind()
-
-        assert not tui_write_only.file_exists("rewind_created.txt"), (
-            "Tool-created file must be deleted after rewind"
-        )
-
-        # Verify logs show checkpoint + snapshot + revert
-        tui_write_only.assert_log_contains(r"Created checkpoint \d+")
-        tui_write_only.assert_log_contains(r"Snapshotted file.*rewind_created\.txt")
-        tui_write_only.assert_log_contains(r"revert_file_snapshots.*found \d+ candidates")
-
-    def test_rewind_restores_modified_file(self, tui_write_only: RustainTUI):
-        """Tool modifies an existing file. Rewind restores original content."""
-        original = "original content before tool\n"
-        tui_write_only.write_file("rewind_modify.txt", original)
-
-        tui_write_only.send_message(
-            "Replace the contents of rewind_modify.txt with 'MODIFIED BY TOOL'"
-        )
-        # Tools are auto-allowed via .claude/settings.json in temp workspace.
-        tui_write_only.wait_for_idle()
-
-        modified = tui_write_only.file_content("rewind_modify.txt")
-        assert modified != original, "Tool must have modified the file"
-
-        tui_write_only.chat_mode()
-        tui_write_only.jump_top()
-        tui_write_only.rewind()
-
-        restored = tui_write_only.file_content("rewind_modify.txt")
-        assert restored == original, (
-            f"File must be restored to original.\n"
-            f"  Expected: {original!r}\n"
-            f"  Got:      {restored!r}"
-        )
+def _persisted_messages(workspace):
+    """The durable transcript: the directory-layout conversation, else the flat one."""
+    found = list(workspace.rglob("conversation.json")) or list(workspace.rglob("*.meta.json"))
+    assert len(found) == 1, found
+    return json.loads(found[0].read_text(encoding="utf-8"))["messages"]
 
 
-# ── AC4: Fork-Instead Path ──────────────────────────────────────────────────
-
-@pytest.mark.requires_api
-class TestRewindForkInstead:
-    """AC4: Pressing f in the rewind overlay forks instead of rewinding."""
-
-    def test_fork_instead_preserves_file(self, tui: RustainTUI):
-        """Fork-instead does NOT revert files — they stay as-is."""
-        tui.send_message("Write 'fork test' to rewind_fork.txt")
-        # Tools are auto-allowed via .claude/settings.json in temp workspace.
-        tui.wait_for_idle()
-        screen = tui.get_screen_text()
-        if "Stream disconnected" in screen or "interrupted" in screen:
-            pytest.skip("API stream disconnected — Write tool not exercised")
-        assert tui.file_exists("rewind_fork.txt")
-
-        tui.chat_mode()
-        tui.jump_top()
-        tui.rewind_fork_instead()
-
-        # File must still exist — fork doesn't revert.
-        assert tui.file_exists("rewind_fork.txt")
-        tui.remove_file("rewind_fork.txt")
+def _checkpoint_dirs(workspace):
+    return [path.parent for path in workspace.rglob("checkpoints.json")]
 
 
-# ── AC5: Conflict Handling ───────────────────────────────────────────────────
+def test_scene_rewind_restores_and_conflict_preserves_external_bytes(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    home.mkdir()
+    workspace.mkdir()
+    monkeypatch.setattr(harness, "TERM_ROWS", 24)
+    monkeypatch.setattr(harness, "TERM_COLS", 80)
+    # Do not copy a checkout .env or forward ambient provider configuration.
+    monkeypatch.setattr(harness, "ENV_FILE", tmp_path / "no-dotenv")
+    monkeypatch.setattr(harness, "_load_env", lambda: {"TERM": "xterm-256color"})
 
-@pytest.mark.requires_api
-class TestRewindConflict:
-    """AC5: Externally modified files are detected as conflicts."""
+    changed, created, conflict = workspace / "a.txt", workspace / "b.txt", workspace / "c.txt"
+    original_a, original_c = b"original A\n", b"original C\n"
+    tool_a, tool_b, tool_c = b"tool A\n", b"tool B\n", b"tool C\n"
+    external_c = b"external edit\n"
+    changed.write_bytes(original_a)
+    conflict.write_bytes(original_c)
+    assert not created.exists()
 
-    def test_externally_modified_file_not_overwritten(self, tui_write_only: RustainTUI):
-        """If user edits a tool-written file before rewind, it becomes a conflict."""
-        tui_write_only.write_file("conflict_test.txt", "original\n")
+    first_text, second_text, final_text = "scene ping", "write the scene files", "scene writes complete"
+    persona = "scene-rewind"
+    scene = tmp_path / "rewind-scene.json"
+    scene.write_text(json.dumps({
+        "scene": "rewind-restore-conflict",
+        "personas": {persona: {"turns": [
+            {"expect": first_text, "stop_reason": "end_turn",
+             "content": [{"type": "text", "text": "scene pong"}],
+             "usage": {"input_tokens": 5, "output_tokens": 3}},
+            {"expect": second_text, "stop_reason": "tool_use",
+             "content": [_tool_write("a.txt", tool_a.decode()), _tool_write("b.txt", tool_b.decode()),
+                         _tool_write("c.txt", tool_c.decode())],
+             "usage": {"input_tokens": 9, "output_tokens": 30}},
+            {"expect": "Successfully wrote", "stop_reason": "end_turn",
+             "content": [{"type": "text", "text": final_text}],
+             "usage": {"input_tokens": 20, "output_tokens": 4}},
+        ]}},
+    }), encoding="utf-8")
 
-        tui_write_only.send_message(
-            "Replace the contents of conflict_test.txt with 'TOOL WROTE THIS'"
-        )
-        # Tools are auto-allowed via .claude/settings.json in temp workspace.
-        tui_write_only.wait_for_idle()
-        screen = tui_write_only.get_screen_text()
-        if "Stream disconnected" in screen or "interrupted" in screen:
-            pytest.skip(
-                "API stream disconnected — Write tool not exercised, snapshots not created"
+    with SceneStub(scene, tmp_path / "requests.jsonl") as stub:
+        with RustainTUI(
+            build=False, workspace=workspace, allowed_tools=["Write"],
+            env_overrides=stub.env(persona, home),
+        ) as tui:
+            assert tui._child.getwinsize() == (24, 80)
+
+            # A tool-free first turn is the known first user target and creates no checkpoint.
+            tui.send_message(first_text)
+            tui.wait_until(
+                lambda screen: "scene pong" in screen and "Ready" in harness.status_row(screen),
+                "the scripted first reply and ready status", timeout=30,
+            )
+            assert not _checkpoint_dirs(workspace)
+            assert (changed.read_bytes(), conflict.read_bytes(), created.exists()) == (original_a, original_c, False)
+
+            # One tool-executing turn: three distinct real Write calls.
+            tui.send_message(second_text)
+            tui.wait_until(
+                lambda screen: final_text in screen and "Ready" in harness.status_row(screen),
+                "the scripted final reply after the three Write results", timeout=30,
+            )
+            tui.wait_until(
+                lambda screen: final_text in _persisted_messages(workspace)[-1]["content"],
+                "the final reply persisted", timeout=30,
+            )
+            assert changed.read_bytes() == tool_a
+            assert created.read_bytes() == tool_b
+            assert conflict.read_bytes() == tool_c
+
+            before = _persisted_messages(workspace)
+            assert [(m["role"], m["content"]) for m in before[:3]] == [
+                ("user", first_text), ("assistant", "scene pong"), ("user", second_text),
+            ], before
+            assert len(before) > 3
+
+            # Real checkpoint and one real snapshot per Write, bound to that checkpoint.
+            (session,) = _checkpoint_dirs(workspace)
+            entries = json.loads((session / "checkpoints.json").read_text(encoding="utf-8"))["entries"]
+            assert len(entries) == 1 and entries[0]["message_index"] == 2, entries
+            checkpoint = entries[0]["id"]
+            snapshots = sorted(
+                path for path in (session / "snapshots").iterdir() if not path.name.endswith(".tmp")
+            )
+            assert len(snapshots) == 3 and all(p.name.startswith(f"{checkpoint}_") for p in snapshots), snapshots
+            envelopes = {}
+            for path in snapshots:
+                envelope = json.loads(path.read_text(encoding="utf-8"))
+                envelopes[Path(envelope["path"]).name] = envelope
+            assert sorted(envelopes) == ["a.txt", "b.txt", "c.txt"]
+            for name, existed, original, written in (
+                ("a.txt", True, original_a, tool_a),
+                ("b.txt", False, b"", tool_b),
+                ("c.txt", True, original_c, tool_c),
+            ):
+                envelope = envelopes[name]
+                assert envelope["checkpoint_id"] == checkpoint and envelope["file_existed"] is existed, envelope
+                assert base64.b64decode(envelope["original_content_b64"]) == original, envelope
+                assert envelope["expected_current_hash"] == "sha256:" + hashlib.sha256(written).hexdigest(), envelope
+
+            # The operator edits one tool-written file outside the product.
+            conflict.write_bytes(external_c)
+
+            # Real Chat focus, real go-top and the rewind card at the first user message.
+            tui.send(ESC)
+            tui.wait_until(lambda screen: tui._screen.cursor.hidden, "Chat focus (cursor hidden)", timeout=10)
+            tui.send(Chat.JUMP_TOP)
+            tui.wait_until(
+                lambda screen: tui._screen.cursor.hidden
+                and any(first_text in line for line in screen.split("\n")[:3]),
+                "the first user row at the top of Chat focus", timeout=10,
+            )
+            tui.send("R")
+            card = rows(wait_frame(tui, "Decision: Rewind", ("[y] Rewind", "[f] Fork instead", "[n] Cancel")))
+            assert "Rewind conversation to this message?" in card, card
+            assert f"{len(before) - 1} messages after message 1" in card, card
+            assert {"• a.txt", "• b.txt", "⚠ c.txt (modified externally)"} <= set(card), card
+            # Opening the card changed nothing.
+            assert (changed.read_bytes(), created.read_bytes(), conflict.read_bytes()) == (tool_a, tool_b, external_c)
+            assert _persisted_messages(workspace) == before
+
+            tui.send("y")
+            tui.wait_until(
+                lambda screen: len(_persisted_messages(workspace)) == 1,
+                "the durable transcript truncated to the first user message", timeout=30,
+            )
+            tui.wait_until(
+                lambda screen: tui.log_contains(r"rewind: reverted=3, restored=2, conflicts=1, target_msg_idx=0"),
+                "the rewind outcome log", timeout=30,
+            )
+            tui.wait_until(
+                lambda screen: "scene ping" in screen and "scene pong" not in screen
+                and "Ready" in harness.status_row(screen),
+                "the truncated transcript on screen", timeout=30,
             )
 
-        # Externally modify the file AFTER the tool wrote it
-        tui_write_only.write_file("conflict_test.txt", "USER EDITED EXTERNALLY")
+            assert changed.read_bytes() == original_a
+            assert not created.exists()
+            assert conflict.read_bytes() == external_c
+            assert _persisted_messages(workspace) == before[:1]
+            assert json.loads((session / "checkpoints.json").read_text(encoding="utf-8"))["entries"] == []
+            tui.assert_log_contains(r"rewind: file=\S*a\.txt → Restored")
+            tui.assert_log_contains(r"rewind: file=\S*b\.txt → Restored")
+            tui.assert_log_contains(r"rewind: file=\S*c\.txt → Conflict")
 
-        tui_write_only.chat_mode()
-        tui_write_only.jump_top()
-        tui_write_only.rewind()
-
-        # File must keep the user's external edit (conflict = skip overwrite)
-        content = tui_write_only.file_content("conflict_test.txt")
-        assert content == "USER EDITED EXTERNALLY", (
-            f"Conflict file must keep user's edit, got: {content!r}"
-        )
-        tui_write_only.assert_log_contains(r"Conflict")
-
-
-# ── Multi-checkpoint: no false conflict ──────────────────────────────────────
-
-@pytest.mark.requires_api
-class TestMultiCheckpointRewind:
-    """Regression: file modified by tools across multiple turns must NOT
-    show as 'modified externally' on rewind."""
-
-    def test_multi_turn_modify_then_rewind(self, tui_write_only: RustainTUI):
-        """Tool modifies a file twice in separate turns. Rewind restores original."""
-        original = "version A (original)\n"
-        tui_write_only.write_file("multi_turn.txt", original)
-
-        # First tool modification
-        tui_write_only.send_message(
-            "Replace the contents of multi_turn.txt with 'version B (turn 1)'"
-        )
-        tui_write_only.wait_for_idle()
-
-        # Second tool modification (new turn, new checkpoint)
-        tui_write_only.send_message(
-            "Replace the contents of multi_turn.txt with 'version C (turn 2)'"
-        )
-        tui_write_only.wait_for_idle()
-
-        # File should now be at version C
-        content = tui_write_only.file_content("multi_turn.txt")
-        assert "C" in content or "turn 2" in content or content != original, (
-            f"Tool must have modified file twice, got: {content!r}"
-        )
-
-        # Rewind to before both modifications
-        tui_write_only.chat_mode()
-        tui_write_only.jump_top()
-        tui_write_only.rewind()
-
-        # Key assertion: file must be RESTORED (not skipped as "conflict").
-        # The exact content depends on which checkpoint the scroll position
-        # targeted — but it must NOT be the latest tool write (version C)
-        # and must NOT be flagged as a conflict.
-        restored = tui_write_only.file_content("multi_turn.txt")
-        assert restored != content, (
-            f"Rewind must change the file — got same content as before rewind: {restored!r}"
-        )
-        tui_write_only.assert_log_contains(r"Restored")
-        tui_write_only.assert_log_not_contains(
-            r"Conflict.*multi_turn\.txt",
-            msg="Multi-checkpoint file must NOT be flagged as conflict"
-        )
+        turns = [row for row in stub.rows() if "turn" in row]
+        assert [(row["turn"], row["last_user"], row["tool_results"], row["desync"]) for row in turns[:2]] == [
+            (1, first_text, 0, False), (2, second_text, 0, False),
+        ], turns
+        assert len(turns) == 3, turns
+        results = turns[2]
+        assert results["turn"] == 3 and results["tool_results"] == 3 and results["desync"] is False, results
+        for line in ("Successfully wrote 7 bytes to a.txt", "Successfully wrote 7 bytes to b.txt",
+                     "Successfully wrote 7 bytes to c.txt"):
+            assert line in results["last_user"], results
+        assert all(row["path"] == "/v1/messages" and row["persona"] == persona and row["stream"] is True
+                   for row in turns), turns

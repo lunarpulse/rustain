@@ -926,3 +926,211 @@ fn ac11_interaction_state_back_to_awaiting_on_reject() {
     decision_queue::withdraw_plan_card(&mut state, "plan-1");
     assert!(!decision_queue::plan_card_pending(&state, "plan-1"));
 }
+
+// ── Production routes: YOLO auto-approval and the 60x16 action surface ─────
+
+#[path = "conformance_21_6_decision_queue/support.rs"]
+mod support;
+
+/// The text of rendered plan-card rows, one `String` per row.
+fn card_rows(plan: &Plan, width: u16, pending: bool) -> Vec<String> {
+    use rustain::adapters::tui::widgets::plan_card::render_plan_card_lines;
+
+    let theme = rustain::adapters::tui::theme::Theme::dark();
+    render_plan_card_lines(plan, &theme, width, pending)
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect()
+}
+
+/// A two-task plan carrying the donor prompt's effort (`estimated_tool_calls=3`,
+/// `estimated_seconds=20`).
+fn plan_with_effort() -> Plan {
+    let mut plan = make_plan_with_tasks(2);
+    plan.estimated_effort = Some(EffortEstimate {
+        tool_calls: Some(3),
+        seconds: Some(20),
+    });
+    plan
+}
+
+#[test]
+fn plan_yolo_auto_approval_real_path() {
+    use std::sync::Mutex;
+
+    use rustain::adapters::tui::decision_queue;
+    use rustain::adapters::tui::handlers::plan_card::handle_plan_proposed;
+    use rustain::adapters::tui::state::TuiState;
+    use rustain::domain::events::AppEvent;
+    use rustain::domain::models::{NoticeLevel, SubTaskFailurePolicy};
+    use rustain::domain::ports::EventEmitter;
+    use rustain::domain::services::plan_runtime::PlanRuntime;
+
+    struct Recorder(Mutex<Vec<AppEvent>>);
+    impl EventEmitter for Recorder {
+        fn emit(&self, event: AppEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    let mut conversation = make_conv(vec![]);
+    let conversation_id = conversation.id.clone();
+    let mut state = TuiState::new(80, 24);
+
+    // The production proposal handler in YOLO mode: it returns the ordered notice and start.
+    let (notice, start) = handle_plan_proposed(
+        &mut conversation,
+        &mut state,
+        &conversation_id,
+        plan_with_effort(),
+        PermissionMode::Yolo,
+        None,
+    )
+    .expect("YOLO auto-approves instead of raising a card");
+    match notice {
+        AppEvent::SystemNotice {
+            conversation_id: notice_conversation,
+            level,
+            message,
+        } => {
+            assert_eq!(
+                notice_conversation.as_deref(),
+                Some(conversation_id.as_str())
+            );
+            assert!(matches!(level, NoticeLevel::Info));
+            assert_eq!(
+                message,
+                "Plan auto-approved (YOLO mode): Test Plan — 2 tasks"
+            );
+        }
+        _ => panic!("the first YOLO event is the auto-approval notice"),
+    }
+    match start {
+        AppEvent::PlanExecutionStarted {
+            conversation_id: start_conversation,
+            plan_id,
+        } => {
+            assert_eq!(start_conversation, conversation_id);
+            assert_eq!(plan_id, "plan-1");
+        }
+        _ => panic!("the second YOLO event starts the plan"),
+    }
+
+    // No pending decision, and the plan is Executing at the Stage row's host message.
+    assert!(state.decisions.is_empty(), "YOLO raises no decision");
+    assert!(!decision_queue::plan_card_pending(&state, "plan-1"));
+    let stored = &conversation.plans["plan-1"];
+    assert_eq!(stored.status, PlanStatus::Executing);
+    assert!(stored.resolved_at.is_some());
+    let host = stored.host_message_id.as_deref().expect("a host message");
+    assert!(
+        conversation
+            .messages
+            .iter()
+            .any(|message| message.id == host
+                && message.content_blocks.contains(&ContentBlockType::PlanCard)),
+        "the plan card host row exists"
+    );
+
+    // The started plan reaches the real runtime: task 1 runs and its prompt is submitted.
+    let recorder = Recorder(Mutex::new(Vec::new()));
+    PlanRuntime::new().start(
+        conversation_id.clone(),
+        "plan-1".to_owned(),
+        &mut conversation,
+        &recorder,
+        &[],
+        PermissionMode::Yolo,
+        SubTaskFailurePolicy::default(),
+    );
+    let events = recorder.0.lock().unwrap();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AppEvent::AgentThenSubmit { text, synthetic: true, .. } if text == "Now executing task 1: Task 1."
+        )),
+        "the first task turn is submitted"
+    );
+    drop(events);
+    assert_eq!(
+        conversation.plans["plan-1"].tasks[0].status,
+        PlanTaskStatus::Running
+    );
+
+    // The resolved Stage row paints the approval and the running first task, with no marker.
+    let text = card_rows(&conversation.plans["plan-1"], 80, false).join("\n");
+    assert!(text.contains("[approved"), "{text}");
+    assert!(text.contains("1. Task 1 ● (running"), "{text}");
+    assert!(!text.contains("[awaiting your decision"), "{text}");
+}
+
+#[test]
+fn plan_narrow_render_current_action_surface() {
+    use rustain::adapters::tui::handlers::plan_card::handle_plan_proposed;
+
+    let (mut state, _clock) = support::clocked(60, 16);
+    let mut conversation = make_conv(vec![]);
+    conversation.id = "c1".to_owned();
+    assert!(
+        handle_plan_proposed(
+            &mut conversation,
+            &mut state,
+            "c1",
+            plan_with_effort(),
+            PermissionMode::Normal,
+            None,
+        )
+        .is_none(),
+        "a normal-mode proposal waits for the card decision"
+    );
+
+    // The Stage row at 60 columns: the plain border, no old action rail, the pending marker.
+    let rows = card_rows(&conversation.plans["plan-1"], 60, true);
+    let stage = rows.join("\n");
+    assert!(
+        rows.first()
+            .is_some_and(|row| row.starts_with('┌') && row.ends_with('┐')),
+        "{stage}"
+    );
+    assert!(
+        rows.last()
+            .is_some_and(|row| row.starts_with('└') && row.ends_with('┘')),
+        "{stage}"
+    );
+    assert!(stage.contains("Plan: Test Plan"), "{stage}");
+    assert!(
+        stage.contains("1. Task 1") && stage.contains("2. Task 2"),
+        "{stage}"
+    );
+    assert!(stage.contains("[awaiting your decision"), "{stage}");
+    assert!(
+        !stage.contains("╔") && !stage.contains("║") && !stage.contains("╚"),
+        "{stage}"
+    );
+    assert!(
+        !stage.contains("[y]") && !stage.contains("[e]") && !stage.contains("[n]"),
+        "{stage}"
+    );
+
+    // The real decision frame at 60x16 carries the current action surface.
+    let buffer = support::paint(&mut state, &support::facts("c1"), 60, 16);
+    let screen = support::screen(&buffer);
+    let lines: Vec<String> = (buffer.area.top()..buffer.area.bottom())
+        .map(|y| support::row_text(&buffer, y))
+        .collect();
+    assert_eq!(lines.len(), 16, "{screen}");
+    assert!(lines[0].starts_with("┌ Decision: Plan card "), "{screen}");
+    let has_row = |text: &str| lines.iter().any(|line| line.contains(text));
+    assert!(has_row("Needs you › Plan card Test Plan"), "{screen}");
+    assert!(has_row("1. Task 1") && has_row("2. Task 2"), "{screen}");
+    assert!(has_row("Estimated: 3 tool calls, ~20s"), "{screen}");
+    assert!(
+        has_row("[y] Approve  [e] Edit  [n] Reject  [Esc] Later"),
+        "{screen}"
+    );
+}

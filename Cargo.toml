@@ -1,6 +1,6 @@
 [package]
 name = "rustain"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.91"
 description = "A fast, extensible, terminal-native AI coding agent"
@@ -423,9 +423,12 @@ rcgen = "0.14"
 procfs = "0.17"
 
 [features]
-default = ["anthropic", "openai", "ollama", "clipboard", "mcp", "meta-search", "models-dev", "sandbox", "web-fetch"]
+default = ["anthropic", "openai", "ollama", "clipboard", "mcp", "meta-search", "models-dev", "sandbox", "web-fetch", "otlp-http"]
 # Candidate read-only Visit UI; durable private event recognition is unconditional.
 session-visit = []
+# Story 23.8: `rustain export --otlp-endpoint` (OTLP/HTTP JSON). Reuses the shared
+# reqwest/rustls stack; without it `--file` export still works.
+otlp-http = ["dep:reqwest"]
 anthropic = ["dep:reqwest"]
 clipboard = ["dep:arboard", "dep:png"]
 # openai feature transitively enables anthropic because OpenAiAdapter reuses

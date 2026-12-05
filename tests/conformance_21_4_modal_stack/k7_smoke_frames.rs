@@ -717,6 +717,61 @@ fn bb1b_i_real_frames_for_smoke_predicates() {
     }
 }
 
+/// Real `'` → `handle_apply_open_bookmark_list` with exactly one bookmark (message 2; message 1
+/// is the distinct unbookmarked row): the bordered `Bookmarks (1)` frame names the zero-based
+/// durable index and the exact first-line preview of the bookmarked message only, and Esc
+/// closes the frame and restores the Stage and draft. The bookmark is stage data; the toggle
+/// is proven by the native PTY (`m`), not here.
+#[test]
+fn bookmark_list_open_frame_names_only_the_bookmarked_message_and_close_restores_stage() {
+    use rustain::adapters::tui::{app::InputAction, handlers::bookmark};
+    let (mut h, mut tabs) = super::stage_support::stage(80, 24);
+    h.finalize_turn();
+    tabs.active_tab_mut().session_meta.bookmarks = vec![2];
+    h.state.input_buffer = DRAFT.into();
+    h.state.cursor_position = DRAFT.chars().count();
+    let before_screen = bb1b_capture(&mut h, &tabs, "single-bookmark-before", false, DRAFT);
+    let before = super::stage_support::view(&tabs);
+    assert!(!presentation::is_open(&h.state, Surface::BookmarkList));
+
+    assert_eq!(
+        press(&mut h.state, Key::Char('\'')),
+        InputAction::OpenBookmarkList
+    );
+    bookmark::handle_apply_open_bookmark_list(&tabs, &mut h.state, &tabs.active_tab().conversation);
+    assert!(presentation::is_open(&h.state, Surface::BookmarkList));
+    assert_eq!(h.state.bookmark_list_selected, 0);
+    assert_eq!(h.state.bookmark_list_count, 1);
+    bb1b_capture(&mut h, &tabs, "single-bookmark-open", false, DRAFT);
+    assert_bookmark_frame(&h, &tabs, 1, 2, "stage-2-row-00");
+    let frame = modal_box_rows(&h, &tabs);
+    let entries: Vec<_> = frame[1..frame.len() - 1]
+        .iter()
+        .map(|row| inner(row))
+        .filter(|row| row.starts_with("▸ msg ") || row.starts_with("msg "))
+        .collect();
+    assert_eq!(entries, ["▸ msg 2: stage-2-row-00"], "{frame:#?}");
+
+    assert_eq!(
+        press(&mut h.state, Key::Esc),
+        InputAction::CloseBookmarkList
+    );
+    bookmark::close(&mut h.state);
+    assert!(!presentation::is_open(&h.state, Surface::BookmarkList));
+    assert_eq!(super::stage_support::view(&tabs), before);
+    let screen = bb1b_capture(&mut h, &tabs, "single-bookmark-closed", false, DRAFT);
+    assert!(
+        !screen.contains("Bookmarks (1)") && !screen.contains("▸ msg 2"),
+        "the framed list is gone: {screen}"
+    );
+    let status = status_row(&h, &tabs);
+    assert_eq!(
+        &screen_rows(&screen)[..status],
+        &screen_rows(&before_screen)[..status],
+        "the Stage above the status row is restored: {screen}"
+    );
+}
+
 fn bb1b_ii_capture(h: &mut TestHarness, tabs: &mut TabManager, stage: &str, full: bool) {
     crate::conformance_tui_orchestration::render_runtime(h, tabs);
     let buffer = h.terminal.backend().buffer();

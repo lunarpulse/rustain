@@ -183,13 +183,23 @@ fn test_e2e_fork_overlay_blocks_chat_chars() {
 
 #[tokio::test]
 async fn test_e2e_fork_confirm_creates_new_tab() {
-    // Given: a filesystem storage with a 5-message conversation
+    // Given: a filesystem storage with a 5-message conversation open in a tab
     let tmp = TempDir::new().unwrap();
-    let storage = FileSystemStorage::new(tmp.path().join("sessions"));
+    let sessions = tmp.path().join("sessions");
+    let storage = FileSystemStorage::new(sessions.clone());
     let conv = make_conversation_5_messages();
     let source_id = conv.id.clone();
     storage.save_conversation(&conv).await.unwrap();
+    let source_path = sessions.join(format!("{source_id}.meta.json"));
+    let source_bytes = std::fs::read(&source_path).unwrap();
+    // A fresh manager already holds one active tab (the production start state): the
+    // source conversation is loaded into it rather than added beside it.
+    let mut tabs = TabManager::default();
+    assert_eq!(tabs.tab_count(), 1);
+    tabs.active_tab_mut().conversation = conv.clone();
+    let source_tab = tabs.active_tab_id();
 
+    // The chosen message is the genuine middle one (index 2 of 0..=4).
     let (mut state, clock) = support::clocked(80, 24);
     decision_queue::raise_fork(
         &mut state,
@@ -214,6 +224,7 @@ async fn test_e2e_fork_confirm_creates_new_tab() {
         panic!("confirmed fork payload");
     };
     assert_eq!(payload.conversation_id, source_id);
+    assert_eq!(payload.message_index, 2);
     let new_id = rustain::adapters::tui::handlers::transcript_target::handle_fork_confirm(
         &storage,
         &mut None,
@@ -224,26 +235,60 @@ async fn test_e2e_fork_confirm_creates_new_tab() {
     .await
     .unwrap();
 
-    // Then: a new conversation was created
+    // Then: a new conversation id exists, and exactly the source and it are stored
     assert_ne!(new_id, source_id, "Forked conversation must have a new ID");
+    let mut stored: Vec<String> = storage
+        .list_conversations()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|summary| summary.id)
+        .collect();
+    stored.sort();
+    let mut expected_ids = vec![source_id.clone(), new_id.clone()];
+    expected_ids.sort();
+    assert_eq!(stored, expected_ids);
 
-    // And: the new conversation has messages 0..=2 (3 messages)
+    // And: the reloaded fork is exactly the persisted prefix 0..=2 (no later message)
     let forked = storage
         .load_conversation(&new_id)
         .await
         .unwrap()
         .expect("should load forked");
+    assert_eq!(forked.id, new_id);
     assert_eq!(
-        forked.messages.len(),
-        3,
-        "Forked conversation should have 3 messages (indices 0, 1, 2)"
+        serde_json::to_value(&forked.messages[..]).unwrap(),
+        serde_json::to_value(&conv.messages[..=2]).unwrap()
     );
-    let mut tabs = TabManager::default();
-    let before = tabs.tab_count();
+    let provenance = forked.fork_source.as_ref().expect("fork provenance");
+    assert_eq!(provenance.conversation_id, source_id);
+    assert_eq!(provenance.message_index, 2);
+    assert_eq!(provenance.checkpoint_id, CheckpointId(2));
+
+    // And: the source snapshot is unchanged
+    assert_eq!(
+        std::fs::read(&source_path).unwrap(),
+        source_bytes,
+        "fork must not rewrite the source"
+    );
+
+    // And: the new tab is added and active; the source tab is retained, once
+    assert_eq!(tabs.tab_count(), 1);
     let tab = tabs.create_tab_with_conversation(forked);
-    assert_eq!(tabs.tab_count(), before + 1);
+    assert_eq!(tabs.tab_count(), 2);
     assert_eq!(tabs.active_tab_id(), tab);
+    assert_ne!(tab, source_tab);
     assert_eq!(tabs.active_tab().conversation.id, new_id);
+    let retained = tabs.find_by_conversation(&source_id).expect("source tab");
+    assert_eq!(retained.id, source_tab);
+    assert_eq!(retained.conversation.messages.len(), 5);
+    assert_eq!(
+        tabs.tabs()
+            .iter()
+            .filter(|t| t.conversation.id == source_id)
+            .count(),
+        1
+    );
 }
 
 /// 6D-L1-01: a reused index with different content cannot create storage or a tab.
@@ -306,22 +351,32 @@ async fn fork_refuses_changed_target_before_storage() {
     );
 }
 
-#[tokio::test]
-async fn test_e2e_fork_cancel_preserves_conversation_and_tabs() {
-    let tmp = TempDir::new().unwrap();
-    let storage = FileSystemStorage::new(tmp.path().join("sessions"));
+/// Decision half of cancel: real `f` then real `n`. Storage and tab non-mutation is
+/// observed by the native real-event-loop witness, not here.
+#[test]
+fn test_e2e_fork_cancel_key_resolves_exact_decision() {
     let conv = make_conversation_5_messages();
-    storage.save_conversation(&conv).await.unwrap();
-    let mut tabs = TabManager::default();
-    tabs.create_tab_with_conversation(conv.clone());
-    let before = tabs.tab_count();
+
+    // Real `f` key in Chat focus yields the fork request the event loop turns into a
+    // decision (same guard state as `test_e2e_fork_f_key_opens_confirmation`).
     let (mut state, clock) = support::clocked(80, 24);
+    state.focus = FocusState::Chat;
+    state.message_boundaries = vec![0, 5, 10, 15, 20];
+    state.total_content_height = 30;
+    assert_eq!(
+        handle_input(
+            &mut state,
+            &rustain::domain::events::DomainInputEvent::KeyPress('f')
+        ),
+        InputAction::ForkAtMessage
+    );
+    let target = &conv.messages[2];
     decision_queue::raise_fork(
         &mut state,
         &conv.id,
         2,
-        &conv.messages[2].content,
-        decision_queue::message_target_fingerprint(&conv.messages[2]),
+        &target.content,
+        decision_queue::message_target_fingerprint(target),
     );
     let facts = rustain::adapters::tui::notification_log::LogFacts {
         active_messages: conv.messages.len(),
@@ -329,23 +384,24 @@ async fn test_e2e_fork_cancel_preserves_conversation_and_tabs() {
     };
     support::paint(&mut state, &facts, 80, 24);
     support::ready(&mut state, &clock);
+    assert!(decision_queue::fork_pending(&state, &conv.id));
     assert_eq!(
         support::route(&mut state, &support::key('n'), &facts)
             .unwrap()
             .into_action(),
         InputAction::ForkCancel
     );
-    assert!(matches!(
-        state.decisions.take_resolved(),
-        Some(DecisionSubject::Fork(_))
-    ));
-    assert_eq!(tabs.tab_count(), before);
-    let saved = storage.load_conversation(&conv.id).await.unwrap().unwrap();
-    assert_eq!(saved.messages.len(), conv.messages.len());
-    for (actual, original) in saved.messages.iter().zip(&conv.messages) {
-        assert_eq!(actual.id, original.id);
-        assert_eq!(actual.content, original.content);
-    }
+    let Some(DecisionSubject::Fork(payload)) = state.decisions.take_resolved() else {
+        panic!("cancelled fork payload");
+    };
+    assert_eq!(payload.conversation_id, conv.id);
+    assert_eq!(payload.message_index, 2);
+    assert_eq!(
+        payload.target_hash,
+        decision_queue::message_target_fingerprint(target)
+    );
+    assert!(!decision_queue::fork_pending(&state, &conv.id));
+    assert!(state.decisions.take_resolved().is_none());
 }
 
 #[tokio::test]

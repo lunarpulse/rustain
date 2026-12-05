@@ -117,18 +117,15 @@ def test_k3_parametrized_and_class_ids_follow_their_function_key(tmp_path):
     }
 
 
-def test_k4_an_api_item_takes_the_api_lane_and_no_entry_may_name_it(tmp_path):
+def test_k4_rejects_requires_api_even_with_a_valid_lane(tmp_path):
     rows = [_row("m.py", "test_api", "requires_api"), _row("m.py", "test_plain")]
-    lanes, bad = _judge(tmp_path, rows, modules={"m.py": "core"}, full={"m.py"})
-    assert _empty(bad)
-    assert lanes == {"m.py::test_api": "api", "m.py::test_plain": "core"}
     for tests, manual in (
-        ({"m.py::test_api": "core"}, {}),
+        ({}, {}),
+        ({"m.py::test_api": "native_nightly"}, {}),
         ({}, {"m.py::test_api": "owner tui-5"}),
     ):
         _, bad = _judge(tmp_path, rows, modules={"m.py": "core"}, tests=tests, manual=manual, full={"m.py"})
-        assert bad["api_listed"] == {"m.py::test_api"}
-        assert not bad["stale"]
+        assert lg.violation_lines(bad) == ["live_provider_marker: m.py::test_api"]
 
 
 def test_k5_capability_markers_stay_out_of_core_and_lane_markers_stay_out_of_source(tmp_path):
@@ -140,11 +137,10 @@ def test_k5_capability_markers_stay_out_of_core_and_lane_markers_stay_out_of_sou
     for lane_marker in ("core", "governance", "native_nightly", "manual"):
         rows = [
             _row("m.py", "test_src", lane_marker),
-            _row("m.py", "test_api", lane_marker, "requires_api"),
             _row("m.py", "test_clean"),
         ]
         _, bad = _judge(tmp_path, rows, modules={"m.py": "native_nightly"}, full={"m.py"})
-        assert bad["lane_marker_in_source"] == {"m.py::test_src", "m.py::test_api"}, lane_marker
+        assert bad["lane_marker_in_source"] == {"m.py::test_src"}, lane_marker
         assert not bad["capability_in_core"]
 
 

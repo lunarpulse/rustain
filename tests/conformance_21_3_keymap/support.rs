@@ -391,3 +391,49 @@ pub fn task_window_state(number: u32) -> TuiState {
         });
     state
 }
+
+/// Paint `state` through the production composer (`presentation::compose`) onto an 80x24
+/// backend and return the screen text, as the local host's draw does.
+pub(super) fn paint_screen(state: &TuiState) -> String {
+    use ratatui::{
+        Terminal,
+        backend::TestBackend,
+        layout::{Position, Rect},
+    };
+    use rustain::adapters::tui::keymap::Host;
+    use rustain::adapters::tui::layout::compute_layout;
+    use rustain::adapters::tui::notification_log::LogFacts;
+    use rustain::adapters::tui::presentation::{self, Shell};
+    let layout = compute_layout(
+        Rect::new(0, 0, 80, 24),
+        &state.theme,
+        &state.input_buffer,
+        1,
+        false,
+    )
+    .unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| {
+            let shell = Shell::new(frame.area(), &layout);
+            let _ = presentation::compose(
+                frame,
+                state,
+                &shell,
+                Host::Local,
+                &LogFacts::default(),
+                &mut presentation::occlusion::OpaqueRects::new(shell.chat_pane),
+                |_| {},
+            );
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    (0..24)
+        .map(|y| {
+            (0..80)
+                .map(|x| buffer.cell(Position::new(x, y)).unwrap().symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}

@@ -1,10 +1,9 @@
 use std::io::{ErrorKind, Write};
 
 use anyhow::{Context, Result};
-use clap::CommandFactory;
 use clap_complete::aot::{Shell, generate};
 
-use crate::adapters::cli::commands::Cli;
+use crate::adapters::cli::commands::cli_command;
 
 /// Valid characters for `--bin-name`: packaging wrappers/distros always use simple
 /// identifiers; shell metacharacters would be embedded unescaped in generated scripts.
@@ -26,7 +25,7 @@ fn validate_bin_name(name: &str) -> Result<()> {
 /// No port abstraction: `generate(...)` is a pure CPU fold over in-process clap
 /// data → bytes on stdout. There is no side-effecting collaborator to fake.
 pub fn run_completions(shell: Shell, bin_name: Option<String>) -> Result<()> {
-    let mut cmd = Cli::command();
+    let mut cmd = cli_command();
     let name: String = match bin_name {
         Some(s) if !s.is_empty() => {
             validate_bin_name(&s).with_context(|| format!("invalid --bin-name '{s}'"))?;

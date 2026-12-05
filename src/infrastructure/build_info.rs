@@ -53,6 +53,7 @@ const FEATURES: &[Feature] = features![
     "models-dev",
     "ollama",
     "openai",
+    "otlp-http",
     "p2p",
     "p2p-test-utils" test_only = true,
     "relay-server",

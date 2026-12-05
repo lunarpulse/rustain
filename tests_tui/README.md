@@ -247,10 +247,7 @@ tests_tui/
   decision_frame_helpers.py # Waits and the exact L3 decision-sheet predicate (decision_frame, sheet) shared by 21.1 S2 and 21.6
   fixtures/scene_provider.py    # Anthropic-API stand-in: scripted turns, no account
   fixtures/scenes/smoke.json    # The scene it serves (one text turn, one Write turn)
-  test_story_3_x_input.py # Stories 3.1, 3.3, 3.5 — input, palette, help
-  test_story_4_3a_fork.py # Story 4-3a — fork conversations
   test_story_4_3b_rewind.py # Story 4-3b — rewind with file snapshot
-  test_story_4_4_search.py  # Story 4-4 — search, bookmarks, export
   test_story_4_4_tabs.py    # Story 4-4 — multi-tab management
 ```
 
@@ -363,34 +360,10 @@ This is the single most important implementation detail. Without it, input is si
 
 ### 2. Follow the Pattern
 
-```python
-import pytest
-from harness import RustainTUI
-
-@pytest.mark.requires_api    # Needs API key
-class TestMyFeature:
-    def test_something(self, tui: RustainTUI):
-        # 1. Setup: pre-create files if needed
-        tui.write_file("input.txt", "original content\n")
-
-        # 2. Act: send a message, wait for AI + tool execution
-        tui.send_message("Modify input.txt to say 'changed'")
-        tui.wait_for_idle()
-
-        # 3. Assert: check file state
-        assert tui.file_content("input.txt") != "original content\n"
-
-        # 4. (Optional) Trigger TUI action
-        tui.chat_mode()
-        tui.scroll_up(5)
-        tui.rewind()
-
-        # 5. Assert: check reverted state
-        assert tui.file_content("input.txt") == "original content\n"
-
-        # 6. (Optional) Verify via logs
-        tui.assert_log_contains(r"revert_file_snapshots.*found \d+ candidates")
-```
+For a turn that needs a model response, script the provider side with the loopback
+`SceneStub`, like [`test_story_6_0b_toolscheduler.py`](test_story_6_0b_toolscheduler.py).
+Assert the actual rendered result, tool side effects and provider request sequence.
+No automated lane takes a live-provider key.
 
 ### 3. Available Actions
 
@@ -476,14 +449,13 @@ Every test belongs to exactly one lane:
 | governance | `governance` | `receipts-governance` and named receipt jobs (`nightly-proofs.yml`) | receipt and conflict-manifest controls; capability-tagged governance is not a nightly product variant |
 | native_nightly | `native_nightly` | nightly debug, parity, or exact named nightly-proofs jobs | the scheduled plain/federation subsets are disjoint from Act 1, modes, Act 2 and Conflict |
 | manual | `manual` | explicit local only | the table names the owning `tui-` row |
-| API | `requires_api` | on request | needs a live key; skipped without one; no lane marker, never in `lanes.json` |
 
 `tests_tui/lanes.json` assigns lanes via `modules` and `tests`
 (`<module>::<function>` or `<module>::<Class>::<function>`; parameters follow
 their function). `manual` keys also carry a reason and owner. `conftest.py`
 loads `lane_guard.py`, which reports malformed entries, unassigned tests,
-test-level API entries, source-written lane markers, capability marks on core
-tests, symlink escapes and stale keys as `ERROR collecting lanes.json`.
+live-provider marks, source-written lane markers, capability marks on core tests,
+symlink escapes and stale keys as `ERROR collecting lanes.json`.
 
 The guard checks owned items before `-m`, `-k` and `--deselect`; it observes which
 modules pytest actually collected in full, independently of surviving items.
@@ -497,7 +469,6 @@ unvisited modules full. `--strict-markers` rejects unregistered marks.
 ```bash
 pytest tests_tui -m core                          # the stoppers; CI per push
 pytest tests_tui -m "governance and not a2a_binary" --ignore=tests_tui/test_receipt_controls.py   # nightly-proofs
-pytest tests_tui -m requires_api                  # API lane (needs a key)
 pytest tests_tui --collect-only -q                # also runs the lane guard
 ```
 
@@ -565,7 +536,7 @@ that mixes lanes.
 1. Create `test_story_X_Y_name.py`
 2. Add the module (and any test of another lane) to `tests_tui/lanes.json`: the lane guard fails collection for a test without a lane
 3. Use AC numbers in class/test names for traceability
-4. Mark with `@pytest.mark.requires_api` if test sends messages (the API lane needs no `lanes.json` entry)
+4. If a test sends a message, use a scripted loopback response rather than live-provider credentials.
 
 ## Troubleshooting
 

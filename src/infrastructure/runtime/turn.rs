@@ -9,19 +9,21 @@ use tokio_util::sync::CancellationToken;
 
 use crate::domain::events::AppEvent;
 use crate::domain::models::checkpoint::CheckpointId;
+use crate::domain::models::local_trace::{OperationOutcome, ProviderSpan};
 use crate::domain::models::{
     CompletionOptions, EscalationReason, Message, MessageRole, NotCapturedReason, NoticeLevel,
     ProvenanceTag, StepKind, StopReason, StreamChunk, TokenUsage, ToolCall, ToolCallInfo,
     ToolResultMessage, ToolUseMessage, TurnOrigin, UsageInfo, UsageLedgerEntry, UsageProvenance,
     WriteDiffState,
 };
+use crate::domain::ports::local_trace::{TraceRecorder, warn_recording_failed_once};
 use crate::domain::ports::{
     SecurityPort, StoragePort, StreamingProvider, ToolSetPort, UsageLedgerPort,
 };
 use crate::domain::services::model_router::ResolvedModel;
 use crate::domain::services::tool_scheduler::{ToolExecutionBound, ToolScheduler};
 
-use super::ask_limits::{AskExecution, deadline_elapsed, interruptible};
+use super::ask_limits::{AskExecution, Interruption, deadline_elapsed, interruptible};
 
 /// Execute a turn: stream completion, execute tools, loop until EndTurn.
 ///
@@ -77,6 +79,179 @@ fn same_usage_amount(a: &UsageInfo, b: &UsageInfo) -> bool {
         && a.cache_creation_input_tokens == b.cache_creation_input_tokens
         && a.cache_read_input_tokens == b.cache_read_input_tokens
         && a.reasoning_tokens == b.reasoning_tokens
+}
+
+/// Story 23.8 AC2 — the measured span of one admitted provider operation.
+///
+/// Exists once per loop iteration. With no recorder it holds nothing and does
+/// no clock, entropy or allocation work. The span starts on the first poll of
+/// the admitted provider future, is frozen the moment the operation resolves or
+/// is interrupted (before any ledger or tool work), and is appended after the
+/// accounting settles. Dropping the guard — the admitted future being dropped
+/// at any await — appends an already frozen span unchanged, or an `aborted`
+/// one measured at drop, and never writes a span twice.
+struct SpanGuard<'a> {
+    target: Option<(&'a TraceRecorder, &'a str)>,
+    state: SpanState,
+}
+
+enum SpanState {
+    Idle,
+    Running {
+        trace_id: [u8; 16],
+        span_id: [u8; 8],
+        start_unix_nano: u64,
+        started: std::time::Instant,
+    },
+    Frozen(ProviderSpan),
+    Done,
+}
+
+impl<'a> SpanGuard<'a> {
+    fn new(recording: Option<&'a TraceRecorder>, session_id: &'a str) -> Self {
+        Self {
+            target: recording.map(|recorder| (recorder, session_id)),
+            state: SpanState::Idle,
+        }
+    }
+
+    /// Start the span. Called once, immediately before `stream_completion`.
+    fn start(&mut self) {
+        use rand_core::{OsRng, RngCore};
+
+        if self.target.is_none() || !matches!(self.state, SpanState::Idle) {
+            return;
+        }
+        let mut trace_id = [0u8; 16];
+        let mut span_id = [0u8; 8];
+        let ids = (OsRng.try_fill_bytes(&mut trace_id).is_ok()
+            && OsRng.try_fill_bytes(&mut span_id).is_ok())
+        .then_some((trace_id, span_id));
+        // The wall-clock start and the monotonic start are taken together,
+        // last, so nothing sits between them and the provider call.
+        let start_unix_nano = unix_nanos_now();
+        let started = span_now();
+        self.begin(ids, start_unix_nano, started);
+    }
+
+    fn begin(
+        &mut self,
+        ids: Option<([u8; 16], [u8; 8])>,
+        start_unix_nano: Option<u64>,
+        started: std::time::Instant,
+    ) {
+        self.state = match (ids, start_unix_nano) {
+            (Some((trace_id, span_id)), Some(start_unix_nano))
+                if trace_id != [0u8; 16] && span_id != [0u8; 8] =>
+            {
+                SpanState::Running {
+                    trace_id,
+                    span_id,
+                    start_unix_nano,
+                    started,
+                }
+            }
+            _ => {
+                warn_recording_failed_once();
+                SpanState::Done
+            }
+        };
+    }
+
+    /// Freeze the measurement now. The first outcome wins; later calls and a
+    /// guard that never started do nothing.
+    fn freeze(&mut self, outcome: OperationOutcome) {
+        let elapsed = match &self.state {
+            SpanState::Running { started, .. } => span_now().saturating_duration_since(*started),
+            _ => return,
+        };
+        self.freeze_after(outcome, elapsed);
+    }
+
+    fn freeze_after(&mut self, outcome: OperationOutcome, elapsed: std::time::Duration) {
+        if !self.is_running() {
+            return;
+        }
+        let SpanState::Running {
+            trace_id,
+            span_id,
+            start_unix_nano,
+            ..
+        } = std::mem::replace(&mut self.state, SpanState::Done)
+        else {
+            return;
+        };
+        let span = u64::try_from(elapsed.as_nanos())
+            .ok()
+            .and_then(|elapsed| start_unix_nano.checked_add(elapsed))
+            .map(|end| {
+                ProviderSpan::from_id_bytes(&trace_id, &span_id, start_unix_nano, end, outcome)
+            })
+            .filter(|span| span.validate().is_ok());
+        match span {
+            Some(span) => self.state = SpanState::Frozen(span),
+            None => warn_recording_failed_once(),
+        }
+    }
+
+    /// Append the frozen span, if any. Idempotent.
+    fn record(&mut self) {
+        match std::mem::replace(&mut self.state, SpanState::Done) {
+            SpanState::Frozen(span) => {
+                if let Some((recorder, session_id)) = self.target {
+                    recorder.record(session_id, span);
+                }
+            }
+            other => self.state = other,
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        matches!(self.state, SpanState::Running { .. })
+    }
+}
+
+impl Drop for SpanGuard<'_> {
+    fn drop(&mut self) {
+        self.freeze(OperationOutcome::Aborted);
+        self.record();
+    }
+}
+
+fn unix_nanos_now() -> Option<u64> {
+    let since_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    u64::try_from(since_epoch.as_nanos())
+        .ok()
+        .filter(|nanos| *nanos > 0)
+}
+
+/// Classify one provider operation exactly once (AC2).
+fn classify_outcome<E>(
+    call: &Result<Result<bool, E>, Interruption>,
+    boundary: Option<Interruption>,
+    received_turn_complete: bool,
+    forwarded_error: bool,
+    stop_reason: &StopReason,
+) -> OperationOutcome {
+    if forwarded_error || matches!(call, Ok(Err(_))) {
+        return OperationOutcome::ProviderError;
+    }
+    match call {
+        Err(Interruption::Cancelled) => OperationOutcome::Cancelled,
+        Err(Interruption::Deadline) => OperationOutcome::Deadline,
+        // The per-chunk boundary check records the cause it observed at that
+        // exact moment; a later token read could name a different cause.
+        Ok(Ok(false)) => match boundary {
+            Some(Interruption::Cancelled) => OperationOutcome::Cancelled,
+            _ => OperationOutcome::Deadline,
+        },
+        Ok(Ok(true)) if !received_turn_complete => OperationOutcome::Incomplete,
+        Ok(Ok(true)) if *stop_reason == StopReason::Cancelled => OperationOutcome::Cancelled,
+        Ok(Ok(true)) => OperationOutcome::Ok,
+        Ok(Err(_)) => OperationOutcome::ProviderError,
+    }
 }
 
 #[cfg(feature = "session-visit")]
@@ -198,7 +373,65 @@ fn checkpoint_refused(error: &crate::domain::errors::StorageError) -> bool {
     )
 }
 
+/// Execute a turn with no local trace recording. Delegates to
+/// [`run_turn_recorded`], so every existing caller keeps this signature.
 pub async fn run_turn(
+    provider: Arc<dyn StreamingProvider>,
+    messages: Vec<Message>,
+    options: CompletionOptions,
+    event_tx: mpsc::UnboundedSender<AppEvent>,
+    security: Arc<dyn SecurityPort>,
+    tools: Arc<dyn ToolSetPort>,
+    tool_scheduler: Arc<ToolScheduler>,
+    conversation_id: String,
+    storage: Arc<dyn StoragePort>,
+    conversation_snapshot: crate::domain::models::Conversation,
+    activation_set: Option<crate::domain::models::SkillActivationSet>,
+    agent_restriction: Option<crate::domain::models::AgentToolRestriction>,
+    turn_cancel: CancellationToken,
+    ledger: Arc<dyn UsageLedgerPort>,
+    resolved: ResolvedModel,
+    step_kind: Option<StepKind>,
+    parent_ctx_tokens: u32,
+    parent_trace: Option<crate::domain::models::TraceContext>,
+    session_id: String,
+    turn_origin: TurnOrigin,
+    context_tainted: bool,
+    skill_activator: Option<Arc<crate::adapters::skill_activation::SkillActivator>>,
+    ask_execution: Option<AskExecution>,
+) {
+    run_turn_recorded(
+        provider,
+        messages,
+        options,
+        event_tx,
+        security,
+        tools,
+        tool_scheduler,
+        conversation_id,
+        storage,
+        conversation_snapshot,
+        activation_set,
+        agent_restriction,
+        turn_cancel,
+        ledger,
+        resolved,
+        step_kind,
+        parent_ctx_tokens,
+        parent_trace,
+        session_id,
+        turn_origin,
+        context_tainted,
+        skill_activator,
+        ask_execution,
+        None,
+    )
+    .await
+}
+
+/// [`run_turn`] plus an optional local span recorder (Story 23.8 AC2). `None`
+/// does no trace work at all.
+pub async fn run_turn_recorded(
     provider: Arc<dyn StreamingProvider>,
     mut messages: Vec<Message>,
     mut options: CompletionOptions,
@@ -238,6 +471,7 @@ pub async fn run_turn(
     // this handle refreshes scheduler enforcement between tool calls.
     skill_activator: Option<Arc<crate::adapters::skill_activation::SkillActivator>>,
     mut ask_execution: Option<AskExecution>,
+    recording: Option<TraceRecorder>,
 ) {
     if options.session_id.as_deref() != Some(conversation_id.as_str()) {
         options.session_id = Some(conversation_id.clone());
@@ -335,6 +569,8 @@ pub async fn run_turn(
         let mut admitted = false;
         let mut received_turn_complete = false;
         let mut forwarded_error = false;
+        // The cause observed at the per-chunk boundary, cached at that moment.
+        let mut boundary: Option<Interruption> = None;
         let mut stop_reason = StopReason::EndTurn;
         let mut tool_calls: Vec<ToolCallInfo> = Vec::new();
         let mut accumulated_text = String::new();
@@ -348,6 +584,7 @@ pub async fn run_turn(
         // other callers the old amount omits retries; only known zero fits.
         // Err means incomplete, unrepresentable, or omitted spend.
         let mut prior_attempt_usage: Result<Option<UsageInfo>, ()> = Ok(None);
+        let mut span = SpanGuard::new(recording.as_ref(), &session_id);
         let call_messages = messages.clone();
         let call_options = options.clone();
         let provider_call = async {
@@ -355,6 +592,7 @@ pub async fn run_turn(
                 execution.mark_admitted();
             }
             admitted = true;
+            span.start();
             let stream = provider
                 .stream_completion(call_messages, call_options)
                 .await?;
@@ -362,8 +600,18 @@ pub async fn run_turn(
             loop {
                 // A continuously ready stream need not yield to the outer
                 // select; keep checking at the per-chunk boundary, too.
-                if limited && (deadline_elapsed(deadline) || turn_cancel.is_cancelled()) {
-                    return Ok(false);
+                if limited {
+                    let cause = if turn_cancel.is_cancelled() {
+                        Some(Interruption::Cancelled)
+                    } else if deadline_elapsed(deadline) {
+                        Some(Interruption::Deadline)
+                    } else {
+                        None
+                    };
+                    if cause.is_some() {
+                        boundary = cause;
+                        return Ok(false);
+                    }
                 }
                 let Some(chunk) = stream.next().await else {
                     return Ok::<_, crate::domain::errors::ProviderError>(true);
@@ -448,6 +696,17 @@ pub async fn run_turn(
         } else {
             Ok(provider_call.await)
         };
+        // The operation has resolved or been interrupted: measure it now,
+        // before any ledger or tool work.
+        if span.is_running() {
+            span.freeze(classify_outcome(
+                &call,
+                boundary,
+                received_turn_complete,
+                forwarded_error,
+                &stop_reason,
+            ));
+        }
         if !admitted {
             if let Some(execution) = &mut ask_execution {
                 execution.stopped_before_work();
@@ -547,6 +806,7 @@ pub async fn run_turn(
                 accounting = Err("could not append the provider call's usage receipt");
             }
         }
+        let mut stop_after_settlement = false;
         if let Some(execution) = &mut ask_execution {
             let continuation = stream_closed
                 && received_turn_complete
@@ -554,14 +814,16 @@ pub async fn run_turn(
                 && !tool_calls.is_empty()
                 && !forwarded_error
                 && !turn_cancel.is_cancelled();
-            if execution
+            stop_after_settlement = execution
                 .stopped_after_settlement(ledger.as_ref(), accounting, continuation)
                 .await
                 || turn_cancel.is_cancelled()
-                || forwarded_error
-            {
-                return;
-            }
+                || forwarded_error;
+        }
+        // Accounting has settled: append the span before any early return.
+        span.record();
+        if stop_after_settlement {
+            return;
         }
 
         match call {
@@ -1159,5 +1421,1329 @@ mod worker_report_boundary_tests {
         let original = forged.clone();
         strip_provider_task_frame("task", &mut forged);
         assert_eq!(forged, original);
+    }
+}
+
+/// Monotonic reading for span timing. Identical to `Instant::now()` in the
+/// shipped build; unit tests substitute a per-thread controlled clock.
+#[cfg(not(test))]
+#[inline]
+fn span_now() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
+#[cfg(test)]
+fn span_now() -> std::time::Instant {
+    controlled_clock::now()
+}
+
+/// Test-only clock for span timing. While `install` is held on a thread,
+/// `span_now` returns a fixed base moved only by `advance`; with none
+/// installed it is the real monotonic clock, so other tests are unaffected.
+#[cfg(test)]
+mod controlled_clock {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    thread_local! {
+        static NOW: Cell<Option<(Instant, Duration)>> = const { Cell::new(None) };
+    }
+
+    pub(super) struct Installed;
+
+    pub(super) fn install() -> Installed {
+        NOW.set(Some((Instant::now(), Duration::ZERO)));
+        Installed
+    }
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            NOW.set(None);
+        }
+    }
+
+    pub(super) fn advance(by: Duration) {
+        if let Some((base, offset)) = NOW.get() {
+            NOW.set(Some((base, offset + by)));
+        }
+    }
+
+    pub(super) fn now() -> Instant {
+        match NOW.get() {
+            Some((base, offset)) => base + offset,
+            None => Instant::now(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod local_trace_tests {
+    use std::future::Future;
+    use std::num::NonZeroU64;
+    use std::time::{Duration, Instant};
+
+    use async_trait::async_trait;
+    use futures::FutureExt;
+    use tokio::sync::Mutex;
+
+    use super::*;
+    use crate::domain::errors::{ProviderError, StorageError};
+    use crate::domain::models::router::ModelTier;
+    use crate::domain::models::{ModelDescriptor, ToolDefinition};
+    use crate::domain::ports::ProbeOutcome;
+    use crate::domain::ports::local_trace::LocalTraceRecorder;
+    use crate::infrastructure::runtime::ask_limits::AskLimitReason;
+
+    type Log = Arc<Mutex<Vec<&'static str>>>;
+
+    /// The fixtures are single-task and straight-line, so a lock is never contended.
+    fn held<T>(mutex: &Mutex<T>) -> tokio::sync::MutexGuard<'_, T> {
+        mutex.try_lock().expect("fixture lock is uncontended")
+    }
+
+    /// Controlled-clock steps (see `controlled_clock`): opening the provider
+    /// stream, the terminal chunk being yielded, the start of accounting, and
+    /// the time the ledger write stays held. All differ so every capture
+    /// point gives a distinct duration.
+    const STREAM_OPEN: Duration = Duration::from_millis(250);
+    const TERMINAL_CHUNK: Duration = Duration::from_secs(1);
+    const STREAM_EOF: Duration = Duration::from_secs(2);
+    const ACCOUNTING_START: Duration = Duration::from_secs(3);
+    const HELD: Duration = Duration::from_secs(5);
+
+    /// Moves the controlled clock when the terminal chunk is actually
+    /// yielded to the consumer; other chunks pass through.
+    fn tick(chunk: StreamChunk) -> StreamChunk {
+        if matches!(chunk, StreamChunk::TurnComplete { .. }) {
+            controlled_clock::advance(TERMINAL_CHUNK);
+        }
+        chunk
+    }
+
+    /// Yields nothing; chained after a finite script it advances the clock
+    /// only when the consumer polls past the last chunk, i.e. at the poll
+    /// that returns end-of-stream.
+    fn eof_tick() -> impl futures::Stream<Item = StreamChunk> {
+        futures::stream::once(async { controlled_clock::advance(STREAM_EOF) })
+            .filter_map(|()| futures::future::ready(None::<StreamChunk>))
+    }
+
+    #[derive(Default)]
+    struct Recorder {
+        log: Log,
+        rows: Arc<Mutex<Vec<Row>>>,
+        spans: Mutex<Vec<(String, ProviderSpan)>>,
+    }
+
+    impl LocalTraceRecorder for Recorder {
+        fn record(&self, session_id: &str, span: ProviderSpan) {
+            held(&self.log).push("span");
+            held(&self.spans).push((session_id.into(), span));
+        }
+    }
+
+    impl Recorder {
+        fn spans(&self) -> Vec<(String, ProviderSpan)> {
+            held(&self.spans).clone()
+        }
+    }
+
+    fn recorder() -> (Arc<Recorder>, TraceRecorder) {
+        let recorder = Arc::new(Recorder::default());
+        let handle: TraceRecorder = recorder.clone();
+        (recorder, handle)
+    }
+
+    fn running(guard: &mut SpanGuard<'_>, start_unix_nano: u64) {
+        guard.begin(
+            Some(([1; 16], [2; 8])),
+            Some(start_unix_nano),
+            Instant::now(),
+        );
+    }
+
+    // ── guard ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn disabled_guard_does_no_work() {
+        let mut guard = SpanGuard::new(None, "s");
+        guard.start();
+        guard.freeze(OperationOutcome::Ok);
+        guard.record();
+        assert!(matches!(guard.state, SpanState::Idle));
+        assert!(!guard.is_running());
+    }
+
+    #[test]
+    fn end_is_checked_start_plus_monotonic_elapsed_and_recorded_once() {
+        let (recorder, handle) = recorder();
+        {
+            let mut guard = SpanGuard::new(Some(&handle), "sess");
+            running(&mut guard, 1_000);
+            guard.freeze_after(OperationOutcome::Ok, Duration::from_nanos(250));
+            // A later outcome never replaces the frozen one.
+            guard.freeze_after(OperationOutcome::ProviderError, Duration::from_nanos(900));
+            assert!(recorder.spans().is_empty(), "nothing before record()");
+            guard.record();
+            guard.record();
+        }
+        let spans = recorder.spans();
+        assert_eq!(spans.len(), 1, "drop after record must not write again");
+        let (session, span) = &spans[0];
+        assert_eq!(session, "sess");
+        assert_eq!(span.start_unix_nano(), 1_000);
+        assert_eq!(span.end_unix_nano(), 1_250);
+        assert_eq!(span.outcome(), OperationOutcome::Ok);
+        assert_eq!(span.trace_id(), "01".repeat(16));
+        assert_eq!(span.span_id(), "02".repeat(8));
+        assert_eq!(span.validate(), Ok(()));
+    }
+
+    #[test]
+    fn drop_while_running_records_aborted_once() {
+        let (recorder, handle) = recorder();
+        {
+            let mut guard = SpanGuard::new(Some(&handle), "sess");
+            running(&mut guard, 5);
+            assert!(guard.is_running());
+        }
+        let spans = recorder.spans();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].1.outcome(), OperationOutcome::Aborted);
+        assert_eq!(spans[0].1.start_unix_nano(), 5);
+        assert!(spans[0].1.end_unix_nano() >= 5);
+    }
+
+    #[test]
+    fn drop_while_frozen_preserves_the_measured_outcome() {
+        let (recorder, handle) = recorder();
+        {
+            let mut guard = SpanGuard::new(Some(&handle), "sess");
+            running(&mut guard, 7);
+            guard.freeze_after(OperationOutcome::Deadline, Duration::from_nanos(3));
+        }
+        let spans = recorder.spans();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].1.outcome(), OperationOutcome::Deadline);
+        assert_eq!(spans[0].1.end_unix_nano(), 10);
+    }
+
+    #[test]
+    fn never_started_guard_writes_nothing() {
+        let (recorder, handle) = recorder();
+        {
+            let mut guard = SpanGuard::new(Some(&handle), "sess");
+            guard.freeze(OperationOutcome::Cancelled);
+            guard.record();
+        }
+        assert!(recorder.spans().is_empty());
+    }
+
+    #[test]
+    fn missing_entropy_clock_or_overflow_skips_without_fabricating() {
+        let (recorder, handle) = recorder();
+        for (ids, start) in [
+            (None, Some(1)),
+            (Some(([1; 16], [2; 8])), None),
+            (Some(([0; 16], [2; 8])), Some(1)),
+            (Some(([1; 16], [0; 8])), Some(1)),
+        ] {
+            let mut guard = SpanGuard::new(Some(&handle), "sess");
+            guard.begin(ids, start, Instant::now());
+            assert!(matches!(guard.state, SpanState::Done));
+            guard.freeze(OperationOutcome::Ok);
+            guard.record();
+        }
+        // End would overflow u64: no span, no saturated or zero end.
+        {
+            let mut guard = SpanGuard::new(Some(&handle), "sess");
+            running(&mut guard, u64::MAX);
+            guard.freeze_after(OperationOutcome::Ok, Duration::from_nanos(1));
+            guard.record();
+        }
+        assert!(recorder.spans().is_empty());
+    }
+
+    #[test]
+    fn real_start_mints_fresh_nonzero_ids_per_operation() {
+        let (recorder, handle) = recorder();
+        for _ in 0..2 {
+            let mut guard = SpanGuard::new(Some(&handle), "sess");
+            guard.start();
+            guard.freeze(OperationOutcome::Ok);
+            guard.record();
+        }
+        let spans = recorder.spans();
+        assert_eq!(spans.len(), 2);
+        for (_, span) in &spans {
+            assert_eq!(span.validate(), Ok(()));
+        }
+        assert_ne!(spans[0].1.trace_id(), spans[1].1.trace_id());
+        assert_ne!(spans[0].1.span_id(), spans[1].1.span_id());
+    }
+
+    // ── classification ────────────────────────────────────────────────
+
+    #[test]
+    fn classification_table() {
+        type Call = Result<Result<bool, ()>, Interruption>;
+        let end = StopReason::EndTurn;
+        let cases: [(
+            Call,
+            Option<Interruption>,
+            bool,
+            bool,
+            StopReason,
+            OperationOutcome,
+        ); 14] = [
+            // open failure and forwarded errors win everything
+            (
+                Ok(Err(())),
+                None,
+                false,
+                false,
+                end.clone(),
+                OperationOutcome::ProviderError,
+            ),
+            (
+                Ok(Err(())),
+                Some(Interruption::Cancelled),
+                false,
+                false,
+                end.clone(),
+                OperationOutcome::ProviderError,
+            ),
+            (
+                Ok(Ok(true)),
+                None,
+                true,
+                true,
+                end.clone(),
+                OperationOutcome::ProviderError,
+            ),
+            (
+                Err(Interruption::Cancelled),
+                None,
+                false,
+                true,
+                end.clone(),
+                OperationOutcome::ProviderError,
+            ),
+            // interruptions
+            (
+                Err(Interruption::Cancelled),
+                Some(Interruption::Cancelled),
+                false,
+                false,
+                end.clone(),
+                OperationOutcome::Cancelled,
+            ),
+            (
+                Err(Interruption::Deadline),
+                None,
+                false,
+                false,
+                end.clone(),
+                OperationOutcome::Deadline,
+            ),
+            // per-chunk boundary: cancellation wins a simultaneous check
+            (
+                Ok(Ok(false)),
+                Some(Interruption::Cancelled),
+                false,
+                false,
+                end.clone(),
+                OperationOutcome::Cancelled,
+            ),
+            (
+                Ok(Ok(false)),
+                None,
+                false,
+                false,
+                end.clone(),
+                OperationOutcome::Deadline,
+            ),
+            // EOF
+            (
+                Ok(Ok(true)),
+                None,
+                false,
+                false,
+                end.clone(),
+                OperationOutcome::Incomplete,
+            ),
+            (
+                Ok(Ok(true)),
+                None,
+                true,
+                false,
+                StopReason::Cancelled,
+                OperationOutcome::Cancelled,
+            ),
+            (
+                Ok(Ok(true)),
+                None,
+                true,
+                false,
+                end.clone(),
+                OperationOutcome::Ok,
+            ),
+            (
+                Ok(Ok(true)),
+                None,
+                true,
+                false,
+                StopReason::ToolUse,
+                OperationOutcome::Ok,
+            ),
+            (
+                Ok(Ok(true)),
+                None,
+                true,
+                false,
+                StopReason::MaxTokens,
+                OperationOutcome::Ok,
+            ),
+            // a cancelled token does not rewrite a normal terminal
+            (
+                Ok(Ok(true)),
+                Some(Interruption::Cancelled),
+                true,
+                false,
+                end,
+                OperationOutcome::Ok,
+            ),
+        ];
+        for (index, (call, cancelled, terminal, forwarded, stop, expected)) in
+            cases.into_iter().enumerate()
+        {
+            assert_eq!(
+                classify_outcome(&call, cancelled, terminal, forwarded, &stop),
+                expected,
+                "case {index}"
+            );
+        }
+    }
+
+    // ── run_turn_recorded ─────────────────────────────────────────────
+
+    #[derive(Clone)]
+    enum Open {
+        Stream(Vec<StreamChunk>),
+        Pending(Vec<StreamChunk>),
+        Fail,
+    }
+
+    struct Scripted(Open);
+
+    #[async_trait]
+    impl StreamingProvider for Scripted {
+        async fn stream_completion(
+            &self,
+            _messages: Vec<Message>,
+            _options: CompletionOptions,
+        ) -> Result<futures::stream::BoxStream<'static, StreamChunk>, ProviderError> {
+            controlled_clock::advance(STREAM_OPEN);
+            match &self.0 {
+                Open::Fail => Err(ProviderError::ConnectionFailed("scripted".into())),
+                Open::Stream(chunks) => Ok(Box::pin(
+                    futures::stream::iter(chunks.clone())
+                        .map(tick)
+                        .chain(eof_tick()),
+                )),
+                Open::Pending(chunks) => Ok(Box::pin(
+                    futures::stream::iter(chunks.clone())
+                        .map(tick)
+                        .chain(futures::stream::pending()),
+                )),
+            }
+        }
+
+        async fn abort(&self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+
+        fn provider_id(&self) -> String {
+            "scripted".into()
+        }
+
+        fn list_models(&self) -> Vec<ModelDescriptor> {
+            vec![]
+        }
+
+        async fn health_check(&self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+
+        async fn connectivity_probe(&self) -> Result<ProbeOutcome, ProviderError> {
+            Ok(ProbeOutcome {
+                latency: Duration::ZERO,
+            })
+        }
+    }
+
+    /// What the ledger saw of one provider call: tokens in, tokens out and
+    /// provenance. Never a prompt, header or credential.
+    type Row = (u32, u32, Option<UsageProvenance>);
+
+    #[derive(Clone)]
+    enum Gate {
+        Open,
+        /// The write never completes.
+        Forever,
+        /// The write completes only when the test releases it.
+        Until(Arc<tokio::sync::Notify>),
+    }
+
+    struct LoggingLedger {
+        log: Log,
+        rows: Arc<Mutex<Vec<Row>>>,
+        gate: Gate,
+    }
+
+    #[async_trait]
+    impl UsageLedgerPort for LoggingLedger {
+        async fn append(&self, entry: UsageLedgerEntry) -> Result<(), StorageError> {
+            controlled_clock::advance(ACCOUNTING_START);
+            held(&self.log).push("ledger");
+            held(&self.rows).push((
+                entry.usage.tokens_in,
+                entry.usage.tokens_out,
+                entry.provenance,
+            ));
+            match &self.gate {
+                Gate::Open => {}
+                Gate::Forever => futures::future::pending::<()>().await,
+                Gate::Until(release) => {
+                    release.notified().await;
+                    held(&self.log).push("released");
+                }
+            }
+            Ok(())
+        }
+
+        async fn read_session(
+            &self,
+            _session_id: &str,
+        ) -> Result<Vec<UsageLedgerEntry>, StorageError> {
+            Ok(Vec::new())
+        }
+
+        async fn read_since(
+            &self,
+            _since_unix_ms: i64,
+            _mode: crate::domain::ports::LedgerReadMode,
+        ) -> Result<Vec<UsageLedgerEntry>, StorageError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// The ports one `run_turn_recorded` future runs over.
+    struct Wiring {
+        provider: Arc<dyn StreamingProvider>,
+        security: Arc<dyn SecurityPort>,
+        tools: Arc<dyn ToolSetPort>,
+        gate: Gate,
+        ask: Option<AskExecution>,
+        cancel: CancellationToken,
+    }
+
+    /// One `run_turn_recorded` future; the receiver keeps the event channel
+    /// open.
+    fn turn_with(
+        wiring: Wiring,
+        recorder: &Arc<Recorder>,
+        recording: bool,
+    ) -> (impl Future<Output = ()>, mpsc::UnboundedReceiver<AppEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let Wiring {
+            provider,
+            security,
+            tools,
+            gate,
+            ask,
+            cancel,
+        } = wiring;
+        let approval = crate::domain::services::approval_runtime::ApprovalRuntime::new(
+            16,
+            Arc::new(crate::adapters::noop::NoOpApprovalPersistence),
+        );
+        let scheduler = ToolScheduler::new(security.clone(), tools.clone(), approval, 16);
+        let handle: TraceRecorder = recorder.clone();
+        let fut = run_turn_recorded(
+            provider,
+            vec![Message {
+                role: MessageRole::User,
+                content: "hi".into(),
+                images: vec![],
+                tool_results: vec![],
+                tool_uses: vec![],
+                context_prefix: None,
+                reasoning_content: None,
+                provider_replay: vec![],
+            }],
+            CompletionOptions {
+                session_id: None,
+                model: "test".into(),
+                max_tokens: 10,
+                system_prompt: String::new(),
+                temperature: None,
+                tools: Vec::<ToolDefinition>::new(),
+            },
+            tx,
+            security,
+            tools,
+            scheduler,
+            "conv-1".into(),
+            Arc::new(crate::adapters::noop::NoOpStorage),
+            crate::domain::models::Conversation::default(),
+            None,
+            None,
+            cancel,
+            Arc::new(LoggingLedger {
+                log: recorder.log.clone(),
+                rows: recorder.rows.clone(),
+                gate,
+            }),
+            ResolvedModel {
+                model: "test".into(),
+                tier: ModelTier::CheapAgentic,
+                escalation_reason: EscalationReason::None,
+            },
+            None,
+            0,
+            None,
+            "sess-1".into(),
+            TurnOrigin::Interactive,
+            false,
+            None,
+            ask,
+            recording.then_some(handle),
+        );
+        (fut, rx)
+    }
+
+    /// One `run_turn_recorded` future over no-op ports.
+    fn turn(
+        open: Open,
+        ledger_hold: bool,
+        recorder: &Arc<Recorder>,
+        recording: bool,
+    ) -> (impl Future<Output = ()>, mpsc::UnboundedReceiver<AppEvent>) {
+        turn_with(
+            Wiring {
+                provider: Arc::new(Scripted(open)),
+                security: Arc::new(crate::adapters::noop::NoOpSecurity),
+                tools: Arc::new(crate::adapters::noop::NoOpToolSet),
+                gate: if ledger_hold {
+                    Gate::Forever
+                } else {
+                    Gate::Open
+                },
+                ask: None,
+                cancel: CancellationToken::new(),
+            },
+            recorder,
+            recording,
+        )
+    }
+
+    fn terminal(stop_reason: StopReason) -> StreamChunk {
+        StreamChunk::TurnComplete { stop_reason }
+    }
+
+    fn text() -> StreamChunk {
+        StreamChunk::Text {
+            content: "x".into(),
+            parent_tool_use_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn each_resolution_records_one_classified_span_after_the_ledger() {
+        let cases = [
+            (
+                Open::Stream(vec![text(), terminal(StopReason::EndTurn)]),
+                OperationOutcome::Ok,
+            ),
+            (
+                Open::Stream(vec![terminal(StopReason::MaxTokens)]),
+                OperationOutcome::Ok,
+            ),
+            (Open::Fail, OperationOutcome::ProviderError),
+            (
+                Open::Stream(vec![
+                    StreamChunk::Error {
+                        content: "boom".into(),
+                    },
+                    terminal(StopReason::EndTurn),
+                ]),
+                OperationOutcome::ProviderError,
+            ),
+            (Open::Stream(vec![text()]), OperationOutcome::Incomplete),
+            (
+                Open::Stream(vec![terminal(StopReason::Cancelled)]),
+                OperationOutcome::Cancelled,
+            ),
+        ];
+        for (index, (open, expected)) in cases.into_iter().enumerate() {
+            let recorder = Arc::new(Recorder::default());
+            let (fut, _rx) = turn(open, false, &recorder, true);
+            fut.await;
+            let spans = recorder.spans();
+            assert_eq!(spans.len(), 1, "case {index}");
+            assert_eq!(spans[0].0, "sess-1", "case {index}");
+            assert_eq!(spans[0].1.outcome(), expected, "case {index}");
+            assert_eq!(spans[0].1.validate(), Ok(()), "case {index}");
+            assert_eq!(
+                *held(&recorder.log),
+                vec!["ledger", "span"],
+                "case {index}: the span is appended after accounting"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_recording_records_nothing_and_still_runs() {
+        let recorder = Arc::new(Recorder::default());
+        let (fut, mut rx) = turn(
+            Open::Stream(vec![terminal(StopReason::EndTurn)]),
+            false,
+            &recorder,
+            false,
+        );
+        fut.await;
+        assert!(recorder.spans().is_empty());
+        assert_eq!(*held(&recorder.log), vec!["ledger"]);
+        assert!(rx.try_recv().is_ok(), "the provider chunk was forwarded");
+    }
+
+    #[tokio::test]
+    async fn drop_during_the_stream_records_aborted_once() {
+        let recorder = Arc::new(Recorder::default());
+        let (fut, _rx) = turn(Open::Pending(vec![text()]), false, &recorder, true);
+        assert!(fut.now_or_never().is_none(), "the stream never ends");
+        let spans = recorder.spans();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].1.outcome(), OperationOutcome::Aborted);
+        assert_eq!(
+            *held(&recorder.log),
+            vec!["span"],
+            "one abort span, no ledger append"
+        );
+    }
+
+    #[tokio::test]
+    async fn drop_during_the_ledger_write_keeps_the_measured_outcome() {
+        let recorder = Arc::new(Recorder::default());
+        let (fut, _rx) = turn(
+            Open::Stream(vec![terminal(StopReason::EndTurn)]),
+            true,
+            &recorder,
+            true,
+        );
+        let mut fut = Box::pin(fut);
+        let pending =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx).is_pending()))
+                .await;
+        assert!(pending, "the ledger write is held open");
+        assert_eq!(
+            *held(&recorder.log),
+            vec!["ledger"],
+            "settlement has not finished, so no span yet"
+        );
+        drop(fut);
+        let spans = recorder.spans();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(
+            spans[0].1.outcome(),
+            OperationOutcome::Ok,
+            "measured before accounting, not replaced by aborted"
+        );
+        assert_eq!(*held(&recorder.log), vec!["ledger", "span"]);
+    }
+
+    fn labels(rx: &mut mpsc::UnboundedReceiver<AppEvent>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let AppEvent::ProviderChunk { chunk, .. } = event {
+                out.push(match chunk {
+                    StreamChunk::Text { .. } => "text".to_string(),
+                    StreamChunk::Error { .. } => "error".to_string(),
+                    StreamChunk::Usage { .. } => "usage".to_string(),
+                    StreamChunk::ToolUse { .. } => "tool_use".to_string(),
+                    StreamChunk::ToolResult { .. } => "tool_result".to_string(),
+                    StreamChunk::TurnComplete { stop_reason } => format!("done:{stop_reason:?}"),
+                    _ => "other".to_string(),
+                });
+            }
+        }
+        out
+    }
+
+    async fn poll_once(fut: &mut std::pin::Pin<Box<impl Future<Output = ()>>>) -> bool {
+        std::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx).is_pending())).await
+    }
+
+    /// Every provider-visible event of a turn, or what was visible when the
+    /// first poll stopped at a held ledger write.
+    async fn visible(open: Open, ledger_hold: bool, recording: bool) -> (Vec<String>, bool) {
+        let recorder = Arc::new(Recorder::default());
+        let (fut, mut rx) = turn(open, ledger_hold, &recorder, recording);
+        let mut fut = Box::pin(fut);
+        let pending = poll_once(&mut fut).await;
+        let seen = labels(&mut rx);
+        drop(fut);
+        (seen, pending)
+    }
+
+    #[tokio::test]
+    async fn provider_result_is_identical_with_and_without_recording() {
+        let late_error = StreamChunk::Error {
+            content: "late".into(),
+        };
+        let scripts = [
+            Open::Stream(vec![text(), terminal(StopReason::EndTurn)]),
+            Open::Stream(vec![terminal(StopReason::MaxTokens)]),
+            Open::Stream(vec![terminal(StopReason::Cancelled)]),
+            Open::Stream(vec![terminal(StopReason::EndTurn), late_error.clone()]),
+            Open::Stream(vec![late_error, terminal(StopReason::EndTurn)]),
+            Open::Stream(vec![
+                terminal(StopReason::EndTurn),
+                terminal(StopReason::EndTurn),
+            ]),
+            Open::Stream(vec![text()]),
+            Open::Pending(vec![terminal(StopReason::EndTurn)]),
+            Open::Fail,
+        ];
+        for (index, script) in scripts.into_iter().enumerate() {
+            for ledger_hold in [false, true] {
+                let plain = visible(script.clone(), ledger_hold, false).await;
+                let recorded = visible(script.clone(), ledger_hold, true).await;
+                assert_eq!(
+                    recorded, plain,
+                    "script {index}, held ledger {ledger_hold}: opt-in must not change \
+                     what the provider stream shows or whether the turn finishes"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn held_ledger_shows_the_unchanged_completion() {
+        let (seen, pending) = visible(
+            Open::Stream(vec![text(), terminal(StopReason::EndTurn)]),
+            true,
+            true,
+        )
+        .await;
+        assert!(pending, "the ledger write is held open");
+        assert_eq!(seen, vec!["text", "done:EndTurn"]);
+    }
+
+    /// The span end is frozen after stream EOF and by the ledger append's
+    /// first poll; the span is recorded only after that append completes.
+    ///
+    /// Mechanics: `span_now` reads a controlled per-thread clock that moves
+    /// only when told to. A `#[tokio::test]` runs on one current-thread
+    /// runtime, so the whole turn is polled on the test's thread and the
+    /// scoped thread-local clock sees every read. The provider advances it
+    /// `STREAM_OPEN` when the stream opens (after the span starts),
+    /// `TERMINAL_CHUNK` when the terminal chunk is yielded and `STREAM_EOF`
+    /// at the poll that finds the stream finished; the ledger advances it
+    /// `ACCOUNTING_START` on entry; the test advances it `HELD` while the
+    /// write is held. `run_turn_recorded` drains to end-of-stream, so it
+    /// yields an end - start of exactly `STREAM_OPEN + TERMINAL_CHUNK +
+    /// STREAM_EOF` only if the end was read after stream EOF but no later
+    /// than the ledger append's entry. Earlier reads miss `STREAM_EOF` (at
+    /// the terminal chunk), `TERMINAL_CHUNK` too (after the open only), or
+    /// everything (before the open); a read once the append has been entered
+    /// adds `ACCOUNTING_START`, and at or after release adds `HELD` as well.
+    /// The clock is flat between EOF and the append's first poll, so other
+    /// synchronous work in that window is not ordered by this test; it
+    /// proves the freeze happens by append entry and that the span is
+    /// recorded only after the held append completes.
+    #[tokio::test]
+    async fn span_end_is_measured_before_the_held_ledger_is_released() {
+        let _clock = controlled_clock::install();
+        let recorder = Arc::new(Recorder::default());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (fut, _rx) = turn_with(
+            Wiring {
+                provider: Arc::new(Scripted(Open::Stream(vec![
+                    text(),
+                    terminal(StopReason::EndTurn),
+                ]))),
+                security: Arc::new(crate::adapters::noop::NoOpSecurity),
+                tools: Arc::new(crate::adapters::noop::NoOpToolSet),
+                gate: Gate::Until(release.clone()),
+                ask: None,
+                cancel: CancellationToken::new(),
+            },
+            &recorder,
+            true,
+        );
+        let mut fut = Box::pin(fut);
+        assert!(poll_once(&mut fut).await, "the ledger write is held open");
+        assert_eq!(
+            *held(&recorder.log),
+            vec!["ledger"],
+            "accounting was entered and is held"
+        );
+        assert!(
+            recorder.spans().is_empty(),
+            "no span while settlement is held"
+        );
+        controlled_clock::advance(HELD);
+        assert!(recorder.spans().is_empty(), "time passing records nothing");
+        release.notify_one();
+        fut.await;
+        assert_eq!(
+            *held(&recorder.log),
+            vec!["ledger", "released", "span"],
+            "the span is appended after the accounting write is released"
+        );
+        let spans = recorder.spans();
+        assert_eq!(spans.len(), 1);
+        let span = &spans[0].1;
+        assert_eq!(span.outcome(), OperationOutcome::Ok);
+        assert_eq!(span.validate(), Ok(()));
+        assert_eq!(
+            span.end_unix_nano() - span.start_unix_nano(),
+            u64::try_from((STREAM_OPEN + TERMINAL_CHUNK + STREAM_EOF).as_nanos()).unwrap(),
+            "the span ends after stream EOF and by ledger-append entry"
+        );
+    }
+
+    // ── scripted multi-call turns over the real ask limits ─────────────
+
+    /// Plays one script per provider call and counts the calls. Only message
+    /// counts are kept, never message text.
+    struct Sequence {
+        scripts: Mutex<std::collections::VecDeque<Open>>,
+        message_counts: Mutex<Vec<usize>>,
+    }
+
+    impl Sequence {
+        fn new(scripts: Vec<Open>) -> Self {
+            Self {
+                scripts: Mutex::new(scripts.into()),
+                message_counts: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl StreamingProvider for Sequence {
+        async fn stream_completion(
+            &self,
+            messages: Vec<Message>,
+            options: CompletionOptions,
+        ) -> Result<futures::stream::BoxStream<'static, StreamChunk>, ProviderError> {
+            held(&self.message_counts).push(messages.len());
+            let next = held(&self.scripts).pop_front();
+            match next {
+                Some(open) => Scripted(open).stream_completion(messages, options).await,
+                None => Err(ProviderError::ConnectionFailed("script exhausted".into())),
+            }
+        }
+
+        async fn abort(&self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+
+        fn provider_id(&self) -> String {
+            "scripted".into()
+        }
+
+        fn list_models(&self) -> Vec<ModelDescriptor> {
+            vec![]
+        }
+
+        async fn health_check(&self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+
+        async fn connectivity_probe(&self) -> Result<ProbeOutcome, ProviderError> {
+            Ok(ProbeOutcome {
+                latency: Duration::ZERO,
+            })
+        }
+    }
+
+    /// Allows everything without asking, so a scripted tool call never waits
+    /// for an approval.
+    struct YoloSecurity;
+
+    #[async_trait]
+    impl SecurityPort for YoloSecurity {
+        fn check_blocklist(
+            &self,
+            _command: &str,
+        ) -> Result<(), crate::domain::errors::PermissionError> {
+            Ok(())
+        }
+
+        fn check_workspace_access(
+            &self,
+            _path: &std::path::Path,
+            _op: crate::domain::models::FileOperation,
+        ) -> Result<crate::domain::models::PathAccessType, crate::domain::errors::PermissionError>
+        {
+            Ok(crate::domain::models::PathAccessType::Workspace)
+        }
+
+        fn current_mode(&self) -> crate::domain::models::PermissionMode {
+            crate::domain::models::PermissionMode::Yolo
+        }
+
+        fn set_mode(&self, _mode: crate::domain::models::PermissionMode) {}
+    }
+
+    /// A `Read` tool that always succeeds with a fixed word.
+    struct ReadTools;
+
+    #[async_trait]
+    impl ToolSetPort for ReadTools {
+        fn available_tools(&self) -> Vec<ToolDefinition> {
+            vec![ToolDefinition {
+                name: "Read".into(),
+                description: "read".into(),
+                input_schema: serde_json::json!({}),
+                parallel_safe: false,
+            }]
+        }
+
+        async fn execute(
+            &self,
+            _tool_name: &str,
+            _input: serde_json::Value,
+            _cancel: CancellationToken,
+        ) -> Result<crate::domain::models::ToolResult, crate::domain::errors::ToolError> {
+            Ok(crate::domain::models::ToolResult {
+                tool_use_id: String::new(),
+                content: "ok".into(),
+                is_error: false,
+                images: vec![],
+            })
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct Limits {
+        max_turns: Option<u64>,
+        max_duration: Option<Duration>,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Interrupt {
+        Never,
+        /// Cancelled before the turn starts.
+        Before,
+        /// Cancelled once the first provider call is open and waiting.
+        WhilePending,
+    }
+
+    struct Run {
+        frames: Vec<String>,
+        rows: Vec<Row>,
+        message_counts: Vec<usize>,
+        spans: Vec<(String, ProviderSpan)>,
+        log: Vec<&'static str>,
+        stop: Option<AskLimitReason>,
+    }
+
+    impl Run {
+        /// Everything a client or the accounting can observe. Recording must
+        /// not change any of it.
+        fn observable(&self) -> (Vec<String>, Vec<Row>, Vec<usize>, Option<AskLimitReason>) {
+            (
+                self.frames.clone(),
+                self.rows.clone(),
+                self.message_counts.clone(),
+                self.stop,
+            )
+        }
+    }
+
+    fn usage(input: u32, output: u32) -> UsageInfo {
+        UsageInfo {
+            input_tokens: input,
+            output_tokens: output,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+            reasoning_tokens: None,
+            counters_observed: true,
+        }
+    }
+
+    fn usage_chunk(input: u32, output: u32) -> StreamChunk {
+        StreamChunk::Usage {
+            usage: usage(input, output),
+            session_id: None,
+        }
+    }
+
+    fn read_call() -> StreamChunk {
+        StreamChunk::ToolUse {
+            id: "t1".into(),
+            name: "Read".into(),
+            input: serde_json::json!({ "file_path": "f.txt" }),
+        }
+    }
+
+    async fn run(
+        scripts: Vec<Open>,
+        limits: Option<Limits>,
+        interrupt: Interrupt,
+        recording: bool,
+    ) -> Run {
+        let recorder = Arc::new(Recorder::default());
+        let provider = Arc::new(Sequence::new(scripts));
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+        let ask = limits.and_then(|limits| {
+            AskExecution::new(
+                limits.max_turns.and_then(NonZeroU64::new),
+                limits.max_duration,
+                None,
+                &crate::domain::models::AppConfig::default(),
+                stop_tx,
+            )
+        });
+        let cancel = CancellationToken::new();
+        if interrupt == Interrupt::Before {
+            cancel.cancel();
+        }
+        let (fut, mut rx) = turn_with(
+            Wiring {
+                provider: provider.clone(),
+                security: Arc::new(YoloSecurity),
+                tools: Arc::new(ReadTools),
+                gate: Gate::Open,
+                ask,
+                cancel: cancel.clone(),
+            },
+            &recorder,
+            recording,
+        );
+        let mut fut = Box::pin(fut);
+        if interrupt == Interrupt::WhilePending {
+            assert!(poll_once(&mut fut).await, "the provider call is still open");
+            cancel.cancel();
+        }
+        tokio::time::timeout(Duration::from_secs(30), fut)
+            .await
+            .expect("the turn finishes");
+        let frames = labels(&mut rx);
+        let rows = held(&recorder.rows).clone();
+        let log = held(&recorder.log).clone();
+        let message_counts = held(&provider.message_counts).clone();
+        Run {
+            frames,
+            rows,
+            message_counts,
+            spans: recorder.spans(),
+            log,
+            stop: stop_rx.try_recv().ok().map(|stop| stop.reason),
+        }
+    }
+
+    /// A provider retry inside one stream, then a verified tool continuation
+    /// that makes a second provider call.
+    fn retry_then_tool_continuation() -> Vec<Open> {
+        vec![
+            Open::Stream(vec![
+                StreamChunk::AccountingRetry {
+                    usage: Some(usage(10, 1)),
+                },
+                usage_chunk(20, 2),
+                read_call(),
+                terminal(StopReason::ToolUse),
+            ]),
+            Open::Stream(vec![
+                usage_chunk(5, 1),
+                text(),
+                terminal(StopReason::EndTurn),
+            ]),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_retry_stays_inside_one_span_and_a_tool_continuation_starts_another() {
+        let observed = Some(UsageProvenance::Observed);
+        // An `ask` limit settles the abandoned attempt exactly (10 + 20 in);
+        // the unlimited path keeps its old amount and cannot prove it.
+        let cases = [
+            (
+                Some(Limits {
+                    max_turns: Some(3),
+                    max_duration: None,
+                }),
+                [(30, 3, observed), (5, 1, observed)],
+            ),
+            (
+                None,
+                [(20, 2, Some(UsageProvenance::Unknown)), (5, 1, observed)],
+            ),
+        ];
+        for (index, (limits, rows)) in cases.into_iter().enumerate() {
+            let recorded = run(
+                retry_then_tool_continuation(),
+                limits,
+                Interrupt::Never,
+                true,
+            )
+            .await;
+            let plain = run(
+                retry_then_tool_continuation(),
+                limits,
+                Interrupt::Never,
+                false,
+            )
+            .await;
+            assert_eq!(
+                recorded.frames,
+                [
+                    "usage",
+                    "tool_use",
+                    "done:ToolUse",
+                    "tool_result",
+                    "usage",
+                    "text",
+                    "done:EndTurn"
+                ],
+                "case {index}: no retry marker or accounting chunk is a frame"
+            );
+            assert_eq!(recorded.rows, rows, "case {index}: one row per call");
+            assert_eq!(
+                recorded.message_counts,
+                vec![1, 3],
+                "case {index}: the continuation carries the tool exchange"
+            );
+            assert_eq!(
+                recorded.log,
+                vec!["ledger", "span", "ledger", "span"],
+                "case {index}: each span follows its own accounting"
+            );
+            assert_eq!(recorded.spans.len(), 2, "case {index}: one span per call");
+            for (session, span) in &recorded.spans {
+                assert_eq!(session, "sess-1", "case {index}");
+                assert_eq!(span.outcome(), OperationOutcome::Ok, "case {index}");
+                assert_eq!(span.validate(), Ok(()), "case {index}");
+            }
+            assert_ne!(recorded.spans[0].1.span_id(), recorded.spans[1].1.span_id());
+            assert_ne!(
+                recorded.spans[0].1.trace_id(),
+                recorded.spans[1].1.trace_id()
+            );
+            assert!(plain.spans.is_empty(), "case {index}");
+            assert_eq!(plain.observable(), recorded.observable(), "case {index}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_call_is_one_cancelled_span_and_writes_no_ledger_row() {
+        let limits = Some(Limits {
+            max_turns: Some(2),
+            max_duration: None,
+        });
+        let script = || vec![Open::Pending(vec![text()])];
+        let recorded = run(script(), limits, Interrupt::WhilePending, true).await;
+        let plain = run(script(), limits, Interrupt::WhilePending, false).await;
+        assert_eq!(recorded.frames, ["text"]);
+        assert!(recorded.rows.is_empty(), "an interrupted unproved call");
+        assert_eq!(recorded.message_counts, vec![1]);
+        assert_eq!(recorded.log, vec!["span"]);
+        assert_eq!(recorded.spans.len(), 1);
+        assert_eq!(recorded.spans[0].1.outcome(), OperationOutcome::Cancelled);
+        assert_eq!(recorded.spans[0].1.validate(), Ok(()));
+        assert!(plain.spans.is_empty());
+        assert_eq!(plain.observable(), recorded.observable());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_elapsed_deadline_is_one_deadline_span_on_the_virtual_clock() {
+        let limits = Some(Limits {
+            max_turns: None,
+            max_duration: Some(Duration::from_secs(1)),
+        });
+        let script = || vec![Open::Pending(vec![text()])];
+        let recorded = run(script(), limits, Interrupt::Never, true).await;
+        let plain = run(script(), limits, Interrupt::Never, false).await;
+        assert_eq!(recorded.frames, ["text"]);
+        assert!(recorded.rows.is_empty());
+        assert_eq!(recorded.log, vec!["span"]);
+        assert_eq!(recorded.stop, Some(AskLimitReason::MaxDuration));
+        assert_eq!(recorded.spans.len(), 1);
+        assert_eq!(recorded.spans[0].1.outcome(), OperationOutcome::Deadline);
+        assert_eq!(recorded.spans[0].1.validate(), Ok(()));
+        assert!(plain.spans.is_empty());
+        assert_eq!(plain.observable(), recorded.observable());
+    }
+
+    #[tokio::test]
+    async fn a_call_the_limits_never_admit_has_no_span_ledger_row_or_provider_call() {
+        let cases = [
+            (
+                Limits {
+                    max_turns: Some(2),
+                    max_duration: None,
+                },
+                Interrupt::Before,
+                None,
+            ),
+            (
+                Limits {
+                    max_turns: None,
+                    max_duration: Some(Duration::ZERO),
+                },
+                Interrupt::Never,
+                Some(AskLimitReason::MaxDuration),
+            ),
+        ];
+        for (index, (limits, interrupt, stop)) in cases.into_iter().enumerate() {
+            let script = || vec![Open::Stream(vec![terminal(StopReason::EndTurn)])];
+            let recorded = run(script(), Some(limits), interrupt, true).await;
+            let plain = run(script(), Some(limits), interrupt, false).await;
+            assert!(recorded.message_counts.is_empty(), "case {index}: no call");
+            assert!(recorded.spans.is_empty(), "case {index}: no span");
+            assert!(recorded.log.is_empty(), "case {index}: no ledger row");
+            assert!(recorded.frames.is_empty(), "case {index}");
+            assert_eq!(recorded.stop, stop, "case {index}");
+            assert_eq!(plain.observable(), recorded.observable(), "case {index}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_continuation_the_turn_limit_denies_leaves_exactly_one_span() {
+        let limits = Some(Limits {
+            max_turns: Some(1),
+            max_duration: None,
+        });
+        let script = || {
+            vec![
+                Open::Stream(vec![
+                    usage_chunk(7, 1),
+                    read_call(),
+                    terminal(StopReason::ToolUse),
+                ]),
+                Open::Stream(vec![terminal(StopReason::EndTurn)]),
+            ]
+        };
+        let recorded = run(script(), limits, Interrupt::Never, true).await;
+        let plain = run(script(), limits, Interrupt::Never, false).await;
+        assert_eq!(recorded.frames, ["usage", "tool_use", "done:ToolUse"]);
+        assert_eq!(
+            recorded.message_counts,
+            vec![1],
+            "the denied call never reached the provider"
+        );
+        assert_eq!(recorded.rows, [(7, 1, Some(UsageProvenance::Observed))]);
+        assert_eq!(recorded.log, vec!["ledger", "span"]);
+        assert_eq!(recorded.stop, Some(AskLimitReason::MaxTurns));
+        assert_eq!(recorded.spans.len(), 1);
+        assert_eq!(recorded.spans[0].1.outcome(), OperationOutcome::Ok);
+        assert!(plain.spans.is_empty());
+        assert_eq!(plain.observable(), recorded.observable());
     }
 }

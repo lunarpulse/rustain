@@ -102,6 +102,7 @@ impl AttachServer {
         chunk: &StreamChunk,
         turn: &mut AssistantTurnBuffer,
     ) -> bool {
+        self.registry.lock().await.observe_turn_chunk(chunk);
         if let Some(reply) = self.pending_channel_response_tx.lock().await.as_mut() {
             reply.fold.push(chunk);
         }

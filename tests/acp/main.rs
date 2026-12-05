@@ -21,5 +21,8 @@ mod acp_subprocess_no_listener;
 #[path = "../conformance_23_1_acp.rs"]
 mod conformance_23_1_acp;
 
+#[path = "../conformance_23_8_acp_trace.rs"]
+mod conformance_23_8_acp_trace;
+
 #[path = "../conformance_acp_zed.rs"]
 mod conformance_acp_zed;

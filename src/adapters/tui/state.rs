@@ -2096,6 +2096,80 @@ impl WaveViewState {
     }
 }
 
+/// An `AgentThenSubmit` turn deferred while a stream is active. The origin
+/// conversation and `local_input` travel with the text so they can never be
+/// separated: `local_input` is true only when the text came from a direct
+/// operator `@Agents/` input, and `origin` is the conversation that input was
+/// admitted for. The recording grant is never transferred to another session.
+pub struct PendingAgentThenSubmit {
+    pub origin: String,
+    pub text: String,
+    pub synthetic: bool,
+    pub local_input: bool,
+}
+
+/// What to do with a deferred turn once the active stream completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferredDisposition {
+    /// Submit into the active session; `grant` attaches local recording
+    /// (true exactly for operator-typed content).
+    Submit { grant: bool },
+    /// Operator-typed content whose origin is not the active writable
+    /// session: never submitted, never granted.
+    Withhold,
+}
+impl PendingAgentThenSubmit {
+    /// The grant is admitted only when the origin is still the active
+    /// conversation and that session is writable. Automatic (non-local)
+    /// follow-ups keep their legacy dispatch and never carry a grant.
+    pub fn disposition(&self, active_conversation: &str, writable: bool) -> DeferredDisposition {
+        match (
+            self.local_input,
+            self.origin == active_conversation && writable,
+        ) {
+            (true, false) => DeferredDisposition::Withhold,
+            (true, true) => DeferredDisposition::Submit { grant: true },
+            (false, _) => DeferredDisposition::Submit { grant: false },
+        }
+    }
+}
+
+/// An `@Agents/<name> [text]` activation waiting for agent discovery. The
+/// origin conversation, subject and direct-operator provenance travel as one
+/// object, so a tab change can never re-stamp them onto another session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingAgentActivation {
+    /// Conversation the input was typed in; `None` until the event loop stamps it.
+    pub origin: Option<String>,
+    pub name: String,
+    pub then_submit: Option<String>,
+    /// True only for a direct operator input stamped by the event loop.
+    pub direct: bool,
+}
+
+/// What to do with a pending discovery activation once discovery completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoveryDisposition {
+    /// Activate in the active session; `direct` selects the recorded
+    /// (`LocalAgentThenSubmit`) or automatic follow-up variant.
+    Activate { direct: bool },
+    /// Wrong or unwritable session: no activation, no send, no grant.
+    Withhold,
+}
+
+impl PendingAgentActivation {
+    pub fn disposition(&self, active_conversation: &str, writable: bool) -> DiscoveryDisposition {
+        if !self.direct {
+            return DiscoveryDisposition::Activate { direct: false };
+        }
+        if writable && self.origin.as_deref() == Some(active_conversation) {
+            DiscoveryDisposition::Activate { direct: true }
+        } else {
+            DiscoveryDisposition::Withhold
+        }
+    }
+}
+
 /// TUI-specific state for rendering.
 pub struct TuiState {
     pub active_tab_id: TabId,
@@ -2413,9 +2487,10 @@ pub struct TuiState {
     pub agent_suggestions: Vec<AutocompleteSuggestion>,
     pub active_agent_name: Option<String>,
     /// Pending agent activation queued while background discovery is in-flight.
-    /// Set by `submit_message` when registry is not yet discovered;
-    /// consumed by `AgentsDiscovered` handler in the event loop.
-    pub pending_agent_activation: Option<(String, Option<String>)>,
+    /// Set by `submit_message` (unstamped, automatic) and re-stamped by the
+    /// event loop with the origin conversation for a direct typed input;
+    /// consumed by the `AgentsDiscovered` handler in the event loop.
+    pub pending_agent_activation: Option<PendingAgentActivation>,
     pub team_proposal_conversation_id: Option<String>,
     #[cfg(feature = "a2a")]
     pub team_proposal_surface_tab_count: usize,
@@ -2424,7 +2499,11 @@ pub struct TuiState {
     /// Story 6-2a: pending AgentThenSubmit (synthetic task turn) queued
     /// when the event arrives while a stream is still active. Dispatched
     /// after the stream completes (TurnComplete handler).
-    pub pending_agent_then_submit: Option<(String, bool)>,
+    pub pending_agent_then_submit: Option<PendingAgentThenSubmit>,
+    /// Plan-task local dispatches deferred behind a streaming turn, FIFO, each
+    /// with its owning conversation. Drained only on that conversation's
+    /// turn completion, never through the shared untyped slot above.
+    pub pending_plan_dispatches: Vec<(String, String, crate::domain::events::PlanDispatch)>,
     /// Which assistant-turn count the last plan reminder was injected at.
     /// `None` when no reminder is pending.
     pub pending_plan_reminder_at_turn: Option<u32>,
@@ -2813,6 +2892,7 @@ impl TuiState {
             #[cfg(feature = "a2a")]
             team_proposal_withdrawal_pending: false,
             pending_agent_then_submit: None,
+            pending_plan_dispatches: Vec::new(),
             pending_plan_reminder_at_turn: None,
             plan_file_path: None,
             compacting: false,
@@ -3920,6 +4000,92 @@ mod tests {
         );
         assert!(s.is_wave_in_flight(), "the live marker is still wave B");
         assert_eq!(s.active_wave_id, Some(new_id));
+    }
+
+    fn deferred(origin: &str, local_input: bool) -> PendingAgentThenSubmit {
+        PendingAgentThenSubmit {
+            origin: origin.to_string(),
+            text: "task".to_string(),
+            synthetic: !local_input,
+            local_input,
+        }
+    }
+
+    #[test]
+    fn deferred_local_input_is_granted_only_for_same_writable_origin() {
+        assert_eq!(
+            deferred("a", true).disposition("a", true),
+            DeferredDisposition::Submit { grant: true }
+        );
+        assert_eq!(
+            deferred("a", true).disposition("a", false),
+            DeferredDisposition::Withhold
+        );
+    }
+
+    #[test]
+    fn deferred_local_input_is_withheld_after_tab_switch() {
+        // Deferred on tab `a`, active tab is now `b` (writable): no grant, no delivery.
+        assert_eq!(
+            deferred("a", true).disposition("b", true),
+            DeferredDisposition::Withhold
+        );
+        assert_eq!(
+            deferred("a", true).disposition("b", false),
+            DeferredDisposition::Withhold
+        );
+    }
+
+    #[test]
+    fn deferred_automatic_follow_up_never_carries_a_grant() {
+        for (active, writable) in [("a", true), ("a", false), ("b", true), ("b", false)] {
+            assert_eq!(
+                deferred("a", false).disposition(active, writable),
+                DeferredDisposition::Submit { grant: false }
+            );
+        }
+    }
+
+    fn discovery(origin: Option<&str>, direct: bool) -> PendingAgentActivation {
+        PendingAgentActivation {
+            origin: origin.map(str::to_string),
+            name: "reviewer".to_string(),
+            then_submit: Some("please look".to_string()),
+            direct,
+        }
+    }
+
+    #[test]
+    fn discovery_direct_input_activates_only_in_same_writable_origin() {
+        assert_eq!(
+            discovery(Some("a"), true).disposition("a", true),
+            DiscoveryDisposition::Activate { direct: true }
+        );
+        // Tab switched while discovery was in flight.
+        assert_eq!(
+            discovery(Some("a"), true).disposition("b", true),
+            DiscoveryDisposition::Withhold
+        );
+        // Same session but read-only.
+        assert_eq!(
+            discovery(Some("a"), true).disposition("a", false),
+            DiscoveryDisposition::Withhold
+        );
+        // Never stamped by the event loop: no origin to trust.
+        assert_eq!(
+            discovery(None, true).disposition("a", true),
+            DiscoveryDisposition::Withhold
+        );
+    }
+
+    #[test]
+    fn discovery_automatic_activation_keeps_legacy_dispatch_without_grant() {
+        for (active, writable) in [("a", true), ("a", false), ("b", true)] {
+            assert_eq!(
+                discovery(None, false).disposition(active, writable),
+                DiscoveryDisposition::Activate { direct: false }
+            );
+        }
     }
 }
 

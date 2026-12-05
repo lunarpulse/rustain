@@ -17,7 +17,7 @@ import venv
 PRODUCT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(".github/scripts/run-nightly-tui.py")
 WORKFLOW = PRODUCT / ".github/workflows/nightly-tui.yml"
-PLAIN = "anthropic, clipboard, mcp, meta-search, models-dev, ollama, openai, sandbox"
+PLAIN = "anthropic, clipboard, mcp, meta-search, models-dev, ollama, openai, otlp-http, sandbox, web-fetch"
 FEATURE = "a2a, " + PLAIN + ", p2p"
 LEDGER = {
     "plain": ["tests_tui/test_plain.py::test_history", "tests_tui/sub/test_plain.py::TestRoute::test_size[80x24]"],
@@ -78,6 +78,9 @@ class NightlyRunner(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name).resolve()
+        runner_home = tempfile.TemporaryDirectory(prefix=".rustain-runner-test-", dir=Path.home())
+        self.addCleanup(runner_home.cleanup)
+        self.runner_home = Path(runner_home.name).resolve()
         self.product = self.base / "product"
         (self.product / SCRIPT.parent).mkdir(parents=True)
         for script in (SCRIPT.name, "check-tui-skips.py"):
@@ -124,7 +127,7 @@ class NightlyRunner(unittest.TestCase):
         return subprocess.run(
             [str(self.python), str(SCRIPT), "--lane", lane, "--binary", str(binary or self.binary),
              "--root", str(root or self.root)], cwd=self.product, text=True, capture_output=True, timeout=15,
-            env={**os.environ, "PATH": f"{self.shims}:{os.defpath}", "HOME": str(self.base / "ambient-home"),
+            env={**os.environ, "PATH": f"{self.shims}:{os.defpath}", "HOME": str(self.runner_home),
                  "ANTHROPIC_API_KEY": "ambient-secret", "OPENAI_API_KEY": "ambient-secret",
                  "GITHUB_TOKEN": "ambient-secret", "TERM": "ambient-term", "TMPDIR": str(self.base),
                  "RUSTAIN_J21_VIEWPORT": "130x30", "RUSTAIN_TUI_BINARY": "/ambient/binary",
@@ -179,7 +182,10 @@ class NightlyRunner(unittest.TestCase):
                 scratch = Path(env["TMPDIR"])
                 self.assertEqual(scratch.parent, Path("/tmp"))
                 self.assertLess(len(str(scratch)), 24)
-                self.assertEqual(Path(env["HOME"]).parent, scratch)
+                home = Path(env["HOME"])
+                self.assertEqual(home.parent, self.runner_home)
+                self.assertFalse(home.is_relative_to(scratch.parent))
+                self.assertFalse(home.exists())
                 self.assertIn(f"--basetemp={scratch / 'p'}", argv)
                 self.assertFalse(scratch.exists())
                 log = (root / "pytest.log").read_text()

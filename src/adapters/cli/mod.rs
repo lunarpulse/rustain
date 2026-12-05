@@ -6,6 +6,10 @@ pub mod commands;
 pub mod completions;
 pub mod config_cmd;
 pub mod doctor;
+pub mod export;
+mod export_file;
+#[cfg(feature = "otlp-http")]
+mod export_otlp;
 pub mod init;
 pub mod init_channel;
 pub mod migrate;

@@ -40,10 +40,38 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(600);
 const DEFAULT_CONCURRENCY_LIMIT: usize = 8;
 
+/// How a scheduled job ended, as the daemon reports it to attached operators.
+/// Daemon shutdown is never reported: that completion is not delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CronOutcome {
+    Completed,
+    Failed,
+    TimedOut,
+    Skipped,
+    /// The turn ended at its output limit: the reply may be cut short.
+    Incomplete,
+}
+
+impl CronOutcome {
+    /// Status-only sentence: names the job and how it ended, nothing else.
+    pub fn summary(self, job_name: &str) -> String {
+        let name: String = job_name.chars().filter(|c| !c.is_control()).collect();
+        let status = match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::TimedOut => "timed out",
+            Self::Skipped => "was skipped",
+            Self::Incomplete => "stopped before finishing",
+        };
+        format!("Scheduled job '{name}' {status}.")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CronCompletion {
     pub job_name: String,
     pub result_text: String,
+    pub outcome: CronOutcome,
 }
 
 #[derive(Clone)]
@@ -449,6 +477,16 @@ enum CronMarker {
 }
 
 impl CronMarker {
+    fn outcome(self) -> CronOutcome {
+        match self {
+            Self::RuntimeUnavailable | Self::Failed | Self::Disconnected => CronOutcome::Failed,
+            Self::LedgerUnreadable | Self::BudgetReached(_) => CronOutcome::Skipped,
+            Self::Timeout(_) => CronOutcome::TimedOut,
+            // Never delivered; a cancelled job is not a success.
+            Self::Shutdown => CronOutcome::Failed,
+        }
+    }
+
     fn with_reply(self, reply: &str) -> String {
         let mut marker = match self {
             Self::RuntimeUnavailable => "[cron: failed — runtime unavailable]".to_string(),
@@ -488,6 +526,7 @@ async fn finish_cron_job(
     conversation: &mut Conversation,
     marker: Option<CronMarker>,
     reply: String,
+    degraded: Option<CronOutcome>,
 ) {
     let marker = if task.shutdown.is_cancelled() {
         Some(CronMarker::Shutdown)
@@ -499,6 +538,10 @@ async fn finish_cron_job(
         record_cron_marker(conversation, marker.with_reply(&reply));
     }
     save_cron_session(conversation, task.storage.as_ref()).await;
+    let outcome = marker
+        .map(CronMarker::outcome)
+        .or(degraded)
+        .unwrap_or(CronOutcome::Completed);
     let (marker_text, notification) = if task.shutdown.is_cancelled() {
         (None, None)
     } else {
@@ -508,7 +551,10 @@ async fn finish_cron_job(
             .map(|message| message.content.clone());
         let notification = task.job.forward.then(|| {
             let result = marker_text.as_deref().unwrap_or(&reply);
-            format!("[cron: {}] {result}", task.job.name)
+            (
+                outcome.summary(&task.job.name),
+                format!("[cron: {}] {result}", task.job.name),
+            )
         });
         (marker_text, notification)
     };
@@ -530,16 +576,17 @@ async fn finish_cron_job(
             .send(CronCompletion {
                 job_name: task.job.name.clone(),
                 result_text: marker_text.unwrap_or(reply),
+                outcome,
             })
             .is_err()
         {
             tracing::warn!(job = %task.job.name, "cron: completion dropped — forwarder exited");
         }
-        if let Some(text) = notification {
+        if let Some((summary, text)) = notification {
             tokio::select! {
                 biased;
                 _ = task.shutdown.cancelled() => {}
-                result = async { task.channel.notify(&text).await } => {
+                result = async { task.channel.notify_completion(&summary, Some(&text)).await } => {
                     if let Err(error) = result {
                         tracing::warn!(job = %task.job.name, %error, "cron: forward failed");
                     }
@@ -566,6 +613,7 @@ async fn run_job(task: CronJobTask) {
                 &mut conversation,
                 Some(CronMarker::RuntimeUnavailable),
                 String::new(),
+                None,
             )
             .await;
             return;
@@ -588,7 +636,7 @@ async fn run_job(task: CronJobTask) {
             }
         };
         if let Some(marker) = marker {
-            finish_cron_job(&task, &mut conversation, Some(marker), String::new()).await;
+            finish_cron_job(&task, &mut conversation, Some(marker), String::new(), None).await;
             return;
         }
     }
@@ -598,6 +646,7 @@ async fn run_job(task: CronJobTask) {
             &mut conversation,
             Some(CronMarker::Shutdown),
             String::new(),
+            None,
         )
         .await;
         return;
@@ -634,6 +683,7 @@ async fn run_job(task: CronJobTask) {
     let mut reply = TurnReplyFold::default();
     let mut terminal = None;
     let mut disconnected = false;
+    let mut errored = false;
     let interrupted = {
         let record = async {
             if let Err(error) = task.storage.save_conversation(&conversation).await {
@@ -650,6 +700,7 @@ async fn run_job(task: CronJobTask) {
                         reply.push(&chunk);
                         if let StreamChunk::Error { content } = &chunk {
                             tracing::warn!(job = %task.job.name, %content, "cron: turn stream error");
+                            errored = true;
                         }
                         if let StreamChunk::TurnComplete { stop_reason } = &chunk {
                             if *stop_reason != StopReason::ToolUse {
@@ -667,6 +718,7 @@ async fn run_job(task: CronJobTask) {
                         ..
                     }) => {
                         tracing::warn!(job = %task.job.name, %message, "cron: turn error notice");
+                        errored = true;
                     }
                     Some(_) => {}
                     None => break,
@@ -707,7 +759,23 @@ async fn run_job(task: CronJobTask) {
         _ if disconnected => Some(CronMarker::Disconnected),
         _ => Some(CronMarker::Failed),
     });
-    finish_cron_job(&task, &mut conversation, marker, reply.into_string()).await;
+    // The stored and forwarded text is unchanged; only the status-only notice
+    // distinguishes a turn that errored or hit its output limit from a clean one.
+    let degraded = if errored {
+        Some(CronOutcome::Failed)
+    } else if matches!(terminal, Some(StopReason::MaxTokens)) {
+        Some(CronOutcome::Incomplete)
+    } else {
+        None
+    };
+    finish_cron_job(
+        &task,
+        &mut conversation,
+        marker,
+        reply.into_string(),
+        degraded,
+    )
+    .await;
 }
 
 fn new_cron_conversation(session_id: &str, job_name: &str, created_at: i64) -> Conversation {
@@ -1603,6 +1671,7 @@ prompt = "nope"
         let cc = CronCompletion {
             job_name: "morning-briefing".into(),
             result_text: "3 commits yesterday".into(),
+            outcome: CronOutcome::Completed,
         };
         assert_eq!(cc.job_name, "morning-briefing");
         assert_eq!(cc.result_text, "3 commits yesterday");
@@ -1614,6 +1683,7 @@ prompt = "nope"
         let cc = CronCompletion {
             job_name: "daily".into(),
             result_text: "all good".into(),
+            outcome: CronOutcome::Completed,
         };
         let formatted = format!("[cron: {}] {}", cc.job_name, cc.result_text);
         assert_eq!(formatted, "[cron: daily] all good");

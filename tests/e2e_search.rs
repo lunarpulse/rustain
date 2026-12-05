@@ -85,8 +85,9 @@ fn make_state_with_focus(focus: FocusState) -> TuiState {
     s
 }
 
-fn render_search_frame(state: &TuiState) -> Terminal<TestBackend> {
+fn render_search_frame(state: &TuiState) -> (Terminal<TestBackend>, usize) {
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let mut stage_row = 0;
     terminal
         .draw(|frame| {
             let layout = compute_layout(
@@ -98,6 +99,7 @@ fn render_search_frame(state: &TuiState) -> Terminal<TestBackend> {
             )
             .unwrap();
             let shell = Shell::new(frame.area(), &layout);
+            stage_row = shell.chat_pane.y as usize;
             presentation::compose(
                 frame,
                 state,
@@ -109,7 +111,7 @@ fn render_search_frame(state: &TuiState) -> Terminal<TestBackend> {
             );
         })
         .unwrap();
-    terminal
+    (terminal, stage_row)
 }
 
 fn render_once(
@@ -162,20 +164,95 @@ fn render_once(
 
 // ── AC1: Ctrl+F opens within-conversation search bar ───────────────────────
 
+/// Rows of the production-composed frame plus the Stage (chat-pane) row index.
+fn painted_rows(state: &TuiState) -> (Vec<String>, usize) {
+    let (terminal, stage_row) = render_search_frame(state);
+    let buffer = terminal.backend().buffer();
+    let width = buffer.area.width as usize;
+    let rows = buffer
+        .content()
+        .chunks(width)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+        .collect();
+    (rows, stage_row)
+}
+
 #[test]
 fn test_e2e_ctrl_f_opens_search_bar() {
-    // S16.8: Ctrl+F in Chat focus → ScrollFullPageDown (narrow override).
-    // Search overlay opens via Ctrl+F in Input focus (empty buffer).
+    // Actual bound route: Chat-focus Ctrl+F is a page scroll (S16.8 narrow
+    // override), so Stage search opens from Input focus with an empty buffer.
+    // Seam: handle_input(real key) → handlers::search::handle_search_action
+    // (production effect) → presentation::compose (painted Stage row).
+    let conversation = make_conversation(vec![
+        "Hello there",
+        "This line is searchable once",
+        "Another message",
+    ]);
+    let mut tabs = TabManager::new(tokio_util::sync::CancellationToken::new());
+    tabs.active_tab_mut().conversation = conversation.clone();
     let mut state = make_state_with_focus(FocusState::Input);
     state.input_buffer.clear();
+
+    let (rows, _) = painted_rows(&state);
+    assert!(
+        rows.iter().all(|row| !row.contains("Search:")),
+        "no Search row may be painted before Ctrl+F"
+    );
+
     let action = handle_input(&mut state, &DomainInputEvent::SpecialKey(DomainKey::CtrlF));
     assert_eq!(action, InputAction::OpenSearch);
-    assert_eq!(state.modal_stack.top().unwrap().surface, Surface::Search);
-    assert!(rustain::adapters::tui::presentation::is_open(
-        &state,
-        Surface::Search
-    ));
+    search::handle_search_action(&mut tabs, &mut state, &conversation, &action);
+    assert!(presentation::is_open(&state, Surface::Search));
     assert_eq!(state.search_state.substate, SearchSubstate::Typing);
+    assert_eq!(state.search_state.owning_tab, Some(tabs.active_tab_id()));
+
+    let (rows, stage_row) = painted_rows(&state);
+    for (y, row) in rows.iter().enumerate() {
+        assert_eq!(
+            row.contains("Search:"),
+            y == stage_row,
+            "Search row must be painted only on the Stage row {stage_row}; row {y}: {row:?}"
+        );
+    }
+    assert!(rows[stage_row].trim_start().starts_with("Search:"));
+    assert!(rows[stage_row].contains("0/0"), "{:?}", rows[stage_row]);
+
+    for c in "searchable".chars() {
+        let action = handle_input(&mut state, &DomainInputEvent::KeyPress(c));
+        assert_eq!(action, InputAction::SearchQueryChanged);
+        search::handle_search_action(&mut tabs, &mut state, &conversation, &action);
+    }
+    assert_eq!(state.search_state.query.as_str(), "searchable");
+    assert!(
+        state.input_buffer.is_empty(),
+        "query keys must not edit base input"
+    );
+    assert!(presentation::is_open(&state, Surface::Search));
+    // The actual matching context: the production rescan found the one message.
+    assert_eq!(state.search_state.matches.len(), 1);
+    assert_eq!(state.search_state.matches[0].message_index, 1);
+
+    let (rows, stage_row) = painted_rows(&state);
+    let row = rows[stage_row].trim();
+    let query = row
+        .strip_prefix("Search:")
+        .and_then(|rest| rest.strip_suffix("1/1"))
+        .expect("Stage row is `Search: <query> 1/1`");
+    assert_eq!(query.trim(), "searchable", "{row:?}");
+    assert_eq!(rows.iter().filter(|r| r.contains("Search:")).count(), 1);
+
+    let action = handle_input(&mut state, &DomainInputEvent::SpecialKey(DomainKey::Esc));
+    assert_eq!(action, InputAction::CloseSearch);
+    search::handle_search_action(&mut tabs, &mut state, &conversation, &action);
+    assert!(!presentation::is_open(&state, Surface::Search));
+    assert!(state.search_state.pre_search_view.is_none());
+    let (rows, _) = painted_rows(&state);
+    assert!(
+        rows.iter().all(|row| !row.contains("Search:")),
+        "Esc must remove the painted Search row"
+    );
+    assert!(state.input_buffer.is_empty());
+    assert_eq!(state.focus, FocusState::Input);
 }
 
 #[test]
@@ -190,21 +267,6 @@ fn test_e2e_ctrl_f_from_input_with_pending_text_is_ignored() {
         Surface::Search
     ));
     assert_eq!(state.focus, FocusState::Input);
-}
-
-#[test]
-fn test_e2e_ctrl_f_from_input_with_empty_buffer_opens_search() {
-    // AC1 (party-mode Fix 16): Ctrl+F in Input focus opens search overlay
-    // when the input buffer is empty.
-    let mut state = make_state_with_focus(FocusState::Input);
-    state.input_buffer.clear();
-    let action = handle_input(&mut state, &DomainInputEvent::SpecialKey(DomainKey::CtrlF));
-    assert_eq!(action, InputAction::OpenSearch);
-    assert_eq!(state.modal_stack.top().unwrap().surface, Surface::Search);
-    assert!(rustain::adapters::tui::presentation::is_open(
-        &state,
-        Surface::Search
-    ));
 }
 
 // ── AC2: Live incremental highlighting ─────────────────────────────────────
@@ -402,7 +464,7 @@ fn test_e2e_search_bar_renders_counter_when_matches_exist() {
         },
     ];
     state.search_state.focused_match_index = 0;
-    let terminal = render_search_frame(&state);
+    let (terminal, _) = render_search_frame(&state);
     let text = common::buffer_text(&terminal);
     assert!(text.contains("Search:"));
     assert!(text.contains("test"));
@@ -415,7 +477,7 @@ fn test_e2e_search_bar_shows_no_matches_found_when_query_has_zero_matches() {
     reducer::open(&mut state, Surface::Search);
     state.search_state.query = "xyzzy".into();
     // matches intentionally empty
-    let terminal = render_search_frame(&state);
+    let (terminal, _) = render_search_frame(&state);
     let text = common::buffer_text(&terminal);
     assert!(text.contains("No matches found"));
 }
@@ -425,7 +487,7 @@ fn test_e2e_search_bar_shows_zero_zero_when_query_empty() {
     let mut state = TuiState::new(80, 24);
     reducer::open(&mut state, Surface::Search);
     // query empty, matches empty
-    let terminal = render_search_frame(&state);
+    let (terminal, _) = render_search_frame(&state);
     let text = common::buffer_text(&terminal);
     assert!(text.contains("0/0"));
 }

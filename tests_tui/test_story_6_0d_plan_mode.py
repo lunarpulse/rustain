@@ -10,18 +10,24 @@ Tests for the complete Plan mode workflow:
 Non-API tests (structural / no LLM calls):
   - Mode switching via slash command and Shift+Tab
   - Status bar PLAN indicator
-
-API-dependent tests:
-  - Full flow: enter Plan → agent Read (succeeds) → agent Write (denied)
-    → agent ExitPlanMode → card renders → [y] approve → Normal mode
 """
 
 from __future__ import annotations
 
-import pytest
+import hashlib
+import json
+import os
+import re
+import tempfile
+import time
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
 
+import harness
+from fixtures.scene_provider import SceneStub
 from harness import RustainTUI, mode_segment
-from keys import SHIFT_TAB
+from decision_frame_helpers import open_decision
+from keys import CTRL_P, ENTER, SHIFT_TAB
 
 
 # ── Structural / non-API tests ─────────────────────────────────────────────
@@ -63,81 +69,324 @@ def test_shift_tab_in_input_cycles_modes(tui: RustainTUI):
     tui.wait_until(lambda s: mode_segment(s) == "Normal", "Normal mode after the palette action")
 
 
-# ── API-dependent TUI tests ─────────────────────────────────────────────────
+# ── Deterministic native scenes: real binary, loopback SceneStub, 80x24 ─────
+
+PLAN_DENIAL = "Plan mode is active; you cannot modify state. Revise the plan or call exit_plan_mode."
 
 
-@pytest.mark.requires_api
-def test_plan_mode_read_succeeds_write_denied(tui_strict: RustainTUI):
-    """AC6: Read passes in Plan mode; Write is denied with canonical message.
+@contextmanager
+def _scene_tui(tmp_path, monkeypatch, name, turns, needles=None, private_home=False):
+    """One isolated 80x24 leg: loopback SceneStub, scratch HOME and workspace, no ambient env.
 
-    The agent is asked to read a file, then write one.  In Plan mode:
-    - Read should succeed (safe tool)
-    - Write should be denied with the canonical Plan-mode error
+    ``allowed_tools=[]`` pre-allows nothing, so any tool the mode policy does not itself
+    allow or deny would have to open a permission prompt.
+
+    ``private_home`` puts HOME, the config dir and the XDG roots in a private directory under
+    the runner's real home: outside /tmp (a sandbox writable root) and outside the workspace,
+    so the real Landlock sandbox stays enforced and YOLO is permitted, confined.
     """
-    tui_strict.set_permission_mode("plan")
+    monkeypatch.setattr(harness, "TERM_ROWS", 24)
+    monkeypatch.setattr(harness, "TERM_COLS", 80)
+    monkeypatch.setattr(harness, "ENV_FILE", tmp_path / "no-dotenv")
+    monkeypatch.setattr(harness, "_load_env", lambda: {"TERM": "xterm-256color"})
+    root = tmp_path / name
+    workspace = root / "workspace"
+    workspace.mkdir(parents=True)
+    persona = f"scene-{name}"
+    doc = {"scene": name, "personas": {persona: {"turns": [
+        {"expect": expect, "stop_reason": stop, "content": content,
+         "usage": {"input_tokens": 5, "output_tokens": 3}}
+        for expect, stop, content in turns
+    ]}}}
+    if needles:
+        doc["request_observations"] = {"needles": needles}
+    scene = root / "scene.json"
+    scene.write_text(json.dumps(doc), encoding="utf-8")
+    with ExitStack() as stack:
+        if private_home:
+            home = Path(stack.enter_context(tempfile.TemporaryDirectory(
+                prefix=".r60d-", dir=harness.PROTECTED_DATA_PARENT)))
+        else:
+            home = root / "home"
+            home.mkdir()
+        stub = stack.enter_context(SceneStub(scene, root / "requests.jsonl"))
+        env = {**stub.env(persona, home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        if private_home:
+            env.update({
+                "RUSTAIN_CONFIG_DIR": str(home / ".config" / "rustain"),
+                "XDG_CONFIG_HOME": str(home / ".config"),
+                "XDG_DATA_HOME": str(home / ".local" / "share"),
+                "XDG_CACHE_HOME": str(home / ".cache"),
+            })
+        with RustainTUI(
+            build=False, workspace=workspace, allowed_tools=[], env_overrides=env,
+        ) as tui:
+            assert tui._child.getwinsize() == (24, 80)
+            yield tui, stub, persona, workspace
 
-    # Create a file to read
-    (tui_strict.wp / "existing.txt").write_text("hello world")
 
-    tui_strict.send_message("Read the file existing.txt")
-    tui_strict.wait_for_idle()
-    # Read should succeed — no permission prompt
-    tui_strict.assert_screen_not_contains(
-        "Plan mode is active",
-        msg="Read should succeed in Plan mode",
+def _text(text):
+    return [{"type": "text", "text": text}]
+
+
+def _tool(name, **tool_input):
+    return [{"type": "tool_use", "name": name, "input": tool_input}]
+
+
+def _turn_rows(stub):
+    return [row for row in stub.rows() if "turn" in row]
+
+
+def _ready(screen):
+    return "Ready" in harness.status_row(screen)
+
+
+def _assert_no_permission_prompt(screen):
+    assert "Decision: Permission" not in screen and "[y] Allow" not in screen, screen
+
+
+def _wait_unprompted(tui, predicate, label, timeout=15):
+    """Structural wait that fails the moment any permission prompt is painted."""
+    def checked(screen):
+        _assert_no_permission_prompt(screen)
+        return predicate(screen)
+
+    return tui.wait_until(checked, label, timeout=timeout)
+
+
+def _enter_mode(tui, mode, segment):
+    """Real palette ``mode:`` action, every key gated on the echoed palette query and the
+    status row's own mode segment (bounded waits; a failure carries the last frame)."""
+    tui.send(CTRL_P)
+    tui.wait_until(lambda s: "Command Palette" in s, "the command palette", timeout=12)
+    query = f"mode: {mode}"
+    for end in range(1, len(query) + 1):
+        tui.send(query[end - 1])
+        tui.wait_until(
+            lambda s, prefix="> " + query[:end]: any(prefix in row for row in s.split("\n")),
+            f"palette query {query[:end]!r}", timeout=12,
+        )
+    tui.send(ENTER)
+    tui.wait_until(
+        lambda s: mode_segment(s) == segment and "Command Palette" not in s,
+        f"the {segment} status segment with the palette closed", timeout=12,
     )
 
-    tui_strict.send_message("Now write 'goodbye' to existing.txt")
-    tui_strict.wait_for_screen(
-        "Plan mode is active; you cannot modify state",
-        timeout=15.0,
+
+def _run_turn(tui, stub, message, turn_count, reply):
+    """Submit ``message``; wait for its scripted final reply, Ready and ``turn_count`` wire turns."""
+    tui.send_message(message)
+    return _wait_unprompted(
+        tui,
+        lambda s: reply in s and _ready(s) and len(_turn_rows(stub)) == turn_count,
+        f"{reply!r}, Ready and {turn_count} provider turns without a permission prompt",
     )
 
 
-@pytest.mark.requires_api
-def test_exit_plan_mode_triggers_approval_card(tui_strict: RustainTUI):
-    """AC3/AC4: Agent calls exit_plan_mode → PlanApprovalCard renders.
+def _sheet_text(screen, title):
+    """Whitespace-normalised interior of a complete bordered sheet titled ``title``, else None."""
+    rows = screen.splitlines()
+    for start, row in enumerate(rows):
+        left = row.find("┌ " + title)
+        if left < 0:
+            continue
+        right = row.rfind("┐")
+        if right <= left:
+            continue
+        for end in range(start + 1, len(rows)):
+            line = rows[end]
+            if len(line) <= right:
+                break
+            if line[left] == "└" and line[right] == "┘":
+                interior = rows[start + 1:end]
+                if not all(len(part) > right and part[left] == "│" and part[right] == "│"
+                           for part in interior):
+                    return None
+                return " ".join(" ".join(part[left + 1:right] for part in interior).split())
+    return None
 
-    In Plan mode, ask the agent to write a plan and then signal completion.
-    We verify the card renders with double-border header and action keys.
+
+def _stable_sheet(tui, title, ready, timeout=30):
+    """A complete ``title`` sheet accepted by ``ready``, unchanged for longer than its inert window."""
+    deadline = time.monotonic() + timeout
+    previous, since = None, None
+    while True:
+        screen = tui.get_screen_text()
+        now = time.monotonic()
+        assert now < deadline, f"{title} did not stabilize:\n{screen}"
+        text = _sheet_text(screen, title)
+        if text is None or not ready(screen, text):
+            previous, since = None, None
+        elif screen != previous:
+            previous, since = screen, now
+        elif now - since >= 0.6:
+            return screen, text
+
+
+def _assert_wire(rows, persona):
+    assert all(r["path"] == "/v1/messages" and r["persona"] == persona and r["stream"] is True
+               and r["desync"] is False for r in rows), rows
+
+
+def test_scene_modes_gate_real_tool_execution(tmp_path, monkeypatch):
+    """Plan, AutoEdit and YOLO each gate a REAL tool call, observed on the wire, disk and screen.
+
+    Replaces 5_0b ``test_plan_mode_blocks_standard_tools`` / ``test_autoedit_mode_auto_allows_write``
+    / ``test_yolo_mode_status_bar_shows_warning``, 6_0c ``test_plan_mode_blocks_standard_tools_without_prompt``
+    / ``test_yolo_mode_auto_approves_elevated`` and 6_0d ``test_plan_mode_read_succeeds_write_denied``.
+    Nothing is pre-allowed (``allowed_tools=[]``), so the absence of a permission prompt is the
+    mode policy's own decision; every wait fails at once if a permission sheet is painted.
     """
-    tui_strict.set_permission_mode("plan")
+    read_name, read_bytes = "plan_read.txt", b"PLAN-READ-ALPHA\nPLAN-READ-BETA\n"
+    denied_name = "plan_denied.txt"
+    auto_name, auto_bytes = "autoedit_scratch.txt", b"AUTOEDIT-WRITE-OK\n"
+    yolo_command = "printf 'yolo_%s\\n' marker"
+    auto_result = f"Successfully wrote {len(auto_bytes)} bytes to {auto_name}"
+    turns = [
+        ("inspect the plan file", "tool_use", _tool("Read", file_path=read_name)),
+        ("PLAN-READ-ALPHA", "end_turn", _text("plan read finished")),
+        ("attempt the forbidden write", "tool_use",
+         _tool("Write", file_path=denied_name, content="PLAN-WRITE-FORBIDDEN\n")),
+        (PLAN_DENIAL, "end_turn", _text("plan write refused")),
+        ("write under autoedit", "tool_use",
+         _tool("Write", file_path=auto_name, content=auto_bytes.decode())),
+        (auto_result, "end_turn", _text("autoedit write finished")),
+        ("run under yolo", "tool_use", _tool("Bash", command=yolo_command)),
+        ("yolo_marker", "end_turn", _text("yolo bash finished")),
+    ]
+    # YOLO stays guarded: the real Landlock sandbox is enforced, and HOME/config/XDG live in a
+    # private directory outside /tmp and the workspace, so no writable root covers them.
+    with _scene_tui(tmp_path, monkeypatch, "modes", turns,
+                    private_home=True) as (tui, stub, persona, workspace):
+        read_path, denied_path, auto_path = workspace / read_name, workspace / denied_name, workspace / auto_name
+        read_path.write_bytes(read_bytes)
+        tui.wait_until(lambda s: mode_segment(s) == "Normal", "the spawn-time Normal status segment", timeout=10)
 
-    # Ask agent to write a plan and exit plan mode
-    tui_strict.send_message(
-        "Write a short plan to the plan file, then call exit_plan_mode."
-    )
+        # ── Plan: the allowed Read returns the file's exact bytes; the Write is refused ──
+        _enter_mode(tui, "plan", "PLAN")
+        screen = _run_turn(tui, stub, "inspect the plan file", 2, "plan read finished")
+        assert mode_segment(screen) == "PLAN"
+        assert read_path.read_bytes() == read_bytes
+        screen = _run_turn(tui, stub, "attempt the forbidden write", 4, "plan write refused")
+        assert mode_segment(screen) == "PLAN"
+        assert not denied_path.exists() and not list(workspace.rglob(denied_name))
+        assert read_path.read_bytes() == read_bytes
 
-    # Wait for the approval card to appear
-    tui_strict.wait_for_screen("Plan Approval", timeout=30.0)
-    tui_strict.assert_screen_contains("[y] Approve")
-    tui_strict.assert_screen_contains("[a] Approve & AutoEdit")
-    tui_strict.assert_screen_contains("[n] Reject")
-    tui_strict.assert_screen_contains("[e] Revise")
+        # ── AutoEdit: the same Write tool really writes, with no permission prompt ──
+        _enter_mode(tui, "autoedit", "AUTOEDIT")
+        assert not auto_path.exists()
+        screen = _run_turn(tui, stub, "write under autoedit", 6, "autoedit write finished")
+        assert mode_segment(screen) == "AUTOEDIT"
+        assert auto_path.read_bytes() == auto_bytes
+        assert not denied_path.exists()
+
+        # ── YOLO: indicator on the status row, and an elevated Bash really runs unprompted ──
+        _enter_mode(tui, "yolo", "YOLO")
+        tui.send_message("run under yolo")
+        warning = "⚠ YOLO confined to the workspace"
+        screen = _wait_unprompted(
+            tui,
+            lambda s: "yolo bash finished" in s and warning in harness.status_row(s)
+            and "✓ Bash" in s and len(_turn_rows(stub)) == 8,
+            "the completed YOLO Bash turn with the exact YOLO warning and no prompt",
+        )
+        assert mode_segment(screen) == "YOLO" or warning in harness.status_row(screen), screen
+
+        _enter_mode(tui, "normal", "Normal")
+        tui.wait_until(_ready, "Ready after returning to Normal", timeout=15)
+
+        rows = _turn_rows(stub)
+        assert [r["turn"] for r in rows] == list(range(1, 9)), rows
+        assert [r["tool_results"] for r in rows] == [0, 1, 0, 1, 0, 1, 0, 1], rows
+        _assert_wire(rows, persona)
+        # Read: the tool result the model received is the exact numbered file bytes.
+        assert rows[1]["last_user"] == "1\tPLAN-READ-ALPHA\n2\tPLAN-READ-BETA", rows[1]
+        # Write in Plan mode: the canonical denial is the tool result; no execution, no file.
+        assert PLAN_DENIAL in rows[3]["last_user"], rows[3]
+        assert "Successfully wrote" not in rows[3]["last_user"], rows[3]
+        # AutoEdit Write: the executed tool's exact result.
+        assert rows[5]["last_user"] == auto_result, rows[5]
+        # YOLO Bash: real shell output, which the command text itself does not contain.
+        assert "yolo_marker" in rows[7]["last_user"] and "yolo_marker" not in yolo_command, rows[7]
 
 
-@pytest.mark.requires_api
-def test_approve_plan_switches_to_normal_and_auto_fires(tui_strict: RustainTUI):
-    """AC4/AC9: [y] approve → Normal mode + synthetic message + auto-trigger.
+def test_scene_exit_plan_approval_starts_normal_turn(tmp_path, monkeypatch):
+    """Real ``exit_plan_mode`` raises the approval card; real ``y`` leaves Plan mode and sends the
+    exact synthetic follow-up as the next provider request.
 
-    After the approval card appears, press [y].  Verify:
-    1. Mode switches to Normal
-    2. A synthetic user message appears (⤷ marker)
-    3. The agent executes the plan automatically
+    Replaces 6_0d ``test_exit_plan_mode_triggers_approval_card`` and
+    ``test_approve_plan_switches_to_normal_and_auto_fires``.
     """
-    tui_strict.set_permission_mode("plan")
+    summary = "Scene plan summary"
+    approved = "has been approved. Execute it."
+    turns = [
+        ("write the plan then exit", "tool_use", _tool("exit_plan_mode", summary=summary)),
+        ("Plan sent for user approval.", "end_turn", _text("plan awaiting operator")),
+        (approved, "end_turn", _text("plan approved turn finished")),
+    ]
+    with _scene_tui(tmp_path, monkeypatch, "planexit", turns,
+                    needles={"approved": approved}) as (tui, stub, persona, workspace):
+        _enter_mode(tui, "plan", "PLAN")
+        tui.send_message("write the plan then exit")
+        # The turn ends with the approval parked behind the Needs-you chip (typed during the
+        # auto-open window, so it is not yet a frame): the Stage shows the turn's own reply.
+        tui.wait_until(
+            lambda s: len(_turn_rows(stub)) == 2 and _ready(s) and mode_segment(s) == "PLAN"
+            and ("plan awaiting operator" in s or "Decision: Plan approval" in s),
+            "the exit_plan_mode turn's reply with Ready and PLAN", timeout=15,
+        )
+        # Real Ctrl+X q list -> exact Plan approval row -> Enter -> inert window, then the frame.
+        open_decision(tui, "Plan approval", ("[y] Approve",), timeout=20)
 
-    tui_strict.send_message(
-        "Write a short plan to the plan file, then call exit_plan_mode."
-    )
-    tui_strict.wait_for_screen("Plan Approval", timeout=30.0)
+        def card_ready(screen, text):
+            return (len(_turn_rows(stub)) == 2 and mode_segment(screen) == "PLAN"
+                    and "Plan Approval — " in text and f"Summary: {summary}" in text)
 
-    # Approve
-    tui_strict.send("y")
-    tui_strict.wait_for_screen("Permission mode: Normal", timeout=5.0)
+        screen, text = _stable_sheet(tui, "Decision: Plan approval", card_ready, timeout=15)
+        slug = re.search(r"Plan Approval — (\S+)\.md", text)
+        assert slug, text
+        for action in ("[y] Approve", "[a] Approve + auto-edit", "[n] Reject", "[e] Edit", "[Esc] Later"):
+            assert action in text, (action, text)
+        assert len(_turn_rows(stub)) == 2
 
-    # Synthetic message should appear
-    tui_strict.assert_screen_contains("has been approved. Execute it.")
+        tui.send("y")
+        tui.wait_until(
+            lambda s: "Decision: Plan approval" not in s and mode_segment(s) == "Normal"
+            and "plan approved turn finished" in s and _ready(s) and len(_turn_rows(stub)) == 3,
+            "the approved plan's Normal-mode turn: card gone, Normal, reply, Ready, three provider turns",
+            timeout=15,
+        )
+        stage = tui.get_screen_text()
+        stage_synthetic = stage.partition("⤷ You:")[2].partition("\nYou:")[0]
+        assert "The plan at" in stage_synthetic, stage
+        assert " ".join(approved.split()) in " ".join(stage_synthetic.split()), stage
 
-    # Agent should auto-execute
-    tui_strict.wait_for_idle()
+        def stored_synthetic():
+            try:
+                sessions = tui.sessions_dir()
+                if sessions is None or not sessions.is_dir():
+                    return None
+                (found,) = list(sessions.rglob("conversation.json"))
+                messages = json.loads(found.read_text(encoding="utf-8"))["messages"]
+            except (OSError, ValueError, KeyError):
+                return None
+            approvals = {m["content"] for m in messages
+                         if m.get("role") == "user" and m["content"].endswith(approved)}
+            return next(iter(approvals)) if len(approvals) == 1 else None
+
+        tui.wait_until(lambda s: stored_synthetic() is not None,
+                       "the product's persisted synthetic user message", timeout=15)
+        stored = stored_synthetic()
+        plans = re.escape(str(workspace.resolve() / ".rustain" / "plans"))
+        assert re.fullmatch(rf"The plan at {plans}/[^/\n]+\.md {re.escape(approved)}", stored), stored
+        rows = _turn_rows(stub)
+        assert [(r["turn"], r["tool_results"]) for r in rows] == [(1, 0), (2, 1), (3, 0)], rows
+        _assert_wire(rows, persona)
+        assert "exit_plan_mode" in rows[0]["tool_names"], rows[0]
+        assert rows[1]["last_user"] == "Plan sent for user approval.", rows[1]
+        assert rows[2]["last_user"] == stored[:120], rows[2]
+        assert rows[2]["request_observations"]["composed_user_sha256"] == hashlib.sha256(
+            stored.encode("utf-8")).hexdigest(), rows[2]
+        assert [r["request_observations"]["needle_present"] for r in rows] == [
+            {"approved": False}, {"approved": False}, {"approved": True},
+        ], rows

@@ -29,6 +29,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::mission_bridge::{self, get_subagent_provider};
+use super::model_fallback;
 use super::task_panel_bridge::{self, TaskCtx};
 use crate::adapters::command_registry::CommandRegistry;
 use crate::adapters::file_scanner;
@@ -359,6 +360,12 @@ fn reconcile_fold_toggle<F>(
 // `crate::adapters::tui::handlers::scroll` per Story 8.0a Phase 4 Task 9 (scroll).
 
 /// Run the 4-branch tokio::select! event loop.
+///
+/// `recording` is the startup-selected local trace recorder (`None` = off). Only
+/// turns started by the direct trusted input handlers (typed message, slash-command
+/// text, and the queued messages those handlers enqueue) receive it. Every other
+/// origin (plan approval/rejection, agent hand-off, fallback agent, skill and
+/// peer/channel turns, recovery, retries) stays off.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     terminal: &mut Tui,
@@ -385,6 +392,7 @@ pub async fn run(
     #[cfg(feature = "mcp")] mcp_task_runtimes: Vec<
         Arc<crate::adapters::mcp::task_driver::McpTaskRuntime>,
     >,
+    recording: Option<crate::domain::ports::local_trace::TraceRecorder>,
 ) -> Result<()> {
     let domain_tx = app_state.event_bus.domain_tx.clone();
     let mut config_arc = app_state.app_config.load_full(); // Story 8.1 AC-7 — live ArcSwap snapshot
@@ -744,8 +752,13 @@ pub async fn run(
     // both forwarded to `LocalTurnDriver::submit`. The view-state locals
     // (`conversation`/`streaming`/`state`/`turn_lifecycle`/`session_manager`) are read
     // from this scope so the call sites stay short.
+    // `submit_turn!(local_input(bit); ..)` is the ONLY form that can attach
+    // `recording`, and only when `bit` is true: a typed/slash send (`true`) or a
+    // queued message whose per-message grant (`TurnQueue::enqueue_local_input`,
+    // read by `dequeue_with_local_input`) is set. The plain form always passes
+    // `None`; the grant is never derived from `synthetic`, mode or origin.
     macro_rules! submit_turn {
-        ($text:expr, $images:expr, $synthetic:expr, $activation:expr, $agent:expr, $cancel:expr $(,)?) => {
+        (@rec $recording:expr, $track_children:expr; $text:expr, $images:expr, $synthetic:expr, $activation:expr, $agent:expr, $cancel:expr $(,)?) => {
             async {
                 #[cfg(feature = "a2a")]
                 synchronize_surface(&mut state, &app_state, &tab_manager, &conversation).await;
@@ -757,7 +770,7 @@ pub async fn run(
                     &mut state.pending_resolved_model,
                 );
                 turn_driver
-                    .submit(
+                    .submit_with(
                         crate::infrastructure::runtime::turn_driver::UserSubmission {
                             text: $text,
                             images: $images,
@@ -773,10 +786,82 @@ pub async fn run(
                             lifecycle: &mut turn_lifecycle,
                             session_manager: &mut session_manager,
                         },
+                        $recording,
+                        $track_children,
                     )
                     .await
             }
         };
+        (local_input($granted:expr); $($args:tt)*) => {
+            submit_turn!(@rec if $granted { recording.clone() } else { None }, false; $($args)*)
+        };
+        ($text:expr, $images:expr, $synthetic:expr, $activation:expr, $agent:expr, $cancel:expr; $track_children:expr) => {
+            submit_turn!(@rec None, $track_children; $text, $images, $synthetic, $activation, $agent, $cancel)
+        };
+        ($($args:tt)*) => {
+            submit_turn!(@rec None, false; $($args)*)
+        };
+    }
+
+    // Shared consumer of `AgentThenSubmit` (automatic, never recorded; typed plan
+    // dispatches carry `plan_dispatch`) and `LocalAgentThenSubmit` (direct operator
+    // input, recorded when enabled). The recording grant is the event variant
+    // itself, never derived from text; a typed plan dispatch never receives it and
+    // is the only submission that tracks child cleanup.
+    macro_rules! dispatch_agent_then_submit {
+        ($conversation_id:expr, $text:expr, $synthetic:expr, $local_input:expr, $plan_dispatch:expr) => {{
+            let local_input: bool = $local_input;
+            let plan_dispatch: Option<crate::domain::events::PlanDispatch> = $plan_dispatch;
+            // A plan dispatch starts only while it is still one of its plan's
+            // unlatched unstarted dispatches; a removed/cancelled/superseded one is dropped.
+            let admitted = plan_dispatch.as_ref().is_none_or(|d| plan_runtime.dispatch_is_current(d));
+            if conversation.id == *$conversation_id && admitted {
+                if plan_dispatch.is_none() && tab_manager.active_tab().read_only {
+                    // Any untyped agent submission is refused on a read-only session before anything is queued or sent.
+                    let _ = app_state.event_bus.emit_domain(AppEvent::SystemNotice {
+                        conversation_id: Some(conversation.id.clone()),
+                        level: crate::domain::models::NoticeLevel::Advisory,
+                        message: "Agent message was not sent: this session is read-only.".to_string(),
+                    });
+                } else if streaming.is_streaming || conversation.plans.values().any(|p| {
+                    p.status == PlanStatus::Executing
+                        && plan_runtime
+                            .finished_local_task(&p.id, turn_lifecycle.producer_identity(&conversation.id))
+                            .is_some()
+                }) {
+                    // A just-finished plan task still owns its assistant outcome.
+                    match plan_dispatch {
+                        Some(dispatch) => state.pending_plan_dispatches.push(($conversation_id, $text, dispatch)),
+                        None => {
+                            state.pending_agent_then_submit = Some(
+                                crate::adapters::tui::state::PendingAgentThenSubmit {
+                                    origin: $conversation_id.clone(),
+                                    text: $text,
+                                    synthetic: $synthetic,
+                                    local_input,
+                                },
+                            );
+                        }
+                    }
+                } else {
+                    let _skill_snap = skill_activator.snapshot_for_turn(&conversation.id).await;
+                    let _agent_snap = agent_activator.snapshot(&conversation.id).await;
+                    submit_turn!(@rec if local_input && plan_dispatch.is_none() { recording.clone() } else { None }, plan_dispatch.is_some(); $text, Vec::new(), $synthetic, _skill_snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await;
+                    if let Some(dispatch) = plan_dispatch.as_ref()
+                        && let Some(producer) = turn_lifecycle.producer_identity(&conversation.id)
+                    {
+                        plan_runtime.bind_local_turn(dispatch, producer);
+                    }
+                }
+            } else if admitted
+                && let Some(dispatch) = plan_dispatch
+                && tab_manager.find_by_conversation_mut(&$conversation_id).is_some()
+            {
+                // Extant background tab: keep its typed queue; the idle tick drains it
+                // once that tab is active again. A dead tab's dispatch is dropped.
+                state.pending_plan_dispatches.push(($conversation_id, $text, dispatch));
+            }
+        }};
     }
 
     // Send recovery prompt if crash detected (before first render)
@@ -1226,14 +1311,14 @@ pub async fn run(
                                             content: send_text,
                                             images: all_images,
                                         };
-                                        if turn_queue.enqueue(msg).is_err() {
+                                        if turn_queue.enqueue_local_input(msg).is_err() {
                                             notifications::info(&mut state, NoticeSource::Input, "Message queue full");
                                             state.needs_redraw = true;
                                         }
                                     } else {
                                          let _skill_snap = skill_activator.snapshot_for_turn(&conversation.id).await;
                                          let _agent_snap = agent_activator.snapshot(&conversation.id).await;
-                                          submit_turn!(send_text, all_images, false, _skill_snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await;
+                                          submit_turn!(local_input(true); send_text, all_images, false, _skill_snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await;
                                         // Force immediate render for typing indicator
                                         let _ctx_window = active_context_window(&app_state, &router, &state, config);
                                         state.active_context_window = _ctx_window;
@@ -1704,6 +1789,57 @@ pub async fn run(
                                             .unwrap_or(false);
                                         if has_running {
                                             plan_runtime.confirm_whole_plan_cancel(&plan_id).await;
+                                            // Tab-owned local turns are the executions the plan tokens never
+                                            // reached. Retire exactly each plan-owned running producer
+                                            // (identity-checked, so a newer turn is never hit) and wait for
+                                            // its Bash children to be reaped before settling; queued
+                                            // dispatches are already invalid through the latch above.
+                                            for local in plan_runtime.local_turns(&plan_id) {
+                                                let retire = match local.producer {
+                                                    Some(producer) => {
+                                                        if turn_lifecycle.producer_identity(&conv_id) == Some(producer) {
+                                                            let children = turn_lifecycle.child_cleanup(&conv_id, producer);
+                                                            turn_lifecycle.interrupt_active(&mut tab_manager, &mut conversation, &mut streaming, &mut state.pending_resolved_model);
+                                                            if let Some(children) = children {
+                                                                children.close_and_wait().await;
+                                                            }
+                                                            state.status = StatusState::Idle;
+                                                            state.token_usage = conversation.usage.clone();
+                                                            true
+                                                        } else {
+                                                            // Turn already finished: its genuine completion
+                                                            // settles the latched plan through the normal path.
+                                                            false
+                                                        }
+                                                    }
+                                                    None => true,
+                                                };
+                                                if retire {
+                                                    let agents_snapshot = {
+                                                        if let Some(provider) = get_subagent_provider(&app_state.agent_core) {
+                                                            let guard = provider.agent_registry().read().await;
+                                                            guard.agents().to_vec()
+                                                        } else {
+                                                            vec![]
+                                                        }
+                                                    };
+                                                    plan_runtime.on_turn_complete(
+                                                        &conv_id,
+                                                        &plan_id,
+                                                        local.task_number,
+                                                        crate::domain::services::plan_runtime::TaskTurnOutcome::Cancelled {
+                                                            reason: "Plan cancelled by user".to_string(),
+                                                        },
+                                                        &mut conversation,
+                                                        &app_state.event_bus,
+                                                        &agents_snapshot,
+                                                        security.current_mode(),
+                                                    ).await;
+                                                }
+                                            }
+                                            state
+                                                .pending_plan_dispatches
+                                                .retain(|(_, _, dispatch)| dispatch.plan_id != plan_id);
                                             let _ = app_state.event_bus.emit_domain(AppEvent::SystemNotice {
                                                 conversation_id: Some(conv_id.clone()),
                                                 level: NoticeLevel::Info,
@@ -2217,13 +2353,13 @@ pub async fn run(
                                             content: full_text,
                                             images: all_images,
                                         };
-                                        if turn_queue.enqueue(msg).is_err() {
+                                        if turn_queue.enqueue_local_input(msg).is_err() {
                                             notifications::info(&mut state, NoticeSource::Input, "Message queue full");
                                         }
                                     } else {
                                         let _skill_snap = skill_activator.snapshot_for_turn(&conversation.id).await;
                                         let _agent_snap = agent_activator.snapshot(&conversation.id).await;
-                                        submit_turn!(full_text, all_images, false, _skill_snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await;
+                                        submit_turn!(local_input(true); full_text, all_images, false, _skill_snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await;
                                         let _ctx_window = active_context_window(&app_state, &router, &state, config);
                                         state.active_context_window = _ctx_window;
                                         match render_local!(_ctx_window) {
@@ -2545,8 +2681,8 @@ pub async fn run(
                                         hydrate_visit_deadlines!();
                                         state.active_agent_name = agent_activator.active_agent_name(&conversation.id).await;
                                         if should_drain {
-                                            if let Some(queued_msg) = turn_queue.dequeue() {
-                                                { let _snap = skill_activator.snapshot_for_turn(&conversation.id).await; let _agent_snap = agent_activator.snapshot(&conversation.id).await; submit_turn!(queued_msg.content, queued_msg.images, false, _snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await; }
+                                            if let Some((queued_msg, queued_local)) = turn_queue.dequeue_with_local_input() {
+                                                { let _snap = skill_activator.snapshot_for_turn(&conversation.id).await; let _agent_snap = agent_activator.snapshot(&conversation.id).await; submit_turn!(local_input(queued_local); queued_msg.content, queued_msg.images, false, _snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await; }
                                             }
                                         }
                                         // Update sidebar: mark closed tab as no longer open
@@ -2569,8 +2705,8 @@ pub async fn run(
                                         hydrate_visit_deadlines!();
                                         state.active_agent_name = agent_activator.active_agent_name(&conversation.id).await;
                                         if should_drain {
-                                            if let Some(queued_msg) = turn_queue.dequeue() {
-                                                { let _snap = skill_activator.snapshot_for_turn(&conversation.id).await; let _agent_snap = agent_activator.snapshot(&conversation.id).await; submit_turn!(queued_msg.content, queued_msg.images, false, _snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await; }
+                                            if let Some((queued_msg, queued_local)) = turn_queue.dequeue_with_local_input() {
+                                                { let _snap = skill_activator.snapshot_for_turn(&conversation.id).await; let _agent_snap = agent_activator.snapshot(&conversation.id).await; submit_turn!(local_input(queued_local); queued_msg.content, queued_msg.images, false, _snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await; }
                                             }
                                         }
                                         session_index.set_active(Some(&conversation.id));
@@ -2585,8 +2721,8 @@ pub async fn run(
                                         hydrate_visit_deadlines!();
                                         state.active_agent_name = agent_activator.active_agent_name(&conversation.id).await;
                                         if should_drain {
-                                            if let Some(queued_msg) = turn_queue.dequeue() {
-                                                { let _snap = skill_activator.snapshot_for_turn(&conversation.id).await; let _agent_snap = agent_activator.snapshot(&conversation.id).await; submit_turn!(queued_msg.content, queued_msg.images, false, _snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await; }
+                                            if let Some((queued_msg, queued_local)) = turn_queue.dequeue_with_local_input() {
+                                                { let _snap = skill_activator.snapshot_for_turn(&conversation.id).await; let _agent_snap = agent_activator.snapshot(&conversation.id).await; submit_turn!(local_input(queued_local); queued_msg.content, queued_msg.images, false, _snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await; }
                                             }
                                         }
                                         session_index.set_active(Some(&conversation.id));
@@ -2609,8 +2745,8 @@ pub async fn run(
                                         hydrate_visit_deadlines!();
                                         state.active_agent_name = agent_activator.active_agent_name(&conversation.id).await;
                                         if should_drain {
-                                            if let Some(queued_msg) = turn_queue.dequeue() {
-                                                { let _snap = skill_activator.snapshot_for_turn(&conversation.id).await; let _agent_snap = agent_activator.snapshot(&conversation.id).await; submit_turn!(queued_msg.content, queued_msg.images, false, _snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await; }
+                                            if let Some((queued_msg, queued_local)) = turn_queue.dequeue_with_local_input() {
+                                                { let _snap = skill_activator.snapshot_for_turn(&conversation.id).await; let _agent_snap = agent_activator.snapshot(&conversation.id).await; submit_turn!(local_input(queued_local); queued_msg.content, queued_msg.images, false, _snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await; }
                                             }
                                         }
                                         session_index.set_active(Some(&conversation.id));
@@ -2632,8 +2768,8 @@ pub async fn run(
                                         }
                                         state.active_agent_name = agent_activator.active_agent_name(&conversation.id).await;
                                         if should_drain {
-                                            if let Some(queued_msg) = turn_queue.dequeue() {
-                                                { let _snap = skill_activator.snapshot_for_turn(&conversation.id).await; let _agent_snap = agent_activator.snapshot(&conversation.id).await; submit_turn!(queued_msg.content, queued_msg.images, false, _snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await; }
+                                            if let Some((queued_msg, queued_local)) = turn_queue.dequeue_with_local_input() {
+                                                { let _snap = skill_activator.snapshot_for_turn(&conversation.id).await; let _agent_snap = agent_activator.snapshot(&conversation.id).await; submit_turn!(local_input(queued_local); queued_msg.content, queued_msg.images, false, _snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await; }
                                             }
                                         }
                                         session_index.set_active(Some(&conversation.id));
@@ -2670,8 +2806,8 @@ pub async fn run(
                                                 hydrate_visit_deadlines!();
                                         state.active_agent_name = agent_activator.active_agent_name(&conversation.id).await;
                                                 if should_drain {
-                                                    if let Some(queued_msg) = turn_queue.dequeue() {
-                                                        { let _snap = skill_activator.snapshot_for_turn(&conversation.id).await; let _agent_snap = agent_activator.snapshot(&conversation.id).await; submit_turn!(queued_msg.content, queued_msg.images, false, _snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await; }
+                                                    if let Some((queued_msg, queued_local)) = turn_queue.dequeue_with_local_input() {
+                                                        { let _snap = skill_activator.snapshot_for_turn(&conversation.id).await; let _agent_snap = agent_activator.snapshot(&conversation.id).await; submit_turn!(local_input(queued_local); queued_msg.content, queued_msg.images, false, _snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await; }
                                                     }
                                                 }
                                                 session_index.set_active(Some(&conv_id));
@@ -2770,8 +2906,8 @@ pub async fn run(
                                                     hydrate_visit_deadlines!();
                                         state.active_agent_name = agent_activator.active_agent_name(&conversation.id).await;
                                                     if should_drain {
-                                                        if let Some(queued_msg) = turn_queue.dequeue() {
-                                                            { let _snap = skill_activator.snapshot_for_turn(&conversation.id).await; let _agent_snap = agent_activator.snapshot(&conversation.id).await; submit_turn!(queued_msg.content, queued_msg.images, false, _snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await; }
+                                                        if let Some((queued_msg, queued_local)) = turn_queue.dequeue_with_local_input() {
+                                                            { let _snap = skill_activator.snapshot_for_turn(&conversation.id).await; let _agent_snap = agent_activator.snapshot(&conversation.id).await; submit_turn!(local_input(queued_local); queued_msg.content, queued_msg.images, false, _snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await; }
                                                         }
                                                     }
                                                     session_index.set_active(Some(&conversation.id));
@@ -3244,29 +3380,21 @@ pub async fn run(
                                     match agent_activator.activate(&conv_id, &name).await {
                                         Ok(_active) => {
                                             state.active_agent_name = Some(name.clone());
-                                            let notice_msg = if let Some(prior_name) = prior {
-                                                format!("Active agent: {} (was {})", name, prior_name)
-                                            } else {
-                                                format!("Active agent: {}", name)
-                                            };
+                                            let notice_msg = model_fallback::active_agent_message(&name, prior.as_deref());
                                             let _ = app_state.event_bus.emit_domain(AppEvent::SystemNotice {
                                                 conversation_id: Some(conv_id.clone()),
                                                 level: crate::domain::models::NoticeLevel::Info,
                                                 message: notice_msg,
                                             });
                                             if let Some(text) = then_submit {
-                                                let _ = app_state.event_bus.emit_domain(AppEvent::AgentThenSubmit {
+                                                let _ = app_state.event_bus.emit_domain(AppEvent::LocalAgentThenSubmit {
                                                     conversation_id: conv_id,
                                                     text,
-                                                    synthetic: false,
                                                 });
                                             }
                                         }
                                         Err(e) => {
-                                            let level = match e {
-                                                crate::adapters::agent_activation::AgentActivationError::FileMissing { .. } | crate::adapters::agent_activation::AgentActivationError::FileTooLarge { .. } => crate::domain::models::NoticeLevel::Error,
-                                                _ => crate::domain::models::NoticeLevel::Warning,
-                                            };
+                                            let level = model_fallback::activation_failure_level(&e);
                                             if matches!(e, crate::adapters::agent_activation::AgentActivationError::OutsideWorkspace(..)) {
                                                 state.agent_registry.remove(&name);
                                             }
@@ -3295,17 +3423,23 @@ pub async fn run(
                                         message: notice_msg,
                                     });
                                     if let Some(text) = then_submit {
-                                        let _ = app_state.event_bus.emit_domain(AppEvent::AgentThenSubmit {
+                                        let _ = app_state.event_bus.emit_domain(AppEvent::LocalAgentThenSubmit {
                                             conversation_id: conv_id,
                                             text,
-                                            synthetic: false,
                                         });
                                     }
                                     state.needs_redraw = true;
                                 }
                                 InputAction::AgentDiscoveryPending { name, then_submit } => {
+                                    // The event loop alone stamps provenance: origin
+                                    // conversation and direct-operator input.
                                     state.pending_agent_activation =
-                                        Some((name.clone(), then_submit));
+                                        Some(crate::adapters::tui::state::PendingAgentActivation {
+                                            origin: Some(conversation.id.clone()),
+                                            name: name.clone(),
+                                            then_submit,
+                                            direct: true,
+                                        });
                                     let _ = app_state.event_bus.emit_domain(AppEvent::SystemNotice {
                                         conversation_id: Some(conversation.id.clone()),
                                         level: crate::domain::models::NoticeLevel::Info,
@@ -3670,8 +3804,8 @@ pub async fn run(
                                         hydrate_visit_deadlines!();
                                         state.active_agent_name = agent_activator.active_agent_name(&conversation.id).await;
                                         if should_drain {
-                                            if let Some(queued_msg) = turn_queue.dequeue() {
-                                                { let _snap = skill_activator.snapshot_for_turn(&conversation.id).await; let _agent_snap = agent_activator.snapshot(&conversation.id).await; submit_turn!(queued_msg.content, queued_msg.images, false, _snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await; }
+                                            if let Some((queued_msg, queued_local)) = turn_queue.dequeue_with_local_input() {
+                                                { let _snap = skill_activator.snapshot_for_turn(&conversation.id).await; let _agent_snap = agent_activator.snapshot(&conversation.id).await; submit_turn!(local_input(queued_local); queued_msg.content, queued_msg.images, false, _snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await; }
                                             }
                                         }
                                         session_index.set_active(Some(&conversation.id));
@@ -4139,6 +4273,47 @@ pub async fn run(
             // Branch 2: Domain events (mpsc unbounded channel)
             Some(event) = domain_events_rx.recv() => {
                 let Some((event, completed_model)) = turn_lifecycle.admit(event) else { continue; };
+                // A generation-admitted provider-open failure of the live local producer is the
+                // only notice that may arm the one-shot model fallback; it carries that
+                // producer's admitted resolved model. Every other notice is generic.
+                let mut fallback_pin: Option<String> = None;
+                let mut failed_producer: Option<u64> = None;
+                let event = match event {
+                    AppEvent::LocalProviderOpenFailure { conversation_id, producer_id, .. }
+                        if conversation_id != conversation.id =>
+                    {
+                        // Background producer: its provider text never reaches the store. One
+                        // outcome-only notice, the producer retires, and nothing else follows.
+                        if let Some(tab) = tab_manager.find_by_conversation_mut(&conversation_id) {
+                            let owned = !tab.read_only;
+                            turn_lifecycle.interrupt(&mut tab.streaming, &mut tab.conversation, &mut tab.reducer, &*tab.clock, &mut None);
+                            if owned {
+                                let draft = notifications::NoticeDraft::failure(
+                                    NoticeSource::Task,
+                                    "Background turn ended with an error",
+                                    "Open the tab to review it",
+                                    None,
+                                );
+                                notifications::notify_draft(&mut state, draft.conversation(conversation_id.clone()));
+                            }
+                        } else {
+                            turn_lifecycle.retire(&conversation_id);
+                        }
+                        let _ = producer_id;
+                        state.needs_redraw = true;
+                        continue;
+                    }
+                    AppEvent::LocalProviderOpenFailure { conversation_id, producer_id, message } => {
+                        fallback_pin = turn_lifecycle.fallback_pin(&conversation_id);
+                        failed_producer = Some(producer_id);
+                        AppEvent::SystemNotice {
+                            conversation_id: Some(conversation_id),
+                            level: NoticeLevel::Error,
+                            message,
+                        }
+                    }
+                    other => other,
+                };
                 match event {
                     AppEvent::Shutdown => break,
                     AppEvent::ToolCallTransitionBridged { conversation_id, transition } => {
@@ -4158,6 +4333,7 @@ pub async fn run(
                         // Only a generation-admitted local terminal carries its producer model.
                         #[cfg(feature = "session-visit")]
                         let owned_completion = completed_model.is_some();
+                        let bg_failed = turn_lifecycle.settled_failed();
                         if matches!(&chunk, StreamChunk::TurnComplete { stop_reason: crate::domain::models::StopReason::Cancelled }) {
                             if conversation_id == conversation.id {
                                 turn_lifecycle.interrupt_active(&mut tab_manager, &mut conversation, &mut streaming, &mut state.pending_resolved_model);
@@ -4165,7 +4341,28 @@ pub async fn run(
                                 state.token_usage = conversation.usage.clone();
                                 state.needs_redraw = true;
                             } else if let Some(tab) = tab_manager.find_by_conversation_mut(&conversation_id) {
+                                // Owned background work only: a stale, already-retired or
+                                // read-only cancel stays silent, so one cancel is one notice.
+                                let owned_cancel = turn_lifecycle.owns(&conversation_id) && !tab.read_only;
+                                let failed = turn_lifecycle.failed(&conversation_id);
                                 turn_lifecycle.interrupt(&mut tab.streaming, &mut tab.conversation, &mut tab.reducer, &*tab.clock, &mut None);
+                                if owned_cancel {
+                                    let draft = if failed {
+                                        notifications::NoticeDraft::failure(
+                                            NoticeSource::Task,
+                                            "Background turn ended with an error",
+                                            "Open the tab to review it",
+                                            None,
+                                        )
+                                    } else {
+                                        notifications::NoticeDraft::new(
+                                            NoticeSource::Task,
+                                            NoticeSeverity::Info,
+                                            "Background turn was cancelled",
+                                        )
+                                    };
+                                    notifications::notify_draft(&mut state, draft.conversation(conversation_id.clone()));
+                                }
                             }
                             continue;
                         }
@@ -4298,12 +4495,42 @@ pub async fn run(
                                     state.retry_state = None;
                                     state.needs_redraw = true;
 
-                                    // Dispatch any deferred AgentThenSubmit (Story 6-2a race fix)
-                                    if let Some((text, synthetic)) = state.pending_agent_then_submit.take() {
-                                        tracing::debug!("Dispatching deferred AgentThenSubmit after stream complete");
-                                        let _skill_snap = skill_activator.snapshot_for_turn(&conversation.id).await;
-                                        let _agent_snap = agent_activator.snapshot(&conversation.id).await;
-                                        submit_turn!(text, Vec::new(), synthetic, _skill_snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await;
+                                    // Dispatch any deferred untyped AgentThenSubmit (Story 6-2a race fix),
+                                    // unless a finished plan task still awaits classification: a generic
+                                    // turn must not become that task's outcome. The idle tick drains it
+                                    // (and typed plan dispatches) after classification.
+                                    let plan_outcome_awaiting = conversation.plans.values().any(|p| {
+                                        p.status == PlanStatus::Executing
+                                            && plan_runtime
+                                                .finished_local_task(&p.id, turn_lifecycle.producer_identity(&conversation.id))
+                                                .is_some()
+                                    });
+                                    if !plan_outcome_awaiting
+                                        && let Some(pending) = state.pending_agent_then_submit.take()
+                                    {
+                                        use crate::adapters::tui::state::DeferredDisposition;
+                                        let writable = !tab_manager.active_tab().read_only;
+                                        let disposition = match pending.disposition(&conversation.id, writable) {
+                                            // An automatic follow-up never drains onto an unrelated or read-only tab.
+                                            DeferredDisposition::Submit { .. } if !(pending.origin == conversation.id && writable) => DeferredDisposition::Withhold,
+                                            other => other,
+                                        };
+                                        match disposition {
+                                            DeferredDisposition::Submit { grant } => {
+                                                tracing::debug!("Dispatching deferred AgentThenSubmit after stream complete");
+                                                let _skill_snap = skill_activator.snapshot_for_turn(&conversation.id).await;
+                                                let _agent_snap = agent_activator.snapshot(&conversation.id).await;
+                                                submit_turn!(local_input(grant); pending.text, Vec::new(), pending.synthetic, _skill_snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await;
+                                            }
+                                            DeferredDisposition::Withhold => {
+                                                tracing::debug!("Deferred operator AgentThenSubmit withheld: origin session is no longer active");
+                                                let _ = app_state.event_bus.emit_domain(AppEvent::SystemNotice {
+                                                    conversation_id: Some(pending.origin),
+                                                    level: crate::domain::models::NoticeLevel::Advisory,
+                                                    message: "Queued agent message was not sent: the session changed before it could be delivered.".to_string(),
+                                                });
+                                            }
+                                        }
                                     }
 
                                     // Update sidebar index on turn complete
@@ -4366,11 +4593,14 @@ pub async fn run(
                                         });
                                     }
 
-                                    // Auto-send queued messages
-                                    if let Some(queued_msg) = turn_queue.dequeue() {
+                                    // Auto-send queued messages, but never while this turn's plan task still
+                                    // awaits its exact outcome: the idle tick drains the queue after classification.
+                                    if !plan_outcome_awaiting
+                                        && let Some((queued_msg, queued_local)) = turn_queue.dequeue_with_local_input()
+                                    {
                                         let _skill_snap = skill_activator.snapshot_for_turn(&conversation.id).await;
                                         let _agent_snap = agent_activator.snapshot(&conversation.id).await;
-                                        submit_turn!(queued_msg.content, queued_msg.images, false, _skill_snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await;
+                                        submit_turn!(local_input(queued_local); queued_msg.content, queued_msg.images, false, _skill_snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await;
                                         let _ctx_window = active_context_window(&app_state, &router, &state, config);
                                         state.active_context_window = _ctx_window;
                                         match render_local!(_ctx_window) {
@@ -4401,6 +4631,8 @@ pub async fn run(
                             if let Some(usage) = tab.reducer.pending_usage.take() {
                                 tab.conversation.usage = Some(usage);
                             }
+                            let bg_owned = completed_model.is_some();
+                            let mut bg_stop = None;
 
                             // Drain committed turn into Conversation.turns
                             if let Some(mut committed) = tab.reducer.committed_turn.take() {
@@ -4413,6 +4645,7 @@ pub async fn run(
                                     owned_completion && !tab.read_only && !app_state.session_cancel.is_cancelled(),
                                     &mut committed,
                                 ).await;
+                                bg_stop = committed.stop_reason.clone();
                                 tab.conversation.turns.push(committed);
                                 tab.conversation.rebuild_messages_mirror();
                             }
@@ -4426,6 +4659,31 @@ pub async fn run(
                                 && tab.conversation.title.is_empty();
 
                             if let ChunkAction::TurnComplete { persist, .. } = action {
+                                // FR191: one terminal notice per settled background-tab turn
+                                // (never per frame, never foreground, never for a read-only
+                                // peer view). Outcome and conversation attribution only: no
+                                // transcript or title text.
+                                if bg_owned && !tab.read_only {
+                                    use crate::domain::models::StopReason;
+                                    let draft = if bg_failed {
+                                        notifications::NoticeDraft::failure(
+                                            NoticeSource::Task,
+                                            "Background turn ended with an error",
+                                            "Open the tab to review it",
+                                            None,
+                                        )
+                                    } else {
+                                        let (severity, text) = match bg_stop {
+                                            Some(StopReason::MaxTokens) => (
+                                                NoticeSeverity::Warning,
+                                                "Background turn stopped at the output limit",
+                                            ),
+                                            _ => (NoticeSeverity::Success, "Background turn finished"),
+                                        };
+                                        notifications::NoticeDraft::new(NoticeSource::Task, severity, text)
+                                    };
+                                    notifications::notify_draft(&mut state, draft.conversation(conversation_id.clone()));
+                                }
                                 // reduce() committed the turn; tab.streaming.is_streaming synced via mirror
                                 if persist {
                                     let now = crate::domain::models::session_meta::now_unix();
@@ -4496,24 +4754,26 @@ pub async fn run(
                                 tracing::info!("Session invalidated due to auth error, will rebuild on next message");
                             }
 
+                            // The failed turn's fatal cleanup retires the conversation's turn
+                            // producer; it must settle BEFORE a replacement is submitted, or it
+                            // cancels the replacement instead.
+                            let mut notice_applied = false;
                             // Patch #23: one-shot model fallback when provider rejects agent model (AC6).
                             if matches!(level, crate::domain::models::NoticeLevel::Error)
                                 && state.active_agent_name.is_some()
                             {
-                                let lower = msg.to_lowercase();
-                                let looks_like_model_error = lower.contains("model")
-                                    && (lower.contains("not found")
-                                        || lower.contains("does not exist")
-                                        || lower.contains("model_not_found")
-                                        || lower.contains("invalid_request_error"));
-                                if looks_like_model_error {
+                                if model_fallback::rejects_model(&msg) {
                                     let agent_snap = agent_activator.snapshot(&conversation.id).await;
                                     let agent_model = agent_snap
                                         .as_ref()
                                         .and_then(|a| a.model.as_ref())
                                         .cloned()
                                         .unwrap_or_default();
-                                    if !agent_model.is_empty() && agent_model != config.model {
+                                    // One-shot: only the failed LIVE producer admitted on the pin, never a user selection.
+                                    let failed_turn_used_pin = model_fallback::pin_retry_eligible(
+                                        fallback_pin.as_deref(), &agent_model, state.selected_model.as_deref(), &config.model,
+                                    );
+                                    if failed_turn_used_pin {
                                         // Find and remove the last user message so the turn driver re-adds it
                                         let last_user_text = conversation
                                             .messages
@@ -4527,16 +4787,36 @@ pub async fn run(
                                                 dq::retire_message_targets(&mut state, &conversation.id, pos);
                                             }
                                             fallback_agent.model = None;
+                                            system_notice::apply_active_notice(
+                                                &mut state, &mut streaming, &mut tab_manager, &mut conversation,
+                                                &mut turn_lifecycle, level, msg.clone(),
+                                            );
+                                            notice_applied = true;
+                                            let _skill_snap = skill_activator.snapshot_for_turn(&conversation.id).await;
+                                            // A typed plan task's turn keeps its plan binding and child-cleanup
+                                            // barrier across the fallback (exact current Plan only); it never
+                                            // gains a recording grant.
+                                            let plan_bound = failed_producer
+                                                .and_then(|producer| plan_runtime.local_turn_of_producer(producer))
+                                                .filter(|(pid, _)| conversation.plans.values().any(|p| p.id == *pid && p.status == PlanStatus::Executing));
+                                            submit_turn!(text, vec![], plan_bound.is_some(), _skill_snap, Some(fallback_agent.clone()), tab_manager.reset_and_clone_turn_cancel(); plan_bound.is_some()).await;
+                                            if let (Some((pid, task)), Some(old), Some(new)) =
+                                                (plan_bound.as_ref(), failed_producer, turn_lifecycle.producer_identity(&conversation.id))
+                                            {
+                                                plan_runtime.rebind_local_turn(pid, *task, old, new);
+                                            }
+                                            // The replacement never falls back, whatever model it resolved to.
+                                            turn_lifecycle.disable_fallback(&conversation.id);
+                                            // Advisory: a turn-fatal level would retire the replacement too.
+                                            // The target is the replacement's actual resolved model, if known.
+                                            let message = model_fallback::retry_advisory(
+                                                &fallback_agent.name, &agent_model, state.pending_resolved_model.as_deref(),
+                                            );
                                             let _ = app_state.event_bus.emit_domain(AppEvent::SystemNotice {
                                                 conversation_id: Some(conversation.id.clone()),
-                                                level: NoticeLevel::Warning,
-                                                message: format!(
-                                                    "Agent '{}' specifies unknown model '{}' — falling back to default '{}'",
-                                                    fallback_agent.name, agent_model, config.model
-                                                ),
+                                                level: NoticeLevel::Advisory,
+                                                message,
                                             });
-                                            let _skill_snap = skill_activator.snapshot_for_turn(&conversation.id).await;
-                                            submit_turn!(text, vec![], false, _skill_snap, Some(fallback_agent), tab_manager.reset_and_clone_turn_cancel()).await;
                                         }
                                     }
                                 }
@@ -4544,10 +4824,39 @@ pub async fn run(
 
                             // Effects live in `system_notice` so the production arm and the
                             // K2 keystone drive the same code (Story 21.2 AC2).
-                            system_notice::apply_active_notice(
-                                &mut state, &mut streaming, &mut tab_manager, &mut conversation,
-                                &mut turn_lifecycle, level, msg,
-                            );
+                            if !notice_applied {
+                                system_notice::apply_active_notice(
+                                    &mut state, &mut streaming, &mut tab_manager, &mut conversation,
+                                    &mut turn_lifecycle, level, msg,
+                                );
+                                // The failed producer is retired: its bound plan task (if the current
+                                // Executing plan still owns it) settles now, with no assistant row needed.
+                                if let Some(producer) = failed_producer
+                                    && let Some((pid, task)) = plan_runtime.local_turn_of_producer(producer)
+                                    && conversation.plans.values().any(|p| p.id == pid && p.status == PlanStatus::Executing)
+                                {
+                                    let agents_snapshot = {
+                                        if let Some(provider) = get_subagent_provider(&app_state.agent_core) {
+                                            let guard = provider.agent_registry().read().await;
+                                            guard.agents().to_vec()
+                                        } else {
+                                            vec![]
+                                        }
+                                    };
+                                    plan_runtime.on_turn_complete(
+                                        &conversation.id.clone(),
+                                        &pid,
+                                        task,
+                                        crate::domain::services::plan_runtime::TaskTurnOutcome::Failure {
+                                            error: "The provider could not start the task's turn".to_string(),
+                                        },
+                                        &mut conversation,
+                                        &app_state.event_bus,
+                                        &agents_snapshot,
+                                        security.current_mode(),
+                                    ).await;
+                                }
+                            }
                         } else if let Some(id) = notice_conv_id {
                             // Background tab notice — apply to its stored state in TabManager
                             system_notice::apply_background_notice(&mut state, &mut tab_manager, &id, level, msg);
@@ -4711,6 +5020,7 @@ pub async fn run(
                                         conversation_id: conv_id,
                                         text: "Plan rejected by user. Please revise the approach or ask clarifying questions before retrying.".to_string(),
                                         synthetic: true,
+                                        plan_dispatch: None,
                                     });
                                 }
                                 crate::domain::models::plan::PlanDecision::Edit => {
@@ -5513,44 +5823,54 @@ pub async fn run(
                             });
                         }
                         // Patch #11: retry pending agent activation queued before discovery
-                        if let Some((pending_name, then_submit)) =
-                            state.pending_agent_activation.take()
-                        {
-                            if state.agent_registry.find(&pending_name).is_some() {
+                        let discovery_pending = state.pending_agent_activation.take();
+                        let discovery_writable = !tab_manager.active_tab().read_only;
+                        if let Some(pending) = discovery_pending {
+                            use crate::adapters::tui::state::DiscoveryDisposition;
+                            let pending_name = pending.name.clone();
+                            let then_submit = pending.then_submit.clone();
+                            let disposition = pending.disposition(&conversation.id, discovery_writable);
+                            let pending_local_input = matches!(disposition, DiscoveryDisposition::Activate { direct: true });
+                            if matches!(disposition, DiscoveryDisposition::Withhold) {
+                                let _ = app_state.event_bus.emit_domain(AppEvent::SystemNotice {
+                                    conversation_id: pending.origin,
+                                    level: crate::domain::models::NoticeLevel::Advisory,
+                                    message: format!(
+                                        "Agent '{}' was not activated: the session changed or is read-only.",
+                                        pending_name
+                                    ),
+                                });
+                                state.needs_redraw = true;
+                            } else if state.agent_registry.find(&pending_name).is_some() {
                                 let conv_id = conversation.id.clone();
                                 let prior = agent_activator.active_agent_name(&conv_id).await;
                                 match agent_activator.activate(&conv_id, &pending_name).await {
                                     Ok(_active) => {
                                         state.active_agent_name = Some(pending_name.clone());
-                                        let notice_msg = if let Some(prior_name) = prior {
-                                            format!(
-                                                "Active agent: {} (was {})",
-                                                pending_name, prior_name
-                                            )
-                                        } else {
-                                            format!("Active agent: {}", pending_name)
-                                        };
+                                        let notice_msg = model_fallback::active_agent_message(&pending_name, prior.as_deref());
                                         let _ = app_state.event_bus.emit_domain(AppEvent::SystemNotice {
                                             conversation_id: Some(conv_id.clone()),
                                             level: crate::domain::models::NoticeLevel::Info,
                                             message: notice_msg,
                                         });
                                         if let Some(text) = then_submit {
-                                            let _ = app_state.event_bus.emit_domain(AppEvent::AgentThenSubmit {
-                                                conversation_id: conv_id,
-                                                text,
-                                                synthetic: false,
-                                            });
+                                            if pending_local_input {
+                                                let _ = app_state.event_bus.emit_domain(AppEvent::LocalAgentThenSubmit {
+                                                    conversation_id: conv_id,
+                                                    text,
+                                                });
+                                            } else {
+                                                let _ = app_state.event_bus.emit_domain(AppEvent::AgentThenSubmit {
+                                                    conversation_id: conv_id,
+                                                    text,
+                                                    synthetic: false,
+                                                    plan_dispatch: None,
+                                                });
+                                            }
                                         }
                                     }
                                     Err(e) => {
-                                        let level = match e {
-                                            crate::adapters::agent_activation::AgentActivationError::FileMissing { .. }
-                                            | crate::adapters::agent_activation::AgentActivationError::FileTooLarge { .. } => {
-                                                crate::domain::models::NoticeLevel::Error
-                                            }
-                                            _ => crate::domain::models::NoticeLevel::Warning,
-                                        };
+                                        let level = model_fallback::activation_failure_level(&e);
                                         if matches!(
                                             e,
                                             crate::adapters::agent_activation::AgentActivationError::OutsideWorkspace(..)
@@ -5578,19 +5898,11 @@ pub async fn run(
                             }
                         }
                     }
-                    AppEvent::AgentThenSubmit { conversation_id, text, synthetic } => {
-                        if conversation.id == *conversation_id {
-                            if streaming.is_streaming {
-                                tracing::debug!(
-                                    "AgentThenSubmit deferred: still streaming, queuing for dispatch after turn completes"
-                                );
-                                state.pending_agent_then_submit = Some((text, synthetic));
-                            } else {
-                                let _skill_snap = skill_activator.snapshot_for_turn(&conversation.id).await;
-                                let _agent_snap = agent_activator.snapshot(&conversation.id).await;
-                                submit_turn!(text, Vec::new(), synthetic, _skill_snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await;
-                            }
-                        }
+                    AppEvent::AgentThenSubmit { conversation_id, text, synthetic, plan_dispatch } => {
+                        dispatch_agent_then_submit!(conversation_id, text, synthetic, false, plan_dispatch);
+                    }
+                    AppEvent::LocalAgentThenSubmit { conversation_id, text } => {
+                        dispatch_agent_then_submit!(conversation_id, text, false, true, None);
                     }
                     AppEvent::AskActivateSkill { conversation_id, name, arguments } => {
                         if name.starts_with("__deactivate_all__") {
@@ -6233,16 +6545,23 @@ pub async fn run(
                                     // has arrived since the task started. Without this guard, the
                                     // 250ms render tick repeatedly classifies the same stale message
                                     // (the plan proposal) and instantly completes every task.
+                                    let live_producer = turn_lifecycle.producer_identity(&conversation.id);
                                     let executing_plan_info: Option<(String, u32)> = conversation
                                         .plans
                                         .values()
-                                        .find(|p| p.status == PlanStatus::Executing)
-                                        .and_then(|p| {
-                                            p.tasks.iter().find(|t| t.status == PlanTaskStatus::Running).map(|t| (p.id.clone(), t.number))
+                                        .filter(|p| p.status == PlanStatus::Executing)
+                                        .find_map(|p| {
+                                            // Only an ended local turn is classified here; delegated rows
+                                            // settle exclusively through PlanTaskDelegationCompleted.
+                                            plan_runtime.finished_local_task(&p.id, live_producer).map(|n| (p.id.clone(), n))
                                         });
+                                    let nothing_to_classify = executing_plan_info.is_none();
                                     if let Some((pid, task_num)) = executing_plan_info {
                                         let assistant_count = conversation.messages.iter().filter(|m| m.role == MessageRole::Assistant).count();
-                                        if plan_runtime.can_complete_turn(&pid, assistant_count) && !streaming.is_streaming {
+                                        // An ended local turn with no new assistant row (cancelled/produced
+                                        // nothing) still settles, or it would hold its plan and queue forever.
+                                        let has_new_row = plan_runtime.can_complete_turn(&pid, assistant_count);
+                                        if !streaming.is_streaming {
                                             let conv_id = conversation.id.clone();
                                             let (msg_text, tool_count, any_success, token_count, stop_reason) = conversation
                                                 .messages
@@ -6257,9 +6576,15 @@ pub async fn run(
                                                     (m.content.clone(), tc, success, m.token_count, m.stop_reason.clone())
                                                 })
                                                 .unwrap_or_else(|| (String::new(), 0, false, None, None));
-                                            let outcome = crate::domain::services::plan_runtime::PlanRuntime::classify_outcome(
-                                                &msg_text, tool_count, any_success, stop_reason,
-                                            );
+                                            let outcome = if has_new_row {
+                                                crate::domain::services::plan_runtime::PlanRuntime::classify_outcome(
+                                                    &msg_text, tool_count, any_success, stop_reason,
+                                                )
+                                            } else {
+                                                crate::domain::services::plan_runtime::TaskTurnOutcome::Cancelled {
+                                                    reason: "Turn ended without a response".to_string(),
+                                                }
+                                            };
                                             let outcome = match &outcome {
                                                 crate::domain::services::plan_runtime::TaskTurnOutcome::Success { .. } => {
                                                     crate::domain::services::plan_runtime::TaskTurnOutcome::Success {
@@ -6288,6 +6613,58 @@ pub async fn run(
                                                 &agents_snapshot_tc,
                                                 security.current_mode(),
                                             ).await;
+                                        }
+                                    }
+
+                                    // Idle drain of deferred submits, only after the previous finished local
+                                    // owner (if any) was classified above: the active tab is Ready, has no live
+                                    // producer, and the queue entry is for this conversation and still current.
+                                    if nothing_to_classify
+                                        && !streaming.is_streaming
+                                        && turn_lifecycle.producer_identity(&conversation.id).is_none()
+                                    {
+                                        if let Some(pending) = state.pending_agent_then_submit.take() {
+                                            use crate::adapters::tui::state::DeferredDisposition;
+                                            let writable = !tab_manager.active_tab().read_only;
+                                            let disposition = match pending.disposition(&conversation.id, writable) {
+                                                // An automatic follow-up never drains onto an unrelated or read-only tab.
+                                                DeferredDisposition::Submit { .. } if !(pending.origin == conversation.id && writable) => DeferredDisposition::Withhold,
+                                                other => other,
+                                            };
+                                            match disposition {
+                                                DeferredDisposition::Submit { grant } => {
+                                                    let _skill_snap = skill_activator.snapshot_for_turn(&conversation.id).await;
+                                                    let _agent_snap = agent_activator.snapshot(&conversation.id).await;
+                                                    submit_turn!(local_input(grant); pending.text, Vec::new(), pending.synthetic, _skill_snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await;
+                                                }
+                                                DeferredDisposition::Withhold => {
+                                                    tracing::debug!("Deferred operator AgentThenSubmit withheld: origin session is no longer active");
+                                                    let _ = app_state.event_bus.emit_domain(AppEvent::SystemNotice {
+                                                        conversation_id: Some(pending.origin),
+                                                        level: crate::domain::models::NoticeLevel::Advisory,
+                                                        message: "Queued agent message was not sent: the session changed before it could be delivered.".to_string(),
+                                                    });
+                                                }
+                                            }
+                                        } else {
+                                            state.pending_plan_dispatches.retain(|(_, _, d)| plan_runtime.dispatch_is_current(d));
+                                            if let Some(i) = state.pending_plan_dispatches.iter().position(|(c, _, _)| *c == conversation.id) {
+                                                let (_, text, dispatch) = state.pending_plan_dispatches.remove(i);
+                                                let _skill_snap = skill_activator.snapshot_for_turn(&conversation.id).await;
+                                                let _agent_snap = agent_activator.snapshot(&conversation.id).await;
+                                                submit_turn!(text, Vec::new(), true, _skill_snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel(); true).await;
+                                                if let Some(producer) = turn_lifecycle.producer_identity(&conversation.id) {
+                                                    plan_runtime.bind_local_turn(&dispatch, producer);
+                                                }
+                                            }
+                                        }
+                                        // Ordinary queued input held behind a plan outcome starts only now.
+                                        if turn_lifecycle.producer_identity(&conversation.id).is_none()
+                                            && let Some((queued_msg, queued_local)) = turn_queue.dequeue_with_local_input()
+                                        {
+                                            let _skill_snap = skill_activator.snapshot_for_turn(&conversation.id).await;
+                                            let _agent_snap = agent_activator.snapshot(&conversation.id).await;
+                                            submit_turn!(local_input(queued_local); queued_msg.content, queued_msg.images, false, _skill_snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await;
                                         }
                                     }
                                 }

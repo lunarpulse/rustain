@@ -1283,6 +1283,9 @@ pub struct AttachServer {
     approval_gate: Arc<ApprovalGate>,
     turn_serial: Arc<Mutex<()>>,
     fence_tx: Mutex<Option<mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
+    /// 23-8 — set once, only when the daemon process was launched with
+    /// `--record-local-traces`; unset otherwise. Never read from config/env/wire.
+    local_trace: std::sync::OnceLock<crate::domain::ports::local_trace::TraceRecorder>,
     #[cfg(test)]
     fence_enqueued: Semaphore,
     /// A private fence for peer display persistence.
@@ -1378,6 +1381,11 @@ pub struct AttachServer {
     /// channel's reply.
     inbound_results:
         Arc<Mutex<std::collections::HashMap<AgentId, crate::domain::ports::StagedPeerResult>>>,
+    /// The one already-composed channel adapter, for status-only completion
+    /// notices. Set once by the composition root; there is no default.
+    completion_channel: std::sync::OnceLock<Arc<dyn crate::domain::ports::ChannelPort>>,
+    /// Cancelled when `run` ends, so an in-flight completion send stops.
+    completion_shutdown: CancellationToken,
 }
 
 struct PreparedPeerNode {
@@ -1898,6 +1906,7 @@ impl AttachServer {
             approval_gate: Arc::new(ApprovalGate::default()),
             turn_serial: Arc::new(Mutex::new(())),
             fence_tx: Mutex::new(None),
+            local_trace: std::sync::OnceLock::new(),
             #[cfg(test)]
             fence_enqueued: Semaphore::new(0),
             peer_turn_closed: Arc::new(Notify::new()),
@@ -1940,6 +1949,8 @@ impl AttachServer {
             #[cfg(any(test, feature = "test-instrumentation"))]
             team_send_test_hooks: None,
             inbound_results: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            completion_channel: std::sync::OnceLock::new(),
+            completion_shutdown: CancellationToken::new(),
         })
     }
 
@@ -1952,6 +1963,36 @@ impl AttachServer {
         if let Some(manager) = &self.pending_consent {
             manager.set_effective_policy(policy).await;
         }
+    }
+
+    /// Install the process-lifetime trace capability of an explicitly enabled
+    /// daemon (23-8). Called once at composition, only under the launch bit;
+    /// a second call is ignored. Holding it grants nothing by itself.
+    pub(crate) fn enable_local_trace_recording(
+        &self,
+        recorder: crate::domain::ports::local_trace::TraceRecorder,
+    ) {
+        let _ = self.local_trace.set(recorder);
+    }
+
+    /// The per-turn authority for one admitted `UserMessage`: the recorder only
+    /// for an authenticated trusted-local connection holding the write grant,
+    /// and only when this daemon instance was launched with recording enabled.
+    fn direct_operator_recording(
+        &self,
+        tier: ConnectionTier,
+        mode: AttachMode,
+    ) -> Option<crate::domain::ports::local_trace::TraceRecorder> {
+        if tier != ConnectionTier::TrustedLocal || mode != AttachMode::ReadWrite {
+            return None;
+        }
+        self.local_trace.get().cloned()
+    }
+
+    /// Install the daemon's composed channel for completion notices. First call
+    /// wins; the daemon composition root calls it exactly once.
+    pub fn set_completion_channel(&self, channel: Arc<dyn crate::domain::ports::ChannelPort>) {
+        let _ = self.completion_channel.set(channel);
     }
     /// Deterministic seam for attached-send lifecycle conformance.
     pub fn team_send_observations(&self) -> (usize, usize, usize, usize) {
@@ -2104,6 +2145,7 @@ impl AttachServer {
             let mut tasks = self.team_send_tasks.lock().await;
             self.team_send_accepting.store(false, Ordering::Release);
             self.team_send_shutdown.cancel();
+            self.completion_shutdown.cancel();
             std::mem::take(&mut *tasks)
         };
         for task in tasks {
@@ -3627,7 +3669,12 @@ impl AttachServer {
                         .await;
                     return false;
                 }
-                self.drive_user_turn(text).await;
+                // The only grant site: a direct, admitted `UserMessage` on a
+                // trusted-local read-write connection (the FIFO worker passes the
+                // tier and mode it was admitted with). Never from channel, cron,
+                // peer or replayed work, and never from anything in the frame.
+                let recording = self.direct_operator_recording(tier, mode);
+                self.drive_user_turn(text, recording).await;
             }
             ClientFrame::ApprovalResponse {
                 request_id,
@@ -12862,6 +12909,7 @@ mod tests {
             .send(CronCompletion {
                 job_name: "morning-briefing".into(),
                 result_text: "3 commits yesterday".into(),
+                outcome: crate::adapters::scheduler::cron::CronOutcome::Completed,
             })
             .unwrap();
 
@@ -12933,12 +12981,14 @@ mod tests {
             .send(CronCompletion {
                 job_name: "job-a".into(),
                 result_text: "result-a".into(),
+                outcome: crate::adapters::scheduler::cron::CronOutcome::Completed,
             })
             .unwrap();
         cron_tx
             .send(CronCompletion {
                 job_name: "job-b".into(),
                 result_text: "result-b".into(),
+                outcome: crate::adapters::scheduler::cron::CronOutcome::Completed,
             })
             .unwrap();
 
@@ -13414,6 +13464,209 @@ mod tests {
 
         shutdown.cancel();
         handle.abort();
+    }
+
+    /// 23-8 W1: an admitted preloaded peer turn does real provider work on a flagged server, and
+    /// the same server's recorder sees nothing for it, while the direct trusted-local write
+    /// grant on that server records. The peer enters through `AttachServer::start` (the entry the
+    /// A2A/RAP front door calls after its own admission); no role or consent is constructed here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flagged_server_records_a_direct_turn_but_not_an_admitted_peer_turn() {
+        struct PeerLedger {
+            rows: tokio::sync::Mutex<Vec<(String, u32, u32)>>,
+        }
+        #[async_trait::async_trait]
+        impl crate::domain::ports::UsageLedgerPort for PeerLedger {
+            async fn append(
+                &self,
+                entry: crate::domain::models::UsageLedgerEntry,
+            ) -> Result<(), crate::domain::errors::StorageError> {
+                self.rows.lock().await.push((
+                    entry.session_id,
+                    entry.usage.tokens_in,
+                    entry.usage.tokens_out,
+                ));
+                Ok(())
+            }
+            async fn read_session(
+                &self,
+                _session_id: &str,
+            ) -> Result<
+                Vec<crate::domain::models::UsageLedgerEntry>,
+                crate::domain::errors::StorageError,
+            > {
+                Ok(Vec::new())
+            }
+            async fn read_since(
+                &self,
+                _since_unix_ms: i64,
+                _mode: crate::domain::ports::LedgerReadMode,
+            ) -> Result<
+                Vec<crate::domain::models::UsageLedgerEntry>,
+                crate::domain::errors::StorageError,
+            > {
+                Ok(Vec::new())
+            }
+        }
+        struct Sink {
+            tx: mpsc::UnboundedSender<String>,
+        }
+        impl crate::domain::ports::local_trace::LocalTraceRecorder for Sink {
+            fn record(
+                &self,
+                session_id: &str,
+                _span: crate::domain::models::local_trace::ProviderSpan,
+            ) {
+                let _ = self.tx.send(session_id.to_owned());
+            }
+        }
+
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().to_path_buf();
+        let storage: Arc<dyn StoragePort> = Arc::new(FileSystemStorage::with_workspace_root(
+            crate::infrastructure::paths::sessions_dir(&ws),
+            ws.clone(),
+        ));
+        let provider: Arc<dyn StreamingProvider> = Arc::new(ScriptedProvider {
+            chunks: vec![
+                StreamChunk::Text {
+                    content: "synthetic reply".to_owned(),
+                    parent_tool_use_id: None,
+                },
+                StreamChunk::Usage {
+                    usage: crate::domain::models::UsageInfo {
+                        input_tokens: 7,
+                        output_tokens: 2,
+                        cache_creation_input_tokens: None,
+                        cache_read_input_tokens: None,
+                        reasoning_tokens: None,
+                        counters_observed: true,
+                    },
+                    session_id: None,
+                },
+                StreamChunk::TurnComplete {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ],
+        });
+        let ledger = Arc::new(PeerLedger {
+            rows: tokio::sync::Mutex::new(Vec::new()),
+        });
+        let (ws_f, storage_f, ledger_f) = (ws.clone(), storage.clone(), ledger.clone());
+        let core = Arc::new(DaemonCore::new(
+            ws.clone(),
+            Arc::new(ArcSwap::from_pointee(AppConfig::default())),
+            Arc::new(NoOpMemory),
+            storage,
+            Arc::new(NoOpSecurity),
+            Arc::new(NoOpPersona),
+            Arc::new(crate::adapters::rap::PeerTopicStore::new()),
+            Box::new(move || {
+                let mut rt = mock_runtime(provider.clone(), storage_f.clone(), &ws_f);
+                Arc::get_mut(&mut rt).expect("fresh runtime").usage_ledger = ledger_f.clone();
+                Ok(rt)
+            }),
+        ));
+        let conversation = Arc::new(Mutex::new(Conversation {
+            id: "peer-trace".to_owned(),
+            ..Default::default()
+        }));
+        let (bus, domain_rx) = EventBus::new(64);
+        let listener = UnixListener::bind(ws.join("peer-trace.sock")).unwrap();
+        let journal = Arc::new(RecordingJournal::default());
+        let server = journaled_server(core, conversation, bus.domain_tx.clone(), journal);
+        let (span_tx, mut span_rx) = mpsc::unbounded_channel();
+        server.enable_local_trace_recording(Arc::new(Sink { tx: span_tx }));
+        let shutdown = CancellationToken::new();
+        let (srv, stop) = (server.clone(), shutdown.clone());
+        let handle = tokio::spawn(async move {
+            srv.run(listener, domain_rx, None, None, stop).await;
+        });
+
+        // 1. The admitted peer turn: the node parks as a completed draft only after its turn ran.
+        let mut task = inbound_task(test_signer(91).identity().peer_id.clone(), "peer prompt");
+        task.response_policy.mode = crate::domain::models::ResponseMode::NotifyAndDraft;
+        let node_id = task.node_id.clone();
+        let mut status = tokio::time::timeout(LIMIT, server.start(task, CancellationToken::new()))
+            .await
+            .expect("peer start deadline")
+            .expect("admitted peer task");
+        tokio::time::timeout(LIMIT, async {
+            while *status.borrow_and_update() != NodeState::Waiting {
+                status.changed().await.expect("draft node parks");
+            }
+        })
+        .await
+        .expect("the peer turn settled and parked its draft");
+        let peer_key = {
+            let rows = ledger.rows.lock().await;
+            assert_eq!(rows.len(), 1, "the peer turn did real provider work");
+            assert_eq!((rows[0].1, rows[0].2), (7, 2));
+            rows[0].0.clone()
+        };
+        assert!(
+            matches!(span_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "an admitted peer turn recorded no span on a flagged server"
+        );
+        tokio::time::timeout(
+            LIMIT,
+            server.resolve_peer_draft(
+                &node_id,
+                crate::adapters::daemon::response_modes::DraftResolution::Approve,
+            ),
+        )
+        .await
+        .expect("draft resolution deadline")
+        .expect("operator resolves the draft");
+        assert_eq!(
+            tokio::time::timeout(LIMIT, wait_for_terminal(&mut status))
+                .await
+                .expect("peer node terminal"),
+            NodeState::Completed
+        );
+
+        // 2. Control on the same server, ledger and sink: the direct trusted-local write grant.
+        assert!(
+            server
+                .direct_operator_recording(ConnectionTier::Peer, AttachMode::ReadOnly)
+                .is_none()
+        );
+        let grant =
+            server.direct_operator_recording(ConnectionTier::TrustedLocal, AttachMode::ReadWrite);
+        assert!(
+            grant.is_some(),
+            "the flagged server grants the direct operator"
+        );
+        tokio::time::timeout(LIMIT, server.drive_user_turn("direct prompt".into(), grant))
+            .await
+            .expect("direct turn settles");
+
+        let span_session = span_rx
+            .try_recv()
+            .expect("the direct turn settled with its span already recorded");
+        {
+            let rows = ledger.rows.lock().await;
+            assert_eq!(
+                rows.len(),
+                2,
+                "peer and direct turns each settled a usage row"
+            );
+            assert_eq!(
+                span_session, rows[1].0,
+                "the span belongs to the direct turn's ledger key"
+            );
+        }
+        assert!(
+            matches!(span_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "only the direct turn recorded (peer ledger key {peer_key:?})"
+        );
+
+        shutdown.cancel();
+        tokio::time::timeout(LIMIT, handle)
+            .await
+            .expect("server stops")
+            .expect("server task");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -14408,5 +14661,46 @@ mod tests {
         drop(client);
         shutdown.cancel();
         running.await.unwrap();
+    }
+
+    /// 23-8 consent keystone: the per-turn trace authority exists only for a
+    /// trusted-local read-write connection of a daemon launched with the bit.
+    #[tokio::test]
+    async fn local_trace_authority_needs_launch_bit_and_trusted_local_writer() {
+        struct Discard;
+        impl crate::domain::ports::local_trace::LocalTraceRecorder for Discard {
+            fn record(
+                &self,
+                _session_id: &str,
+                _span: crate::domain::models::local_trace::ProviderSpan,
+            ) {
+            }
+        }
+        let combos = [
+            (ConnectionTier::TrustedLocal, AttachMode::ReadWrite),
+            (ConnectionTier::TrustedLocal, AttachMode::ReadOnly),
+            (ConnectionTier::Peer, AttachMode::ReadWrite),
+            (ConnectionTier::Peer, AttachMode::ReadOnly),
+        ];
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, _storage) = mock_core(tmp.path(), vec![]);
+        let conversation = Arc::new(Mutex::new(Conversation::default()));
+        let (domain_tx, _domain_rx) = mpsc::unbounded_channel();
+        let server = AttachServer::new(core, conversation, domain_tx);
+
+        // Default instance: nothing is ever granted, whatever the connection.
+        for (tier, mode) in combos {
+            assert!(server.direct_operator_recording(tier, mode).is_none());
+        }
+
+        server.enable_local_trace_recording(Arc::new(Discard));
+        for (tier, mode) in combos {
+            let granted = server.direct_operator_recording(tier, mode).is_some();
+            assert_eq!(
+                granted,
+                tier == ConnectionTier::TrustedLocal && mode == AttachMode::ReadWrite,
+                "{tier:?}/{mode:?}"
+            );
+        }
     }
 }

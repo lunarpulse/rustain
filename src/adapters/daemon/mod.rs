@@ -120,6 +120,49 @@ pub async fn run_daemon(
     // `include_builtin_tools`; `build_daemon_core` applies the parity rule.
     resolved_mcp: crate::infrastructure::composition::DaemonMcpTools,
 ) -> Result<()> {
+    // The public entry never records: consent is a startup-owned launch bit
+    // (`run_daemon_recorded`), so every pre-existing caller stays off.
+    run_daemon_recorded(
+        action,
+        workspace,
+        config,
+        memory_adapter,
+        selection,
+        a2a_peers,
+        serve_a2a,
+        p2p_listen,
+        resolved_mcp,
+        false,
+    )
+    .await
+}
+
+/// `run_daemon` plus the explicit launch consent of 23-8 (`--record-local-traces`
+/// before `daemon start [--foreground]` or the hidden `daemon __run` child).
+///
+/// `recording_enabled` is a one-process bit: it is never read from config,
+/// profile, environment, the PID file or a service unit, and only the
+/// `start`/`__run` actions may carry it. Any other action with the bit set is
+/// refused before doing anything (fail closed; startup already rejects it).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_daemon_recorded(
+    action: DaemonAction,
+    workspace: PathBuf,
+    config: AppConfig,
+    memory_adapter: String,
+    selection: crate::domain::models::profile::ProfileSelection,
+    a2a_peers: Vec<crate::domain::models::A2aPeerSpec>,
+    serve_a2a: Option<String>,
+    p2p_listen: bool,
+    resolved_mcp: crate::infrastructure::composition::DaemonMcpTools,
+    recording_enabled: bool,
+) -> Result<()> {
+    if recording_enabled && !matches!(action, DaemonAction::Start { .. } | DaemonAction::Run) {
+        return Err(DaemonRefusal(
+            "--record-local-traces applies only to `daemon start`".to_owned(),
+        )
+        .into());
+    }
     #[cfg(unix)]
     {
         match action {
@@ -134,10 +177,11 @@ pub async fn run_daemon(
                         serve_a2a,
                         p2p_listen,
                         resolved_mcp,
+                        recording_enabled,
                     )
                     .await
                 } else {
-                    run_daemon_start(workspace, config, serve_a2a).await
+                    run_daemon_start(workspace, config, serve_a2a, recording_enabled).await
                 }
             }
             DaemonAction::Run => {
@@ -150,6 +194,7 @@ pub async fn run_daemon(
                     serve_a2a,
                     p2p_listen,
                     resolved_mcp,
+                    recording_enabled,
                 )
                 .await
             }
@@ -187,6 +232,7 @@ pub async fn run_daemon(
             serve_a2a,
             p2p_listen,
             resolved_mcp,
+            recording_enabled,
         );
         windows_not_supported()
     }
@@ -210,6 +256,34 @@ use lifecycle::DaemonRuntime;
 #[cfg(unix)]
 use pidfile::{DaemonPidFile, GuardOutcome};
 
+/// The one argv token that carries launch consent to the detached child. It is
+/// forwarded only by `daemon start` (background) and only when enabled; it is
+/// placed before `daemon __run`, where the top-level flag lives.
+#[cfg(unix)]
+const RECORD_LOCAL_TRACES_ARG: &str = "--record-local-traces";
+
+/// The detached child's argv (without the program path).
+#[cfg(unix)]
+fn detached_child_args(
+    profile: &str,
+    serve_a2a: Option<&str>,
+    recording_enabled: bool,
+) -> Vec<String> {
+    let mut args = vec!["--profile".to_owned(), profile.to_owned()];
+    // Story 18.1b — the detached child is the process that actually serves, so
+    // the flag has to travel with it. `--serve-a2a` uses `require_equals`, so it
+    // must be passed as one `=`-joined argument.
+    if let Some(addr) = serve_a2a {
+        args.push(format!("--serve-a2a={addr}"));
+    }
+    if recording_enabled {
+        args.push(RECORD_LOCAL_TRACES_ARG.to_owned());
+    }
+    args.push("daemon".to_owned());
+    args.push("__run".to_owned());
+    args
+}
+
 /// `daemon start` — re-exec a detached child (NOT `fork()`; forking a live
 /// multi-threaded tokio runtime is unsafe — only async-signal-safe calls are
 /// legal between fork and exec). The parent waits for the readiness handshake
@@ -219,6 +293,7 @@ async fn run_daemon_start(
     workspace: PathBuf,
     config: AppConfig,
     serve_a2a: Option<String>,
+    recording_enabled: bool,
 ) -> Result<()> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -259,15 +334,14 @@ async fn run_daemon_start(
     let log_err = log.try_clone()?;
 
     let mut cmd = Command::new(exe);
-    // Forward the resolved profile so the child composes the SAME memory adapter.
-    cmd.arg("--profile").arg(&config.active_profile);
-    // Story 18.1b — the detached child is the process that actually serves, so
-    // the flag has to travel with it. `--serve-a2a` uses `require_equals`, so it
-    // must be passed as one `=`-joined argument.
-    if let Some(addr) = serve_a2a.as_deref() {
-        cmd.arg(format!("--serve-a2a={addr}"));
-    }
-    cmd.arg("daemon").arg("__run");
+    // Forward the resolved profile and serve flag (and, only when the operator
+    // enabled it for THIS launch, the one-process recording flag) so the child
+    // composes the same state. Never inherited implicitly: argv is the only carrier.
+    cmd.args(detached_child_args(
+        &config.active_profile,
+        serve_a2a.as_deref(),
+        recording_enabled,
+    ));
     cmd.current_dir(&workspace);
     // Lineage nonce injection (Story 12.1c P1): generate the nonce HERE and pass it to
     // the child via the environment so the live daemon *carries* it (observable via
@@ -356,6 +430,7 @@ async fn run_daemon_foreground(
     serve_a2a: Option<String>,
     p2p_listen: bool,
     resolved_mcp: crate::infrastructure::composition::DaemonMcpTools,
+    recording_enabled: bool,
 ) -> Result<()> {
     config.daemon.validate().map_err(|e| anyhow::anyhow!(e))?;
 
@@ -650,6 +725,15 @@ async fn run_daemon_foreground(
     server
         .configure_consent_policy(effective_policy.clone())
         .await;
+    // 23-8: the one process-lifetime capability exists only under the explicit
+    // launch bit. `for_run()` does no I/O; grants are issued per direct operator
+    // turn by the server, never read from config, env, profile or the wire.
+    if recording_enabled {
+        server.enable_local_trace_recording(
+            crate::adapters::ledger::local_trace::FileTraceRecorder::for_run(),
+        );
+    }
+    server.set_completion_channel(channel.clone());
     if let Some(batch) = urgency_router
         .flush_pending_on_start()
         .await
@@ -2077,5 +2161,68 @@ mod c2b_scheduler_tests {
             error.to_string().contains("composing daemon scheduler:"),
             "{error}"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod local_trace_launch_tests {
+    use super::*;
+
+    /// Consent reaches the detached child only as the explicit argv token,
+    /// before the subcommand; with the bit off no token exists at all.
+    #[test]
+    fn detached_child_carries_the_recording_token_only_when_enabled() {
+        let off = detached_child_args("default", None, false);
+        assert!(!off.iter().any(|a| a == RECORD_LOCAL_TRACES_ARG), "{off:?}");
+        assert_eq!(off, ["--profile", "default", "daemon", "__run"]);
+
+        let on = detached_child_args("default", Some("127.0.0.1:1"), true);
+        assert_eq!(
+            on,
+            [
+                "--profile",
+                "default",
+                "--serve-a2a=127.0.0.1:1",
+                RECORD_LOCAL_TRACES_ARG,
+                "daemon",
+                "__run"
+            ]
+        );
+    }
+
+    /// Every action other than `start`/`__run` refuses the bit before any work
+    /// (fail closed: attach, stop, status and service units never record).
+    #[tokio::test]
+    async fn recording_bit_is_refused_for_every_non_start_action() {
+        let tmp = tempfile::tempdir().unwrap();
+        for action in [
+            DaemonAction::Stop,
+            DaemonAction::Attach { plain: true },
+            DaemonAction::Status { json: false },
+            DaemonAction::Install {
+                print: true,
+                system: false,
+            },
+            DaemonAction::Uninstall { system: false },
+        ] {
+            let error = run_daemon_recorded(
+                action,
+                tmp.path().to_path_buf(),
+                AppConfig::default(),
+                "none".to_owned(),
+                Default::default(),
+                Vec::new(),
+                None,
+                false,
+                crate::infrastructure::composition::DaemonMcpTools {
+                    mcp_servers: Vec::new(),
+                    include_builtin: true,
+                },
+                true,
+            )
+            .await
+            .expect_err("recording must be refused outside start/__run");
+            assert!(error.downcast_ref::<DaemonRefusal>().is_some(), "{error}");
+        }
     }
 }

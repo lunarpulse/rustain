@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use tokio_util::sync::CancellationToken;
 
-use crate::domain::events::AppEvent;
+use crate::domain::events::{AppEvent, PlanDispatch};
 use crate::domain::models::ContentBlockType;
 use crate::domain::models::MessageRole;
 use crate::domain::models::NoticeLevel;
@@ -28,6 +28,17 @@ type TaskSummary = (
 
 pub struct PlanRuntime {
     plans: RwLock<HashMap<String, PlanRuntimeState>>,
+    /// Source of unique local-dispatch identities.
+    dispatch_seq: std::sync::atomic::AtomicU64,
+}
+
+/// Identity of the tab-owned turn running a plan's local task. `producer` is
+/// the turn lifecycle's identity once the turn has been started.
+#[derive(Clone, Debug)]
+pub struct LocalTurn {
+    pub task_number: u32,
+    pub dispatch_id: u64,
+    pub producer: Option<u64>,
 }
 
 pub struct PlanRuntimeState {
@@ -48,6 +59,9 @@ pub struct PlanRuntimeState {
     pub active_sub_tasks: BTreeMap<u32, u32>,
     /// Story 10.6: sub-task failure policy for this plan execution.
     pub subtask_failure_policy: crate::domain::models::SubTaskFailurePolicy,
+    /// Tab-owned local turns of this plan keyed by task number: the running
+    /// producer and any queued dispatch, each with its own identity.
+    pub local_turns: BTreeMap<u32, LocalTurn>,
 }
 
 #[derive(Clone, Debug)]
@@ -79,6 +93,7 @@ impl PlanRuntime {
     pub fn new() -> Arc<Self> {
         Arc::new(PlanRuntime {
             plans: RwLock::new(HashMap::new()),
+            dispatch_seq: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -150,6 +165,7 @@ impl PlanRuntime {
             pending_deviation: None,
             active_sub_tasks: BTreeMap::new(),
             subtask_failure_policy,
+            local_turns: BTreeMap::new(),
         };
 
         {
@@ -326,6 +342,7 @@ impl PlanRuntime {
             let mut plans = self.plans.write().unwrap();
             if let Some(state) = plans.get_mut(plan_id) {
                 state.task_cancels.remove(&task_number);
+                state.local_turns.remove(&task_number);
             }
         }
 
@@ -1125,6 +1142,7 @@ impl PlanRuntime {
                     .insert(task_number, CancellationToken::new());
             }
         }
+        let dispatch = self.new_local_dispatch(plan_id, task_number);
 
         event_emitter.emit(AppEvent::PlanTaskStatusChanged {
             conversation_id: conversation_id.clone(),
@@ -1136,6 +1154,7 @@ impl PlanRuntime {
             conversation_id: conversation_id.clone(),
             text: prompt,
             synthetic: true,
+            plan_dispatch: Some(dispatch),
         });
     }
 
@@ -1173,6 +1192,7 @@ impl PlanRuntime {
                     .insert(parent_number * 1000 + sub_number, CancellationToken::new());
             }
         }
+        let dispatch = self.new_local_dispatch(plan_id, parent_number);
 
         event_emitter.emit(AppEvent::PlanTaskStatusChanged {
             conversation_id: conversation_id.clone(),
@@ -1184,6 +1204,7 @@ impl PlanRuntime {
             conversation_id: conversation_id.clone(),
             text: prompt,
             synthetic: true,
+            plan_dispatch: Some(dispatch),
         });
     }
 
@@ -1612,6 +1633,7 @@ impl PlanRuntime {
             pending_deviation: s.pending_deviation.clone(),
             active_sub_tasks: s.active_sub_tasks.clone(),
             subtask_failure_policy: s.subtask_failure_policy,
+            local_turns: s.local_turns.clone(),
         })
     }
 
@@ -1651,6 +1673,111 @@ impl PlanRuntime {
             token.cancel();
         }
         tokens.len()
+    }
+
+    /// Every tab-owned local turn this plan owns: running producers and
+    /// queued (unstarted) dispatches, ordered by task number. Delegated tasks
+    /// never appear here.
+    pub fn local_turns(&self, plan_id: &str) -> Vec<LocalTurn> {
+        self.plans
+            .read()
+            .unwrap()
+            .get(plan_id)
+            .map(|s| s.local_turns.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// The lowest local task whose started producer is no longer the
+    /// conversation's live producer, i.e. whose turn has ended and is ready
+    /// to be classified. Queued and delegated tasks are never returned.
+    pub fn finished_local_task(&self, plan_id: &str, live_producer: Option<u64>) -> Option<u32> {
+        self.plans
+            .read()
+            .unwrap()
+            .get(plan_id)?
+            .local_turns
+            .values()
+            .find(|t| t.producer.is_some() && t.producer != live_producer)
+            .map(|t| t.task_number)
+    }
+
+    /// A dispatch may start its turn only while it is still one of the plan's
+    /// unstarted local dispatches and the plan is not being cancelled. A
+    /// removed, latched, superseded, or already-started dispatch is invalid.
+    pub fn dispatch_is_current(&self, dispatch: &PlanDispatch) -> bool {
+        self.plans
+            .read()
+            .unwrap()
+            .get(&dispatch.plan_id)
+            .is_some_and(|s| {
+                !s.whole_plan_cancel_pending
+                    && s.local_turns
+                        .values()
+                        .any(|t| t.dispatch_id == dispatch.dispatch_id && t.producer.is_none())
+            })
+    }
+
+    /// Bind the started producer to exactly the dispatch that started it.
+    pub fn bind_local_turn(&self, dispatch: &PlanDispatch, producer: u64) {
+        if let Some(state) = self.plans.write().unwrap().get_mut(&dispatch.plan_id)
+            && let Some(turn) = state
+                .local_turns
+                .values_mut()
+                .find(|t| t.dispatch_id == dispatch.dispatch_id && t.producer.is_none())
+        {
+            turn.producer = Some(producer);
+        }
+    }
+
+    /// The plan task whose started local turn is `producer`, if any.
+    pub fn local_turn_of_producer(&self, producer: u64) -> Option<(String, u32)> {
+        self.plans.read().unwrap().iter().find_map(|(plan_id, s)| {
+            s.local_turns
+                .values()
+                .find(|t| t.producer == Some(producer))
+                .map(|t| (plan_id.clone(), t.task_number))
+        })
+    }
+
+    /// Move exactly this plan task's started binding from `old` to `new`
+    /// (a fallback replacement of the same task's producer). A plan that is
+    /// being cancelled, or a task no longer bound to `old`, is left untouched.
+    pub fn rebind_local_turn(&self, plan_id: &str, task_number: u32, old: u64, new: u64) -> bool {
+        let mut plans = self.plans.write().unwrap();
+        let Some(state) = plans.get_mut(plan_id) else {
+            return false;
+        };
+        if state.whole_plan_cancel_pending {
+            return false;
+        }
+        match state.local_turns.get_mut(&task_number) {
+            Some(turn) if turn.producer == Some(old) => {
+                turn.producer = Some(new);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn new_local_dispatch(&self, plan_id: &str, task_number: u32) -> PlanDispatch {
+        let dispatch_id = self
+            .dispatch_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if let Some(state) = self.plans.write().unwrap().get_mut(plan_id) {
+            state.local_turns.insert(
+                task_number,
+                LocalTurn {
+                    task_number,
+                    dispatch_id,
+                    producer: None,
+                },
+            );
+        }
+        PlanDispatch {
+            plan_id: plan_id.to_string(),
+            dispatch_id,
+        }
     }
 
     fn whole_plan_cancel_latched(&self, plan_id: &str) -> bool {

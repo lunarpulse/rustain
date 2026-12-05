@@ -22,6 +22,7 @@ use crate::domain::models::{
     SkillActivationSet, StopReason, StreamChunk, ToolCallInfo, ToolResultInfo, TurnOrigin,
     UsageInfo, UsageLedgerEntry,
 };
+use crate::domain::ports::local_trace::TraceRecorder;
 use crate::domain::ports::{LedgerReadMode, StoragePort, StreamingProvider, UsageLedgerPort};
 use crate::domain::services::message_builder::{self, ResolvedFileContext};
 use crate::domain::services::model_router::{ModelResolutionRequest, resolve_effective_model};
@@ -899,6 +900,7 @@ pub async fn run_ask_core(
         CancellationToken::new(),
         crate::adapters::stop_signal::ChildCleanupBarrier::default(),
         None,
+        None,
     )
     .await
 }
@@ -914,6 +916,9 @@ async fn run_ask_core_with_interrupt(
     interrupt: CancellationToken,
     children: crate::adapters::stop_signal::ChildCleanupBarrier,
     activate: Option<crate::infrastructure::composition::SessionStoreActivation>,
+    // Consent for this invocation, minted at launch by `--record-local-traces`.
+    // A dry run records nothing, whatever the caller passed.
+    recording: Option<TraceRecorder>,
 ) -> ExitCode {
     // Destructure core up front; clone Arcs we need after the turn.
     let CliCore {
@@ -1168,9 +1173,10 @@ async fn run_ask_core_with_interrupt(
         (None, None)
     };
 
+    let recording = if opts.dry_run { None } else { recording };
     let turn_task = tokio::spawn(crate::adapters::stop_signal::CHILD_CLEANUP.scope(
         children,
-        turn::run_turn(
+        turn::run_turn_recorded(
             provider,
             messages,
             options,
@@ -1208,6 +1214,7 @@ async fn run_ask_core_with_interrupt(
             false,
             None,
             execution,
+            recording,
         ),
     ));
     let mut turn_task = Some(turn_task);
@@ -1797,6 +1804,41 @@ pub async fn run_ask(
     model_override: Option<String>,
     persona: Arc<dyn crate::domain::ports::PersonaPort>,
 ) -> Result<()> {
+    run_ask_recorded(
+        query,
+        files,
+        yolo,
+        final_message_only,
+        output_format,
+        dry_run,
+        limits,
+        app_config,
+        session_id,
+        force_new,
+        model_override,
+        persona,
+        None,
+    )
+    .await
+}
+
+/// `run_ask` plus this invocation's local-trace consent (`--record-local-traces`).
+/// `None` records nothing and does no trace work.
+pub async fn run_ask_recorded(
+    query: String,
+    files: Vec<PathBuf>,
+    yolo: bool,
+    final_message_only: bool,
+    output_format: String,
+    dry_run: bool,
+    limits: AskLimits,
+    app_config: AppConfig,
+    session_id: Option<String>,
+    force_new: bool,
+    model_override: Option<String>,
+    persona: Arc<dyn crate::domain::ports::PersonaPort>,
+    recording: Option<TraceRecorder>,
+) -> Result<()> {
     // The supervisor has its own executor: a blocked synchronous output
     // write must not prevent the first signal from closing child admission.
     let interrupt = CancellationToken::new();
@@ -1908,6 +1950,7 @@ pub async fn run_ask(
             interrupt,
             children,
             Some(activate),
+            recording,
         ))
     })
     .await?;

@@ -13,9 +13,10 @@
 //!
 //! Credentials are the two environment tokens read at composition; they never
 //! reach a log, a config file or a `Debug` string. There is no listener, no
-//! webhook and no Slack route for unattended notices: [`ChannelPort::notify`]
-//! stays the trait's no-op, so a cron job with `forward = true` cannot post
-//! to Slack.
+//! webhook. [`ChannelPort::notify`] (full cron replies) stays the trait's no-op;
+//! only [`ChannelPort::notify_completion`] posts, and only a summary, when the
+//! profile sets the optional `notification_dm_channel_id` (a private DM ID
+//! `D...`): one `chat.postMessage` to exactly that DM.
 //!
 //! Policies fixed by the Task 0 review (conservative defaults, owner may revise):
 //! * **Bounds:** frames over 256 KiB are dropped; at most 8 admitted DMs wait
@@ -50,7 +51,9 @@ use crate::domain::models::{
     ChannelKind, ChannelLinkState, ChannelTurnRequest, HealthSummary, PortDimension,
 };
 use crate::domain::ports::ChannelPort;
-use crate::domain::services::channel_allowlist::is_slack_user_id;
+use crate::domain::services::channel_allowlist::{
+    AllowlistEntryError, classify_slack_user_id, is_slack_user_id,
+};
 
 use proto::{Action, DEDUPE_CAPACITY, DedupeWindow, InboundMessage, handle_frame, split_reply};
 pub use transport::SlackHttpTransport;
@@ -91,9 +94,14 @@ pub fn compose(
     let turn_tx = turn_tx.ok_or_else(|| {
         missing("channel_turn_tx not wired (daemon-only; TUI mode cannot use slack adapter)")
     })?;
-    Ok(Arc::new(SlackChannelAdapter::new(
-        app_token, bot_token, allowed, turn_tx,
-    )?))
+    let mut adapter = SlackChannelAdapter::new(app_token, bot_token, allowed, turn_tx)?;
+    if let Some(value) = config.and_then(|conf| conf.get("notification_dm_channel_id")) {
+        let channel_id = value.as_str().ok_or_else(|| {
+            missing("notification_dm_channel_id must be a Slack private DM ID string")
+        })?;
+        adapter = adapter.with_notification_dm_channel_id(channel_id)?;
+    }
+    Ok(Arc::new(adapter))
 }
 
 /// Reconnect attempts allowed after a loss or failed attempt (NFR60).
@@ -161,6 +169,7 @@ pub struct SlackChannelAdapter {
     shutdown: CancellationToken,
     link: watch::Sender<ChannelLinkState>,
     handle: Arc<Mutex<Option<JoinHandle<()>>>>,
+    notification_dm_channel_id: Option<String>,
 }
 
 impl SlackChannelAdapter {
@@ -203,6 +212,7 @@ impl SlackChannelAdapter {
         }
         let (link, _) = watch::channel(ChannelLinkState::Connecting);
         Ok(Self {
+            notification_dm_channel_id: None,
             transport,
             allowed_user_ids: Arc::new(allowed_user_ids),
             turn_tx,
@@ -210,6 +220,26 @@ impl SlackChannelAdapter {
             link,
             handle: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Set the one explicit private-DM destination for unattended notices.
+    /// Only a Slack private DM ID (`D...`) is accepted; a refusal names the
+    /// requirement, never the value.
+    pub fn with_notification_dm_channel_id(
+        mut self,
+        channel_id: &str,
+    ) -> Result<Self, AdapterCompositionError> {
+        let is_dm = channel_id.starts_with('D')
+            && classify_slack_user_id(channel_id) == Err(AllowlistEntryError::ConversationId);
+        if !is_dm {
+            return Err(AdapterCompositionError::MissingComposeContext {
+                port: PortDimension::Channels,
+                name: "slack".into(),
+                missing_field: "notification_dm_channel_id must be a Slack private DM ID".into(),
+            });
+        }
+        self.notification_dm_channel_id = Some(channel_id.to_string());
+        Ok(self)
     }
 
     pub fn shutdown_token(&self) -> CancellationToken {
@@ -272,6 +302,43 @@ impl ChannelPort for SlackChannelAdapter {
             }
         }
         Ok(())
+    }
+
+    /// Post one completion summary to the explicitly configured notification DM
+    /// and nowhere else. Unconfigured, it stays a no-op. Only `summary` is ever
+    /// sent: the scheduled reply is private model output and is ignored, and
+    /// [`ChannelPort::notify`] stays the trait's no-op for Slack. One
+    /// `chat.postMessage` at most (the first chunk, so a long summary never
+    /// overflows into extra posts), under the reply deadline, cancelled by
+    /// shutdown, never retried. The error is fixed text: no credential, body or
+    /// destination.
+    async fn notify_completion(
+        &self,
+        summary: &str,
+        _scheduled_reply: Option<&str>,
+    ) -> Result<(), TransitionError> {
+        let text = summary;
+        let Some(channel) = self.notification_dm_channel_id.as_deref() else {
+            return Ok(());
+        };
+        let Some(chunk) = split_reply(text).into_iter().next() else {
+            return Ok(());
+        };
+        if self.shutdown.is_cancelled() {
+            return Ok(());
+        }
+        let sent = tokio::select! {
+            () = self.shutdown.cancelled() => return Ok(()),
+            sent = tokio::time::timeout(POST_TIMEOUT, self.transport.post_message(channel, &chunk)) => sent,
+        };
+        match sent {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) | Err(_) => Err(TransitionError::RestartFailed {
+                port_type: "channels",
+                adapter_id: "slack".into(),
+                reason: "notification DM post failed or timed out; not retried".into(),
+            }),
+        }
     }
 }
 

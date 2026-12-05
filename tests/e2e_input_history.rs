@@ -89,72 +89,52 @@ fn test_e2e_multiline_mode_persists() {
 // AC2: Input History Navigation (Up/Down arrows)
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Covers: AC2 — Up arrow populates previous message when input empty
+/// Covers: AC2 — history built by two real submits (exact bytes each); Up
+/// recalls latest then previous, Down returns to latest and then restores the
+/// composer draft: first empty (with an Esc/`i` focus round trip), then a real
+/// nonempty draft. Each round starts fresh navigation from the same history.
 #[test]
-fn test_e2e_history_up_populates_previous() {
+fn test_e2e_history_up_down_restores_empty_and_nonempty_draft() {
     let mut h = TestHarness::new();
     h.focus_input();
 
-    // Simulate having sent messages in history
-    h.state.input_history.push("First message".to_string());
-    h.state.input_history.push("Second message".to_string());
+    for msg in ["First message", "Second message"] {
+        h.type_text(msg);
+        assert_eq!(
+            h.press_key(DomainKey::Enter),
+            InputAction::SubmitMessage(msg.to_string())
+        );
+        assert!(h.state.input_buffer.is_empty());
+    }
 
-    // Input should be empty initially
-    assert!(h.state.input_buffer.is_empty());
+    for draft in ["", "my draft"] {
+        // Leave and re-enter the composer through the real Esc / `i` keys.
+        h.focus_chat();
+        assert!(matches!(h.state.focus, FocusState::Chat));
+        h.focus_input();
+        assert!(matches!(h.state.focus, FocusState::Input));
+        assert!(h.state.input_buffer.is_empty());
 
-    // Up arrow consumed for history navigation
-    let action = h.press_key(DomainKey::Up);
-    assert!(matches!(action, InputAction::Consumed));
-}
+        h.type_text(draft);
+        assert_eq!(h.state.input_buffer, draft);
 
-/// Covers: AC2 — Down arrow cycles forward through history
-#[test]
-fn test_e2e_history_down_cycles_forward() {
-    let mut h = TestHarness::new();
-    h.focus_input();
+        assert!(matches!(h.press_key(DomainKey::Up), InputAction::Consumed));
+        assert_eq!(h.state.input_buffer, "Second message");
+        assert!(matches!(h.press_key(DomainKey::Up), InputAction::Consumed));
+        assert_eq!(h.state.input_buffer, "First message");
 
-    // Setup history
-    h.state.input_history.push("First message".to_string());
-    h.state.input_history.push("Second message".to_string());
-
-    // Navigate up then down
-    h.press_key(DomainKey::Up);
-    let action = h.press_key(DomainKey::Down);
-    assert!(matches!(action, InputAction::Consumed));
-}
-
-/// Covers: AC2 — History not populated when input has content
-#[test]
-fn test_e2e_history_not_populated_when_typing() {
-    let mut h = TestHarness::new();
-    h.focus_input();
-
-    // Setup history
-    h.state.input_history.push("Previous message".to_string());
-
-    // Type something
-    h.type_text("Current typing");
-    assert_eq!(h.state.input_buffer, "Current typing");
-
-    // Up arrow moves cursor, doesn't populate history
-    let action = h.press_key(DomainKey::Up);
-    assert!(matches!(action, InputAction::Consumed));
-}
-
-/// Covers: AC2 — Sent message added to history after submit
-#[test]
-fn test_e2e_history_adds_on_submit() {
-    let mut h = TestHarness::new();
-    h.focus_input();
-
-    // Type and submit
-    h.type_text("My message");
-    h.state.input_history.push("My message".to_string());
-
-    // History should contain the message (test via navigation)
-    let result = h.state.input_history.navigate_up("");
-    assert!(result.is_some());
-    assert_eq!(result.unwrap(), "My message");
+        assert!(matches!(
+            h.press_key(DomainKey::Down),
+            InputAction::Consumed
+        ));
+        assert_eq!(h.state.input_buffer, "Second message");
+        assert!(matches!(
+            h.press_key(DomainKey::Down),
+            InputAction::Consumed
+        ));
+        assert_eq!(h.state.input_buffer, draft);
+        assert!(matches!(h.state.focus, FocusState::Input));
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

@@ -1,41 +1,16 @@
-"""Story 6-0a: Cancellation Token Tree & Dual-Channel EventBus — TUI E2E tests.
+"""Exercise tab cancellation and independent sibling turns in the native TUI."""
 
-While this story is primarily infrastructure (no new TUI widgets), the
-tab-close → turn_cancel integration and multi-tab CancellationToken tree
-must not regress tab lifecycle stability.
+import json
+import os
+import re
+import shlex
+from contextlib import contextmanager
+from pathlib import Path
 
-These tests exercise the TUI-visible paths:
-- AC4: close_tab() invokes turn_cancel.cancel() before extraction
-- AC1: sibling tabs have independent turn_cancel tokens
-- Event loop stability after rapid tab create/close cycles
-"""
-
-import pytest
-
+import harness
+from fixtures.scene_provider import SceneStub
 from harness import RustainTUI
-from keys import BACKSPACE
-
-
-def _assert_tui_alive(tui: RustainTUI, timeout: float = 3.0) -> None:
-    """Custom responsiveness check that works on the welcome screen.
-
-    assert_responsive() sends space+backspace which may not visibly change
-    an empty input box.  We send a visible character, verify it appears,
-    then backspace it away.
-    """
-    import time
-    assert tui._child is not None and tui._child.isalive(), "TUI process is dead"
-    tui.input_mode()
-    tui.send("x")
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        time.sleep(0.05)
-        screen = tui.get_screen_text()
-        if "x" in screen:
-            # Clean up
-            tui.send("\x7f")
-            return
-    pytest.fail(f"TUI did not respond to input within {timeout}s")
+from keys import BACKSPACE, CTRL_P, CTRL_T, ENTER, ESC
 
 
 class TestTabCancellationLifecycleNoApi:
@@ -85,117 +60,301 @@ class TestTabCancellationLifecycleNoApi:
         assert tui.child.isalive(), "TUI process is dead"
 
 
-@pytest.mark.requires_api
-class TestTabCancellationLifecycleWithApi:
-    """Tab lifecycle tests that send messages to the AI (require API key)."""
-
-    def test_switch_tabs_after_close(self, tui: RustainTUI):
-        """AC1: After closing a tab, switching between remaining tabs works.
-
-        Sibling tabs have independent CancellationTokens. Closing one
-        must not corrupt the state of others.
-        """
-        tui.send_message("Message in tab 1")
-        tui.wait_for_idle()
-
-        tui.new_tab()
-        tui.wait_for_screen("Tab 2", timeout=3.0)
-        tui.send_message("Message in tab 2")
-        tui.wait_for_idle()
-
-        tui.new_tab()
-        tui.wait_for_screen("Tab 3", timeout=3.0)
-
-        # Close Tab 3
-        tui.chat_mode()
-        tui.close_tab()
-        tui.wait(1.0)
-
-        # Switch to Tab 1 — content should be intact
-        tui.chat_mode()
-        tui.switch_tab(1)
-        tui.wait(1.5)
-        # Soft assertion: we verify the tab title changed and the TUI is
-        # responsive.  Exact message text may be scrolled out or the AI
-        # response may not contain the prompt verbatim.
-        screen = tui.get_screen_text()
-        assert "Tab 1" in screen or "1" in screen, "Should be on Tab 1 after switch"
-        _assert_tui_alive(tui, timeout=3.0)
-
-        # Switch to Tab 2 — content should be intact
-        tui.chat_mode()
-        tui.switch_tab(2)
-        tui.wait(1.5)
-        screen = tui.get_screen_text()
-        assert "Tab 2" in screen or "2" in screen, "Should be on Tab 2 after switch"
-        _assert_tui_alive(tui, timeout=3.0)
+# ── Native proof: tab cancellation versus tab switching, real Bash ───────────
 
 
-@pytest.mark.requires_api
-class TestCancellationDuringToolExecution:
-    """TUI-visible cancellation while a tool is running.
+def _alive(pid):
+    """POSIX liveness probe: signal 0 sends nothing and fails once the PID is reaped."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
-    These tests require the API because they rely on the model invoking
-    the Bash tool.  They are best-effort: if the model does not use Bash,
-    the test gracefully asserts on the observable outcome (no zombie
-    processes, TUI stays responsive).
+
+class _Gate:
+    """Test-owned FIFO gate and markers for one leg's real Bash tool call.
+
+    The fixture holds the FIFO O_RDWR until the context ends. The Bash command
+    opens its own read descriptor, publishes its shell PID (`$$`, emitted by the
+    real Bash built-in), then blocks on a valid `go` token. Closing the fixture
+    descriptor leaves a held child at EOF, so it exits instead of lingering; no
+    signal is ever sent to any process.
     """
 
-    def test_close_tab_during_tool_does_not_hang(self, tui: RustainTUI):
-        """AC4: Close tab while a tool is running — TUI must not hang.
+    def __init__(self, root: Path, tail: str):
+        root.mkdir()
+        self.fifo, self.started, self.completed = root / "gate", root / "started", root / "completed"
+        self.tail = tail
+        self.pid = None
+        self._fd = None
+        os.mkfifo(self.fifo)
+        # O_RDWR on a FIFO does not block and keeps the write side ours for release.
+        self._fd = os.open(self.fifo, os.O_RDWR)
 
-        We send a message that strongly encourages a Bash invocation,
-        then close the tab before the turn completes.  The TUI should
-        cancel the in-flight tool and close the tab without hanging.
-        """
-        tui.new_tab()
-        tui.wait_for_screen("Tab 2", timeout=3.0)
-
-        # Ask for a long command — model may or may not use Bash
-        tui.send_message("Run: sleep 10 && echo done")
-        tui.wait(3.0)  # Give model time to start tool execution
-
-        # Close the tab while the turn might still be in progress
-        tui.chat_mode()
-        tui.close_tab()
-
-        # TUI must stay responsive; worst case we wait a bit longer
-        _assert_tui_alive(tui, timeout=5.0)
-
-        # If the model did use Bash, no zombie sleep should remain.
-        # Use sleep 10 (not 5) to avoid collision with other tests that may
-        # leave orphaned sleep 5 processes when the TUI is force-killed.
-        import subprocess
-        result = subprocess.run(
-            ["pgrep", "-f", "sleep 10"],
-            capture_output=True,
-            text=True,
+    @property
+    def command(self):
+        quote = shlex.quote
+        return (
+            f"exec 3< {quote(str(self.fifo))}; "
+            f"printf '%s\\n' \"$$\" > {quote(str(self.started))}; "
+            "IFS= read -r token <&3 && [ \"$token\" = go ] || exit 1; "
+            f"printf 'completed\\n' > {quote(str(self.completed))}; "
+            f"printf '%s\\n' {quote(self.tail)}"
         )
-        # If pgrep finds anything, kill them (soft check — process isolation
-        # in the test environment can cause false positives from prior runs).
-        if result.returncode == 0 and result.stdout.strip():
-            pids = result.stdout.strip().splitlines()
-            for pid in pids:
-                subprocess.run(["kill", "-9", pid], capture_output=True)
-            # Log warning but don't fail — the primary assertion is that the
-            # TUI stayed responsive, which was already verified above.
-            print(f"WARNING: sleep 10 processes found after tab close: {pids}")
 
-    def test_switch_tab_during_tool_other_tab_stays_usable(self, tui: RustainTUI):
-        """AC1: Switching away from a tab with an in-flight tool must not
-        break the destination tab.
+    def read_pid(self):
+        """The recorded shell PID once fully written, else None."""
+        try:
+            text = self.started.read_text()
+        except FileNotFoundError:
+            return None
+        if not text.endswith("\n"):
+            return None
+        try:
+            self.pid = int(text)
+        except ValueError:
+            return None
+        return self.pid
 
-        Sibling tabs have independent cancellation tokens.
-        """
-        tui.send_message("Run: sleep 5 && echo done")
-        tui.wait(2.0)
+    def release(self):
+        os.write(self._fd, b"go\n")
 
-        # Switch to a new tab while Tab 1 might still be running
-        tui.new_tab()
-        tui.wait_for_screen("Tab 2", timeout=3.0)
+    def close(self):
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
 
-        # Tab 2 should be immediately usable
-        tui.send_message("Hello from tab 2")
-        tui.wait_for_idle()
-        tui.assert_screen_contains("Hello from tab 2")
-        _assert_tui_alive(tui, timeout=3.0)
+
+@contextmanager
+def _native_leg(tmp_path, monkeypatch, name, tail, turns, needles=None):
+    """One isolated real-binary 80x24 leg: loopback SceneStub, isolated HOME and workspace."""
+    monkeypatch.setattr(harness, "TERM_ROWS", 24)
+    monkeypatch.setattr(harness, "TERM_COLS", 80)
+    monkeypatch.setattr(harness, "ENV_FILE", tmp_path / "no-dotenv")
+    monkeypatch.setattr(harness, "_load_env", lambda: {"TERM": "xterm-256color"})
+    root = tmp_path / name
+    home, workspace = root / "home", root / "workspace"
+    home.mkdir(parents=True)
+    workspace.mkdir()
+    gate = None
+    try:
+        gate = _Gate(workspace / "gate", tail)
+        persona = f"scene-{name}"
+        scene = root / "scene.json"
+        doc = {"scene": name, "personas": {persona: {"turns": [
+            {"expect": expect, "stop_reason": stop, "content": content,
+             "usage": {"input_tokens": 5, "output_tokens": 3}}
+            for expect, stop, content in turns(gate)
+        ]}}}
+        if needles:
+            doc["request_observations"] = {"needles": needles}
+        scene.write_text(json.dumps(doc), encoding="utf-8")
+        with SceneStub(scene, root / "requests.jsonl") as stub:
+            env = {**stub.env(persona, home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+            with RustainTUI(
+                build=False, workspace=workspace, allowed_tools=["Bash"], env_overrides=env,
+            ) as tui:
+                assert tui._child.getwinsize() == (24, 80)
+                yield tui, stub, gate, persona
+    finally:
+        if gate is not None:
+            gate.close()
+
+
+def _text(text):
+    return [{"type": "text", "text": text}]
+
+
+def _bash_call(gate):
+    return [{"type": "tool_use", "name": "Bash", "input": {"command": gate.command}}]
+
+
+def _turn_rows(stub):
+    return [row for row in stub.rows() if "turn" in row]
+
+
+def _ready(screen):
+    return "Ready" in harness.status_row(screen)
+
+
+def _tab_bar(screen):
+    """Bracketed tab entries on the first screen row (the bar paints only with 2+ tabs)."""
+    return re.findall(r"\[[^\]]+\]", screen.split("\n")[0])
+
+
+def _chat_focus(tui):
+    tui.send(ESC)
+    tui.wait_until(lambda screen: tui._screen.cursor.hidden, "Chat focus (cursor hidden)", timeout=10)
+
+
+def _close_tab_via_palette(tui):
+    """Product palette `close tab` action, every key gated on the echoed screen state."""
+    tui.send(CTRL_P)
+    tui.wait_until(lambda s: "Command Palette" in s, "the command palette", timeout=10)
+    query = "close tab"
+    for end in range(1, len(query) + 1):
+        tui.send(query[end - 1])
+        tui.wait_until(
+            lambda s, prefix="> " + query[:end]: any(prefix in row for row in s.split("\n")),
+            f"palette query {query[:end]!r}", timeout=10,
+        )
+    tui.send(ENTER)
+
+
+def _send_and_wait_started(tui, gate, message):
+    """Submit the Bash prompt and wait, structurally, for the real shell to be blocked."""
+    tui.send_message(message)
+    tui.wait_until(lambda screen: gate.read_pid() is not None, "the Bash shell's started marker", timeout=30)
+    pid = gate.pid
+    assert _alive(pid), pid
+    assert not gate.completed.exists()
+    screen = tui.get_screen_text()
+    assert not _ready(screen), screen
+    return pid
+
+
+def _assert_cancelled_before_release(tui, gate, pid):
+    """The tool process is reaped on the product trigger while the gate is still closed."""
+    tui.wait_until(lambda screen: not _alive(pid), "the cancelled Bash shell to be reaped", timeout=30)
+    assert not gate.completed.exists()
+    gate.release()
+    assert not gate.completed.exists()
+
+
+def _assert_wire(turns, persona):
+    assert all(r["path"] == "/v1/messages" and r["persona"] == persona and r["stream"] is True
+               and r["desync"] is False for r in turns), turns
+
+
+def test_scene_tab_cancellation_stops_live_tool_and_preserves_siblings(tmp_path, monkeypatch):
+    # ── Leg 1: Close Tab cancels the live tool of tab 2; sibling tab 1 survives ──
+    def close_turns(gate):
+        return [
+            ("tab1 hello", "end_turn", _text("tab1 reply")),
+            ("tab2 run gate", "tool_use", _bash_call(gate)),
+            ("tab1 again", "end_turn", _text("tab1 sibling done")),
+        ]
+
+    with _native_leg(tmp_path, monkeypatch, "close", "CLOSE-TAIL", close_turns) as (tui, stub, gate, persona):
+        tui.send_message("tab1 hello")
+        tui.wait_until(lambda s: "tab1 reply" in s and _ready(s), "tab 1's scripted reply", timeout=30)
+        tui.send(CTRL_T)
+        tui.wait_until(lambda s: len(_tab_bar(s)) == 2, "a two-tab bar", timeout=10)
+
+        pid = _send_and_wait_started(tui, gate, "tab2 run gate")
+        assert [r["turn"] for r in _turn_rows(stub)] == [1, 2]
+
+        _chat_focus(tui)
+        _close_tab_via_palette(tui)
+        # Before any next key: single tab (no bar) and tab 1's exact transcript selected.
+        tui.wait_until(
+            lambda s: not _tab_bar(s) and "tab1 hello" in s and "tab1 reply" in s
+            and "tab2 run gate" not in s and "Welcome to Rustain" not in s and _ready(s),
+            "tab 2 closed with sibling tab 1 selected alone", timeout=30,
+        )
+        _assert_cancelled_before_release(tui, gate, pid)
+
+        tui.send_message("tab1 again")
+        tui.wait_until(lambda s: "tab1 sibling done" in s and _ready(s), "sibling tab 1's loopback turn", timeout=30)
+
+        assert not gate.completed.exists()
+        assert not _alive(pid)
+        turns = _turn_rows(stub)
+        assert [(r["turn"], r["last_user"], r["tool_results"]) for r in turns] == [
+            (1, "tab1 hello", 0), (2, "tab2 run gate", 0), (3, "tab1 again", 0),
+        ], turns
+        _assert_wire(turns, persona)
+
+    # ── Leg 2: Ctrl+T (NewTab) cancels the running origin tab by design ──
+    def new_turns(gate):
+        return [
+            ("origin run gate", "tool_use", _bash_call(gate)),
+            ("new tab hello", "end_turn", _text("new tab reply")),
+        ]
+
+    with _native_leg(tmp_path, monkeypatch, "newtab", "NEWTAB-TAIL", new_turns,
+                     needles={"origin": "origin run gate"}) as (tui, stub, gate, persona):
+        pid = _send_and_wait_started(tui, gate, "origin run gate")
+        assert [r["turn"] for r in _turn_rows(stub)] == [1]
+
+        tui.send(CTRL_T)  # the donor path: new tab while Bash runs on tab 1
+        tui.wait_until(
+            lambda s: len(_tab_bar(s)) == 2 and "Welcome to Rustain" in s and "origin run gate" not in s,
+            "a fresh empty tab 2 with the Welcome screen", timeout=10,
+        )
+        _assert_cancelled_before_release(tui, gate, pid)
+
+        tui.send_message("new tab hello")
+        tui.wait_until(lambda s: "new tab reply" in s and _ready(s), "the new tab's loopback turn", timeout=30)
+
+        assert not gate.completed.exists()
+        assert not _alive(pid)
+        turns = _turn_rows(stub)
+        assert [(r["turn"], r["last_user"], r["tool_results"]) for r in turns] == [
+            (1, "origin run gate", 0), (2, "new tab hello", 0),
+        ], turns
+        _assert_wire(turns, persona)
+        # The wire request of the new tab never carries the cancelled origin prompt.
+        assert turns[0]["request_observations"]["needle_present"] == {"origin": True}, turns
+        assert turns[1]["request_observations"]["needle_present"] == {"origin": False}, turns
+
+    # ── Leg 3: switching tabs (not Close/New) preserves the in-flight Bash ──
+    def switch_turns(gate):
+        return [
+            ("tab1 hello", "end_turn", _text("tab1 reply")),
+            ("origin run gate", "tool_use", _bash_call(gate)),
+            ("tab2 sibling hello", "end_turn", _text("tab2 sibling reply")),
+            ("ORIGIN-TAIL", "end_turn", _text("origin continuation done")),
+        ]
+
+    with _native_leg(tmp_path, monkeypatch, "switch", "ORIGIN-TAIL", switch_turns) as (tui, stub, gate, persona):
+        tui.send_message("tab1 hello")
+        tui.wait_until(lambda s: "tab1 reply" in s and _ready(s), "tab 1's seed reply", timeout=30)
+        tui.send(CTRL_T)
+        tui.wait_until(lambda s: len(_tab_bar(s)) == 2 and "Welcome to Rustain" in s, "fresh tab 2", timeout=10)
+        _chat_focus(tui)
+        tui.send("1")
+        tui.wait_until(lambda s: "tab1 reply" in s and "Welcome to Rustain" not in s, "tab 1 selected", timeout=10)
+        tui.send("i")
+
+        pid = _send_and_wait_started(tui, gate, "origin run gate")
+        assert [r["turn"] for r in _turn_rows(stub)] == [1, 2]
+
+        # Switch away (not cancel) to tab 2 and complete a distinct sibling turn there
+        # while the origin Bash is still blocked.
+        _chat_focus(tui)
+        tui.send("2")
+        tui.wait_until(lambda s: "Welcome to Rustain" in s, "fresh tab 2 selected", timeout=10)
+        tui.send("i")
+        tui.send_message("tab2 sibling hello")
+        tui.wait_until(lambda s: "tab2 sibling reply" in s and _ready(s), "tab 2's sibling turn", timeout=30)
+        assert _alive(pid)
+        assert not gate.completed.exists()
+        turns = _turn_rows(stub)
+        assert [(r["turn"], r["last_user"], r["tool_results"]) for r in turns] == [
+            (1, "tab1 hello", 0), (2, "origin run gate", 0), (3, "tab2 sibling hello", 0),
+        ], turns
+
+        # Switch back: tab 1 is still mid-tool; only the gate release lets it finish.
+        _chat_focus(tui)
+        tui.send("1")
+        tui.wait_until(lambda s: "origin run gate" in s and "tab2 sibling reply" not in s,
+                       "tab 1 re-selected", timeout=10)
+        assert _alive(pid)
+        assert not gate.completed.exists()
+        assert len(_turn_rows(stub)) == 3
+
+        gate.release()
+        tui.wait_until(lambda s: gate.completed.exists(), "the released Bash to complete", timeout=30)
+        tui.wait_until(lambda s: "origin continuation done" in s and _ready(s),
+                       "the provider continuation of the surviving tool", timeout=30)
+        tui.wait_until(lambda s: not _alive(pid), "the completed shell to be reaped", timeout=30)
+
+        turns = _turn_rows(stub)
+        assert [(r["turn"], r["tool_results"]) for r in turns] == [(1, 0), (2, 0), (3, 0), (4, 1)], turns
+        assert [r["last_user"] for r in turns[:3]] == ["tab1 hello", "origin run gate", "tab2 sibling hello"], turns
+        assert "ORIGIN-TAIL" in turns[3]["last_user"], turns
+        _assert_wire(turns, persona)

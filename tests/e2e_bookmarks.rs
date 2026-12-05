@@ -126,11 +126,150 @@ fn render_chat_pane_with_bookmarks(
 
 // ── AC8: m key toggles bookmark ───────────────────────────────────────────
 
-#[test]
-fn test_e2e_m_in_chat_returns_toggle_bookmark() {
+/// Paint the chat pane (as the event loop does each frame), mirror the render
+/// result into `state`, and return the painted rows.
+fn paint_rows(state: &mut TuiState, conv: &Conversation, bookmarks: &[usize]) -> Vec<String> {
+    let (terminal, rr) = render_chat_pane_with_bookmarks(state, conv, bookmarks);
+    state.message_boundaries = rr.message_boundaries;
+    state.total_content_height = rr.total_content_height;
+    let buffer = terminal.backend().buffer();
+    (0..buffer.area().height)
+        .map(|y| {
+            (0..buffer.area().width)
+                .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                .collect::<String>()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn test_e2e_m_in_chat_returns_toggle_bookmark() {
+    use rustain::adapters::filesystem::FileSystemStorage;
+    use rustain::adapters::tui::handlers::bookmark::handle_apply_bookmark_toggle;
+    use rustain::adapters::tui::notifications::{NoticeSeverity, NoticeSource};
+    use rustain::domain::models::tab::TabManager;
+    use rustain::domain::ports::StoragePort;
+    use tokio_util::sync::CancellationToken;
+
+    // Six tall, distinct plain messages so the chat pane scrolls and the
+    // viewport top can be pinned on exactly one of them.
+    let bodies: Vec<String> = (0..6)
+        .map(|i| format!("TOKEN-{i}-head\n\nfiller a {i}\n\nfiller b {i}\n\nfiller c {i}"))
+        .collect();
+    let conv = make_conversation(
+        bodies
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let role = if i % 2 == 0 {
+                    MessageRole::User
+                } else {
+                    MessageRole::Assistant
+                };
+                (role, b.as_str())
+            })
+            .collect(),
+    );
+    const TARGET: usize = 1;
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = FileSystemStorage::new(dir.path().join("sessions"));
+    let mut tabs = TabManager::new(CancellationToken::new());
     let mut state = make_chat_state();
+
+    // Real render gives real boundaries; then scroll (offset counts up from
+    // the bottom) so the top of the viewport is the start of message TARGET.
+    paint_rows(&mut state, &conv, &[]);
+    let viewport = 24usize;
+    let max_off = state.total_content_height.saturating_sub(viewport);
+    let target_top = state.message_boundaries[TARGET];
+    assert!(
+        max_off >= target_top,
+        "fixture must scroll far enough to pin message {TARGET} (max_off {max_off}, top {target_top})"
+    );
+    state.viewport_height = viewport as u16;
+    state.set_auto_scroll(false);
+    state.set_scroll_offset(max_off - target_top);
+
+    let body_row = |rows: &[String]| {
+        rows.iter()
+            .position(|r| r.contains("TOKEN-1-head"))
+            .expect("selected message body must be painted")
+    };
+    let glyph_rows = |rows: &[String]| -> Vec<usize> {
+        rows.iter()
+            .enumerate()
+            .filter(|(_, r)| r.contains('»'))
+            .map(|(i, _)| i)
+            .collect()
+    };
+
+    // Before: nothing stored, nothing painted; the target is the pinned message.
+    let rows = paint_rows(&mut state, &conv, &[]);
+    assert!(
+        !rows.iter().any(|r| r.contains("TOKEN-0-head")),
+        "message 0 must be scrolled out of view"
+    );
+    assert!(
+        body_row(&rows) <= 2,
+        "message {TARGET} is at the viewport top"
+    );
+    assert!(glyph_rows(&rows).is_empty());
+    assert!(tabs.active_tab().session_meta.bookmarks.is_empty());
+    assert!(storage.load_session_meta(&conv.id).await.unwrap().is_none());
+
+    // First `m`: real input dispatch, then the production handler.
     let action = handle_input(&mut state, &DomainInputEvent::KeyPress('m'));
     assert_eq!(action, InputAction::ToggleBookmark);
+    handle_apply_bookmark_toggle(&mut tabs, &mut state, &conv, &storage).await;
+
+    assert_eq!(tabs.active_tab().session_meta.bookmarks, [TARGET]);
+    assert_eq!(
+        storage
+            .load_session_meta(&conv.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .bookmarks,
+        [TARGET]
+    );
+    let last = state.notifications.records().next_back().unwrap();
+    assert_eq!(last.source, NoticeSource::Bookmark);
+    assert_eq!(last.severity, NoticeSeverity::Success);
+    assert_eq!(last.message, format!("Bookmark added (msg {TARGET})"));
+
+    // The glyph is painted on the selected message's header row only.
+    let rows = paint_rows(&mut state, &conv, &tabs.active_tab().session_meta.bookmarks);
+    let body = body_row(&rows);
+    let glyphs = glyph_rows(&rows);
+    assert_eq!(glyphs.len(), 1, "exactly one glyph row, got {glyphs:?}");
+    assert!(
+        glyphs[0] + 1 >= body && glyphs[0] <= body,
+        "glyph row {} must be the selected message's header (body row {body})",
+        glyphs[0]
+    );
+
+    // Second `m` removes the same message.
+    let action = handle_input(&mut state, &DomainInputEvent::KeyPress('m'));
+    assert_eq!(action, InputAction::ToggleBookmark);
+    handle_apply_bookmark_toggle(&mut tabs, &mut state, &conv, &storage).await;
+
+    assert!(tabs.active_tab().session_meta.bookmarks.is_empty());
+    assert!(
+        storage
+            .load_session_meta(&conv.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .bookmarks
+            .is_empty()
+    );
+    let last = state.notifications.records().next_back().unwrap();
+    assert_eq!(last.source, NoticeSource::Bookmark);
+    assert_eq!(last.severity, NoticeSeverity::Success);
+    assert_eq!(last.message, format!("Bookmark removed (msg {TARGET})"));
+    let rows = paint_rows(&mut state, &conv, &tabs.active_tab().session_meta.bookmarks);
+    assert!(glyph_rows(&rows).is_empty(), "glyph gone after removal");
 }
 
 #[test]

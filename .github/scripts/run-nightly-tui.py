@@ -20,7 +20,10 @@ import xml.etree.ElementTree as ET
 PRODUCT = Path(__file__).resolve().parents[2]
 SCRIPTS = PRODUCT / ".github" / "scripts"
 TUI = PRODUCT / "tests_tui"
-DEFAULT_FEATURES = {"anthropic", "openai", "ollama", "clipboard", "mcp", "meta-search", "models-dev", "sandbox"}
+DEFAULT_FEATURES = {
+    "anthropic", "clipboard", "mcp", "meta-search", "models-dev", "ollama",
+    "openai", "otlp-http", "sandbox", "web-fetch",
+}
 LANES = {
     "plain": ("native_nightly and not a2a_binary and not p2p_binary", "auto", 300, "j21", "RUSTAIN_J21_RECEIPT_DIR"),
     "federation": ("native_nightly and (a2a_binary or p2p_binary)", "0", 420, "19-20c", "RUSTAIN_19_20C_EVIDENCE"),
@@ -158,10 +161,8 @@ def binary_identity(binary, lane, env, emit):
     return before, sha, file_type, version
 
 
-def child_environment(lane, binary, root, scratch):
+def child_environment(lane, binary, root, scratch, home):
     _, _, _, capture_dir, capture_var = LANES[lane]
-    home = scratch / "h"
-    home.mkdir()
     env = {
         "PATH": os.environ.get("PATH", os.defpath), "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
         "CI": "true", "GITHUB_ACTIONS": "true", "HOME": str(home), "TMPDIR": str(scratch),
@@ -187,10 +188,15 @@ def run_lane(lane, binary, root, interrupted):
             print(text, file=log, flush=True)
 
         try:
-            # Several real fixtures create Unix sockets below pytest's tmp_path.
-            with tempfile.TemporaryDirectory(prefix="nt-", dir="/tmp") as tmp:
+            # Keep Unix socket paths short, but keep D-44 session authority
+            # outside the sandbox's writable /tmp ceiling and the checkout.
+            parent = Path.home().resolve(strict=True)
+            if parent.is_relative_to(Path("/tmp").resolve()) or parent.is_relative_to(PRODUCT):
+                raise ValueError("nightly TUI HOME must be outside /tmp and the checkout")
+            with (tempfile.TemporaryDirectory(prefix="nt-", dir="/tmp") as tmp,
+                  tempfile.TemporaryDirectory(prefix=".rustain-nightly-", dir=parent) as home):
                 scratch = Path(tmp)
-                env = child_environment(lane, binary, root, scratch)
+                env = child_environment(lane, binary, root, scratch, Path(home))
                 expected = expected_cases(lane)
                 # The harness merges the checkout's .env after the process env.
                 dotenv = PRODUCT / ".env"

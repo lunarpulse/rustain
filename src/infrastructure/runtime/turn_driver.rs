@@ -211,6 +211,28 @@ impl LocalTurnDriver {
     /// This is the relocated body of the former `start_turn_inner`, preserved
     /// verbatim — `run_turn` (`turn.rs:33`) is called unchanged (AC6).
     pub async fn submit(&self, sub: UserSubmission, view: TurnViewState<'_>) {
+        self.submit_with(sub, view, None, false).await
+    }
+
+    /// [`submit`](Self::submit) with the two per-turn grants the TUI event loop
+    /// stamps (`submit_turn!`).
+    ///
+    /// `recording` is `Some` only when a direct trusted input handler
+    /// originated the turn (`submit_turn!(local_input(..); ..)`); every other
+    /// caller gets `None`. The driver never derives it from `synthetic`, mode
+    /// or origin, and never stores it: it is moved into this turn's
+    /// `run_turn_recorded` task only.
+    ///
+    /// `track_child_cleanup` is set only for typed plan task submissions: the
+    /// turn then runs inside a per-turn child-cleanup barrier registered on its
+    /// lifecycle producer, so plan cancellation can wait for its Bash children.
+    pub(super) async fn submit_with(
+        &self,
+        sub: UserSubmission,
+        view: TurnViewState<'_>,
+        recording: Option<crate::domain::ports::local_trace::TraceRecorder>,
+        track_child_cleanup: bool,
+    ) {
         // Per-call inputs.
         let UserSubmission {
             text,
@@ -801,7 +823,7 @@ impl LocalTurnDriver {
             resolved.model.clone(),
             domain_tx.clone(),
         );
-        let handle = tokio::spawn(turn::run_turn(
+        let turn = turn::run_turn_recorded(
             provider.clone(),
             messages,
             options,
@@ -825,7 +847,15 @@ impl LocalTurnDriver {
             context_tainted,
             Some(skill_activator.clone()),
             None,
-        ));
+            recording,
+        );
+        let handle = if track_child_cleanup {
+            let children = crate::adapters::stop_signal::ChildCleanupBarrier::default();
+            lifecycle.set_child_cleanup(&conversation.id, producer_id, children.clone());
+            tokio::spawn(crate::adapters::stop_signal::CHILD_CLEANUP.scope(children, turn))
+        } else {
+            tokio::spawn(turn)
+        };
         lifecycle.install_task(&conversation.id, producer_id, handle);
 
         state.status = StatusState::Streaming;

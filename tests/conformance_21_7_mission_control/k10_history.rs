@@ -250,9 +250,103 @@ async fn enter_names_the_selected_history_id() {
     assert_eq!(selected(&rig).as_deref(), Some("b"));
     assert!(painted(&rig).contains("▸ "), "the selected row is marked");
     assert_eq!(
-        rig.key(Key::Enter),
-        InputAction::OpenHistoryEntry("b".to_owned())
+        row_marked_and_bold(&rig, "Beta"),
+        (true, true),
+        "the painted selected row is Beta"
     );
+    assert_eq!(
+        row_marked_and_bold(&rig, "Alpha"),
+        (false, false),
+        "the unselected first row carries no marker"
+    );
+    assert_eq!(
+        rig.key(Key::Enter),
+        InputAction::OpenHistoryEntry("b".to_owned()),
+        "Enter names the id of the painted selected row, not the first row"
+    );
+}
+
+/// Whether the painted row of `title` carries the `▸ ` marker before it (the two-cell session
+/// indicator sits between them) and whether its title cell is bold (the selected-row style).
+fn row_marked_and_bold(rig: &Rig, title: &str) -> (bool, bool) {
+    let buffer = rig.f.h.terminal.backend().buffer();
+    let (y, row, byte) = lines(rig)
+        .into_iter()
+        .enumerate()
+        .find_map(|(y, row)| row.find(title).map(|byte| (y, row, byte)))
+        .unwrap_or_else(|| panic!("`{title}` is not painted:\n{}", painted(rig)));
+    let prefix = &row[..byte];
+    let x = u16::try_from(prefix.chars().count()).unwrap();
+    let y = u16::try_from(y).unwrap();
+    let bold = buffer[(x, y)]
+        .modifier
+        .contains(ratatui::style::Modifier::BOLD);
+    (prefix.contains("▸ "), bold)
+}
+
+#[tokio::test]
+async fn chord_j_k_move_the_painted_selection_while_history_stays_and_esc_closes_it() {
+    let mut rig = rig(80, 24).await;
+    rig.f.sessions = index(&[("a", "Alpha session"), ("b", "Beta plans")]);
+    let composer = composer_rows(&rig);
+    let before = painted(&rig);
+    assert!(
+        !before.contains("┌History") && !before.contains("Alpha session"),
+        "nothing before the chord"
+    );
+    // Real key decode: `Ctrl+X` then `h` raises OpenHistory, then the open effect and a draw.
+    open_history(&mut rig);
+    assert_eq!(top_surface(&rig), Some(Surface::History));
+    assert_eq!(top_title(&rig).as_deref(), Some("History"));
+    assert!(painted(&rig).contains("┌History"), "the frame is painted");
+    assert_eq!(selected(&rig).as_deref(), Some("a"));
+    let (alpha_marked, alpha_bold) = row_marked_and_bold(&rig, "Alpha session");
+    let (beta_marked, beta_bold) = row_marked_and_bold(&rig, "Beta plans");
+    assert!(alpha_marked && alpha_bold, "the first row is highlighted");
+    assert!(!beta_marked && !beta_bold, "the second row is plain");
+
+    // `j` moves the selected id and the painted highlight; the window stays on top.
+    assert_eq!(rig.key(Key::Char('j')), InputAction::Consumed);
+    rig.paint();
+    assert_eq!(selected(&rig).as_deref(), Some("b"));
+    assert_eq!(top_surface(&rig), Some(Surface::History));
+    assert!(painted(&rig).contains("┌History"));
+    let (alpha_marked, alpha_bold) = row_marked_and_bold(&rig, "Alpha session");
+    let (beta_marked, beta_bold) = row_marked_and_bold(&rig, "Beta plans");
+    assert!(
+        !alpha_marked && !alpha_bold,
+        "the highlight left the first row"
+    );
+    assert!(
+        beta_marked && beta_bold,
+        "the highlight is on the second row"
+    );
+
+    // `k` moves it back.
+    assert_eq!(rig.key(Key::Char('k')), InputAction::Consumed);
+    rig.paint();
+    assert_eq!(selected(&rig).as_deref(), Some("a"));
+    assert_eq!(top_surface(&rig), Some(Surface::History));
+    assert!(painted(&rig).contains("┌History"));
+    let (alpha_marked, alpha_bold) = row_marked_and_bold(&rig, "Alpha session");
+    let (beta_marked, beta_bold) = row_marked_and_bold(&rig, "Beta plans");
+    assert!(
+        alpha_marked && alpha_bold,
+        "the highlight returned to the first row"
+    );
+    assert!(!beta_marked && !beta_bold);
+
+    // `Esc` closes the frame: no frame, no rows in the paint, the composer untouched.
+    assert_eq!(rig.key(Key::Esc), InputAction::Consumed);
+    rig.paint();
+    assert_eq!(top_surface(&rig), None);
+    assert!(rig.f.h.state.history_window.is_none());
+    let all = painted(&rig);
+    assert!(
+        !all.contains("┌History") && !all.contains("Alpha session") && !all.contains("Beta plans"),
+        "{all}"
+    );
+    assert_eq!(composer_rows(&rig), composer, "the composer remains");
 }
 
 #[tokio::test]
@@ -402,22 +496,81 @@ async fn a_selected_conversation_that_leaves_shows_a_placeholder_and_is_never_re
 async fn slash_pushes_cross_search_and_esc_returns_to_history_with_its_selection() {
     let mut rig = rig(80, 24).await;
     rig.f.sessions = index(&[("a", "Alpha"), ("b", "Beta"), ("c", "Gamma")]);
+    let composer = composer_rows(&rig);
     open_history(&mut rig);
-    rig.key(Key::Char('j'));
+    assert_eq!(rig.key(Key::Char('j')), InputAction::Consumed);
     rig.paint();
+    assert_eq!(row_marked_and_bold(&rig, "Beta"), (true, true));
+    let focus = rig.f.h.state.focus.clone();
+    let draft = rig.f.h.state.input_buffer.clone();
+
+    // `/` through the real handler: the compositor paints the breadcrumb rail and an empty bar.
     assert_eq!(rig.key(Key::Char('/')), InputAction::OpenCrossSearch);
+    rig.paint();
     assert_eq!(top_surface(&rig), Some(Surface::CrossSearch));
     assert_eq!(rig.f.h.state.modal_stack.len(), 2, "History stays beneath");
-    // Esc asks the loop to close the search; the loop's effect leaves History on top, selected
-    // where it was, and the base focus is not written.
-    let focus = rig.f.h.state.focus.clone();
+    assert_eq!(cross_search_query_row(&rig), "/");
+
+    for c in "hello".chars() {
+        assert_eq!(rig.key(Key::Char(c)), InputAction::CrossSearchQueryChanged);
+    }
+    rig.paint();
+    assert_eq!(rig.f.h.state.cross_search.query.as_str(), "hello");
+    assert_eq!(cross_search_query_row(&rig), "/ hello");
+    assert_eq!(rig.f.h.state.focus, focus, "the base focus is not written");
+    assert_eq!(
+        rig.f.h.state.input_buffer, draft,
+        "the composer is untouched"
+    );
+
+    // Esc asks the loop to close the search; its effect leaves History on top, same selection.
     assert_eq!(rig.key(Key::Esc), InputAction::CloseCrossSearch);
     rustain::adapters::tui::handlers::export::close_cross_search(&mut rig.f.h.state);
     rig.paint();
     assert_eq!(top_surface(&rig), Some(Surface::History));
     assert_eq!(selected(&rig).as_deref(), Some("b"));
     assert_eq!(rig.f.h.state.focus, focus);
-    assert!(painted(&rig).contains("Beta"));
+    let all = painted(&rig);
+    assert!(
+        all.contains("┌History") && !all.contains("Cross-Search") && !all.contains("hello"),
+        "{all}"
+    );
+    assert_eq!(row_marked_and_bold(&rig, "Alpha"), (false, false));
+    assert_eq!(row_marked_and_bold(&rig, "Beta"), (true, true));
+
+    // A real Esc now closes History; nothing repaints Cross-Search.
+    assert_eq!(rig.key(Key::Esc), InputAction::Consumed);
+    rig.paint();
+    assert_eq!(top_surface(&rig), None);
+    assert!(!painted(&rig).contains("Cross-Search"));
+    assert_eq!(composer_rows(&rig), composer, "the composer remains");
+}
+
+/// The Cross-Search frame's query row content: located by its breadcrumb rail (padded by one
+/// space each side in compose), cut between the frame's own vertical border cells.
+fn cross_search_query_row(rig: &Rig) -> String {
+    let all: Vec<Vec<char>> = lines(rig).iter().map(|r| r.chars().collect()).collect();
+    let (y, rail) = all
+        .iter()
+        .enumerate()
+        .find(|(_, row)| {
+            row.iter()
+                .collect::<String>()
+                .contains(" History › Cross-Search ")
+        })
+        .unwrap_or_else(|| panic!("no Cross-Search rail:\n{}", painted(rig)));
+    let left = rail.iter().position(|c| *c == '┌').expect("left corner");
+    let right = rail.iter().rposition(|c| *c == '┐').expect("right corner");
+    let row = &all[y + 1];
+    assert!(
+        row[left] == '│' && row[right] == '│',
+        "frame borders: {row:?}"
+    );
+    row[left + 1..right]
+        .iter()
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
 }
 
 #[tokio::test]

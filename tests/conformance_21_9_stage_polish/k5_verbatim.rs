@@ -2,7 +2,13 @@
 //! on the committed-turn and the legacy message path, after a `[file]` prefix:
 //! no HTML is stripped and no markdown applied. Epic AC3 was delivered by 21.12;
 //! this is its both-host regression keystone.
+use rustain::adapters::tui::{
+    app::{InputAction, handle_input},
+    state::TuiState,
+};
 use rustain::adapters::tui::{text_geometry, theme::Theme};
+use rustain::domain::events::{DomainInputEvent, DomainKey};
+use rustain::domain::models::FocusState;
 use rustain::domain::models::{Conversation, MessageRole, StopReason, StreamingState};
 use rustain::domain::services::message_builder::{ResolvedFileContext, build_file_context_prefix};
 
@@ -127,4 +133,65 @@ fn the_same_text_as_assistant_prose_renders_markdown() {
             "HTML stays literal text in prose too (D2): {row}"
         );
     }
+}
+
+/// Typed through the real local composer door: `handle_input` key events, then
+/// Enter, whose returned `InputAction::SubmitMessage` payload is the exact text.
+fn typed_submit(text: &str) -> String {
+    let mut state = TuiState::new(80, 24);
+    state.focus = FocusState::Input;
+    for c in text.chars() {
+        assert_eq!(
+            handle_input(&mut state, &DomainInputEvent::KeyPress(c)),
+            InputAction::Consumed,
+            "typing {c:?}"
+        );
+    }
+    match handle_input(&mut state, &DomainInputEvent::SpecialKey(DomainKey::Enter)) {
+        InputAction::SubmitMessage(payload) => payload,
+        other => panic!("Enter must submit the typed text, got {other:?}"),
+    }
+}
+
+/// Seam: the payload `handle_input` returned is what the event loop's
+/// `SubmitMessage` arm hands to `submit_turn!` (no mentions, no images), and the
+/// turn lands as a user `ChatMessage` plus a committed assistant turn. This test
+/// builds that conversation from the real payload; the event loop's own dispatch
+/// is covered by the local PTY run, not here.
+#[test]
+fn a_typed_submit_paints_a_distinct_exact_user_row_and_assistant_row_in_the_local_stage() {
+    const TYPED_PONG: &str = "reply pong <b>pong</b> *x*  end";
+    let payload = typed_submit(TYPED_PONG);
+    assert_eq!(payload, TYPED_PONG, "the submit payload is the typed text");
+
+    let turn = make_turn("k", vec![prose("pong")], Some(StopReason::EndTurn));
+    let conversation = make_conversation(
+        vec![
+            user_message(&payload),
+            make_msg("k", MessageRole::Assistant),
+        ],
+        vec![turn],
+    );
+    let pane = paint_at(&conversation, false, 24);
+    let rows = pane_rows(&pane.buffer);
+    let dump = rows.join("\n");
+
+    let headers: Vec<usize> = (0..rows.len()).filter(|&i| rows[i] == "You:").collect();
+    assert_eq!(headers.len(), 1, "exactly one `You:` header:\n{dump}");
+    let user = headers[0] + 1;
+    assert_eq!(
+        rows.get(user).map(String::as_str),
+        Some(TYPED_PONG),
+        "the exact payload sits immediately after `You:`:\n{dump}"
+    );
+    let assistant_rows: Vec<usize> = (0..rows.len()).filter(|&i| rows[i] == "│ pong").collect();
+    assert_eq!(
+        assistant_rows.len(),
+        1,
+        "exactly one guttered assistant `│ pong` row:\n{dump}"
+    );
+    assert!(
+        user < assistant_rows[0],
+        "the assistant row is separate and follows the user row:\n{dump}"
+    );
 }

@@ -203,6 +203,9 @@ pub(crate) struct RustainAcpAgent {
     admission_cleanup: Rc<AdmissionCleanup>,
     mcp_owners: Rc<super::run::McpOwners>,
     auth_store: Arc<dyn AuthStorePort>,
+    /// Local provider-trace capability for directly admitted `session/prompt`
+    /// turns only; `None` on every route that was not explicitly given one.
+    trace_recorder: Option<crate::domain::ports::local_trace::TraceRecorder>,
 }
 
 fn canonical_remote_cwd(requested: &Path, allowed_root: &Path) -> Result<PathBuf, &'static str> {
@@ -239,6 +242,7 @@ impl RustainAcpAgent {
         admission_cleanup: Rc<AdmissionCleanup>,
         mcp_owners: Rc<super::run::McpOwners>,
         id_source: Rc<dyn Fn() -> String>,
+        trace_recorder: Option<crate::domain::ports::local_trace::TraceRecorder>,
     ) -> Self {
         let allowed_workspace = std::fs::canonicalize(&default_workspace)
             .ok()
@@ -259,6 +263,7 @@ impl RustainAcpAgent {
             mcp_owners,
             node_tree,
             auth_store,
+            trace_recorder,
         }
     }
 
@@ -884,10 +889,17 @@ impl RustainAcpAgent {
             tools: tools_offered,
         };
 
+        // Already-canceled turns never reach the provider, so they must not
+        // carry the recorder either.
+        let recording = if turn_cancel.is_cancelled() {
+            None
+        } else {
+            self.trace_recorder.clone()
+        };
         let mut approval_rx = approval.subscribe();
         let turn_handle = tokio::spawn(crate::adapters::stop_signal::CHILD_CLEANUP.scope(
             self.child_cleanup.clone(),
-            turn::run_turn(
+            turn::run_turn_recorded(
                 provider,
                 messages,
                 options,
@@ -929,6 +941,7 @@ impl RustainAcpAgent {
                 false,
                 Some(skill_activator),
                 None,
+                recording,
             ),
         ));
         drop(tools);

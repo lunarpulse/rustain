@@ -507,6 +507,156 @@ fn a_slack_adapter_never_posts_unattended_notices() {
     );
 }
 
+fn notifier(fake: &Arc<FakeSlack>) -> SlackChannelAdapter {
+    let (turn_tx, _rx) = mpsc::unbounded_channel();
+    SlackChannelAdapter::with_transport(fake.clone(), vec![ALICE.into(), BOB.into()], turn_tx)
+        .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn notify_posts_exactly_once_to_the_explicit_dm_only() {
+    let fake = FakeSlack::new(vec![]);
+    let adapter = notifier(&fake)
+        .with_notification_dm_channel_id(DM_BOB)
+        .unwrap();
+    adapter
+        .notify_completion("cron result", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        fake.posts(),
+        vec![(DM_BOB.to_string(), "cron result".to_string())],
+        "one post, explicit DM, not an allowed user or the other DM"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn notify_never_overflows_into_extra_posts_and_skips_blank_text() {
+    let fake = FakeSlack::new(vec![]);
+    let adapter = notifier(&fake)
+        .with_notification_dm_channel_id(DM_ALICE)
+        .unwrap();
+    adapter
+        .notify_completion(&"x".repeat(10_000), None)
+        .await
+        .unwrap();
+    assert_eq!(fake.posts().len(), 1);
+    assert!(fake.posts()[0].1.chars().count() <= 3000);
+    adapter.notify_completion("  \n ", None).await.unwrap();
+    assert_eq!(fake.posts().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn notify_failure_is_not_retried_and_discloses_nothing() {
+    let fake = FakeSlack::new(vec![]);
+    fake.fail_posts
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let adapter = notifier(&fake)
+        .with_notification_dm_channel_id(DM_ALICE)
+        .unwrap();
+    let error = adapter
+        .notify_completion("secret-body-sentinel", None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(!error.contains(DM_ALICE), "{error}");
+    assert!(!error.contains("secret-body-sentinel"), "{error}");
+    assert!(fake.posts().is_empty());
+    assert_eq!(fake.posted.available_permits(), 1, "exactly one attempt");
+}
+
+#[tokio::test(start_paused = true)]
+async fn notify_after_shutdown_posts_nothing() {
+    let fake = FakeSlack::new(vec![]);
+    let adapter = notifier(&fake)
+        .with_notification_dm_channel_id(DM_ALICE)
+        .unwrap();
+    adapter.shutdown_token().cancel();
+    adapter.notify_completion("late", None).await.unwrap();
+    assert!(fake.posts().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn scheduled_reply_and_plain_notify_never_post() {
+    let fake = FakeSlack::new(vec![]);
+    let adapter = notifier(&fake)
+        .with_notification_dm_channel_id(DM_ALICE)
+        .unwrap();
+    adapter
+        .notify_completion("summary-only", Some("PRIVATE-REPLY-SENTINEL"))
+        .await
+        .unwrap();
+    adapter.notify("PRIVATE-REPLY-SENTINEL").await.unwrap();
+    assert_eq!(
+        fake.posts(),
+        vec![(DM_ALICE.to_string(), "summary-only".to_string())],
+        "only the summary is posted; the full reply and plain notify never are"
+    );
+}
+
+#[test]
+fn notification_dm_channel_id_accepts_only_a_private_dm_id_and_never_echoes_it() {
+    let (turn_tx, _rx) = mpsc::unbounded_channel();
+    let adapter = |id: &str| {
+        SlackChannelAdapter::with_transport(
+            FakeSlack::new(vec![]),
+            vec![ALICE.into()],
+            turn_tx.clone(),
+        )
+        .unwrap()
+        .with_notification_dm_channel_id(id)
+    };
+    assert!(adapter(DM_ALICE).is_ok());
+    for bad in [
+        "",
+        "C0CHAN001",
+        "G0GROUP01",
+        "U111AAAA",
+        "d0alice01",
+        "*",
+        "xoxb-secret",
+    ] {
+        let error = adapter(bad).err().expect("refused").to_string();
+        assert!(error.contains("private DM ID"), "{error}");
+        if !bad.is_empty() {
+            assert!(!error.contains(bad), "value echoed: {error}");
+        }
+    }
+}
+
+#[test]
+fn compose_wires_the_optional_notification_dm_and_refuses_bad_values() {
+    let (turn_tx, _rx) = mpsc::unbounded_channel();
+    let build = |text: &str| {
+        compose(
+            Some(&config(text)),
+            Some("a".into()),
+            Some("b".into()),
+            Some(turn_tx.clone()),
+        )
+    };
+    assert!(build(r#"allowed_user_ids = ["U111AAAA"]"#).is_ok());
+    assert!(
+        build("allowed_user_ids = [\"U111AAAA\"]\nnotification_dm_channel_id = \"D0ALICE01\"")
+            .is_ok()
+    );
+    for bad in [
+        "notification_dm_channel_id = \"C0CHAN001\"",
+        "notification_dm_channel_id = \"U111AAAA\"",
+        "notification_dm_channel_id = 42",
+    ] {
+        let error = build(&format!("allowed_user_ids = [\"U111AAAA\"]\n{bad}"))
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(error.contains("notification_dm_channel_id"), "{error}");
+        assert!(
+            !error.contains("C0CHAN001") && !error.contains("42"),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn backoff_schedule_is_exponential_and_capped() {
     assert_eq!(

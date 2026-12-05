@@ -132,6 +132,9 @@ final user text), and ``needle_present`` booleans under ``request_observations``
 Presence checks every decoded string value, including prior messages/system,
 not clipped ``last_user`` or escaped JSON. No registered needle text, raw system
 body or header value is logged; response selection and old scenes are unchanged.
+Anthropic scenes can additionally opt into ``"tool_results": true`` inside
+``request_observations`` (with empty needles if unused). It records the latest
+user message's ordered result IDs, error flags and content digests, never bytes.
 
 ⛔ No header values, no request bodies beyond ``last_user`` and the skill/tool
 names, no timestamps claimed as product-minted (the stub's clock is the shell's,
@@ -220,13 +223,17 @@ class Scene:
             self.turns[key] = body["turns"]
             self.wires[key] = wire
         self.request_observations: dict[str, str] | None = None
+        self.observe_tool_results = False
         if "request_observations" in doc:
             observations = doc["request_observations"]
-            if not isinstance(observations, dict) or set(observations) != {"needles"}:
-                raise SceneError(f"{path}: 'request_observations' must contain only a 'needles' object")
+            if not isinstance(observations, dict) or set(observations) - {"needles", "tool_results"} or "needles" not in observations:
+                raise SceneError(f"{path}: 'request_observations' needs a 'needles' object and optional 'tool_results' flag")
+            self.observe_tool_results = observations.get("tool_results", False)
+            if not isinstance(self.observe_tool_results, bool):
+                raise SceneError(f"{path}: request_observations.tool_results must be a boolean")
             needles = observations["needles"]
-            if not isinstance(needles, dict) or not needles or len(needles) > 32:
-                raise SceneError(f"{path}: request_observations.needles must be a non-empty object with at most 32 entries")
+            if not isinstance(needles, dict) or len(needles) > 32 or (not needles and not self.observe_tool_results):
+                raise SceneError(f"{path}: request_observations.needles needs 1–32 entries unless observing tool results")
             validated: dict[str, str] = {}
             for name, needle in needles.items():
                 if not isinstance(name, str) or not name or not isinstance(needle, str) or not needle:
@@ -677,6 +684,32 @@ def _request_observation(body: dict, composed_user: str, needles: dict[str, str]
     }
 
 
+def _tool_result_observation(body: dict) -> list[dict]:
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return []
+    for message in reversed(messages):
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        blocks = message.get("content")
+        if not isinstance(blocks, list):
+            return []
+        results = []
+        for block in blocks:
+            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                continue
+            content = block.get("content")
+            if not isinstance(content, str):
+                content = json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            results.append({
+                "tool_use_id": block.get("tool_use_id"),
+                "is_error": block.get("is_error", False),
+                "content_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+            })
+        return results
+    return []
+
+
 SKILL_BLOCK = re.compile(
     r'^<skill name="([^"]+)" '
     r'source="(?:WorkspaceAgents|WorkspaceRustain|WorkspaceClaude|GlobalAgents)">\n'
@@ -940,6 +973,8 @@ class SceneHandler(BaseHTTPRequestHandler):
         }
         observation = _request_observation(body, haystack, self.scene.request_observations)
         if observation is not None:
+            if self.scene.observe_tool_results:
+                observation["tool_results"] = _tool_result_observation(body)
             row["request_observations"] = observation
         self.log.write(row)
 

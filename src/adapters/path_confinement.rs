@@ -192,7 +192,7 @@ mod held_authority {
     use std::io::{self, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Component, Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -892,10 +892,7 @@ mod held_authority {
             })?;
             temp.write_all(bytes)?;
             if let Some(mode) = self.mode {
-                // SAFETY: temp is live, and mode contains only ordinary bits.
-                if unsafe { libc::fchmod(temp.as_raw_fd(), mode) } != 0 {
-                    return Err(io::Error::last_os_error());
-                }
+                temp.set_permissions(std::fs::Permissions::from_mode(mode))?;
             }
             if let Some(ambient) = &self.ambient {
                 ambient.revalidate(parent)?;
