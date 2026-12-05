@@ -113,8 +113,8 @@ def _turns(stub, alias):
     return [row for row in stub.rows() if row.get("persona") == "scene-" + alias and "turn" in row]
 
 
-def _ledger(workspace):
-    return [json.loads(line) for path in sorted((workspace / ".rustain_data/usage").glob("*.jsonl"))
+def _ledger(data_dir):
+    return [json.loads(line) for path in sorted((data_dir / "usage").glob("*.jsonl"))
             for line in path.read_text().splitlines() if line.strip()]
 
 
@@ -232,6 +232,10 @@ def test_act2_consultation_adr_fanout(columns, monkeypatch):
     binary = Path(binary_name).resolve()
     assert binary.is_file(), binary
     root = Path(tempfile.mkdtemp(dir="/tmp", prefix=f"r19-act2-{columns}-"))
+    # Protected session storage (D-44) refuses data roots inside any writable root
+    # (workspace, /tmp, $TMPDIR); keep every persona's data in a private home dir.
+    data_root = Path(tempfile.mkdtemp(prefix=".rustain_rc_data_", dir=Path.home()))
+    data_roots = {alias: data_root / alias for alias in ("jun", "marcus", "dev2")}
     identity = f"{columns}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}-{uuid.uuid4().hex}"
     evidence_root = Path(os.environ.get(
         "RUSTAIN_CAPTURE_EVIDENCE_DIR",
@@ -239,7 +243,7 @@ def test_act2_consultation_adr_fanout(columns, monkeypatch):
     )) / identity
     evidence_root.mkdir(parents=True, exist_ok=False)
     # Production socket: <data-dir>/daemons/<16-character hash>.sock; AF_UNIX limit is ~108.
-    assert len(str(root / "marcus" / ".rustain_data" / "daemons" / ("a" * 16 + ".sock"))) <= 100
+    assert len(str(data_roots["marcus"] / "daemons" / ("a" * 16 + ".sock"))) <= 100
     binary_sha = _sha(binary)
     monkeypatch.setenv("RUSTAIN_TUI_BINARY", str(binary))
     monkeypatch.setattr(harness, "TERM_COLS", columns)
@@ -267,6 +271,7 @@ def test_act2_consultation_adr_fanout(columns, monkeypatch):
         receipt_dir = Path(__file__).parent / "journeys/j10/receipts" / identity
         if receipt_dir.is_dir():
             shutil.copytree(receipt_dir, evidence_root / "receipt", dirs_exist_ok=True)
+    resources.callback(shutil.rmtree, data_root, ignore_errors=True)
     resources.callback(retain_evidence)
     with resources:
         stub = resources.enter_context(SceneStub(SCENE, root / "requests.jsonl"))
@@ -277,6 +282,7 @@ def test_act2_consultation_adr_fanout(columns, monkeypatch):
         for alias in workspaces:
             workspaces[alias].mkdir()
             homes[alias].mkdir()
+            data_roots[alias].mkdir()
             reservation = socket.socket()
             reservation.bind(("127.0.0.1", 0))
             ports[alias] = reservation.getsockname()[1]
@@ -301,7 +307,7 @@ def test_act2_consultation_adr_fanout(columns, monkeypatch):
             environments[alias] = {
                 **os.environ, **stub.env("scene-" + alias, homes[alias]),
                 "TERM": "xterm-256color", "RUSTAIN_CONFIG_DIR": str(config),
-                "RUSTAIN_DATA_DIR": str(workspace / ".rustain_data"),
+                "RUSTAIN_DATA_DIR": str(data_roots[alias]),
                 "RUSTAIN_LOG_PATH": str(root / (alias + ".runtime.log")),
             }
         # Seeding the OLD fixture is the only driver write to the ADR. The
@@ -346,7 +352,8 @@ def test_act2_consultation_adr_fanout(columns, monkeypatch):
             tui = resources.enter_context(RustainTUI(
                 fresh=fresh, build=False, workspace=workspaces[alias], allowed_tools=["Read"],
                 extra_args=["daemon", "attach"] if attached else ["-c", "layout.density_mode=monitor"],
-                env_overrides=stub.env("scene-" + alias, homes[alias]), timeout=30))
+                env_overrides={**stub.env("scene-" + alias, homes[alias]),
+                               "RUSTAIN_DATA_DIR": str(data_roots[alias])}, timeout=30))
             raw = root / f"{alias}-{'attached' if attached else 'standalone'}-{next(sessions)}.terminal.txt"
             tui.child.logfile_read = resources.enter_context(raw.open("w"))
             assert tui.wait_for_screen("Read-only." if read_only else "Ready", timeout=30), tui.get_screen_text()
@@ -507,7 +514,7 @@ def test_act2_consultation_adr_fanout(columns, monkeypatch):
         assert tool_requests[0]["tool_results"] == 0 and "Write" in tool_requests[0]["tool_names"], tool_requests
         assert tool_requests[1]["tool_results"] == 1 and "Successfully wrote" in tool_requests[1]["last_user"], tool_requests
         assert not any(row["desync"] for row in tool_requests), tool_requests
-        completed_usage = _wait(lambda: _ledger(workspaces["marcus"]), local_agent.get_screen_text)
+        completed_usage = _wait(lambda: _ledger(data_roots["marcus"]), local_agent.get_screen_text)
         assert completed_usage[-1]["usage"]["tokensOut"] > 0, completed_usage
         save(local_agent, "marcus-actual-adr-write-result")
         # The native input boundary trims terminal newlines, not interior bytes.
@@ -574,7 +581,7 @@ def test_act2_consultation_adr_fanout(columns, monkeypatch):
         assert len(_events(workspaces["jun"], "recipient_item_acknowledged")) == 1
 
         def model_probe(prompt, expected_count, expected_adr):
-            before = len(_ledger(workspaces["jun"]))
+            before = len(_ledger(data_roots["jun"]))
             _command(jun, prompt)
             rows = _wait(lambda: _turns(stub, "jun") if len(_turns(stub, "jun")) == expected_count else None,
                          lambda: stub.rows())
@@ -584,7 +591,7 @@ def test_act2_consultation_adr_fanout(columns, monkeypatch):
             boundary = "M19: passive View injected a received body" if prompt == "default-before-adoption" else "K10: selected body boundary"
             assert observation["needle_present"]["adr_body"] is expected_adr, f"{boundary}: ADR body presence mismatch: {row}"
             assert observation["needle_present"]["consultation_body"] is False, f"{boundary}: consultation body presence mismatch: {row}"
-            _wait(lambda: len(_ledger(workspaces["jun"])) > before, jun.get_screen_text)
+            _wait(lambda: len(_ledger(data_roots["jun"])) > before, jun.get_screen_text)
             assert jun.wait_for_screen("Ready", timeout=30), jun.get_screen_text()
             save(jun, prompt)
 

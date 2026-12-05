@@ -11,6 +11,9 @@ pub mod eval_types;
 #[cfg(feature = "test-fake-mcp")]
 pub mod fake_mcp_http_server;
 pub mod process;
+#[cfg(unix)]
+#[allow(dead_code)]
+pub mod store_report;
 pub mod stub_subagent;
 #[cfg(feature = "test-fake-mcp")]
 #[allow(dead_code)] // used only by targets that spawn the fake-mcp-server

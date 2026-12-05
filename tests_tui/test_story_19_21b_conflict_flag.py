@@ -284,6 +284,10 @@ def test_conflict_flag_capture(columns, rows, monkeypatch, conflict_run):
     extra = os.environ.get("RUSTAIN_CAPTURE_EVIDENCE_DIR")
     export_dir = unlinked_path(Path(extra) / identity, "capture evidence export") if extra else None
     root = Path(tempfile.mkdtemp(dir="/tmp", prefix="r21h-"))
+    # Protected session storage (D-44) refuses data roots inside any writable root
+    # (workspace, /tmp, $TMPDIR); keep every persona's data in a private home dir.
+    data_root = Path(tempfile.mkdtemp(prefix=".rustain_rc_data_", dir=Path.home()))
+    data_roots = {alias: data_root / alias for alias in PERSONAS}
     monkeypatch.setenv("RUSTAIN_TUI_BINARY", str(binary))
     monkeypatch.setattr(harness, "TERM_COLS", columns)
     monkeypatch.setattr(harness, "TERM_ROWS", rows)
@@ -292,7 +296,7 @@ def test_conflict_flag_capture(columns, rows, monkeypatch, conflict_run):
     tls_context = ssl.create_default_context(cafile=str(ca))
     workspaces = {alias: root / alias for alias in PERSONAS}
     homes = {alias: root / (alias + "-home") for alias in PERSONAS}
-    assert len(str(root / "marcus-arch/.rustain_data/daemons" / ("a" * 16 + ".sock"))) <= 100
+    assert len(str(data_roots["marcus-arch"] / "daemons" / ("a" * 16 + ".sock"))) <= 100
     pty_winsizes = {}
     manifest = {
         "recorded_at": recorded, "run": identity, "capture_run_id": conflict_run.token,
@@ -340,6 +344,7 @@ def test_conflict_flag_capture(columns, rows, monkeypatch, conflict_run):
         shutil.rmtree(root)
 
     with ExitStack() as resources:
+        resources.callback(shutil.rmtree, data_root, ignore_errors=True)
         resources.callback(retain)
         stub = resources.enter_context(SceneStub(SCENE, root / "requests.jsonl"))
         ports, reservations, environments, daemons = {}, {}, {}, {}
@@ -362,7 +367,7 @@ def test_conflict_flag_capture(columns, rows, monkeypatch, conflict_run):
         # AgentCards; bound peerKeys assert possession, not a human identity.
         pins = {}
         for alias, workspace in workspaces.items():
-            data = workspace / ".rustain_data"
+            data = data_roots[alias]
             data.mkdir()
             identity_key = data / "peer-identity.pkcs8.der"
             subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-outform", "DER",
@@ -393,7 +398,7 @@ def test_conflict_flag_capture(columns, rows, monkeypatch, conflict_run):
             environments[alias] = {
                 **os.environ, **stub.env(PERSONAS[alias], homes[alias]), **credentials,
                 "TERM": "xterm-256color", "RUST_LOG": "debug", "RUSTAIN_CONFIG_DIR": str(config),
-                "RUSTAIN_DATA_DIR": str(workspace / ".rustain_data"),
+                "RUSTAIN_DATA_DIR": str(data_roots[alias]),
                 "RUSTAIN_LOG_PATH": str(root / (alias + ".runtime.log")),
             }
 

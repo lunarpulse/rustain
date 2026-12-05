@@ -130,6 +130,7 @@ fn k11_production_code_of_both_hosts_carries_no_deleted_mechanism_and_one_view_w
     );
     for must in [
         "src/infrastructure/runtime/event_loop.rs",
+        "src/infrastructure/runtime/event_loop_render.rs",
         "src/infrastructure/runtime/attach_loop.rs",
         "src/infrastructure/runtime/attach_keys.rs",
         "src/adapters/tui/state.rs",

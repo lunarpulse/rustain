@@ -23,7 +23,9 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::common::daemon_proc::{DaemonProc, Env, PlainAttach, Stub, poll_until, profile_toml};
+use crate::common::daemon_proc::{
+    DaemonProc, Env, PlainAttach, Stub, poll_until, profile_toml, store_report,
+};
 
 const START: Duration = Duration::from_secs(60);
 const TURN: Duration = Duration::from_secs(60);
@@ -196,7 +198,8 @@ async fn direct_attach_records_one_span_while_scheduled_turns_record_none() {
     assert_eq!(
         traces.len(),
         1,
-        "one trace file, for the direct session: {traces:?}"
+        "one trace file, for the direct session: {traces:?}\n{}",
+        store_report(&env.data_dir)
     );
     assert!(
         !is_cron(&traces[0].0),

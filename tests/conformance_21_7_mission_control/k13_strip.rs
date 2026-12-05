@@ -6,7 +6,7 @@
 //! generated idle hint; no text of a peer, model or tool ever reaches a cell.
 //!
 //! Every paint goes through the production boundary both hosts call (`presentation::compose`, with
-//! `Host::Local` and `Host::Attached`) or the production local draw (`event_loop::render` through
+//! `Host::Local` and `Host::Attached`) or the production local draw (`event_loop_render::render` through
 //! the `Rig`); counts come from the production producers (`apply_roster`, the decision producers,
 //! a real plan in the active conversation). The attached socket host's own paint has an in-file
 //! witness in `attach_loop.rs`. No sleeps.

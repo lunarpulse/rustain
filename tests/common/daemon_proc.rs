@@ -29,6 +29,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 
 use super::process::ChildGuard;
+pub use super::store_report::store_report;
 
 /// Poll cadence of every deadline wait below (not a synchronisation delay).
 const POLL: Duration = Duration::from_millis(10);

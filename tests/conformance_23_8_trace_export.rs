@@ -38,6 +38,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
+#[path = "common/store_report.rs"]
+mod store_report;
+
 const ARGV_SENTINEL: &str = "S23_8_ARGV_SENTINEL";
 const LEDGER_SESSION: &str = "sess-b0b";
 const IGNORED_SENTINELS: [&str; 5] = [
@@ -226,6 +229,23 @@ fn assert_exit(output: &Output, code: i32) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// [`assert_exit`] whose failure message also carries the trusted store's report.
+fn assert_exit_in(output: &Output, code: i32, fx: &Fx) {
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "stdout: {}\nstderr: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        store_report::store_report(&fx.data)
+    );
+}
+
+/// Unwraps a read of the trusted store; a failure carries the store's report.
+fn or_report<T>(fx: &Fx, result: std::io::Result<T>) -> T {
+    result.unwrap_or_else(|e| panic!("{e}\n{}", store_report::store_report(&fx.data)))
 }
 
 /// Exit `code`, and neither stream carries an ignored sentinel, an argv
@@ -1079,16 +1099,25 @@ mod recorded {
     pub fn recorded_span(fx: &Fx, session: &str) -> (String, Value) {
         let dir = fx.data.join("traces");
         assert_eq!(
-            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
-            0o700
+            or_report(fx, fs::metadata(&dir)).permissions().mode() & 0o777,
+            0o700,
+            "{}",
+            store_report::store_report(&fx.data)
         );
         let file = fx.trace_path(session);
         assert_eq!(
-            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-            0o600
+            or_report(fx, fs::metadata(&file)).permissions().mode() & 0o777,
+            0o600,
+            "{}",
+            store_report::store_report(&fx.data)
         );
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-        let raw = fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            or_report(fx, fs::read_dir(&dir)).count(),
+            1,
+            "{}",
+            store_report::store_report(&fx.data)
+        );
+        let raw = or_report(fx, fs::read_to_string(&file));
         assert!(
             raw.ends_with('\n') && raw.matches('\n').count() == 1,
             "one LF-terminated row: {raw:?}"
@@ -1166,15 +1195,18 @@ mod recorded {
         // Restart without the flag resets consent: a new unflagged run in the same
         // data dir adds no span and leaves the earlier trace byte-identical.
         let trace_file = on.fx.trace_path(sid_on);
-        let before = fs::read(&trace_file).unwrap();
+        let before = or_report(&on.fx, fs::read(&trace_file));
         let (again, _) = on.ask(false).await;
         assert_eq!(on.chat_posts().await, 2, "exactly the two scripted runs");
         let sid_again = again["session_id"].as_str().unwrap();
         assert_ne!(sid_again, sid_on);
         assert!(on.fx.usage_path(sid_again).is_file());
-        assert_eq!(fs::read(&trace_file).unwrap(), before, "trace rewritten");
-        let rows: Vec<_> = fs::read_dir(on.fx.data.join("traces"))
-            .unwrap()
+        assert_eq!(
+            or_report(&on.fx, fs::read(&trace_file)),
+            before,
+            "trace rewritten"
+        );
+        let rows: Vec<_> = or_report(&on.fx, fs::read_dir(on.fx.data.join("traces")))
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(rows, [trace_file.file_name().unwrap()], "new trace row");
@@ -1210,7 +1242,7 @@ mod recorded {
         let mut cmd = ask.fx.export_file(&sid, &target);
         point_proxies_at(&mut cmd, port);
         let output = run(cmd).await;
-        assert_exit(&output, 0);
+        assert_exit_in(&output, 0, &ask.fx);
         assert!(output.stderr.is_empty(), "{}", text(&output));
         assert_idle(&proxy);
         assert_eq!(before, ask.fx.data_snapshot(), "export touched its sources");
@@ -1570,11 +1602,15 @@ mod recorded {
 
     /// The session of the one recorded trace file.
     fn only_trace_session(fx: &Fx) -> String {
-        let names: Vec<_> = fs::read_dir(fx.data.join("traces"))
-            .unwrap()
+        let names: Vec<_> = or_report(fx, fs::read_dir(fx.data.join("traces")))
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
-        assert_eq!(names.len(), 1, "{names:?}");
+        assert_eq!(
+            names.len(),
+            1,
+            "{names:?}\n{}",
+            store_report::store_report(&fx.data)
+        );
         names[0].strip_suffix(".jsonl").unwrap().to_owned()
     }
 
@@ -1582,18 +1618,21 @@ mod recorded {
     fn span_rows(fx: &Fx, session: &str) -> Vec<Value> {
         let dir = fx.data.join("traces");
         assert_eq!(
-            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
-            0o700
+            or_report(fx, fs::metadata(&dir)).permissions().mode() & 0o777,
+            0o700,
+            "{}",
+            store_report::store_report(&fx.data)
         );
         assert_eq!(
-            fs::metadata(fx.trace_path(session))
-                .unwrap()
+            or_report(fx, fs::metadata(fx.trace_path(session)))
                 .permissions()
                 .mode()
                 & 0o777,
-            0o600
+            0o600,
+            "{}",
+            store_report::store_report(&fx.data)
         );
-        let raw = fs::read_to_string(fx.trace_path(session)).unwrap();
+        let raw = or_report(fx, fs::read_to_string(fx.trace_path(session)));
         let rows: Vec<Value> = raw
             .split_inclusive('\n')
             .map(|line| {
@@ -1639,7 +1678,7 @@ mod recorded {
         let before = fx.data_snapshot();
         let target = fx.out("bound.json");
         let output = run_owned(fx.export_file(session, &target), Duration::from_secs(60)).await;
-        assert_exit(&output, 0);
+        assert_exit_in(&output, 0, fx);
         assert!(output.stderr.is_empty(), "{}", text(&output));
         assert_eq!(before, fx.data_snapshot(), "export touched its sources");
         let bundle = assert_file_published(&target);
@@ -2377,7 +2416,7 @@ mod wire {
             idle_port,
         ))
         .await;
-        assert_exit(&output, 0);
+        assert_exit_in(&output, 0, &ask.fx);
         assert!(output.stderr.is_empty(), "{}", text(&output));
         assert_idle(&idle);
         assert_eq!(before, ask.fx.data_snapshot(), "sources untouched");
@@ -2550,7 +2589,7 @@ mod wire {
                 idle_port,
             ))
             .await;
-            assert_exit(&output, 0);
+            assert_exit_in(&output, 0, &ask.fx);
             assert!(output.stderr.is_empty(), "{body}: {}", text(&output));
             assert_eq!(collector.seen().len(), 2, "{body}");
         }

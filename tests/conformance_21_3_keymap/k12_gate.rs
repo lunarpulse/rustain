@@ -55,11 +55,13 @@ const CTRL_HK_ARM: &str = r"DomainKey::Ctrl[HK]\b[^\n]*=>";
 /// AC18 P1: hard-coded key hints, anywhere in `src/`.
 const P1: &str = r"(?:Ctrl|Alt|Shift)\+[A-Za-z0-9?/\[\]]|\^X\b|\[(?:[A-Za-z?'/]|Esc|Enter|Tab|Space|PgUp|PgDn|PgUp/PgDn|Enter/Esc|j/k|y/n|n/Esc[^\]]*)\]";
 
-/// AC18 P2: `Esc to close`-style prose, in the TUI adapter and the three runtime key files.
+/// AC18 P2: `Esc to close`-style prose, in the TUI adapter, the three runtime key files and the
+/// full-frame painter split out of `event_loop.rs`.
 const P2: &str = r"\b(?:Esc|Enter|Tab|PgUp|PgDn)\s+(?:to\s+)?[a-z]+";
 
 const P2_RUNTIME_FILES: &[&str] = &[
     "src/infrastructure/runtime/event_loop.rs",
+    "src/infrastructure/runtime/event_loop_render.rs",
     "src/infrastructure/runtime/attach_loop.rs",
     "src/infrastructure/runtime/attach_keys.rs",
 ];
@@ -509,6 +511,7 @@ pub(crate) fn assert_whole_tree_scanned(files: &[(String, String)], skipped: &[S
     assert!(files.len() > 500, "{} files scanned", files.len());
     for must in [
         "src/infrastructure/runtime/event_loop.rs",
+        "src/infrastructure/runtime/event_loop_render.rs",
         "src/infrastructure/runtime/attach_loop.rs",
         "src/infrastructure/runtime/attach_keys.rs",
         "src/adapters/tui/app.rs",

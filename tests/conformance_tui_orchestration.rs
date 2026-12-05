@@ -115,7 +115,7 @@ pub(crate) fn render_runtime(
     h: &mut crate::e2e_harness::TestHarness,
     tabs: &mut TabManager,
 ) -> String {
-    rustain::infrastructure::runtime::event_loop::render(
+    rustain::infrastructure::runtime::event_loop_render::render(
         &mut h.terminal,
         &mut h.state,
         &h.conversation,

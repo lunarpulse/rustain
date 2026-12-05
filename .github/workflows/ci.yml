@@ -565,8 +565,13 @@ jobs:
           case "$mount_line" in *"(apfs,"*) ;; *) fail "not APFS: $mount_line" ;; esac
           case "$mount_line" in *noowners*) fail "ownership not enforced: $mount_line" ;; esac
           echo "$mount_line"
+          # Mounted volume roots can come up 0755 and the proof needs a runner-private root; the two checks below still decide.
+          chmod 700 "$mnt" 2>/dev/null || true
+          stat -f 'path=%N type=%Sp owner=%Su:%Sg mode=%Lp' "$mnt"
+          echo "runner uid=$(id -u) gid=$(id -g) canonical=$(cd "$mnt" && pwd -P)"
           mode="$(stat -f %Lp "$mnt")"
-          [[ -O "$mnt" && "$mode" == 700 ]] || fail "$mnt is not a runner-owned mode 700 root"
+          [[ -O "$mnt" ]] || fail "$mnt is not owned by the runner user"
+          [[ "$mode" == 700 ]] || fail "$mnt mode is $mode, expected 700"
 
           trace_home="$mnt/trace-home"
           mkdir -m 700 "$trace_home"

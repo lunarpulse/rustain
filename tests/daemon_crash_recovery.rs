@@ -21,6 +21,7 @@
 use std::path::Path;
 
 use assert_cmd::Command;
+use assert_cmd::assert::{Assert, OutputAssertExt};
 use predicates::str::contains;
 use rustain::domain::models::{JournalEntry, JournalRecord, NodeState};
 
@@ -72,6 +73,38 @@ impl Dirs {
             }
         }
         out
+    }
+
+    /// Run a `daemon start` command; when it fails, panic with the daemon log tail
+    /// and the isolated directories so the failure explains itself.
+    fn start(&self, cmd: &mut Command) -> Assert {
+        let output = cmd.output().expect("spawn daemon start");
+        if !output.status.success() {
+            let abs = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            let log = abs(self.ws.path()).join(".rustain").join("daemon.log");
+            let tail = match std::fs::read_to_string(&log) {
+                Ok(body) => {
+                    let lines: Vec<&str> = body.lines().collect();
+                    lines[lines.len().saturating_sub(40)..]
+                        .iter()
+                        .map(|l| l.chars().take(400).collect::<String>())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+                Err(e) => format!("<daemon log unreadable: {e}>"),
+            };
+            panic!(
+                "daemon start failed ({})\nstdout: {}\nstderr: {}\ncwd: {}\nconfig dir: {}\ndata dir: {}\ndaemon log: {}\n--- daemon log tail (last 40 lines) ---\n{tail}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+                abs(self.ws.path()).display(),
+                abs(self.cfg.path()).display(),
+                abs(self.data.path()).display(),
+                log.display(),
+            );
+        }
+        output.assert()
     }
 }
 
@@ -260,9 +293,7 @@ fn crash_recovery_cycle_records_and_surfaces_then_starts_normally() {
 
     // start → the re-exec'd foreground daemon detects the stale PID file, records the
     // crash, announces recovery, reclaims, and proceeds to normal startup (AC-12-1b-4).
-    d.cmd()
-        .args(["daemon", "start"])
-        .assert()
+    d.start(d.cmd().args(["daemon", "start"]))
         .success()
         .stdout(contains("Daemon started"));
 
@@ -297,13 +328,14 @@ fn crash_recovery_cycle_records_and_surfaces_then_starts_normally() {
 fn node_journal_real_sigkill_restart_recovers_running_to_suspended() {
     let d = dirs();
     let node_id = "sigkill-recovery-node";
-    d.cmd()
-        .env("RUSTAIN_TEST_ARM_NODE_RECOVERY", node_id)
-        .env("RUSTAIN_HOST_ID", "host-a")
-        .args(["daemon", "start"])
-        .assert()
-        .success()
-        .stdout(contains("Daemon started"));
+    d.start(
+        d.cmd()
+            .env("RUSTAIN_TEST_ARM_NODE_RECOVERY", node_id)
+            .env("RUSTAIN_HOST_ID", "host-a")
+            .args(["daemon", "start"]),
+    )
+    .success()
+    .stdout(contains("Daemon started"));
     let pid = wait_for_pid(&d.pid_path(), std::time::Duration::from_secs(10))
         .expect("armed daemon must publish its PID");
     assert!(
@@ -326,12 +358,13 @@ fn node_journal_real_sigkill_restart_recovers_running_to_suspended() {
         "killed daemon must exit and release the singleton"
     );
 
-    d.cmd()
-        .env("RUSTAIN_HOST_ID", "host-a")
-        .args(["daemon", "start"])
-        .assert()
-        .success()
-        .stdout(contains("Daemon started"));
+    d.start(
+        d.cmd()
+            .env("RUSTAIN_HOST_ID", "host-a")
+            .args(["daemon", "start"]),
+    )
+    .success()
+    .stdout(contains("Daemon started"));
     assert!(
         wait_for_node_state(
             &d,
@@ -354,16 +387,17 @@ fn cascade_terminal_batch_survives_sigkill_between_subtree_nodes() {
     let d = dirs();
     let parent = "cascade-recovery-parent";
     let child = "cascade-recovery-child";
-    d.cmd()
-        .env(
-            "RUSTAIN_TEST_ARM_CASCADE_RECOVERY",
-            format!("{parent},{child}"),
-        )
-        .env("RUSTAIN_HOST_ID", "host-a")
-        .args(["daemon", "start"])
-        .assert()
-        .success()
-        .stdout(contains("Daemon started"));
+    d.start(
+        d.cmd()
+            .env(
+                "RUSTAIN_TEST_ARM_CASCADE_RECOVERY",
+                format!("{parent},{child}"),
+            )
+            .env("RUSTAIN_HOST_ID", "host-a")
+            .args(["daemon", "start"]),
+    )
+    .success()
+    .stdout(contains("Daemon started"));
     let pid = wait_for_pid(&d.pid_path(), std::time::Duration::from_secs(10))
         .expect("armed daemon must publish its PID");
     assert!(
@@ -387,12 +421,13 @@ fn cascade_terminal_batch_survives_sigkill_between_subtree_nodes() {
         std::time::Duration::from_secs(10)
     ));
 
-    d.cmd()
-        .env("RUSTAIN_HOST_ID", "host-a")
-        .args(["daemon", "start"])
-        .assert()
-        .success()
-        .stdout(contains("Daemon started"));
+    d.start(
+        d.cmd()
+            .env("RUSTAIN_HOST_ID", "host-a")
+            .args(["daemon", "start"]),
+    )
+    .success()
+    .stdout(contains("Daemon started"));
     for node in [parent, child] {
         assert_eq!(
             latest_node_state(&d, node),
@@ -411,7 +446,7 @@ fn cascade_terminal_batch_survives_sigkill_between_subtree_nodes() {
 fn clean_start_records_no_crash() {
     // AC-12-1b-4: a clean start (no pre-existing PID file) records NO crash event.
     let d = dirs();
-    d.cmd().args(["daemon", "start"]).assert().success();
+    d.start(d.cmd().args(["daemon", "start"])).success();
     assert!(
         !d.crash_path().exists(),
         "a clean start must not fabricate a crash record"
@@ -425,7 +460,7 @@ fn clean_start_records_no_crash() {
 #[test]
 fn second_start_on_live_daemon_refuses_and_records_no_crash() {
     let d = dirs();
-    d.cmd().args(["daemon", "start"]).assert().success();
+    d.start(d.cmd().args(["daemon", "start"])).success();
 
     d.cmd()
         .args(["daemon", "start"])

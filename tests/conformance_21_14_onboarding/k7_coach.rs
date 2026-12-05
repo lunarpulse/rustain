@@ -1,5 +1,5 @@
 //! K7 — the coach line and the step highlight (AC9, AC10, AC13, D13, D14). The production frame
-//! pipeline (`event_loop::render` through `Fixture::paint`) paints every frame; assertions read
+//! pipeline (`event_loop_render::render` through `Fixture::paint`) paints every frame; assertions read
 //! painted cells, their modifiers and the layout the production `compute_layout` returns.
 use super::support::*;
 use crate::conformance_21_5_tool_inspector::support::{call, rows as stage_rows};

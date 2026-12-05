@@ -53,6 +53,7 @@ use tokio::net::UnixStream;
 
 use crate::common::daemon_proc::{
     DEFAULT_REPLY, DaemonProc, Env, PlainAttach, Reply, STUB_API_KEY, Stub, poll_until,
+    store_report,
 };
 
 const START: Duration = Duration::from_secs(60);
@@ -362,7 +363,8 @@ async fn single_run(launch: Launch, flagged: bool) {
         assert_eq!(
             traces.len(),
             1,
-            "one session trace file expected: {traces:?}"
+            "one session trace file expected: {traces:?}\n{}",
+            store_report(&env.data_dir)
         );
         assert_eq!(traces[0].1.len(), 1, "one logical provider operation");
         assert_ok_span(&traces[0].1[0]);
@@ -418,7 +420,12 @@ async fn restart_without_flag(launch: Launch) {
     .await;
     assert_eq!(row_count(&usage), 1);
     let first = read_jsonl_dir(&env.data_dir, "traces");
-    assert_eq!(row_count(&first), 1, "flagged lifetime recorded one span");
+    assert_eq!(
+        row_count(&first),
+        1,
+        "flagged lifetime recorded one span\n{}",
+        store_report(&env.data_dir)
+    );
     assert_ok_span(&first[0].1[0]);
     let first_store = trace_store(&env.data_dir);
     assert_eq!(
@@ -591,7 +598,12 @@ impl Scenario {
         let usage = read_jsonl_dir(&self.env.data_dir, "usage");
         assert_eq!(row_count(&usage), 1, "one admitted call = one usage row");
         let traces = read_jsonl_dir(&self.env.data_dir, "traces");
-        assert_eq!(traces.len(), 1, "one session trace file: {traces:?}");
+        assert_eq!(
+            traces.len(),
+            1,
+            "one session trace file: {traces:?}\n{}",
+            store_report(&self.env.data_dir)
+        );
         assert_eq!(traces[0].1.len(), 1, "exactly the control's span");
         assert_ok_span(&traces[0].1[0]);
         assert_eq!(traces[0].0, usage[0].0, "trace file keyed by ledger key");

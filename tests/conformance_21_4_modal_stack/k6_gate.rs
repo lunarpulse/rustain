@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 const PRESENTATION: &str = "src/adapters/tui/presentation/";
+const ARM_HOST: &str = "src/infrastructure/runtime/event_loop.rs";
 const HOSTS: &[(&str, &str)] = &[
-    ("src/infrastructure/runtime/event_loop.rs", "render"),
+    ("src/infrastructure/runtime/event_loop_render.rs", "render"),
     (
         "src/infrastructure/runtime/attach_loop.rs",
         "paint_attached",
@@ -685,6 +686,50 @@ fn scan(files: &[(String, String)], pins: &[Pin<'_>]) -> Vec<String> {
                 }
             }
         }
+        if has_tool_owner && path == ARM_HOST {
+            let arms: Vec<_> = TOOL_OPEN_ARM.find_iter(&code).collect();
+            if arms.len() != 1 {
+                errors.push(format!(
+                    "{path}: tool-inspector-host needs one InspectTool arm"
+                ));
+            } else {
+                let open = arms[0].end() - 1;
+                let arm = &code[open..item_end(&code, open)];
+                if !TOOL_OPEN_ONLY.is_match(arm) {
+                    errors.push(format!(
+                        "{path}: tool-inspector-host InspectTool must be one inspect_focused call"
+                    ));
+                }
+            }
+            for (name, pattern, callee) in [
+                (
+                    "StepTool",
+                    r"\bInputAction\s*::\s*StepTool\s*\{\s*forward\s*,?\s*\}\s*=>\s*\{",
+                    r"step",
+                ),
+                (
+                    "CopyToolSource",
+                    r"\bInputAction\s*::\s*CopyToolSource\s*=>\s*\{",
+                    r"copy\s*::\s*copy_source",
+                ),
+            ] {
+                let pattern = re(pattern);
+                let arms: Vec<_> = pattern.find_iter(&code).collect();
+                let only = re(&format!(
+                    r"(?s)^\{{\s*(?:crate\s*::\s*adapters\s*::\s*tui\s*::\s*)?tool_inspector\s*::\s*{callee}\s*\([^;{{}}]*\)\s*;\s*\}}$"
+                ));
+                if arms.len() != 1
+                    || !only.is_match({
+                        let open = arms.first().map_or(0, |arm| arm.end() - 1);
+                        &code[open..item_end(&code, open)]
+                    })
+                {
+                    errors.push(format!(
+                        "{path}: tool-inspector-host {name} must be one owned call"
+                    ));
+                }
+            }
+        }
         if let Some((_, name)) = HOSTS.iter().find(|(p, _)| *p == path.as_str()) {
             let definitions: Vec<_> = re(&format!(r"\bfn\s+{name}\s*\("))
                 .find_iter(&code)
@@ -703,46 +748,6 @@ fn scan(files: &[(String, String)], pins: &[Pin<'_>]) -> Vec<String> {
                 ));
             }
             if has_tool_owner && path == HOSTS[0].0 {
-                let arms: Vec<_> = TOOL_OPEN_ARM.find_iter(&code).collect();
-                if arms.len() != 1 {
-                    errors.push(format!(
-                        "{path}: tool-inspector-host needs one InspectTool arm"
-                    ));
-                } else {
-                    let open = arms[0].end() - 1;
-                    let arm = &code[open..item_end(&code, open)];
-                    if !TOOL_OPEN_ONLY.is_match(arm) {
-                        errors.push(format!("{path}: tool-inspector-host InspectTool must be one inspect_focused call"));
-                    }
-                }
-                for (name, pattern, callee) in [
-                    (
-                        "StepTool",
-                        r"\bInputAction\s*::\s*StepTool\s*\{\s*forward\s*,?\s*\}\s*=>\s*\{",
-                        r"step",
-                    ),
-                    (
-                        "CopyToolSource",
-                        r"\bInputAction\s*::\s*CopyToolSource\s*=>\s*\{",
-                        r"copy\s*::\s*copy_source",
-                    ),
-                ] {
-                    let pattern = re(pattern);
-                    let arms: Vec<_> = pattern.find_iter(&code).collect();
-                    let only = re(&format!(
-                        r"(?s)^\{{\s*(?:crate\s*::\s*adapters\s*::\s*tui\s*::\s*)?tool_inspector\s*::\s*{callee}\s*\([^;{{}}]*\)\s*;\s*\}}$"
-                    ));
-                    if arms.len() != 1
-                        || !only.is_match({
-                            let open = arms.first().map_or(0, |arm| arm.end() - 1);
-                            &code[open..item_end(&code, open)]
-                        })
-                    {
-                        errors.push(format!(
-                            "{path}: tool-inspector-host {name} must be one owned call"
-                        ));
-                    }
-                }
                 if TOOL_REFRESH.find_iter(body).count() != 1
                     || TOOL_REFRESH.find_iter(&code).count() != 1
                 {
@@ -1880,18 +1885,26 @@ fn k6_story21_5_legacy_tool_copies_are_masked_and_identifier_boundaries_are_exac
     }
 }
 
+/// The dispatch arms live in `ARM_HOST` (`run()`), the painter in `HOSTS[0]`; the one-source
+/// fixtures put everything before ` fn render()` in the former and the rest in the latter.
+fn host_files(source: &str) -> Vec<(String, String)> {
+    let (dispatch, painter) = source
+        .split_once(" fn render()")
+        .map_or((source, ""), |(d, p)| (d, p));
+    vec![
+        (ARM_HOST.into(), dispatch.into()),
+        (HOSTS[0].0.into(), format!("fn render(){painter}")),
+        (
+            "src/adapters/tui/tool_inspector/mod.rs".into(),
+            "fn owner() {}".into(),
+        ),
+    ]
+}
+
 #[test]
 fn k6_story21_5_host_calls_are_single_seams_and_the_painter_has_one_owner() {
     let host = "fn dispatch() { match action { InputAction::InspectTool => { tool_inspector::inspect_focused(state, conversation, None); }, InputAction::StepTool { forward } => { tool_inspector::step(state, conversation, None, forward); }, InputAction::CopyToolSource => { tool_inspector::copy::copy_source(state, conversation, None, copier); }, _ => {} } } fn render() { tool_inspector::refresh(state, conversation, None, clock, 1); presentation::compose(frame); }";
-    let files = |source: &str| {
-        vec![
-            (HOSTS[0].0.into(), source.into()),
-            (
-                "src/adapters/tui/tool_inspector/mod.rs".into(),
-                "fn owner() {}".into(),
-            ),
-        ]
-    };
+    let files = host_files;
     assert!(scan(&files(host), &[]).is_empty());
     let refresh = "tool_inspector::refresh(state, conversation, None, clock, 1);";
     let open = "tool_inspector::inspect_focused(state, conversation, None);";
@@ -1924,15 +1937,7 @@ fn k6_story21_5_host_calls_are_single_seams_and_the_painter_has_one_owner() {
 #[test]
 fn k6_story21_5_step_and_copy_host_arms_are_single_owned_calls() {
     let host = "fn dispatch() { match action { InputAction::InspectTool => { tool_inspector::inspect_focused(state, conversation, None); }, InputAction::StepTool { forward } => { tool_inspector::step(state, conversation, None, forward); }, InputAction::CopyToolSource => { tool_inspector::copy::copy_source(state, conversation, None, copier); }, _ => {} } } fn render() { tool_inspector::refresh(state, conversation, None, clock, 1); presentation::compose(frame); }";
-    let files = |source: &str| {
-        vec![
-            (HOSTS[0].0.into(), source.into()),
-            (
-                "src/adapters/tui/tool_inspector/mod.rs".into(),
-                "fn owner() {}".into(),
-            ),
-        ]
-    };
+    let files = host_files;
     assert!(
         scan(&files(host), &[]).is_empty(),
         "complete host is the positive control"

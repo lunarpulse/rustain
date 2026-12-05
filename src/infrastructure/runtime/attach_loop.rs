@@ -3937,7 +3937,7 @@ mod tests {
                 assert_eq!(attached.state.pending_leader, local.pending_leader);
                 assert_eq!(attached.state.focus, local.focus);
                 assert_eq!(attached.state.input_buffer, local.input_buffer);
-                crate::infrastructure::runtime::event_loop::render(
+                crate::infrastructure::runtime::event_loop_render::render(
                     &mut local_terminal,
                     &mut local,
                     &local_conversation,

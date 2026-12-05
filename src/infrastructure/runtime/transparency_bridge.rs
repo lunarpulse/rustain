@@ -5022,7 +5022,7 @@ mod credential_tests {
 /// production effect shells the event loop dispatches to (`open_messages` for the local
 /// `Ctrl+X l` chord, `team_command` for `/team`), paints Mission Control's Messages tab with
 /// the real widget, and completes the frame with the same `TuiState` hand-off
-/// `event_loop::render` performs after a successful draw (`restore_unflushed_log_visits`
+/// `event_loop_render::render` performs after a successful draw (`restore_unflushed_log_visits`
 /// before, `log_visits_presented` after). The observer is the production
 /// `log_awareness_observer`.
 #[cfg(test)]

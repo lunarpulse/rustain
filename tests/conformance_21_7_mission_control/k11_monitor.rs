@@ -4,7 +4,7 @@
 //! key target.
 //! A Room body painted there counts as presented (the head poll runs while it is on screen);
 //! a Messages body painted there never commits a log visit. Every fixture goes through a
-//! production door: the draw is the production `event_loop::render`, keys travel as crossterm
+//! production door: the draw is the production `event_loop_render::render`, keys travel as crossterm
 //! events through the local host's decoder. No sleeps.
 use super::support::*;
 use crate::conformance_21_8_thread_inspector::support::Item;

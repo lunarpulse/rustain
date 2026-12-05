@@ -14,6 +14,10 @@
 
 #![cfg(unix)]
 
+#[path = "common/store_report.rs"]
+mod store_report;
+use store_report::store_report;
+
 use std::{
     collections::BTreeSet,
     fs,
@@ -204,15 +208,12 @@ impl AcpRun {
         // Genuine terminal evidence: EOF on stdin ends the server; drain what it
         // still prints, then reap it, each step bounded.
         drop(stdin);
-        loop {
-            match tokio::time::timeout(STEP, lines.next_line())
-                .await
-                .expect("ACP stdout did not close after stdin EOF")
-                .expect("read ACP stdout")
-            {
-                Some(raw) => stdout.push(raw),
-                None => break,
-            }
+        while let Some(raw) = tokio::time::timeout(STEP, lines.next_line())
+            .await
+            .expect("ACP stdout did not close after stdin EOF")
+            .expect("read ACP stdout")
+        {
+            stdout.push(raw);
         }
         let status = tokio::time::timeout(STEP, child.wait())
             .await
@@ -246,14 +247,17 @@ impl AcpRun {
     fn only_jsonl(&self, dir: &str) -> (String, Vec<Value>, String) {
         let dir = self.data.path().join(dir);
         let mut files: Vec<PathBuf> = fs::read_dir(&dir)
-            .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+            .unwrap_or_else(|e| {
+                panic!("{}: {e}\n{}", dir.display(), store_report(self.data.path()))
+            })
             .map(|entry| entry.unwrap().path())
             .collect();
         assert_eq!(
             files.len(),
             1,
-            "one session file in {}: {files:?}",
-            dir.display()
+            "one session file in {}: {files:?}\n{}",
+            dir.display(),
+            store_report(self.data.path())
         );
         let file = files.remove(0);
         assert_eq!(file.extension().and_then(|e| e.to_str()), Some("jsonl"));
@@ -417,14 +421,28 @@ async fn w1_acp_direct_prompt_records_one_span_only_when_flagged() {
         .difference(&off.data_entries())
         .cloned()
         .collect();
-    assert_eq!(added, ["traces"], "enabled run adds only the trace dir");
+    assert_eq!(
+        added,
+        ["traces"],
+        "enabled run adds only the trace dir\n{}",
+        store_report(on.data.path())
+    );
 
     // Enabled: one private span file keyed like the ledger row.
     let trace_dir = on.data.path().join("traces");
     assert_eq!(
-        fs::metadata(&trace_dir).unwrap().permissions().mode() & 0o7777,
+        fs::metadata(&trace_dir)
+            .unwrap_or_else(|e| panic!(
+                "{}: {e}\n{}",
+                trace_dir.display(),
+                store_report(on.data.path())
+            ))
+            .permissions()
+            .mode()
+            & 0o7777,
         0o700,
-        "trace dir mode"
+        "trace dir mode\n{}",
+        store_report(on.data.path())
     );
     let (trace_name, spans, trace_text) = on.only_jsonl("traces");
     assert_eq!(
@@ -438,12 +456,14 @@ async fn w1_acp_direct_prompt_records_one_span_only_when_flagged() {
             .mode()
             & 0o7777,
         0o600,
-        "trace file mode"
+        "trace file mode\n{}",
+        store_report(on.data.path())
     );
     assert_eq!(
         spans.len(),
         1,
-        "one admitted provider call, one span: {trace_text}"
+        "one admitted provider call, one span: {trace_text}\n{}",
+        store_report(on.data.path())
     );
     assert_eq!(trace_text.lines().count(), 1);
 

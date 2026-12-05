@@ -1052,7 +1052,7 @@ fn bb1b_ii_aux_capture(
     stage: &str,
     full: bool,
 ) {
-    rustain::infrastructure::runtime::event_loop::render(
+    rustain::infrastructure::runtime::event_loop_render::render(
         &mut h.terminal,
         &mut h.state,
         &h.conversation,
@@ -1505,7 +1505,7 @@ fn assert_help_scrolled_one_row(before: &[String], after: &[String]) {
 }
 
 fn c_capture_local(h: &mut TestHarness, tabs: &mut TabManager, stage: &str) -> String {
-    rustain::infrastructure::runtime::event_loop::render(
+    rustain::infrastructure::runtime::event_loop_render::render(
         &mut h.terminal,
         &mut h.state,
         &h.conversation,

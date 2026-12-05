@@ -174,7 +174,10 @@ def test_standalone_auto_mode_still_requires_human_send(tmp_path, mode, request)
     }}))
     with ExitStack() as resources:
         stub = resources.enter_context(SceneStub(scene, tmp_path / "requests.jsonl"))
-        runtime_root = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="tp-k02-")))
+        # Protected session storage (D-44) refuses data roots inside /tmp, $TMPDIR
+        # or a workspace; keep both personas' data in a private home dir.
+        runtime_root = Path(resources.enter_context(tempfile.TemporaryDirectory(
+            prefix=".rustain_rc_data_", dir=Path.home())))
         observer = _ObservedHttp()
         resources.callback(observer.close)
         recipient = tmp_path / "recipient"

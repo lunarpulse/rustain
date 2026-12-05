@@ -14,7 +14,7 @@ use rustain::domain::models::{
     AnchorMode, Conversation, FocusState, InvocationStatus, PartId, TabManager, ToolOutput, Turn,
     TurnPart, WriteDiffState,
 };
-use rustain::infrastructure::runtime::event_loop;
+use rustain::infrastructure::runtime::{event_loop, event_loop_render};
 use serde_json::Value;
 use std::{sync::Arc, time::Instant};
 use tokio_util::sync::CancellationToken;
@@ -175,7 +175,7 @@ impl Fixture {
         self.h.streaming = self.tabs.active_tab().streaming.clone();
         self.refresh();
         let count = self.tabs.tabs().len();
-        event_loop::render(
+        event_loop_render::render(
             &mut self.h.terminal,
             &mut self.h.state,
             &self.h.conversation,

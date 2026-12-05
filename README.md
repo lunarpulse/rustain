@@ -5,7 +5,7 @@
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](#license)
 [![Rust](https://img.shields.io/badge/rust-edition_2024-orange.svg)](Cargo.toml)
-[![Status](https://img.shields.io/badge/status-v0.6.0--alpha-yellow.svg)](#project-status--roadmap)
+[![Status](https://img.shields.io/badge/status-v0.7.0--alpha-yellow.svg)](#project-status--roadmap)
 
 Rustain is a standalone Rust terminal application. By default it's an AI coding
 agent — streaming responses, tool execution, collapsible content blocks,
@@ -614,7 +614,7 @@ stays confined to the workspace by the [sandbox](#sandbox)), and Plan
 
 ## Project status & roadmap
 
-**Status: v0.6.0, alpha, actively developed.** Epics 1–18 and 21 are closed in
+**Status: v0.7.0, alpha, actively developed.** Epics 1–18 and 21 are closed in
 the sprint ledger; Epics 19 (team journeys) and 20 (OAuth sign-in for the
 supported providers) are still open there for their remaining rows. The release
 assets carry the `self-update`, `relay-server`, `a2a`, `p2p`, `telegram`,
