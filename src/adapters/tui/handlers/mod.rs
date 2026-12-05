@@ -50,6 +50,7 @@ pub mod room_command;
 pub mod scroll;
 pub mod search;
 pub mod shared;
+pub mod steer_slash;
 pub mod team_command;
 pub mod tool_focus;
 pub mod transcript_target;

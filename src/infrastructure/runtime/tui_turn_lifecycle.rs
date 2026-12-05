@@ -16,6 +16,143 @@ use crate::domain::services::reducer::ReducerState;
 #[cfg(feature = "session-visit")]
 use crate::infrastructure::subagent::session_history::SessionHistory;
 
+/// Largest steering text one producer will hold, in bytes.
+const MAX_STEERING_BYTES: usize = 32 * 1024;
+
+tokio::task_local! {
+    /// Scoped around exactly one local producer task; never process-global and
+    /// not inherited by spawned tasks.
+    pub(super) static STEERING: SteeringMailbox;
+}
+
+struct SteeringSlot {
+    /// The pending text with the ordinal of the `/steer` command that submitted it.
+    pending: Option<(String, u32)>,
+    /// Ordinal of the text most recently taken for admission.
+    taken: u32,
+    closed: bool,
+}
+
+struct SteeringInner {
+    conversation_id: String,
+    /// Weak: the mailbox must not keep the domain channel open.
+    domain_tx: mpsc::WeakUnboundedSender<AppEvent>,
+    /// Synchronous lock: microsecond sections reached from sync code (`queue_steering`, `retire`,
+    /// `Drop`) and the async admission block, never held across `.await`; a tokio blocking lock
+    /// would panic inside the runtime.
+    slot: parking_lot::Mutex<SteeringSlot>,
+    /// The first `run_turn` in the scoped task owns the mailbox; a nested turn never steals it.
+    claimed: std::sync::atomic::AtomicBool,
+}
+
+/// One pending steering slot owned by exactly one live producer.
+#[derive(Clone)]
+pub(super) struct SteeringMailbox {
+    inner: std::sync::Arc<SteeringInner>,
+}
+
+impl SteeringMailbox {
+    fn new(conversation_id: String, domain_tx: &mpsc::UnboundedSender<AppEvent>) -> Self {
+        Self {
+            inner: std::sync::Arc::new(SteeringInner {
+                conversation_id,
+                domain_tx: domain_tx.downgrade(),
+                slot: parking_lot::Mutex::new(SteeringSlot {
+                    pending: None,
+                    taken: 0,
+                    closed: false,
+                }),
+                claimed: std::sync::atomic::AtomicBool::new(false),
+            }),
+        }
+    }
+
+    fn slot(&self) -> parking_lot::MutexGuard<'_, SteeringSlot> {
+        self.inner.slot.lock()
+    }
+
+    fn notice(&self, level: crate::domain::models::NoticeLevel, message: &str) {
+        let Some(domain_tx) = self.inner.domain_tx.upgrade() else {
+            return;
+        };
+        let _ = domain_tx.send(AppEvent::SystemNotice {
+            conversation_id: Some(self.inner.conversation_id.clone()),
+            level,
+            message: message.to_string(),
+        });
+    }
+
+    fn offer(&self, text: String, ordinal: u32) -> Result<(), &'static str> {
+        if text.trim().is_empty() {
+            return Err("Steering needs some text.");
+        }
+        if text.len() > MAX_STEERING_BYTES {
+            return Err("Steering text is too long.");
+        }
+        let mut slot = self.slot();
+        if slot.closed {
+            return Err("This turn can no longer be steered.");
+        }
+        if slot.pending.is_some() {
+            return Err("A steering message is already waiting for this turn.");
+        }
+        slot.pending = Some((text, ordinal));
+        Ok(())
+    }
+
+    /// Claim the mailbox for the turn that owns this scoped task, once.
+    pub(super) fn claim(&self, conversation_id: &str) -> bool {
+        self.inner.conversation_id == conversation_id
+            && !self
+                .inner
+                .claimed
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// Consume the pending text for the provider request about to be admitted.
+    pub(super) fn take(&self) -> Option<String> {
+        let mut slot = self.slot();
+        if slot.closed {
+            return None;
+        }
+        let (text, ordinal) = slot.pending.take()?;
+        slot.taken = ordinal;
+        Some(text)
+    }
+
+    /// Body-free disclosure that a taken payload joined an admitted request.
+    pub(super) fn sent(&self) {
+        let ordinal = self.slot().taken;
+        self.notice(
+            crate::domain::models::NoticeLevel::Info,
+            &if ordinal <= 1 {
+                "Steering sent".to_string()
+            } else {
+                format!("Steering sent ({ordinal})")
+            },
+        );
+    }
+
+    /// Retire the slot; an accepted-but-never-admitted payload is dropped and disclosed.
+    fn close(&self) {
+        let dropped = {
+            let mut slot = self.slot();
+            slot.closed = true;
+            slot.pending.take().map(|(_, ordinal)| ordinal)
+        };
+        if let Some(ordinal) = dropped {
+            self.notice(
+                crate::domain::models::NoticeLevel::Advisory,
+                &if ordinal <= 1 {
+                    "Steering was not sent".to_string()
+                } else {
+                    format!("Steering ({ordinal}) was not sent")
+                },
+            );
+        }
+    }
+}
+
 struct Producer {
     identity: u64,
     cancel: CancellationToken,
@@ -29,6 +166,7 @@ struct Producer {
     failed: bool,
     /// Per-turn barrier for the turn's direct OS children (Bash).
     children: Option<crate::adapters::stop_signal::ChildCleanupBarrier>,
+    steering: SteeringMailbox,
 }
 
 #[derive(Default)]
@@ -37,6 +175,9 @@ pub struct TuiTurnLifecycle {
     producers: HashMap<String, Producer>,
     /// Whether the producer settled by the last `admit` had failed earlier.
     settled_failed: bool,
+    /// `/steer` commands submitted per conversation for the life of the process, across turns
+    /// and producers. Owned by the single-threaded event loop (`&mut self`); no lock.
+    steer_commands: HashMap<String, u32>,
     #[cfg(feature = "session-visit")]
     visit_history: Option<std::sync::Arc<SessionHistory>>,
 }
@@ -74,6 +215,42 @@ impl TuiTurnLifecycle {
 
     pub fn is_live(&self, conversation_id: &str) -> bool {
         self.producers.contains_key(conversation_id)
+    }
+
+    /// The ordinal of the next `/steer` command submitted in this conversation (1, 2, ...,
+    /// saturating). Call exactly once per submitted command.
+    pub fn next_steer_ordinal(&mut self, conversation_id: &str) -> u32 {
+        let count = self
+            .steer_commands
+            .entry(conversation_id.to_string())
+            .or_insert(0);
+        *count = count.saturating_add(1);
+        *count
+    }
+
+    /// Queue one steering text, submitted as command `ordinal`, for this conversation's live,
+    /// uncancelled producer. Refusals are static and never contain the text.
+    pub fn queue_steering(
+        &self,
+        conversation_id: &str,
+        text: String,
+        ordinal: u32,
+    ) -> Result<(), &'static str> {
+        let Some(producer) = self.producers.get(conversation_id) else {
+            return Err("No active turn to steer.");
+        };
+        if producer.cancel.is_cancelled() || producer.failed {
+            return Err("This turn is ending and can no longer be steered.");
+        }
+        producer.steering.offer(text, ordinal)
+    }
+
+    /// The mailbox of exactly this live producer identity, for its task scope.
+    pub(super) fn steering(&self, conversation_id: &str, identity: u64) -> Option<SteeringMailbox> {
+        self.producers
+            .get(conversation_id)
+            .filter(|p| p.identity == identity)
+            .map(|p| p.steering.clone())
     }
 
     /// The admitted resolved model of this conversation's LIVE producer when its open failure
@@ -144,6 +321,7 @@ impl TuiTurnLifecycle {
         let identity = self.next_identity;
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let owner = conversation_id.clone();
+        let steering = SteeringMailbox::new(owner.clone(), &domain_tx);
         let forwarding_cancel = cancel.clone();
         #[cfg(feature = "session-visit")]
         let close_visit_on_eof = self.visit_history.is_some();
@@ -257,6 +435,7 @@ impl TuiTurnLifecycle {
                 forwarder: Some(forwarder),
                 failed: false,
                 children: None,
+                steering,
             },
         );
         (identity, sender)
@@ -286,6 +465,7 @@ impl TuiTurnLifecycle {
 
     pub fn retire(&mut self, conversation_id: &str) {
         if let Some(producer) = self.producers.remove(conversation_id) {
+            producer.steering.close();
             producer.cancel.cancel();
             if let Some(task) = producer.task_abort {
                 task.abort();
@@ -328,6 +508,7 @@ impl TuiTurnLifecycle {
                     // Detach finished tasks; do not abort their already-admitted
                     // completion/accounting tail. Old chunks remain fenced.
                     self.producers.remove(&conversation_id).map(|producer| {
+                        producer.steering.close();
                         self.settled_failed = producer.failed;
                         producer.model
                     })
@@ -427,6 +608,7 @@ impl Drop for TuiTurnLifecycle {
         #[cfg(feature = "session-visit")]
         let history = self.visit_history.as_deref();
         for (_root, producer) in self.producers.drain() {
+            producer.steering.close();
             producer.cancel.cancel();
             if let Some(task) = producer.task_abort {
                 task.abort();
@@ -604,5 +786,87 @@ mod fallback_eligibility_tests {
         // Same model as the pin, yet disabled: the replacement can never re-enter fallback.
         lifecycle.disable_fallback("c1");
         assert_eq!(lifecycle.fallback_pin("c1"), None);
+    }
+}
+
+#[cfg(test)]
+mod steering_ordinal_tests {
+    use super::*;
+
+    fn message(event: AppEvent) -> String {
+        match event {
+            AppEvent::SystemNotice { message, .. } => message,
+            _ => panic!("expected a system notice"),
+        }
+    }
+
+    /// The count is per conversation, spans producers, and a second conversation starts at 1.
+    #[test]
+    fn steer_ordinals_count_per_conversation_across_producers() {
+        let mut lifecycle = TuiTurnLifecycle::default();
+        assert_eq!(lifecycle.next_steer_ordinal("c1"), 1);
+        assert_eq!(lifecycle.next_steer_ordinal("c2"), 1);
+        assert_eq!(lifecycle.next_steer_ordinal("c1"), 2);
+        assert_eq!(lifecycle.next_steer_ordinal("c1"), 3);
+    }
+
+    #[tokio::test]
+    async fn steer_ordinal_survives_producer_replacement() {
+        let mut lifecycle = TuiTurnLifecycle::default();
+        let (domain_tx, _domain_rx) = mpsc::unbounded_channel();
+        assert_eq!(lifecycle.next_steer_ordinal("c1"), 1);
+        lifecycle.register(
+            "c1".into(),
+            CancellationToken::new(),
+            "m".into(),
+            domain_tx.clone(),
+        );
+        lifecycle.retire("c1");
+        lifecycle.register("c1".into(), CancellationToken::new(), "m".into(), domain_tx);
+        assert_eq!(lifecycle.next_steer_ordinal("c1"), 2);
+        assert_eq!(lifecycle.queue_steering("c1", "t".into(), 2), Ok(()));
+        assert_eq!(
+            lifecycle.queue_steering("c1", "u".into(), 3),
+            Err("A steering message is already waiting for this turn.")
+        );
+        assert_eq!(
+            lifecycle.queue_steering("other", "t".into(), 1),
+            Err("No active turn to steer.")
+        );
+    }
+
+    #[test]
+    fn steer_ordinal_saturates_instead_of_wrapping() {
+        let mut lifecycle = TuiTurnLifecycle::default();
+        lifecycle.steer_commands.insert("c1".into(), u32::MAX);
+        assert_eq!(lifecycle.next_steer_ordinal("c1"), u32::MAX);
+    }
+
+    #[test]
+    fn mailbox_reports_the_pending_commands_own_ordinal() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mailbox = SteeringMailbox::new("c1".into(), &tx);
+        mailbox.offer("a".into(), 1).unwrap();
+        assert_eq!(mailbox.take().as_deref(), Some("a"));
+        mailbox.sent();
+        assert_eq!(message(rx.try_recv().unwrap()), "Steering sent");
+
+        mailbox.offer("b".into(), 2).unwrap();
+        assert_eq!(mailbox.take().as_deref(), Some("b"));
+        mailbox.sent();
+        assert_eq!(message(rx.try_recv().unwrap()), "Steering sent (2)");
+
+        mailbox.offer("c".into(), 2).unwrap();
+        mailbox.close();
+        assert_eq!(message(rx.try_recv().unwrap()), "Steering (2) was not sent");
+    }
+
+    #[test]
+    fn first_command_not_sent_report_is_unsuffixed() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mailbox = SteeringMailbox::new("c1".into(), &tx);
+        mailbox.offer("a".into(), 1).unwrap();
+        mailbox.close();
+        assert_eq!(message(rx.try_recv().unwrap()), "Steering was not sent");
     }
 }

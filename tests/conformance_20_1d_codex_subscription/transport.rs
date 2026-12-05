@@ -556,6 +556,133 @@ async fn k06_turn_state_sessions_new_turn_and_side_request_are_isolated() {
 
 #[tokio::test]
 #[serial]
+async fn k06b_tool_result_with_steering_text_keeps_the_same_turn() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let _env = Env::new(dir.path(), &server.uri());
+    let provider = provider(&server, &token(Some("a"), None, None), None).await;
+    Mock::given(method("POST"))
+        .and(path(RESPONSE_PATH))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("x-codex-turn-state", "A")
+                .set_body_string(COMPLETE),
+        )
+        .mount(&server)
+        .await;
+    // The real shape `turn.rs` admits: history ends with the assistant's tool call and a
+    // trailing tool-result user message whose content carries the steering text.
+    let pair = |steering: &str| {
+        let mut assistant = user("checking");
+        assistant.role = rustain::domain::models::MessageRole::Assistant;
+        assistant
+            .tool_uses
+            .push(rustain::domain::models::ToolUseMessage {
+                id: "call_steer".into(),
+                name: "read_file".into(),
+                input: json!({"path": "a"}),
+            });
+        let mut tail = user(steering);
+        tail.tool_results
+            .push(rustain::domain::models::ToolResultMessage {
+                tool_use_id: "call_steer".into(),
+                content: "result".into(),
+                is_error: false,
+                images: Vec::new(),
+            });
+        vec![user("turn1"), assistant, tail]
+    };
+    chunks(&provider, vec![user("turn1")], options("session-A")).await;
+    chunks(&provider, pair("steer now"), options("session-A")).await;
+    // Negative control: the same pair in its own session, without steering text.
+    chunks(&provider, vec![user("turn1")], options("session-C")).await;
+    chunks(&provider, pair(""), options("session-C")).await;
+    let requests = server.received_requests().await.unwrap();
+    let requests = posts(&requests);
+    assert_eq!(requests.len(), 4);
+    let turn_id = |r: &Request| -> String {
+        let metadata: Value = serde_json::from_str(
+            r.headers
+                .get("x-codex-turn-metadata")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        metadata["turn_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .expect("x-codex-turn-metadata carries a nonempty turn_id")
+            .to_string()
+    };
+    // (d) A tool-result tail continues the turn: same turn id, same turn state.
+    for (first, second) in [(0, 1), (2, 3)] {
+        assert_eq!(turn_id(requests[first]), turn_id(requests[second]));
+        assert_eq!(
+            requests[second].headers.get("x-codex-turn-state").unwrap(),
+            "A"
+        );
+    }
+    let steered: Vec<Value> = requests[1].body_json::<Value>().unwrap()["input"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let control: Vec<Value> = requests[3].body_json::<Value>().unwrap()["input"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let is_steer = |i: &Value| {
+        i["role"] == "user"
+            && i["content"][0]["type"] == "input_text"
+            && i["content"][0]["text"] == "steer now"
+    };
+    let position = |items: &[Value], kind: &str| {
+        let found: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i["type"] == kind)
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(found.len(), 1, "exactly one {kind}");
+        found[0]
+    };
+    // (a) The call and its output are a pair by call id, with a real assistant call (no
+    // orphan rewrite into an assistant note).
+    let call = position(&steered, "function_call");
+    let output = position(&steered, "function_call_output");
+    assert_eq!(steered[call]["call_id"], "call_steer");
+    assert_eq!(steered[output]["call_id"], "call_steer");
+    assert_eq!(steered[output]["output"], "result");
+    assert!(call < output);
+    // (b) The steering text follows the output as the adapter serializes it: a user item
+    // directly after the `function_call_output`.
+    assert!(is_steer(&steered[output + 1]));
+    // (c) The steering text occurs exactly once anywhere in the request body.
+    assert_eq!(steered.iter().filter(|i| is_steer(i)).count(), 1);
+    assert_eq!(
+        requests[1]
+            .body_json::<Value>()
+            .unwrap()
+            .to_string()
+            .matches("steer now")
+            .count(),
+        1
+    );
+    // Negative control: without steering the request has the same shape minus that item,
+    // so the pairing above is not produced by the repair path's rewrite.
+    assert!(!control.iter().any(is_steer));
+    assert_eq!(
+        control[position(&control, "function_call_output")]["call_id"],
+        "call_steer"
+    );
+    let without_steer: Vec<Value> = steered.iter().filter(|i| !is_steer(i)).cloned().collect();
+    assert_eq!(without_steer, control);
+    assert_eq!(control.len() + 1, steered.len());
+}
+
+#[tokio::test]
+#[serial]
 async fn k07_transport_attempts_hint_ceiling_and_in_band_commit_boundary() {
     for (status, success_after, expected) in [
         (503, 2, 3),

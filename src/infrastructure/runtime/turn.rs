@@ -516,6 +516,11 @@ pub async fn run_turn_recorded(
     // driver of a destructive action"* was false.
     let mut context_tainted =
         context_tainted || turn_origin.provenance() == ProvenanceTag::SelfOriginated;
+    // Local steering belongs only to the outermost turn of a scoped producer task.
+    let steering = super::tui_turn_lifecycle::STEERING
+        .try_with(Clone::clone)
+        .ok()
+        .filter(|mailbox| ask_execution.is_none() && mailbox.claim(&conversation_id));
     loop {
         // Story 21.2 A4 (integrator-authorized): a cancelled turn must not start
         // another provider call. A tool that returns an error on cancellation
@@ -564,6 +569,9 @@ pub async fn run_turn_recorded(
                 return;
             }
         }
+        // Steering is taken only at provider-call admission and joins this request
+        // alone (after any tool results); canonical history never holds it, so it
+        // is never replayed or resent.
         let limited = ask_execution.is_some();
         let deadline = ask_execution.as_ref().and_then(AskExecution::deadline);
         let mut admitted = false;
@@ -585,11 +593,30 @@ pub async fn run_turn_recorded(
         // Err means incomplete, unrepresentable, or omitted spend.
         let mut prior_attempt_usage: Result<Option<UsageInfo>, ()> = Ok(None);
         let mut span = SpanGuard::new(recording.as_ref(), &session_id);
-        let call_messages = messages.clone();
+        let mut call_messages = messages.clone();
         let call_options = options.clone();
         let provider_call = async {
             if let Some(execution) = &mut ask_execution {
                 execution.mark_admitted();
+            }
+            // Steering rides the trailing tool-result user message so the
+            // continuation stays in the same provider turn; any other tail leaves
+            // it pending for a later admission.
+            if let Some(mailbox) = steering.as_ref()
+                && !turn_cancel.is_cancelled()
+                && call_messages
+                    .last()
+                    .is_some_and(|m| m.role == MessageRole::User && !m.tool_results.is_empty())
+                && let Some(text) = mailbox.take()
+                && let Some(tail) = call_messages.last_mut()
+            {
+                if tail.content.is_empty() {
+                    tail.content = text;
+                } else {
+                    tail.content.push_str("\n\n");
+                    tail.content.push_str(&text);
+                }
+                mailbox.sent();
             }
             admitted = true;
             span.start();

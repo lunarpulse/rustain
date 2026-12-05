@@ -2121,6 +2121,12 @@ pub async fn run(
                                         handlers::config_slash::apply_plan_command(
                                             &mut state, cmd_arg, security.current_mode(), &app_state.event_bus,
                                         );
+                                    } else if cmd_name == "steer" {
+                                        let ordinal = turn_lifecycle.next_steer_ordinal(&conversation.id);
+                                        let (severity, message) = handlers::steer_slash::steer_notice(
+                                            tab_manager.active_tab().read_only, cmd_arg, ordinal, |text| turn_lifecycle.queue_steering(&conversation.id, text, ordinal),
+                                        );
+                                        notifications::notify_draft(&mut state, notifications::NoticeDraft::new(NoticeSource::Input, severity, message).conversation(conversation.id.clone()));
                                     } else if cmd_name == "compact" {
                                         let app_context = AppContext::new(&app_state, &router);
                                         match handlers::compact_slash::handle_compact_slash(

@@ -224,6 +224,14 @@ impl CommandRegistry {
                 usage: &[],
             },
             SlashCommandDef {
+                name: "steer".to_string(),
+                description: "Steer the active turn from this writable tab: /steer <text>"
+                    .to_string(),
+                source: CommandSource::BuiltIn,
+                content: None,
+                usage: &[],
+            },
+            SlashCommandDef {
                 name: "config".to_string(),
                 description: "Manage configuration (reload)".to_string(),
                 source: CommandSource::BuiltIn,

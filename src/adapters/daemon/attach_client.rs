@@ -17,9 +17,11 @@ use std::sync::Arc;
 use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 
+use crate::adapters::builtin_commands;
 use crate::domain::models::tool_call::RequestId;
 use crate::domain::models::{ApprovalOutcome, StreamChunk};
 use crate::domain::services::approval_presentation::{BODY_DELIMITER, body_lines};
+use crate::domain::services::slash_command::parse_slash_command;
 use crate::infrastructure::runtime::event_bus::RawEventKind;
 
 use super::protocol::{
@@ -255,6 +257,17 @@ impl PlainApprovals {
             }
             return Ok(None);
         }
+        if let Some((name, _)) = parse_slash_command(&line)
+            && builtin_commands::attached_unavailable(name)
+        {
+            writeln!(
+                output,
+                "{}",
+                builtin_commands::attached_refusal_notice(name, PLAIN_DETACH)
+            )?;
+            output.flush()?;
+            return Ok(None);
+        }
         Ok(Some(parse_approval_command(&line).unwrap_or(
             ClientFrame::UserMessage {
                 text: line,
@@ -263,6 +276,9 @@ impl PlainApprovals {
         )))
     }
 }
+
+/// How the plain attached client detaches: end of input.
+const PLAIN_DETACH: &str = "Ctrl-D";
 
 fn print_withheld_notices(
     withheld: &[WithheldToolInput],
@@ -725,6 +741,40 @@ mod exact_approval_tests {
             stdin(&state, "ordinary message", None).0,
             Some(ClientFrame::UserMessage { text, .. }) if text == "ordinary message"
         ));
+    }
+
+    #[test]
+    fn unavailable_builtin_is_refused_with_the_catalogue_notice_and_never_framed() {
+        let state = PlainApprovals::new(true);
+        let (frame, output) = stdin(&state, "/steer fix the bug", None);
+        assert!(frame.is_none());
+        assert_eq!(
+            output,
+            format!(
+                "{}\n",
+                builtin_commands::attached_refusal_notice("steer", PLAIN_DETACH)
+            )
+        );
+        assert!(output.starts_with("/steer is not available in an attached session."));
+        assert!(output.contains("Ctrl-D"), "{output}");
+        let rich_detach = crate::adapters::tui::keymap::render::leader_follow_up_long(
+            crate::adapters::tui::keymap::table::LeaderCmd::Detach,
+        );
+        assert!(!rich_detach.is_empty());
+        assert!(!output.contains(&rich_detach), "{output}");
+    }
+
+    #[test]
+    fn messages_clear_and_non_builtin_slash_lines_still_reach_the_daemon() {
+        let state = PlainApprovals::new(true);
+        for line in ["hello there", "/clear", "/definitely-not-a-builtin x"] {
+            let (frame, output) = stdin(&state, line, None);
+            assert!(output.is_empty(), "{line}");
+            match frame {
+                Some(ClientFrame::UserMessage { text, .. }) => assert_eq!(text, line),
+                other => panic!("{line}: expected UserMessage, got {other:?}"),
+            }
+        }
     }
 
     #[test]

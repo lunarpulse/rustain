@@ -66,6 +66,7 @@ pub const BUILTINS: &[BuiltinCommand] = &[
     cmd("mode", true, Unavailable, true),
     cmd("plan", true, Unavailable, true),
     cmd("compact", true, Unavailable, true),
+    cmd("steer", true, Unavailable, true),
     cmd("config", true, Unavailable, true),
     cmd("persona", true, Unavailable, true),
     cmd("memory", true, Unavailable, true),
@@ -134,15 +135,23 @@ pub fn unknown_command_notice(host: CommandHost, name: &str) -> String {
             CommandHost::Local => {
                 format!("/{name} is only available in an attached client (rustain daemon attach).")
             }
-            CommandHost::Attached => format!(
-                "/{name} is not available in an attached session. Detach ({detach}) and use it from a standalone `rustain` session.",
-                detach = crate::adapters::tui::keymap::render::leader_follow_up_long(
-                    crate::adapters::tui::keymap::table::LeaderCmd::Detach
-                )
+            CommandHost::Attached => attached_refusal_notice(
+                name,
+                &crate::adapters::tui::keymap::render::leader_follow_up_long(
+                    crate::adapters::tui::keymap::table::LeaderCmd::Detach,
+                ),
             ),
         },
         _ => format!("Unknown command: /{name} — not a built-in or a custom command."),
     }
+}
+
+/// The refusal for a built-in an attached client cannot run. `detach` names how THAT client
+/// detaches (the rich TUI's key binding, the plain client's `Ctrl-D`).
+pub fn attached_refusal_notice(name: &str, detach: &str) -> String {
+    format!(
+        "/{name} is not available in an attached session. Detach ({detach}) and use it from a standalone `rustain` session."
+    )
 }
 
 /// A known built-in that the attached client does NOT handle and does not
@@ -263,6 +272,23 @@ mod catalogue_parity {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn story21_2_attached_refusal_names_the_callers_detach_instruction() {
+        let rich = crate::adapters::tui::keymap::render::leader_follow_up_long(
+            crate::adapters::tui::keymap::table::LeaderCmd::Detach,
+        );
+        assert!(!rich.is_empty());
+        // The rich host's notice is the shared sentence with its own binding.
+        assert_eq!(
+            unknown_command_notice(CommandHost::Attached, "steer"),
+            attached_refusal_notice("steer", &rich)
+        );
+        assert!(unknown_command_notice(CommandHost::Attached, "steer").contains(&rich));
+        let plain = attached_refusal_notice("steer", "Ctrl-D");
+        assert!(plain.contains("Detach (Ctrl-D)"), "{plain}");
+        assert!(!plain.contains(&rich), "{plain}");
     }
 
     #[test]
