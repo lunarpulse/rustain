@@ -780,7 +780,8 @@ def test_plan_task_fallback_bash_is_reaped_by_cancel_with_no_span(monkeypatch):
             direct_span_bytes = spans_file.read_bytes()
 
             _answer_decision(tui, "Plan card", "[y] Approve", "y", "the plan card", PLAN_CARD)
-            _answer_decision(tui, "Delegate task", "[l] Run locally", "l", "the first task's delegation choice", PLAN_TASK)
+            _answer_decision(tui, "Delegate task", "[l] Run locally", "l", "the first task's delegation choice",
+                             "Delegate Task 1?")
             try:
                 _wait_files(tui, lambda: gate.read_pid() is not None, "the replacement's Bash started marker")
             except AssertionError as error:
