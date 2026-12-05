@@ -5,7 +5,9 @@
 //! transcript layouts and outside the deletable `<id>/` directory:
 //!
 //! * `<id>.lock`: the lock inode. `flock(LOCK_EX)` between processes, a registry mutex
-//!   between tasks. Never replaced or unlinked.
+//!   between tasks. Never replaced or unlinked. The `flock` is released explicitly at drop,
+//!   because a child between `fork` and `exec` holds a copy of the descriptor and closing the
+//!   file alone would leave the lock with it.
 //! * `<id>.seq`: eight bytes, memory-mapped by every process: the cross-process capture
 //!   sequence counter (an atomic checked increment, never blocks the capturing thread).
 //! * `<id>.auth.json`: the [`Record`]: incarnation, accepted version, accepted sequence,
@@ -583,6 +585,24 @@ fn shared<T>(
 
 #[cfg(unix)]
 struct LockFile(std::fs::File);
+
+#[cfg(unix)]
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        // Closing the file alone can leave the lock with a child between fork and exec.
+        // SAFETY: `self.0` owns this valid descriptor and its flock.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+#[cfg(all(test, unix))]
+impl LockFile {
+    /// A second descriptor on the same open file description, as a child between `fork` and
+    /// `exec` holds.
+    fn duplicate_descriptor_for_test(&self) -> std::io::Result<std::fs::File> {
+        self.0.try_clone()
+    }
+}
 
 /// The result of one lock attempt.
 enum Lock {
@@ -1312,6 +1332,31 @@ mod tests {
             matches!(other, Opened::Absent),
             "another id has no authority yet"
         );
+    }
+
+    /// A child forked by a neighbouring test holds a copy of every descriptor in the process
+    /// until it execs, and `flock` belongs to the open file description, so closing the file in
+    /// the parent alone does not release the lock. Dropping an authority must free it even
+    /// while such an inherited descriptor is still alive.
+    #[tokio::test]
+    async fn a_released_authority_is_free_while_an_inherited_descriptor_lives() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("sessions");
+        let held = acquire(&root, "s1").await.unwrap();
+        let inherited = held
+            ._flock
+            .as_ref()
+            .expect("a unix authority holds its lock file")
+            .duplicate_descriptor_for_test()
+            .unwrap();
+        drop(held);
+        let reopened = try_acquire(&root, "s1").await.unwrap();
+        assert!(
+            matches!(reopened, Opened::Held(_)),
+            "the lock outlived its holder: an inherited descriptor kept the released authority busy"
+        );
+        drop(reopened);
+        drop(inherited);
     }
 
     #[tokio::test]

@@ -17,6 +17,8 @@
 #[path = "common/store_report.rs"]
 mod store_report;
 use store_report::store_report;
+#[path = "common/data_root_parent.rs"]
+mod data_root_parent;
 
 use std::{
     collections::BTreeSet,
@@ -98,7 +100,7 @@ impl AcpRun {
     async fn new_fixture() -> (tempfile::TempDir, tempfile::TempDir, MockServer, PathBuf) {
         // Outside the system temp dir and outside the data dir (Story 23.1).
         let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-        let data = tempfile::tempdir_in(env!("HOME")).unwrap();
+        let data = tempfile::tempdir_in(data_root_parent::data_root_parent()).unwrap();
         let server = MockServer::start().await;
         for dir in ["home", "workspace", "config"] {
             fs::create_dir(root.path().join(dir)).unwrap();

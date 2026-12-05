@@ -53,8 +53,8 @@ use tokio::net::UnixStream;
 
 use crate::common::daemon_proc::{
     DEFAULT_REPLY, DaemonProc, Env, PlainAttach, Reply, STUB_API_KEY, Stub, poll_until,
-    store_report,
 };
+use crate::common::store_report::store_report;
 
 const START: Duration = Duration::from_secs(60);
 const TURN: Duration = Duration::from_secs(60);

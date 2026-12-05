@@ -1,5 +1,8 @@
 #[cfg(unix)]
 pub mod daemon_proc;
+#[cfg(unix)]
+#[allow(dead_code)]
+pub mod data_root_parent;
 #[cfg(feature = "meta-search")]
 pub mod eval_corpus;
 #[cfg(feature = "meta-search")]

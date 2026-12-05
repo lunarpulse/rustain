@@ -23,9 +23,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::common::daemon_proc::{
-    DaemonProc, Env, PlainAttach, Stub, poll_until, profile_toml, store_report,
-};
+use crate::common::daemon_proc::{DaemonProc, Env, PlainAttach, Stub, poll_until, profile_toml};
+use crate::common::store_report::store_report;
 
 const START: Duration = Duration::from_secs(60);
 const TURN: Duration = Duration::from_secs(60);

@@ -282,7 +282,7 @@ fn command_palette_ctrl_p_paints_the_bordered_frame_and_esc_removes_it() {
     assert_eq!(s.input_buffer.as_str(), "zq9");
     let before = paint_screen(&s);
     assert!(
-        !before.contains(TITLE) && !before.contains(&rail),
+        !before.contains(TITLE) && !before.contains(rail),
         "no palette before Ctrl+P:\n{before}"
     );
 
@@ -310,13 +310,13 @@ fn command_palette_ctrl_p_paints_the_bordered_frame_and_esc_removes_it() {
             .iter()
             .position(|c| *c == '┐')
             .unwrap_or_else(|| panic!("palette top border has no corner:\n{opened}"));
-    let foot = row_of(&opened, &rail);
+    let foot = row_of(&opened, rail);
     assert!(foot > top, "the rail sits below the title:\n{opened}");
     assert_eq!(rows[foot][left], '│', "rail row left border:\n{opened}");
     assert_eq!(rows[foot][right], '│', "rail row right border:\n{opened}");
     let inside: String = rows[foot][left + 1..right].iter().collect();
     assert!(
-        inside.contains(&rail),
+        inside.contains(rail),
         "the rail is painted inside the frame:\n{opened}"
     );
 
@@ -326,7 +326,7 @@ fn command_palette_ctrl_p_paints_the_bordered_frame_and_esc_removes_it() {
     assert_eq!(s.input_buffer.as_str(), "zq9", "Esc keeps the draft");
     let closed = paint_screen(&s);
     assert!(
-        !closed.contains(TITLE) && !closed.contains(&rail),
+        !closed.contains(TITLE) && !closed.contains(rail),
         "Esc removes the painted palette:\n{closed}"
     );
 }

@@ -381,6 +381,15 @@ jobs:
               - '.github/workflows/ci.yml'
               - '.github/workflows/nightly-daemon.yml'
 
+      - name: Diagnose macOS mounts and volumes
+        run: |
+          sw_vers || true
+          mount || true
+          df || true
+          for p in / /System/Volumes/Data /Users /Users/runner "$HOME" "$TMPDIR"; do
+            stat -f '%N dev=%d fsid=%i type=%T mode=%Sp owner=%Su:%Sg' "$p" || true
+          done
+
       - name: Run macOS daemon lib tests
         if: steps.filter.outputs.daemon-paths == 'true' || github.event_name == 'push'
         run: |
@@ -583,8 +592,22 @@ jobs:
           home_dev="$(stat -f %d "$trace_home")"
           [[ "$home_dev" == "$mnt_dev" && "$mnt_dev" != "$scratch_dev" ]] || fail "$trace_home is not on the dedicated volume"
 
+          # Diagnostics only: nothing here changes state or decides the job.
+          sw_vers || true
+          mount || true
+          for p in / /Users /Users/runner /System/Volumes/Data "$scratch" "$mnt" "$trace_home"; do
+            ls -lde@ "$p" || true
+          done
+          xattr -l "$trace_home" || true
+          for p in / /Users /Users/runner /System/Volumes/Data "$scratch" "$mnt" "$trace_home"; do
+            stat -f '%N dev=%d fsid=%i type=%T mode=%Sp owner=%Su:%Sg flags=%Sf' "$p" || true
+          done
+
+          test_rc=0
           RUSTAIN_TRACE_TEST_HOME="$trace_home" \
-            cargo test --locked --test cli conformance_23_8_trace_export 2>&1 | tee "$log"
+            cargo test --locked --test cli conformance_23_8_trace_export 2>&1 | tee "$log" || test_rc=$?
+          find "$trace_home" -maxdepth 4 -exec ls -lde@ {} + 2>/dev/null || true
+          [ "$test_rc" -eq 0 ] || exit "$test_rc"
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$log"
 
   tui-tests:

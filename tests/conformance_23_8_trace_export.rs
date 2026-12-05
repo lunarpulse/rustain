@@ -38,6 +38,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
+#[path = "common/data_root_parent.rs"]
+mod data_root_parent;
 #[path = "common/store_report.rs"]
 mod store_report;
 
@@ -75,12 +77,12 @@ const TRACE_OK: &str = concat!(
 /// created inside the canonical form of that path, which must be an absolute, existing,
 /// non-group/world-writable directory owned by the effective user; any violation fails
 /// the test before anything is created and never falls back. Without it, the directory
-/// is created under the compile-time `HOME`. The variable is never passed to the
+/// is created under `data_root_parent::data_root_parent()` (`HOME`, else `/var/tmp`). The variable is never passed to the
 /// product child.
 fn private_tempdir() -> tempfile::TempDir {
     use std::os::unix::fs::MetadataExt;
     let Some(value) = std::env::var_os("RUSTAIN_TRACE_TEST_HOME") else {
-        return tempfile::tempdir_in(env!("HOME")).unwrap();
+        return tempfile::tempdir_in(data_root_parent::data_root_parent()).unwrap();
     };
     let parent = PathBuf::from(value);
     assert!(

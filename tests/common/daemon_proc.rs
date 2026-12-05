@@ -29,7 +29,6 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 
 use super::process::ChildGuard;
-pub use super::store_report::store_report;
 
 /// Poll cadence of every deadline wait below (not a synchronisation delay).
 const POLL: Duration = Duration::from_millis(10);
@@ -396,7 +395,7 @@ impl Env {
         let base = root.path().canonicalize().expect("canonical temp root");
         let data_root = tempfile::Builder::new()
             .prefix("c2-")
-            .tempdir_in(env!("HOME"))
+            .tempdir_in(super::data_root_parent::data_root_parent())
             .expect("data root under home");
         let make = |name: &str| {
             let dir = base.join(name);

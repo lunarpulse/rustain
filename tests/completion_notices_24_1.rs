@@ -606,15 +606,11 @@ async fn detached_terminal_turn(prompt: &str, level: NoticeLevel, expected: &str
     write_frame(&mut writer, &ClientFrame::Detach)
         .await
         .unwrap();
-    loop {
-        match tokio::time::timeout(DEADLINE, read_frame::<_, DaemonFrame>(&mut writer))
+    while let Ok(Some(_)) =
+        tokio::time::timeout(DEADLINE, read_frame::<_, DaemonFrame>(&mut writer))
             .await
             .expect("writer connection closes")
-        {
-            Ok(Some(_)) => {}
-            Ok(None) | Err(_) => break,
-        }
-    }
+    {}
     assert!(
         spy_rx.try_recv().is_err(),
         "nothing settled while the provider is held"

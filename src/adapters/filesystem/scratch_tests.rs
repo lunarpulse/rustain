@@ -493,7 +493,25 @@ async fn legacy_fixed_names_follow_the_session_authority() {
     // Once the writer lets go, the next startup reclaims them.
     drop((held1, held2));
     let second = s.sweep_scratch().await.unwrap();
-    assert_eq!(second.removed.len(), busy.len());
+    if second.removed.len() != busy.len() {
+        // Name each kept file and re-open each authority, so a failure on another machine says
+        // whether the session still looked held or the proof could not be obtained.
+        let mut probes = Vec::new();
+        for id in ["busy1", "busy2"] {
+            probes.push(match authority::try_acquire(&root, id).await {
+                Ok(Opened::Held(_)) => format!("{id}: free now"),
+                Ok(Opened::Busy) => format!("{id}: Busy"),
+                Ok(Opened::Absent) => format!("{id}: Absent"),
+                Err(e) => format!("{id}: {e:?}"),
+            });
+        }
+        panic!(
+            "second sweep removed {:?}, kept {:?}; {}",
+            second.removed,
+            second.retained,
+            probes.join("; ")
+        );
+    }
     assert!(busy.iter().all(|p| !p.exists()));
 }
 

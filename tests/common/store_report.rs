@@ -7,10 +7,18 @@
 //! No file content is read or printed. Callers put the text in an assertion's
 //! panic message, so nothing prints on success.
 
-#[cfg(not(target_os = "linux"))]
-pub use fallback::store_report;
+/// One line per path from `/` down to the data root and its `usage`/`traces`
+/// children. The platform module is chosen here so a target that never calls
+/// this still compiles without an unused re-export.
 #[cfg(target_os = "linux")]
-pub use linux::store_report;
+pub fn store_report(data_root: &std::path::Path) -> String {
+    linux::store_report(data_root)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn store_report(data_root: &std::path::Path) -> String {
+    fallback::store_report(data_root)
+}
 
 #[cfg(target_os = "linux")]
 mod linux {
