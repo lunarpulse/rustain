@@ -744,13 +744,18 @@ def test_plan_task_fallback_bash_is_reaped_by_cancel_with_no_span(monkeypatch):
     try:
         with ExitStack() as stack:
             root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="r238-tui-fbcancel-")))
-            gate = _Gate(root / "gate", "T238-GATE-TAIL")
-            stack.callback(gate.close)
+            gates = []
+
+            def prepare(ws):
+                # Inside the workspace, like every other gated native scene.
+                gates.append(_Gate(ws / "gate", "T238-GATE-TAIL"))
+                stack.callback(gates[0].close)
+                write_custom_agent(ws, AGENT_NAME, "synthetic fallback agent", model=AGENT_MODEL)
+
             tui, stub, _workspace = _scenario(
                 monkeypatch, stack, root, data, ["--record-local-traces"], plan="bash",
-                allowed_tools=["propose_plan", "Bash"], fallback="generated_only",
-                prepare=lambda ws: write_custom_agent(ws, AGENT_NAME, "synthetic fallback agent",
-                                                      model=AGENT_MODEL))
+                allowed_tools=["propose_plan", "Bash"], fallback="generated_only", prepare=prepare)
+            gate = gates[0]
             stub.bash_command = gate.command
             trace_dir, usage_dir = data / "traces", data / "usage"
 
@@ -775,7 +780,16 @@ def test_plan_task_fallback_bash_is_reaped_by_cancel_with_no_span(monkeypatch):
             direct_span_bytes = spans_file.read_bytes()
 
             _answer_decision(tui, "Plan card", "[y] Approve", "y", "the plan card", PLAN_CARD)
-            _wait_files(tui, lambda: gate.read_pid() is not None, "the replacement's Bash started marker")
+            _answer_decision(tui, "Delegate task", "[l] Run locally", "l", "the first task's delegation choice", PLAN_TASK)
+            try:
+                _wait_files(tui, lambda: gate.read_pid() is not None, "the replacement's Bash started marker")
+            except AssertionError as error:
+                stub.check()  # a loopback handler failure is the real cause when present
+                with stub.lock:
+                    seen = [(row["kind"], row["model"]) for row in stub.main]
+                raise AssertionError(
+                    f"{error}\nrequests (kind, model): {seen}\nstarted marker exists: {gate.started.exists()}"
+                    f"\nscreen:\n{tui.get_screen_text()}") from error
             pid = gate.pid
             # Rejected pre-output on model A, then replayed once on another model, which runs Bash.
             assert stub.kinds() == ["plan", "plan_result", "rejected", "generated"], stub.kinds()

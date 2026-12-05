@@ -120,7 +120,9 @@ impl StreamingProvider for JobProvider {
             StreamChunk::TurnComplete { stop_reason },
         ];
         if prompt.contains("twice") {
-            chunks.push(StreamChunk::TurnComplete { stop_reason });
+            chunks.push(StreamChunk::TurnComplete {
+                stop_reason: StopReason::EndTurn,
+            });
         }
         Ok(futures::stream::iter(chunks).boxed())
     }
