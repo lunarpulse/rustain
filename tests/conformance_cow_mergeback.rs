@@ -547,45 +547,33 @@ async fn concurrent_conflicting_mergeback_serializes_and_one_fails_closed() {
 
 #[tokio::test]
 async fn killed_process_orphan_is_reaped_but_live_and_unowned_siblings_survive() {
+    use std::os::unix::process::ExitStatusExt;
+
+    const CASE_DONE: &str = "RUSTAIN_COW_ORPHAN_CASE_DONE";
     const CHILD_MODE: &str = "RUSTAIN_COW_ORPHAN_CHILD";
-    const LIVE_CHILD_MODE: &str = "RUSTAIN_COW_LIVE_CHILD";
     if std::env::var_os(CHILD_MODE).is_some() {
-        let workspace = std::path::PathBuf::from(std::env::var("RUSTAIN_COW_WORKSPACE").unwrap());
-        let report = std::path::PathBuf::from(std::env::var("RUSTAIN_COW_REPORT").unwrap());
+        let workspace =
+            std::path::PathBuf::from(std::env::var_os("RUSTAIN_COW_WORKSPACE").unwrap());
+        let report = std::path::PathBuf::from(std::env::var_os("RUSTAIN_COW_REPORT").unwrap());
         let handle = CowIsolationProvider::default()
             .start(&workspace)
             .await
             .unwrap();
-        std::fs::write(&report, handle.path().as_os_str().as_encoded_bytes()).unwrap();
-        std::mem::forget(handle);
-        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-        return;
-    }
-    if std::env::var_os(LIVE_CHILD_MODE).is_some() {
-        // P12: a SECOND live process holds an owned scratch with a distinct
-        // PID, so the reaper's cross-process `process_is_live(pid)` branch is
-        // exercised — not only the same-process `same_live_process` branch.
-        let workspace = std::path::PathBuf::from(std::env::var("RUSTAIN_COW_WORKSPACE").unwrap());
-        let report = std::path::PathBuf::from(std::env::var("RUSTAIN_COW_REPORT").unwrap());
-        let handle = CowIsolationProvider::default()
-            .start(&workspace)
-            .await
-            .unwrap();
-        std::fs::write(&report, handle.path().as_os_str().as_encoded_bytes()).unwrap();
-        // Keep the handle alive so the marker PID (this child's) stays live.
+        let pending_report = report.with_extension("pending");
+        std::fs::write(
+            &pending_report,
+            handle.path().as_os_str().as_encoded_bytes(),
+        )
+        .unwrap();
+        std::fs::rename(pending_report, report).unwrap();
+        // Both children keep their handles alive. SIGKILL, not an explicit leak,
+        // prevents the orphan child's destructor from cleaning up.
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         return;
     }
 
-    let workspace = tempfile::tempdir().unwrap();
-    std::fs::write(workspace.path().join("seed.txt"), "seed\n").unwrap();
-    let report_dir = tempfile::tempdir().unwrap();
-
-    // P12: spawn a LIVE sibling process holding its own owned scratch.
-    let live_child_report = report_dir.path().join("live-child-path");
-    // libtest names this test by its module path inside the area binary
-    // (`conformance_cow_mergeback::killed_…`); `module_path!()` additionally
-    // carries the crate name, which libtest omits.
+    // libtest names the test inside the area binary; module_path!() also carries
+    // the crate name, which libtest omits.
     let self_test_path = {
         let module = module_path!();
         let module = module.split_once("::").map_or("", |(_, rest)| rest);
@@ -596,9 +584,35 @@ async fn killed_process_orphan_is_reaped_but_live_and_unowned_siblings_survive()
             format!("{module}::{name}")
         }
     };
-    let mut live_child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &self_test_path, "--nocapture"])
-        .env(LIVE_CHILD_MODE, "1")
+    let run_case = || {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", &self_test_path, "--nocapture"]);
+        command
+    };
+    let Some(case_done) = std::env::var_os(CASE_DONE) else {
+        // The provider sweeps the process temp root. Give the scenario and both
+        // children a private root without changing the parent libtest environment.
+        let private_tmp = tempfile::tempdir().unwrap();
+        let done = private_tmp.path().join("completed");
+        let status = run_case()
+            .env("TMPDIR", private_tmp.path())
+            .env(CASE_DONE, &done)
+            .status()
+            .unwrap();
+        assert!(
+            status.success() && done.is_file(),
+            "isolated orphan test: {status}"
+        );
+        return;
+    };
+
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("seed.txt"), "seed\n").unwrap();
+    let report_dir = tempfile::tempdir().unwrap();
+    let live_child_report = report_dir.path().join("live-child-path");
+    // A live sibling with a distinct PID exercises the cross-process liveness check.
+    let mut live_child = run_case()
+        .env(CHILD_MODE, "1")
         .env("RUSTAIN_COW_WORKSPACE", workspace.path())
         .env("RUSTAIN_COW_REPORT", &live_child_report)
         .spawn()
@@ -615,10 +629,19 @@ async fn killed_process_orphan_is_reaped_but_live_and_unowned_siblings_survive()
         String::from_utf8(std::fs::read(&live_child_report).unwrap()).unwrap(),
     );
 
-    // Dead orphan: spawn, let it create+leak a scratch, then SIGKILL it.
+    let provider = CowIsolationProvider::default();
+    let live = provider.start(workspace.path()).await.unwrap();
+    let live_path = live.path().to_path_buf();
+    let unrelated = tempfile::Builder::new()
+        .prefix("rustain-isolation-unowned-")
+        .tempdir()
+        .unwrap();
+    let unrelated_path = unrelated.path().to_path_buf();
+
+    // Kill the orphan's owner only after the controls are present, so the next
+    // provider start is the first reaper invocation after the crash.
     let report = report_dir.path().join("child-path");
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &self_test_path, "--nocapture"])
+    let mut child = run_case()
         .env(CHILD_MODE, "1")
         .env("RUSTAIN_COW_WORKSPACE", workspace.path())
         .env("RUSTAIN_COW_REPORT", &report)
@@ -636,20 +659,11 @@ async fn killed_process_orphan_is_reaped_but_live_and_unowned_siblings_survive()
     let dead_owned =
         std::path::PathBuf::from(String::from_utf8(std::fs::read(&report).unwrap()).unwrap());
     child.kill().unwrap();
-    child.wait().unwrap();
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
     assert!(
         dead_owned.exists(),
         "SIGKILL must leave the crash orphan behind"
     );
-
-    let provider = CowIsolationProvider::default();
-    let live = provider.start(workspace.path()).await.unwrap();
-    let live_path = live.path().to_path_buf();
-    let unrelated = tempfile::Builder::new()
-        .prefix("rustain-isolation-unowned-")
-        .tempdir()
-        .unwrap();
-    let unrelated_path = unrelated.path().to_path_buf();
 
     let trigger = provider.start(workspace.path()).await.unwrap();
     assert!(
@@ -674,4 +688,5 @@ async fn killed_process_orphan_is_reaped_but_live_and_unowned_siblings_survive()
     // Reap the live child so it does not outlive the test.
     let _ = live_child.kill();
     let _ = live_child.wait();
+    std::fs::write(case_done, []).unwrap();
 }
