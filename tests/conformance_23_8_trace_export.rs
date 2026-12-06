@@ -1968,9 +1968,11 @@ mod recorded {
 
     #[tokio::test]
     async fn w2_deadline_against_a_held_admitted_request_records_deadline() {
+        // The deadline fires either way, but a span exists only if the held request was admitted
+        // first, so the budget has to outlast the child's start-up on a slow runner.
         for (extra, flags, ledger_row) in [
-            ("", vec!["--max-duration=1"], false),
-            (PRICED, vec!["--max-duration=1", "--max-cost=1"], true),
+            ("", vec!["--max-duration=5"], false),
+            (PRICED, vec!["--max-duration=5", "--max-cost=1"], true),
         ] {
             let provider = RawProvider::start(Mode::Hold);
             let fx = fixture("ollama", &provider.url(), extra);

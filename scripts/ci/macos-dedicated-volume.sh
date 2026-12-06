@@ -56,6 +56,23 @@ else:
 ' "$image" "$mnt"
 }
 
+# Prints the whole-disk device (/dev/diskN) the image is attached as, nothing when it
+# is not attached, whether or not its volume is still mounted; any other shape fails.
+image_device() {
+  hdiutil info -plist | python3 -c '
+import plistlib, re, sys
+img = sys.argv[1]
+m = [i for i in plistlib.loads(sys.stdin.buffer.read())["images"] if i.get("image-path") == img]
+if len(m) > 1:
+    sys.exit("unexpected attachment state for " + img)
+for i in m:
+    devs = [e["dev-entry"] for e in i.get("system-entities", []) if re.fullmatch(r"/dev/disk[0-9]+", e.get("dev-entry", ""))]
+    if not devs:
+        sys.exit("no whole-disk device for " + img)
+    print(devs[0])
+' "$image"
+}
+
 do_attach() {
   local size_gb="${1:-}" mount_line mode data_parent scratch_dev mnt_dev data_dev
   case "$size_gb" in
@@ -135,16 +152,16 @@ do_detach() {
   mnt="$scratch/mnt"
   [ -e "$scratch" ] || { echo "$scratch already removed"; return 0; }
 
-  s="$(attach_state)" || fail "cannot determine attachment; $scratch left in place"
-  if [ "$s" = attached ]; then
-    # No -force: a busy volume must fail the step, not be torn down.
-    for _ in 1 2 3 4 5; do
-      if hdiutil detach "$mnt"; then break; fi
-      sleep 2
-    done
-    s="$(attach_state)" || fail "cannot verify detach; $scratch left in place"
-  fi
-  [ "$s" = absent ] || fail "$image still attached; $scratch left in place"
+  # No -force: a busy volume must fail the step, not be torn down. hdiutil unmounts the
+  # volume first and can then answer "Resource busy" for the disk; a retry against the
+  # mount point would then fail because the mount point is gone, so retry on the device.
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    dev="$(image_device)" || fail "cannot determine attachment; $scratch left in place"
+    [ -n "$dev" ] || break
+    hdiutil detach "$dev" || sleep 3
+  done
+  dev="$(image_device)" || fail "cannot verify detach; $scratch left in place"
+  [ -z "$dev" ] || fail "$image still attached as $dev; $scratch left in place"
   mounts="$(mount)"
   case "$mounts" in *" on $mnt ("*) fail "$mnt still mounted; $scratch left in place" ;; esac
   scratch_ok || fail "$scratch is no longer canonical, owner-private and non-symlink; not removing"
