@@ -29,7 +29,7 @@ use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransportConfig, StreamableHttpError,
 };
 
-use crate::domain::models::McpServerSpec;
+use crate::domain::models::{McpServerSource, McpServerSpec};
 
 use super::error::{HttpFailureKind, McpError};
 
@@ -41,6 +41,8 @@ type HttpTransport = StreamableHttpClientTransport<reqwest13::Client>;
 
 /// Process-wide fallback for the static auth token (scope cut ①: an env var,
 /// not OAuth). The token is the bare credential — rmcp prepends `Bearer `.
+/// Either variable is read only for a server defined in the operator profile;
+/// see [`transport_config`].
 pub const AUTH_TOKEN_ENV: &str = crate::domain::services::app_credentials::MCP_AUTH_ENV_PREFIX;
 
 /// Per-server override: `RUSTAIN_MCP_HTTP_AUTH_TOKEN_<ID>`, where `<ID>` is the
@@ -64,7 +66,7 @@ fn auth_token(server_id: &str) -> Option<String> {
     // `adapters/mcp` production code is forbidden to import (17.5a R-4,
     // enforced by `mcp_adapter_production_code_never_imports_infrastructure`).
     // Same shape and same exception as
-    // `domain/models/mcp_server_spec.rs::expand_env_vars`.
+    // `domain/models/mcp_server_spec.rs::expand_impl`.
     let read = |key: &str| std::env::var(key).ok().map(|v| v.trim().to_owned()); // CONFORMANCE_EXCEPTION: adapters/mcp cannot import the infrastructure wrapper
     read(&auth_token_env_for(server_id))
         .into_iter()
@@ -109,6 +111,11 @@ pub fn warrants_plaintext_notice(url: &str) -> bool {
 
 /// Build the rmcp transport config for `spec`.
 ///
+/// A static bearer token is attached only when `spec.source` is
+/// [`McpServerSource::Profile`]: the token is the operator's credential for
+/// the destination the operator wrote, and a workspace file or an ACP client
+/// that reuses a server id must not receive it. This is the one attach point.
+///
 /// ⛔ `retry_config` has **no builder** — the field is assigned directly, which
 /// is legal cross-crate because `StreamableHttpClientTransportConfig` is
 /// `#[non_exhaustive]` but every field is `pub`.
@@ -121,7 +128,9 @@ pub fn transport_config(spec: &McpServerSpec, url: &str) -> StreamableHttpClient
     config.retry_config = Arc::new(NeverRetry::default());
     // Do not replay a POST after session expiry: it may already have executed.
     config.reinit_on_expired_session = false;
-    if let Some(token) = auth_token(&spec.id) {
+    if matches!(spec.source, McpServerSource::Profile { .. })
+        && let Some(token) = auth_token(&spec.id)
+    {
         config.auth_header = Some(token);
     }
     config

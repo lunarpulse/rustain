@@ -53,14 +53,15 @@ pub fn mcp_servers_from_acp(servers: Vec<acp::McpServer>) -> Vec<McpServerSpec> 
             }
             acp::McpServer::Http(http) => {
                 if !http.headers.is_empty() {
-                    // Scope cut ①: the only supported header is a static bearer
-                    // token from the environment. Say so instead of pretending
+                    // Scope cut ①: client headers are never applied, and the
+                    // static bearer token is attached only to servers defined
+                    // in the operator profile. Say so instead of pretending
                     // the client's headers were applied.
                     tracing::warn!(
                         server = %http.name,
                         count = http.headers.len(),
-                        "Ignoring client-supplied MCP HTTP headers; rustain reads a static \
-                         bearer token from RUSTAIN_MCP_HTTP_AUTH_TOKEN[_<SERVER>] only"
+                        "Ignoring client-supplied MCP HTTP headers; a static bearer token is \
+                         attached only to a server defined in the operator profile"
                     );
                 }
                 (

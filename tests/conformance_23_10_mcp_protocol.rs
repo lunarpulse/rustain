@@ -704,7 +704,9 @@ async fn discovery_auth_refusal_never_falls_back_or_leaks_static_token() {
         env: BTreeMap::new(),
         url: Some(url.into()),
         persistent: false,
-        source: McpServerSource::Workspace,
+        source: McpServerSource::Profile {
+            profile_name: "story-23-10".into(),
+        },
     };
     let client = McpClientAdapter::new(spec, None);
     let error = client.connect().await.expect_err("401 must fail discovery");

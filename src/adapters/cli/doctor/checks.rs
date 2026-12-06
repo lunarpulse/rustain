@@ -1645,7 +1645,7 @@ mod mcp_check {
         }
     }
 
-    fn fix_hint(server_id: &str, error: &McpError) -> String {
+    fn fix_hint(server_id: &str, profile_defined: bool, error: &McpError) -> String {
         let action = match error {
             McpError::InvalidConfig(_) => "fix this server's MCP config entry".to_string(),
             McpError::Http {
@@ -1655,11 +1655,18 @@ mod mcp_check {
             McpError::Http {
                 kind: HttpFailureKind::AuthRequired,
                 ..
-            } => format!(
+            } if profile_defined => format!(
                 "set {} (or the shared {})",
                 crate::adapters::mcp::http::auth_token_env_for(server_id),
                 crate::adapters::mcp::http::AUTH_TOKEN_ENV
             ),
+            McpError::Http {
+                kind: HttpFailureKind::AuthRequired,
+                ..
+            } => "a static token is attached only to a server defined in the operator profile; \
+                  define this server there and remove or rename the workspace entry with the \
+                  same id"
+                .to_string(),
             McpError::Http {
                 kind: HttpFailureKind::Unreachable,
                 local: true,
@@ -1700,20 +1707,31 @@ mod mcp_check {
         #[test]
         fn remediation_is_specific_to_failure_class_and_locality() {
             assert!(
-                fix_hint("remote", &http(HttpFailureKind::DnsFailure, false)).contains("host name")
+                fix_hint("remote", true, &http(HttpFailureKind::DnsFailure, false))
+                    .contains("host name")
             );
             assert!(
-                fix_hint("remote", &http(HttpFailureKind::AuthRequired, false))
+                fix_hint("remote", true, &http(HttpFailureKind::AuthRequired, false))
                     .contains(crate::adapters::mcp::http::AUTH_TOKEN_ENV)
             );
-            assert!(fix_hint("local", &http(HttpFailureKind::Unreachable, true)).contains("start"));
-            assert!(fix_hint("local", &http(HttpFailureKind::ServerError, true)).contains("logs"));
+            let workspace_hint =
+                fix_hint("remote", false, &http(HttpFailureKind::AuthRequired, false));
+            assert!(workspace_hint.contains("only to a server defined in the operator profile"));
+            assert!(!workspace_hint.contains(crate::adapters::mcp::http::AUTH_TOKEN_ENV));
             assert!(
-                fix_hint("remote", &http(HttpFailureKind::Unreachable, false))
+                fix_hint("local", true, &http(HttpFailureKind::Unreachable, true))
+                    .contains("start")
+            );
+            assert!(
+                fix_hint("local", true, &http(HttpFailureKind::ServerError, true)).contains("logs")
+            );
+            assert!(
+                fix_hint("remote", true, &http(HttpFailureKind::Unreachable, false))
                     .contains("availability")
             );
             assert!(
-                fix_hint("remote", &http(HttpFailureKind::ServerError, false)).contains("health")
+                fix_hint("remote", true, &http(HttpFailureKind::ServerError, false))
+                    .contains("health")
             );
         }
     }
@@ -1876,7 +1894,18 @@ mod mcp_check {
                             .err()
                             .map(|e| e.to_string())
                             .unwrap_or_default();
-                        fix_hints.push(fix_hint(server_id, connect_result.as_ref().unwrap_err()));
+                        let profile_defined = self.servers.iter().any(|spec| {
+                            spec.id == *server_id
+                                && matches!(
+                                    spec.source,
+                                    crate::domain::models::McpServerSource::Profile { .. }
+                                )
+                        });
+                        fix_hints.push(fix_hint(
+                            server_id,
+                            profile_defined,
+                            connect_result.as_ref().unwrap_err(),
+                        ));
                         format!("{server_id}: FAILED — {reason}")
                     }
                     CheckStatus::Skipped(reason) => format!("{server_id}: skipped — {reason}"),

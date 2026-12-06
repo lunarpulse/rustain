@@ -36,7 +36,14 @@ does not resurrect it, and `transport = "sse"` still lands in `Unsupported`.
 ### HTTP servers
 
 `url` supports `$VAR` / `${VAR}` expansion exactly like `command`, `args` and
-`env`. `command` is **optional** for an `http` entry.
+`env`, with the same refusal: a `url` that references a variable the
+application owns (a provider or channel credential, a configured `api_key_env`
+name, an A2A peer's `auth` name, or any
+`RUSTAIN_MCP_HTTP_AUTH_TOKEN*` name) is refused before that name is looked up,
+in the profile and in `.claude/mcp.json` alike. Other references in the same
+field may still be read and are discarded with it. That server is not connected
+and its status row says the reference was refused. `command` is **optional** for
+an `http` entry.
 
 A static bearer token can be supplied through the environment (no OAuth — the
 client sends the token verbatim and never negotiates):
@@ -47,6 +54,14 @@ client sends the token verbatim and never negotiates):
 - `RUSTAIN_MCP_HTTP_AUTH_TOKEN` — process-wide fallback.
 
 Supply the bare credential: rustain sends it as `Authorization: Bearer <token>`.
+
+⛔ A static token is attached **only to a server defined in the operator
+profile** (`[tools.config.mcp.<server>]`). A server from `.claude/mcp.json`, or
+one forwarded by an ACP client, never receives it, even when its id matches a
+profile server; define the server in the profile and remove or rename the
+workspace entry with the same id to use a static token. When two
+profile HTTP servers have ids that map to the same variable (`a-b` and `a_b`),
+both read that one token and a startup notice names them.
 
 A plaintext `http://` URL pointed at a **non-loopback** host warns once per
 server and then connects anyway (warn-and-allow): the traffic and any auth token
@@ -192,8 +207,11 @@ For servers that don't emit the notification, tool lists are cached at connectio
   `transport = "http"` with no `url` (or an unparseable one), or
   `transport = "stdio"` with no `command`. Only that entry is affected.
 - **"MCP HTTP transport failed (auth required)"** — the server answered `401`.
-  Set `RUSTAIN_MCP_HTTP_AUTH_TOKEN_<SERVER>` (see *HTTP servers* above). The
-  diagnostic does not repeat the server's raw challenge or the credential.
+  If the server is defined in the operator profile, set
+  `RUSTAIN_MCP_HTTP_AUTH_TOKEN_<SERVER>` (see *HTTP servers* above). A server
+  from `.claude/mcp.json` or an ACP client never receives a static token: define
+  it in the operator profile and remove or rename the workspace entry with the
+  same id. The diagnostic does not repeat the server's raw challenge or the credential.
 - **"MCP tasks require the stdio transport"** — the server returned a durable
   task over HTTP. Run that server over stdio to use durable tasks.
 - **"composite adapter but no MCP servers"** — The profile was auto-rewritten to `builtin-full`. Add `[tools.config.mcp.*]` tables or create `.claude/mcp.json`.

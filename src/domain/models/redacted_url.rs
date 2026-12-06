@@ -23,6 +23,14 @@ impl RedactedUrl {
         self.0.as_str()
     }
 
+    /// Whether the wrapped value is exactly `marker` — a placeholder a resolver
+    /// stored in place of a refused value. Answered here so the raw value never
+    /// leaves the type just to be compared.
+    #[must_use]
+    pub fn is_marker(&self, marker: &str) -> bool {
+        self.0 == marker
+    }
+
     /// Parse the wrapped value as a URL.
     ///
     /// ⚑ Story 9.9: construction is **infallible** (`new`/`From<String>`/

@@ -3,9 +3,7 @@
 //! Uses the existing `figment::providers::Json` (Story 8.1 7-layer chain)
 //! but this module is a standalone helper that can be called with any path.
 
-use crate::domain::models::{
-    McpServerSource, McpServerSpec, McpTransport, expand_env_vars, expand_stdio_env_vars,
-};
+use crate::domain::models::{McpServerSource, McpServerSpec, McpTransport, expand_field_env_vars};
 use std::collections::BTreeMap;
 
 /// Keep each entry as raw JSON until the per-entry loop. Deserializing the
@@ -81,29 +79,28 @@ pub fn parse_workspace_mcp_config(path: &std::path::Path) -> Result<Vec<McpServe
         };
         let transport = transport_from_name(server.transport.as_deref());
 
-        // Expand env vars in command, args, env values — and now `url` too, via
-        // the SAME helper with the same unset-variable semantics (the literal is
-        // preserved plus a warning; never an error).
-        // Stdio fields refuse an app-owned credential reference before any
-        // lookup (Q-6 AC1, `mcp_app_credentials=deny`); `url` is not a stdio field.
-        let mut stdio_field = |raw: &str| {
-            let expansion = expand_stdio_env_vars(raw);
+        // Expand env vars in command, args, env values and `url` through the
+        // one entry point, with the same unset-variable semantics (the literal
+        // is preserved plus a warning; never an error).
+        // Every field refuses an app-owned credential reference before any
+        // lookup (Q-6 AC1, `mcp_app_credentials=deny`).
+        let mut server_field = |raw: &str| {
+            let expansion = expand_field_env_vars(raw);
             warnings.extend(expansion.warnings);
             expansion.value
         };
-        let command = server.command.as_deref().map(&mut stdio_field);
-        let args: Vec<String> = server.args.iter().map(|a| stdio_field(a)).collect();
+        let command = server.command.as_deref().map(&mut server_field);
+        let args: Vec<String> = server.args.iter().map(|a| server_field(a)).collect();
         let env: BTreeMap<String, String> = server
             .env
             .iter()
-            .map(|(k, v)| (k.clone(), stdio_field(v)))
+            .map(|(k, v)| (k.clone(), server_field(v)))
             .collect();
 
-        let url = server.url.as_deref().map(|raw| {
-            let (expanded, ws) = expand_env_vars(raw);
-            warnings.extend(ws);
-            crate::domain::models::redacted_url::RedactedUrl::new(expanded)
-        });
+        let url = server
+            .url
+            .as_deref()
+            .map(|raw| crate::domain::models::redacted_url::RedactedUrl::new(server_field(raw)));
 
         let spec = McpServerSpec {
             id: name,

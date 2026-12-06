@@ -85,14 +85,18 @@ impl FailureClass {
     /// The operator-facing next step. Paired with the state's metric by
     /// `health_summary()`; the house idiom is a terse imperative phrase
     /// (`client.rs` already ships "check server logs", "use a supported
-    /// transport").
-    fn action(self) -> &'static str {
+    /// transport"). `profile_defined` is whether the server is defined in the
+    /// operator profile: only such a server can receive a static token.
+    fn action(self, profile_defined: bool) -> &'static str {
         match self {
             Self::Generic => "restart rustain or fix server config",
             Self::Config => "fix the mcp config entry for this server",
             Self::Unreachable => "start the server or check the url",
             Self::Dns => "fix the host name in the url",
-            Self::Auth => "set the auth token env var (see docs/mcp.md)",
+            Self::Auth if profile_defined => "set the auth token env var (see docs/mcp.md)",
+            Self::Auth => {
+                "a static token is attached only to a server defined in the operator profile; define it there and remove or rename the workspace entry with the same id (see docs/mcp.md)"
+            }
             Self::ServerError => "check server logs",
         }
     }
@@ -1126,7 +1130,11 @@ impl McpClientAdapter {
                 // error's own Display) and the ACTION is class-specific — three
                 // distinct HTTP classes must not collapse onto one sentence.
                 let class = FailureClass::from_u8(self.last_failure_class.load(Ordering::SeqCst));
-                HealthSummary::error(last_error.clone(), class.action())
+                let profile_defined = matches!(
+                    self.spec.source,
+                    crate::domain::models::McpServerSource::Profile { .. }
+                );
+                HealthSummary::error(last_error.clone(), class.action(profile_defined))
             }
             McpConnectionState::Unsupported { reason } => {
                 HealthSummary::error(reason.clone(), "use a supported transport")

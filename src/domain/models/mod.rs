@@ -342,8 +342,8 @@ pub use filtered_catalog::FilteredCatalog;
 pub use filtered_skill_catalog::FilteredSkillCatalog;
 pub use launch_spec::AgentLaunchSpec;
 pub use mcp_server_spec::{
-    McpServerSource, McpServerSpec, McpTransport, REFUSED_REFERENCE, StdioExpansion,
-    expand_env_vars, expand_stdio_env_vars,
+    FieldExpansion, McpServerSource, McpServerSpec, McpTransport, REFUSED_REFERENCE,
+    expand_field_env_vars,
 };
 pub use mcp_server_state::McpConnectionState;
 #[allow(unused_imports)]

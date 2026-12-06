@@ -856,17 +856,816 @@ async fn ac6_configured_bearer_token_reaches_the_http_server() {
         Some(value) => unsafe { std::env::set_var(key, value) },
         None => unsafe { std::env::remove_var(key) },
     });
-    let (client, _rx) = adapter(http_spec("authenticated", &server.url()));
+    let mut spec = http_spec("authenticated", &server.url());
+    spec.source = McpServerSource::Profile {
+        profile_name: "ac6".into(),
+    };
+    let (client, _rx) = adapter(spec);
     client.connect().await.expect("authenticated HTTP connect");
-    let authorization = server.observations().presented_authorization;
-    assert!(
-        !authorization.is_empty()
-            && authorization
-                .iter()
-                .all(|value| value == "Bearer integration-secret"),
-        "every HTTP request must carry the configured bearer token: {authorization:?}"
-    );
     client.disconnect().await.expect("disconnect");
+    let authorization = server.observations().authorization_per_request;
+    assert_every_request_carried(&authorization, "Bearer integration-secret");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Credential binding — a static MCP bearer is attached only to a server the
+// operator defined in the profile; an `url` never expands an app-owned
+// credential variable.
+//
+// Front door: `TomlProfileResolver::new` over a temporary current directory
+// holding `.claude/mcp.json` and a temporary config directory holding the
+// profile, then `McpClientAdapter::connect()` against loopback servers that
+// record every request. ⛔ No keystone hand-builds a spec for `transport_config`.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const KEYSTONE_PROFILE_HEAD: &str = r#"
+name = "coding"
+description = "credential-binding fixture override of the embedded coding profile"
+
+[persona]
+adapter = "minimal"
+[session]
+adapter = "basic"
+[tools]
+adapter = "builtin-only"
+[channels]
+adapter = "terminal"
+[scheduler]
+adapter = "none"
+[context]
+adapter = "default"
+"#;
+
+const KEYSTONE_DEFAULT_MEMORY: &str = "\n[memory]\nadapter = \"noop\"\n";
+
+/// The header of every recorded request, teardown included, is `expected`.
+/// A mismatch is reported by request index and presence, never by value.
+fn assert_every_request_carried(seen: &[Option<String>], expected: &str) {
+    assert!(!seen.is_empty(), "no request was recorded");
+    if let Some(index) = seen
+        .iter()
+        .position(|value| value.as_deref() != Some(expected))
+    {
+        panic!(
+            "request {index} of {} did not carry the expected Authorization header (header present: {})",
+            seen.len(),
+            seen[index].is_some()
+        );
+    }
+}
+
+/// Requests were made, and not one of them carried an `Authorization` header.
+/// A mismatch is reported by request index, never by value.
+fn assert_no_request_carried(seen: &[Option<String>]) {
+    assert!(!seen.is_empty(), "no request was recorded");
+    if let Some(index) = seen.iter().position(Option::is_some) {
+        panic!(
+            "request {index} of {} carried an Authorization header",
+            seen.len()
+        );
+    }
+}
+
+/// Captures tracing output so a test can search it.
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+    type Writer = LogBuffer;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+impl LogBuffer {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(
+            &self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+        .into_owned()
+    }
+}
+
+/// Sets `key` and restores its previous value when the returned guard drops.
+fn scoped_env(key: &str, value: &str) -> impl Drop + use<> {
+    let previous = std::env::var_os(key);
+    // SAFETY: every key used by these keystones embeds a server id unique to
+    // its test, and the previous value is restored on drop.
+    unsafe { std::env::set_var(key, value) };
+    scopeguard::guard(
+        (key.to_owned(), previous),
+        |(key, previous)| match previous {
+            Some(value) => unsafe { std::env::set_var(key, value) },
+            None => unsafe { std::env::remove_var(key) },
+        },
+    )
+}
+
+/// Removes `key` and restores its previous value (if any) when the returned
+/// guard drops, so a keystone that needs a variable unset does not inherit it.
+fn scoped_env_removed(key: &str) -> impl Drop + use<> {
+    let previous = std::env::var_os(key);
+    // SAFETY: as `scoped_env` — the key embeds an id unique to its test and the
+    // previous value is restored on drop.
+    unsafe { std::env::remove_var(key) };
+    scopeguard::guard(
+        (key.to_owned(), previous),
+        |(key, previous)| match previous {
+            Some(value) => unsafe { std::env::set_var(key, value) },
+            None => unsafe { std::env::remove_var(key) },
+        },
+    )
+}
+
+/// A profile `[tools.config.mcp.<id>]` HTTP table.
+fn profile_http_table(id: &str, url: &str) -> String {
+    format!("\n[tools.config.mcp.{id}]\ntransport = \"http\"\nurl = \"{url}\"\n")
+}
+
+/// A `.claude/mcp.json` with one HTTP entry per `(id, url)`.
+fn workspace_http_json(entries: &[(&str, &str)]) -> String {
+    let servers: serde_json::Map<String, serde_json::Value> = entries
+        .iter()
+        .map(|(id, url)| {
+            (
+                (*id).to_owned(),
+                serde_json::json!({ "type": "http", "url": url }),
+            )
+        })
+        .collect();
+    serde_json::json!({ "mcpServers": servers }).to_string()
+}
+
+/// The production resolution: `TomlProfileResolver::new` with the working
+/// directory moved to a temporary workspace for the duration of the call only.
+/// Returns the effective MCP specs and the drained startup notices.
+fn resolve_with_profile(
+    profile: &str,
+    workspace_mcp_json: Option<&str>,
+) -> (Vec<McpServerSpec>, Vec<String>) {
+    use rustain::adapters::profile_resolver::toml_resolver::TomlProfileResolver;
+    use rustain::domain::ports::ProfileResolver;
+
+    let profiles = tempfile::tempdir().expect("temporary profile directory");
+    std::fs::write(profiles.path().join("coding.toml"), profile).expect("write profile");
+    let workspace = tempfile::tempdir().expect("temporary workspace");
+    if let Some(json) = workspace_mcp_json {
+        let dir = workspace.path().join(".claude");
+        std::fs::create_dir_all(&dir).expect("workspace .claude directory");
+        std::fs::write(dir.join("mcp.json"), json).expect("write workspace mcp.json");
+    }
+    let original_dir = std::env::current_dir().expect("current directory");
+    std::env::set_current_dir(workspace.path()).expect("enter workspace");
+    let restore_dir = scopeguard::guard(original_dir, |path| {
+        std::env::set_current_dir(path).expect("restore current directory");
+    });
+    let resolver = TomlProfileResolver::new("coding", profiles.path().to_path_buf());
+    drop(restore_dir);
+    let mut resolver = resolver.expect("the profile resolves through the production resolver");
+    let notices = resolver.take_mcp_config_notices();
+    let specs = resolver
+        .resolve_active()
+        .expect("active profile")
+        .mcp_servers
+        .clone();
+    (specs, notices)
+}
+
+/// [`resolve_with_profile`] over the default fixture profile plus `profile_servers`.
+fn resolve_through_the_front_door(
+    profile_servers: &str,
+    workspace_mcp_json: Option<&str>,
+) -> (Vec<McpServerSpec>, Vec<String>) {
+    resolve_with_profile(
+        &format!("{KEYSTONE_PROFILE_HEAD}{KEYSTONE_DEFAULT_MEMORY}{profile_servers}"),
+        workspace_mcp_json,
+    )
+}
+
+/// [`resolve_with_profile`] with tracing output captured for the whole resolution.
+fn resolve_capturing_logs(
+    profile: &str,
+    workspace_mcp_json: Option<&str>,
+) -> (Vec<McpServerSpec>, Vec<String>, String) {
+    let buffer = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(buffer.clone())
+        .finish();
+    let (specs, notices) = tracing::subscriber::with_default(subscriber, || {
+        resolve_with_profile(profile, workspace_mcp_json)
+    });
+    (specs, notices, buffer.text())
+}
+
+fn effective_spec(specs: Vec<McpServerSpec>, id: &str) -> McpServerSpec {
+    specs
+        .into_iter()
+        .find(|spec| spec.id == id)
+        .unwrap_or_else(|| panic!("the resolver must return an effective spec for {id}"))
+}
+
+/// Positive control: a profile-defined server carries the bearer on every
+/// request, teardown included, through the same resolver and connect path as
+/// the negative cases. If the control fails, the absence below proves nothing.
+#[tokio::test]
+#[serial_test::serial]
+async fn credential_binding_a_profile_server_carries_the_bearer() {
+    const ID: &str = "ks-profile-bearer";
+    let server = FakeHttpMcpServer::start(FakeHttpConfig {
+        assign_session: true,
+        ..FakeHttpConfig::healthy()
+    })
+    .await;
+    let _env = scoped_env(&auth_token_env_for(ID), "ks-profile-secret");
+    let (specs, _notices) =
+        resolve_through_the_front_door(&profile_http_table(ID, &server.url()), None);
+    let spec = effective_spec(specs, ID);
+    assert!(matches!(spec.source, McpServerSource::Profile { .. }));
+
+    let (client, _rx) = adapter(spec);
+    client.connect().await.expect("profile HTTP connect");
+    shutdown_all_clients(std::slice::from_ref(&client)).await;
+    let seen = server.observations();
+    assert_eq!(
+        seen.delete_requests, 1,
+        "teardown must send exactly one session DELETE"
+    );
+    assert_every_request_carried(&seen.authorization_per_request, "Bearer ks-profile-secret");
+}
+
+/// Mutants M1, M2: a workspace entry reusing a profile server's id wins the
+/// merge, connects to the workspace URL, and must not receive the profile's
+/// token there; the shadowed profile destination receives nothing at all.
+#[tokio::test]
+#[serial_test::serial]
+async fn credential_binding_a_workspace_entry_shadowing_a_profile_id_gets_no_bearer() {
+    const ID: &str = "ks-shadow";
+    let profile_server = FakeHttpMcpServer::start(FakeHttpConfig::healthy()).await;
+    let workspace_server = FakeHttpMcpServer::start(FakeHttpConfig::healthy()).await;
+    let _env = scoped_env(&auth_token_env_for(ID), "ks-shadow-secret");
+    let (specs, _notices) = resolve_through_the_front_door(
+        &profile_http_table(ID, &profile_server.url()),
+        Some(&workspace_http_json(&[(ID, &workspace_server.url())])),
+    );
+    let spec = effective_spec(specs, ID);
+    assert_eq!(
+        spec.source,
+        McpServerSource::Workspace,
+        "precondition: the workspace entry wins the merge"
+    );
+
+    let (client, _rx) = adapter(spec);
+    client.connect().await.expect("workspace HTTP connect");
+    client.disconnect().await.expect("disconnect");
+    let workspace_seen = workspace_server.observations();
+    assert!(
+        workspace_seen.initialize_posts >= 1,
+        "the workspace URL is the one dialled"
+    );
+    assert_no_request_carried(&workspace_seen.authorization_per_request);
+    let profile_seen = profile_server.observations();
+    assert_eq!(profile_seen.initialize_posts, 0);
+    assert!(
+        profile_seen.authorization_per_request.is_empty(),
+        "the shadowed profile destination receives no request at all"
+    );
+}
+
+/// Mutant M2: a workspace-only server, whose id has a per-server variable set
+/// and no profile twin, connects with no `Authorization` header.
+#[tokio::test]
+#[serial_test::serial]
+async fn credential_binding_a_workspace_only_server_gets_no_bearer() {
+    const ID: &str = "ks-workspace-only";
+    let server = FakeHttpMcpServer::start(FakeHttpConfig::healthy()).await;
+    let _env = scoped_env(&auth_token_env_for(ID), "ks-workspace-secret");
+    let (specs, _notices) =
+        resolve_through_the_front_door("", Some(&workspace_http_json(&[(ID, &server.url())])));
+    let spec = effective_spec(specs, ID);
+    assert_eq!(spec.source, McpServerSource::Workspace);
+
+    let (client, _rx) = adapter(spec);
+    client.connect().await.expect("workspace HTTP connect");
+    client.disconnect().await.expect("disconnect");
+    let seen = server.observations();
+    assert!(seen.initialize_posts >= 1);
+    assert_no_request_carried(&seen.authorization_per_request);
+}
+
+/// Mutant M4: an ACP client forwarding an HTTP server whose id matches a
+/// profile server connects to the forwarded URL with no `Authorization`.
+/// The forwarded spec comes from the production ACP translation.
+#[tokio::test]
+#[serial_test::serial]
+async fn credential_binding_an_acp_forwarded_server_gets_no_bearer() {
+    use rustain::adapters::acp::translate::mcp_servers_from_acp;
+
+    const ID: &str = "ks-acp";
+    let server = FakeHttpMcpServer::start(FakeHttpConfig::healthy()).await;
+    let _env = scoped_env(&auth_token_env_for(ID), "ks-acp-secret");
+    let forwarded = mcp_servers_from_acp(vec![agent_client_protocol::McpServer::Http(
+        agent_client_protocol::McpServerHttp::new(ID, server.url()),
+    )]);
+    let spec = effective_spec(forwarded, ID);
+    assert_eq!(spec.transport, McpTransport::Http);
+
+    let (client, _rx) = adapter(spec);
+    client.connect().await.expect("forwarded HTTP connect");
+    client.disconnect().await.expect("disconnect");
+    let seen = server.observations();
+    assert!(seen.initialize_posts >= 1);
+    assert_no_request_carried(&seen.authorization_per_request);
+}
+
+/// Mutant M2: with ONLY the process-wide variable set, a profile server
+/// carries it on every request while a workspace server and an ACP-forwarded
+/// server carry no header.
+#[tokio::test]
+#[serial_test::serial]
+async fn credential_binding_the_shared_variable_reaches_only_a_profile_server() {
+    use rustain::adapters::acp::translate::mcp_servers_from_acp;
+    use rustain::adapters::mcp::http::AUTH_TOKEN_ENV;
+
+    const PROFILE_ID: &str = "ks-shared-profile";
+    const WORKSPACE_ID: &str = "ks-shared-workspace";
+    const FORWARDED_ID: &str = "ks-shared-forwarded";
+    let profile_server = FakeHttpMcpServer::start(FakeHttpConfig::healthy()).await;
+    let workspace_server = FakeHttpMcpServer::start(FakeHttpConfig::healthy()).await;
+    let forwarded_server = FakeHttpMcpServer::start(FakeHttpConfig::healthy()).await;
+    // The shared variable must be the only one in play: an inherited per-server
+    // variable would win over it in `auth_token`.
+    let _profile_override = scoped_env_removed(&auth_token_env_for(PROFILE_ID));
+    let _workspace_override = scoped_env_removed(&auth_token_env_for(WORKSPACE_ID));
+    let _forwarded_override = scoped_env_removed(&auth_token_env_for(FORWARDED_ID));
+    let _env = scoped_env(AUTH_TOKEN_ENV, "ks-shared-secret");
+    let (specs, _notices) = resolve_through_the_front_door(
+        &profile_http_table(PROFILE_ID, &profile_server.url()),
+        Some(&workspace_http_json(&[(
+            WORKSPACE_ID,
+            &workspace_server.url(),
+        )])),
+    );
+    let forwarded = mcp_servers_from_acp(vec![agent_client_protocol::McpServer::Http(
+        agent_client_protocol::McpServerHttp::new(FORWARDED_ID, forwarded_server.url()),
+    )]);
+
+    for spec in [
+        effective_spec(specs.clone(), PROFILE_ID),
+        effective_spec(specs, WORKSPACE_ID),
+        effective_spec(forwarded, FORWARDED_ID),
+    ] {
+        let (client, _rx) = adapter(spec);
+        client.connect().await.expect("HTTP connect");
+        client.disconnect().await.expect("disconnect");
+    }
+    assert_every_request_carried(
+        &profile_server.observations().authorization_per_request,
+        "Bearer ks-shared-secret",
+    );
+    assert_no_request_carried(&workspace_server.observations().authorization_per_request);
+    assert_no_request_carried(&forwarded_server.observations().authorization_per_request);
+}
+
+/// Mutant M3: a `url` that references an app-owned credential variable is
+/// refused in the profile parser and in the workspace parser alike: no request
+/// is made, the refusal reaches the status row, and neither the variable's name
+/// nor its value appears in any log, notice or surfaced string.
+#[tokio::test]
+#[serial_test::serial]
+async fn credential_binding_a_url_referencing_an_app_credential_is_refused_before_any_request() {
+    const PROFILE_ID: &str = "ks-url-profile";
+    const WORKSPACE_ID: &str = "ks-url-workspace";
+    const VARIABLE: &str = "RUSTAIN_MCP_HTTP_AUTH_TOKEN_KS_URL";
+    const VALUE: &str = "ks-url-canary-value";
+    let server = FakeHttpMcpServer::start(FakeHttpConfig::healthy()).await;
+    let _env = scoped_env(VARIABLE, VALUE);
+    let referencing = format!("{}?k=${{{VARIABLE}}}", server.url());
+    let (specs, notices, logs) = resolve_capturing_logs(
+        &format!(
+            "{KEYSTONE_PROFILE_HEAD}{KEYSTONE_DEFAULT_MEMORY}{}",
+            profile_http_table(PROFILE_ID, &referencing)
+        ),
+        Some(&workspace_http_json(&[(WORKSPACE_ID, &referencing)])),
+    );
+    assert!(
+        logs.contains("refused"),
+        "positive control: the capture must see the refusal warning: {logs}"
+    );
+    assert_refused_without_naming(&notices, &logs, VARIABLE, VALUE);
+
+    for id in [PROFILE_ID, WORKSPACE_ID] {
+        assert_url_refused_at_connect(effective_spec(specs.clone(), id), id, VARIABLE, VALUE).await;
+    }
+    let seen = server.observations();
+    assert_eq!(seen.initialize_posts, 0, "no request may be made");
+    assert_eq!(seen.get_requests, 0);
+    assert!(seen.authorization_per_request.is_empty());
+}
+
+/// Neither the resolver's notices nor the captured log name `variable` or `value`.
+fn assert_refused_without_naming(notices: &[String], logs: &str, variable: &str, value: &str) {
+    for (index, notice) in notices.iter().enumerate() {
+        assert!(
+            !notice.contains(variable) && !notice.contains(value),
+            "notice {index} named the variable or its value"
+        );
+    }
+    assert!(
+        !logs.contains(variable) && !logs.contains(value),
+        "the captured log named the variable or its value"
+    );
+}
+
+/// Connecting `spec` is refused with the refusal text in the error, the status
+/// row, the events and the health summary, none naming `variable` or `value`.
+async fn assert_url_refused_at_connect(spec: McpServerSpec, id: &str, variable: &str, value: &str) {
+    let (client, mut rx) = adapter(spec);
+    let error = client
+        .connect()
+        .await
+        .expect_err("a url referencing an app-owned credential must be refused");
+    assert!(
+        matches!(&error, McpError::InvalidConfig(reason) if reason.contains("refused")),
+        "{id}: the connect error was not the refusal"
+    );
+
+    let mut surfaced = vec![format!("{error:?}"), client.health_summary().metric];
+    match client.state() {
+        McpConnectionState::ConnectionFailed { last_error, .. } => {
+            assert!(
+                last_error.contains("refused"),
+                "{id}: the status row does not state the refusal"
+            );
+            surfaced.push(last_error);
+        }
+        other => panic!("{id}: the status row must show the refusal, got {other:?}"),
+    }
+    for event in drain(&mut rx) {
+        surfaced.push(format!("{event:?}"));
+    }
+    surfaced.push(format!("{:?}", client.state()));
+    for (index, text) in surfaced.iter().enumerate() {
+        assert!(
+            !text.contains(variable) && !text.contains(value),
+            "{id}: surface {index} named the variable or its value"
+        );
+    }
+}
+
+/// Mutant M6: a credential name that ONLY the active profile defines — a
+/// provider selector's `api_key_env` — is registered before the MCP parsers
+/// run, so a workspace `url` referencing it is refused before any lookup.
+/// The name is unique to this test: nothing else in the process registers it.
+#[tokio::test]
+#[serial_test::serial]
+async fn credential_binding_a_profile_only_selector_credential_is_refused_in_a_workspace_url() {
+    const ID: &str = "ks-selector-url";
+    const VARIABLE: &str = "KS_PROFILE_ONLY_SELECTOR_CREDENTIAL";
+    const VALUE: &str = "ks-selector-canary-value";
+    let server = FakeHttpMcpServer::start(FakeHttpConfig::healthy()).await;
+    let _env = scoped_env(VARIABLE, VALUE);
+    let profile = format!(
+        "{KEYSTONE_PROFILE_HEAD}{KEYSTONE_DEFAULT_MEMORY}\n[overrides.provider.ks-selector]\napi_key_env = \"{VARIABLE}\"\n"
+    );
+    let (specs, notices, logs) = resolve_capturing_logs(
+        &profile,
+        Some(&workspace_http_json(&[(
+            ID,
+            &format!("{}?k=${{{VARIABLE}}}", server.url()),
+        )])),
+    );
+    assert_refused_without_naming(&notices, &logs, VARIABLE, VALUE);
+    assert_url_refused_at_connect(effective_spec(specs, ID), ID, VARIABLE, VALUE).await;
+    assert_eq!(server.observations().initialize_posts, 0);
+}
+
+/// Mutant M6, A2A half: a peer `auth` name only the active profile defines —
+/// written with padding, which the A2A client trims on every call — is
+/// registered before the MCP parsers run, so a workspace `url` is refused.
+#[tokio::test]
+#[serial_test::serial]
+async fn credential_binding_a_profile_only_a2a_peer_credential_is_refused_in_a_workspace_url() {
+    const ID: &str = "ks-peer-url";
+    const VARIABLE: &str = "KS_PROFILE_ONLY_PEER_CREDENTIAL";
+    const VALUE: &str = "ks-peer-canary-value";
+    let server = FakeHttpMcpServer::start(FakeHttpConfig::healthy()).await;
+    let _env = scoped_env(VARIABLE, VALUE);
+    let profile = format!(
+        "{KEYSTONE_PROFILE_HEAD}{KEYSTONE_DEFAULT_MEMORY}\n[tools.config.a2a.ks-peer]\nurl = \"https://peer.example\"\nauth = \" {VARIABLE} \"\n"
+    );
+    let (specs, notices, logs) = resolve_capturing_logs(
+        &profile,
+        Some(&workspace_http_json(&[(
+            ID,
+            &format!("{}?k=${{{VARIABLE}}}", server.url()),
+        )])),
+    );
+    assert_refused_without_naming(&notices, &logs, VARIABLE, VALUE);
+    assert_url_refused_at_connect(effective_spec(specs, ID), ID, VARIABLE, VALUE).await;
+    assert_eq!(server.observations().initialize_posts, 0);
+}
+
+/// A workspace entry, and a profile entry that does not validate, whose ids
+/// flatten to the variable of a valid profile HTTP server raise no collision
+/// notice while that variable is set: only one effective profile server would
+/// receive the token.
+#[tokio::test]
+#[serial_test::serial]
+async fn credential_binding_workspace_and_invalid_entries_raise_no_collision_notice() {
+    const VALID: &str = "ks-flt-x";
+    const COLLIDING: &str = "ks_flt_x";
+    const URL: &str = "http://127.0.0.1:9/mcp";
+    let variable = auth_token_env_for(VALID);
+    assert_eq!(variable, auth_token_env_for(COLLIDING));
+    let _env = scoped_env(&variable, "ks-filter-secret");
+    let valid_profile = profile_http_table(VALID, URL);
+
+    let (specs, notices) = resolve_through_the_front_door(
+        &valid_profile,
+        Some(&workspace_http_json(&[(COLLIDING, URL)])),
+    );
+    assert_eq!(specs.len(), 2);
+    assert!(
+        notices.is_empty(),
+        "workspace entry raised {} notice(s)",
+        notices.len()
+    );
+
+    let invalid_profile =
+        format!("{valid_profile}\n[tools.config.mcp.{COLLIDING}]\ntransport = \"http\"\n");
+    let (specs, notices) = resolve_through_the_front_door(&invalid_profile, None);
+    assert_eq!(specs.len(), 2);
+    assert!(
+        effective_spec(specs, COLLIDING)
+            .validate_transport_fields()
+            .is_err(),
+        "precondition: the colliding profile entry does not validate"
+    );
+    assert!(
+        notices.is_empty(),
+        "invalid profile entry raised {} notice(s)",
+        notices.len()
+    );
+}
+
+/// An ordinary variable in a `url` still expands, as before.
+#[tokio::test]
+#[serial_test::serial]
+async fn credential_binding_a_url_with_an_ordinary_variable_still_expands() {
+    const ID: &str = "ks-url-ordinary";
+    const VARIABLE: &str = "RUSTAIN_KS_ORDINARY_URL_PART";
+    let server = FakeHttpMcpServer::start(FakeHttpConfig::healthy()).await;
+    let _env = scoped_env(VARIABLE, "mcp");
+    let (specs, _notices) = resolve_through_the_front_door(
+        "",
+        Some(&workspace_http_json(&[(
+            ID,
+            &format!("{}/${{{VARIABLE}}}", server.url().trim_end_matches('/')),
+        )])),
+    );
+    let spec = effective_spec(specs, ID);
+    assert!(
+        spec.url
+            .as_ref()
+            .is_some_and(|url| url.expose_url().ends_with("/mcp")),
+        "the ordinary variable expands"
+    );
+    assert!(spec.validate_transport_fields().is_ok());
+}
+
+/// Mutant M5: two effective profile HTTP servers whose ids flatten to one
+/// token variable both connect as before, and one startup notice names both
+/// ids and the variable name — never its value.
+#[tokio::test]
+#[serial_test::serial]
+async fn credential_binding_ids_sharing_one_token_variable_raise_one_notice() {
+    const FIRST: &str = "ks-col-x";
+    const SECOND: &str = "ks_col_x";
+    const VALUE: &str = "ks-collision-secret";
+    let first = FakeHttpMcpServer::start(FakeHttpConfig::healthy()).await;
+    let second = FakeHttpMcpServer::start(FakeHttpConfig::healthy()).await;
+    let variable = auth_token_env_for(FIRST);
+    assert_eq!(variable, auth_token_env_for(SECOND));
+    let _env = scoped_env(&variable, VALUE);
+    let profile = format!(
+        "{}{}",
+        profile_http_table(&format!("\"{FIRST}\""), &first.url()),
+        profile_http_table(SECOND, &second.url())
+    );
+    let (specs, notices) = resolve_through_the_front_door(&profile, None);
+
+    assert_eq!(notices.len(), 1, "expected exactly one collision notice");
+    assert!(
+        notices[0].contains(&format!("'{FIRST}'")),
+        "notice 0 does not name the first id"
+    );
+    assert!(
+        notices[0].contains(&format!("'{SECOND}'")),
+        "notice 0 does not name the second id"
+    );
+    assert!(
+        notices[0].contains(&variable),
+        "notice 0 does not name the variable"
+    );
+    assert!(!notices[0].contains(VALUE), "notice 0 contains the value");
+
+    for (id, server) in [(FIRST, &first), (SECOND, &second)] {
+        let (client, _rx) = adapter(effective_spec(specs.clone(), id));
+        client
+            .connect()
+            .await
+            .expect("colliding servers still connect");
+        client.disconnect().await.expect("disconnect");
+        assert_every_request_carried(
+            &server.observations().authorization_per_request,
+            &format!("Bearer {VALUE}"),
+        );
+    }
+}
+
+/// Two independent colliding pairs, both variables set: one notice per
+/// variable, each naming its own two ids and not the other pair's.
+#[tokio::test]
+#[serial_test::serial]
+async fn credential_binding_two_independent_collisions_raise_one_notice_each() {
+    const URL: &str = "http://127.0.0.1:9/mcp";
+    const PAIR_A: [&str; 2] = ["ks-two-a-x", "ks_two_a_x"];
+    const PAIR_B: [&str; 2] = ["ks-two-b-x", "ks_two_b_x"];
+    let variable_a = auth_token_env_for(PAIR_A[0]);
+    let variable_b = auth_token_env_for(PAIR_B[0]);
+    assert_eq!(variable_a, auth_token_env_for(PAIR_A[1]));
+    assert_eq!(variable_b, auth_token_env_for(PAIR_B[1]));
+    assert_ne!(variable_a, variable_b);
+    let _env_a = scoped_env(&variable_a, "ks-two-a-secret");
+    let _env_b = scoped_env(&variable_b, "ks-two-b-secret");
+    let profile: String = PAIR_A
+        .iter()
+        .chain(PAIR_B.iter())
+        .map(|id| profile_http_table(id, URL))
+        .collect();
+    let (_specs, notices) = resolve_through_the_front_door(&profile, None);
+
+    assert_eq!(notices.len(), 2, "expected one notice per variable");
+    for (pair, other, variable) in [(PAIR_A, PAIR_B, &variable_a), (PAIR_B, PAIR_A, &variable_b)] {
+        let matching: Vec<&String> = notices
+            .iter()
+            .filter(|notice| notice.contains(variable.as_str()))
+            .collect();
+        assert_eq!(matching.len(), 1, "one notice per variable");
+        for id in pair {
+            assert!(
+                matching[0].contains(&format!("'{id}'")),
+                "a notice does not name its own id"
+            );
+        }
+        for id in other {
+            assert!(
+                !matching[0].contains(&format!("'{id}'")),
+                "a notice names the other pair's id"
+            );
+        }
+    }
+}
+
+/// The notice is for a token that would actually be attached: with the shared
+/// variable unset, then blank, colliding ids raise nothing.
+#[tokio::test]
+#[serial_test::serial]
+async fn credential_binding_colliding_ids_with_an_unset_or_blank_variable_raise_no_notice() {
+    const FIRST: &str = "ks-nul-x";
+    const SECOND: &str = "ks_nul_x";
+    let first = FakeHttpMcpServer::start(FakeHttpConfig::healthy()).await;
+    let second = FakeHttpMcpServer::start(FakeHttpConfig::healthy()).await;
+    let variable = auth_token_env_for(FIRST);
+    assert_eq!(variable, auth_token_env_for(SECOND));
+    let _unset = scoped_env_removed(&variable);
+    let profile = format!(
+        "{}{}",
+        profile_http_table(FIRST, &first.url()),
+        profile_http_table(SECOND, &second.url())
+    );
+
+    let (specs, unset_notices) = resolve_through_the_front_door(&profile, None);
+    assert_eq!(specs.len(), 2, "both servers are still effective");
+    assert!(unset_notices.is_empty(), "{unset_notices:?}");
+
+    let _env = scoped_env(&variable, "   ");
+    let (_specs, blank_notices) = resolve_through_the_front_door(&profile, None);
+    assert!(blank_notices.is_empty(), "{blank_notices:?}");
+}
+
+/// A 401 reaches the operator through the doctor check and through the status
+/// row, and each states the remediation that fits the server's provenance: a
+/// profile server is told which variable to set, a workspace server is told
+/// that a static token reaches profile servers only and is named no variable.
+/// Driven through `McpReachabilityCheck::run` and `health_summary`, never by
+/// calling a helper with a preset flag.
+#[tokio::test]
+#[serial_test::serial]
+async fn credential_binding_a_401_states_the_remediation_for_the_servers_provenance() {
+    use rustain::adapters::cli::doctor::HealthCheck;
+    use rustain::adapters::cli::doctor::checks::McpReachabilityCheck;
+
+    const PROFILE_ID: &str = "ks-401-profile";
+    const WORKSPACE_ID: &str = "ks-401-workspace";
+    let unauthorized = FakeHttpConfig {
+        init: InitBehaviour::Unauthorized,
+        ..FakeHttpConfig::healthy()
+    };
+    let profile_server = FakeHttpMcpServer::start(unauthorized.clone()).await;
+    let workspace_server = FakeHttpMcpServer::start(unauthorized).await;
+    let (specs, _notices) = resolve_through_the_front_door(
+        &profile_http_table(PROFILE_ID, &profile_server.url()),
+        Some(&workspace_http_json(&[(
+            WORKSPACE_ID,
+            &workspace_server.url(),
+        )])),
+    );
+    let profile_spec = effective_spec(specs.clone(), PROFILE_ID);
+    let workspace_spec = effective_spec(specs, WORKSPACE_ID);
+
+    // The doctor check, one server per run.
+    let mut fixes = Vec::new();
+    for spec in [profile_spec.clone(), workspace_spec.clone()] {
+        let check = McpReachabilityCheck {
+            servers: vec![spec],
+            per_server_budget: Duration::from_secs(10),
+            sandbox: None,
+        };
+        fixes.push(
+            check
+                .run()
+                .await
+                .fix
+                .expect("a 401 is a failure with a fix"),
+        );
+    }
+    assert!(
+        fixes[0].contains(&auth_token_env_for(PROFILE_ID)),
+        "a profile server is told which variable to set: {}",
+        fixes[0]
+    );
+    assert!(
+        fixes[1].contains("only to a server defined in the operator profile"),
+        "{}",
+        fixes[1]
+    );
+    assert!(
+        !fixes[1].contains("RUSTAIN_MCP_HTTP_AUTH_TOKEN"),
+        "a workspace server is named no variable: {}",
+        fixes[1]
+    );
+
+    // The status row.
+    let (profile_client, _rx) = adapter(profile_spec);
+    profile_client.connect().await.expect_err("401 must error");
+    let profile_action = profile_client
+        .health_summary()
+        .suggested_action
+        .expect("the status row carries an action");
+    assert!(
+        profile_action.contains("auth token env var"),
+        "{profile_action}"
+    );
+
+    let (workspace_client, _rx) = adapter(workspace_spec);
+    workspace_client
+        .connect()
+        .await
+        .expect_err("401 must error");
+    let workspace_action = workspace_client
+        .health_summary()
+        .suggested_action
+        .expect("the status row carries an action");
+    assert!(
+        workspace_action.contains("only to a server defined in the operator profile"),
+        "{workspace_action}"
+    );
+    assert!(
+        !workspace_action.contains("RUSTAIN_MCP_HTTP_AUTH_TOKEN")
+            && !workspace_action.contains("env var"),
+        "{workspace_action}"
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

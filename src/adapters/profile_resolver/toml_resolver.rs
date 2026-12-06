@@ -122,6 +122,51 @@ impl LoaderProfileSource for FileSystemProfileSource {
     }
 }
 
+/// Registers the credential variable names the active profile itself carries:
+/// every provider selector's `api_key_env` (`[overrides.provider.<id>]`) and
+/// every effective A2A peer's `auth` name.
+fn register_profile_credential_names(resolved: &ResolvedProfile) {
+    let mut names: Vec<String> = Vec::new();
+
+    let selectors = resolved
+        .overrides
+        .as_ref()
+        .and_then(|overrides| overrides.as_dict())
+        .and_then(|dict| dict.get("provider"))
+        .and_then(|providers| providers.as_dict());
+    for selector in selectors
+        .into_iter()
+        .flat_map(|providers| providers.values())
+    {
+        if let Some(name) = selector
+            .as_dict()
+            .and_then(|dict| dict.get("api_key_env"))
+            .and_then(|value| value.as_str())
+        {
+            names.push(name.to_owned());
+        }
+    }
+
+    // Every profile-defined A2A peer's `auth` names a variable the A2A client
+    // reads on each call; the client trims the name, and registration trims it
+    // too. Workspace-roster peers are not operator-defined: a workspace file
+    // must not be able to widen the protected set.
+    names.extend(
+        resolved
+            .a2a_peers
+            .iter()
+            .filter(|peer| {
+                matches!(
+                    peer.source,
+                    crate::domain::models::a2a_peer_spec::A2aPeerSource::Profile { .. }
+                )
+            })
+            .filter_map(|peer| peer.auth.clone()),
+    );
+
+    crate::domain::services::app_credentials::register_configured_credential_names(names);
+}
+
 impl TomlProfileResolver {
     pub fn new(active_name: &str, config_dir: PathBuf) -> Result<Self, ProfileError> {
         Self::build(active_name, config_dir, false)
@@ -180,6 +225,12 @@ impl TomlProfileResolver {
         crate::adapters::a2a::config::resolve_ca_cert_paths(&roster_root, &mut a2a_peers);
         resolved.a2a_peers = a2a_peers;
 
+        // The app-owned name set must be complete before either MCP parser
+        // expands a field: startup loads configuration twice and only the second
+        // load registers the active profile's names, after this resolver ran.
+        // Placed after the A2A merge so every effective peer's `auth` is known.
+        register_profile_credential_names(&resolved);
+
         // Story 9.1: Parse MCP server configs from workspace + profile
         #[allow(unused_mut)]
         let mut mcp_config_notices: Vec<String> = Vec::new();
@@ -218,6 +269,9 @@ impl TomlProfileResolver {
                 crate::adapters::mcp::merge_mcp_specs(workspace_specs, profile_specs);
 
             crate::adapters::mcp::emit_transport_warnings(&resolved.mcp_servers);
+            mcp_config_notices.extend(crate::adapters::mcp::static_token_collision_notices(
+                &resolved.mcp_servers,
+            ));
 
             resolved.include_builtin_tools = resolved
                 .selection

@@ -53,8 +53,6 @@ pub enum McpServerSource {
     Profile { profile_name: String },
 }
 
-/// Expand `$VAR` and `${VAR}` in a string using the current process environment.
-/// Unknown variables are left as literal tokens and a warning flag is returned.
 impl McpServerSpec {
     pub fn validate_id(&self) -> Result<(), String> {
         if self.id.trim().is_empty() {
@@ -71,11 +69,20 @@ impl McpServerSpec {
 
     /// Whether resolution refused a stdio field (Q-6 AC1): the spec then carries
     /// [`REFUSED_REFERENCE`] in place of the value, never the reference itself.
+    /// Covers `command`, `args` and `env` only; a refused `url` is
+    /// [`Self::url_is_refused`].
     #[must_use]
     pub fn references_refused_app_credential(&self) -> bool {
         self.command.as_deref() == Some(REFUSED_REFERENCE)
             || self.args.iter().any(|arg| arg == REFUSED_REFERENCE)
             || self.env.values().any(|value| value == REFUSED_REFERENCE)
+    }
+
+    /// Whether resolution refused the HTTP `url` (Q-6 AC1).
+    fn url_is_refused(&self) -> bool {
+        self.url
+            .as_ref()
+            .is_some_and(|url| url.is_marker(REFUSED_REFERENCE))
     }
 
     /// Story 9.9 (AC2) — transport ↔ field consistency. The **first** such
@@ -117,6 +124,14 @@ impl McpServerSpec {
                         self.id
                     ));
                 };
+                if self.url_is_refused() {
+                    return Err(format!(
+                        "MCP server '{}': the `url` references an app-owned credential; the \
+                         reference was refused before any lookup and the server is not connected. \
+                         Use a dedicated server-scoped variable instead",
+                        self.id
+                    ));
+                }
                 // `parse_url` keeps the raw value inside the newtype — a
                 // credential-bearing URL must still parse, and no string below
                 // ever interpolates anything but the redacting `Display` form.
@@ -141,41 +156,38 @@ impl McpServerSpec {
     }
 }
 
-pub fn expand_env_vars(input: &str) -> (String, Vec<String>) {
-    let (output, warnings, _) = expand_impl(input, false);
-    (output, warnings)
-}
-
-/// What a stdio `command`, `args` or `env` value became after resolution.
+/// What a server field (stdio `command`, `args`, `env`, or HTTP `url`) became
+/// after resolution.
 ///
 /// A value that references an app-owned credential variable (Story Q-6 AC1,
 /// owner decision `mcp_app_credentials=deny`) is **refused before any lookup**:
 /// `value` is then [`REFUSED_REFERENCE`] — the whole field, so neither the
 /// protected name nor surrounding text survives in the spec — and `refused` is
 /// set.
-pub struct StdioExpansion {
+pub struct FieldExpansion {
     pub value: String,
     pub warnings: Vec<String>,
     pub refused: bool,
 }
 
-/// Placeholder stored instead of a refused stdio value. It names nothing, and
+/// Placeholder stored instead of a refused field value. It names nothing, and
 /// `McpServerSpec::validate_transport_fields` refuses a spec that carries it.
 pub const REFUSED_REFERENCE: &str = "[refused: app-owned credential reference]";
 
-/// Expand a stdio field with the app-credential denial applied. Every other
-/// reference expands exactly as [`expand_env_vars`] does. HTTP `url` expansion
-/// keeps using [`expand_env_vars`]: the denial is a stdio-field rule.
-pub fn expand_stdio_env_vars(input: &str) -> StdioExpansion {
-    let (value, warnings, refused) = expand_impl(input, true);
-    StdioExpansion {
+/// Expand `$VAR` and `${VAR}` in a server field using the current process
+/// environment, with the app-credential denial applied. The one expansion
+/// entry point for stdio fields and HTTP `url`. Unknown variables are left as
+/// literal tokens and a warning is returned.
+pub fn expand_field_env_vars(input: &str) -> FieldExpansion {
+    let (value, warnings, refused) = expand_impl(input);
+    FieldExpansion {
         value,
         warnings,
         refused,
     }
 }
 
-fn expand_impl(input: &str, deny_app_credentials: bool) -> (String, Vec<String>, bool) {
+fn expand_impl(input: &str) -> (String, Vec<String>, bool) {
     let mut output = String::with_capacity(input.len());
     let mut warnings = Vec::new();
     let mut refused = false;
@@ -208,9 +220,10 @@ fn expand_impl(input: &str, deny_app_credentials: bool) -> (String, Vec<String>,
             output.push('$');
             continue;
         }
-        if deny_app_credentials
-            && crate::domain::services::app_credentials::is_app_credential_name(&var_name)
-        {
+        // Compared by trimmed name: registration trims configured names, while a
+        // reader may use a configured name verbatim, so padding inside the braces
+        // must not hide a protected name.
+        if crate::domain::services::app_credentials::is_app_credential_name(var_name.trim()) {
             // Refused by name, before any lookup: no `std::env::var` call, no
             // warning that would name the variable.
             refused = true;
@@ -242,38 +255,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_expand_env_vars_dollar_brace() {
+    fn test_expand_field_dollar_brace() {
         unsafe { std::env::set_var("TEST_FOO", "hello") };
-        let (s, w) = expand_env_vars("${TEST_FOO}");
-        assert_eq!(s, "hello");
-        assert!(w.is_empty());
+        let expansion = expand_field_env_vars("${TEST_FOO}");
+        assert_eq!(expansion.value, "hello");
+        assert!(expansion.warnings.is_empty());
     }
 
     #[test]
-    fn test_expand_env_vars_dollar_plain() {
+    fn test_expand_field_dollar_plain() {
         unsafe { std::env::set_var("TEST_BAR", "world") };
-        let (s, w) = expand_env_vars("$TEST_BAR");
-        assert_eq!(s, "world");
-        assert!(w.is_empty());
+        let expansion = expand_field_env_vars("$TEST_BAR");
+        assert_eq!(expansion.value, "world");
+        assert!(expansion.warnings.is_empty());
     }
 
     #[test]
-    fn test_expand_env_vars_unknown_preserved() {
-        let (s, w) = expand_env_vars("$UNKNOWN_VAR");
-        assert_eq!(s, "$UNKNOWN_VAR");
-        assert_eq!(w.len(), 1);
+    fn test_expand_field_unknown_preserved() {
+        let expansion = expand_field_env_vars("$UNKNOWN_VAR");
+        assert_eq!(expansion.value, "$UNKNOWN_VAR");
+        assert_eq!(expansion.warnings.len(), 1);
     }
 
     #[test]
-    fn test_expand_env_vars_mixed() {
+    fn test_expand_field_mixed() {
         unsafe { std::env::set_var("TEST_MIX", "val") };
-        let (s, w) = expand_env_vars("pre-${TEST_MIX}-post");
-        assert_eq!(s, "pre-val-post");
-        assert!(w.is_empty());
+        let expansion = expand_field_env_vars("pre-${TEST_MIX}-post");
+        assert_eq!(expansion.value, "pre-val-post");
+        assert!(expansion.warnings.is_empty());
     }
 
     #[test]
-    fn stdio_expansion_refuses_an_app_credential_reference_before_any_lookup() {
+    fn field_expansion_refuses_an_app_credential_reference_before_any_lookup() {
         // A registered custom name whose value IS set: a lookup would substitute it.
         let name = "Q6_SPEC_CUSTOM_PROVIDER_KEY";
         crate::domain::services::app_credentials::register_configured_credential_names([name]);
@@ -283,7 +296,7 @@ mod tests {
             format!("--k=${{{name}}}"),
             "pre-${OPENAI_API_KEY}-post".to_string(),
         ] {
-            let expansion = expand_stdio_env_vars(&input);
+            let expansion = expand_field_env_vars(&input);
             assert!(expansion.refused, "{input}");
             assert_eq!(expansion.value, REFUSED_REFERENCE);
             assert!(
@@ -291,18 +304,33 @@ mod tests {
                 "no warning names the variable"
             );
         }
-        // The shared helper (`url`, HTTP) is untouched: it still expands.
-        assert_eq!(expand_env_vars(&format!("${name}")).0, "q6-canary");
+        // A url is refused by the same entry point, and the spec gate says so.
+        let url = expand_field_env_vars(&format!("https://h.example/mcp?k=${name}"));
+        assert!(url.refused);
+        assert_eq!(url.value, REFUSED_REFERENCE);
         unsafe { std::env::remove_var(name) };
     }
 
     #[test]
-    fn stdio_expansion_keeps_ordinary_references_and_empty_braces() {
+    fn field_expansion_refuses_a_padded_reference_to_an_app_credential() {
+        for input in [
+            "${ OPENAI_API_KEY }",
+            "x-${OPENAI_API_KEY }-y",
+            "${\tOPENAI_API_KEY}",
+        ] {
+            let expansion = expand_field_env_vars(input);
+            assert!(expansion.refused, "{input:?}");
+            assert_eq!(expansion.value, REFUSED_REFERENCE);
+        }
+    }
+
+    #[test]
+    fn field_expansion_keeps_ordinary_references_and_empty_braces() {
         unsafe { std::env::set_var("Q6_SPEC_ORDINARY", "fine") };
-        let expansion = expand_stdio_env_vars("a-${Q6_SPEC_ORDINARY}-$Q6_SPEC_ORDINARY");
+        let expansion = expand_field_env_vars("a-${Q6_SPEC_ORDINARY}-$Q6_SPEC_ORDINARY");
         assert!(!expansion.refused);
         assert_eq!(expansion.value, "a-fine-fine");
-        assert_eq!(expand_stdio_env_vars("cost $5 ${}").value, "cost $5 ${}");
+        assert_eq!(expand_field_env_vars("cost $5 ${}").value, "cost $5 ${}");
         unsafe { std::env::remove_var("Q6_SPEC_ORDINARY") };
     }
 
@@ -321,12 +349,19 @@ mod tests {
         let reason = spec.validate_transport_fields().unwrap_err();
         assert!(reason.contains("refused") && reason.contains("'refused'"));
         assert!(!reason.contains("KEY") && !reason.contains("TOKEN"));
-        // An HTTP declaration is not a stdio field.
+        // An HTTP declaration with an ordinary url is not a stdio field.
         spec.transport = McpTransport::Http;
         spec.url = Some(crate::domain::models::redacted_url::RedactedUrl::new(
             "https://example.com/mcp".into(),
         ));
         assert!(spec.validate_transport_fields().is_ok());
+        // A refused url is refused without naming anything.
+        spec.url = Some(crate::domain::models::redacted_url::RedactedUrl::new(
+            REFUSED_REFERENCE.into(),
+        ));
+        let reason = spec.validate_transport_fields().unwrap_err();
+        assert!(reason.contains("refused") && reason.contains("'refused'"));
+        assert!(!reason.contains("KEY") && !reason.contains("TOKEN"));
     }
 
     #[test]

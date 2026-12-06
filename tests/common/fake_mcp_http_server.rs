@@ -129,8 +129,10 @@ pub struct Observations {
     /// deterministic attempt-ordering record (a count and an ordering, not a
     /// wall-clock duration).
     pub initialize_offsets_ms: Vec<u128>,
-    /// Auth tokens presented on `Authorization` headers, in order.
-    pub presented_authorization: Vec<String>,
+    /// The `Authorization` header of EVERY request in arrival order, `None` for
+    /// a request that carried none — so "every request carried it" and "no
+    /// request carried it" are both observable, teardown included.
+    pub authorization_per_request: Vec<Option<String>>,
     /// `params.protocolVersion` of each `initialize` POST, as the client sent it.
     pub initialize_protocol_versions: Vec<String>,
     /// Whether each `tools/call` advertised the Tasks extension specifically.
@@ -318,14 +320,12 @@ async fn serve_connection(mut stream: TcpStream, state: Arc<ServerState>) -> std
         return Ok(());
     };
 
-    if let Some(token) = &request.authorization {
-        state
-            .observations
-            .lock()
-            .expect("observations lock")
-            .presented_authorization
-            .push(token.clone());
-    }
+    state
+        .observations
+        .lock()
+        .expect("observations lock")
+        .authorization_per_request
+        .push(request.authorization.clone());
 
     match request.method.as_str() {
         "GET" => {

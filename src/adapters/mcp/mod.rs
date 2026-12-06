@@ -197,6 +197,54 @@ pub fn emit_transport_warnings(specs: &[McpServerSpec]) {
     }
 }
 
+/// One notice per static-token variable that more than one effective profile
+/// HTTP server maps to.
+///
+/// Server ids differ in characters the variable name flattens (`a-b`, `a_b`
+/// both read `RUSTAIN_MCP_HTTP_AUTH_TOKEN_A_B`), so two destinations the
+/// operator wrote in the profile would receive one token. Both stay connected
+/// as before; the notice only replaces the silence. A variable that is unset or
+/// blank attaches nothing and is not reported, and a spec whose transport
+/// fields do not validate never connects and is skipped. The text names the
+/// ids and the
+/// variable's name, never its value.
+pub fn static_token_collision_notices(specs: &[McpServerSpec]) -> Vec<String> {
+    let mut by_variable: std::collections::BTreeMap<String, Vec<&str>> =
+        std::collections::BTreeMap::new();
+    for spec in specs {
+        if spec.transport == McpTransport::Http
+            && spec.validate_transport_fields().is_ok()
+            && matches!(
+                spec.source,
+                crate::domain::models::McpServerSource::Profile { .. }
+            )
+        {
+            by_variable
+                .entry(http::auth_token_env_for(&spec.id))
+                .or_default()
+                .push(spec.id.as_str());
+        }
+    }
+    by_variable
+        .into_iter()
+        .filter(|(variable, ids)| {
+            ids.len() > 1
+                && std::env::var(variable) // CONFORMANCE_EXCEPTION: adapters/mcp cannot import the infrastructure wrapper
+                    .is_ok_and(|value| !value.trim().is_empty())
+        })
+        .map(|(variable, ids)| {
+            let ids = ids
+                .iter()
+                .map(|id| format!("'{id}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "MCP servers {ids} map to the same static token variable {variable}, so each receives the same token."
+            )
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

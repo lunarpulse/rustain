@@ -15,9 +15,9 @@
 //! - inherited omission — the final command-construction boundary of the Bash
 //!   tool and of an MCP stdio child removes every app-owned name from the child
 //!   environment (`adapters::child_env`);
-//! - explicit refusal — MCP stdio `command`/`args`/`env` references to an
-//!   app-owned name are refused at resolution, before the value is looked up
-//!   (`McpServerSpec::stdio_reference_refusal`, `expand_stdio_env_vars`).
+//! - explicit refusal — MCP stdio `command`/`args`/`env` and HTTP `url`
+//!   references to an app-owned name are refused at resolution, before the
+//!   value is looked up (`expand_field_env_vars`);
 //!
 //! Configured names are registered by the configuration loader once the
 //! resolved provider selectors are known. The registry only ever grows within a
