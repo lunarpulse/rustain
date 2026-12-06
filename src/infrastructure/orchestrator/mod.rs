@@ -2626,14 +2626,33 @@ async fn collect_terminal(
             }
         }
     };
-    // P1 (DD3 / NFR68 seam): drain the isolated child's captured delta. Bounded
-    // await — by the time we observe the terminal status the runner's spawn
-    // block has just (or is about to) send the `UnifiedDiff`; 500ms is a
-    // generous bound. Absent/errored capture → None (R1 delta is write-only).
+    // P1 (DD3 / NFR68 seam): drain the isolated child's captured delta. After a
+    // definitive terminal status the runner's spawn block sends the
+    // `UnifiedDiff` once `git add -A` and `git diff --cached` finish on the
+    // scratch dir, which takes as long as the host needs. A 500 ms bound there
+    // silently discarded a write-producing child's patch on a loaded host, so a
+    // terminal child gets a generous bound and a dropped patch is logged. A child
+    // that is not terminal (stuck) has captured nothing, so only a short bound
+    // applies. A dropped sender (failed capture, panic) resolves to `None` at once.
+    let terminal_reached = matches!(terminal, Completed | Failed | Cancelled);
+    let bound = if terminal_reached {
+        std::time::Duration::from_secs(30)
+    } else {
+        std::time::Duration::from_millis(500)
+    };
     let isolation_diff = match handle.isolation_diff_rx.take() {
-        Some(rx) => match tokio::time::timeout(std::time::Duration::from_millis(500), rx).await {
+        Some(rx) => match tokio::time::timeout(bound, rx).await {
             Ok(Ok(d)) => Some(d),
-            _ => None,
+            Ok(Err(_)) => None,
+            Err(_) => {
+                if terminal_reached {
+                    tracing::warn!(
+                        bound_secs = bound.as_secs(),
+                        "isolated child's captured delta not delivered in time; its patch is dropped"
+                    );
+                }
+                None
+            }
         },
         None => None,
     };
