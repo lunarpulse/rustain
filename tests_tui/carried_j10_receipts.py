@@ -14,8 +14,8 @@ import sys
 
 _RECEIPT_ROOT = Path("tests_tui/journeys/j10/receipts")
 CARRIED_PATHS = {
-    "act1": _RECEIPT_ROOT / "80x24-20261111T203122824458Z-066843ba1cbf4c4faf592acc849c4944"
-    / "story-19-21-act1-2026-11-11T20-31-22Z.transcript.txt",
+    "act1": _RECEIPT_ROOT / "80x24-20261206T120821870212Z-ab0e2a5ae5de433683e2b8a22bee6049"
+    / "story-19-21-act1-2026-12-06T12-08-21Z.transcript.txt",
     "act2": _RECEIPT_ROOT / "80-20261206T064801586322Z-2aa475d483794ec991fbbfeaa72ee0f4"
     / "story-19-19-act2-2026-12-06T06-48-01Z.transcript.txt",
 }

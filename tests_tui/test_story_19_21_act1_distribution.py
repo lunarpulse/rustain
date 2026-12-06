@@ -406,7 +406,6 @@ def test_act1_attached_distribution(columns, rows, monkeypatch):
         Path(__file__).parent / "journeys/j10/receipts/evidence",
     )) / identity
     evidence_root.mkdir(parents=True, exist_ok=False)
-    assert len(str(root / "lena-po" / ".rustain_data" / "daemons" / ("a" * 16 + ".sock"))) <= 100
     binary_sha = _sha(binary)
     monkeypatch.setenv("RUSTAIN_TUI_BINARY", str(binary))
     monkeypatch.setattr(harness, "TERM_COLS", columns)
@@ -416,6 +415,13 @@ def test_act1_attached_distribution(columns, rows, monkeypatch):
     recorded = stamp_time.strftime("%Y-%m-%dT%H:%M:%SZ")
     snapshots = []
     resources = ExitStack()
+    # Protected session storage (D-44) refuses data roots inside any writable root
+    # (workspace, /tmp, $TMPDIR); keep every persona's data in a private home dir.
+    data_root = Path(tempfile.mkdtemp(prefix=".rustain_rc_data_", dir=Path.home()))
+    resources.callback(shutil.rmtree, data_root, ignore_errors=True)
+    data_roots = {alias: data_root / alias for alias in PERSONAS}
+    # Production socket: <data-dir>/daemons/<16-character hash>.sock; AF_UNIX limit is ~108.
+    assert len(str(data_roots["lena-po"] / "daemons" / ("a" * 16 + ".sock"))) <= 100
 
     def retain_evidence():
         for path in root.rglob("*"):
@@ -439,6 +445,7 @@ def test_act1_attached_distribution(columns, rows, monkeypatch):
         ports, reservations = {}, {}
         for alias in aliases:
             workspaces[alias].mkdir()
+            data_roots[alias].mkdir()
             homes[alias].mkdir()
             reservation = socket.socket()
             reservation.bind(("127.0.0.1", 0))
@@ -466,7 +473,7 @@ def test_act1_attached_distribution(columns, rows, monkeypatch):
             environments[alias] = {
                 **os.environ, **stub.env(PERSONAS[alias], homes[alias]),
                 "TERM": "xterm-256color", "RUST_LOG": "debug", "RUSTAIN_CONFIG_DIR": str(config),
-                "RUSTAIN_DATA_DIR": str(workspace / ".rustain_data"),
+                "RUSTAIN_DATA_DIR": str(data_roots[alias]),
                 "RUSTAIN_LOG_PATH": str(root / (alias + ".runtime.log")),
             }
 
@@ -515,7 +522,8 @@ def test_act1_attached_distribution(columns, rows, monkeypatch):
                 fresh=False, build=False, workspace=workspaces[alias], allowed_tools=["Read"],
                 extra_args=["daemon", "attach"],
                 binary=client_binary,
-                env_overrides=stub.env(PERSONAS[alias], homes[alias]), timeout=30))
+                env_overrides={**stub.env(PERSONAS[alias], homes[alias]),
+                               "RUSTAIN_DATA_DIR": str(data_roots[alias])}, timeout=30))
             raw = root / f"{alias}-attached-{next(sessions)}.terminal.txt"
             tui.child.logfile_read = resources.enter_context(raw.open("w"))
             assert tui.wait_for_screen("Ready", timeout=30), tui.get_screen_text()
@@ -721,6 +729,9 @@ def test_act1_daemon_crash_restart(monkeypatch):
     monkeypatch.setenv("RUSTAIN_TUI_BINARY", str(binary))
     snapshots = []
     resources = ExitStack()
+    data_root = Path(tempfile.mkdtemp(prefix=".rustain_rc_data_", dir=Path.home()))
+    resources.callback(shutil.rmtree, data_root, ignore_errors=True)
+    data_roots = {alias: data_root / alias for alias in ("lena-po", "jun-dev", "tom-dev")}
 
     def retain_evidence():
         for path in root.rglob("*"):
@@ -742,6 +753,7 @@ def test_act1_daemon_crash_restart(monkeypatch):
         ports = {}
         for alias in aliases:
             workspaces[alias].mkdir()
+            data_roots[alias].mkdir()
             homes[alias].mkdir()
             reservation = socket.socket()
             reservation.bind(("127.0.0.1", 0))
@@ -773,7 +785,7 @@ def test_act1_daemon_crash_restart(monkeypatch):
             environments[alias] = {
                 **os.environ, **stub.env(PERSONAS[alias], homes[alias]),
                 "TERM": "xterm-256color", "RUST_LOG": "debug", "RUSTAIN_CONFIG_DIR": str(config),
-                "RUSTAIN_DATA_DIR": str(workspace / ".rustain_data"),
+                "RUSTAIN_DATA_DIR": str(data_roots[alias]),
                 "RUSTAIN_LOG_PATH": str(root / (alias + ".runtime.log")),
             }
 
@@ -820,7 +832,8 @@ def test_act1_daemon_crash_restart(monkeypatch):
             tui = resources.enter_context(RustainTUI(
                 fresh=False, build=False, workspace=workspaces[alias], allowed_tools=["Read"],
                 extra_args=["daemon", "attach"], binary=client_binary,
-                env_overrides=stub.env(PERSONAS[alias], homes[alias]), timeout=30,
+                env_overrides={**stub.env(PERSONAS[alias], homes[alias]),
+                               "RUSTAIN_DATA_DIR": str(data_roots[alias])}, timeout=30,
             ))
             raw = root / f"{alias}-attached-{generation}-{next(sessions)}.terminal.txt"
             tui.child.logfile_read = resources.enter_context(raw.open("w"))
