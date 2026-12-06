@@ -550,7 +550,7 @@ pub fn render_with_visit(
     reconcile(state, ctx);
     mission_bridge::reauthorize_with(state, history, conversation, ctx.local_allowed);
     let (tab_count, active_tab_index) = (tab_manager.tab_count(), tab_manager.active_tab_index());
-    super::event_loop::render(
+    super::event_loop_render::render(
         terminal,
         state,
         conversation,
