@@ -11,20 +11,27 @@
 //! AC9:  StoragePort — File Snapshot Protocol
 //! AC10: Atomic SessionMeta Update on Truncation
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use arc_swap::ArcSwap;
 
 use tempfile::TempDir;
 
 use crate::conformance_21_6_decision_queue::support;
 use rustain::adapters::filesystem::FileSystemStorage;
+use rustain::adapters::toolset_adapter::ToolSetAdapter;
 use rustain::adapters::tui::app::InputAction;
-use rustain::adapters::tui::decision_queue::{self, DecisionSubject, RewindPreview};
+use rustain::adapters::tui::decision_queue::{
+    self, DecisionSubject, RevertPreviewItem, RewindPreview,
+};
 use rustain::adapters::tui::notifications::{self, NoticeSeverity, NoticeSource};
 use rustain::adapters::tui::state::{HeightCache, MessageHeightKey, TabRenderState, TuiState};
 use rustain::domain::models::checkpoint::{CheckpointId, RevertStatus};
 use rustain::domain::models::conversation::{ChatMessage, Conversation, generate_conversation_id};
 use rustain::domain::models::{FocusState, MessageRole, UserMessage};
-use rustain::domain::ports::StoragePort;
+use rustain::domain::ports::{StoragePort, ToolSetPort};
+use tokio_util::sync::CancellationToken;
 
 fn make_state_in_chat_focus(width: u16, height: u16) -> TuiState {
     let mut state = TuiState::new(width, height);
@@ -2790,4 +2797,364 @@ async fn test_truncate_no_checkpoint_empty_text_only() {
         3,
         "truncated conversation must have messages[0..=2]"
     );
+}
+
+// ── TUI-6 dispositions: real `Write` turns under real checkpoints ────────────
+//
+// The retired API-gated tests (#14 fork keeps tool-written files, #15 cancel keeps bytes,
+// #18 Fork Instead, #20 multi-checkpoint rewind) each drove a live model that wrote a file.
+// These witnesses run the same production order with no provider: the user message is
+// persisted, `create_checkpoint` runs, the real `Write` tool snapshots and writes under that
+// checkpoint, and the operator's answer travels the real decision card, key decoder and
+// transcript-target handlers.
+
+/// A workspace whose files are changed by the real `Write` tool, one checkpoint per turn.
+struct ToolTurns {
+    tmp: TempDir,
+    storage: Arc<FileSystemStorage>,
+    adapter: ToolSetAdapter,
+    id: String,
+}
+
+impl ToolTurns {
+    /// A saved conversation of two messages (indices 0 and 1) and no checkpoint.
+    async fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let storage = Arc::new(FileSystemStorage::with_workspace_root(
+            tmp.path().join(".claude").join("sessions"),
+            tmp.path().to_path_buf(),
+        ));
+        let adapter = ToolSetAdapter::new(
+            tmp.path().to_path_buf(),
+            storage.clone(),
+            Arc::new(ArcSwap::from_pointee(
+                Arc::new(rustain::adapters::sandbox::NoOpSandbox)
+                    as Arc<dyn rustain::domain::ports::SandboxManager>,
+            )),
+            Arc::new(tokio::sync::RwLock::new(
+                rustain::domain::models::SandboxPolicy::Permissive,
+            )),
+        );
+        let mut conv = make_conversation_5_messages();
+        conv.messages.truncate(2);
+        let id = conv.id.clone();
+        storage.save_conversation(&conv).await.unwrap();
+        Self {
+            tmp,
+            storage,
+            adapter,
+            id,
+        }
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.tmp.path().join(name)
+    }
+
+    async fn load_by(&self, id: &str) -> Conversation {
+        self.storage
+            .load_conversation(id)
+            .await
+            .unwrap()
+            .expect("conversation is stored")
+    }
+
+    async fn load(&self) -> Conversation {
+        self.load_by(&self.id).await
+    }
+
+    async fn push(&self, role: MessageRole, text: &str) {
+        let mut conv = self.load().await;
+        conv.messages.push(make_message(role, text));
+        self.storage.save_conversation(&conv).await.unwrap();
+    }
+
+    /// One tool-executing turn: user message, checkpoint, real `Write` of `content` to
+    /// `file`, assistant reply. The checkpoint's message index is the user message's.
+    async fn write_turn(&self, user: &str, file: &Path, content: &str) -> CheckpointId {
+        self.push(MessageRole::User, user).await;
+        let checkpoint = self.storage.create_checkpoint(&self.id).await.unwrap();
+        self.adapter
+            .set_execution_context(self.id.clone(), checkpoint, 0)
+            .await;
+        let result = self
+            .adapter
+            .execute(
+                "Write",
+                serde_json::json!({"file_path": file.to_str().unwrap(), "content": content}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("Write executes");
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(
+            result.content,
+            format!(
+                "Successfully wrote {} bytes to {}",
+                content.len(),
+                file.display()
+            )
+        );
+        self.push(MessageRole::Assistant, &format!("wrote {user}"))
+            .await;
+        checkpoint
+    }
+
+    /// What a cancelled or forking answer must leave alone: the durable transcript and the
+    /// checkpoint log as (id, message index).
+    async fn durable(&self, id: &str) -> (serde_json::Value, Vec<(u64, usize)>) {
+        let conv = self.load_by(id).await;
+        let checkpoints = self
+            .storage
+            .list_checkpoints(id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|c| (c.id.0, c.message_index))
+            .collect();
+        (serde_json::to_value(&conv.messages).unwrap(), checkpoints)
+    }
+
+    /// The rewind card for `target` with the files the real store would revert, answered
+    /// with `key` through the real key decoder. Returns the decoded action and the preview
+    /// the card carried.
+    async fn answer_rewind_card(
+        &self,
+        conv: &Conversation,
+        target: usize,
+        key: char,
+    ) -> (InputAction, RewindPreview) {
+        let files_to_revert = self
+            .storage
+            .list_snapshot_files(&conv.id, target)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(path, conflict)| RevertPreviewItem {
+                display_path: path.file_name().unwrap().to_string_lossy().into_owned(),
+                conflict,
+            })
+            .collect();
+        let (mut state, clock) = support::clocked(80, 24);
+        decision_queue::raise_rewind(
+            &mut state,
+            &conv.id,
+            RewindPreview {
+                target_message_index: target,
+                messages_to_remove: conv.messages.len() - target - 1,
+                files_to_revert,
+            },
+            decision_queue::message_target_fingerprint(&conv.messages[target]),
+        );
+        let facts = rustain::adapters::tui::notification_log::LogFacts {
+            active_messages: conv.messages.len(),
+            ..support::facts(&conv.id)
+        };
+        support::paint(&mut state, &facts, 80, 24);
+        support::ready(&mut state, &clock);
+        let action = support::route(&mut state, &support::key(key), &facts)
+            .unwrap()
+            .into_action();
+        let Some(DecisionSubject::Rewind(payload)) = state.decisions.take_resolved() else {
+            panic!("rewind decision payload");
+        };
+        assert!(!decision_queue::rewind_pending(&state, &conv.id));
+        rustain::adapters::tui::handlers::transcript_target::verify_target(
+            conv,
+            payload.preview.target_message_index,
+            payload.target_hash,
+        )
+        .unwrap();
+        (action, payload.preview)
+    }
+
+    /// A normal fork at `index` through the fork card's `y`.
+    async fn fork_via_card(&self, conv: &Conversation, index: usize) -> String {
+        let (mut state, clock) = support::clocked(80, 24);
+        decision_queue::raise_fork(
+            &mut state,
+            &conv.id,
+            index,
+            &conv.messages[index].content,
+            decision_queue::message_target_fingerprint(&conv.messages[index]),
+        );
+        let facts = rustain::adapters::tui::notification_log::LogFacts {
+            active_messages: conv.messages.len(),
+            ..support::facts(&conv.id)
+        };
+        support::paint(&mut state, &facts, 80, 24);
+        support::ready(&mut state, &clock);
+        assert_eq!(
+            support::route(&mut state, &support::key('y'), &facts)
+                .unwrap()
+                .into_action(),
+            InputAction::ForkConfirm
+        );
+        let Some(DecisionSubject::Fork(payload)) = state.decisions.take_resolved() else {
+            panic!("fork decision payload");
+        };
+        rustain::adapters::tui::handlers::transcript_target::handle_fork_confirm(
+            &*self.storage,
+            &mut None,
+            false,
+            conv,
+            payload.message_index,
+        )
+        .await
+        .unwrap()
+    }
+}
+
+/// TUI-6 #14 (`test_fork_preserves_tool_written_files`): a normal fork of a session whose
+/// real `Write` changed a file leaves that file's bytes, identity and modification time alone.
+#[tokio::test]
+async fn fork_preserves_a_tool_written_file_bytes_identity_and_mtime() {
+    let t = ToolTurns::new().await;
+    let file = t.file("fork_file.txt");
+    t.write_turn("write the fork file", &file, "fork file test\n")
+        .await;
+    assert_eq!(std::fs::read(&file).unwrap(), b"fork file test\n");
+    let written = std::fs::metadata(&file).unwrap();
+    let source_before = t.durable(&t.id).await;
+    let conv = t.load().await;
+
+    let fork_id = t.fork_via_card(&conv, conv.messages.len() - 1).await;
+
+    assert_ne!(fork_id, t.id);
+    assert_eq!(std::fs::read(&file).unwrap(), b"fork file test\n");
+    let after = std::fs::metadata(&file).unwrap();
+    assert_eq!(after.modified().unwrap(), written.modified().unwrap());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(after.ino(), written.ino());
+    }
+    assert_eq!(t.durable(&t.id).await, source_before);
+    let forked = t.load_by(&fork_id).await;
+    assert_eq!(
+        serde_json::to_value(&forked.messages).unwrap(),
+        source_before.0,
+        "the fork holds the whole persisted prefix"
+    );
+    assert_eq!(t.storage.list_conversations().await.unwrap().len(), 2);
+}
+
+/// TUI-6 #15 (`test_rewind_cancel_does_not_revert`): with a live checkpoint whose snapshot
+/// would restore the file, `n` on the rewind card closes it and keeps the tool-written bytes,
+/// the transcript, the checkpoint log and the one session.
+#[tokio::test]
+async fn rewind_cancel_keeps_tool_written_bytes_transcript_and_checkpoints() {
+    let t = ToolTurns::new().await;
+    let file = t.file("cancel_file.txt");
+    std::fs::write(&file, b"A\n").unwrap();
+    let checkpoint = t.write_turn("write the file", &file, "C\n").await;
+    assert_eq!(std::fs::read(&file).unwrap(), b"C\n");
+    let before = t.durable(&t.id).await;
+    assert_eq!(before.1, vec![(checkpoint.0, 2)]);
+    let conv = t.load().await;
+
+    let (action, preview) = t.answer_rewind_card(&conv, 0, 'n').await;
+
+    assert_eq!(action, InputAction::RewindCancel);
+    assert_eq!(
+        preview.files_to_revert.len(),
+        1,
+        "the card offered a real revert"
+    );
+    assert_eq!(preview.files_to_revert[0].display_path, "cancel_file.txt");
+    assert!(!preview.files_to_revert[0].conflict);
+    assert_eq!(std::fs::read(&file).unwrap(), b"C\n");
+    assert_eq!(t.durable(&t.id).await, before);
+    assert_eq!(t.storage.list_conversations().await.unwrap().len(), 1);
+}
+
+/// TUI-6 #18 (`test_fork_instead_preserves_file`): `f` on the rewind card forks the exact
+/// retained prefix with provenance, leaves the source session and the tool-written file
+/// as they were, and reverts nothing.
+#[tokio::test]
+async fn rewind_fork_instead_forks_the_prefix_and_preserves_source_and_file() {
+    let t = ToolTurns::new().await;
+    let file = t.file("instead_file.txt");
+    std::fs::write(&file, b"A\n").unwrap();
+    t.write_turn("write the file", &file, "C\n").await;
+    let before = t.durable(&t.id).await;
+    let conv = t.load().await;
+
+    let (action, preview) = t.answer_rewind_card(&conv, 1, 'f').await;
+    assert_eq!(action, InputAction::RewindForkInstead);
+    assert_eq!(preview.files_to_revert.len(), 1);
+    let fork_id = rustain::adapters::tui::handlers::transcript_target::handle_rewind_fork_instead(
+        &*t.storage,
+        &mut None,
+        false,
+        &conv,
+        preview.target_message_index,
+    )
+    .await
+    .unwrap();
+
+    assert_ne!(fork_id, t.id);
+    let forked = t.load_by(&fork_id).await;
+    assert_eq!(
+        serde_json::to_value(&forked.messages).unwrap(),
+        serde_json::to_value(&conv.messages[..=1]).unwrap(),
+        "the fork is exactly the retained prefix"
+    );
+    let provenance = forked.fork_source.as_ref().expect("fork provenance");
+    assert_eq!(provenance.conversation_id, t.id);
+    assert_eq!(provenance.message_index, 1);
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        b"C\n",
+        "no file was reverted"
+    );
+    assert_eq!(t.durable(&t.id).await, before, "the source is untouched");
+    assert_eq!(t.storage.list_conversations().await.unwrap().len(), 2);
+}
+
+/// TUI-6 #20 (`test_multi_turn_modify_then_rewind`): two real `Write` turns take one file
+/// A → B → C under checkpoints at message indices 2 and 4; `y` on the rewind card for the
+/// earlier message restores exactly A with one Restored outcome and no conflict, truncates the
+/// transcript and clears the checkpoints, and an earlier fork stays as it was.
+#[tokio::test]
+async fn rewind_over_two_real_write_turns_restores_the_original_bytes() {
+    let t = ToolTurns::new().await;
+    let file = t.file("multi_file.txt");
+    std::fs::write(&file, b"A\n").unwrap();
+    let first = t.write_turn("write B", &file, "B\n").await;
+    let after_first = t.load().await;
+    let fork_id = t
+        .fork_via_card(&after_first, after_first.messages.len() - 1)
+        .await;
+    let second = t.write_turn("write C", &file, "C\n").await;
+    assert_eq!(std::fs::read(&file).unwrap(), b"C\n");
+    assert_eq!(
+        t.durable(&t.id).await.1,
+        vec![(first.0, 2), (second.0, 4)],
+        "one checkpoint per tool turn, at the user messages"
+    );
+    let fork_before = t.durable(&fork_id).await;
+    let conv = t.load().await;
+
+    let (action, preview) = t.answer_rewind_card(&conv, 1, 'y').await;
+    assert_eq!(action, InputAction::RewindConfirm);
+    assert_eq!(preview.files_to_revert.len(), 1, "one path, deduplicated");
+    assert!(!preview.files_to_revert[0].conflict);
+    let outcome = rustain::adapters::tui::handlers::transcript_target::handle_rewind_confirm(
+        &*t.storage,
+        &mut None,
+        &conv,
+        preview.target_message_index,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(outcome.reverted.len(), 1);
+    assert_eq!(outcome.reverted[0].status, RevertStatus::Restored);
+    assert_eq!(std::fs::read(&file).unwrap(), b"A\n");
+    assert_eq!(outcome.conversation.messages.len(), 2);
+    let after = t.durable(&t.id).await;
+    assert_eq!(after.0.as_array().unwrap().len(), 2);
+    assert!(after.1.is_empty(), "both checkpoints are pruned");
+    assert_eq!(t.durable(&fork_id).await, fork_before);
 }

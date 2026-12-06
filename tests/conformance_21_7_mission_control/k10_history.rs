@@ -12,7 +12,7 @@ use rustain::adapters::tui::keymap::table::attached_mission_remedy;
 use rustain::adapters::tui::keymap::{AvailCtx, Host, Key, LeaderStep, leader_step};
 use rustain::adapters::tui::presentation::Surface;
 use rustain::domain::models::plan::{Plan, PlanStatus, PlanTask, PlanTaskStatus};
-use rustain::domain::models::{ConversationSummary, FocusState};
+use rustain::domain::models::{ConversationSummary, FocusState, Turn, TurnPart};
 use rustain::domain::services::session_index::SessionIndex;
 use rustain::infrastructure::runtime::history_bridge;
 use std::time::Duration;
@@ -263,6 +263,68 @@ async fn enter_names_the_selected_history_id() {
         rig.key(Key::Enter),
         InputAction::OpenHistoryEntry("b".to_owned()),
         "Enter names the id of the painted selected row, not the first row"
+    );
+}
+
+/// TUI-6 #11 (`test_sidebar_open_conversation_with_enter`): `Enter` on the selected row opens
+/// that conversation in the Stage and the shell is Ready afterwards. The effect is the
+/// event loop's open path (the active tab now holds the chosen conversation, `finish_open`),
+/// followed by a production draw: the chosen transcript is painted inside the Stage rectangle,
+/// the previous transcript and the History frame are gone, and the status row reads `Ready`.
+#[tokio::test]
+async fn enter_opens_the_selected_conversation_in_the_stage_and_the_shell_is_ready() {
+    let mut rig = rig(80, 24).await;
+    rig.f.sessions = index(&[("a", "Alpha"), ("b", "Beta")]);
+    let previous = "Stage answer paragraph.";
+    let opened = "Beta distinct reply";
+    rig.paint();
+    assert!(
+        painted(&rig).contains(previous),
+        "the active conversation is painted before opening: {}",
+        painted(&rig)
+    );
+    open_history(&mut rig);
+    rig.key(Key::Char('j'));
+    rig.paint();
+    assert_eq!(
+        rig.key(Key::Enter),
+        InputAction::OpenHistoryEntry("b".to_owned())
+    );
+
+    // The loop's effect for an id that is not open: the loaded conversation becomes the
+    // active tab's transcript, then the window closes and the Stage owns focus.
+    let mut turn = Turn::new("fixture-model".into(), 0);
+    turn.push_part(|id| TurnPart::Prose {
+        id,
+        text: opened.to_owned(),
+    });
+    let conversation = &mut rig.f.tabs.active_tab_mut().conversation;
+    conversation.turns = vec![turn];
+    conversation.rebuild_messages_mirror();
+    rig.f.load();
+    history_bridge::finish_open(&mut rig.f.h.state);
+    rig.paint();
+
+    assert_eq!(top_surface(&rig), None, "the History frame is gone");
+    assert_eq!(rig.f.h.state.focus, FocusState::Chat);
+    let all = lines(&rig);
+    let stage = rig.f.layout().chat_pane;
+    let stage_rows = &all[usize::from(stage.y)..usize::from(stage.bottom())];
+    assert!(
+        stage_rows.iter().any(|row| row.contains(opened)),
+        "the opened transcript is painted in the Stage {stage:?}:\n{}",
+        all.join("\n")
+    );
+    assert!(
+        !all.iter()
+            .any(|row| row.contains(previous) || row.contains("┌History")),
+        "neither the previous transcript nor the History frame remains:\n{}",
+        all.join("\n")
+    );
+    assert!(
+        status_row(&rig).contains("Ready"),
+        "the shell is Ready after the open: {}",
+        status_row(&rig)
     );
 }
 
