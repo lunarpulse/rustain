@@ -4,9 +4,9 @@ Deterministic (non-API) coverage of the ``Ctrl+X, S`` chord: since
 21-7 the roster is the ``Mission Control · Agents`` tab (every width), not a sidebar panel, and
 ``Esc`` closes it. All WITHOUT a live LLM (the registry is empty until a subagent is spawned).
 
-The realism layer — a real LLM spawning a subagent via the ``task`` tool so the tab shows a live
-row and the agent window renders — lives in ``test_story_10_x_subagent_llm_smoke.py``
-(``@requires_api``).
+The realism layer — a subagent spawned via the ``task`` tool so the tab shows a live row and the
+agent window renders — lives in ``test_story_10_x_subagent_llm_smoke.py`` (a native scene driven
+by the deterministic scene provider; no live provider).
 """
 
 from __future__ import annotations
