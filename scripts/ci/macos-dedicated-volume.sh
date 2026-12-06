@@ -13,7 +13,9 @@
 #                                                a no-op when attach never started
 #   macos-dedicated-volume.sh ancestors <path>   print `ls -lde@` for <path> and every ancestor
 #
-# The scratch directory is under /private/tmp, never under $HOME. No sudo.
+# The scratch directory is under /private/var/tmp (the macOS counterpart of Linux /var/tmp): never under
+# $HOME (ACL), and never under /tmp or $TMPDIR, which are sandbox writable roots that the session
+# store refuses to overlap (D-44). No sudo.
 # bash 3.2 compatible (macOS /bin/bash).
 set -euo pipefail
 umask 077
@@ -61,7 +63,7 @@ do_attach() {
   esac
   : "${GITHUB_ENV:?GITHUB_ENV is not set}"
 
-  scratch="$(mktemp -d /private/tmp/rustain-vol.XXXXXX)"
+  scratch="$(mktemp -d /private/var/tmp/rustain-vol.XXXXXX)"
   # Exported at once so the detach step can clean up after any later failure.
   echo "RUSTAIN_VOL_SCRATCH=$scratch" >> "$GITHUB_ENV"
   image="$scratch/vol.dmg"
@@ -126,7 +128,7 @@ do_detach() {
   fi
   scratch="$RUSTAIN_VOL_SCRATCH"
   case "$scratch" in
-    /private/tmp/rustain-vol.??????) ;;
+    /private/var/tmp/rustain-vol.??????) ;;
     *) fail "unexpected scratch path $scratch; not touching it" ;;
   esac
   image="$scratch/vol.dmg"

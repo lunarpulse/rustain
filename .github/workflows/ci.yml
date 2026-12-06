@@ -399,11 +399,12 @@ jobs:
           cargo test --features telegram,cron,slack --lib adapters::daemon::pidfile
           cargo test --features telegram,cron,slack --lib adapters::daemon::procargs
 
-      # The daemon tests create their data directories with tempfile under
-      # $TMPDIR. On the shared user volume every path has two mount aliases ("/"
-      # and /System/Volumes/Data share a device id) and the product refuses it
-      # (D-44), so this step runs with TMPDIR on a dedicated, uniquely mounted
-      # APFS volume. The lib tests above stay off the volume.
+      # The daemon tests create their data directories in the parent chosen by
+      # tests/common/data_root_parent.rs ($HOME unless RUSTAIN_TEST_DATA_PARENT is
+      # set). On the shared user volume every path has two mount aliases ("/" and
+      # /System/Volumes/Data share a device id) and the product refuses it (D-44),
+      # so this step points that parent at a dedicated, uniquely mounted APFS
+      # volume. The lib tests above stay off the volume.
       - name: Attach a dedicated APFS volume
         if: steps.filter.outputs.daemon-paths == 'true' || github.event_name == 'push'
         run: bash scripts/ci/macos-dedicated-volume.sh attach 2
@@ -414,7 +415,7 @@ jobs:
         if: steps.filter.outputs.daemon-paths == 'true' || github.event_name == 'push'
         run: |
           set -euo pipefail
-          TMPDIR="$RUSTAIN_VOL_DATA_PARENT" cargo test --test daemon daemon_crash_recovery::
+          RUSTAIN_TEST_DATA_PARENT="$RUSTAIN_VOL_DATA_PARENT" cargo test --test daemon daemon_crash_recovery::
 
       - name: Detach the dedicated APFS volume
         if: always()
@@ -495,7 +496,7 @@ jobs:
       # The CLI fixtures need an owner-private test home directory on a volume
       # mounted exactly once, whose ancestors carry no extended ACL. The hosted
       # macos-15 arm64 /Users/runner has `group:everyone deny delete`, so the
-      # disposable APFS image lives under /private/tmp, never under $HOME.
+      # disposable APFS image lives under /private/var/tmp, never under $HOME or /tmp.
       # scripts/ci/macos-dedicated-volume.sh attaches it once with ownership
       # enforced and exports RUSTAIN_VOL_DATA_PARENT (a private runner-owned
       # directory on it). Only the cargo test process gets it, via

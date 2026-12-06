@@ -38,7 +38,7 @@ struct Dirs {
 fn dirs() -> Dirs {
     Dirs {
         ws: tempfile::tempdir().unwrap(),
-        data: tempfile::tempdir_in(env!("HOME")).unwrap(),
+        data: tempfile::tempdir_in(crate::common::data_root_parent::data_root_parent()).unwrap(),
         cfg: tempfile::tempdir().unwrap(),
         svc: tempfile::tempdir().unwrap(),
         logdir: tempfile::tempdir().unwrap(),
