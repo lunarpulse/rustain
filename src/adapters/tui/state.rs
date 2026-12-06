@@ -2387,6 +2387,9 @@ pub struct TuiState {
     /// The agent window's payload (Story 21.7 A7): set by the reducer's opener, cleared when
     /// the frame closes.
     pub agent_window: Option<crate::adapters::tui::agent_window::AgentWindowState>,
+    /// Operator drafts for the local instruction operation only, never the Main composer.
+    #[cfg(feature = "local-engage")]
+    pub(crate) engagement_drafts: crate::adapters::tui::agent_engagement::DraftBook,
     /// Exact retained local Visit, independent of the live roster and spool cache.
     #[cfg(feature = "session-visit")]
     pub(crate) session_visit: Option<crate::adapters::tui::session_visit::VisitWindowState>,
@@ -2852,6 +2855,8 @@ impl TuiState {
             artifacts_panel: ArtifactsPanelState::default(),
             artifact_window: None,
             agent_window: None,
+            #[cfg(feature = "local-engage")]
+            engagement_drafts: Default::default(),
             #[cfg(feature = "session-visit")]
             session_visit: None,
             #[cfg(feature = "session-visit")]

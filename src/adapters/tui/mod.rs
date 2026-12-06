@@ -1,5 +1,7 @@
 pub mod accounts_runtime;
 pub mod adapters_window;
+#[cfg(feature = "local-engage")]
+pub mod agent_engagement;
 pub mod agent_window;
 pub mod app;
 pub mod artifact_window;

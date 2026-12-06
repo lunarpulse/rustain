@@ -386,6 +386,11 @@ pub enum Context {
     /// Exact retained session source, read-only and isolated from agent controls.
     #[cfg(feature = "session-visit")]
     SessionVisit,
+    /// The agent window's protected local instruction editor: `Enter` a newline, `Esc` parks the
+    /// draft, `PgUp`/`PgDn` page the receipt details, `Ctrl+X Enter` sends. It owns every key:
+    /// no Global, leader or window row reaches it.
+    #[cfg(feature = "local-engage")]
+    EngageEditor,
     /// The Adapters window (Story 21.7 A21): the port and MCP health rows, read-only.
     Adapters,
     /// The Mission Control hub (S-MC): the tab row, the list/detail focus and the RU-25
@@ -453,8 +458,12 @@ pub enum Context {
     ReplyArrived,
 }
 
+/// Contexts compiled only with a default-off Cargo feature.
+const VISIT_CONTEXTS: usize = cfg!(feature = "session-visit") as usize;
+const ENGAGE_CONTEXTS: usize = cfg!(feature = "local-engage") as usize;
+
 impl Context {
-    pub const ALL: [Context; 61 + cfg!(feature = "session-visit") as usize] = [
+    pub const ALL: [Context; 61 + VISIT_CONTEXTS + ENGAGE_CONTEXTS] = [
         Context::Global,
         Context::Leader,
         Context::TextEntry,
@@ -478,6 +487,8 @@ impl Context {
         Context::AgentWindow,
         #[cfg(feature = "session-visit")]
         Context::SessionVisit,
+        #[cfg(feature = "local-engage")]
+        Context::EngageEditor,
         Context::Adapters,
         Context::MissionControl,
         Context::ArtifactWindow,
@@ -546,6 +557,8 @@ impl Context {
             Context::AgentWindow => "Agent window",
             #[cfg(feature = "session-visit")]
             Context::SessionVisit => "Session Visit",
+            #[cfg(feature = "local-engage")]
+            Context::EngageEditor => "Engage editor",
             Context::Adapters => "Adapters",
             Context::MissionControl => "Mission Control",
             Context::ArtifactWindow => "Artifact window",
@@ -636,6 +649,8 @@ impl Context {
             Context::AgentWindow => &[Context::MarkdownBody],
             #[cfg(feature = "session-visit")]
             Context::SessionVisit => &[Context::InspectorBody],
+            #[cfg(feature = "local-engage")]
+            Context::EngageEditor => &[],
             // The Adapters window: the RU-25 scroll rows only.
             Context::Adapters => &[Context::InspectorBody],
             // The block viewport's chain excludes the thread rows: `l` moves columns there.

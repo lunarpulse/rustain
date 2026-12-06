@@ -131,6 +131,10 @@ name = "conformance_fork_join_executor"
 path = "tests/conformance_fork_join_executor.rs"
 
 [[test]]
+name = "conformance_local_engage_reads"
+path = "tests/conformance_local_engage_reads.rs"
+
+[[test]]
 name = "conformance_multi_agent_security"
 path = "tests/conformance_multi_agent_security.rs"
 
@@ -429,6 +433,9 @@ session-visit = []
 # Story 23.8: `rustain export --otlp-endpoint` (OTLP/HTTP JSON). Reuses the shared
 # reqwest/rustls stack; without it `--file` export still works.
 otlp-http = ["dep:reqwest"]
+# Candidate local Engage (an operator instruction to a running owned local worker). Its
+# receipts cite the Visit recording, so it implies `session-visit`.
+local-engage = ["session-visit"]
 anthropic = ["dep:reqwest"]
 clipboard = ["dep:arboard", "dep:png"]
 # openai feature transitively enables anthropic because OpenAiAdapter reuses

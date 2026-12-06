@@ -49,6 +49,9 @@ mod conformance_cow_mergeback;
 #[path = "../conformance_isolation.rs"]
 mod conformance_isolation;
 
+#[path = "../conformance_local_engage.rs"]
+mod conformance_local_engage;
+
 #[path = "../conformance_no_std_sync_in_subagent_async.rs"]
 mod conformance_no_std_sync_in_subagent_async;
 

@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::NodeJournal;
+#[cfg(feature = "local-engage")]
+use super::local_engagement::Engagements;
 use super::node_journal::MAX_VISIT_JOURNAL_BYTES;
 use crate::adapters::artifact::FileSystemArtifactStore;
 use crate::domain::models::AgentId;
@@ -190,7 +192,7 @@ pub enum VisitError {
     Storage(String),
 }
 #[derive(Clone, Copy, Debug)]
-enum BodyError {
+pub(super) enum BodyError {
     Missing,
     Changed,
 }
@@ -212,15 +214,45 @@ struct State {
     offers: HashMap<AgentId, Offer>,
     used: HashSet<AgentId>,
     offered: HashSet<AgentId>,
+    /// The Engage receipt ledger lives under this one lock (no second std lock).
+    #[cfg(feature = "local-engage")]
+    engagements: Engagements,
 }
 
 #[derive(Serialize, Deserialize)]
-struct TurnArtifact {
+pub(super) struct TurnArtifact {
     #[serde(default)]
     version: u32,
-    attempt: AgentId,
-    root: String,
-    turn: VisitTurn,
+    pub(super) attempt: AgentId,
+    pub(super) root: String,
+    pub(super) turn: VisitTurn,
+}
+
+impl TurnArtifact {
+    /// The one validator for a decoded turn body: a known artifact version, the attempt,
+    /// root and ordinal its journal row names, and the Visit text/tool bounds (the cap
+    /// slot carries no payload). `resolve` and the Engage reply path both use it.
+    pub(super) fn matches_row(&self, attempt: &AgentId, root: &str, ordinal: u32) -> bool {
+        matches!(self.version, 0 | ARTIFACT_VERSION)
+            && self.attempt == *attempt
+            && self.root == root
+            && self.turn.ordinal == ordinal
+            && self.turn.public_text.len() <= MAX_TEXT
+            && self.turn.tool_names.len() <= MAX_TOOLS
+            && !self
+                .turn
+                .tool_names
+                .iter()
+                .any(|name| name.len() > MAX_TOOL_NAME)
+            && !(ordinal == CAP_ORDINAL
+                && (!self.turn.public_text.is_empty() || !self.turn.tool_names.is_empty()))
+    }
+
+    /// A reply is a real turn: the cap slot is a marker and never carries one.
+    #[cfg(feature = "local-engage")]
+    pub(super) fn matches_reply(&self, attempt: &AgentId, root: &str, ordinal: u32) -> bool {
+        ordinal != 0 && ordinal < CAP_ORDINAL && self.matches_row(attempt, root, ordinal)
+    }
 }
 #[derive(Serialize, Deserialize)]
 struct LinkAuthorization {
@@ -259,13 +291,13 @@ impl LinkArtifact {
 }
 
 pub struct SessionHistory {
-    journal: Arc<NodeJournal>,
+    pub(super) journal: Arc<NodeJournal>,
     artifacts: Arc<FileSystemArtifactStore>,
     host: HostBinding,
     // Custody is revoked from `Drop` (LiveVisit, TuiTurnLifecycle) and sync filters, where an
     // async lock cannot be taken; a guard is never held across `.await` (ADR-VISIT-01).
     state: std::sync::Mutex<State>, // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: visit-candidate-landing KNOWN_PERMANENT
-    writes: tokio::sync::Mutex<()>,
+    pub(super) writes: tokio::sync::Mutex<()>,
 }
 
 pub fn hash_body(body: &str) -> ContentHash {
@@ -333,6 +365,39 @@ impl SessionHistory {
         self.state.lock().unwrap().live.remove(attempt);
     }
 
+    /// The root of the attempt's live scope, if it still has one.
+    #[cfg(feature = "local-engage")]
+    pub(super) fn live_root(&self, attempt: &AgentId) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        state.live.get(attempt).map(|scope| scope.root.clone())
+    }
+
+    /// Run the synchronous `f` only while `attempt` still holds the live scope of `root`,
+    /// and report whether it ran. `forget` and `discard_offers` take the same `State` lock,
+    /// so a withdrawal either happens before the check (and `f` never runs) or waits until
+    /// `f` has returned. Lock order: `State` is a leaf; `f` must take no other lock and
+    /// never await (the guard is held across it).
+    #[cfg(feature = "local-engage")]
+    pub(super) fn while_live(&self, attempt: &AgentId, root: &str, f: &mut dyn FnMut()) -> bool {
+        let state = self.state.lock().unwrap();
+        let held = state
+            .live
+            .get(attempt)
+            .is_some_and(|scope| scope.root == root);
+        if held {
+            f();
+        }
+        held
+    }
+
+    /// Run `f` on the Engage receipt ledger. The closure is synchronous, so the `State`
+    /// guard can never be held across an `.await` (ADR-VISIT-01).
+    #[cfg(feature = "local-engage")]
+    pub(super) fn with_engagements<R>(&self, f: impl FnOnce(&mut Engagements) -> R) -> R {
+        let mut state = self.state.lock().unwrap();
+        f(&mut state.engagements)
+    }
+
     pub fn offer(
         &self,
         root: &str,
@@ -375,7 +440,11 @@ impl SessionHistory {
         state.live.retain(|_, scope| scope.root != root);
     }
 
-    async fn put(&self, attempt: &AgentId, bytes: &[u8]) -> Result<EvidenceArtifact, VisitError> {
+    pub(super) async fn put(
+        &self,
+        attempt: &AgentId,
+        bytes: &[u8],
+    ) -> Result<EvidenceArtifact, VisitError> {
         self.validate_storage().map_err(|_| VisitError::Denied)?;
         self.artifacts
             .put(
@@ -681,7 +750,10 @@ impl SessionHistory {
         Ok(bytes)
     }
 
-    fn open_visit_journal(&self, backing: &mut VisitBacking) -> Result<std::fs::File, BodyError> {
+    pub(super) fn open_visit_journal(
+        &self,
+        backing: &mut VisitBacking,
+    ) -> Result<std::fs::File, BodyError> {
         self.validate_storage_layout()?;
         let path = self.journal.path();
         let file = Self::open_nofollow(path, backing)?;
@@ -704,7 +776,7 @@ impl SessionHistory {
         Ok(file)
     }
 
-    async fn body<T: for<'de> Deserialize<'de>>(
+    pub(super) async fn body<T: for<'de> Deserialize<'de>>(
         &self,
         artifact: &EvidenceArtifact,
         attempt: &AgentId,
@@ -859,7 +931,7 @@ impl SessionHistory {
             }
         }
     }
-    fn deadline(recorded_at_ms: i64) -> Option<i64> {
+    pub(super) fn deadline(recorded_at_ms: i64) -> Option<i64> {
         let now = Self::now_ms()?;
         if recorded_at_ms <= 0 || recorded_at_ms > now {
             return None;
@@ -991,23 +1063,7 @@ impl SessionHistory {
                 }
                 Err(BodyError::Changed) => return VisitRead::Changed,
             };
-            if !matches!(record.version, 0 | ARTIFACT_VERSION)
-                || record.attempt != *attempt
-                || record.root != *root
-                || record.turn.ordinal != *ordinal
-            {
-                return VisitRead::Changed;
-            }
-            if record.turn.public_text.len() > MAX_TEXT
-                || record.turn.tool_names.len() > MAX_TOOLS
-                || record
-                    .turn
-                    .tool_names
-                    .iter()
-                    .any(|name| name.len() > MAX_TOOL_NAME)
-                || (*ordinal == CAP_ORDINAL
-                    && (!record.turn.public_text.is_empty() || !record.turn.tool_names.is_empty()))
-            {
+            if !record.matches_row(attempt, root, *ordinal) {
                 return VisitRead::Changed;
             }
             partial |= row.partial || *ordinal == CAP_ORDINAL;

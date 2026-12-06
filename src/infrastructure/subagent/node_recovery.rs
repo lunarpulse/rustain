@@ -243,6 +243,10 @@ impl NodeRecovery {
         // accepted − discharged − violated.
         let mut accepted = BTreeMap::<AgentId, std::collections::HashSet<CorrelationId>>::new();
         let mut resolved = BTreeMap::<AgentId, std::collections::HashSet<CorrelationId>>::new();
+        // Durable Engage receipt rows by correlation, to judge operator obligations.
+        #[cfg(feature = "local-engage")]
+        let mut engage_rows =
+            std::collections::HashMap::<CorrelationId, Vec<super::node_journal::EngageRow>>::new();
         // 17.2d-b (AC-b1): durable fork-join parked set (`Parked − Unparked`).
         let mut parked_set = BTreeMap::<AgentId, RecoveredPark>::new();
         // Track in-flight waves so recovery can close any wave that started but
@@ -268,6 +272,23 @@ impl NodeRecovery {
                 }
                 JournalRecord::Room(RoomEvent::WaveCompleted { wave, .. }) => {
                     completed_waves.insert(wave);
+                }
+                #[cfg(feature = "local-engage")]
+                JournalRecord::Room(RoomEvent::LocalEngagement {
+                    root,
+                    attempt,
+                    correlation,
+                    digest,
+                    receipt,
+                }) => {
+                    engage_rows.entry(correlation).or_default().push(
+                        super::node_journal::EngageRow {
+                            root,
+                            attempt,
+                            digest,
+                            receipt,
+                        },
+                    );
                 }
                 JournalRecord::Room(_) => {}
                 JournalRecord::AliasBound { node, alias } => {
@@ -519,6 +540,17 @@ impl NodeRecovery {
             let pending = accepted_ids
                 .into_iter()
                 .filter(|id| !resolved_ids.contains(id))
+                .collect::<Vec<_>>();
+            // An operator obligation whose durable receipt chain proves it settled is not
+            // restored as pending (see `recovery_proves_settled` for what that proves).
+            #[cfg(feature = "local-engage")]
+            let pending = pending
+                .into_iter()
+                .filter(|id| {
+                    !engage_rows.get(id).is_some_and(|rows| {
+                        super::local_engagement::recovery_proves_settled(&node, rows.clone())
+                    })
+                })
                 .collect::<Vec<_>>();
             tree.restore_pending_obligations(node, pending).await;
         }
@@ -1025,6 +1057,155 @@ mod tests {
                 .expect("drain owned obligations"),
             vec![owned_obligation],
             "the Owned node's pending obligation is restored"
+        );
+    }
+
+    /// Operator obligations whose durable receipt chain proves them settled (never attached,
+    /// or replied) are not restored as pending; an attached chain, an ambiguous chain, a
+    /// chain of another attempt and an ordinary obligation with no receipts are.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn recovery_does_not_restore_operator_obligations_the_receipts_prove_settled() {
+        use crate::domain::models::WireOwnershipKind::Owned;
+        use crate::domain::models::artifact::{ArtifactKind, ContentHash, EvidenceArtifact};
+        use crate::domain::models::capability_token::CapabilityTokenId;
+        use crate::domain::models::orchestration_room::{LocalEngageReceipt, LocalEngageRefusal};
+
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let journal = Arc::new(
+            NodeJournal::open_workspace(workspace.path())
+                .await
+                .expect("open journal"),
+        );
+        let node = recovery_checkpoint("owned-engaged", None, Owned, "test", NodeState::Waiting, 1);
+        let digest = ContentHash::from_bytes([3; 32]);
+        let hash = ContentHash::default();
+        let artifact = EvidenceArtifact {
+            id: hash.into(),
+            kind: ArtifactKind::Evidence,
+            producer: node.id.clone(),
+            content_hash: hash,
+            authority: CapabilityTokenId::nil(),
+            provenance: Vec::new(),
+            depends_on: Vec::new(),
+            review: None,
+            host: HostBinding::new("host", "workspace"),
+        };
+        let chain = |id: &str, attempt: &AgentId, receipts: Vec<LocalEngageReceipt>| {
+            receipts
+                .into_iter()
+                .map(|receipt| {
+                    JournalRecord::Room(RoomEvent::LocalEngagement {
+                        root: "root".into(),
+                        attempt: attempt.clone(),
+                        correlation: CorrelationId::new(id),
+                        digest,
+                        receipt,
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let attached = || LocalEngageReceipt::Attached {
+            request: "r".into(),
+        };
+        let recorded = || LocalEngageReceipt::Recorded;
+        let ids = [
+            "rec-only",
+            "rec-refused",
+            "rec-unknown",
+            "replied",
+            "attached-only",
+            "attached-unknown",
+            "ambiguous",
+            "other-attempt",
+            "ordinary",
+        ];
+        let mut records = vec![JournalRecord::Checkpoint(node.clone())];
+        for id in ids {
+            records.push(JournalRecord::ObligationAccepted {
+                node: node.id.clone(),
+                correlation_id: CorrelationId::new(id),
+            });
+        }
+        records.extend(chain("rec-only", &node.id, vec![recorded()]));
+        records.extend(chain(
+            "rec-refused",
+            &node.id,
+            vec![
+                recorded(),
+                LocalEngageReceipt::Refused {
+                    reason: LocalEngageRefusal::Unavailable,
+                },
+            ],
+        ));
+        records.extend(chain(
+            "rec-unknown",
+            &node.id,
+            vec![recorded(), LocalEngageReceipt::Unknown],
+        ));
+        records.extend(chain(
+            "replied",
+            &node.id,
+            vec![
+                recorded(),
+                attached(),
+                LocalEngageReceipt::Replied {
+                    request: "r".into(),
+                    ordinal: 1,
+                    artifact,
+                },
+            ],
+        ));
+        records.extend(chain(
+            "attached-only",
+            &node.id,
+            vec![recorded(), attached()],
+        ));
+        records.extend(chain(
+            "attached-unknown",
+            &node.id,
+            vec![recorded(), attached(), LocalEngageReceipt::Unknown],
+        ));
+        records.extend(chain("ambiguous", &node.id, vec![attached()]));
+        records.extend(chain(
+            "other-attempt",
+            &AgentId::from_validated("someone-else"),
+            vec![recorded()],
+        ));
+        journal.append_batch(records).await.expect("seed journal");
+
+        let tree = recovery_tree(&journal);
+        let singleton = DaemonSingletonLock::try_acquire(workspace.path())
+            .await
+            .expect("acquire daemon singleton");
+        let before = journal.load().await.expect("load seeded journal").len();
+        NodeRecovery::reconcile(&journal, &tree, &singleton, LOCAL_HOST)
+            .await
+            .expect("reconcile");
+        let mut restored = tree
+            .journal_obligation_violations(&node.id)
+            .await
+            .expect("drain restored obligations")
+            .into_iter()
+            .map(|id| id.0)
+            .collect::<Vec<_>>();
+        restored.sort();
+        assert_eq!(
+            restored,
+            [
+                "ambiguous",
+                "attached-only",
+                "attached-unknown",
+                "ordinary",
+                "other-attempt"
+            ]
+        );
+        let after = journal.load().await.expect("load reconciled journal");
+        assert!(
+            after[before..]
+                .iter()
+                .all(|entry| !matches!(entry.record, JournalRecord::ObligationDischarged { .. })),
+            "recovery journals no discharge for what it does not restore"
         );
     }
 }

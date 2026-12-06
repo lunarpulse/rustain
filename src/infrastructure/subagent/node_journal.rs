@@ -16,6 +16,8 @@ use crate::domain::models::{
 #[cfg(feature = "session-visit")]
 #[path = "visit_index.rs"]
 mod visit_index;
+#[cfg(feature = "local-engage")]
+pub(super) use visit_index::{EngageRow, TurnRow};
 #[cfg(feature = "session-visit")]
 use visit_index::{Index, IndexedRevision};
 #[cfg(feature = "session-visit")]
@@ -184,6 +186,99 @@ impl NodeJournal {
         event: RoomEvent,
         max_bytes: usize,
     ) -> Result<JournalEntry, JournalError> {
+        self.append_record_bounded(JournalRecord::Room(event), max_bytes)
+            .await
+    }
+
+    /// Admit a `MustReport` obligation through the bounded, indexed append: it never reads
+    /// the whole journal and refuses (writing nothing) when the row would pass `max_bytes`
+    /// or the Visit scan budget. Only the operator handoff uses it.
+    #[cfg(feature = "local-engage")]
+    pub(super) async fn append_obligation_accepted_bounded(
+        &self,
+        node: AgentId,
+        correlation_id: crate::domain::models::CorrelationId,
+        max_bytes: usize,
+    ) -> Result<JournalEntry, JournalError> {
+        self.append_record_bounded(
+            JournalRecord::ObligationAccepted {
+                node,
+                correlation_id,
+            },
+            max_bytes,
+        )
+        .await
+    }
+
+    /// The bounded counterpart of [`Self::append_obligation_discharged`] for the same path.
+    #[cfg(feature = "local-engage")]
+    pub(super) async fn append_obligation_discharged_bounded(
+        &self,
+        node: AgentId,
+        correlation_id: crate::domain::models::CorrelationId,
+        max_bytes: usize,
+    ) -> Result<JournalEntry, JournalError> {
+        self.append_record_bounded(
+            JournalRecord::ObligationDischarged {
+                node,
+                correlation_id,
+            },
+            max_bytes,
+        )
+        .await
+    }
+
+    /// A taint checkpoint through the bounded, indexed append (refused, writing nothing,
+    /// when it would pass `max_bytes`). Only the Engage ingest path uses it.
+    #[cfg(feature = "local-engage")]
+    pub(super) async fn append_checkpoint_bounded(
+        &self,
+        checkpoint: NodeCheckpoint,
+        max_bytes: usize,
+    ) -> Result<JournalEntry, JournalError> {
+        self.append_record_bounded(JournalRecord::Checkpoint(checkpoint), max_bytes)
+            .await
+    }
+
+    /// Append a room event only if `check` accepts the receipt rows of `correlation` and the
+    /// turn rows of `attempt` as they are at the append boundary: the check runs under the
+    /// same append and index locks and file lock, on the freshly validated projection and
+    /// before anything is written. A rejected check writes nothing.
+    #[cfg(feature = "local-engage")]
+    pub(super) async fn append_room_bounded_checked(
+        &self,
+        event: RoomEvent,
+        max_bytes: usize,
+        correlation: crate::domain::models::CorrelationId,
+        attempt: AgentId,
+        check: impl FnOnce(&[EngageRow], &[TurnRow]) -> bool + Send + 'static,
+    ) -> Result<JournalEntry, JournalError> {
+        self.append_record_bounded_with(JournalRecord::Room(event), max_bytes, move |index| {
+            check(
+                &index.engagements(&correlation),
+                &index.attempt_turns(&attempt),
+            )
+        })
+        .await
+    }
+
+    #[cfg(feature = "session-visit")]
+    async fn append_record_bounded(
+        &self,
+        record: JournalRecord,
+        max_bytes: usize,
+    ) -> Result<JournalEntry, JournalError> {
+        self.append_record_bounded_with(record, max_bytes, |_| true)
+            .await
+    }
+
+    #[cfg(feature = "session-visit")]
+    async fn append_record_bounded_with(
+        &self,
+        record: JournalRecord,
+        max_bytes: usize,
+        check: impl FnOnce(&Index) -> bool + Send + 'static,
+    ) -> Result<JournalEntry, JournalError> {
         let _guard = self.append_guard.lock().await;
         // Lock order is always `append_guard` -> `visit_index`.
         let mut index = std::sync::Arc::clone(&self.visit_index).lock_owned().await;
@@ -206,7 +301,10 @@ impl NodeJournal {
             let snapshot = IndexedRevision::rebuild_if_changed(&mut index, &file, &path)?;
             #[cfg(any(test, feature = "test-instrumentation"))]
             stamp_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            snapshot.append(&file, &path, event, max_bytes, clock.wall_now_ms())
+            if !check(snapshot.index()) {
+                return Err(std::io::Error::other("engagement predecessor changed").into());
+            }
+            snapshot.append(&file, &path, record, max_bytes, clock.wall_now_ms())
         })
         .await
         .expect("Visit journal append task panicked")
@@ -269,6 +367,35 @@ impl NodeJournal {
     ) -> Result<Option<VisitRows>, JournalError> {
         self.read_visit_projection(file, move |index| index.select(&key, turn_cap))
             .await
+    }
+
+    /// Every receipt row of one correlation, in journal order (bounded Visit projection).
+    #[cfg(feature = "local-engage")]
+    pub(super) async fn engagement_rows(
+        &self,
+        file: std::fs::File,
+        correlation: crate::domain::models::CorrelationId,
+    ) -> Result<Vec<EngageRow>, JournalError> {
+        self.read_visit_projection(file, move |index| index.engagements(&correlation))
+            .await
+    }
+
+    /// The receipt rows of one correlation and the turn rows of one attempt, from one
+    /// consistent revision of the projection.
+    #[cfg(feature = "local-engage")]
+    pub(super) async fn engagement_evidence(
+        &self,
+        file: std::fs::File,
+        correlation: crate::domain::models::CorrelationId,
+        attempt: AgentId,
+    ) -> Result<(Vec<EngageRow>, Vec<TurnRow>), JournalError> {
+        self.read_visit_projection(file, move |index| {
+            (
+                index.engagements(&correlation),
+                index.attempt_turns(&attempt),
+            )
+        })
+        .await
     }
 
     pub async fn append_alias(
@@ -1562,6 +1689,60 @@ pub enum RecoveryError {
     Restore(String),
 }
 
+#[cfg(test)]
+mod engagement_recognition_tests {
+    use super::*;
+    use crate::domain::models::CorrelationId;
+    use crate::domain::models::artifact::ContentHash;
+    use crate::domain::models::orchestration_room::LocalEngageReceipt;
+
+    /// A journal holding `local_engagement` rows written by a `local-engage` build loads in
+    /// every build (this test is not feature-gated), and the room projection hides them.
+    #[tokio::test]
+    async fn feature_written_engagement_rows_load_in_every_build_and_stay_hidden() {
+        let workspace = tempfile::tempdir().unwrap();
+        let journal = NodeJournal::open_workspace(workspace.path()).await.unwrap();
+        let attempt = AgentId::new();
+        let digest = ContentHash::from_bytes([0x11; 32]);
+        for receipt in [
+            LocalEngageReceipt::Recorded,
+            LocalEngageReceipt::Attached {
+                request: "private-request".into(),
+            },
+            LocalEngageReceipt::Unknown,
+        ] {
+            journal
+                .append_room(RoomEvent::LocalEngagement {
+                    root: "root".into(),
+                    attempt: attempt.clone(),
+                    correlation: CorrelationId::new("private-correlation"),
+                    digest,
+                    receipt,
+                })
+                .await
+                .unwrap();
+        }
+        let raw = std::fs::read_to_string(journal.path()).unwrap();
+        assert_eq!(raw.matches("\"event\":\"local_engagement\"").count(), 3);
+        let events: Vec<RoomEvent> = journal
+            .load()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|entry| match entry.record {
+                JournalRecord::Room(event) => Some(event),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events.len(), 3);
+        let id = OrchestrationRoomId::new();
+        assert_eq!(
+            OrchestrationRoom::project(id.clone(), events),
+            OrchestrationRoom::project(id, [])
+        );
+    }
+}
+
 #[cfg(all(test, feature = "session-visit"))]
 mod visit_append_tests {
     use super::*;
@@ -1669,6 +1850,97 @@ mod visit_append_tests {
             3
         );
         assert_eq!(other.load().await.unwrap().len(), 3);
+    }
+
+    /// ENG-05: the conditional bounded append evaluates its check on the validated
+    /// projection before writing, and a failed check writes nothing.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn checked_append_writes_nothing_when_its_check_fails() {
+        use crate::domain::models::CorrelationId;
+        use crate::domain::models::orchestration_room::LocalEngageReceipt;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let journal = NodeJournal::open_workspace(workspace.path()).await.unwrap();
+        let correlation = CorrelationId::new("checked");
+        let attempt = AgentId::new();
+        let event = RoomEvent::LocalEngagement {
+            root: "root".into(),
+            attempt: attempt.clone(),
+            correlation: correlation.clone(),
+            digest: ContentHash::default(),
+            receipt: LocalEngageReceipt::Recorded,
+        };
+        let refused = journal
+            .append_room_bounded_checked(
+                event.clone(),
+                65536,
+                correlation.clone(),
+                attempt.clone(),
+                |_rows, _turns| false,
+            )
+            .await;
+        assert!(refused.is_err());
+        assert_eq!(std::fs::metadata(journal.path()).unwrap().len(), 0);
+        for expected_rows in [0, 1] {
+            journal
+                .append_room_bounded_checked(
+                    event.clone(),
+                    65536,
+                    correlation.clone(),
+                    attempt.clone(),
+                    move |rows, _turns| rows.len() == expected_rows,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(journal.load().await.unwrap().len(), 2);
+    }
+
+    /// ENG-04: an obligation row appended through the bounded, indexed path keeps the
+    /// projection and the ordinary append in step, is not a Visit conflict, and is refused
+    /// (writing nothing) when it would pass its byte budget.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn bounded_obligation_rows_keep_the_projection_consistent_and_respect_the_budget() {
+        let workspace = tempfile::tempdir().unwrap();
+        let journal = NodeJournal::open_workspace(workspace.path()).await.unwrap();
+        let node = AgentId::new();
+        let id = crate::domain::models::CorrelationId::new("obligation");
+        for expected in [1, 2] {
+            let row = journal
+                .append_obligation_accepted_bounded(node.clone(), id.clone(), 65536)
+                .await
+                .unwrap();
+            assert_eq!(row.seq, expected, "an obligation row never conflicts");
+        }
+        let len = std::fs::metadata(journal.path()).unwrap().len() as usize;
+        let refused = journal
+            .append_obligation_discharged_bounded(node.clone(), id.clone(), len)
+            .await;
+        assert!(refused.is_err());
+        assert_eq!(
+            std::fs::metadata(journal.path()).unwrap().len() as usize,
+            len
+        );
+
+        let discharged = journal
+            .append_obligation_discharged_bounded(node.clone(), id, 65536)
+            .await
+            .unwrap();
+        assert_eq!(discharged.seq, 3);
+        // The ordinary append and a bounded Visit row both continue the same sequence.
+        let alias = journal
+            .append_alias(node.clone(), "worker".into())
+            .await
+            .unwrap();
+        assert_eq!(alias.seq, 4);
+        let visit_row = journal
+            .append_room_bounded(turn(node, 1), 65536)
+            .await
+            .unwrap();
+        assert_eq!(visit_row.seq, 5);
+        assert_eq!(journal.load().await.unwrap().len(), 5);
     }
 }
 

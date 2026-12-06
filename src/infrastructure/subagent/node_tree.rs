@@ -17,7 +17,11 @@ use crate::domain::models::{
     AgentId, CapabilityTokenId, CorrelationId, HostBinding, JournalRecord, Op,
     RegisteredCapability, RoomEvent, SpawnLimitKind, SubagentError,
 };
+#[cfg(feature = "local-engage")]
+use crate::infrastructure::subagent::local_engagement::ENGAGE_SETTLE_HEADROOM;
 use crate::infrastructure::subagent::node_handle::{NodeHandle, NodeHandleError};
+#[cfg(feature = "local-engage")]
+use crate::infrastructure::subagent::node_journal::MAX_VISIT_JOURNAL_BYTES;
 use crate::infrastructure::subagent::node_journal::NodeJournal;
 
 pub const MAX_DEPTH: usize = 3;
@@ -219,12 +223,152 @@ struct NodeTreeInner {
     predecessor_of: HashMap<AgentId, AgentId>,
     /// node → outstanding `MustReport` correlation ids awaiting discharge.
     pending_obligations: HashMap<AgentId, std::collections::HashSet<CorrelationId>>,
+    /// node → operator-instruction obligations with their dispatch gates (a subset of
+    /// `pending_obligations`; see `arm_operator_dispatch`).
+    #[cfg(feature = "local-engage")]
+    operator_obligations: HashMap<AgentId, HashMap<CorrelationId, OperatorObligation>>,
     /// Story 17.5b — per-agent durable `WaitReason` SIDE-TABLE (not on the
     /// pinned `AgentNode`, per R-3). Populated by `stamp_wait_reason`,
     /// consulted by `raise_due_hazards` and `list()` so the stamped reason
     /// reaches the hazard policy (R-2) and the Agents panel (AC8). Cleared on
     /// any non-`Waiting` transition (mirrors `waiting_since`).
     wait_reasons: HashMap<AgentId, crate::domain::models::WaitReason>,
+}
+
+/// Lock-free linearization point between an operator instruction's first provider poll and
+/// a kill: `Armed` until the runner's `try_dispatch` (at the actual first poll) or the
+/// registry's `revoke` (under the registry write lock, in the terminal accounting) wins
+/// the compare-and-swap. It holds no lock and never awaits.
+#[cfg(feature = "local-engage")]
+#[derive(Debug, Default)]
+pub struct OperatorDispatchGate {
+    state: std::sync::atomic::AtomicU8,
+}
+
+#[cfg(feature = "local-engage")]
+impl OperatorDispatchGate {
+    const ARMED: u8 = 0;
+    const DISPATCHED: u8 = 1;
+    const REVOKED: u8 = 2;
+
+    /// `Armed -> Dispatched`; false if the gate was revoked (or already dispatched).
+    pub fn try_dispatch(&self) -> bool {
+        self.state
+            .compare_exchange(
+                Self::ARMED,
+                Self::DISPATCHED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// `Armed -> Revoked`; true iff the request was never dispatched (an already revoked
+    /// gate also reports true), false if it was dispatched.
+    pub fn revoke(&self) -> bool {
+        match self.state.compare_exchange(
+            Self::ARMED,
+            Self::REVOKED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(current) => current == Self::REVOKED,
+        }
+    }
+
+    pub fn is_dispatched(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::DISPATCHED
+    }
+
+    fn is_revoked(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::REVOKED
+    }
+}
+
+/// One admitted operator obligation's registry entry.
+#[cfg(feature = "local-engage")]
+struct OperatorObligation {
+    gate: Arc<OperatorDispatchGate>,
+    /// A bounded discharge row could not be written; the next terminal accounting writes
+    /// that discharge instead of a violation.
+    discharge_at_terminal: bool,
+}
+
+impl NodeTreeInner {
+    /// Drop one pending obligation (and any operator entry for it); whether it was pending.
+    fn remove_pending_locked(&mut self, node: &AgentId, correlation: &CorrelationId) -> bool {
+        #[cfg(feature = "local-engage")]
+        self.forget_operator(node, correlation);
+        let Some(pending) = self.pending_obligations.get_mut(node) else {
+            return false;
+        };
+        let removed = pending.remove(correlation);
+        if pending.is_empty() {
+            self.pending_obligations.remove(node);
+        }
+        removed
+    }
+
+    #[cfg(feature = "local-engage")]
+    fn forget_operator(&mut self, node: &AgentId, correlation: &CorrelationId) {
+        if let Some(entries) = self.operator_obligations.get_mut(node) {
+            entries.remove(correlation);
+            if entries.is_empty() {
+                self.operator_obligations.remove(node);
+            }
+        }
+    }
+
+    /// Whether this pending obligation is an operator instruction proven never dispatched:
+    /// `revoke` is allowed and wins the gate, or its discharge was deferred (which is only
+    /// ever recorded for a proven non-dispatch). A deferred entry's gate is revoked too, so
+    /// a confirmed terminal state leaves no armed gate behind.
+    #[cfg(feature = "local-engage")]
+    fn operator_non_dispatch(
+        &self,
+        node: &AgentId,
+        correlation: &CorrelationId,
+        revoke: bool,
+    ) -> bool {
+        self.operator_obligations
+            .get(node)
+            .and_then(|entries| entries.get(correlation))
+            .is_some_and(|entry| {
+                let revoked = revoke && entry.gate.revoke();
+                entry.discharge_at_terminal || revoked
+            })
+    }
+
+    /// The journal records settling every pending obligation of `node` at its terminal
+    /// state, in correlation order: `ObligationDischarged` for an operator instruction
+    /// proven never dispatched, `ObligationViolation` for everything else.
+    fn terminal_obligation_records(&self, node: &AgentId, revoke: bool) -> Vec<JournalRecord> {
+        #[cfg(not(feature = "local-engage"))]
+        let _ = revoke;
+        let mut obligations = self
+            .pending_obligations
+            .get(node)
+            .map(|pending| pending.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        obligations.sort_by(|left, right| left.0.cmp(&right.0));
+        obligations
+            .into_iter()
+            .map(|correlation_id| {
+                #[cfg(feature = "local-engage")]
+                if self.operator_non_dispatch(node, &correlation_id, revoke) {
+                    return JournalRecord::ObligationDischarged {
+                        node: node.clone(),
+                        correlation_id,
+                    };
+                }
+                JournalRecord::ObligationViolation {
+                    node: node.clone(),
+                    correlation_id,
+                }
+            })
+            .collect()
+    }
 }
 
 // ── Legacy compatibility types ──────────────────────────────────────────────
@@ -504,6 +648,8 @@ impl NodeTree {
             aliases: HashMap::new(),
             predecessor_of: HashMap::new(),
             pending_obligations: HashMap::new(),
+            #[cfg(feature = "local-engage")]
+            operator_obligations: HashMap::new(),
             wait_reasons: HashMap::new(),
         })
     }
@@ -766,18 +912,7 @@ impl NodeTree {
 
     /// Discharge a previously noted `MustReport` obligation.
     pub async fn discharge_obligation(&self, node: &AgentId, correlation_id: &CorrelationId) {
-        let removed = {
-            let mut guard = self.inner.write().await;
-            if let Some(pending) = guard.pending_obligations.get_mut(node) {
-                let removed = pending.remove(correlation_id);
-                if pending.is_empty() {
-                    guard.pending_obligations.remove(node);
-                }
-                removed
-            } else {
-                false
-            }
-        };
+        let removed = self.remove_pending(node, correlation_id).await;
         if removed
             && let Some(journal) = &self.journal
             && let Err(error) = journal
@@ -786,6 +921,149 @@ impl NodeTree {
         {
             tracing::error!(node = %node, %error, "durable obligation-discharged append failed");
         }
+    }
+
+    /// Drop one pending obligation from memory (and its operator entry); whether it was
+    /// pending.
+    async fn remove_pending(&self, node: &AgentId, correlation_id: &CorrelationId) -> bool {
+        let mut guard = self.inner.write().await;
+        guard.remove_pending_locked(node, correlation_id)
+    }
+
+    /// [`Self::note_obligation`] for the operator handoff: the durable row goes through the
+    /// bounded, indexed journal append (no whole-journal read) and is refused, with nothing
+    /// recorded in memory or on disk, when it cannot be written within `max_bytes`. The
+    /// obligation also gets an operator registry entry with a fresh dispatch gate (same
+    /// lock step as the pending insert).
+    #[cfg(feature = "local-engage")]
+    pub(super) async fn note_obligation_bounded(
+        &self,
+        node: &AgentId,
+        correlation_id: CorrelationId,
+        max_bytes: usize,
+    ) -> Result<(), crate::infrastructure::subagent::JournalError> {
+        {
+            let mut guard = self.inner.write().await;
+            guard
+                .pending_obligations
+                .entry(node.clone())
+                .or_default()
+                .insert(correlation_id.clone());
+            guard
+                .operator_obligations
+                .entry(node.clone())
+                .or_default()
+                .insert(
+                    correlation_id.clone(),
+                    OperatorObligation {
+                        gate: Arc::new(OperatorDispatchGate::default()),
+                        discharge_at_terminal: false,
+                    },
+                );
+        }
+        if let Some(journal) = &self.journal
+            && let Err(error) = journal
+                .append_obligation_accepted_bounded(node.clone(), correlation_id.clone(), max_bytes)
+                .await
+        {
+            self.remove_pending(node, &correlation_id).await;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// The runner's dispatch gate for an operator instruction. Under the registry write
+    /// lock (the same lock the terminal paths revoke under), returns the instruction's gate
+    /// only if the node exists, is not terminal or tearing down, the correlation is still
+    /// pending, and the gate is not revoked. It does not change the gate: the runner calls
+    /// [`OperatorDispatchGate::try_dispatch`] at the actual first poll of the provider
+    /// future. `None` means the runner must not call the provider.
+    #[cfg(feature = "local-engage")]
+    pub async fn arm_operator_dispatch(
+        &self,
+        node: &AgentId,
+        correlation: &CorrelationId,
+    ) -> Option<Arc<OperatorDispatchGate>> {
+        let guard = self.inner.write().await;
+        let live = guard
+            .nodes
+            .get(node)
+            .is_some_and(|node| !node.state.is_terminal())
+            && !guard.tearing_down.contains(node);
+        let pending = guard
+            .pending_obligations
+            .get(node)
+            .is_some_and(|set| set.contains(correlation));
+        let entry = guard.operator_obligations.get(node)?.get(correlation)?;
+        (live && pending && !entry.gate.is_revoked()).then(|| entry.gate.clone())
+    }
+
+    /// Discharge an operator obligation: the bounded `ObligationDischarged` row (at the
+    /// Visit scan budget) is written FIRST, under the registry write lock, and only on
+    /// success is the obligation removed from pending and from the operator registry. If
+    /// the row cannot be written (cap or I/O) nothing is dropped: the obligation stays
+    /// pending, is flagged `discharge_at_terminal`, and the next terminal accounting of the
+    /// node writes the discharge instead of a violation. Without a journal this is a
+    /// memory-only settle.
+    #[cfg(feature = "local-engage")]
+    pub async fn discharge_operator_obligation(&self, node: &AgentId, correlation: &CorrelationId) {
+        let mut guard = self.inner.write().await;
+        let pending = guard
+            .pending_obligations
+            .get(node)
+            .is_some_and(|set| set.contains(correlation));
+        if !pending {
+            return;
+        }
+        if let Some(journal) = &self.journal
+            && let Err(error) = journal
+                .append_obligation_discharged_bounded(
+                    node.clone(),
+                    correlation.clone(),
+                    MAX_VISIT_JOURNAL_BYTES,
+                )
+                .await
+        {
+            if let Some(entry) = guard
+                .operator_obligations
+                .get_mut(node)
+                .and_then(|entries| entries.get_mut(correlation))
+            {
+                entry.discharge_at_terminal = true;
+            }
+            tracing::error!(node = %node, %error, "operator obligation discharge deferred");
+            return;
+        }
+        guard.remove_pending_locked(node, correlation);
+    }
+
+    /// [`Self::mark_tainted`] with a bounded durable checkpoint. Memory taint is set first
+    /// and is monotone; `Err` means the durable checkpoint could not be written within the
+    /// Visit scan budget (the caller must then not treat the ingest as durably tainted).
+    /// The checkpoint is written on every call for a durable node, so a retry after a
+    /// failed write persists it; `Ok(true)` means the taint was newly set in memory.
+    #[cfg(feature = "local-engage")]
+    pub async fn mark_tainted_bounded(
+        &self,
+        agent_id: &AgentId,
+    ) -> Result<bool, crate::infrastructure::subagent::JournalError> {
+        let (changed, checkpoint) = {
+            let mut guard = self.inner.write().await;
+            if let Some(node) = guard.nodes.get_mut(agent_id) {
+                let changed = !node.tainted;
+                node.tainted = true;
+                let durable = !matches!(node.ownership, OwnershipKind::Self_(_));
+                (changed, durable.then(|| node.checkpoint()))
+            } else {
+                (false, None)
+            }
+        };
+        if let (Some(checkpoint), Some(journal)) = (checkpoint, &self.journal) {
+            journal
+                .append_checkpoint_bounded(checkpoint, MAX_VISIT_JOURNAL_BYTES)
+                .await?;
+        }
+        Ok(changed)
     }
 
     /// Rebuild the in-memory pending obligation set during recovery (the
@@ -1977,18 +2255,11 @@ impl NodeTree {
             if durable {
                 records.push(JournalRecord::Checkpoint(checkpoint));
                 records.push(JournalRecord::Room(room_event.clone()));
-                let mut obligations = guard
-                    .pending_obligations
-                    .get(id)
-                    .map(|pending| pending.iter().cloned().collect::<Vec<_>>())
-                    .unwrap_or_default();
-                obligations.sort_by(|left, right| left.0.cmp(&right.0));
-                records.extend(obligations.into_iter().map(|correlation_id| {
-                    JournalRecord::ObligationViolation {
-                        node: id.clone(),
-                        correlation_id,
-                    }
-                }));
+                // Same accounting as the generic terminal path of `try_set_state`. If the
+                // batch below fails, the state reverts and pending/operator entries are
+                // kept; any gate revoked here stays revoked, so that instruction is simply
+                // never sent (fail safe).
+                records.extend(guard.terminal_obligation_records(id, true));
             }
             updates.push((
                 id.clone(),
@@ -2013,6 +2284,8 @@ impl NodeTree {
         for (id, _, durable, _) in &updates {
             if *durable && self.journal.is_some() {
                 guard.pending_obligations.remove(id);
+                #[cfg(feature = "local-engage")]
+                guard.operator_obligations.remove(id);
             }
         }
         drop(guard);
@@ -2107,22 +2380,18 @@ impl NodeTree {
             JournalRecord::Checkpoint(checkpoint),
             JournalRecord::Room(room_event.clone()),
         ];
-        let mut terminal_violations = if target.is_terminal() {
-            guard
-                .pending_obligations
-                .get(agent_id)
-                .map(|pending| pending.iter().cloned().collect::<Vec<_>>())
-                .unwrap_or_default()
+        // A node reaching a terminal state settles every pending obligation. The same
+        // accounting runs in `checkpoint_cancelled_batch`: operator obligations proven
+        // never dispatched are discharged, everything else is violated. Gates are revoked
+        // whenever the node becomes terminal, journal or not: a kill is confirmed by the
+        // in-memory state, so no first provider poll may win the gate afterwards.
+        let terminal_records = if target.is_terminal() {
+            guard.terminal_obligation_records(agent_id, durable)
         } else {
             Vec::new()
         };
-        terminal_violations.sort_by(|left, right| left.0.cmp(&right.0));
-        records.extend(terminal_violations.iter().cloned().map(|correlation_id| {
-            JournalRecord::ObligationViolation {
-                node: agent_id.clone(),
-                correlation_id,
-            }
-        }));
+        let settled_any = !terminal_records.is_empty();
+        records.extend(terminal_records);
         if durable
             && let Some(journal) = &self.journal
             && let Err(error) = journal.append_atomic_batch(records).await
@@ -2142,8 +2411,10 @@ impl NodeTree {
             return Err(SetStateError::Durability(error.to_string()));
         }
 
-        if durable && self.journal.is_some() && !terminal_violations.is_empty() {
+        if durable && self.journal.is_some() && settled_any {
             guard.pending_obligations.remove(agent_id);
+            #[cfg(feature = "local-engage")]
+            guard.operator_obligations.remove(agent_id);
         }
         // 17.5b: a committed transition out of `Waiting` wipes the stamped
         // reason (mirrors `waiting_since`). The stamp is always re-applied
@@ -2464,6 +2735,31 @@ impl Default for NodeTree {
     }
 }
 
+/// The operator-handoff view of the registry: the addressed attempt is still a running,
+/// owned, local node whose runner can take a command.
+#[cfg(feature = "local-engage")]
+#[async_trait::async_trait]
+impl crate::infrastructure::subagent::local_engagement::EngageRegistry for NodeTree {
+    async fn engage_target_available(&self, attempt: &AgentId) -> bool {
+        let Some(node) = self.delivery_target(attempt).await else {
+            return false;
+        };
+        node.state == NodeState::Running
+            && node.ownership == OwnershipKind::Owned
+            && !node.awaiting_resume
+            && matches!(
+                node.handle,
+                NodeHandle::Local { cancel_token, command_tx }
+                    if !cancel_token.is_cancelled() && !command_tx.is_closed()
+            )
+    }
+}
+
+/// The host's custody grant for one operator handoff: `custody(enqueue)` runs the
+/// synchronous `enqueue` only while the grant is held and reports whether it ran.
+#[cfg(feature = "local-engage")]
+type Custody<'a> = &'a (dyn for<'b> Fn(&'b mut (dyn FnMut() + 'b)) -> bool + Send + Sync);
+
 /// Local R1 implementation of the AgentMessageBus send-side port.
 ///
 /// R2 plugs a transport-backed implementation into the same port. R1 only routes
@@ -2486,6 +2782,121 @@ impl crate::domain::ports::AgentMessageBus for LocalMessageBus {
         to: &AgentId,
         env: crate::domain::models::Envelope<crate::domain::models::AgentMessage>,
     ) -> Result<crate::domain::models::DeliveryOutcome, crate::domain::ports::DeliveryError> {
+        self.deliver_inner(
+            to,
+            env,
+            #[cfg(feature = "local-engage")]
+            None,
+            #[cfg(feature = "local-engage")]
+            None,
+        )
+        .await
+    }
+
+    #[cfg(feature = "local-engage")]
+    async fn deliver_operator_instruction(
+        &self,
+        to: &AgentId,
+        env: crate::domain::models::Envelope<crate::domain::models::AgentMessage>,
+        writer: &tokio_util::sync::CancellationToken,
+        custody: &(dyn for<'a> Fn(&'a mut (dyn FnMut() + 'a)) -> bool + Send + Sync),
+    ) -> Result<crate::domain::models::DeliveryOutcome, crate::domain::ports::DeliveryError> {
+        use crate::domain::models::{MessageKind, RefuseReason};
+        use crate::domain::ports::DeliveryError;
+
+        if writer.is_cancelled()
+            || &env.header.recipient != to
+            || env.header.sender != AgentId::local_operator()
+            || env.header.verified_peer_id.is_some()
+            || env.header.kind != MessageKind::PeerMessage
+        {
+            return Err(DeliveryError::Refused(RefuseReason::Unavailable));
+        }
+        self.deliver_inner(to, env, Some(writer), Some(custody))
+            .await
+    }
+}
+
+impl LocalMessageBus {
+    /// Record the `MustReport` obligation durably. The operator handoff is admitted through
+    /// the bounded append and is refused (`false`) when it cannot be recorded; every other
+    /// delivery keeps its best-effort journal write.
+    async fn admit_obligation(&self, to: &AgentId, id: &CorrelationId, operator: bool) -> bool {
+        #[cfg(feature = "local-engage")]
+        if operator {
+            // Allowance for the obligation row itself above the per-engagement headroom.
+            let bound = MAX_VISIT_JOURNAL_BYTES - ENGAGE_SETTLE_HEADROOM + 2 * 1024;
+            return match self
+                .node_tree
+                .note_obligation_bounded(to, id.clone(), bound)
+                .await
+            {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(node = %to, %error, "operator obligation was not admitted");
+                    false
+                }
+            };
+        }
+        #[cfg(not(feature = "local-engage"))]
+        let _ = operator;
+        self.node_tree.note_obligation(to, id.clone()).await;
+        true
+    }
+
+    /// Undo a noted obligation. The operator path discharges durable-first
+    /// (`discharge_operator_obligation`): a rollback whose discharge row cannot be written
+    /// keeps the obligation pending and flagged, so memory never claims a discharge the
+    /// journal lacks and the node's terminal accounting writes it.
+    async fn undo_obligation(&self, to: &AgentId, id: &CorrelationId, operator: bool) {
+        #[cfg(feature = "local-engage")]
+        if operator {
+            self.node_tree.discharge_operator_obligation(to, id).await;
+            return;
+        }
+        #[cfg(not(feature = "local-engage"))]
+        let _ = operator;
+        self.node_tree.discharge_obligation(to, id).await;
+    }
+
+    /// Whether `to` is still the running, owned, local node (same command channel) that
+    /// `target` described when the handoff began.
+    #[cfg(feature = "local-engage")]
+    async fn still_the_running_node(&self, to: &AgentId, target: &DeliveryTarget) -> bool {
+        self.node_tree
+            .delivery_target(to)
+            .await
+            .is_some_and(|node| {
+                node.state == NodeState::Running
+                    && node.ownership == OwnershipKind::Owned
+                    && !node.awaiting_resume
+                    && match (&target.handle, node.handle) {
+                        (
+                            NodeHandle::Local {
+                                command_tx: original,
+                                ..
+                            },
+                            NodeHandle::Local {
+                                command_tx: current,
+                                cancel_token,
+                            },
+                        ) => {
+                            current.same_channel(original)
+                                && !current.is_closed()
+                                && !cancel_token.is_cancelled()
+                        }
+                        _ => false,
+                    }
+            })
+    }
+
+    async fn deliver_inner(
+        &self,
+        to: &AgentId,
+        env: crate::domain::models::Envelope<crate::domain::models::AgentMessage>,
+        #[cfg(feature = "local-engage")] writer: Option<&tokio_util::sync::CancellationToken>,
+        #[cfg(feature = "local-engage")] custody: Option<Custody<'_>>,
+    ) -> Result<crate::domain::models::DeliveryOutcome, crate::domain::ports::DeliveryError> {
         use crate::domain::models::{
             AgentDelivery, DeliveryDisposition, DeliveryMode, DeliveryOutcome, MessageKind, Op,
             RefuseReason, delivery_decision,
@@ -2501,6 +2912,25 @@ impl crate::domain::ports::AgentMessageBus for LocalMessageBus {
         let disposition = self.policy.decide(&env.header, target.ownership);
         let response_policy = self.policy.response_policy(&env.header);
         let mode = delivery_decision(target.state);
+        let is_must_report = disposition == DeliveryDisposition::MustReport;
+        // The operator handoff has one refusal reason, `Unavailable`, for every target that
+        // is not a running, owned, must-report, live local node (including a terminal or
+        // awaiting-resume one), so it is judged before the generic reasons below.
+        #[cfg(feature = "local-engage")]
+        if writer.is_some() {
+            let local_and_live = matches!(
+                &target.handle,
+                NodeHandle::Local { cancel_token, .. } if !cancel_token.is_cancelled()
+            );
+            if target.state != NodeState::Running
+                || target.ownership != OwnershipKind::Owned
+                || target.awaiting_resume
+                || !is_must_report
+                || !local_and_live
+            {
+                return Err(DeliveryError::Refused(RefuseReason::Unavailable));
+            }
+        }
         if mode == DeliveryMode::Refuse {
             return Err(DeliveryError::Refused(RefuseReason::TerminalState));
         }
@@ -2514,35 +2944,81 @@ impl crate::domain::ports::AgentMessageBus for LocalMessageBus {
         let correlation_id = env.header.correlation_id.clone();
         let sender = env.header.sender.clone();
         let discharges_obligation = env.header.kind == MessageKind::OwnerReport;
-        let is_must_report = disposition == DeliveryDisposition::MustReport;
+        #[cfg(feature = "local-engage")]
+        let operator = writer.is_some();
+        #[cfg(not(feature = "local-engage"))]
+        let operator = false;
 
         // Record the obligation durably BEFORE the message becomes visible, so a
         // fast OwnerReport cannot be processed (and discharge) before it exists.
-        if is_must_report {
-            self.node_tree
-                .note_obligation(to, correlation_id.clone())
-                .await;
+        if is_must_report && !self.admit_obligation(to, &correlation_id, operator).await {
+            return Err(DeliveryError::Refused(RefuseReason::Unavailable));
+        }
+
+        #[cfg(feature = "local-engage")]
+        if let Some(custody) = custody {
+            // Revalidate after obligation journal I/O but before reserving: the custody
+            // grant and the writer first (synchronous steps), then the node. There must be
+            // no await with an unhanded-off mailbox slot.
+            let held = custody(&mut || {}) && writer.is_some_and(|w| !w.is_cancelled());
+            if !held || !self.still_the_running_node(to, &target).await {
+                self.undo_obligation(to, &correlation_id, operator).await;
+                return Err(DeliveryError::Refused(RefuseReason::Unavailable));
+            }
         }
 
         // Story 14-4a (AC1) — reserve a slot BEFORE try_send; the atomic
         // fetch_update closes the TOCTOU window.
         if target.mailbox_budget.reserve().is_err() {
             if is_must_report {
-                self.node_tree
-                    .discharge_obligation(to, &correlation_id)
-                    .await;
+                self.undo_obligation(to, &correlation_id, operator).await;
             }
             return Err(DeliveryError::Full(to.clone()));
         }
 
         match target.handle {
-            NodeHandle::Local { command_tx, .. } => {
-                match command_tx.try_send(Op::Deliver(AgentDelivery::new_with_response_policy(
+            NodeHandle::Local {
+                command_tx,
+                cancel_token: _cancel_token,
+            } => {
+                let op = Op::Deliver(AgentDelivery::new_with_response_policy(
                     env,
                     mode,
                     disposition,
                     response_policy,
-                ))) {
+                ));
+                // The operator handoff enqueues only inside its custody gate: the exact
+                // grant is rechecked and its withdrawal excluded for the synchronous send.
+                // The writer and node cancellation are judged inside that same callback,
+                // immediately before `try_send`, so a cancel that fires while the gate is
+                // being entered still refuses; a lost op is dropped and `sent` stays `None`.
+                #[cfg(feature = "local-engage")]
+                let sent = match custody {
+                    Some(custody) => {
+                        let mut op = Some(op);
+                        let mut sent = None;
+                        custody(&mut || {
+                            let node_lost = _cancel_token.is_cancelled();
+                            let writer_lost = writer.is_some_and(|w| w.is_cancelled());
+                            if !(node_lost || writer_lost)
+                                && let Some(op) = op.take()
+                            {
+                                sent = Some(command_tx.try_send(op));
+                            }
+                        });
+                        let Some(sent) = sent else {
+                            // Withdrawn or lost before the enqueue: nothing was sent.
+                            target.mailbox_budget.release();
+                            self.undo_obligation(to, &correlation_id, operator).await;
+                            return Err(DeliveryError::Refused(RefuseReason::Unavailable));
+                        };
+                        sent
+                    }
+                    None => command_tx.try_send(op),
+                };
+                #[cfg(not(feature = "local-engage"))]
+                let sent = command_tx.try_send(op);
+                match sent {
                     Ok(()) => {
                         if discharges_obligation {
                             self.node_tree
@@ -2555,9 +3031,7 @@ impl crate::domain::ports::AgentMessageBus for LocalMessageBus {
                         // Self-release the reservation and undo the obligation.
                         target.mailbox_budget.release();
                         if is_must_report {
-                            self.node_tree
-                                .discharge_obligation(to, &correlation_id)
-                                .await;
+                            self.undo_obligation(to, &correlation_id, operator).await;
                         }
                         match err {
                             tokio::sync::mpsc::error::TrySendError::Full(_) => {
@@ -2574,9 +3048,7 @@ impl crate::domain::ports::AgentMessageBus for LocalMessageBus {
                 // Self-release — remote unsupported; undo any obligation.
                 target.mailbox_budget.release();
                 if is_must_report {
-                    self.node_tree
-                        .discharge_obligation(to, &correlation_id)
-                        .await;
+                    self.undo_obligation(to, &correlation_id, operator).await;
                 }
                 Err(DeliveryError::RemoteUnsupported(to.clone()))
             }
@@ -3210,6 +3682,889 @@ mod tests {
             .await
             .unwrap();
         rx
+    }
+
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn operator_handoff_rechecks_writer_and_rolls_back_its_admission() {
+        use crate::domain::models::DeliveryDisposition;
+        use crate::domain::ports::{DeliveryError, DeliveryPolicy};
+        use tokio_util::sync::CancellationToken;
+
+        // The original writer is alive before routing. Drop its lease during
+        // policy selection, after the guarded call's first writer check.
+        struct LoseWriter(CancellationToken);
+        impl DeliveryPolicy for LoseWriter {
+            fn decide(
+                &self,
+                _header: &crate::domain::models::MessageHeader,
+                _ownership: OwnershipKind,
+            ) -> DeliveryDisposition {
+                self.0.cancel();
+                DeliveryDisposition::MustReport
+            }
+        }
+
+        let tree = NodeTree::new();
+        let node = AgentId::from_validated("child");
+        let mut commands = register_live_agent(&tree, &node).await;
+        tree.try_set_state(&node, NodeState::Running).await.unwrap();
+        let writer = CancellationToken::new();
+        let bus = LocalMessageBus::new(tree.clone(), Arc::new(LoseWriter(writer.clone())));
+        let mut env = make_envelope("local diagnostic instruction", "lost-writer");
+        env.header.sender = AgentId::local_operator();
+        let correlation = env.header.correlation_id.clone();
+        assert_eq!(
+            bus.deliver_operator_instruction(&node, env, &writer, &grant)
+                .await,
+            Err(DeliveryError::Refused(
+                crate::domain::models::RefuseReason::Unavailable
+            )),
+        );
+        assert!(writer.is_cancelled());
+        assert!(matches!(
+            commands.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let budget = tree.mailbox_budget(&node).await.unwrap();
+        assert_eq!(budget.reserved_total(), 1);
+        assert_eq!(budget.released_total(), 1);
+        assert_eq!(budget.current(), 0);
+        assert!(
+            !tree
+                .inner
+                .read()
+                .await
+                .pending_obligations
+                .get(&node)
+                .is_some_and(|pending| pending.contains(&correlation))
+        );
+    }
+
+    /// Fixed relationship answer for the operator handoff table.
+    #[cfg(feature = "local-engage")]
+    struct FixedDisposition {
+        must_report: bool,
+    }
+
+    #[cfg(feature = "local-engage")]
+    impl crate::domain::ports::DeliveryPolicy for FixedDisposition {
+        fn decide(
+            &self,
+            _header: &crate::domain::models::MessageHeader,
+            _ownership: OwnershipKind,
+        ) -> crate::domain::models::DeliveryDisposition {
+            if self.must_report {
+                crate::domain::models::DeliveryDisposition::MustReport
+            } else {
+                crate::domain::models::DeliveryDisposition::MayRefuse
+            }
+        }
+    }
+
+    /// The custody grant of a handoff that is never withdrawn.
+    #[cfg(feature = "local-engage")]
+    fn grant(enqueue: &mut dyn FnMut()) -> bool {
+        enqueue();
+        true
+    }
+
+    /// A node registered with a live command channel, and the token its runner would watch.
+    #[cfg(feature = "local-engage")]
+    async fn register_operator_target(
+        tree: &NodeTree,
+        node: &AgentId,
+        ownership: OwnershipKind,
+    ) -> (mpsc::Receiver<Op>, tokio_util::sync::CancellationToken) {
+        let (tx, rx) = mpsc::channel::<Op>(512);
+        let (status_tx, _status_rx) = watch::channel(NodeState::Created);
+        let (_metrics_tx, metrics_rx) = watch::channel(AgentMetrics::default());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let handle = AgentHandle {
+            isolated: false,
+            agent_id: node.clone(),
+            token: CapabilityTokenId::nil(),
+            command_tx: tx,
+            cancel_token: cancel.clone(),
+            depth: 1,
+            subagent_type: String::from("test"),
+            spawned_at: 0,
+            status: status_tx,
+            metrics: metrics_rx,
+            mailbox_budget: MailboxBudget::new(),
+        };
+        tree.register_with_identity(
+            node.clone(),
+            AgentId::root(),
+            handle,
+            ownership,
+            NodeOrigin::Subagent,
+        )
+        .await
+        .unwrap();
+        (rx, cancel)
+    }
+
+    #[cfg(feature = "local-engage")]
+    async fn journaled_tree() -> (tempfile::TempDir, Arc<NodeJournal>, NodeTree) {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Arc::new(NodeJournal::open_workspace(dir.path()).await.unwrap());
+        let tree = NodeTree::new().with_journal(journal.clone());
+        (dir, journal, tree)
+    }
+
+    /// Encoded size of one journal line, with a 13-digit stamp as every real append writes.
+    #[cfg(feature = "local-engage")]
+    fn row_bytes(seq: u64, record: JournalRecord) -> usize {
+        let entry = crate::domain::models::JournalEntry::new(seq, record, 1_700_000_000_000);
+        serde_json::to_vec(&entry).unwrap().len() + 1
+    }
+
+    #[cfg(feature = "local-engage")]
+    fn accepted_row(node: &AgentId, correlation: &str) -> JournalRecord {
+        JournalRecord::ObligationAccepted {
+            node: node.clone(),
+            correlation_id: CorrelationId::new(correlation),
+        }
+    }
+
+    #[cfg(feature = "local-engage")]
+    async fn next_seq(journal: &NodeJournal) -> u64 {
+        let entries = journal.load().await.unwrap();
+        entries.last().map_or(1, |entry| entry.seq + 1)
+    }
+
+    /// Append one valid, padded `Successor` row (taking sequence number `seq`) so the
+    /// journal is exactly `len` bytes long.
+    #[cfg(feature = "local-engage")]
+    async fn pad_journal(journal: &NodeJournal, seq: u64, len: usize) {
+        let record = |alias: String| JournalRecord::Successor {
+            predecessor: AgentId::from_validated("pad-a"),
+            successor: AgentId::from_validated("pad-b"),
+            alias,
+        };
+        let bare = row_bytes(seq, record(String::new()));
+        let current = std::fs::metadata(journal.path()).unwrap().len() as usize;
+        journal
+            .append(record("a".repeat(len - current - bare)))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(journal.path()).unwrap().len() as usize,
+            len
+        );
+    }
+
+    /// `(accepted, discharged)` obligation rows of a journal; every line must parse, so an
+    /// invalid or torn journal fails the calling test.
+    #[cfg(feature = "local-engage")]
+    fn obligation_counts(entries: &[crate::domain::models::JournalEntry]) -> (usize, usize) {
+        let count = |wanted: fn(&JournalRecord) -> bool| {
+            entries.iter().filter(|entry| wanted(&entry.record)).count()
+        };
+        (
+            count(|record| matches!(record, JournalRecord::ObligationAccepted { .. })),
+            count(|record| matches!(record, JournalRecord::ObligationDischarged { .. })),
+        )
+    }
+
+    /// [`obligation_counts`] read synchronously from the file, for use inside a hook.
+    #[cfg(feature = "local-engage")]
+    fn obligation_rows_on_disk(path: &std::path::Path) -> (usize, usize) {
+        let entries: Vec<_> = std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<crate::domain::models::JournalEntry>(line).unwrap())
+            .collect();
+        obligation_counts(&entries)
+    }
+
+    /// Where a handoff loses what authorizes it. Every `After...` variant fires from the
+    /// custody hook's first call, which the bus makes only after the obligation row is
+    /// durable (the hook asserts that), and before the mailbox slot is reserved or sent.
+    #[cfg(feature = "local-engage")]
+    #[derive(Clone, Copy, PartialEq)]
+    enum Loss {
+        Never,
+        WriterAfterObligation,
+        NodeAfterObligation,
+        CustodyAfterObligation,
+        CustodyAtEnqueue,
+        WriterAtEnqueue,
+        NodeAtEnqueue,
+    }
+
+    /// AC4: every request outside the operator-to-owned-running-worker shape is refused
+    /// as `Unavailable` with nothing queued, the budget conserved and no obligation left.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn operator_handoff_refuses_every_unbound_request_without_residue() {
+        use crate::domain::models::{MessageKind, PeerId, RefuseReason};
+        use crate::domain::ports::DeliveryError;
+        use tokio_util::sync::CancellationToken;
+
+        struct Case {
+            name: &'static str,
+            writer_cancelled: bool,
+            sender_is_operator: bool,
+            verified_peer: bool,
+            kind: MessageKind,
+            recipient_matches: bool,
+            state: NodeState,
+            awaiting_resume: bool,
+            ownership: OwnershipKind,
+            must_report: bool,
+            loss: Loss,
+        }
+        let base = |name| Case {
+            name,
+            writer_cancelled: false,
+            sender_is_operator: true,
+            verified_peer: false,
+            kind: MessageKind::PeerMessage,
+            recipient_matches: true,
+            state: NodeState::Running,
+            awaiting_resume: false,
+            ownership: OwnershipKind::Owned,
+            must_report: true,
+            loss: Loss::Never,
+        };
+        let cases = [
+            Case {
+                writer_cancelled: true,
+                ..base("writer cancelled before the call")
+            },
+            Case {
+                loss: Loss::WriterAfterObligation,
+                ..base("writer lost after the obligation is durable")
+            },
+            Case {
+                loss: Loss::NodeAfterObligation,
+                ..base("node lost after the obligation is durable")
+            },
+            Case {
+                loss: Loss::CustodyAfterObligation,
+                ..base("custody withdrawn after the obligation is durable")
+            },
+            Case {
+                loss: Loss::CustodyAtEnqueue,
+                ..base("custody withdrawn between the recheck and the enqueue")
+            },
+            Case {
+                loss: Loss::WriterAtEnqueue,
+                ..base("writer lost inside the enqueue callback")
+            },
+            Case {
+                loss: Loss::NodeAtEnqueue,
+                ..base("node lost inside the enqueue callback")
+            },
+            Case {
+                sender_is_operator: false,
+                ..base("sender is not the local operator")
+            },
+            Case {
+                verified_peer: true,
+                ..base("a verified peer id is set")
+            },
+            Case {
+                kind: MessageKind::OwnerReport,
+                ..base("kind is not a peer message")
+            },
+            Case {
+                recipient_matches: false,
+                ..base("recipient differs from the target")
+            },
+            Case {
+                state: NodeState::Created,
+                ..base("target is not running")
+            },
+            Case {
+                state: NodeState::Completed,
+                ..base("target is terminal")
+            },
+            Case {
+                awaiting_resume: true,
+                ..base("target is awaiting resume")
+            },
+            Case {
+                ownership: OwnershipKind::Peer,
+                ..base("target is not owned")
+            },
+            Case {
+                must_report: false,
+                ..base("target is not must-report")
+            },
+        ];
+        let node = AgentId::from_validated("child");
+        let unavailable = Err(DeliveryError::Refused(RefuseReason::Unavailable));
+
+        // Positive control: the unmodified request is handed off exactly once, after one
+        // durable obligation row, through the custody gate's two steps.
+        let (_dir, journal, tree) = journaled_tree().await;
+        let (mut commands, _cancel) =
+            register_operator_target(&tree, &node, OwnershipKind::Owned).await;
+        tree.try_set_state(&node, NodeState::Running).await.unwrap();
+        let bus = LocalMessageBus::new(
+            tree.clone(),
+            Arc::new(FixedDisposition { must_report: true }),
+        );
+        let mut env = make_envelope("diagnostic instruction", "operator-case");
+        env.header.sender = AgentId::local_operator();
+        let writer = CancellationToken::new();
+        let calls = AtomicUsize::new(0);
+        let custody = |enqueue: &mut dyn FnMut()| -> bool {
+            calls.fetch_add(1, Ordering::SeqCst);
+            enqueue();
+            true
+        };
+        assert!(
+            bus.deliver_operator_instruction(&node, env, &writer, &custody)
+                .await
+                .is_ok()
+        );
+        assert!(matches!(commands.try_recv(), Ok(Op::Deliver(_))));
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "recheck, then enqueue");
+        assert_eq!(
+            obligation_counts(&journal.load().await.unwrap()),
+            (1, 0),
+            "one durable obligation row"
+        );
+
+        for case in cases {
+            let (_dir, journal, tree) = journaled_tree().await;
+            let (mut commands, cancel) =
+                register_operator_target(&tree, &node, case.ownership).await;
+            if case.state != NodeState::Created {
+                tree.try_set_state(&node, NodeState::Running).await.unwrap();
+            }
+            if !matches!(case.state, NodeState::Created | NodeState::Running) {
+                tree.try_set_state(&node, case.state).await.unwrap();
+            }
+            if case.awaiting_resume {
+                let mut guard = tree.inner.write().await;
+                guard.awaiting_resume.insert(node.clone());
+            }
+            let writer = CancellationToken::new();
+            if case.writer_cancelled {
+                writer.cancel();
+            }
+            let bus = LocalMessageBus::new(
+                tree.clone(),
+                Arc::new(FixedDisposition {
+                    must_report: case.must_report,
+                }),
+            );
+            let mut env = make_envelope("diagnostic instruction", "operator-case");
+            if case.sender_is_operator {
+                env.header.sender = AgentId::local_operator();
+            }
+            if case.verified_peer {
+                env.header.verified_peer_id = Some(PeerId::from_public_key(&[7; 32]).unwrap());
+            }
+            env.header.kind = case.kind;
+            if !case.recipient_matches {
+                env.header.recipient = AgentId::from_validated("other");
+            }
+            let calls = AtomicUsize::new(0);
+            let path = journal.path().to_path_buf();
+            let custody = |enqueue: &mut dyn FnMut()| -> bool {
+                let call = calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    assert_eq!(
+                        obligation_rows_on_disk(&path),
+                        (1, 0),
+                        "{}: the obligation is durable before the recheck",
+                        case.name
+                    );
+                    match case.loss {
+                        Loss::WriterAfterObligation => writer.cancel(),
+                        Loss::NodeAfterObligation => cancel.cancel(),
+                        Loss::CustodyAfterObligation => return false,
+                        Loss::Never
+                        | Loss::CustodyAtEnqueue
+                        | Loss::WriterAtEnqueue
+                        | Loss::NodeAtEnqueue => {}
+                    }
+                } else {
+                    // The second call is the enqueue callback itself: the loss happens
+                    // inside the gate, before the send.
+                    match case.loss {
+                        Loss::CustodyAtEnqueue => return false,
+                        Loss::WriterAtEnqueue => writer.cancel(),
+                        Loss::NodeAtEnqueue => cancel.cancel(),
+                        _ => {}
+                    }
+                }
+                enqueue();
+                true
+            };
+            let result = bus
+                .deliver_operator_instruction(&node, env, &writer, &custody)
+                .await;
+            assert_eq!(result, unavailable, "{}", case.name);
+            assert!(
+                matches!(commands.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+                "{}: nothing may be queued",
+                case.name
+            );
+            // (slots reserved and released, custody calls made, obligation rows on disk)
+            let (reserved, custody_calls, rows) = match case.loss {
+                Loss::Never => (0, 0, (0, 0)),
+                Loss::WriterAfterObligation => (0, 1, (1, 1)),
+                Loss::NodeAfterObligation | Loss::CustodyAfterObligation => (0, 1, (1, 1)),
+                Loss::CustodyAtEnqueue | Loss::WriterAtEnqueue | Loss::NodeAtEnqueue => {
+                    (1, 2, (1, 1))
+                }
+            };
+            assert_eq!(calls.load(Ordering::SeqCst), custody_calls, "{}", case.name);
+            let budget = tree.mailbox_budget(&node).await.unwrap();
+            assert_eq!(budget.reserved_total(), reserved, "{}", case.name);
+            assert_eq!(budget.released_total(), reserved, "{}", case.name);
+            assert_eq!(budget.current(), 0, "{}", case.name);
+            assert_eq!(
+                obligation_counts(&journal.load().await.unwrap()),
+                rows,
+                "{}: the obligation is rolled back durably",
+                case.name
+            );
+            let leftover = tree
+                .inner
+                .read()
+                .await
+                .pending_obligations
+                .get(&node)
+                .is_some_and(|pending| !pending.is_empty());
+            assert!(!leftover, "{}: no obligation may remain", case.name);
+        }
+    }
+
+    /// ENG-04: the operator obligation row goes through the bounded, indexed append, so it
+    /// is refused exactly where it would cross its byte budget and the journal stays valid.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn bounded_obligation_admission_is_exact_at_its_byte_budget() {
+        let (_dir, journal, tree) = journaled_tree().await;
+        let node = AgentId::from_validated("child");
+        journal
+            .append_alias(node.clone(), "worker".into())
+            .await
+            .unwrap();
+        let before = std::fs::metadata(journal.path()).unwrap().len() as usize;
+        let first = CorrelationId::new("bound-1");
+        let row = row_bytes(2, accepted_row(&node, "bound-1"));
+        let pending = |id: CorrelationId| {
+            let tree = tree.clone();
+            let node = node.clone();
+            async move {
+                let guard = tree.inner.read().await;
+                guard
+                    .pending_obligations
+                    .get(&node)
+                    .is_some_and(|set| set.contains(&id))
+            }
+        };
+
+        // One byte short of the row: refused, nothing written, nothing left in memory.
+        let refused = tree
+            .note_obligation_bounded(&node, first.clone(), before + row - 1)
+            .await;
+        assert!(refused.is_err());
+        assert_eq!(
+            std::fs::metadata(journal.path()).unwrap().len() as usize,
+            before
+        );
+        assert!(!pending(first.clone()).await);
+
+        // Exactly the row: admitted, and the file ends exactly at the budget.
+        tree.note_obligation_bounded(&node, first.clone(), before + row)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(journal.path()).unwrap().len() as usize,
+            before + row
+        );
+        assert!(pending(first.clone()).await);
+
+        // With room it is written; the journal is valid and an ordinary append still works.
+        let second = CorrelationId::new("bound-2");
+        tree.note_obligation_bounded(&node, second.clone(), usize::MAX)
+            .await
+            .unwrap();
+        tree.discharge_operator_obligation(&node, &second).await;
+        journal
+            .append_alias(node.clone(), "after".into())
+            .await
+            .unwrap();
+        let entries = journal.load().await.unwrap();
+        assert_eq!(obligation_counts(&entries), (2, 1));
+        assert!(!pending(second).await);
+    }
+
+    /// A rollback whose bounded discharge row cannot be written (the journal fills between
+    /// the obligation row and the rollback) must not claim a discharge the journal lacks:
+    /// the obligation stays pending and flagged, and the node's terminal accounting writes
+    /// the discharge, never a violation.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rollback_that_cannot_write_its_discharge_is_deferred_to_the_terminal() {
+        use crate::domain::ports::DeliveryError;
+        use tokio_util::sync::CancellationToken;
+
+        let (_dir, journal, tree, node, mut commands) = kill_rig().await;
+        let bus = LocalMessageBus::new(
+            tree.clone(),
+            Arc::new(FixedDisposition { must_report: true }),
+        );
+        let mut env = make_envelope("diagnostic instruction", "rollback-deferred");
+        env.header.sender = AgentId::local_operator();
+        let corr = env.header.correlation_id.clone();
+        // The custody gate is first entered after the obligation row is durable: fill the
+        // journal to the Visit scan budget there, then withdraw, so the handoff rolls back.
+        let hook_journal = journal.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let fill_then_withdraw = move |_enqueue: &mut dyn FnMut()| -> bool {
+            tokio::task::block_in_place(|| {
+                runtime.block_on(async {
+                    let seq = next_seq(&hook_journal).await;
+                    pad_journal(&hook_journal, seq, MAX_VISIT_JOURNAL_BYTES).await;
+                })
+            });
+            false
+        };
+        assert_eq!(
+            bus.deliver_operator_instruction(
+                &node,
+                env,
+                &CancellationToken::new(),
+                &fill_then_withdraw
+            )
+            .await,
+            Err(DeliveryError::Refused(
+                crate::domain::models::RefuseReason::Unavailable
+            ))
+        );
+        assert!(matches!(
+            commands.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(obligation_counts(&journal.load().await.unwrap()), (1, 0));
+        {
+            let guard = tree.inner.read().await;
+            assert!(
+                guard
+                    .pending_obligations
+                    .get(&node)
+                    .is_some_and(|set| set.contains(&corr)),
+                "memory must not claim a discharge the journal lacks"
+            );
+            assert!(guard.operator_obligations[&node][&corr].discharge_at_terminal);
+        }
+        tree.try_set_state(&node, NodeState::Completed)
+            .await
+            .unwrap();
+        assert_eq!(obligation_counts(&journal.load().await.unwrap()), (1, 1));
+        assert_eq!(violations(&journal).await, 0);
+        assert!(operator_entries_gone(&tree, &node).await);
+    }
+
+    /// A confirmed kill (or any terminal state) revokes the dispatch gate even without a
+    /// journal, so a first provider poll that arrives afterwards cannot dispatch.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn a_terminal_node_without_a_journal_cannot_be_dispatched_to() {
+        for kill in [true, false] {
+            let tree = NodeTree::new();
+            let node = AgentId::from_validated("child");
+            let (_commands, _cancel) =
+                register_operator_target(&tree, &node, OwnershipKind::Owned).await;
+            tree.try_set_state(&node, NodeState::Running).await.unwrap();
+            let corr = CorrelationId::new("no-journal");
+            tree.note_obligation_bounded(&node, corr.clone(), usize::MAX)
+                .await
+                .unwrap();
+            let gate = tree.arm_operator_dispatch(&node, &corr).await.unwrap();
+            if kill {
+                tree.cascade_kill(&node, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+            } else {
+                tree.try_set_state(&node, NodeState::Completed)
+                    .await
+                    .unwrap();
+            }
+            assert!(
+                !gate.try_dispatch(),
+                "kill={kill}: no dispatch after a terminal state"
+            );
+            assert!(!gate.is_dispatched());
+        }
+    }
+
+    /// ENG-04: against a real journal at the Visit scan budget, the operator path admits and
+    /// rolls back obligations without crossing it, and refuses the next admission untouched.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn operator_obligation_rollback_fits_the_reserve_and_a_full_journal_refuses() {
+        use crate::domain::ports::DeliveryError;
+        use tokio_util::sync::CancellationToken;
+
+        let (_dir, journal, tree) = journaled_tree().await;
+        let node = AgentId::from_validated("child");
+        let (mut commands, _cancel) =
+            register_operator_target(&tree, &node, OwnershipKind::Owned).await;
+        tree.try_set_state(&node, NodeState::Running).await.unwrap();
+        let bus = LocalMessageBus::new(
+            tree.clone(),
+            Arc::new(FixedDisposition { must_report: true }),
+        );
+        let accept_bound = MAX_VISIT_JOURNAL_BYTES - ENGAGE_SETTLE_HEADROOM + 2 * 1024;
+        // The obligation row of "near-cap-a" ends exactly at the admission bound.
+        let padding_seq = next_seq(&journal).await;
+        let row = row_bytes(padding_seq + 1, accepted_row(&node, "near-cap-a"));
+        pad_journal(&journal, padding_seq, accept_bound - row).await;
+        let writer = CancellationToken::new();
+        let unavailable = Err(DeliveryError::Refused(
+            crate::domain::models::RefuseReason::Unavailable,
+        ));
+        let envelope = |correlation: &str| {
+            let mut env = make_envelope("diagnostic instruction", correlation);
+            env.header.sender = AgentId::local_operator();
+            env
+        };
+
+        // The row is admitted exactly at the bound; the grant is then withdrawn before the
+        // enqueue, so the obligation is rolled back through the reserve above the bound.
+        let withdrawn = |_enqueue: &mut dyn FnMut()| -> bool { false };
+        assert_eq!(
+            bus.deliver_operator_instruction(&node, envelope("near-cap-a"), &writer, &withdrawn)
+                .await,
+            unavailable
+        );
+        let rolled_back = std::fs::metadata(journal.path()).unwrap().len() as usize;
+        assert!(rolled_back > accept_bound && rolled_back <= MAX_VISIT_JOURNAL_BYTES);
+        let entries = journal.load().await.unwrap();
+        assert_eq!(obligation_counts(&entries), (1, 1));
+        assert_eq!(entries.last().unwrap().seq, padding_seq + 2);
+        assert!(matches!(
+            commands.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        // The journal is now beyond the admission bound: the next handoff is refused with
+        // the file untouched, nothing queued and no slot reserved.
+        assert_eq!(
+            bus.deliver_operator_instruction(&node, envelope("near-cap-b"), &writer, &grant)
+                .await,
+            unavailable
+        );
+        assert_eq!(
+            std::fs::metadata(journal.path()).unwrap().len() as usize,
+            rolled_back
+        );
+        assert!(matches!(
+            commands.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let budget = tree.mailbox_budget(&node).await.unwrap();
+        assert_eq!((budget.reserved_total(), budget.current()), (0, 0));
+        let guard = tree.inner.read().await;
+        assert!(
+            guard
+                .pending_obligations
+                .get(&node)
+                .is_none_or(|set| set.is_empty())
+        );
+    }
+
+    /// ENG-06: a node with one admitted operator obligation and a live registry.
+    #[cfg(feature = "local-engage")]
+    async fn kill_rig() -> (
+        tempfile::TempDir,
+        Arc<NodeJournal>,
+        NodeTree,
+        AgentId,
+        mpsc::Receiver<Op>,
+    ) {
+        let (dir, journal, tree) = journaled_tree().await;
+        let node = AgentId::from_validated("child");
+        let (commands, _cancel) =
+            register_operator_target(&tree, &node, OwnershipKind::Owned).await;
+        tree.try_set_state(&node, NodeState::Running).await.unwrap();
+        (dir, journal, tree, node, commands)
+    }
+
+    #[cfg(feature = "local-engage")]
+    async fn violations(journal: &NodeJournal) -> usize {
+        journal.obligation_violations().await.unwrap().len()
+    }
+
+    #[cfg(feature = "local-engage")]
+    async fn operator_entries_gone(tree: &NodeTree, node: &AgentId) -> bool {
+        let guard = tree.inner.read().await;
+        guard
+            .pending_obligations
+            .get(node)
+            .is_none_or(|set| set.is_empty())
+            && guard
+                .operator_obligations
+                .get(node)
+                .is_none_or(|entries| entries.is_empty())
+    }
+
+    /// (a)/(c): a real cascade kill with an armed gate discharges (non-dispatch is proven),
+    /// and the gate can then never dispatch.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn cascade_kill_discharges_an_armed_operator_obligation() {
+        let (_dir, journal, tree, node, _commands) = kill_rig().await;
+        let corr = CorrelationId::new("armed");
+        tree.note_obligation_bounded(&node, corr.clone(), usize::MAX)
+            .await
+            .unwrap();
+        let gate = tree.arm_operator_dispatch(&node, &corr).await.unwrap();
+        tree.cascade_kill(&node, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(obligation_counts(&journal.load().await.unwrap()), (1, 1));
+        assert_eq!(violations(&journal).await, 0);
+        assert!(operator_entries_gone(&tree, &node).await);
+        assert!(!gate.try_dispatch(), "the kill revoked the gate");
+        assert!(!gate.is_dispatched());
+    }
+
+    /// (b): once the first poll has won the gate, the kill sees a genuine post-dispatch
+    /// obligation and violates it as before.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn cascade_kill_violates_a_dispatched_operator_obligation() {
+        let (_dir, journal, tree, node, _commands) = kill_rig().await;
+        let corr = CorrelationId::new("dispatched");
+        tree.note_obligation_bounded(&node, corr.clone(), usize::MAX)
+            .await
+            .unwrap();
+        let gate = tree.arm_operator_dispatch(&node, &corr).await.unwrap();
+        assert!(gate.try_dispatch());
+        tree.cascade_kill(&node, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(obligation_counts(&journal.load().await.unwrap()), (1, 0));
+        assert_eq!(violations(&journal).await, 1);
+        assert!(!gate.revoke(), "a dispatched gate cannot be revoked");
+    }
+
+    /// (f): the generic terminal path of `try_set_state` accounts exactly like the kill
+    /// batch: armed => discharge, dispatched => violation.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn the_generic_terminal_path_accounts_like_the_kill_batch() {
+        for dispatched in [false, true] {
+            let (_dir, journal, tree, node, _commands) = kill_rig().await;
+            let corr = CorrelationId::new("terminal");
+            tree.note_obligation_bounded(&node, corr.clone(), usize::MAX)
+                .await
+                .unwrap();
+            let gate = tree.arm_operator_dispatch(&node, &corr).await.unwrap();
+            if dispatched {
+                assert!(gate.try_dispatch());
+            }
+            tree.try_set_state(&node, NodeState::Completed)
+                .await
+                .unwrap();
+            let expected = if dispatched { (1, 0) } else { (1, 1) };
+            assert_eq!(obligation_counts(&journal.load().await.unwrap()), expected);
+            assert_eq!(violations(&journal).await, usize::from(dispatched));
+            assert!(operator_entries_gone(&tree, &node).await);
+            assert!(!gate.try_dispatch(), "no dispatch after the terminal");
+        }
+    }
+
+    /// (c): after the kill batch the gate refuses any obligation admitted later.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn the_dispatch_gate_refuses_after_the_kill_batch() {
+        let (_dir, _journal, tree, node, _commands) = kill_rig().await;
+        tree.cascade_kill(&node, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let late = CorrelationId::new("late");
+        tree.note_obligation_bounded(&node, late.clone(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(tree.arm_operator_dispatch(&node, &late).await.is_none());
+    }
+
+    /// An ordinary MustReport obligation still violates on kill.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn cascade_kill_still_violates_an_ordinary_obligation() {
+        let (_dir, journal, tree, node, _commands) = kill_rig().await;
+        tree.note_obligation(&node, CorrelationId::new("ordinary"))
+            .await;
+        tree.cascade_kill(&node, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(obligation_counts(&journal.load().await.unwrap()), (1, 0));
+        assert_eq!(violations(&journal).await, 1);
+    }
+
+    /// `arm_operator_dispatch` hands out a gate only for a pending operator obligation, does
+    /// not change the gate, and never for an unknown, discharged or ordinary correlation.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn arming_applies_only_to_a_pending_operator_obligation() {
+        let (_dir, _journal, tree, node, _commands) = kill_rig().await;
+        let corr = CorrelationId::new("arm");
+        assert!(
+            tree.arm_operator_dispatch(&node, &corr).await.is_none(),
+            "unknown"
+        );
+        tree.note_obligation_bounded(&node, corr.clone(), usize::MAX)
+            .await
+            .unwrap();
+        let gate = tree.arm_operator_dispatch(&node, &corr).await.unwrap();
+        assert!(!gate.is_dispatched(), "arming does not dispatch");
+        assert!(gate.try_dispatch());
+        assert!(!gate.try_dispatch(), "second dispatch");
+        tree.discharge_operator_obligation(&node, &corr).await;
+        assert!(
+            tree.arm_operator_dispatch(&node, &corr).await.is_none(),
+            "discharged"
+        );
+        let ordinary = CorrelationId::new("ordinary");
+        tree.note_obligation(&node, ordinary.clone()).await;
+        assert!(tree.arm_operator_dispatch(&node, &ordinary).await.is_none());
+    }
+
+    /// (d): a discharge whose bounded row cannot be written (the journal is valid and at
+    /// the Visit scan budget) drops nothing: the obligation stays pending and flagged, and
+    /// the later terminal writes the discharge, not a violation.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn a_failed_operator_discharge_is_kept_and_discharged_at_the_terminal() {
+        let (_dir, journal, tree, node, _commands) = kill_rig().await;
+        let corr = CorrelationId::new("deferred");
+        tree.note_obligation_bounded(&node, corr.clone(), usize::MAX)
+            .await
+            .unwrap();
+        let seq = next_seq(&journal).await;
+        pad_journal(&journal, seq, MAX_VISIT_JOURNAL_BYTES).await;
+        tree.discharge_operator_obligation(&node, &corr).await;
+        {
+            let guard = tree.inner.read().await;
+            assert!(
+                guard
+                    .pending_obligations
+                    .get(&node)
+                    .is_some_and(|set| set.contains(&corr))
+            );
+            assert!(guard.operator_obligations[&node][&corr].discharge_at_terminal);
+        }
+        tree.try_set_state(&node, NodeState::Completed)
+            .await
+            .unwrap();
+        assert_eq!(obligation_counts(&journal.load().await.unwrap()), (1, 1));
+        assert_eq!(violations(&journal).await, 0);
+        assert!(operator_entries_gone(&tree, &node).await);
     }
 
     // Helper to get the mailbox budget for a registered agent

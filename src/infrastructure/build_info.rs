@@ -48,6 +48,7 @@ const FEATURES: &[Feature] = features![
     "anthropic",
     "clipboard",
     "cron",
+    "local-engage",
     "mcp",
     "meta-search",
     "models-dev",

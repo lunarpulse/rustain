@@ -6,7 +6,13 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read as _, Write as _};
 use std::path::Path;
 
+#[cfg(feature = "local-engage")]
+use crate::domain::models::CorrelationId;
+#[cfg(feature = "local-engage")]
+use crate::domain::models::artifact::ContentHash;
 use crate::domain::models::artifact::EvidenceArtifact;
+#[cfg(feature = "local-engage")]
+use crate::domain::models::orchestration_room::LocalEngageReceipt;
 use crate::domain::models::orchestration_room::MainVisitKey;
 use crate::domain::models::{AgentId, JournalEntry, JournalRecord, RoomEvent};
 
@@ -26,6 +32,19 @@ pub(in crate::infrastructure::subagent) struct TurnRow {
     pub ordinal: u32,
     pub artifact: EvidenceArtifact,
     pub partial: bool,
+    /// Journal time of the turn row; the reply expiry of a local engagement needs it.
+    #[cfg(feature = "local-engage")]
+    pub stamp_ms: i64,
+}
+
+/// One `LocalEngagement` receipt row, in journal order, as the projection saw it.
+#[cfg(feature = "local-engage")]
+#[derive(Clone)]
+pub(in crate::infrastructure::subagent) struct EngageRow {
+    pub root: String,
+    pub attempt: AgentId,
+    pub digest: ContentHash,
+    pub receipt: LocalEngageReceipt,
 }
 
 pub(in crate::infrastructure::subagent) struct VisitRows {
@@ -39,6 +58,8 @@ pub(super) struct Index {
     // Keep only whether the attempt is unique (u8 saturates at two).
     link_counts: HashMap<AgentId, u8>,
     turns: HashMap<AgentId, Vec<TurnRow>>,
+    #[cfg(feature = "local-engage")]
+    engagements: HashMap<CorrelationId, Vec<EngageRow>>,
     head: u64,
     last_stamp_ms: i64,
 }
@@ -91,11 +112,11 @@ impl IndexedRevision {
         &mut self,
         mut file: &File,
         path: &Path,
-        event: RoomEvent,
+        record: JournalRecord,
         max_bytes: usize,
         now_ms: i64,
     ) -> Result<JournalEntry, JournalError> {
-        if self.index.conflicts(&event) {
+        if self.index.conflicts(&record) {
             return Err(io::Error::other("private Visit record already exists").into());
         }
         let seq = self
@@ -111,7 +132,7 @@ impl IndexedRevision {
         } else {
             now_ms.max(self.index.last_stamp_ms)
         };
-        let entry = JournalEntry::new(seq, JournalRecord::Room(event), stamp);
+        let entry = JournalEntry::new(seq, record, stamp);
         let mut bytes = serde_json::to_vec(&entry)?;
         bytes.push(b'\n');
         let len = self.stamp.len + bytes.len() as u64;
@@ -195,13 +216,49 @@ impl Index {
                         ordinal,
                         artifact,
                         partial,
+                        #[cfg(feature = "local-engage")]
+                        stamp_ms,
+                    });
+            }
+            #[cfg(feature = "local-engage")]
+            JournalRecord::Room(RoomEvent::LocalEngagement {
+                root,
+                attempt,
+                correlation,
+                digest,
+                receipt,
+            }) => {
+                self.engagements
+                    .entry(correlation)
+                    .or_default()
+                    .push(EngageRow {
+                        root,
+                        attempt,
+                        digest,
+                        receipt,
                     });
             }
             _ => {}
         }
     }
 
-    fn conflicts(&self, event: &RoomEvent) -> bool {
+    /// Whether `record` would duplicate a private Visit record already indexed. Anything
+    /// but a Visit room event is refused, except the host's own Engage rows.
+    fn conflicts(&self, record: &JournalRecord) -> bool {
+        match record {
+            JournalRecord::Room(event) => self.conflicts_event(event),
+            // An obligation or taint-checkpoint row is a plain ledger fact: it has no
+            // private-record identity to collide with, so the byte budget is the only
+            // bound on it. The projection indexes none of them (`push_record` skips them).
+            #[cfg(feature = "local-engage")]
+            JournalRecord::ObligationAccepted { .. }
+            | JournalRecord::ObligationDischarged { .. }
+            | JournalRecord::Checkpoint(_) => false,
+            _ => true,
+        }
+    }
+
+    fn conflicts_event(&self, event: &RoomEvent) -> bool {
         match event {
             RoomEvent::VisitLinked { key, attempt, .. } => {
                 self.link_counts.contains_key(attempt)
@@ -219,6 +276,8 @@ impl Index {
                 rows.iter()
                     .any(|row| row.ordinal == *ordinal && row.root == *root)
             }),
+            #[cfg(feature = "local-engage")]
+            RoomEvent::LocalEngagement { .. } => false,
             _ => true,
         }
     }
@@ -230,6 +289,19 @@ impl Index {
             .flatten()
             .map(|row| (row.clone(), self.link_counts.get(&row.attempt) == Some(&1)))
             .collect()
+    }
+
+    #[cfg(feature = "local-engage")]
+    pub(super) fn engagements(&self, correlation: &CorrelationId) -> Vec<EngageRow> {
+        self.engagements
+            .get(correlation)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[cfg(feature = "local-engage")]
+    pub(super) fn attempt_turns(&self, attempt: &AgentId) -> Vec<TurnRow> {
+        self.turns.get(attempt).cloned().unwrap_or_default()
     }
 
     pub(super) fn select(&self, key: &MainVisitKey, turn_cap: usize) -> Option<VisitRows> {

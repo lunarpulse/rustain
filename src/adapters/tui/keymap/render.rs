@@ -210,6 +210,23 @@ pub fn rail_pair(
     format!("{}/{}", rail_key(context, first), rail_key(context, second))
 }
 
+/// The rest of `context`'s sequence row for `command` once its first `typed` keys are pending,
+/// bracketed as a rail paints it (`[Enter]` while the `Ctrl+X` of `Ctrl+X Enter` is armed).
+/// `[?]` when the context has no such row or nothing of it remains.
+#[cfg(feature = "local-engage")]
+pub fn rail_rest(context: Context, command: impl Into<CommandId>, typed: usize) -> String {
+    use super::model::sequence_label;
+
+    let command = command.into();
+    let rest = table()
+        .iter()
+        .find(|row| row.context == context && row.command == command)
+        .and_then(|row| row.keys.get(typed..))
+        .filter(|rest| !rest.is_empty());
+    let label = rest.map_or_else(|| "?".to_owned(), |rest| sequence_label(context, rest));
+    format!("[{label}]")
+}
+
 /// The glyph of an arrow key (`←`), else its long label: the compact form a rail paints.
 fn arrow_glyph(key: Key) -> String {
     match key {
