@@ -706,7 +706,8 @@ mod tests {
                     started_at_ms: None,
                     completed_at_ms: None,
                     status: None,
-                    provider_id: None,
+                    // As `ask` records it: a load renames `id` but keeps the wire id here.
+                    provider_id: Some("call-0".into()),
                 }],
                 ..Default::default()
             });
