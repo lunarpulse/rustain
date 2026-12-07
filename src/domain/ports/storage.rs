@@ -303,30 +303,21 @@ pub trait StoragePort: Send + Sync {
 
     /// Clear the pending acknowledgement and record the authorized post-operation state;
     /// `None` means absent. Call only after the operation's outcome is definite.
+    ///
+    /// `object_token` is the identity of the file object the committing worker wrote, read
+    /// from the worker's own descriptor, and is persisted in this same step as the post-image
+    /// hash (Story 23.12). Without one the revision has no diagnostics proof.
     async fn finalize_authorized_snapshot(
         &self,
         _conversation_id: &str,
         _checkpoint: CheckpointId,
         _path: &AuthorizedSnapshotPath,
         _post: Option<&[u8]>,
+        _object_token: Option<&str>,
     ) -> Result<(), StorageError> {
         Err(StorageError::NotSupported(
             "finalize_authorized_snapshot".into(),
         ))
-    }
-
-    /// Record the worker-derived identity token of the object a settled mutation produced
-    /// (Story 23.12). Call only after [`Self::finalize_authorized_snapshot`] for the same
-    /// operation; the token is cleared whenever a new mutation of the path is staged, and a
-    /// settlement without a token yields no diagnostics proof.
-    async fn record_object_token(
-        &self,
-        _conversation_id: &str,
-        _checkpoint: CheckpointId,
-        _path: &AuthorizedSnapshotPath,
-        _token: &str,
-    ) -> Result<(), StorageError> {
-        Err(StorageError::NotSupported("record_object_token".into()))
     }
 
     /// What the checkpoint store proves about `path` in `conversation_id` (Story 23.12): the

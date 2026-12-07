@@ -810,10 +810,11 @@ mod held_authority {
 
         /// Stage and rename in the retained parent. New targets use exclusive
         /// publication; existing targets may have changed since the snapshot.
-        /// Replacement breaks hard links and retains only ordinary mode bits.
+        /// Returns the committed file's (device, inode). Replacement breaks hard links and
+        /// retains only ordinary mode bits.
         /// Missing parents are created here, not during resolution. On failure,
         /// temporary-file cleanup is best effort and created directories remain.
-        pub fn commit(&self, bytes: &[u8]) -> io::Result<()> {
+        pub fn commit(&self, bytes: &[u8]) -> io::Result<(u64, u64)> {
             #[cfg(target_os = "linux")]
             if self.ambient.is_none() && bytes.len() > WORKSPACE_FILE_LIMIT {
                 return Err(io::Error::new(
@@ -897,9 +898,16 @@ mod held_authority {
             if let Some(ambient) = &self.ambient {
                 ambient.revalidate(parent)?;
             }
+            // Identity (device, inode) of the committed file, from the descriptor that wrote
+            // it: the rename below preserves it, so no later pathname lookup is needed.
+            let identity = {
+                use std::os::unix::fs::MetadataExt as _;
+                let meta = temp.metadata()?;
+                (meta.dev(), meta.ino())
+            };
             publish(parent, &staged.name, &self.leaf, self.original.is_none())?;
             staged.present = false;
-            Ok(())
+            Ok(identity)
         }
 
         /// Delete an existing snapshot's leaf without following it. A target

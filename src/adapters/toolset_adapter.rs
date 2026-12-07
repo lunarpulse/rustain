@@ -547,11 +547,14 @@ impl ToolSetAdapter {
             }
         }
         let to_write = post.clone();
-        let (guard, ()) = worker_call(guard, move |worker| match to_write {
-            Some(bytes) => worker.commit(ticket, &bytes),
-            None => worker.delete(ticket),
+        // The committing worker reports the identity (device, inode) of the file it wrote,
+        // read from its own descriptor; it is persisted together with the post-image hash.
+        let (guard, identity) = worker_call(guard, move |worker| match to_write {
+            Some(bytes) => worker.commit(ticket, &bytes).map(Some),
+            None => worker.delete(ticket).map(|()| None),
         })
         .await?;
+        let object_token = identity.map(|(dev, ino)| format!("{dev}:{ino}"));
         if let Some(ctx) = &ctx {
             self.storage
                 .finalize_authorized_snapshot(
@@ -559,6 +562,7 @@ impl ToolSetAdapter {
                     ctx.checkpoint,
                     &snapshot_path,
                     post.as_deref().map(Vec::as_slice),
+                    object_token.as_deref(),
                 )
                 .await
                 .map_err(|e| {
@@ -567,26 +571,6 @@ impl ToolSetAdapter {
                         plan.path
                     ))
                 })?;
-            // Story 23.12: bind the settled revision to the file object it produced. A missing
-            // token only means no diagnostics proof for this revision; the edit itself stands.
-            #[cfg(feature = "lsp-diagnostics")]
-            if post.is_some() {
-                let manager = self.sandbox.load_full();
-                let token = manager
-                    .workspace_binding()
-                    .and_then(|binding| binding.object_token(&plan.relative).ok());
-                if let Some(token) = token {
-                    let _ = self
-                        .storage
-                        .record_object_token(
-                            &ctx.conversation_id,
-                            ctx.checkpoint,
-                            &snapshot_path,
-                            &token,
-                        )
-                        .await;
-                }
-            }
         }
         drop(guard);
         Ok(())

@@ -282,13 +282,16 @@ impl Host {
             .await
             .unwrap();
         std::fs::write(&absolute, post).unwrap();
+        // What the production commit reports: the identity of the file it wrote, settled in the
+        // same step as the post-image hash.
         self.storage
-            .finalize_authorized_snapshot(conversation, checkpoint, &path, Some(post))
-            .await
-            .unwrap();
-        // What the production flow records at settlement: the produced file object's identity.
-        self.storage
-            .record_object_token(conversation, checkpoint, &path, &token_of(&absolute))
+            .finalize_authorized_snapshot(
+                conversation,
+                checkpoint,
+                &path,
+                Some(post),
+                Some(&token_of(&absolute)),
+            )
             .await
             .unwrap();
     }
@@ -408,7 +411,7 @@ async fn every_refusal_is_one_identical_error_and_launches_nothing() {
         .unwrap();
     std::fs::remove_file(host.workspace.join("deleted.rs")).unwrap();
     host.storage
-        .finalize_authorized_snapshot("conv", cp, &path("deleted.rs"), None)
+        .finalize_authorized_snapshot("conv", cp, &path("deleted.rs"), None, None)
         .await
         .unwrap();
     // Rewound: the checkpoint left the log while its snapshot still exists.
@@ -534,6 +537,58 @@ async fn a_same_content_atomic_replacement_is_a_different_file_object() {
     host.edit("conv", cp, "a.rs", b"let x = BAD; // v2").await;
     let during = host.check(&service, &Unconfined, "conv", "a.rs").await;
     assert_eq!(during, Err(DiagnosticsError::Invalidated));
+}
+
+#[tokio::test]
+async fn a_replacement_between_commit_and_settlement_is_not_the_settled_object() {
+    let Some(bash) = require_bash("a_replacement_between_commit") else {
+        return;
+    };
+    let host = Host::new(bash);
+    let marker = host.marker();
+    let service = host.mode("normal", &[("LAUNCH_MARKER", marker.display().to_string())]);
+    let cp = host.open("conv").await;
+    let path = AuthorizedSnapshotPath::new(Path::new("a.rs")).unwrap();
+    let absolute = host.workspace.join("a.rs");
+    host.storage
+        .snapshot_authorized_file("conv", cp, &path, None)
+        .await
+        .unwrap();
+    std::fs::write(&absolute, b"let x = BAD;").unwrap();
+    // The worker's descriptor identity at commit time...
+    let committed = token_of(&absolute);
+    // ...then, before settlement, an identical-bytes file is renamed over it.
+    std::fs::write(host.workspace.join("a.rs.new"), b"let x = BAD;").unwrap();
+    std::fs::rename(host.workspace.join("a.rs.new"), &absolute).unwrap();
+    host.storage
+        .finalize_authorized_snapshot("conv", cp, &path, Some(b"let x = BAD;"), Some(&committed))
+        .await
+        .unwrap();
+    let outcome = host.check(&service, &Unconfined, "conv", "a.rs").await;
+    assert_eq!(outcome, Err(DiagnosticsError::Ineligible));
+    assert!(!marker.exists(), "refused before any launch");
+}
+
+#[tokio::test]
+async fn a_settlement_without_an_object_token_gives_no_proof() {
+    let Some(bash) = require_bash("a_settlement_without_an_object_token") else {
+        return;
+    };
+    let host = Host::new(bash);
+    let service = host.mode("normal", &[]);
+    let cp = host.open("conv").await;
+    let path = AuthorizedSnapshotPath::new(Path::new("a.rs")).unwrap();
+    host.storage
+        .snapshot_authorized_file("conv", cp, &path, None)
+        .await
+        .unwrap();
+    std::fs::write(host.workspace.join("a.rs"), b"let x = 1;").unwrap();
+    host.storage
+        .finalize_authorized_snapshot("conv", cp, &path, Some(b"let x = 1;"), None)
+        .await
+        .unwrap();
+    let outcome = host.check(&service, &Unconfined, "conv", "a.rs").await;
+    assert_eq!(outcome, Err(DiagnosticsError::Ineligible));
 }
 
 /// A reader that serves the first read and then never answers.
@@ -1009,6 +1064,7 @@ name=tcp; try "$BASH" -c 'exec 3<>/dev/tcp/127.0.0.1/$TCP_PORT'
 name=udp; try "$BASH" -c 'exec 3<>/dev/udp/127.0.0.1/$UDP_PORT; echo hi >&3'
 C=$(type -P chmod); if [ -n "$C" ]; then name=chmod; try "$C" 000 "$WSFILE"; fi
 S=$(type -P setsid); if [ -n "$S" ]; then name=setsid; try "$S" -w true; fi
+P=$(type -P prlimit); if [ -n "$P" ]; then name=prlimit_other; try "$P" --pid "$PPID" --nofile; fi
 "##;
 
 struct Arena {
@@ -1141,6 +1197,7 @@ async fn a_confined_child_and_its_descendants_reach_only_the_granted_document_pa
         );
     }
     let setsid_present = control.contains_key("setsid");
+    let prlimit_present = control.get("prlimit_other").map(String::as_str) == Some("allowed");
     {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&arena.meta_file, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -1191,6 +1248,13 @@ async fn a_confined_child_and_its_descendants_reach_only_the_granted_document_pa
             confined.get("setsid").map(String::as_str),
             Some("denied"),
             "a descendant cannot leave the process group the host kills: {confined:?}"
+        );
+    }
+    if prlimit_present {
+        assert_eq!(
+            confined.get("prlimit_other").map(String::as_str),
+            Some("denied"),
+            "another process's limits are out of reach: {confined:?}"
         );
     }
     {

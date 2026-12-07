@@ -1291,6 +1291,7 @@ impl StoragePort for FileSystemStorage {
         checkpoint: crate::domain::models::checkpoint::CheckpointId,
         path: &crate::domain::ports::AuthorizedSnapshotPath,
         post: Option<&[u8]>,
+        object_token: Option<&str>,
     ) -> Result<(), StorageError> {
         #[cfg(all(target_os = "linux", feature = "sandbox"))]
         {
@@ -1312,6 +1313,12 @@ impl StoragePort for FileSystemStorage {
                 None => "absent".into(),
             });
             envelope["mutation_pending"] = false.into();
+            // Settled in one step with the post-image hash: the identity the worker read from
+            // the descriptor it committed through (null when none was supplied).
+            envelope["object_token"] = match object_token {
+                Some(token) => serde_json::Value::String(token.to_owned()),
+                None => serde_json::Value::Null,
+            };
             let updated = serde_json::to_vec_pretty(&envelope)
                 .map_err(|e| StorageError::SerializationError(e.to_string()))?;
             Self::atomic_write(&self.sessions_dir, dest, updated)
@@ -1321,49 +1328,10 @@ impl StoragePort for FileSystemStorage {
         }
         #[cfg(not(all(target_os = "linux", feature = "sandbox")))]
         {
-            let _ = (conversation_id, checkpoint, path, post);
+            let _ = (conversation_id, checkpoint, path, post, object_token);
             Err(StorageError::NotSupported(
                 "finalize_authorized_snapshot".into(),
             ))
-        }
-    }
-
-    async fn record_object_token(
-        &self,
-        conversation_id: &str,
-        checkpoint: crate::domain::models::checkpoint::CheckpointId,
-        path: &crate::domain::ports::AuthorizedSnapshotPath,
-        token: &str,
-    ) -> Result<(), StorageError> {
-        #[cfg(all(target_os = "linux", feature = "sandbox"))]
-        {
-            let absolute = self.authorized_absolute(path.as_path())?;
-            let hash = content_hash(absolute.as_os_str().as_encoded_bytes());
-            let dest = self
-                .snapshots_dir(conversation_id)
-                .join(format!("{}_{}", checkpoint.0, hash));
-            let mut envelope = read_snapshot_envelope(&dest).await?;
-            if envelope.get("path").and_then(|v| v.as_str()) != absolute.to_str()
-                || envelope
-                    .get("mutation_pending")
-                    .is_some_and(|v| v != false && !v.is_null())
-            {
-                return Err(StorageError::Indeterminate(
-                    "snapshot is not settled for this path".into(),
-                ));
-            }
-            envelope["object_token"] = serde_json::Value::String(token.to_owned());
-            let updated = serde_json::to_vec_pretty(&envelope)
-                .map_err(|e| StorageError::SerializationError(e.to_string()))?;
-            Self::atomic_write(&self.sessions_dir, dest, updated)
-                .await
-                .map_err(|(_, e)| StorageError::IoError(e.to_string()))?;
-            return Ok(());
-        }
-        #[cfg(not(all(target_os = "linux", feature = "sandbox")))]
-        {
-            let _ = (conversation_id, checkpoint, path, token);
-            Err(StorageError::NotSupported("record_object_token".into()))
         }
     }
 
@@ -2546,7 +2514,7 @@ impl FileSystemStorage {
                     worker.abort(ticket)
                 }
             } else {
-                worker.commit(ticket, &original)
+                worker.commit(ticket, &original).map(|_| ())
             };
             result.map_err(|e| match e {
                 crate::adapters::workspace_worker::WorkerError::Transport {
@@ -4204,16 +4172,16 @@ mod tests {
             .await
             .unwrap();
         storage
-            .finalize_authorized_snapshot("conv", CheckpointId(1), &path, Some(b"first"))
+            .finalize_authorized_snapshot("conv", CheckpointId(1), &path, Some(b"first"), None)
             .await
             .unwrap();
         storage
-            .snapshot_authorized_file("conv", CheckpointId(1), &path, Some(b"first"))
+            .snapshot_authorized_file("conv", CheckpointId(1), &path, Some(b"first"), None)
             .await
             .unwrap();
         assert!(
             storage
-                .snapshot_authorized_file("conv", CheckpointId(1), &path, Some(b"second"))
+                .snapshot_authorized_file("conv", CheckpointId(1), &path, Some(b"second"), None)
                 .await
                 .is_err()
         );
@@ -4251,7 +4219,7 @@ mod tests {
         assert_eq!(read_snapshot_envelope(&snapshot).await.unwrap(), pending);
         assert_eq!(tokio::fs::read(&file).await.unwrap(), b"second");
         storage
-            .finalize_authorized_snapshot("conv", CheckpointId(1), &path, Some(b"second"))
+            .finalize_authorized_snapshot("conv", CheckpointId(1), &path, Some(b"second"), None)
             .await
             .unwrap();
         let finalized = read_snapshot_envelope(&snapshot).await.unwrap();
@@ -4301,7 +4269,13 @@ mod tests {
             .await
             .unwrap();
         storage
-            .finalize_authorized_snapshot("conv", CheckpointId(2), &absent_path, Some(b"newer"))
+            .finalize_authorized_snapshot(
+                "conv",
+                CheckpointId(2),
+                &absent_path,
+                Some(b"newer"),
+                None,
+            )
             .await
             .unwrap();
         assert!(

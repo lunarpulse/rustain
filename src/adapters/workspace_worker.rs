@@ -237,7 +237,8 @@ impl WorkspaceWorker {
     pub fn prepare(&mut self, path: &Path) -> Result<(Ticket, Option<Vec<u8>>), WorkerError> {
         self.running()?.prepare(path)
     }
-    pub fn commit(&mut self, ticket: Ticket, bytes: &[u8]) -> Result<(), WorkerError> {
+    /// Returns the committed file's (device, inode), taken from the worker's own descriptor.
+    pub fn commit(&mut self, ticket: Ticket, bytes: &[u8]) -> Result<(u64, u64), WorkerError> {
         self.running()?.commit(ticket, bytes)
     }
     pub fn delete(&mut self, ticket: Ticket) -> Result<(), WorkerError> {
@@ -603,13 +604,36 @@ impl RunningWorker {
             receive_status(output)
         })
     }
-    pub fn commit(&mut self, ticket: Ticket, bytes: &[u8]) -> Result<(), WorkerError> {
+    pub fn commit(&mut self, ticket: Ticket, bytes: &[u8]) -> Result<(u64, u64), WorkerError> {
         if bytes.len() > WORKSPACE_FILE_LIMIT {
             return Err(WorkerError::Operation(protocol(
                 "file exceeds workspace limit",
             )));
         }
-        self.consume(ticket, COMMIT, Some(bytes))
+        if self.live != Some(ticket.0) {
+            return Err(WorkerError::Operation(invalid(
+                "ticket does not identify this prepared target",
+            )));
+        }
+        self.live = None;
+        self.exchange(true, |input, output| {
+            header(input, COMMIT, &ticket.0, &[])?;
+            send_chunks(input, bytes)?;
+            match receive_status(output)? {
+                Err(e) => Ok(Err(e)),
+                Ok(()) => {
+                    // The worker follows a successful commit with the identity it read from
+                    // the file descriptor it wrote.
+                    let mut identity = [0; 16];
+                    output.read_exact(&mut identity)?;
+                    let (dev, ino) = identity.split_at(8);
+                    Ok(Ok((
+                        u64::from_le_bytes(dev.try_into().expect("8 bytes")),
+                        u64::from_le_bytes(ino.try_into().expect("8 bytes")),
+                    )))
+                }
+            }
+        })
     }
     pub fn delete(&mut self, ticket: Ticket) -> Result<(), WorkerError> {
         self.consume(ticket, DELETE, None)
@@ -893,9 +917,11 @@ pub fn run_worker() -> io::Result<()> {
                 };
                 let result = match held.take() {
                     Some((t, file)) if t == ticket => match op[0] {
-                        COMMIT => file.commit(bytes.as_deref().expect("commit body")),
-                        DELETE => file.delete(),
-                        _ => Ok(()),
+                        COMMIT => file
+                            .commit(bytes.as_deref().expect("commit body"))
+                            .map(Some),
+                        DELETE => file.delete().map(|()| None),
+                        _ => Ok(None),
                     },
                     Some(pair) => {
                         held = Some(pair);
@@ -903,7 +929,15 @@ pub fn run_worker() -> io::Result<()> {
                     }
                     None => Err(invalid("no prepared target")),
                 };
-                send_status(&mut output, &result)?;
+                let (status, identity) = match result {
+                    Ok(identity) => (Ok(()), identity),
+                    Err(e) => (Err(e), None),
+                };
+                send_status(&mut output, &status)?;
+                if let (true, Some((dev, ino))) = (op[0] == COMMIT, identity) {
+                    output.write_all(&dev.to_le_bytes())?;
+                    output.write_all(&ino.to_le_bytes())?;
+                }
             }
             _ => return Err(protocol("unknown operation")),
         }

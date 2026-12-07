@@ -266,11 +266,16 @@ where
     )
     .await?;
     let reply = reply_to(&mut reader, writer, &mut budget, INITIALIZE_ID).await?;
-    let offers_pull = result_of(&reply)?
-        .pointer("/capabilities/diagnosticProvider")
-        .is_some_and(Value::is_object);
-    if !offers_pull {
-        return Err(ClientError::Unsupported);
+    match result_of(&reply)?.pointer("/capabilities/diagnosticProvider") {
+        // `DiagnosticOptions` requires both booleans; a provider without them is malformed,
+        // never a clean "no diagnostics".
+        Some(Value::Object(options)) => {
+            let boolean = |key: &str| options.get(key).is_some_and(Value::is_boolean);
+            if !(boolean("interFileDependencies") && boolean("workspaceDiagnostics")) {
+                return Err(ClientError::Invalid("a malformed diagnostic provider"));
+            }
+        }
+        _ => return Err(ClientError::Unsupported),
     }
 
     send(
@@ -325,6 +330,11 @@ mod tests {
         json!({ "capabilities": { "diagnosticProvider": provider } })
     }
 
+    /// A well-formed `DiagnosticOptions`.
+    fn pull() -> Value {
+        json!({ "interFileDependencies": false, "workspaceDiagnostics": false })
+    }
+
     fn reply(id: &Value, result: Value) -> Value {
         json!({ "jsonrpc": "2.0", "id": id, "result": result })
     }
@@ -336,10 +346,7 @@ mod tests {
     ) -> impl FnMut(&Value) -> Vec<Value> + Send + 'static {
         let mut text = String::new();
         move |message| match message.get("method").and_then(Value::as_str) {
-            Some("initialize") => vec![reply(
-                &message["id"],
-                capabilities(json!({ "interFileDependencies": false })),
-            )],
+            Some("initialize") => vec![reply(&message["id"], capabilities(pull()))],
             Some("textDocument/didOpen") => {
                 text = message["params"]["textDocument"]["text"]
                     .as_str()
@@ -521,7 +528,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_without_pull_diagnostics_is_unsupported_not_clean() {
-        for provider in [Value::Null, json!(true), Value::Bool(false)] {
+        for provider in [Value::Null, json!(true), Value::Bool(false), json!("yes")] {
             let respond = move |message: &Value| match message.get("method").and_then(Value::as_str)
             {
                 Some("initialize") => vec![reply(&message["id"], capabilities(provider.clone()))],
@@ -533,9 +540,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_malformed_diagnostic_provider_is_a_failure_not_a_clean_check() {
+        for provider in [
+            json!({}),
+            json!({ "interFileDependencies": false }),
+            json!({ "interFileDependencies": "no", "workspaceDiagnostics": false }),
+            json!({ "workspaceDiagnostics": true }),
+        ] {
+            let respond = move |message: &Value| match message.get("method").and_then(Value::as_str)
+            {
+                Some("initialize") => vec![reply(&message["id"], capabilities(provider.clone()))],
+                _ => Vec::new(),
+            };
+            let (outcome, _) = run("x", respond).await;
+            assert!(
+                matches!(outcome, Err(ClientError::Invalid(_))),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn error_replies_wrong_ids_and_partial_reports_are_failures_not_clean() {
         let wrong_id = |message: &Value| match message.get("method").and_then(Value::as_str) {
-            Some("initialize") => vec![reply(&json!(99), capabilities(json!({})))],
+            Some("initialize") => vec![reply(&json!(99), capabilities(pull()))],
             _ => Vec::new(),
         };
         assert!(matches!(
@@ -566,7 +594,7 @@ mod tests {
 
         let erroring = |message: &Value| match message.get("method").and_then(Value::as_str) {
             Some("initialize") => {
-                vec![reply(&message["id"], capabilities(json!({})))]
+                vec![reply(&message["id"], capabilities(pull()))]
             }
             Some("textDocument/diagnostic") => vec![json!({ "jsonrpc": "2.0", "id": message["id"],
                 "error": { "code": -32802, "message": "ServerCancelled" } })],
@@ -579,7 +607,7 @@ mod tests {
     async fn a_mistyped_method_is_malformed_not_a_response() {
         // The expected id and a full, empty result — but `method` is present and not a string.
         let sneaky = |message: &Value| match message.get("method").and_then(Value::as_str) {
-            Some("initialize") => vec![reply(&message["id"], capabilities(json!({})))],
+            Some("initialize") => vec![reply(&message["id"], capabilities(pull()))],
             Some("textDocument/diagnostic") => vec![json!({
                 "jsonrpc": "2.0", "id": message["id"], "method": 7,
                 "result": { "kind": "full", "items": [] }
@@ -592,7 +620,7 @@ mod tests {
         ));
         let both = |message: &Value| match message.get("method").and_then(Value::as_str) {
             Some("initialize") => vec![json!({ "jsonrpc": "2.0", "id": message["id"],
-                "result": capabilities(json!({})), "error": { "code": 1, "message": "m" } })],
+                "result": capabilities(pull()), "error": { "code": 1, "message": "m" } })],
             _ => Vec::new(),
         };
         assert!(matches!(
@@ -604,7 +632,7 @@ mod tests {
     #[tokio::test]
     async fn a_reply_to_something_never_asked_is_not_a_result() {
         let stray = |message: &Value| match message.get("method").and_then(Value::as_str) {
-            Some("initialize") => vec![reply(&message["id"], capabilities(json!({})))],
+            Some("initialize") => vec![reply(&message["id"], capabilities(pull()))],
             Some("textDocument/diagnostic") => {
                 vec![reply(&json!(3), json!({ "kind": "full", "items": [] }))]
             }
@@ -627,7 +655,7 @@ mod tests {
             let message = frame::read_message(&mut read, &mut budget).await.unwrap();
             match message.get("method").and_then(Value::as_str) {
                 Some("initialize") => {
-                    let answer = reply(&message["id"], capabilities(json!({})));
+                    let answer = reply(&message["id"], capabilities(pull()));
                     frame::write_message(&mut write, &answer).await.unwrap();
                 }
                 Some("textDocument/diagnostic") => break,
@@ -674,7 +702,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_silent_server_never_produces_a_result_before_the_deadline() {
         let silent = |message: &Value| match message.get("method").and_then(Value::as_str) {
-            Some("initialize") => vec![reply(&message["id"], capabilities(json!({})))],
+            Some("initialize") => vec![reply(&message["id"], capabilities(pull()))],
             _ => Vec::new(),
         };
         let (client, server) = tokio::io::duplex(64 * 1024);

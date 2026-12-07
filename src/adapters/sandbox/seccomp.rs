@@ -32,6 +32,8 @@ const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
 /// `struct seccomp_data` offsets.
 const OFFSET_NR: u32 = 0;
 const OFFSET_ARCH: u32 = 4;
+/// `args[0]`, low 32 bits (little-endian architectures only).
+const OFFSET_ARG0: u32 = 16;
 #[cfg(target_arch = "x86_64")]
 const AUDIT_ARCH: u32 = 0xC000_003E;
 #[cfg(target_arch = "aarch64")]
@@ -40,8 +42,13 @@ const AUDIT_ARCH: u32 = 0xC000_00B7;
 #[cfg(target_arch = "x86_64")]
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
-/// `fchmodat2` has no `libc` constant; the number is the same on every architecture.
+/// Syscalls newer than the `libc` constants; the numbers are the same on every architecture.
 const SYS_FCHMODAT2: c_long = 452;
+const PRLIMIT64: u32 = libc::SYS_prlimit64 as u32;
+const SYS_SETXATTRAT: c_long = 463;
+const SYS_GETXATTRAT: c_long = 464;
+const SYS_LISTXATTRAT: c_long = 465;
+const SYS_REMOVEXATTRAT: c_long = 466;
 
 /// Denied with `EPERM`.
 ///
@@ -51,6 +58,8 @@ const SYS_FCHMODAT2: c_long = 452;
 ///   extended-attribute changes (including the `*at` and descriptor variants).
 /// - System V and POSIX IPC and `socketpair`: the profile is stdio-only, so every channel
 ///   that could reach a process outside the child's tree is closed instead of argued private.
+/// - `prlimit64` is allowed only for the caller itself (pid argument 0, which is how `setrlimit`
+///   and `getrlimit` reach it): changing another process's limits is refused.
 /// - `setsid` and `setpgid`: no descendant can leave the process group the host kills.
 const DENIED: &[c_long] = &[
     libc::SYS_socket,
@@ -91,6 +100,10 @@ const DENIED: &[c_long] = &[
     libc::SYS_removexattr,
     libc::SYS_lremovexattr,
     libc::SYS_fremovexattr,
+    SYS_SETXATTRAT,
+    SYS_GETXATTRAT,
+    SYS_LISTXATTRAT,
+    SYS_REMOVEXATTRAT,
     libc::SYS_shmget,
     libc::SYS_shmat,
     libc::SYS_shmctl,
@@ -174,6 +187,13 @@ impl DenyFilter {
                 insn(BPF_LD_W_ABS, 0, 0, OFFSET_NR),
             ];
             let count = tests.len();
+            let past =
+                |extra: usize| u8::try_from(count + extra).map_err(|_| unsupported("filter size"));
+            // prlimit64 is allowed only with pid 0 (the caller): any other pid is the deny.
+            program.push(insn(BPF_JEQ_K, 0, 2, PRLIMIT64));
+            program.push(insn(BPF_LD_W_ABS, 0, 0, OFFSET_ARG0));
+            program.push(insn(BPF_JEQ_K, past(1)?, past(2)?, 0));
+            program.push(insn(BPF_LD_W_ABS, 0, 0, OFFSET_NR));
             for (index, (code, k)) in tests.into_iter().enumerate() {
                 // Each test jumps over the remaining tests and the ALLOW to the deny.
                 let jump = u8::try_from(count - index).map_err(|_| unsupported("filter size"))?;
@@ -266,7 +286,12 @@ mod tests {
         let deny = program.len() - 1;
         assert_eq!(program[deny].code, BPF_RET_K);
         assert_eq!(program[deny - 1].k, SECCOMP_RET_ALLOW);
-        for (index, instruction) in program.iter().enumerate().skip(4) {
+        // Indices 4..8 are the prlimit64 pid-0 gate: it allows pid 0 and denies any other pid.
+        assert_eq!(program[4].k, PRLIMIT64);
+        assert_eq!(program[6].k, 0);
+        assert_eq!(usize::from(program[6].jf) + 7, deny);
+        assert_eq!(usize::from(program[6].jt) + 7, deny - 1);
+        for (index, instruction) in program.iter().enumerate().skip(8) {
             if instruction.code == BPF_JEQ_K || instruction.code == BPF_JGE_K {
                 assert_eq!(
                     index + 1 + usize::from(instruction.jt),
@@ -289,6 +314,8 @@ mod tests {
             libc::SYS_utimensat,
             libc::SYS_setxattr,
             libc::SYS_fremovexattr,
+            SYS_SETXATTRAT,
+            SYS_REMOVEXATTRAT,
             libc::SYS_shmget,
             libc::SYS_msgget,
             libc::SYS_semget,

@@ -157,6 +157,21 @@ pub struct CheckDeps<'a> {
     pub cancel: &'a CancellationToken,
 }
 
+/// The service the foreground TUI host installed at start-up, if any. Composition only reads
+/// this slot: a host that never installs it (ACP, daemon, tests, any other compose context)
+/// never offers the tool, whatever sits in its configuration directory.
+static FOREGROUND: std::sync::OnceLock<Arc<LspDiagnostics>> = std::sync::OnceLock::new();
+
+/// Called once by the foreground host's start-up path.
+pub fn install_foreground(service: Arc<LspDiagnostics>) {
+    let _ = FOREGROUND.set(service);
+}
+
+/// The service installed at the foreground boundary.
+pub fn foreground() -> Option<Arc<LspDiagnostics>> {
+    FOREGROUND.get().cloned()
+}
+
 /// The diagnostics service of one foreground host.
 #[derive(Debug)]
 pub struct LspDiagnostics {
@@ -171,6 +186,11 @@ impl LspDiagnostics {
     /// `config_dir`; `None` otherwise, and the tool is then not offered. The file's
     /// content is not trusted here: every call validates it again.
     pub fn load(config_dir: &Path, workspace: &Path) -> Option<Arc<Self>> {
+        // A relative configuration directory would resolve against the working directory,
+        // which can be the workspace: never a trusted location.
+        if !config_dir.is_absolute() {
+            return None;
+        }
         let registry_path = config_dir.join(REGISTRY_FILE);
         std::fs::symlink_metadata(&registry_path).ok()?;
         let workspace = std::fs::canonicalize(workspace).ok()?;
@@ -252,13 +272,12 @@ impl LspDiagnostics {
             Err(DiagnosticsError::Ineligible) => return Err(DiagnosticsError::Invalidated),
             Err(other) => return Err(other),
         }
+        // Rendering is part of the call: nothing is returned once the deadline has passed.
+        let rendered = render::render(&request.relative.to_string_lossy(), findings);
         if Instant::now() >= deadline {
             return Err(DiagnosticsError::Timeout);
         }
-        Ok(render::render(
-            &request.relative.to_string_lossy(),
-            findings,
-        ))
+        Ok(rendered)
     }
 
     /// The proof, and the document text that matches it exactly.

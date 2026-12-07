@@ -2002,6 +2002,13 @@ pub async fn run() -> Result<()> {
             ),
         )
     });
+    // Story 23.12: the foreground TUI host offers Diagnostics when the user registered a server.
+    #[cfg(all(target_os = "linux", feature = "lsp-diagnostics"))]
+    if let Some(service) =
+        crate::adapters::lsp_diagnostics::LspDiagnostics::load(&config_dir, &workspace_path)
+    {
+        crate::adapters::lsp_diagnostics::install_foreground(service);
+    }
     let compose_ctx = crate::infrastructure::composition::ComposeContext {
         workspace_path: workspace_path.clone(),
         config_dir: config_dir.clone(),

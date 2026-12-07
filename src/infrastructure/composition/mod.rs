@@ -689,13 +689,11 @@ pub fn build_tools(
             if let Some(ref engine) = ctx.meta_search_engine {
                 adapter.set_meta_search_engine(Arc::clone(engine));
             }
-            // Story 23.12 — offered only when the user's trusted registration file exists;
-            // the file's content is validated again at every call.
+            // Story 23.12 — offered only when the foreground host installed the service at
+            // its own boundary (it found the user's trusted registration); every other
+            // compose context (ACP, daemon, tests) leaves the slot empty.
             #[cfg(all(target_os = "linux", feature = "lsp-diagnostics"))]
-            if let Some(service) = crate::adapters::lsp_diagnostics::LspDiagnostics::load(
-                &ctx.config_dir,
-                &ctx.workspace_path,
-            ) {
+            if let Some(service) = crate::adapters::lsp_diagnostics::foreground() {
                 adapter.set_lsp_diagnostics(service);
             }
             Ok(Arc::new(adapter))
@@ -3123,5 +3121,38 @@ allowed_chat_ids = []
             .unwrap()
             .adapter = "none".into();
         assert_eq!(AdapterCatalog::daemon_only_notice("c2b", &selection), None);
+    }
+
+    /// Story 23.12: a registration file in the configuration directory is not enough. Only the
+    /// foreground host installs the service at its own boundary; a context composed anywhere
+    /// else (ACP, daemon, a test) never advertises `Diagnostics`.
+    #[cfg(all(target_os = "linux", feature = "lsp-diagnostics"))]
+    #[test]
+    fn diagnostics_is_not_advertised_by_a_context_the_foreground_host_did_not_install() {
+        let config = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config
+                .path()
+                .join(crate::adapters::lsp_diagnostics::REGISTRY_FILE),
+            "",
+        )
+        .unwrap();
+        let mut ctx = test_compose_ctx();
+        ctx.config_dir = config.path().to_path_buf();
+        let tools = build_tools("builtin-full", None, &ctx).unwrap();
+        assert!(
+            tools
+                .available_tools()
+                .iter()
+                .all(|tool| tool.name != "Diagnostics")
+        );
+        // An unset (empty) configuration directory never resolves a registration either.
+        assert!(
+            crate::adapters::lsp_diagnostics::LspDiagnostics::load(
+                std::path::Path::new(""),
+                std::path::Path::new("/tmp/test")
+            )
+            .is_none()
+        );
     }
 }

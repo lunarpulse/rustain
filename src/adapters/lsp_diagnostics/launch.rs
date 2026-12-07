@@ -131,10 +131,15 @@ pub(super) async fn run_check(
         });
     }
     // Nothing has run yet: a sandbox that cannot give this profile ends the check here.
-    sandbox
-        .apply_document_only(&mut command, &profile)
-        .await
-        .map_err(|_| DiagnosticsError::ConfinementUnavailable)?;
+    // Grant resolution is under the same absolute deadline; the private directory and the
+    // half-built command are owned here and drop on every early return.
+    tokio::time::timeout_at(
+        deadline,
+        sandbox.apply_document_only(&mut command, &profile),
+    )
+    .await
+    .map_err(|_| DiagnosticsError::Timeout)?
+    .map_err(|_| DiagnosticsError::ConfinementUnavailable)?;
     let mut child = command.spawn().map_err(|error| {
         // The pre-exec hook reports a restriction that was not fully enforced as EPERM.
         if error.raw_os_error() == Some(libc::EPERM) {

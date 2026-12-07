@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
@@ -157,11 +157,10 @@ fn open_at(parent: i32, name: &std::ffi::CStr, flags: i32) -> std::io::Result<Ow
 }
 
 /// Walk the canonical path from `/` with descriptors, refusing a symlink anywhere and
-/// any ancestor another user could replace an entry in. Returns the object's identity
-/// and metadata, taken from the descriptor that was opened, not from a second lookup.
-fn open_trusted_object(
-    canonical: &Path,
-) -> Result<(TrustedObject, std::fs::Metadata), RegistryError> {
+/// any ancestor another user could replace an entry in. Returns the descriptor of the
+/// final object's parent directory and the object's name: every later open is relative
+/// to that descriptor, so nothing is looked up by pathname after the checks.
+fn walk_to_parent(canonical: &Path) -> Result<(OwnedFd, std::ffi::CString), RegistryError> {
     let untrusted = |_| RegistryError::Untrusted;
     let mut current = open_at(
         libc::AT_FDCWD,
@@ -169,35 +168,46 @@ fn open_trusted_object(
         libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
     )
     .map_err(untrusted)?;
-    let mut components = canonical.components().peekable();
-    let mut last_meta = None;
-    while let Some(component) = components.next() {
-        let name = match component {
-            Component::RootDir => continue,
-            Component::Normal(name) => name,
+    let mut names = Vec::new();
+    for component in canonical.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => names.push(name),
             _ => return Err(RegistryError::Untrusted),
-        };
+        }
+    }
+    let (leaf, ancestors) = names.split_last().ok_or(RegistryError::Untrusted)?;
+    for name in ancestors {
         let c_name =
             std::ffi::CString::new(name.as_bytes()).map_err(|_| RegistryError::Untrusted)?;
         let next = open_at(
             current.as_raw_fd(),
             &c_name,
-            libc::O_PATH | libc::O_NOFOLLOW,
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY,
         )
         .map_err(untrusted)?;
         let meta = std::fs::File::from(next.try_clone().map_err(untrusted)?)
             .metadata()
             .map_err(untrusted)?;
-        if components.peek().is_some() {
-            if !meta.is_dir() || !trusted_directory(&meta) {
-                return Err(RegistryError::Untrusted);
-            }
-            current = next;
-        } else {
-            last_meta = Some(meta);
+        if !trusted_directory(&meta) {
+            return Err(RegistryError::Untrusted);
         }
+        current = next;
     }
-    let meta = last_meta.ok_or(RegistryError::Untrusted)?;
+    let leaf = std::ffi::CString::new(leaf.as_bytes()).map_err(|_| RegistryError::Untrusted)?;
+    Ok((current, leaf))
+}
+
+/// Identity and metadata of the object at `canonical`, taken from the descriptor opened
+/// through [`walk_to_parent`], not from a second lookup.
+fn open_trusted_object(
+    canonical: &Path,
+) -> Result<(TrustedObject, std::fs::Metadata), RegistryError> {
+    let untrusted = |_| RegistryError::Untrusted;
+    let (parent, leaf) = walk_to_parent(canonical)?;
+    let object =
+        open_at(parent.as_raw_fd(), &leaf, libc::O_PATH | libc::O_NOFOLLOW).map_err(untrusted)?;
+    let meta = std::fs::File::from(object).metadata().map_err(untrusted)?;
     if meta.file_type().is_symlink() {
         return Err(RegistryError::Untrusted);
     }
@@ -260,18 +270,33 @@ fn read_trusted_file(path: &Path, guard: &TrustGuard) -> Result<String, Registry
     {
         return Err(RegistryError::Untrusted);
     }
-    let parent = canonical.parent().ok_or(RegistryError::Untrusted)?;
-    let parent_meta = std::fs::metadata(parent).map_err(|_| RegistryError::Untrusted)?;
+    // Every directory above the file is checked through descriptors, and the file is opened
+    // relative to its parent descriptor and checked through its own descriptor: the object
+    // that is validated is the object that is read, with no pathname reopen in between.
+    let (parent, leaf) = walk_to_parent(&canonical)?;
+    let parent_meta = std::fs::File::from(
+        open_at(
+            parent.as_raw_fd(),
+            c".",
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )
+        .map_err(|_| RegistryError::Untrusted)?,
+    )
+    .metadata()
+    .map_err(|_| RegistryError::Untrusted)?;
     if !owner_ok(&parent_meta, true) {
         return Err(RegistryError::Untrusted);
     }
     // Non-blocking, so a FIFO planted at the path cannot stall the call before the
     // regular-file check below.
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(&canonical)
-        .map_err(|_| RegistryError::Untrusted)?;
+    let mut file = std::fs::File::from(
+        open_at(
+            parent.as_raw_fd(),
+            &leaf,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+        .map_err(|_| RegistryError::Untrusted)?,
+    );
     let meta = file.metadata().map_err(|_| RegistryError::Untrusted)?;
     if !meta.is_file() || !owner_ok(&meta, false) || meta.len() > MAX_REGISTRY_BYTES {
         return Err(RegistryError::Untrusted);

@@ -2,7 +2,8 @@
 
 After the agent changes a workspace file, the `Diagnostics` tool asks **your** language server what it
 reports for exactly that revision. It is a build-time opt-in (`--features lsp-diagnostics`), Linux only,
-outside the shipped set, and only offered when you have registered a server.
+outside the shipped set, and only offered by the foreground TUI when you have registered a server (ACP and
+the daemon never offer it).
 
 ## Register a server
 
@@ -45,6 +46,15 @@ run through a shell; an unregistered file type is "unavailable".
    returned; the omission is stated. Errors, timeouts and crashes are errors, never an empty result.
 6. Re-checks the file's bytes, proof and file-object identity before returning; a change during the check
    discards the result with a message saying the server had already been sent the earlier version.
-7. Credential-looking text in any server field (message, source, code) or the path is replaced, not shown.
+7. The result is structured, not a relay: `source` and `code` are shown only when they are short identifiers
+   (`[A-Za-z0-9_.-]`, at most 32 characters); a message is capped at 1000 characters and replaced by a
+   generic label when it matches a credential pattern, a URL with credentials, a `password=`/`token:`
+   assignment or a random-looking literal; the path shown is the workspace-relative one.
+
+## Evidence and CI
+
+The native confinement tests need a Linux kernel with Landlock ABI 6 (Linux 6.12 or newer). No CI runner
+used by this repository provides one, so on hosted runners those tests skip loudly; the evidence comes from a
+developer host or a designated lane. That lane is an owner decision and is not assumed here.
 
 The tool keeps the `Elevated` approval posture of any process-launching tool.
