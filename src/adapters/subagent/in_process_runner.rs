@@ -1986,7 +1986,7 @@ async fn run_child(
                             settled_or(
                                 NodeState::Failed,
                                 &mut receipt,
-                                routing.as_ref(),
+                                Some(routing),
                                 &spool,
                                 &task_id,
                             )
@@ -2287,7 +2287,7 @@ async fn run_child(
                         settled_or(
                             NodeState::Failed,
                             &mut receipt,
-                            routing.as_ref(),
+                            Some(routing),
                             &spool,
                             &task_id,
                         )
