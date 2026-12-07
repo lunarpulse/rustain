@@ -63,7 +63,8 @@ fn semver(value: &str) -> Option<[(usize, &str); 3]> {
 /// admission rejection (a 4xx): never after a 5xx or any ambiguous delivery, and
 /// never again on a second, higher required version.
 pub(super) fn may_negotiate(status: u16, already_negotiated: bool) -> bool {
-    !already_negotiated && (400..500).contains(&status)
+    // 429 is throttling, not a version rejection.
+    !already_negotiated && (400..500).contains(&status) && status != 429
 }
 
 #[cfg(test)]

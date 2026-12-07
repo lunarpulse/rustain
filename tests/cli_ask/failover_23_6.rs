@@ -41,8 +41,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-#[path = "../common/data_root_parent.rs"]
-mod data_root_parent;
+use crate::conformance_23_8_trace_export::data_root_parent;
 
 // ───────────────────────── canaries ─────────────────────────
 

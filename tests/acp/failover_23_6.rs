@@ -24,8 +24,7 @@
 //! Waits are bounded reads of real protocol output; no fixed sleeps. Offline:
 //! loopback listeners only, distinct non-secret canary strings.
 
-#[path = "../common/data_root_parent.rs"]
-mod data_root_parent;
+use crate::conformance_23_8_acp_trace::data_root_parent;
 
 use std::fs;
 use std::path::PathBuf;
