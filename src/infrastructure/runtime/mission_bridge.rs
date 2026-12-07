@@ -37,7 +37,8 @@ use crate::infrastructure::subagent::session_history::{SessionHistory, VisitRead
 use crate::infrastructure::subagent::session_history::{VisitBacking, VisitError};
 #[cfg(feature = "local-engage")]
 use crate::infrastructure::subagent::{
-    LocalEngageCommand, LocalEngageRefusal, LocalEngageStatus, LocalEngageTarget, NodeHandle,
+    LocalEngageCommand, LocalEngageRefusal, LocalEngageReply, LocalEngageStatus, LocalEngageTarget,
+    NodeHandle,
 };
 use crate::infrastructure::subagent::{NodeTree, SubagentSpool};
 
@@ -400,29 +401,68 @@ impl LocalEngagementView {
             return;
         };
         let correlation = correlation.clone();
-        let reply = history
-            .engage_reply_detail(target, &correlation)
-            .await
-            .ok()
-            .flatten();
+        let read = read_reply(|| history.engage_reply_detail(target, &correlation)).await;
         if app.session_cancel.is_cancelled() {
             return self.revoke(state, "This tab is not the local writer");
         }
-        if let Some(reply) = reply
-            && SessionHistory::check_expiry(reply.expires_at_ms).is_none()
-            && SessionHistory::check_backing(&reply.backing).is_none()
-        {
-            agent_engagement::set_reply(state, target, &correlation, Some(&reply.text));
-            self.reply = Some(EngagementReplyBacking {
-                correlation,
-                backing: reply.backing,
-                expires_at_ms: reply.expires_at_ms,
-            });
-        } else {
-            agent_engagement::set_reply(state, target, &correlation, None);
-            self.reply = None;
+        match read {
+            ReplyRead::Verified(reply) => {
+                agent_engagement::set_reply(state, target, &correlation, Some(&reply.text));
+                self.reply = Some(EngagementReplyBacking {
+                    correlation,
+                    backing: reply.backing,
+                    expires_at_ms: reply.expires_at_ms,
+                });
+            }
+            ReplyRead::Changed => {
+                agent_engagement::set_reply_changed(state, target, &correlation);
+                self.reply = None;
+            }
+            ReplyRead::Unavailable => {
+                agent_engagement::set_reply(state, target, &correlation, None);
+                self.reply = None;
+            }
         }
     }
+}
+
+/// Reads of a settled reply tried while the journal keeps changing under them.
+#[cfg(feature = "local-engage")]
+const REPLY_READ_ATTEMPTS: usize = 3;
+
+/// What a bounded read of a settled reply produced.
+#[cfg(feature = "local-engage")]
+#[derive(Debug)]
+enum ReplyRead {
+    /// The text with a backing that was still current when the read returned.
+    Verified(LocalEngageReply),
+    /// The journal changed under every read; nothing was verified, and a later read may.
+    Changed,
+    /// Not readable (not settled, expired, or failed verification): the text stays hidden.
+    Unavailable,
+}
+
+/// Reads the reply with `read`, again (at most [`REPLY_READ_ATTEMPTS`] times in all) only when
+/// it reports that the journal changed while it was read, a normal event whenever the worker
+/// appends a checkpoint at the same time. Every other failure ends the read at once.
+#[cfg(feature = "local-engage")]
+async fn read_reply<F, Fut>(mut read: F) -> ReplyRead
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Option<LocalEngageReply>, VisitError>>,
+{
+    for _ in 0..REPLY_READ_ATTEMPTS {
+        match read().await {
+            Ok(Some(reply)) if SessionHistory::check_expiry(reply.expires_at_ms).is_none() => {
+                if SessionHistory::check_backing(&reply.backing).is_none() {
+                    return ReplyRead::Verified(reply);
+                }
+            }
+            Err(VisitError::Changed) => {}
+            _ => return ReplyRead::Unavailable,
+        }
+    }
+    ReplyRead::Changed
 }
 
 /// The only standalone dispatch for the editor's explicit Send. The host
@@ -472,7 +512,7 @@ pub(super) async fn submit_local_engagement(
             .await
         {
             Ok(status) => status,
-            Err(VisitError::Denied | VisitError::Capacity) => unavailable,
+            Err(VisitError::Denied | VisitError::Capacity | VisitError::Changed) => unavailable,
             // A storage failure may have happened after the intent write.
             // Never imply it is safe to reissue this correlation.
             Err(VisitError::Storage(_)) => LocalEngageStatus::Unknown,
@@ -849,4 +889,70 @@ pub fn open_adapters(state: &mut TuiState, agent_core: &AgentCore) {
         &state.session_overrides,
     );
     crate::adapters::tui::adapters_window::open(state, rows);
+}
+
+#[cfg(all(test, feature = "local-engage"))]
+mod reply_read_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// A reply that verifies: a current (empty) backing and a deadline inside its retention.
+    fn verified() -> LocalEngageReply {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        LocalEngageReply {
+            text: "reply".into(),
+            backing: VisitBacking::default(),
+            expires_at_ms: Some(now + 30 * 24 * 60 * 60 * 1000 - 60_000),
+        }
+    }
+
+    /// Runs `read_reply` over scripted outcomes; returns its result and how many reads it made.
+    async fn scripted(
+        outcomes: Vec<Result<Option<LocalEngageReply>, VisitError>>,
+    ) -> (ReplyRead, usize) {
+        let reads = AtomicUsize::new(0);
+        let outcomes = std::sync::Mutex::new(outcomes.into_iter());
+        let result = read_reply(|| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            let next = outcomes.lock().unwrap().next().expect("an unscripted read");
+            std::future::ready(next)
+        })
+        .await;
+        (result, reads.load(Ordering::SeqCst))
+    }
+
+    /// R2: a journal change during the read is retried within a fixed bound and then reported
+    /// as its own result (never folded into "unavailable"); every other outcome ends at once.
+    #[tokio::test]
+    async fn a_changed_reply_read_is_retried_within_its_bound_then_reported_as_changed() {
+        let changed = || Err(VisitError::Changed);
+        let (read, reads) = scripted(vec![changed(), changed(), Ok(Some(verified()))]).await;
+        assert!(matches!(read, ReplyRead::Verified(_)), "{read:?}");
+        assert_eq!(reads, 3);
+
+        let (read, reads) = scripted(vec![changed(), changed(), changed()]).await;
+        assert!(matches!(read, ReplyRead::Changed), "{read:?}");
+        assert_eq!(reads, REPLY_READ_ATTEMPTS);
+
+        for (outcome, label) in [
+            (Err(VisitError::Denied), "denied"),
+            (Err(VisitError::Storage("io".into())), "storage"),
+            (Ok(None), "not settled"),
+            (
+                Ok(Some(LocalEngageReply {
+                    expires_at_ms: None,
+                    ..verified()
+                })),
+                "expired",
+            ),
+        ] {
+            let (read, reads) = scripted(vec![outcome]).await;
+            assert!(matches!(read, ReplyRead::Unavailable), "{label}: {read:?}");
+            assert_eq!(reads, 1, "{label}");
+        }
+    }
 }

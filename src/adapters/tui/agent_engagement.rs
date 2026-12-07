@@ -53,6 +53,8 @@ pub(crate) struct WindowEngagement {
     // Authorized display projection only. Parking/demotion drops the private body.
     pub(super) reply: Option<String>,
     reply_checked: bool,
+    // Why the verified reply text is absent, when that is more than "unavailable".
+    pub(super) reply_note: Option<&'static str>,
 }
 
 impl WindowEngagement {
@@ -162,6 +164,7 @@ pub(crate) fn sync_source(
     if !top || !w.exact_readable {
         w.prefix = SendPrefix::None;
         w.reply_checked = false;
+        w.reply_note = None;
         state.needs_redraw |= w.reply.take().is_some();
     }
 }
@@ -393,7 +396,30 @@ pub(crate) fn set_reply(
         state.needs_redraw = true;
     }
     w.reply_checked = true;
+    w.reply_note = None;
 }
+
+/// The reply could not be verified because the journal changed while it was read, even
+/// after the bridge's bounded re-reads. The text stays hidden; the view is marked checked
+/// (so it is not polled again) and names the way to retry: parking and reopening the
+/// receipt resets the view.
+pub(crate) fn set_reply_changed(
+    state: &mut TuiState,
+    key: &LocalEngageTarget,
+    id: &CorrelationId,
+) {
+    set_reply(state, key, id, None);
+    if editing(state)
+        && observed(state) == Some((key, id))
+        && replied(state)
+        && let Some(window) = state.agent_window.as_mut()
+    {
+        window.engagement.reply_note = Some(REPLY_CHANGED);
+        state.needs_redraw = true;
+    }
+}
+
+pub(super) const REPLY_CHANGED: &str = "Journal changed; park and reopen the receipt to retry";
 
 /// The reply's backing went stale: scrub the text now and let the next `needs_reply` ask the
 /// host to re-resolve it against the current revision. The re-resolve is bounded: its outcome
@@ -410,6 +436,7 @@ pub(crate) fn invalidate_reply(state: &mut TuiState, key: &LocalEngageTarget, id
         state.needs_redraw = true;
     }
     w.reply_checked = false;
+    w.reply_note = None;
 }
 
 pub(crate) fn disarm(state: &mut TuiState) {
@@ -440,6 +467,7 @@ fn clear_view(w: &mut WindowEngagement) {
     w.detail_page.set(0);
     w.reply = None;
     w.reply_checked = false;
+    w.reply_note = None;
     w.prefix = SendPrefix::None;
     w.send_painted.set(false);
     w.notice = None;

@@ -1188,4 +1188,44 @@ mod tests {
             "the next revision asks once more"
         );
     }
+
+    /// A reply whose read lost to a journal change shows a local, actionable message in place of
+    /// the text (which stays hidden), is not polled again, and a later outcome replaces the note.
+    #[cfg(feature = "local-engage")]
+    #[test]
+    fn a_reply_that_changed_during_the_read_says_how_to_retry_and_stays_hidden() {
+        let mut state = editor("ab");
+        assert_eq!(door(&mut state, Key::Ctrl('x')), "Some(Consumed)");
+        assert_eq!(door(&mut state, Key::Enter), "Send \"ab\"");
+        let (key, id) = engage::observed(&state).unwrap();
+        let (key, id) = (key.clone(), id.clone());
+        let replied = LocalEngageStatus::Replied {
+            request: "request-1".into(),
+            ordinal: 1,
+            artifact: replied_artifact(),
+        };
+        assert!(engage::set_status(&mut state, &key, &id, replied));
+
+        engage::set_reply_changed(&mut state, &key, &id);
+        assert!(!engage::needs_reply(&state), "the bounded read is not polled");
+        assert!(view(&state).reply.is_none(), "no text without verification");
+        let screen = agent_screen(&state, 80, 24);
+        assert!(screen.contains("Journal changed"), "{screen}");
+        assert!(!screen.contains("Committed reply text unavailable"), "{screen}");
+
+        // Reopening re-arms the read; a plainly unreadable reply keeps the generic text.
+        engage::invalidate_reply(&mut state, &key, &id);
+        assert!(engage::needs_reply(&state));
+        engage::set_reply(&mut state, &key, &id, None);
+        let screen = agent_screen(&state, 80, 24);
+        assert!(screen.contains("Committed reply text unavailable"), "{screen}");
+        assert!(!screen.contains("Journal changed"), "{screen}");
+
+        // A verified reply replaces any note.
+        engage::set_reply_changed(&mut state, &key, &id);
+        engage::invalidate_reply(&mut state, &key, &id);
+        engage::set_reply(&mut state, &key, &id, Some("ZZREPLY3"));
+        let screen = agent_screen(&state, 80, 24);
+        assert!(screen.contains("ZZREPLY3") && !screen.contains("Journal changed"), "{screen}");
+    }
 }

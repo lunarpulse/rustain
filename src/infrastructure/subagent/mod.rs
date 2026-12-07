@@ -16,7 +16,7 @@ pub mod spool;
 #[cfg(feature = "local-engage")]
 pub use local_engagement::{
     ENGAGE_SETTLE_HEADROOM, EngageRegistry, LocalEngageCommand, LocalEngageRefusal,
-    LocalEngageStatus, LocalEngageTarget,
+    LocalEngageReply, LocalEngageStatus, LocalEngageTarget,
 };
 pub use node_handle::{NodeHandle, NodeHandleError};
 pub use node_journal::{

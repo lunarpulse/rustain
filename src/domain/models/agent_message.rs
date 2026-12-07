@@ -69,9 +69,19 @@ impl<T> Envelope<T> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentMessage {
     pub content: String,
+}
+
+/// The content is private to the sender and the recipient (an operator instruction can
+/// carry a pasted credential): formatting an envelope or delivery must never print it.
+impl std::fmt::Debug for AgentMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentMessage")
+            .field("content", &"[redacted]")
+            .finish()
+    }
 }
 
 impl AgentMessage {

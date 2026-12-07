@@ -769,6 +769,28 @@ impl ChildEngagement {
     }
 }
 
+/// What the task spool records when the request that carried an operator instruction
+/// fails: only a category chosen here, never the provider's own text (a provider or
+/// gateway may quote the rejected request, instruction included).
+#[cfg(feature = "local-engage")]
+fn addressed_provider_failure(error: &crate::domain::errors::ProviderError) -> &'static str {
+    use crate::domain::errors::ProviderError;
+    match error {
+        ProviderError::ConnectionFailed(_) => "connection failed",
+        ProviderError::AuthenticationFailed => "authentication failed",
+        ProviderError::RateLimited { .. } => "rate limited",
+        ProviderError::StreamError(_) => "stream error",
+        ProviderError::Cancelled => "request cancelled",
+        ProviderError::Offline(_) => "provider unreachable",
+        ProviderError::EndpointUnsupported(_) => "endpoint unsupported",
+        ProviderError::Other(_) => "request rejected",
+    }
+}
+
+/// The spooled text of a streamed error of an addressed request.
+#[cfg(feature = "local-engage")]
+const ADDRESSED_STREAM_ERROR: &str = "stream error";
+
 /// Awaits `call`, trying the dispatch `gate` at its first poll only: if the gate was
 /// revoked, `call` is never polled and the result is `None`. Nothing sits between
 /// `try_dispatch` and the first inner poll, so a kill either revokes the gate before the
@@ -1715,6 +1737,8 @@ async fn run_child(
         } else {
             None
         };
+        #[cfg(feature = "local-engage")]
+        let addressed_request = engagement_request.is_some();
 
         // Story 14-4a (AC2) — release budget for all deliveries that became
         // part of this turn (appended Aside/Wake + parked drain). Released at
@@ -1804,6 +1828,13 @@ async fn run_child(
                     .await;
                     return;
                 }
+                #[cfg(feature = "local-engage")]
+                let msg = if addressed_request {
+                    format!("Provider error: {}", addressed_provider_failure(&e))
+                } else {
+                    format!("Provider error: {}", e)
+                };
+                #[cfg(not(feature = "local-engage"))]
                 let msg = format!("Provider error: {}", e);
                 if let Err(spool_err) = spool.append(&task_id, msg.as_bytes()).await {
                     tracing::warn!(task_id = %task_id, error = %spool_err, "Spool append failed for provider error");
@@ -2043,8 +2074,19 @@ async fn run_child(
                     {
                         visit_stream_failed = true;
                     }
+                    // A request that carried an operator instruction never spools remote
+                    // text: a gateway may quote the rejected request, and the spool is what
+                    // the parent reads through `task` and `read_task_output`.
+                    #[cfg(feature = "local-engage")]
+                    let shown = if addressed_request {
+                        ADDRESSED_STREAM_ERROR
+                    } else {
+                        content.as_str()
+                    };
+                    #[cfg(not(feature = "local-engage"))]
+                    let shown = content.as_str();
                     if let Err(e) = spool
-                        .append(&task_id, format!("ERROR: {}", content).as_bytes())
+                        .append(&task_id, format!("ERROR: {shown}").as_bytes())
                         .await
                     {
                         tracing::warn!(task_id = %task_id, error = %e, "Spool append failed for error chunk");
@@ -2111,9 +2153,7 @@ async fn run_child(
                     if let Some(visit) = visit_turn {
                         visit.record(&agent_id, &[], &accumulated_text).await;
                         #[cfg(feature = "local-engage")]
-                        visit
-                            .settle_reply(&agent_id, &registry, &cancel, None)
-                            .await;
+                        visit.settle_reply(&registry, &cancel, None).await;
                     }
                     close_engagement!(LocalEngageRefusal::NoRequest);
                     emit_yield(NodeState::Completed, &accumulated_text, &yield_tx).await;
@@ -2207,9 +2247,7 @@ async fn run_child(
                             .content;
                         visit.record(&agent_id, &outcomes, text).await;
                         #[cfg(feature = "local-engage")]
-                        visit
-                            .settle_reply(&agent_id, &registry, &cancel, None)
-                            .await;
+                        visit.settle_reply(&registry, &cancel, None).await;
                     }
 
                     let blocked: Vec<ToolResultMessage> = requests
@@ -2359,9 +2397,7 @@ async fn run_child(
                         .content;
                     visit.record(&agent_id, &outcomes, text).await;
                     #[cfg(feature = "local-engage")]
-                    visit
-                        .settle_reply(&agent_id, &registry, &cancel, None)
-                        .await;
+                    visit.settle_reply(&registry, &cancel, None).await;
                 }
 
                 // Append tool results as user message
@@ -2393,9 +2429,7 @@ async fn run_child(
                         let committed = visit.record(&agent_id, &[], &accumulated_text).await;
                         let final_reply = committed && stop_reason == StopReason::EndTurn;
                         let reply = final_reply.then_some(accumulated_text.as_str());
-                        visit
-                            .settle_reply(&agent_id, &registry, &cancel, reply)
-                            .await;
+                        visit.settle_reply(&registry, &cancel, reply).await;
                     }
                 }
                 close_engagement!(LocalEngageRefusal::NoRequest);
@@ -2756,7 +2790,6 @@ impl ChildVisit {
     /// `Replied` only with that turn's exact committed final reply, else `Unknown`.
     async fn settle_reply(
         &mut self,
-        attempt: &AgentId,
         registry: &NodeTree,
         cancel: &CancellationToken,
         reply: Option<&str>,
@@ -2778,14 +2811,15 @@ impl ChildVisit {
             self.unconfirmed(&delivery).await;
             return;
         };
+        // The reply row and the obligation's discharge are one journal line committed
+        // under the registry's terminal accounting, so a concurrent kill either settles the
+        // obligation first (no `Replied` is published) or sees it already discharged.
         match self
             .history
-            .engage_reply(&delivery, &request, self.ordinal, text)
+            .engage_reply(&delivery, &request, self.ordinal, text, registry)
             .await
         {
-            Ok(()) => {
-                Self::discharge(registry, attempt, &delivery).await;
-            }
+            Ok(()) => {}
             // The ledger already settles a failed reply commit as Unknown.
             Err(error) => tracing::debug!(%error, "Local engagement reply not committed"),
         }
@@ -5936,6 +5970,170 @@ mod tests {
                         );
                     }
                 }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// One held provider request whose outcome (a stream, or a request failure) the test
+    /// chooses.
+    #[cfg(feature = "local-engage")]
+    type HeldOutcome = tokio::sync::oneshot::Sender<
+        Result<Vec<StreamChunk>, crate::domain::errors::ProviderError>,
+    >;
+
+    /// Like [`HeldEngagementProvider`], but a request can also fail outright.
+    #[cfg(feature = "local-engage")]
+    struct HeldOutcomeProvider {
+        requests: mpsc::UnboundedSender<(Vec<Message>, HeldOutcome)>,
+    }
+
+    #[cfg(feature = "local-engage")]
+    #[async_trait::async_trait]
+    impl StreamingProvider for HeldOutcomeProvider {
+        async fn stream_completion(
+            &self,
+            messages: Vec<Message>,
+            _options: CompletionOptions,
+        ) -> Result<BoxStream<'static, StreamChunk>, crate::domain::errors::ProviderError> {
+            let (release, held) = tokio::sync::oneshot::channel();
+            self.requests.send((messages, release)).unwrap();
+            let chunks = held.await.unwrap()?;
+            Ok(Box::pin(futures::stream::iter(chunks)))
+        }
+
+        async fn abort(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+
+        fn provider_id(&self) -> String {
+            "held-outcome".into()
+        }
+
+        fn list_models(&self) -> Vec<ModelDescriptor> {
+            vec![]
+        }
+
+        async fn health_check(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        async fn connectivity_probe(
+            &self,
+        ) -> Result<crate::domain::ports::ProbeOutcome, crate::domain::errors::ProviderError>
+        {
+            Ok(crate::domain::ports::ProbeOutcome {
+                latency: std::time::Duration::ZERO,
+            })
+        }
+    }
+
+    /// A provider or gateway that quotes the rejected request must not carry the operator
+    /// instruction into the task spool (what the parent reads), on either error path: a
+    /// failed request and a streamed error chunk. Only a locally chosen category is kept.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn provider_errors_of_an_addressed_request_never_spool_remote_text() {
+        use crate::adapters::artifact::FileSystemArtifactStore;
+        use crate::domain::errors::ProviderError;
+        use crate::domain::models::{CorrelationId, StopReason};
+        use crate::domain::ports::RelationshipDeliveryPolicy;
+        use crate::infrastructure::subagent::{
+            LocalEngageCommand, LocalEngageStatus, LocalEngageTarget, LocalMessageBus,
+            current_host_binding,
+        };
+
+        const SECRET: &str = "sk-live-operator-instruction-secret";
+        tokio::time::timeout(HANG_BACKSTOP, async {
+            for (streamed, expected) in [(false, "request rejected"), (true, "stream error")] {
+                let tmp = tempfile::tempdir().unwrap();
+                tokio::fs::write(tmp.path().join("diagnostic.txt"), "fixture evidence")
+                    .await
+                    .unwrap();
+                let journal = Arc::new(NodeJournal::open_workspace(tmp.path()).await.unwrap());
+                let host = current_host_binding(tmp.path());
+                let registry = Arc::new(
+                    NodeTree::new()
+                        .with_journal(journal.clone())
+                        .with_host_binding(host.clone()),
+                );
+                let history = Arc::new(SessionHistory::new(
+                    journal.clone(),
+                    Arc::new(FileSystemArtifactStore::new(tmp.path())),
+                    host,
+                ));
+                let bus =
+                    LocalMessageBus::new((*registry).clone(), Arc::new(RelationshipDeliveryPolicy));
+                let (provider_tx, mut provider_rx) = mpsc::unbounded_channel();
+                let provider = Arc::new(HeldOutcomeProvider {
+                    requests: provider_tx,
+                });
+                let (runner, _, _) = make_runner_with_provider_on_registry(
+                    tmp.path(),
+                    false,
+                    provider,
+                    registry.clone(),
+                )
+                .await;
+                let runner = runner.with_session_history(history.clone());
+                let target = LocalEngageTarget {
+                    root: "engagement-root".into(),
+                    attempt: AgentId::new(),
+                };
+                history.begin(&target.root, &target.attempt).unwrap();
+                let mut spec = isolated_launch_spec("Investigate the diagnostic file.");
+                spec.isolated = false;
+                let mut handle = runner
+                    .launch(spec, CancellationToken::new(), None, target.attempt.clone())
+                    .await
+                    .unwrap();
+                let (_, release_first) = provider_rx.recv().await.unwrap();
+                let mut state = registry.status_rx(&target.attempt).await.unwrap();
+                state.wait_for(|s| *s == NodeState::Running).await.unwrap();
+                let command = LocalEngageCommand {
+                    target: target.clone(),
+                    correlation: CorrelationId::new("quoted-instruction"),
+                    text: SECRET.into(),
+                };
+                assert_eq!(
+                    history
+                        .engage_submit(command, &registry, &bus, &CancellationToken::new())
+                        .await
+                        .unwrap(),
+                    LocalEngageStatus::Accepted
+                );
+                release_first
+                    .send(Ok(vec![
+                        StreamChunk::ToolUse {
+                            id: "diagnostic-read".into(),
+                            name: "Read".into(),
+                            input: serde_json::json!({ "file_path": "diagnostic.txt" }),
+                        },
+                        StreamChunk::TurnComplete {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ]))
+                    .unwrap();
+                let (addressed, release_addressed) = provider_rx.recv().await.unwrap();
+                assert!(addressed.last().unwrap().content.contains(SECRET));
+                let quoted = format!("rejected request: {SECRET}");
+                release_addressed
+                    .send(if streamed {
+                        Ok(vec![StreamChunk::Error { content: quoted }])
+                    } else {
+                        Err(ProviderError::Other(format!("HTTP 400: {quoted}")))
+                    })
+                    .unwrap();
+                let mut failed = false;
+                while let Some(status) = handle.status_rx.recv().await {
+                    failed |= status == NodeState::Failed;
+                }
+                assert!(failed);
+                let spool = SubagentSpool::new(tmp.path().join("spool")).await.unwrap();
+                let spooled = spool.read_full(&handle.task_id).await.unwrap();
+                assert!(!spooled.contains(SECRET), "the spool quotes the instruction");
+                assert!(!spooled.contains("rejected request"), "remote text spooled");
+                assert!(spooled.contains(expected), "spool was: {spooled}");
             }
         })
         .await

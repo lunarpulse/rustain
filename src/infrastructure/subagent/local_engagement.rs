@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 use super::node_journal::{EngageRow, MAX_VISIT_JOURNAL_BYTES, TurnRow};
 use super::session_history::{SessionHistory, TurnArtifact, VisitBacking, VisitError, hash_body};
 use crate::domain::models::artifact::{ContentHash, EvidenceArtifact};
+use crate::domain::models::node_journal::JournalRecord;
 use crate::domain::models::orchestration_room::{LocalEngageReceipt, RoomEvent};
 use crate::domain::models::{
     AgentDelivery, AgentId, AgentMessage, CorrelationId, Envelope, MessageHeader, MessageKind,
@@ -23,12 +24,35 @@ use crate::domain::ports::AgentMessageBus;
 #[async_trait::async_trait]
 pub trait EngageRegistry: Send + Sync {
     async fn engage_target_available(&self, attempt: &AgentId) -> bool;
+
+    /// Runs `commit` (the reply's receipt row written together with the obligation's
+    /// discharge) serialized with the registry's terminal accounting of `attempt`, and only
+    /// while that accounting has not already settled the obligation: if it has, nothing is
+    /// committed and the result is `Denied`. On success the registry forgets the
+    /// obligation.
+    async fn engage_settle_reply<'a>(
+        &self,
+        attempt: &AgentId,
+        correlation: &CorrelationId,
+        commit: futures::future::BoxFuture<'a, Result<(), VisitError>>,
+    ) -> Result<(), VisitError>;
 }
 
 #[async_trait::async_trait]
 impl<T: EngageRegistry + ?Sized> EngageRegistry for Arc<T> {
     async fn engage_target_available(&self, attempt: &AgentId) -> bool {
         (**self).engage_target_available(attempt).await
+    }
+
+    async fn engage_settle_reply<'a>(
+        &self,
+        attempt: &AgentId,
+        correlation: &CorrelationId,
+        commit: futures::future::BoxFuture<'a, Result<(), VisitError>>,
+    ) -> Result<(), VisitError> {
+        (**self)
+            .engage_settle_reply(attempt, correlation, commit)
+            .await
     }
 }
 
@@ -628,13 +652,17 @@ impl SessionHistory {
         }
     }
 
-    /// Settle only against the exact already-committed private Visit turn.
+    /// Settle only against the exact already-committed private Visit turn. The reply and
+    /// the discharge of the operator obligation it fulfils are committed together, under
+    /// the registry's terminal-accounting exclusion (see
+    /// [`EngageRegistry::engage_settle_reply`]).
     pub async fn engage_reply(
         &self,
         delivery: &AgentDelivery,
         request: &str,
         ordinal: u32,
         text: &str,
+        registry: &dyn EngageRegistry,
     ) -> Result<(), VisitError> {
         let _write = self.writes.lock().await;
         let mut entry = self
@@ -719,24 +747,41 @@ impl SessionHistory {
         };
         let (predecessor, settled_request, cited) =
             (entry.clone(), request.to_owned(), artifact.clone());
-        let appended = self
-            .journal
-            .append_room_bounded_checked(
-                replied,
-                MAX_VISIT_JOURNAL_BYTES,
-                correlation.clone(),
-                entry.target.attempt.clone(),
-                move |rows, turns| {
-                    settles_reply(rows, turns, &predecessor, &settled_request, ordinal, &cited)
-                },
-            )
+        // The checked `Replied` row and the obligation's discharge are ONE journal line,
+        // written while the registry's terminal accounting is excluded: either the kill
+        // accounted first (nothing is written and no `Replied` is published) or the reply
+        // and its discharge are both durable before the kill can see the obligation.
+        let discharged = JournalRecord::ObligationDischarged {
+            node: entry.target.attempt.clone(),
+            correlation_id: correlation.clone(),
+        };
+        let journal = &self.journal;
+        let (attempt, settled_correlation) = (entry.target.attempt.clone(), correlation.clone());
+        let commit = Box::pin(async move {
+            journal
+                .append_room_bounded_checked(
+                    replied,
+                    vec![discharged],
+                    MAX_VISIT_JOURNAL_BYTES,
+                    settled_correlation,
+                    attempt,
+                    move |rows, turns| {
+                        settles_reply(rows, turns, &predecessor, &settled_request, ordinal, &cited)
+                    },
+                )
+                .await
+                .map(drop)
+                .map_err(|error| VisitError::Storage(error.to_string()))
+        });
+        let appended = registry
+            .engage_settle_reply(&entry.target.attempt, correlation, commit)
             .await;
         if let Err(error) = appended {
             // The append outcome itself may be uncertain; don't append a
             // contradictory terminal row if the reply made it to disk.
             entry.status = LocalEngageStatus::Unknown;
             self.remember(correlation, &entry);
-            return Err(VisitError::Storage(error.to_string()));
+            return Err(error);
         }
         entry.status = LocalEngageStatus::Replied {
             request: request.to_owned(),
@@ -797,9 +842,13 @@ impl SessionHistory {
             .body(artifact, &target.attempt, &mut backing)
             .await
             .map_err(|_| VisitError::Denied)?;
-        if !body.matches_reply(&target.attempt, &target.root, *ordinal)
-            || Self::check_backing(&backing).is_some()
-        {
+        // A backing that moved while it was read is a transient condition (a normal
+        // checkpoint append, say), not proof against the reply: say so, so the caller can
+        // read again. Nothing read is returned either way.
+        if Self::check_backing(&backing).is_some() {
+            return Err(VisitError::Changed);
+        }
+        if !body.matches_reply(&target.attempt, &target.root, *ordinal) {
             return Err(VisitError::Denied);
         }
         Ok(Some(LocalEngageReply {
@@ -940,6 +989,15 @@ mod tests {
     impl EngageRegistry for Registry {
         async fn engage_target_available(&self, _attempt: &AgentId) -> bool {
             self.0
+        }
+
+        async fn engage_settle_reply<'a>(
+            &self,
+            _attempt: &AgentId,
+            _correlation: &CorrelationId,
+            commit: futures::future::BoxFuture<'a, Result<(), VisitError>>,
+        ) -> Result<(), VisitError> {
+            commit.await
         }
     }
 
@@ -1085,18 +1143,18 @@ mod tests {
             .unwrap();
         assert!(
             history
-                .engage_reply(&env, "other", 1, "private reply")
+                .engage_reply(&env, "other", 1, "private reply", &Registry(true))
                 .await
                 .is_err()
         );
         assert!(
             history
-                .engage_reply(&env, "other", 1, "different")
+                .engage_reply(&env, "other", 1, "different", &Registry(true))
                 .await
                 .is_err()
         );
         history
-            .engage_reply(&env, "request", 1, "private reply")
+            .engage_reply(&env, "request", 1, "private reply", &Registry(true))
             .await
             .unwrap();
         let reply = history
@@ -1141,7 +1199,7 @@ mod tests {
         );
         assert!(
             history
-                .engage_reply(&delivery, "request", 1, "uncommitted")
+                .engage_reply(&delivery, "request", 1, "uncommitted", &Registry(true))
                 .await
                 .is_err()
         );
@@ -1371,7 +1429,7 @@ mod tests {
             .await
             .unwrap();
         history
-            .engage_reply(&env, "request", 1, "private reply")
+            .engage_reply(&env, "request", 1, "private reply", &Registry(true))
             .await
             .unwrap();
 
@@ -1435,7 +1493,7 @@ mod tests {
             .unwrap();
         assert!(
             history
-                .engage_reply(&env, "request", 1, stored)
+                .engage_reply(&env, "request", 1, stored, &Registry(true))
                 .await
                 .is_err()
         );
@@ -1471,7 +1529,7 @@ mod tests {
             .await
             .unwrap();
         rig.history
-            .engage_reply(&env, "request", 1, "private reply")
+            .engage_reply(&env, "request", 1, "private reply", &Registry(true))
             .await
             .unwrap();
         (rig, target, id)
@@ -1644,7 +1702,9 @@ mod tests {
             };
             forge_turn(&rig, &target, ordinal, body).await;
             let history = &rig.history;
-            let settled = history.engage_reply(&env, "request", ordinal, &text).await;
+            let settled = history
+                .engage_reply(&env, "request", ordinal, &text, &Registry(true))
+                .await;
             if name.starts_with("control") {
                 settled.unwrap();
                 let reply = history.engage_reply_detail(&target, &id).await;
@@ -1830,7 +1890,7 @@ mod tests {
             let raw = tokio::fs::read_to_string(rig.journal.path()).await.unwrap();
             let before = engagement_rows(&raw, &id);
             let settled = history
-                .engage_reply(&env, "request", 1, "private reply")
+                .engage_reply(&env, "request", 1, "private reply", &Registry(true))
                 .await;
             assert!(
                 matches!(settled, Err(VisitError::Denied)),
@@ -1918,5 +1978,230 @@ mod tests {
             "partial"
         );
         assert!(!settles(&clean, &one, &other), "another artifact");
+    }
+
+    /// A registry whose terminal accounting already settled the obligation: the reply's
+    /// commit is never run.
+    struct LostRace;
+
+    #[async_trait::async_trait]
+    impl EngageRegistry for LostRace {
+        async fn engage_target_available(&self, _attempt: &AgentId) -> bool {
+            true
+        }
+
+        async fn engage_settle_reply<'a>(
+            &self,
+            _attempt: &AgentId,
+            _correlation: &CorrelationId,
+            commit: futures::future::BoxFuture<'a, Result<(), VisitError>>,
+        ) -> Result<(), VisitError> {
+            drop(commit);
+            Err(VisitError::Denied)
+        }
+    }
+
+    /// An attached request with one committed private turn, ready to be settled.
+    async fn attached_with_turn(
+        rig: &Rig,
+        id: &CorrelationId,
+    ) -> (LocalEngageTarget, AgentDelivery) {
+        let history = &rig.history;
+        let target = LocalEngageTarget {
+            root: "root-a".into(),
+            attempt: AgentId::new(),
+        };
+        history.begin(&target.root, &target.attempt).unwrap();
+        accepted(history, &target, id, "instruction").await;
+        let env = delivery(&target, id, "instruction", DeliveryDisposition::MustReport);
+        history.engage_attach(&env, "request".into()).await.unwrap();
+        history
+            .record_turn(&target.attempt, &AgentId::root(), 1, &[], "private reply")
+            .await
+            .unwrap();
+        (target, env)
+    }
+
+    /// R2: the `Replied` row and the obligation's discharge are ONE journal line (same
+    /// sequence number), so a kill can never separate them; and when terminal accounting
+    /// won, nothing is written and no `Replied` is published.
+    #[tokio::test]
+    async fn a_reply_commits_with_its_discharge_and_a_lost_race_publishes_nothing() {
+        let rig = rig().await;
+        let id = CorrelationId::new("settle-id");
+        let (target, env) = attached_with_turn(&rig, &id).await;
+        rig.history
+            .engage_reply(&env, "request", 1, "private reply", &Registry(true))
+            .await
+            .unwrap();
+        let entries = rig.journal.load().await.unwrap();
+        let replied_seq = entries
+            .iter()
+            .find_map(|entry| match &entry.record {
+                JournalRecord::Room(RoomEvent::LocalEngagement {
+                    receipt: LocalEngageReceipt::Replied { .. },
+                    ..
+                }) => Some(entry.seq),
+                _ => None,
+            })
+            .expect("a Replied row");
+        let discharged = JournalRecord::ObligationDischarged {
+            node: target.attempt.clone(),
+            correlation_id: id.clone(),
+        };
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.seq == replied_seq && entry.record == discharged),
+            "the discharge shares the reply's journal line"
+        );
+
+        let lost = CorrelationId::new("lost-race");
+        let (lost_target, lost_env) = attached_with_turn(&rig, &lost).await;
+        let before = tokio::fs::read_to_string(rig.journal.path()).await.unwrap();
+        let settled = rig
+            .history
+            .engage_reply(&lost_env, "request", 1, "private reply", &LostRace)
+            .await;
+        assert!(matches!(settled, Err(VisitError::Denied)), "{settled:?}");
+        assert_eq!(
+            tokio::fs::read_to_string(rig.journal.path()).await.unwrap(),
+            before,
+            "nothing is written when terminal accounting won"
+        );
+        assert_eq!(
+            rig.history.engage_cached_status(&lost_target, &lost),
+            Some(LocalEngageStatus::Unknown),
+            "no Replied is published"
+        );
+    }
+
+    /// A delivery that crossed the operator handoff never prints the instruction when it
+    /// (or its envelope or body) is formatted.
+    #[tokio::test]
+    async fn the_operator_delivery_never_debug_prints_its_instruction() {
+        struct CaptureBus(std::sync::Mutex<Option<Envelope<AgentMessage>>>);
+
+        #[async_trait::async_trait]
+        impl AgentMessageBus for CaptureBus {
+            async fn deliver(
+                &self,
+                _to: &AgentId,
+                _env: Envelope<AgentMessage>,
+            ) -> Result<crate::domain::models::DeliveryOutcome, crate::domain::ports::DeliveryError>
+            {
+                panic!("an engagement never uses the ordinary relay");
+            }
+
+            async fn deliver_operator_instruction(
+                &self,
+                _to: &AgentId,
+                env: Envelope<AgentMessage>,
+                _writer: &CancellationToken,
+                custody: &(dyn for<'a> Fn(&'a mut (dyn FnMut() + 'a)) -> bool + Send + Sync),
+            ) -> Result<crate::domain::models::DeliveryOutcome, crate::domain::ports::DeliveryError>
+            {
+                custody(&mut || {
+                    *self.0.lock().unwrap() = Some(env.clone());
+                });
+                Ok(crate::domain::models::DeliveryOutcome::Accepted)
+            }
+        }
+
+        const SECRET: &str = "sk-live-pasted-credential";
+        let rig = rig().await;
+        let target = LocalEngageTarget {
+            root: "root".into(),
+            attempt: AgentId::new(),
+        };
+        rig.history.begin(&target.root, &target.attempt).unwrap();
+        let bus = CaptureBus(Default::default());
+        let command = LocalEngageCommand {
+            text: SECRET.into(),
+            ..engage_command(&target, "debug-print")
+        };
+        let status = rig
+            .history
+            .engage_submit(command.clone(), &Registry(true), &bus, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(status, LocalEngageStatus::Accepted);
+        let envelope = bus.0.lock().unwrap().take().expect("the handed-off envelope");
+        assert_eq!(envelope.body.content, SECRET, "the real bytes are sent");
+        let delivery = AgentDelivery::new(
+            envelope.clone(),
+            DeliveryMode::Aside,
+            DeliveryDisposition::MustReport,
+        );
+        for shown in [
+            format!("{command:?}"),
+            format!("{:?}", envelope.body),
+            format!("{envelope:?}"),
+            format!("{delivery:?}"),
+            format!("{delivery:#?}"),
+        ] {
+            assert!(!shown.contains(SECRET), "printed the instruction: {shown}");
+        }
+    }
+
+    /// R2: a journal that moves while the reply is read is reported as `Changed`, never as
+    /// a denial, and nothing read is returned. The projection is held at the journal's
+    /// file lock, so the move deterministically falls inside the read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_journal_that_moves_during_the_reply_read_is_reported_as_changed() {
+        use std::io::Write;
+        use std::os::unix::io::AsRawFd;
+
+        let rig = rig().await;
+        let id = CorrelationId::new("moving");
+        let (target, env) = attached_with_turn(&rig, &id).await;
+        rig.history
+            .engage_reply(&env, "request", 1, "private reply", &Registry(true))
+            .await
+            .unwrap();
+        let next = rig.journal.load().await.unwrap().last().unwrap().seq + 1;
+        let mut line = serde_json::to_vec(&crate::domain::models::JournalEntry::new(
+            next,
+            JournalRecord::Room(RoomEvent::LocalEngagement {
+                root: "other".into(),
+                attempt: AgentId::new(),
+                correlation: CorrelationId::new("unrelated"),
+                digest: hash_body("unrelated"),
+                receipt: LocalEngageReceipt::Recorded,
+            }),
+            // Never earlier than the journal's own last stamp.
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64
+                + 60_000,
+        ))
+        .unwrap();
+        line.push(b'\n');
+
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(rig.journal.path().with_extension("lock"))
+            .unwrap();
+        // SAFETY: the descriptor is valid for the lifetime of `lock`.
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let mut read = Box::pin(rig.history.engage_reply_detail(&target, &id));
+        // The first poll opens the journal (recording its revision) and starts the
+        // projection, which then waits for the lock.
+        assert!(futures::poll!(read.as_mut()).is_pending());
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(rig.journal.path())
+            .unwrap()
+            .write_all(&line)
+            .unwrap();
+        drop(lock);
+        let result = read.await;
+        assert!(matches!(result, Err(VisitError::Changed)), "{result:?}");
+        // The next read starts from the new revision and verifies.
+        let reread = rig.history.engage_reply_detail(&target, &id).await;
+        assert_eq!(reread.unwrap().unwrap().text, "private reply");
     }
 }

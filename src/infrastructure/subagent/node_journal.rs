@@ -243,17 +243,27 @@ impl NodeJournal {
     /// Append a room event only if `check` accepts the receipt rows of `correlation` and the
     /// turn rows of `attempt` as they are at the append boundary: the check runs under the
     /// same append and index locks and file lock, on the freshly validated projection and
-    /// before anything is written. A rejected check writes nothing.
+    /// before anything is written. A rejected check writes nothing. Non-empty `companions`
+    /// are written with the event as ONE atomic batch line (all or nothing).
     #[cfg(feature = "local-engage")]
     pub(super) async fn append_room_bounded_checked(
         &self,
         event: RoomEvent,
+        companions: Vec<JournalRecord>,
         max_bytes: usize,
         correlation: crate::domain::models::CorrelationId,
         attempt: AgentId,
         check: impl FnOnce(&[EngageRow], &[TurnRow]) -> bool + Send + 'static,
     ) -> Result<JournalEntry, JournalError> {
-        self.append_record_bounded_with(JournalRecord::Room(event), max_bytes, move |index| {
+        let record = if companions.is_empty() {
+            JournalRecord::Room(event)
+        } else {
+            let mut records = Vec::with_capacity(1 + companions.len());
+            records.push(JournalRecord::Room(event));
+            records.extend(companions);
+            JournalRecord::Batch(records)
+        };
+        self.append_record_bounded_with(record, max_bytes, move |index| {
             check(
                 &index.engagements(&correlation),
                 &index.attempt_turns(&attempt),
@@ -1874,6 +1884,7 @@ mod visit_append_tests {
         let refused = journal
             .append_room_bounded_checked(
                 event.clone(),
+                Vec::new(),
                 65536,
                 correlation.clone(),
                 attempt.clone(),
@@ -1886,6 +1897,7 @@ mod visit_append_tests {
             journal
                 .append_room_bounded_checked(
                     event.clone(),
+                    Vec::new(),
                     65536,
                     correlation.clone(),
                     attempt.clone(),

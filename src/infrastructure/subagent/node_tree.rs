@@ -932,9 +932,12 @@ impl NodeTree {
 
     /// [`Self::note_obligation`] for the operator handoff: the durable row goes through the
     /// bounded, indexed journal append (no whole-journal read) and is refused, with nothing
-    /// recorded in memory or on disk, when it cannot be written within `max_bytes`. The
-    /// obligation also gets an operator registry entry with a fresh dispatch gate (same
-    /// lock step as the pending insert).
+    /// recorded in memory or on disk, when it cannot be written within `max_bytes` or when
+    /// the node is no longer live. Under one registry write guard it rechecks that the node
+    /// is neither terminal nor tearing down, commits the bounded acceptance row, and only
+    /// then installs the pending entry with its operator entry and a fresh dispatch gate,
+    /// so terminal accounting can never settle an obligation whose acceptance is not
+    /// durable (and can never write its discharge ahead of the acceptance).
     #[cfg(feature = "local-engage")]
     pub(super) async fn note_obligation_bounded(
         &self,
@@ -942,33 +945,36 @@ impl NodeTree {
         correlation_id: CorrelationId,
         max_bytes: usize,
     ) -> Result<(), crate::infrastructure::subagent::JournalError> {
-        {
-            let mut guard = self.inner.write().await;
-            guard
-                .pending_obligations
-                .entry(node.clone())
-                .or_default()
-                .insert(correlation_id.clone());
-            guard
-                .operator_obligations
-                .entry(node.clone())
-                .or_default()
-                .insert(
-                    correlation_id.clone(),
-                    OperatorObligation {
-                        gate: Arc::new(OperatorDispatchGate::default()),
-                        discharge_at_terminal: false,
-                    },
-                );
+        let mut guard = self.inner.write().await;
+        let live = guard
+            .nodes
+            .get(node)
+            .is_some_and(|node| !node.state.is_terminal())
+            && !guard.tearing_down.contains(node);
+        if !live {
+            return Err(std::io::Error::other("operator target is no longer live").into());
         }
-        if let Some(journal) = &self.journal
-            && let Err(error) = journal
+        if let Some(journal) = &self.journal {
+            journal
                 .append_obligation_accepted_bounded(node.clone(), correlation_id.clone(), max_bytes)
-                .await
-        {
-            self.remove_pending(node, &correlation_id).await;
-            return Err(error);
+                .await?;
         }
+        guard
+            .pending_obligations
+            .entry(node.clone())
+            .or_default()
+            .insert(correlation_id.clone());
+        guard
+            .operator_obligations
+            .entry(node.clone())
+            .or_default()
+            .insert(
+                correlation_id,
+                OperatorObligation {
+                    gate: Arc::new(OperatorDispatchGate::default()),
+                    discharge_at_terminal: false,
+                },
+            );
         Ok(())
     }
 
@@ -1042,25 +1048,27 @@ impl NodeTree {
     /// Visit scan budget (the caller must then not treat the ingest as durably tainted).
     /// The checkpoint is written on every call for a durable node, so a retry after a
     /// failed write persists it; `Ok(true)` means the taint was newly set in memory.
+    ///
+    /// The registry write guard is held from the live-node lookup through the append, the
+    /// same registry-then-journal order as the terminal transitions, so a concurrent kill
+    /// cannot commit its terminal checkpoint between this checkpoint's capture and its
+    /// append and be followed by a stale non-terminal one.
     #[cfg(feature = "local-engage")]
     pub async fn mark_tainted_bounded(
         &self,
         agent_id: &AgentId,
     ) -> Result<bool, crate::infrastructure::subagent::JournalError> {
-        let (changed, checkpoint) = {
-            let mut guard = self.inner.write().await;
-            if let Some(node) = guard.nodes.get_mut(agent_id) {
-                let changed = !node.tainted;
-                node.tainted = true;
-                let durable = !matches!(node.ownership, OwnershipKind::Self_(_));
-                (changed, durable.then(|| node.checkpoint()))
-            } else {
-                (false, None)
-            }
+        let mut guard = self.inner.write().await;
+        let Some(node) = guard.nodes.get_mut(agent_id) else {
+            return Ok(false);
         };
-        if let (Some(checkpoint), Some(journal)) = (checkpoint, &self.journal) {
+        let changed = !node.tainted;
+        node.tainted = true;
+        if !matches!(node.ownership, OwnershipKind::Self_(_))
+            && let Some(journal) = &self.journal
+        {
             journal
-                .append_checkpoint_bounded(checkpoint, MAX_VISIT_JOURNAL_BYTES)
+                .append_checkpoint_bounded(node.checkpoint(), MAX_VISIT_JOURNAL_BYTES)
                 .await?;
         }
         Ok(changed)
@@ -2753,6 +2761,35 @@ impl crate::infrastructure::subagent::local_engagement::EngageRegistry for NodeT
                     if !cancel_token.is_cancelled() && !command_tx.is_closed()
             )
     }
+
+    /// Runs `commit` under the registry write guard, the guard the terminal accounting
+    /// takes, so the two are totally ordered. If terminal accounting won (the node is
+    /// terminal or tearing down, or the obligation is no longer pending) nothing is
+    /// committed. On success the obligation is dropped from memory, because `commit` wrote
+    /// its discharge in the same journal line as the reply.
+    async fn engage_settle_reply<'a>(
+        &self,
+        attempt: &AgentId,
+        correlation: &CorrelationId,
+        commit: futures::future::BoxFuture<'a, Result<(), super::session_history::VisitError>>,
+    ) -> Result<(), super::session_history::VisitError> {
+        let mut guard = self.inner.write().await;
+        let live = guard
+            .nodes
+            .get(attempt)
+            .is_some_and(|node| !node.state.is_terminal())
+            && !guard.tearing_down.contains(attempt);
+        let pending = guard
+            .pending_obligations
+            .get(attempt)
+            .is_some_and(|set| set.contains(correlation));
+        if !live || !pending {
+            return Err(super::session_history::VisitError::Denied);
+        }
+        commit.await?;
+        guard.remove_pending_locked(attempt, correlation);
+        Ok(())
+    }
 }
 
 /// The host's custody grant for one operator handoff: `custody(enqueue)` runs the
@@ -4145,15 +4182,10 @@ mod tests {
     #[cfg(feature = "local-engage")]
     #[tokio::test]
     async fn bounded_obligation_admission_is_exact_at_its_byte_budget() {
-        let (_dir, journal, tree) = journaled_tree().await;
-        let node = AgentId::from_validated("child");
-        journal
-            .append_alias(node.clone(), "worker".into())
-            .await
-            .unwrap();
+        let (_dir, journal, tree, node, _commands) = kill_rig().await;
         let before = std::fs::metadata(journal.path()).unwrap().len() as usize;
         let first = CorrelationId::new("bound-1");
-        let row = row_bytes(2, accepted_row(&node, "bound-1"));
+        let row = row_bytes(next_seq(&journal).await, accepted_row(&node, "bound-1"));
         let pending = |id: CorrelationId| {
             let tree = tree.clone();
             let node = node.clone();
@@ -4506,16 +4538,187 @@ mod tests {
     #[cfg(feature = "local-engage")]
     #[tokio::test]
     async fn the_dispatch_gate_refuses_after_the_kill_batch() {
-        let (_dir, _journal, tree, node, commands) = kill_rig().await;
+        let (_dir, journal, tree, node, commands) = kill_rig().await;
         answer_kill(&tree, &node, commands);
         tree.cascade_kill(&node, Duration::from_secs(5))
             .await
             .unwrap();
         let late = CorrelationId::new("late");
-        tree.note_obligation_bounded(&node, late.clone(), usize::MAX)
-            .await
-            .unwrap();
+        let length = std::fs::metadata(journal.path()).unwrap().len();
+        assert!(
+            tree.note_obligation_bounded(&node, late.clone(), usize::MAX)
+                .await
+                .is_err(),
+            "a terminal node accepts no operator obligation"
+        );
+        assert_eq!(std::fs::metadata(journal.path()).unwrap().len(), length);
         assert!(tree.arm_operator_dispatch(&node, &late).await.is_none());
+    }
+
+    /// Holds the journal's cross-process file lock, so every journal write and read blocks
+    /// (inside whatever lock its caller holds) until the returned file is dropped.
+    #[cfg(all(feature = "local-engage", unix))]
+    fn hold_journal_lock(journal: &NodeJournal) -> std::fs::File {
+        use std::os::unix::io::AsRawFd;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(journal.path().with_extension("lock"))
+            .unwrap();
+        // SAFETY: the descriptor is valid for the lifetime of `lock`.
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+        lock
+    }
+
+    /// Lets spawned tasks run until they are blocked on the held journal lock.
+    #[cfg(all(feature = "local-engage", unix))]
+    async fn settle_blocked_tasks() {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    /// R2-1: the taint checkpoint is captured and appended under one registry write guard.
+    /// While its append is blocked in the journal the guard is held, so a concurrent kill
+    /// cannot commit its terminal batch in between; the last durable checkpoint of the node
+    /// is the kill's, never the stale `Running` one.
+    #[cfg(all(feature = "local-engage", unix))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_taint_checkpoint_never_follows_a_confirmed_kill() {
+        let (_dir, journal, tree, node, commands) = kill_rig().await;
+        answer_kill(&tree, &node, commands);
+        let held = hold_journal_lock(&journal);
+        let taint = {
+            let (tree, node) = (tree.clone(), node.clone());
+            tokio::spawn(async move { tree.mark_tainted_bounded(&node).await })
+        };
+        settle_blocked_tasks().await;
+        assert!(
+            tree.inner.try_write().is_err(),
+            "the registry guard is held until the taint checkpoint is durable"
+        );
+        let kill = {
+            let (tree, node) = (tree.clone(), node.clone());
+            tokio::spawn(async move { tree.cascade_kill(&node, Duration::from_secs(5)).await })
+        };
+        settle_blocked_tasks().await;
+        assert!(!kill.is_finished(), "the kill waits for the taint");
+        drop(held);
+        assert!(taint.await.unwrap().unwrap(), "the taint was newly set");
+        kill.await.unwrap().unwrap();
+
+        let last = journal
+            .load()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|entry| match entry.record {
+                JournalRecord::Checkpoint(checkpoint) if checkpoint.id == node => Some(checkpoint),
+                _ => None,
+            })
+            .next_back()
+            .expect("a checkpoint of the node");
+        assert_eq!(last.state, NodeState::Cancelled, "the kill's checkpoint is last");
+        assert!(journal.journaled_terminal(&node).await.unwrap().is_some());
+    }
+
+    /// R2-3: an operator admission is installed only after its acceptance row is durable,
+    /// and under the guard the terminal accounting takes: terminal accounting can never see
+    /// (and so never discharge or violate) an obligation whose acceptance is not on disk.
+    #[cfg(all(feature = "local-engage", unix))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_accounting_never_settles_an_admission_that_is_not_durable() {
+        let (_dir, journal, tree, node, _commands) = kill_rig().await;
+        let corr = CorrelationId::new("admitted");
+        let held = hold_journal_lock(&journal);
+        let admit = {
+            let (tree, node, corr) = (tree.clone(), node.clone(), corr.clone());
+            tokio::spawn(async move { tree.note_obligation_bounded(&node, corr, usize::MAX).await })
+        };
+        settle_blocked_tasks().await;
+        {
+            let guard = tree.inner.try_write();
+            assert!(guard.is_err(), "the guard is held across the acceptance write");
+        }
+        let terminal = {
+            let (tree, node) = (tree.clone(), node.clone());
+            tokio::spawn(async move { tree.try_set_state(&node, NodeState::Completed).await })
+        };
+        settle_blocked_tasks().await;
+        assert!(!terminal.is_finished(), "terminal accounting waits for the admission");
+        drop(held);
+        admit.await.unwrap().unwrap();
+        terminal.await.unwrap().unwrap();
+
+        let kinds: Vec<_> = journal
+            .load()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|entry| match entry.record {
+                JournalRecord::ObligationAccepted { .. } => Some("accepted"),
+                JournalRecord::ObligationDischarged { .. } => Some("discharged"),
+                JournalRecord::ObligationViolation { .. } => Some("violated"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kinds, ["accepted", "discharged"], "acceptance precedes settlement");
+    }
+
+    /// R2-2: a reply's settlement and the terminal accounting are totally ordered. If the
+    /// reply wins, its commit runs and the kill finds nothing to violate; if the kill wins,
+    /// the commit never runs and no `Replied` can follow the violation.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn a_reply_settlement_and_a_kill_never_both_account_the_same_obligation() {
+        use crate::infrastructure::subagent::local_engagement::EngageRegistry;
+        use crate::infrastructure::subagent::session_history::VisitError;
+        use std::sync::atomic::AtomicBool;
+
+        for reply_first in [true, false] {
+            let (_dir, journal, tree, node, commands) = kill_rig().await;
+            answer_kill(&tree, &node, commands);
+            let corr = CorrelationId::new("replied");
+            tree.note_obligation_bounded(&node, corr.clone(), usize::MAX)
+                .await
+                .unwrap();
+            let gate = tree.arm_operator_dispatch(&node, &corr).await.unwrap();
+            assert!(gate.try_dispatch(), "the request was dispatched");
+            let ran = Arc::new(AtomicBool::new(false));
+            let settle = || -> futures::future::BoxFuture<'static, Result<(), VisitError>> {
+                let (journal, node, corr, ran) =
+                    (journal.clone(), node.clone(), corr.clone(), ran.clone());
+                Box::pin(async move {
+                    ran.store(true, Ordering::SeqCst);
+                    journal
+                        .append_atomic_batch(vec![JournalRecord::ObligationDischarged {
+                            node,
+                            correlation_id: corr,
+                        }])
+                        .await
+                        .map(drop)
+                        .map_err(|error| VisitError::Storage(error.to_string()))
+                })
+            };
+            if reply_first {
+                tree.engage_settle_reply(&node, &corr, settle())
+                    .await
+                    .unwrap();
+                tree.cascade_kill(&node, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                assert_eq!(violations(&journal).await, 0, "the kill found it settled");
+                assert_eq!(obligation_counts(&journal.load().await.unwrap()), (1, 1));
+            } else {
+                tree.cascade_kill(&node, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                let late = tree.engage_settle_reply(&node, &corr, settle()).await;
+                assert!(matches!(late, Err(VisitError::Denied)), "{late:?}");
+                assert!(!ran.load(Ordering::SeqCst), "nothing is committed after the kill");
+                assert_eq!(violations(&journal).await, 1);
+                assert_eq!(obligation_counts(&journal.load().await.unwrap()), (1, 0));
+            }
+            assert!(operator_entries_gone(&tree, &node).await);
+        }
     }
 
     /// An ordinary MustReport obligation still violates on kill.

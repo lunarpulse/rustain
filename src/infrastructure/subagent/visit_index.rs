@@ -254,6 +254,10 @@ impl Index {
             JournalRecord::ObligationAccepted { .. }
             | JournalRecord::ObligationDischarged { .. }
             | JournalRecord::Checkpoint(_) => false,
+            // An atomic batch conflicts when any of its records would (the Engage reply
+            // settlement writes its receipt and the obligation discharge as one line).
+            #[cfg(feature = "local-engage")]
+            JournalRecord::Batch(records) => records.iter().any(|record| self.conflicts(record)),
             _ => true,
         }
     }

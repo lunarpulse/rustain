@@ -190,6 +190,10 @@ pub enum VisitError {
     Capacity,
     #[error("visit storage: {0}")]
     Storage(String),
+    /// The journal or a file backing a read changed while it was being read, so nothing it
+    /// produced was trusted. Transient and safe to retry.
+    #[error("visit journal changed during the read")]
+    Changed,
 }
 #[derive(Clone, Copy, Debug)]
 pub(super) enum BodyError {

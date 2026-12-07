@@ -167,7 +167,8 @@ fn paint_editor(frame: &mut Frame<'_>, rect: Rect, state: &TuiState, show_caret:
     let record;
     if let Some(Status::Replied { .. }) = status {
         let body = w.reply.as_deref().filter(|_| engage::editing(state));
-        reply = sanitize_tool_text_block(body.unwrap_or("Committed reply text unavailable"));
+        let absent = w.reply_note.unwrap_or("Committed reply text unavailable");
+        reply = sanitize_tool_text_block(body.unwrap_or(absent));
         details.push("Reply:");
         detail_rows(&mut details, &reply, width);
     }
