@@ -709,11 +709,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         std::fs::create_dir(&workspace).unwrap();
-        let address = crate::infrastructure::session_store::SessionStoreAddress::resolve_at(
+        let Ok(address) = crate::infrastructure::session_store::SessionStoreAddress::resolve_at(
             &workspace,
             dir.path().join("data"),
-        )
-        .unwrap();
+        ) else {
+            // The protected-store address needs a supported local filesystem (not overlayfs);
+            // on such a host there is nothing to bind and offload cannot be enabled either.
+            return;
+        };
         let storage =
             crate::adapters::filesystem::FileSystemStorage::new(address.sessions().to_path_buf());
         let security: Arc<dyn crate::domain::ports::SecurityPort> =

@@ -740,7 +740,7 @@ mod tests {
             let page = store
                 .read_offloaded_tool_output(id, handle.as_str(), offset, 700)
                 .await
-                .unwrap();
+                .unwrap_or_else(|e| panic!("page at offset {offset} of {id}: {e:?}"));
             text.push_str(&page.text);
             offset = page.range.end;
             if offset == page.total_len {
@@ -841,6 +841,7 @@ mod tests {
         // Receipt and body copied under another session still name their own session.
         let copy = objects(&dir, "s2");
         std::fs::DirBuilder::new()
+            .recursive(true)
             .mode(0o700)
             .create(&copy)
             .unwrap();
