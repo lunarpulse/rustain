@@ -1,0 +1,115 @@
+name: macOS sandbox spike (23.5, verification only)
+
+# Evidence-only investigation workflow for story 23.5 (D-73 item 8). It runs disposable native
+# fixtures under spikes/macos-sandbox/ and uploads what it observed. It builds no Rustain code,
+# selects no mechanism, approves no backend and changes no product behaviour. It runs only on a
+# `verify/23-5-*` branch (push) or an explicit dispatch from such a ref; there is no PR, main or
+# tag trigger, no secret, no cache, no signing identity and no release environment.
+on:
+  push:
+    branches:
+      - "verify/23-5-**"
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: "Full 40-hex SHA the owner approved for this run; HEAD must equal it"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-sandbox-spike-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  spike:
+    name: spike (${{ matrix.label }})
+    if: startsWith(github.ref, 'refs/heads/verify/23-5-')
+    runs-on: ${{ matrix.label }}
+    timeout-minutes: 20
+    continue-on-error: ${{ matrix.informational }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macos-15
+            arch: arm64
+            major: "15"
+            informational: false
+            suffix: ""
+          - label: macos-15-intel
+            arch: x86_64
+            major: "15"
+            informational: false
+            suffix: ""
+          # Floats (26 in the recorded inventory): recorded for information, never evidence for
+          # the macOS 15 range, and its failure does not fail the run.
+          - label: macos-latest
+            arch: any
+            major: any
+            informational: true
+            suffix: "-latest-informational"
+    steps:
+      - name: Check out the event SHA without persisting credentials
+        # actions/checkout v4.2.2
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Pin the approved SHA
+        id: pin
+        shell: /bin/bash -eo pipefail {0}
+        env:
+          EVENT_SHA: ${{ github.sha }}
+          INPUT_SHA: ${{ inputs.expected_sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          HEAD_SHA=$(git rev-parse HEAD)
+          if [ "$HEAD_SHA" != "$EVENT_SHA" ]; then
+            echo "checked-out HEAD $HEAD_SHA is not the event SHA $EVENT_SHA" >&2
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            case "$INPUT_SHA" in
+              [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;;
+              *) echo "expected_sha must be a full lowercase hex SHA" >&2; exit 1 ;;
+            esac
+            if [ "${#INPUT_SHA}" -ne 40 ] || [ "$INPUT_SHA" != "$HEAD_SHA" ]; then
+              echo "HEAD $HEAD_SHA does not equal the approved SHA $INPUT_SHA" >&2
+              exit 1
+            fi
+          fi
+          echo "sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Run the native experiments
+        id: run
+        shell: /bin/bash -eo pipefail {0}
+        env:
+          EXPECT_MAJOR: ${{ matrix.major }}
+          EXPECT_ARCH: ${{ matrix.arch }}
+          EXPECTED_SHA: ${{ steps.pin.outputs.sha }}
+          SPIKE_LABEL: ${{ matrix.label }}
+          EVIDENCE: ${{ runner.temp }}/macos-sandbox-evidence
+        run: |
+          # exit 2 = gate/harness error, 3 = a variant is not demonstrated; evidence is kept either way
+          set +e
+          bash spikes/macos-sandbox/run.sh "$EVIDENCE"
+          rc=$?
+          set -e
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          if [ -f "$EVIDENCE/summary.md" ]; then cat "$EVIDENCE/summary.md" >> "$GITHUB_STEP_SUMMARY"; fi
+          exit "$rc"
+
+      - name: Upload the evidence artifact
+        if: always()
+        # actions/upload-artifact v4.6.2
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-sandbox-spike-${{ steps.pin.outputs.sha || github.sha }}-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}${{ matrix.suffix }}
+          path: ${{ runner.temp }}/macos-sandbox-evidence
+          if-no-files-found: error
+          retention-days: 30
