@@ -1163,18 +1163,23 @@ pub async fn run_turn_recorded(
         } else {
             // Keep the old amount. An internal snapshot can prove it but
             // cannot substitute a different amount on this path.
-            let proved = prior_attempt_usage.is_ok()
-                && match &attempt_proof {
-                    AttemptProof::Unproved => false,
-                    AttemptProof::Display => true,
-                    AttemptProof::Snapshot(proof) => display_usage
-                        .as_ref()
-                        .is_some_and(|display| same_usage_amount(display, proof)),
-                };
-            // Proved usage of abandoned attempts is part of this operation's
-            // spend (Story 23.6 M12): it is summed, never dropped or priced twice.
+            let proved = match &prior_attempt_usage {
+                Ok(None) => true,
+                // Routed only: abandoned attempts are summed below (Story 23.6 M12).
+                Ok(Some(_)) => plan.is_some(),
+                Err(()) => false,
+            } && match &attempt_proof {
+                AttemptProof::Unproved => false,
+                AttemptProof::Display => true,
+                AttemptProof::Snapshot(proof) => display_usage
+                    .as_ref()
+                    .is_some_and(|display| same_usage_amount(display, proof)),
+            };
+            // A routed call's proved abandoned attempts are part of its spend:
+            // summed, never dropped or priced twice. Any other call keeps its
+            // display amount, and is Unknown once an earlier attempt was abandoned.
             match (&prior_attempt_usage, display_usage.as_ref()) {
-                (Ok(Some(prior)), Some(current)) => {
+                (Ok(Some(prior)), Some(current)) if plan.is_some() => {
                     let sum = checked_add_attempt_usage(prior, current);
                     (sum.as_ref().map(amount), proved && sum.is_some())
                 }
@@ -3350,8 +3355,11 @@ mod local_trace_tests {
     #[tokio::test]
     async fn a_retry_stays_inside_one_span_and_a_tool_continuation_starts_another() {
         let observed = Some(UsageProvenance::Observed);
-        // Both paths settle the abandoned attempt exactly (10 + 20 in): proved
+        let unknown = Some(UsageProvenance::Unknown);
+        // A limited call settles the abandoned attempt exactly (10 + 20 in): proved
         // usage of an abandoned attempt is summed, never dropped (Story 23.6 M12).
+        // The summing is for limited and routed calls only: an unlimited, unrouted
+        // call keeps its display amount and is Unknown after an abandoned attempt.
         let cases = [
             (
                 Some(Limits {
@@ -3360,7 +3368,7 @@ mod local_trace_tests {
                 }),
                 [(30, 3, observed), (5, 1, observed)],
             ),
-            (None, [(30, 3, observed), (5, 1, observed)]),
+            (None, [(20, 2, unknown), (5, 1, observed)]),
         ];
         for (index, (limits, rows)) in cases.into_iter().enumerate() {
             let recorded = run(

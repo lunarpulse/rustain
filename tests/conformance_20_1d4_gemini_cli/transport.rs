@@ -1003,8 +1003,11 @@ async fn k08_retryable_statuses_get_four_attempts() {
     )
     .await;
     match refused(&provider, vec![user(marker)], options(MODEL)).await {
-        ProviderError::ConnectionFailed(text) => {
-            assert_eq!(text, "Cloud Code Assist API error (503): overloaded");
+        ProviderError::ServerError {
+            status: 503,
+            detail,
+        } => {
+            assert_eq!(detail, "Cloud Code Assist API error (503): overloaded");
         }
         other => panic!("{other:?}"),
     }

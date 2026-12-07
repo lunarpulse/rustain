@@ -59,12 +59,15 @@ fn semver(value: &str) -> Option<[(usize, &str); 3]> {
     parts.next().is_none().then_some(numeric)
 }
 
-/// Story 23.6: version negotiation may resend once, and only after a proven
-/// admission rejection (a 4xx): never after a 5xx or any ambiguous delivery, and
-/// never again on a second, higher required version.
-pub(super) fn may_negotiate(status: u16, already_negotiated: bool) -> bool {
+/// Story 23.6: under the no-ambiguous-resend policy (routed or limited calls)
+/// version negotiation may resend once, and only after a proven admission
+/// rejection (a 4xx): never after a 5xx or any ambiguous delivery, and never
+/// again on a second, higher required version. Outside it the earlier behaviour
+/// stands: every strictly newer required version earns another attempt.
+pub(super) fn may_negotiate(status: u16, already_negotiated: bool, guarded: bool) -> bool {
     // 408 (timeout) and 429 (throttling) are not version rejections.
-    !already_negotiated && (400..500).contains(&status) && !matches!(status, 408 | 429)
+    !guarded
+        || (!already_negotiated && (400..500).contains(&status) && !matches!(status, 408 | 429))
 }
 
 #[cfg(test)]
@@ -73,12 +76,18 @@ mod negotiation_tests {
 
     #[test]
     fn negotiation_is_one_shot_and_only_after_a_client_error() {
-        assert!(may_negotiate(400, false));
-        assert!(may_negotiate(426, false));
-        assert!(!may_negotiate(400, true), "never a second negotiation");
+        assert!(may_negotiate(400, false, true));
+        assert!(may_negotiate(426, false, true));
+        assert!(
+            !may_negotiate(400, true, true),
+            "never a second negotiation"
+        );
         for status in [408, 429, 500, 502, 503, 504, 529, 200] {
-            assert!(!may_negotiate(status, false), "{status}");
+            assert!(!may_negotiate(status, false, true), "{status}");
         }
+        // Unguarded calls keep the earlier behaviour.
+        assert!(may_negotiate(400, true, false));
+        assert!(may_negotiate(503, false, false));
     }
 }
 

@@ -372,7 +372,11 @@ impl StreamingProvider for AnthropicAdapter {
                 String::new()
             };
             if let Some(profile) = &profile
-                && claude_code::may_negotiate(status.as_u16(), negotiated)
+                && claude_code::may_negotiate(
+                    status.as_u16(),
+                    negotiated,
+                    crate::adapters::provider::ambiguous_resend_forbidden(),
+                )
                 && claude_code::adopt_required(&body, &profile.version)
             {
                 negotiated = true;

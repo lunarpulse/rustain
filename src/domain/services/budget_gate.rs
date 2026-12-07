@@ -41,10 +41,14 @@ pub fn daily_budget_stop(entries: &[UsageLedgerEntry], config: &AppConfig) -> Op
         .filter(used)
         .filter(|entry| cost_calculator::cost_for_entry(entry, &config.pricing).is_none())
         .count();
+    // Unknown-provenance receipts are ordinary (a call that reported no usage)
+    // unless a failover table is configured: only then can one be the failed-open
+    // placeholder of an unverifiable replacement, so only then does it fail closed.
+    let failover_configured = !config.failover.is_empty();
     let unverified_rows = entries
         .iter()
         .filter(|entry| {
-            entry.provenance == Some(UsageProvenance::Unknown)
+            (failover_configured && entry.provenance == Some(UsageProvenance::Unknown))
                 || (used(entry)
                     && cost_calculator::fallback_is_ambiguous(&config.pricing, &serving, entry))
         })
@@ -140,6 +144,19 @@ mod tests {
         };
         let mut unknown = ledger_row(&empty, "model");
         unknown.provenance = Some(UsageProvenance::Unknown);
+        assert_eq!(
+            daily_budget_stop(&[unknown.clone()], &config),
+            None,
+            "without a failover table an unknown-provenance row is an ordinary receipt"
+        );
+        config.failover = FailoverConfig {
+            roles: Default::default(),
+            routes: vec![FailoverRouteConfig {
+                provider: "a".into(),
+                model: "model-a".into(),
+                alternatives: vec![ModelTarget::new("b", "model-b")],
+            }],
+        };
         let stop = daily_budget_stop(&[unknown], &config).expect("unverified row stops");
         assert_eq!(stop.unverified_rows, 1);
 

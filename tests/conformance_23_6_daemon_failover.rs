@@ -392,6 +392,9 @@ struct Fx {
     _config_root: tempfile::TempDir,
     /// The daemon's captured stdout/stderr, kept once it has exited.
     daemon_log: String,
+    /// Replacement requests that must have arrived (and been answered) before the
+    /// turn is considered over; 0 for scenarios that expect none.
+    wait_b: usize,
 }
 
 /// `[provider.*]` for both entries and, unless `failover` is false, the route
@@ -462,6 +465,7 @@ impl Fx {
             daemon: Some(daemon),
             _config_root: config_root,
             daemon_log: String::new(),
+            wait_b: 0,
         }
     }
 
@@ -719,9 +723,16 @@ async fn run_turn(fx: &mut Fx, prompt: &str, wait_a: usize) -> Outcome {
     // Reading (and answering tool approvals) is what drives the turn, so the wait
     // for the primary's requests is part of the read loop, not a separate wait.
     let mut w = Observed::new();
-    let a_server = &fx.a;
+    // A switch notice precedes the replacement request, so "turn over" alone can
+    // fire before B is asked: when a replacement is expected, also require its
+    // request and the terminal (bounded by `read_until`'s deadline, which covers
+    // the connect-failure backoff of the dead-port scenario).
+    let (a_server, b_server, wait_b) = (&fx.a, &fx.b, fx.wait_b);
     read_until(&mut writer, &mut w, |o| {
-        o.turn_over() && a_server.chat_count() >= wait_a
+        o.turn_over()
+            && a_server.chat_count() >= wait_a
+            && b_server.chat_count() >= wait_b
+            && (wait_b == 0 || o.completes() >= 1)
     })
     .await;
     fx.stop().await;
@@ -877,6 +888,7 @@ fn assert_no_replacement(fx: &Fx, outcome: &Outcome, a_requests: usize) {
 /// A fails eligibly, B answers. Shared by the three eligible classes.
 async fn positive_control(a_script: Vec<Action>, a_min_requests: usize, a_exact: Option<usize>) {
     let mut fx = Fx::start(a_script, vec![Action::Answer(B_ANSWER.into())], true, false).await;
+    fx.wait_b = 1;
     let prompt = format!("please answer {PROMPT_CANARY}");
     let out = run_turn(&mut fx, &prompt, a_min_requests).await;
 
@@ -970,6 +982,7 @@ async fn connection_never_established_to_primary_then_alternative_answers() {
     let a = Server::start(vec![unavailable()]).await; // recording listener: must stay empty
     let b = Server::start(vec![Action::Answer(B_ANSWER.into())]).await;
     let mut fx = Fx::start_with(dead, a, b, true, false).await;
+    fx.wait_b = 1;
     let out = run_turn(&mut fx, &format!("please answer {PROMPT_CANARY}"), 0).await;
     assert_eq!(fx.a.chat_count(), 0, "nothing listens at the primary");
     let b = fx.b.chat();
@@ -1026,6 +1039,7 @@ async fn same_route_without_daily_budget_switches() {
         false,
     )
     .await;
+    fx.wait_b = 1;
     let out = run_turn(&mut fx, &format!("please answer {PROMPT_CANARY}"), 1).await;
     assert_eq!(fx.a.chat_count(), 1);
     assert_eq!(fx.b.chat_count(), 1);

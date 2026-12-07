@@ -35,7 +35,8 @@ pub type RouteHook = Arc<
 >;
 
 pub struct PlanRuntime {
-    route_hook: arc_swap::ArcSwapOption<RouteHook>,
+    /// Latest route hook; the guard is held only to clone the `Arc`, never across an await.
+    route_hook: RwLock<Option<RouteHook>>, // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: held only to clone the hook Arc, never across .await
     plans: RwLock<HashMap<String, PlanRuntimeState>>,
     /// Source of unique local-dispatch identities.
     dispatch_seq: std::sync::atomic::AtomicU64,
@@ -103,7 +104,7 @@ pub enum DelegateTaskError {
 impl PlanRuntime {
     pub fn new() -> Arc<Self> {
         Arc::new(PlanRuntime {
-            route_hook: arc_swap::ArcSwapOption::empty(),
+            route_hook: RwLock::new(None),
             plans: RwLock::new(HashMap::new()),
             dispatch_seq: std::sync::atomic::AtomicU64::new(0),
         })
@@ -113,7 +114,7 @@ impl PlanRuntime {
     /// the subagent provider was recomposed resolves against the live one and
     /// never a first provider's stale policy.
     pub fn set_route_hook(&self, hook: RouteHook) {
-        self.route_hook.store(Some(Arc::new(hook)));
+        *self.route_hook.write().unwrap() = Some(hook);
     }
 
     /// Resolve the delegated spec's route before any plan state changes; a
@@ -124,10 +125,9 @@ impl PlanRuntime {
         spec: &mut crate::domain::models::AgentLaunchSpec,
         session: &str,
     ) -> Result<(), DelegateTaskError> {
-        match self.route_hook.load_full() {
-            Some(hook) => {
-                (hook.as_ref())(agent_def, spec, session).map_err(DelegateTaskError::RouteRefused)
-            }
+        let hook = self.route_hook.read().unwrap().clone();
+        match hook {
+            Some(hook) => hook(agent_def, spec, session).map_err(DelegateTaskError::RouteRefused),
             None => Ok(()),
         }
     }
