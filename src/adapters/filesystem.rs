@@ -235,6 +235,21 @@ impl FileSystemStorage {
         Ok(self)
     }
 
+    /// Test seam: the authorized-snapshot surface keyed to `root`, without a running worker.
+    #[cfg(all(
+        test,
+        target_os = "linux",
+        feature = "sandbox",
+        feature = "lsp-diagnostics"
+    ))]
+    pub(crate) fn with_test_authority(mut self, root: PathBuf) -> Self {
+        let worker = crate::adapters::workspace_worker::WorkspaceWorker::from_root(
+            std::fs::File::open(&root).expect("workspace root opens"),
+        );
+        self.file_worker = Some((Arc::new(tokio::sync::Mutex::new(worker)), root));
+        self
+    }
+
     /// Override the snapshot retention count (for tests or CLI override).
     /// Pass `None` for unlimited retention.
     pub fn with_snapshot_retention(mut self, count: Option<usize>) -> Self {
@@ -1308,6 +1323,21 @@ impl StoragePort for FileSystemStorage {
         }
     }
 
+    async fn finalized_file_revision(
+        &self,
+        conversation_id: &str,
+        path: &crate::domain::ports::AuthorizedSnapshotPath,
+    ) -> Result<crate::domain::ports::FileRevisionProof, StorageError> {
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        if self.file_worker.is_some() {
+            return self
+                .finalized_file_revision_inner(conversation_id, path)
+                .await;
+        }
+        let _ = (conversation_id, path);
+        Ok(crate::domain::ports::FileRevisionProof::NoProof)
+    }
+
     async fn revert_file_snapshots(
         &self,
         conversation_id: &str,
@@ -2240,6 +2270,90 @@ impl FileSystemStorage {
     /// Path to the snapshots directory for a conversation.
     fn snapshots_dir(&self, id: &str) -> std::path::PathBuf {
         self.session_dir(id).join("snapshots")
+    }
+
+    /// The newest surviving finalized, definite change of `path` in this conversation and the
+    /// SHA-256 of its post-image. Reads only this conversation's own snapshot directory.
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    async fn finalized_file_revision_inner(
+        &self,
+        conversation_id: &str,
+        path: &crate::domain::ports::AuthorizedSnapshotPath,
+    ) -> Result<crate::domain::ports::FileRevisionProof, StorageError> {
+        use crate::domain::ports::FileRevisionProof;
+        let io = |e: std::io::Error| StorageError::IoError(e.to_string());
+        let absolute = self.authorized_absolute(path.as_path())?;
+        let hash = content_hash(absolute.as_os_str().as_encoded_bytes());
+        if self.load_rewind_txn_inner(conversation_id).await?.is_some() {
+            return Ok(FileRevisionProof::NoProof);
+        }
+        let log = self.load_checkpoint_log(conversation_id).await?;
+        let dir = self.snapshots_dir(conversation_id);
+        let mut entries = match tokio::fs::read_dir(&dir).await {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(FileRevisionProof::NoProof);
+            }
+            Err(e) => return Err(io(e)),
+        };
+        let suffix = format!("_{hash}");
+        let mut ids = Vec::new();
+        while let Some(entry) = entries.next_entry().await.map_err(io)? {
+            if let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(&suffix))
+                .and_then(|id| id.parse::<u64>().ok())
+            {
+                ids.push(id);
+            }
+        }
+        ids.sort_unstable_by(|a, b| b.cmp(a));
+        for id in ids {
+            if !log.entries.iter().any(|entry| entry.id.0 == id) {
+                return Ok(FileRevisionProof::NoProof);
+            }
+            let envelope = read_snapshot_envelope(&dir.join(format!("{id}_{hash}"))).await?;
+            let flagged = |key: &str| {
+                envelope
+                    .get(key)
+                    .is_some_and(|v| v != false && !v.is_null())
+            };
+            if envelope.get("path").and_then(|v| v.as_str()) != absolute.to_str()
+                || flagged("mutation_pending")
+                || flagged("rewind_in_flight")
+            {
+                return Ok(FileRevisionProof::NoProof);
+            }
+            let digest = |key: &str| {
+                envelope
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .and_then(|v| v.strip_prefix("sha256:"))
+            };
+            // `absent` (a deletion) and a never-finalized envelope carry no digest.
+            let Some(post) = digest("expected_current_hash")
+                .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            else {
+                return Ok(FileRevisionProof::NoProof);
+            };
+            let Some(existed) = envelope.get("file_existed").and_then(|v| v.as_bool()) else {
+                return Ok(FileRevisionProof::NoProof);
+            };
+            if existed {
+                match digest("original_hash") {
+                    // A no-op mutation proves nothing; an older change may still stand.
+                    Some(original) if original == post => continue,
+                    Some(_) => {}
+                    None => return Ok(FileRevisionProof::NoProof),
+                }
+            }
+            return Ok(FileRevisionProof::Finalized {
+                checkpoint: crate::domain::models::checkpoint::CheckpointId(id),
+                post_sha256: post.to_ascii_lowercase(),
+            });
+        }
+        Ok(FileRevisionProof::NoProof)
     }
 
     #[cfg(all(target_os = "linux", feature = "sandbox"))]

@@ -85,6 +85,17 @@ impl SandboxPolicy {
     }
 }
 
+/// The strict profile of a one-document child (Story 23.12): a positive
+/// allowlist, not the session ceiling. The child can read exactly these
+/// absolute, canonical paths and nothing else; it cannot write anywhere, open a
+/// socket or reach a process outside its own tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentOnlyProfile {
+    /// Read-only grants: the executable, its loader and runtime libraries, and
+    /// the child's private empty working directory.
+    pub read_paths: Vec<PathBuf>,
+}
+
 /// What the sandbox does in this session (ADR-23-1-01 §6).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SandboxStatus {

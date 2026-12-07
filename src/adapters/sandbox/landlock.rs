@@ -40,6 +40,8 @@ use landlock::{
 use tokio::process::Command;
 
 use super::{SandboxAdapterKind, SandboxError};
+#[cfg(feature = "lsp-diagnostics")]
+use crate::domain::models::sandbox::DocumentOnlyProfile;
 use crate::domain::models::sandbox::SandboxPolicy;
 use crate::domain::ports::SandboxManager;
 
@@ -347,6 +349,53 @@ pub(crate) fn split_read_grants(
     grants
 }
 
+#[cfg(feature = "lsp-diagnostics")]
+impl LandlockSandbox {
+    /// The one-document ruleset (Story 23.12): a positive allowlist. Everything the
+    /// ruleset handles is denied except read access beneath `profile.read_paths`, each
+    /// opened here without following a symlink. There is no write grant, TCP is denied
+    /// from ABI 4, and signals and abstract Unix sockets are scoped from ABI 6.
+    fn build_document_ruleset(
+        &self,
+        profile: &DocumentOnlyProfile,
+    ) -> Result<RulesetCreated, SandboxError> {
+        let err = |e: landlock::RulesetError| SandboxError::RulesetBuildFailed(e.to_string());
+        let mut ruleset = Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(handled_fs())
+            .map_err(err)?;
+        if self.abi >= IOCTL_ABI {
+            ruleset = ruleset.handle_access(AccessFs::IoctlDev).map_err(err)?;
+        }
+        if self.abi >= NETWORK_ABI {
+            ruleset = ruleset
+                .handle_access(AccessNet::from_all(ABI::V4))
+                .map_err(err)?;
+        }
+        if self.abi >= SCOPE_ABI {
+            ruleset = ruleset
+                .scope(Scope::AbstractUnixSocket | Scope::Signal)
+                .map_err(err)?;
+        }
+        let mut created = ruleset.create().map_err(err)?;
+        for path in &profile.read_paths {
+            let directory = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+            let fd = open_nofollow(path, directory).map_err(|e| {
+                SandboxError::RulesetBuildFailed(format!("cannot open {}: {e}", path.display()))
+            })?;
+            let access = if directory {
+                AccessFs::ReadFile | AccessFs::ReadDir | AccessFs::Execute
+            } else {
+                AccessFs::ReadFile | AccessFs::Execute
+            };
+            created = created
+                .add_rule(PathBeneath::new(fd, access))
+                .map_err(err)?;
+        }
+        Ok(created)
+    }
+}
+
 #[async_trait]
 impl SandboxManager for LandlockSandbox {
     fn kind(&self) -> SandboxAdapterKind {
@@ -395,6 +444,41 @@ impl SandboxManager for LandlockSandbox {
                 } else {
                     Err(std::io::Error::from_raw_os_error(libc::EPERM))
                 }
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "lsp-diagnostics")]
+    async fn apply_document_only(
+        &self,
+        cmd: &mut Command,
+        profile: &DocumentOnlyProfile,
+    ) -> Result<(), SandboxError> {
+        // Built in the parent: the child only restricts itself.
+        let mut ruleset = Some(self.build_document_ruleset(profile)?);
+        let filter = super::seccomp::DenyFilter::build()?;
+        let inject = self.inject_not_enforced;
+        // SAFETY: runs after fork, before exec. No allocation: `restrict_self` and
+        // `install` issue prctl/landlock syscalls, and every error is a raw errno.
+        unsafe {
+            cmd.pre_exec(move || {
+                let Some(ruleset) = ruleset.take() else {
+                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+                };
+                let status = match ruleset.restrict_self() {
+                    Ok(status) => status.ruleset,
+                    Err(_) => return Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+                };
+                let observed = if inject {
+                    RulesetStatus::NotEnforced
+                } else {
+                    status
+                };
+                if observed != RulesetStatus::FullyEnforced {
+                    return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+                }
+                filter.install()
             });
         }
         Ok(())

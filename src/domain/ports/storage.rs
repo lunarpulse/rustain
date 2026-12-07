@@ -32,6 +32,19 @@ impl AuthorizedSnapshotPath {
     }
 }
 
+/// The checkpoint store's answer to [`StoragePort::finalized_file_revision`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileRevisionProof {
+    /// The file's newest surviving mutation is finalized and changed it.
+    Finalized {
+        checkpoint: CheckpointId,
+        /// Lowercase hex SHA-256 of the post-image the mutation recorded.
+        post_sha256: String,
+    },
+    /// No proof; the reason is deliberately not distinguished.
+    NoProof,
+}
+
 /// A rewind applied by a store: the installed conversation and the file reversions.
 pub struct Rewound {
     pub conversation: Conversation,
@@ -298,6 +311,20 @@ pub trait StoragePort: Send + Sync {
         Err(StorageError::NotSupported(
             "finalize_authorized_snapshot".into(),
         ))
+    }
+
+    /// What the checkpoint store proves about `path` in `conversation_id` (Story 23.12): the
+    /// newest surviving checkpoint mutation of this file that is finalized, definite and
+    /// changed it, and the SHA-256 of its post-image. Everything else — a pending, unresolved
+    /// or in-flight-rewind mutation, a deletion, a no-op, a checkpoint no longer in the log, a
+    /// store without authorized snapshots, no mutation at all — is [`FileRevisionProof::NoProof`].
+    /// The store looks only at this conversation; it never reveals another one.
+    async fn finalized_file_revision(
+        &self,
+        _conversation_id: &str,
+        _path: &AuthorizedSnapshotPath,
+    ) -> Result<FileRevisionProof, StorageError> {
+        Ok(FileRevisionProof::NoProof)
     }
 
     /// Revert all file snapshots associated with messages *after* `target_message_index`.

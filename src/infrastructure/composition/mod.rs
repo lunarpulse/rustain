@@ -689,6 +689,15 @@ pub fn build_tools(
             if let Some(ref engine) = ctx.meta_search_engine {
                 adapter.set_meta_search_engine(Arc::clone(engine));
             }
+            // Story 23.12 — offered only when the user's trusted registration file exists;
+            // the file's content is validated again at every call.
+            #[cfg(all(target_os = "linux", feature = "lsp-diagnostics"))]
+            if let Some(service) = crate::adapters::lsp_diagnostics::LspDiagnostics::load(
+                &ctx.config_dir,
+                &ctx.workspace_path,
+            ) {
+                adapter.set_lsp_diagnostics(service);
+            }
             Ok(Arc::new(adapter))
         }
         #[cfg(feature = "mcp")]

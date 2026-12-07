@@ -491,6 +491,11 @@ meta-search = ["dep:bm25"]
 # commands on Linux. `landlock` is a Linux-only target dependency, so on macOS
 # the feature enables nothing and the NoOp path builds.
 sandbox = ["dep:landlock"]
+# Story 23.12 (D-72, D-73): one-shot language-server diagnostics over private stdio.
+# OFF by default and outside the shipped set until the owner approves scope and the
+# stripped-size delta is measured. It adds no crate: the client is hand-written on tokio
+# and serde_json, and the child confinement needs the Landlock backend (`sandbox`).
+lsp-diagnostics = ["sandbox"]
 # Story 17.3a — WASM execution sandbox (FR146). OFF by default (see the wasmtime
 # dep comment). The port + domain value types compile without it; enabling this
 # pulls in the wasmtime runtime and builds the `WasmIsolationBackend` adapter.

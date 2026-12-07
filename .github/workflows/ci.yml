@@ -347,6 +347,18 @@ jobs:
           set -o pipefail
           cargo test --features session-visit --all-targets --no-run -j 2 2>&1 | tee test-output.log
           cargo test --features session-visit --all-targets --no-fail-fast 2>&1 | tee -a test-output.log
+
+      # Default-off feature (Story 23.12, language-server diagnostics): clippy and the
+      # feature's own lib witnesses (registration, framing, confinement, the scripted
+      # server and the native Landlock + seccomp probe), so the gated code never rots.
+      - name: Clippy (lsp-diagnostics)
+        run: cargo clippy --all-targets --features lsp-diagnostics -j 2 -- -D warnings
+      - name: Test with lsp-diagnostics feature (lib witnesses)
+        run: |
+          set -o pipefail
+          cargo test --lib --features lsp-diagnostics lsp_diagnostics 2>&1 | tee test-output.log
+          cargo test --lib --features lsp-diagnostics sandbox::seccomp 2>&1 | tee -a test-output.log
+          cargo test --lib --features lsp-diagnostics toolset_adapter::tests::diagnostics 2>&1 | tee -a test-output.log
       - name: Annotate test failures
         if: failure()
         run: python3 .github/scripts/annotate-test-failures.py test-output.log
