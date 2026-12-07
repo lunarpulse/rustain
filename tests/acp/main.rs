@@ -26,3 +26,6 @@ mod conformance_23_8_acp_trace;
 
 #[path = "../conformance_acp_zed.rs"]
 mod conformance_acp_zed;
+
+#[cfg(all(target_os = "linux", feature = "lsp-diagnostics"))]
+mod lsp_diagnostics_not_offered;
