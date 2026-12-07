@@ -401,6 +401,11 @@ impl Rig {
             .filter(|line| !line.trim().is_empty())
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
             .map(|entry| entry["record"].clone())
+            // A reply settles in one atomic `batch` line with its obligation discharge.
+            .flat_map(|record| match record["kind"].as_str() {
+                Some("batch") => record["payload"].as_array().cloned().unwrap_or_default(),
+                _ => vec![record],
+            })
             .filter(|record| record["kind"] == "room")
             .map(|record| record["payload"].clone())
             .filter(|event| {

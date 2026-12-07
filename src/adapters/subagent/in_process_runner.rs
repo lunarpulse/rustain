@@ -6131,7 +6131,10 @@ mod tests {
                 assert!(failed);
                 let spool = SubagentSpool::new(tmp.path().join("spool")).await.unwrap();
                 let spooled = spool.read_full(&handle.task_id).await.unwrap();
-                assert!(!spooled.contains(SECRET), "the spool quotes the instruction");
+                assert!(
+                    !spooled.contains(SECRET),
+                    "the spool quotes the instruction"
+                );
                 assert!(!spooled.contains("rejected request"), "remote text spooled");
                 assert!(spooled.contains(expected), "spool was: {spooled}");
             }

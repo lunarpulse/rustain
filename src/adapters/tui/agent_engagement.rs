@@ -403,11 +403,7 @@ pub(crate) fn set_reply(
 /// after the bridge's bounded re-reads. The text stays hidden; the view is marked checked
 /// (so it is not polled again) and names the way to retry: parking and reopening the
 /// receipt resets the view.
-pub(crate) fn set_reply_changed(
-    state: &mut TuiState,
-    key: &LocalEngageTarget,
-    id: &CorrelationId,
-) {
+pub(crate) fn set_reply_changed(state: &mut TuiState, key: &LocalEngageTarget, id: &CorrelationId) {
     set_reply(state, key, id, None);
     if editing(state)
         && observed(state) == Some((key, id))

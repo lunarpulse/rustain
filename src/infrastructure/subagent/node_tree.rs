@@ -4616,7 +4616,11 @@ mod tests {
             })
             .next_back()
             .expect("a checkpoint of the node");
-        assert_eq!(last.state, NodeState::Cancelled, "the kill's checkpoint is last");
+        assert_eq!(
+            last.state,
+            NodeState::Cancelled,
+            "the kill's checkpoint is last"
+        );
         assert!(journal.journaled_terminal(&node).await.unwrap().is_some());
     }
 
@@ -4636,14 +4640,20 @@ mod tests {
         settle_blocked_tasks().await;
         {
             let guard = tree.inner.try_write();
-            assert!(guard.is_err(), "the guard is held across the acceptance write");
+            assert!(
+                guard.is_err(),
+                "the guard is held across the acceptance write"
+            );
         }
         let terminal = {
             let (tree, node) = (tree.clone(), node.clone());
             tokio::spawn(async move { tree.try_set_state(&node, NodeState::Completed).await })
         };
         settle_blocked_tasks().await;
-        assert!(!terminal.is_finished(), "terminal accounting waits for the admission");
+        assert!(
+            !terminal.is_finished(),
+            "terminal accounting waits for the admission"
+        );
         drop(held);
         admit.await.unwrap().unwrap();
         terminal.await.unwrap().unwrap();
@@ -4660,7 +4670,11 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(kinds, ["accepted", "discharged"], "acceptance precedes settlement");
+        assert_eq!(
+            kinds,
+            ["accepted", "discharged"],
+            "acceptance precedes settlement"
+        );
     }
 
     /// R2-2: a reply's settlement and the terminal accounting are totally ordered. If the
@@ -4713,7 +4727,10 @@ mod tests {
                     .unwrap();
                 let late = tree.engage_settle_reply(&node, &corr, settle()).await;
                 assert!(matches!(late, Err(VisitError::Denied)), "{late:?}");
-                assert!(!ran.load(Ordering::SeqCst), "nothing is committed after the kill");
+                assert!(
+                    !ran.load(Ordering::SeqCst),
+                    "nothing is committed after the kill"
+                );
                 assert_eq!(violations(&journal).await, 1);
                 assert_eq!(obligation_counts(&journal.load().await.unwrap()), (1, 0));
             }

@@ -2122,11 +2122,21 @@ mod tests {
         };
         let status = rig
             .history
-            .engage_submit(command.clone(), &Registry(true), &bus, &CancellationToken::new())
+            .engage_submit(
+                command.clone(),
+                &Registry(true),
+                &bus,
+                &CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert_eq!(status, LocalEngageStatus::Accepted);
-        let envelope = bus.0.lock().unwrap().take().expect("the handed-off envelope");
+        let envelope = bus
+            .0
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the handed-off envelope");
         assert_eq!(envelope.body.content, SECRET, "the real bytes are sent");
         let delivery = AgentDelivery::new(
             envelope.clone(),

@@ -1207,18 +1207,27 @@ mod tests {
         assert!(engage::set_status(&mut state, &key, &id, replied));
 
         engage::set_reply_changed(&mut state, &key, &id);
-        assert!(!engage::needs_reply(&state), "the bounded read is not polled");
+        assert!(
+            !engage::needs_reply(&state),
+            "the bounded read is not polled"
+        );
         assert!(view(&state).reply.is_none(), "no text without verification");
         let screen = agent_screen(&state, 80, 24);
         assert!(screen.contains("Journal changed"), "{screen}");
-        assert!(!screen.contains("Committed reply text unavailable"), "{screen}");
+        assert!(
+            !screen.contains("Committed reply text unavailable"),
+            "{screen}"
+        );
 
         // Reopening re-arms the read; a plainly unreadable reply keeps the generic text.
         engage::invalidate_reply(&mut state, &key, &id);
         assert!(engage::needs_reply(&state));
         engage::set_reply(&mut state, &key, &id, None);
         let screen = agent_screen(&state, 80, 24);
-        assert!(screen.contains("Committed reply text unavailable"), "{screen}");
+        assert!(
+            screen.contains("Committed reply text unavailable"),
+            "{screen}"
+        );
         assert!(!screen.contains("Journal changed"), "{screen}");
 
         // A verified reply replaces any note.
@@ -1226,6 +1235,9 @@ mod tests {
         engage::invalidate_reply(&mut state, &key, &id);
         engage::set_reply(&mut state, &key, &id, Some("ZZREPLY3"));
         let screen = agent_screen(&state, 80, 24);
-        assert!(screen.contains("ZZREPLY3") && !screen.contains("Journal changed"), "{screen}");
+        assert!(
+            screen.contains("ZZREPLY3") && !screen.contains("Journal changed"),
+            "{screen}"
+        );
     }
 }
