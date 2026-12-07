@@ -621,9 +621,10 @@ impl RunningWorker {
             send_chunks(input, bytes)?;
             match receive_status(output)? {
                 Err(e) => Ok(Err(e)),
+                Ok(()) if !cfg!(feature = "lsp-diagnostics") => Ok(Ok((0, 0))),
                 Ok(()) => {
                     // The worker follows a successful commit with the identity it read from
-                    // the file descriptor it wrote.
+                    // the file descriptor it wrote (only in builds with `lsp-diagnostics`).
                     let mut identity = [0; 16];
                     output.read_exact(&mut identity)?;
                     let (dev, ino) = identity.split_at(8);
@@ -934,7 +935,7 @@ pub fn run_worker() -> io::Result<()> {
                     Err(e) => (Err(e), None),
                 };
                 send_status(&mut output, &status)?;
-                if let (true, Some((dev, ino))) = (op[0] == COMMIT, identity) {
+                if let (true, Some((dev, ino))) = (op[0] == COMMIT && cfg!(feature = "lsp-diagnostics"), identity) {
                     output.write_all(&dev.to_le_bytes())?;
                     output.write_all(&ino.to_le_bytes())?;
                 }

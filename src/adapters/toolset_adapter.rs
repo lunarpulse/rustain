@@ -554,7 +554,9 @@ impl ToolSetAdapter {
             None => worker.delete(ticket).map(|()| None),
         })
         .await?;
-        let object_token = identity.map(|(dev, ino)| format!("{dev}:{ino}"));
+        let object_token = identity
+            .filter(|_| cfg!(feature = "lsp-diagnostics"))
+            .map(|(dev, ino)| format!("{dev}:{ino}"));
         if let Some(ctx) = &ctx {
             self.storage
                 .finalize_authorized_snapshot(

@@ -1251,11 +1251,14 @@ impl StoragePort for FileSystemStorage {
                 })
             };
             envelope["mutation_pending"] = true.into();
-            envelope["op_pre_hash"] = serde_json::Value::String(match original {
-                Some(bytes) => format!("sha256:{:x}", Sha256::digest(bytes)),
-                None => "absent".into(),
-            });
-            envelope["object_token"] = serde_json::Value::Null;
+            // Story 23.12 diagnostics provenance; builds without the feature persist nothing new.
+            if cfg!(feature = "lsp-diagnostics") {
+                envelope["op_pre_hash"] = serde_json::Value::String(match original {
+                    Some(bytes) => format!("sha256:{:x}", Sha256::digest(bytes)),
+                    None => "absent".into(),
+                });
+                envelope["object_token"] = serde_json::Value::Null;
+            }
             let data = serde_json::to_vec_pretty(&envelope)
                 .map_err(|e| StorageError::SerializationError(e.to_string()))?;
             Self::atomic_write(&self.sessions_dir, dest.clone(), data)
@@ -1315,10 +1318,12 @@ impl StoragePort for FileSystemStorage {
             envelope["mutation_pending"] = false.into();
             // Settled in one step with the post-image hash: the identity the worker read from
             // the descriptor it committed through (null when none was supplied).
-            envelope["object_token"] = match object_token {
-                Some(token) => serde_json::Value::String(token.to_owned()),
-                None => serde_json::Value::Null,
-            };
+            if cfg!(feature = "lsp-diagnostics") {
+                envelope["object_token"] = match object_token {
+                    Some(token) => serde_json::Value::String(token.to_owned()),
+                    None => serde_json::Value::Null,
+                };
+            }
             let updated = serde_json::to_vec_pretty(&envelope)
                 .map_err(|e| StorageError::SerializationError(e.to_string()))?;
             Self::atomic_write(&self.sessions_dir, dest, updated)
