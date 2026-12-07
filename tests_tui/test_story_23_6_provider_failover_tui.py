@@ -249,6 +249,19 @@ def workspace(tmp_path) -> Path:
     return ws
 
 
+def _answer_record(tui: RustainTUI) -> str:
+    """Text of the persisted session file that holds B's answer ('' if none yet)."""
+    root = tui.sessions_dir()
+    if root is None or not root.exists():
+        return ""
+    for path in sorted(root.rglob("*")):
+        if path.is_file():
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if ANSWER in text:
+                return text
+    return ""
+
+
 def _write_operator_config(
     config_dir: Path, a: Listener, b: Listener, window_a: int = 131072, window_b: int = 131072
 ) -> None:
@@ -410,18 +423,7 @@ def test_eligible_failure_switches_once_and_the_answer_renders_once(
         _assert_no_canary(tui, KEY_A, KEY_B, BODY_A)
 
         # The persisted conversation names the answering model (B), not A's.
-        def _answer_record():
-            root = tui.sessions_dir
-            if root is None:
-                return ""
-            for path in sorted(root.rglob("*")):
-                if path.is_file():
-                    text = path.read_text(encoding="utf-8", errors="replace")
-                    if ANSWER in text:
-                        return text
-            return ""
-
-        record = _wait_for(_answer_record, timeout=20)
+        record = _wait_for(lambda: _answer_record(tui), timeout=20)
         assert record, "no persisted session record holds the answer"
         assert MODEL_B in record, "persisted turn does not name the answering model"
         assert KEY_A not in record and KEY_B not in record
@@ -500,9 +502,12 @@ def test_smaller_backup_window_bounds_the_replacement_not_the_primary_history(
         a.mode = "fail503"
         mark = tui.notification_mark()
         tui.send_message(PROMPT)
-        assert tui.wait_for_screen(ANSWER, timeout=60), tui.get_screen_text()
-        assert tui.wait_for_screen("Ready", timeout=30), tui.get_screen_text()
+        assert _wait_for(lambda: b.turns(), timeout=60), b.snapshot()
         tui.wait_for_notification(SWITCH, mark, severity="Warning", timeout=30)
+        # The long history scrolls the answer off the 24-row view: the answer is
+        # evidenced by the persisted session, not the visible screen.
+        assert _wait_for(lambda: _answer_record(tui), timeout=60), "answer never persisted"
+        assert tui.wait_for_screen("Ready", timeout=30), tui.get_screen_text()
 
         a_turns, b_turns = a.turns(), b.turns()
         assert len(a_turns) == 2 and len(b_turns) == 1, (a.snapshot(), b.snapshot())

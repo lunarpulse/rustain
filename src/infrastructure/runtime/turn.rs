@@ -1049,10 +1049,11 @@ pub async fn run_turn_recorded(
         if let Some(terminal) = held_terminal.take()
             && accounting.is_ok()
         {
-            let _ = event_tx.send(AppEvent::ProviderChunk {
+            let released = AppEvent::ProviderChunk {
                 conversation_id: conversation_id.clone(),
                 chunk: terminal,
-            });
+            };
+            let _ = event_tx.send(released);
         }
         if stop_after_settlement {
             return;
@@ -2492,6 +2493,10 @@ mod local_trace_tests {
             std::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx).is_pending()))
                 .await;
         assert!(pending, "the ledger write is held open");
+        // The append runs in its own task: let it enter the held write.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
         assert_eq!(
             *held(&recorder.log),
             vec!["ledger"],
@@ -2630,6 +2635,10 @@ mod local_trace_tests {
         );
         let mut fut = Box::pin(fut);
         assert!(poll_once(&mut fut).await, "the ledger write is held open");
+        // The append runs in its own task: let it enter the held write.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
         assert_eq!(
             *held(&recorder.log),
             vec!["ledger"],
@@ -3092,7 +3101,7 @@ mod local_trace_tests {
 
 #[cfg(test)]
 mod unsettled_receipt_tests {
-    use std::sync::Mutex;
+    use std::sync::Mutex; // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: test fixture, never held across .await
 
     use async_trait::async_trait;
 
@@ -3102,7 +3111,7 @@ mod unsettled_receipt_tests {
     use crate::domain::ports::LedgerReadMode;
 
     #[derive(Default)]
-    struct Rows(Mutex<Vec<UsageLedgerEntry>>);
+    struct Rows(Mutex<Vec<UsageLedgerEntry>>); // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: test fixture, never held across .await
 
     #[async_trait]
     impl UsageLedgerPort for Rows {

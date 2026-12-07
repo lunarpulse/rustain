@@ -66,11 +66,13 @@ const B_ANSWER: &str = "FO236-ANSWER-FROM-B";
 const FILE_CANARY: &str = "FO236-WORKSPACE-FILE-CANARY";
 /// Written once, by appending, by the one counted `Bash` call of the tool test.
 const EFFECT_TOKEN: &str = "FO236-EFFECT-TOKEN-7f3a91c2";
-/// Total requests the OpenAI-wire transport makes for a 429 it keeps retrying
-/// (`ATTEMPTS` in `src/adapters/provider/http_retry.rs`: the first send plus five
-/// retries). A 429 is an admission rejection, so routed calls still resend it;
-/// a 5xx is not resent on a routed call (exactly one request).
-const ADMISSION_ATTEMPTS: usize = 6;
+/// Requests the primary receives for a 429 on this surface. A custom
+/// `openai-compatible` entry is built on `StaticChatProfile`, whose
+/// `resilience()` is the trait default `None` (`src/adapters/provider/request_profile.rs:85`);
+/// `stream_with` (`src/adapters/openai/mod.rs:608-640`) only arms the retrying
+/// `exchange`/`first_open` paths for `Some(policy)`, so no 429 or 5xx is ever
+/// resent: exactly one request.
+const ADMISSION_ATTEMPTS: usize = 1;
 const SWITCH_PREFIX: &str = "Provider switch";
 
 // ───────────────────────── scripted loopback provider ─────────────────────────
@@ -193,19 +195,6 @@ impl Server {
 
     fn chat_count(&self) -> usize {
         self.state.chat.lock().unwrap().len()
-    }
-
-    /// Wait for at least `n` chat requests; panics at the deadline.
-    async fn wait_chat(&self, n: usize, what: &str) {
-        let end = tokio::time::Instant::now() + TURN;
-        while self.chat_count() < n {
-            assert!(
-                tokio::time::Instant::now() < end,
-                "timed out waiting for {n} chat request(s) at {what}; saw {}",
-                self.chat_count()
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
     }
 }
 
@@ -714,9 +703,14 @@ async fn run_turn(fx: &mut Fx, prompt: &str, wait_a: usize) -> Outcome {
     )
     .await
     .expect("submit the turn");
-    fx.a.wait_chat(wait_a, "the primary").await;
+    // Reading (and answering tool approvals) is what drives the turn, so the wait
+    // for the primary's requests is part of the read loop, not a separate wait.
     let mut w = Observed::new();
-    read_until(&mut writer, &mut w, Observed::turn_over).await;
+    let a_server = &fx.a;
+    read_until(&mut writer, &mut w, |o| {
+        o.turn_over() && a_server.chat_count() >= wait_a
+    })
+    .await;
     fx.stop().await;
     let (mut l, mut p) = (Observed::new(), Observed::new());
     drain(&mut writer, &mut w).await;
