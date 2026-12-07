@@ -2460,6 +2460,7 @@ pub async fn run() -> Result<()> {
                         ),
                     ),
                 };
+            let worktree_selected = worktree_root.is_some();
             let tools_factory_worktree_root = worktree_root;
             let tools_factory_protected = vec![workspace_path.clone(), tools_sessions_dir.clone()];
             let tools_factory_storage = tools_storage.clone();
@@ -2500,14 +2501,16 @@ pub async fn run() -> Result<()> {
                         let mut protected = tools_factory_protected.clone();
                         protected.push(root);
                         let child = tools_factory_resolved_sandbox
-                            .for_child_checkout(&path, &protected, &tools_factory_sandbox_policy)
+                            .for_child_checkout(&path, &protected)
                             .map_err(|error| {
                                 crate::domain::models::SubagentError::Internal(format!(
                                     "worktree child confinement unavailable: {error}"
                                 ))
                             })?;
-                        let (slot, cell) = (child.slot(), child.policy_cell());
-                        (child, slot, cell)
+                        // The tool adapter shares the live session policy cell: the
+                        // child's own ceiling is applied inside its sandbox manager.
+                        let slot = child.slot();
+                        (child, slot, tools_factory_sandbox_policy.clone())
                     }
                     None => (
                         tools_factory_resolved_sandbox.clone(),
@@ -2749,6 +2752,11 @@ pub async fn run() -> Result<()> {
                 model_router,
                 spool.clone(),
             );
+            let subagent_provider = if worktree_selected {
+                subagent_provider.refusing_isolated_direct_tasks()
+            } else {
+                subagent_provider
+            };
             #[cfg(feature = "session-visit")]
             let subagent_provider = subagent_provider.with_session_history(session_history);
             let subagent_provider = Arc::new(subagent_provider);

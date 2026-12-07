@@ -400,9 +400,16 @@ impl SubagentRunner for InProcessSubagentRunner {
                     return Err(error);
                 }
             };
-            let security = Arc::new(crate::adapters::security_adapter::SecurityAdapter::new(
+            let mut child_security = crate::adapters::security_adapter::SecurityAdapter::new(
                 handle.path().to_path_buf(),
-            )) as Arc<dyn crate::domain::ports::SecurityPort>;
+            );
+            // A worktree child follows the session's live permission mode (a
+            // switch to Plan reaches its next tool call), not the mode it was
+            // launched under.
+            if handle.backend() == crate::domain::models::ProvisioningTier::GitWorktree {
+                child_security = child_security.following_mode_of(self.security.clone());
+            }
+            let security = Arc::new(child_security) as Arc<dyn crate::domain::ports::SecurityPort>;
             // AC4 defect fix (uncovered by the P3 keystone, 2026-06-30): the
             // scheduler EXECUTES tools via its OWN internal ToolSetAdapter, so
             // re-rooting only `tools` (used just for listing) + `security` left
@@ -528,7 +535,15 @@ impl SubagentRunner for InProcessSubagentRunner {
                         },
                     );
                 };
-                match isolation_provider.diff(&handle).await {
+                let captured =
+                    tokio::time::timeout(CAPTURE_DIFF_BOUND, isolation_provider.diff(&handle))
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(crate::domain::models::IsolationError::FailClosed {
+                                reason: "capture exceeded its deadline".to_string(),
+                            })
+                        });
+                match captured {
                     Ok(d) => {
                         // Handoff before release: the checkout of a worktree
                         // child is the only other copy of its change, so an
@@ -811,6 +826,9 @@ async fn start_isolation(
 
 /// How long a worktree child's checkout waits for its caller to confirm the
 /// captured change is durably stored; without it the checkout is retained.
+/// Longest a child's final capture may take before the checkout is retained.
+const CAPTURE_DIFF_BOUND: std::time::Duration = std::time::Duration::from_secs(300);
+
 const CAPTURE_ACK_BOUND: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Story 23.7 (AC7): the immediate-parent identity a launch is counted under.

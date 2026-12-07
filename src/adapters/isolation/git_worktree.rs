@@ -56,11 +56,16 @@ const LOCK_FILE: &str = "owner.lock";
 const INTENT_FILE: &str = "intent.json";
 const STORE_DIR: &str = "repo.git";
 const CHECKOUTS_DIR: &str = "checkouts";
+/// One file per attempt whose checkout is not yet released; written before the
+/// checkout exists, removed only when it is released.
+const STATE_DIR: &str = "state";
 const BASE_REF: &str = "refs/rustain/base";
 const BRANCH_PREFIX: &str = "rustain/";
 const DEV_NULL: &str = "/dev/null";
 /// Largest Git output (a patch included) read into memory; more fails the
 /// operation instead of truncating.
+/// Longest a single Git operation may run before it is killed.
+const GIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 const MAX_GIT_OUTPUT: usize = 32 * 1024 * 1024;
 const NAME_ALPHABET: [char; 16] = [
     '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
@@ -96,6 +101,9 @@ pub struct ReapReport {
     pub preserved_live: usize,
     /// Entries that could not be positively identified; left untouched.
     pub ambiguous: Vec<PathBuf>,
+    /// Identified dead runs that still hold an unreleased checkout (a capture
+    /// nobody confirmed): preserved for the owner, never deleted.
+    pub quarantined: Vec<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -258,6 +266,14 @@ impl GitWorktreeIsolationProvider {
                 manager.apply(cmd, &policy).await.map_err(|error| {
                     refuse(&format!(
                         "the repository inspection could not be confined: {error}"
+                    ))
+                })?;
+                // Landlock covers TCP only (ABI 4+): a repository-selected helper
+                // must not reach any other socket either, so the filter denying
+                // every non-AF_UNIX socket is mandatory, not best effort.
+                crate::adapters::sandbox::deny_network(cmd).map_err(|error| {
+                    refuse(&format!(
+                        "network denial for git could not be enforced: {error}"
                     ))
                 })
             }
@@ -442,15 +458,26 @@ impl GitWorktreeIsolationProvider {
         let checkouts = dir.join(CHECKOUTS_DIR);
         let checkout = checkouts.join(&name);
         {
-            let checkouts = checkouts.clone();
-            tokio::task::spawn_blocking(move || create_private_dir(&checkouts))
-                .await
-                .map_err(|_| IsolationError::FailClosed {
-                    reason: "checkout directory task failed".to_string(),
-                })?
-                .map_err(|_| IsolationError::FailClosed {
-                    reason: "cannot create the checkout directory".to_string(),
-                })?;
+            // Disposition first: the attempt is recorded as unreleased before
+            // its checkout exists, so a crash at any later point can never leave
+            // an unrecorded checkout that recovery would treat as disposable.
+            let (checkouts, state_dir, state_file) = (
+                checkouts.clone(),
+                dir.join(STATE_DIR),
+                dir.join(STATE_DIR).join(&name),
+            );
+            tokio::task::spawn_blocking(move || {
+                create_private_dir(&state_dir)?;
+                std::fs::write(&state_file, "unreleased\n")?;
+                create_private_dir(&checkouts)
+            })
+            .await
+            .map_err(|_| IsolationError::FailClosed {
+                reason: "checkout directory task failed".to_string(),
+            })?
+            .map_err(|_| IsolationError::FailClosed {
+                reason: "cannot record or create the checkout".to_string(),
+            })?;
         }
         let added = git_run(
             "worktree add",
@@ -470,6 +497,7 @@ impl GitWorktreeIsolationProvider {
             Ok(verified) => verified,
             Err(error) => {
                 undo_checkout(&dir, &store, &checkout, &branch).await;
+                let _ = std::fs::remove_file(dir.join(STATE_DIR).join(&name));
                 return Err(error);
             }
         };
@@ -506,6 +534,7 @@ impl IsolationProvider for GitWorktreeIsolationProvider {
             })?;
         let scope = RUN_SCOPE.try_with(Clone::clone).ok();
         let mut state = self.state.lock().await;
+        evict_idle_scopes(&mut state, scope.as_deref()).await;
         let parent = state.checkouts.get(&lower).cloned();
         let (run_id, base_oid, created_run) = match parent {
             // A nested child starts from its immediate parent's agreed
@@ -637,28 +666,25 @@ impl IsolationProvider for GitWorktreeIsolationProvider {
                     .to_string(),
             });
         }
-        if patch.is_empty() {
-            // Nothing staged. A checkout holds no ignored file at provisioning,
-            // so an ignored file now is child output the patch omits; an empty
-            // patch must not read as "no changes" and release the checkout.
-            let ignored = git_run(
-                "ls-files ignored",
-                &mut tree(&[
-                    "ls-files",
-                    "--others",
-                    "--ignored",
-                    "--exclude-standard",
-                    "--directory",
-                    "-z",
-                ]),
-            )
-            .await?;
-            if !ignored.is_empty() {
-                return Err(IsolationError::FailClosed {
-                    reason: "the child left only ignored output, which a patch cannot carry"
-                        .to_string(),
-                });
-            }
+        // A fresh checkout holds no ignored file, so any ignored file now is
+        // child output the patch cannot carry, whatever else changed: releasing
+        // the checkout would delete it. Retain rather than export ignored bytes.
+        let ignored = git_run(
+            "ls-files ignored",
+            &mut tree(&[
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "--directory",
+                "-z",
+            ]),
+        )
+        .await?;
+        if !ignored.is_empty() {
+            return Err(IsolationError::FailClosed {
+                reason: "the child left ignored output, which a patch cannot carry".to_string(),
+            });
         }
         Ok(UnifiedDiff::new(h.backend(), patch))
     }
@@ -705,7 +731,10 @@ impl IsolationProvider for GitWorktreeIsolationProvider {
             &record.base_oid,
         )
         .await?;
+        // Released: only now does the attempt stop being a quarantine reason.
+        let _ = std::fs::remove_file(dir.join(STATE_DIR).join(&record.name));
         state.checkouts.remove(h.canonical_root());
+        let scoped = state.scopes.values().any(|id| *id == record.run);
         let last = match state.runs.get_mut(&record.run) {
             Some(run) => {
                 run.live = run.live.saturating_sub(1);
@@ -713,7 +742,10 @@ impl IsolationProvider for GitWorktreeIsolationProvider {
             }
             None => false,
         };
-        if last {
+        // A scoped run keeps its pinned store and baseline for the rest of the
+        // wave: it is evicted when a different scope starts, not when the
+        // last sibling happens to finish.
+        if last && !scoped {
             // A failed final removal is reported (the run stays registered and
             // recoverable), never announced as a clean stop.
             remove_tree(&dir).await?;
@@ -724,6 +756,27 @@ impl IsolationProvider for GitWorktreeIsolationProvider {
         tracing::debug!(attempt = %record.name, "git worktree isolation stopped");
         h.mark_stopped();
         Ok(())
+    }
+}
+
+/// Remove scoped runs that have no live checkout and do not belong to `keep`.
+async fn evict_idle_scopes(state: &mut State, keep: Option<&str>) {
+    let idle: Vec<(String, String)> = state
+        .scopes
+        .iter()
+        .filter(|(scope, id)| {
+            Some(scope.as_str()) != keep && state.runs.get(*id).is_some_and(|run| run.live == 0)
+        })
+        .map(|(scope, id)| (scope.clone(), id.clone()))
+        .collect();
+    for (scope, id) in idle {
+        let Some(dir) = state.runs.get(&id).map(|run| run.dir.clone()) else {
+            continue;
+        };
+        if remove_tree(&dir).await.is_ok() {
+            state.runs.remove(&id);
+            state.scopes.remove(&scope);
+        }
     }
 }
 
@@ -816,6 +869,10 @@ async fn git_run(op: &'static str, cmd: &mut Command) -> Result<Vec<u8>, Isolati
     let mut child = cmd
         .spawn()
         .map_err(|_| git_failed(op, "could not start (output withheld)".to_string()))?;
+    // Git runs in its own session (its pid is the process group id): on every
+    // exit path, cancellation and timeout included, the whole group is killed so
+    // no helper outlives the operation.
+    let _group = GroupKill(child.id());
     let (Some(stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
         let _ = child.kill().await;
         return Err(git_failed(op, "no output pipe".to_string()));
@@ -828,23 +885,38 @@ async fn git_run(op: &'static str, cmd: &mut Command) -> Result<Vec<u8>, Isolati
         let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
         classify_git_stderr(&head)
     });
-    let mut out = Vec::new();
-    let read = stdout
-        .take(MAX_GIT_OUTPUT as u64 + 1)
-        .read_to_end(&mut out)
-        .await;
-    if read.is_err() || out.len() > MAX_GIT_OUTPUT {
-        let _ = child.kill().await;
-        stderr_task.abort();
-        return Err(git_failed(
-            op,
-            "output unreadable or over the capture limit".to_string(),
-        ));
-    }
-    let status = child
-        .wait()
-        .await
-        .map_err(|_| git_failed(op, "could not be awaited".to_string()))?;
+    let run = async {
+        let mut out = Vec::new();
+        let read = stdout
+            .take(MAX_GIT_OUTPUT as u64 + 1)
+            .read_to_end(&mut out)
+            .await;
+        if read.is_err() || out.len() > MAX_GIT_OUTPUT {
+            return Err(git_failed(
+                op,
+                "output unreadable or over the capture limit".to_string(),
+            ));
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|_| git_failed(op, "could not be awaited".to_string()))?;
+        Ok((out, status))
+    };
+    let (out, status) = match tokio::time::timeout(GIT_DEADLINE, run).await {
+        Ok(Ok(finished)) => finished,
+        Ok(Err(error)) => {
+            stderr_task.abort();
+            return Err(error);
+        }
+        Err(_) => {
+            stderr_task.abort();
+            return Err(git_failed(
+                op,
+                "timed out; process group killed".to_string(),
+            ));
+        }
+    };
     let label = stderr_task.await.unwrap_or("unclassified");
     if status.success() {
         Ok(out)
@@ -856,6 +928,26 @@ async fn git_run(op: &'static str, cmd: &mut Command) -> Result<Vec<u8>, Isolati
             op,
             format!("exit status {code}, cause {label} (output withheld)"),
         ))
+    }
+}
+
+/// Kills the process group led by a Git child when dropped.
+struct GroupKill(Option<u32>);
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            if let Some(pid) = self.0.and_then(|pid| i32::try_from(pid).ok()) {
+                // SAFETY: signalling a process group has no memory effects; a
+                // group that no longer exists simply yields ESRCH.
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = self.0;
     }
 }
 
@@ -1198,7 +1290,12 @@ fn reap_dead_runs(root: &Path) -> ReapReport {
         match try_lock_exclusive(&lock) {
             Ok(false) => report.preserved_live += 1,
             Ok(true) if intent_identifies(&path, &suffix) => {
-                if std::fs::remove_dir_all(&path).is_ok() {
+                let unreleased = std::fs::read_dir(path.join(STATE_DIR))
+                    .map(|mut entries| entries.next().is_some())
+                    .unwrap_or(false);
+                if unreleased {
+                    report.quarantined.push(path);
+                } else if std::fs::remove_dir_all(&path).is_ok() {
                     report.removed.push(path);
                 } else {
                     tracing::warn!("a dead worktree run was not fully removed");
@@ -1313,7 +1410,14 @@ mod tests {
         assert_eq!(source_state(repo.path()), before);
         provider.stop(a).await.unwrap();
         provider.stop(b).await.unwrap();
-        assert!(!store.exists(), "the last checkout removes the run");
+        assert!(store.exists(), "a scoped run is held until its scope ends");
+        let next = RUN_SCOPE
+            .scope("other".to_string(), async {
+                provider.start(repo.path()).await.unwrap()
+            })
+            .await;
+        assert!(!store.exists(), "a different scope evicts the idle run");
+        provider.stop(next).await.unwrap();
         assert_eq!(source_state(repo.path()), before);
     }
 
@@ -1482,7 +1586,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_ignored_child_output_fails_capture_instead_of_reading_as_no_change() {
+    async fn ignored_child_output_fails_capture_even_beside_a_tracked_edit() {
         let repo = tempfile::TempDir::new().unwrap();
         git(repo.path(), &["init", "--quiet"]);
         std::fs::write(repo.path().join(".gitignore"), "out/\n").unwrap();
@@ -1493,6 +1597,9 @@ mod tests {
         let handle = provider.start(repo.path()).await.unwrap();
         std::fs::create_dir(handle.path().join("out")).unwrap();
         std::fs::write(handle.path().join("out/x"), "built\n").unwrap();
+        let error = provider.diff(&handle).await.unwrap_err();
+        assert!(error.to_string().contains("ignored output"), "{error}");
+        std::fs::write(handle.path().join("a.txt"), "edited\n").unwrap();
         let error = provider.diff(&handle).await.unwrap_err();
         assert!(error.to_string().contains("ignored output"), "{error}");
         provider.stop(handle).await.unwrap();
@@ -1675,5 +1782,34 @@ mod tests {
         let second = other_provider.recover().await.unwrap();
         assert!(second.removed.is_empty());
         provider.stop(live).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dead_run_holding_an_unreleased_checkout_is_quarantined_not_deleted() {
+        let (provider, root) = provider();
+        let managed = root.path().join("worktrees");
+        let dead = dead_run(&managed, "feedface");
+        std::fs::create_dir_all(dead.join(STATE_DIR)).unwrap();
+        std::fs::write(dead.join(STATE_DIR).join("attempt"), "unreleased\n").unwrap();
+        let report = provider.recover().await.unwrap();
+        assert_eq!(report.quarantined, vec![dead.clone()]);
+        assert!(report.removed.is_empty() && dead.exists());
+        std::fs::remove_file(dead.join(STATE_DIR).join("attempt")).unwrap();
+        let report = provider.recover().await.unwrap();
+        assert_eq!(report.removed, vec![dead]);
+    }
+
+    #[tokio::test]
+    async fn a_live_attempt_is_recorded_unreleased_until_stop() {
+        let repo = repo();
+        let (provider, _root) = provider();
+        let handle = provider.start(repo.path()).await.unwrap();
+        let state_dir = {
+            let state = provider.state.lock().await;
+            state.runs.values().next().unwrap().dir.join(STATE_DIR)
+        };
+        assert_eq!(std::fs::read_dir(&state_dir).unwrap().count(), 1);
+        provider.stop(handle).await.unwrap();
+        assert!(!state_dir.exists() || std::fs::read_dir(&state_dir).unwrap().count() == 0);
     }
 }

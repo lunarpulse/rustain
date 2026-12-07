@@ -27,6 +27,10 @@ pub struct SubagentProvider {
     /// Story 10.7 — optional usage ledger for per-call TokenUsage recording (AC-10-7-12).
     ledger: Arc<tokio::sync::RwLock<Option<Arc<dyn crate::domain::ports::UsageLedgerPort>>>>,
     authority: Arc<tokio::sync::RwLock<Option<(Arc<dyn AuthorityProvider>, CapabilityToken)>>>,
+    /// Story 23.7: set when isolated children are Git worktrees. This path has
+    /// no durable review artifact for an isolated change, so such a launch is
+    /// refused before it starts.
+    isolated_direct_refused: bool,
     #[cfg(feature = "session-visit")]
     session_history: Option<Arc<SessionHistory>>,
 }
@@ -100,9 +104,16 @@ impl SubagentProvider {
             completed_tasks: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             ledger: Arc::new(tokio::sync::RwLock::new(None)),
             authority: Arc::new(tokio::sync::RwLock::new(None)),
+            isolated_direct_refused: false,
             #[cfg(feature = "session-visit")]
             session_history: None,
         }
+    }
+
+    /// Refuse isolated direct tasks (worktree backend: no durable review here).
+    pub fn refusing_isolated_direct_tasks(mut self) -> Self {
+        self.isolated_direct_refused = true;
+        self
     }
 
     #[cfg(feature = "session-visit")]
@@ -519,6 +530,18 @@ impl SubagentProvider {
             parent_trace,
             &parent,
         );
+
+        if spec.isolated && self.isolated_direct_refused {
+            return Ok(ToolResult {
+                tool_use_id: String::new(),
+                content: "Isolated direct tasks are unavailable with worktree isolation: \
+                          their changes have no durable review path here. Run them through a \
+                          fan-out, or use scratch isolation."
+                    .into(),
+                is_error: true,
+                images: Vec::new(),
+            });
+        }
 
         // 7. Launch
         let attempt = AgentId::new();

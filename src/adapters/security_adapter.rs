@@ -18,6 +18,10 @@ pub struct SecurityAdapter {
     blocked_commands: Vec<String>,
     blocked_paths: Vec<String>,
     mode: Arc<AtomicU8>,
+    /// When set, the permission mode is the source's, read at every check
+    /// (Story 23.7: a worktree child follows the session's live mode instead of
+    /// the mode it was launched under).
+    mode_source: Option<Arc<dyn SecurityPort>>,
     /// Active skill directories that are readable regardless of workspace boundary (AC7).
     ///
     /// CONFORMANCE_EXCEPTION_STD_SYNC_LOCK (PERMANENT, ADR-07-01): held only for
@@ -35,6 +39,12 @@ pub struct SecurityAdapter {
 }
 
 impl SecurityAdapter {
+    /// Follow `source`'s permission mode live (Story 23.7).
+    pub fn following_mode_of(mut self, source: Arc<dyn SecurityPort>) -> Self {
+        self.mode_source = Some(source);
+        self
+    }
+
     pub fn new(workspace_path: PathBuf) -> Self {
         let blocked_commands = vec![
             "rm -rf /".to_string(),
@@ -62,6 +72,7 @@ impl SecurityAdapter {
             blocked_commands,
             blocked_paths,
             mode: Arc::new(AtomicU8::new(PermissionMode::Normal as u8)),
+            mode_source: None,
             active_skill_dirs: std::sync::RwLock::new(std::collections::HashSet::new()), // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: PERMANENT per ADR-07-01 (closes DF-158); short critical sections, never across await.
             #[cfg(all(target_os = "linux", feature = "sandbox"))]
             active_skill_roots: Default::default(),
@@ -258,6 +269,9 @@ impl SecurityPort for SecurityAdapter {
     }
 
     fn current_mode(&self) -> PermissionMode {
+        if let Some(source) = &self.mode_source {
+            return source.current_mode();
+        }
         match self.mode.load(Ordering::Acquire) {
             0 => PermissionMode::Normal,
             1 => PermissionMode::Yolo,
@@ -505,6 +519,17 @@ mod tests {
                 .check_workspace_access(&skill_file, FileOperation::Read)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_following_adapter_reads_the_sources_live_mode() {
+        let source = Arc::new(SecurityAdapter::new(PathBuf::from("/tmp")));
+        let follower = SecurityAdapter::new(PathBuf::from("/tmp"))
+            .following_mode_of(source.clone() as Arc<dyn SecurityPort>);
+        source.set_mode(PermissionMode::Yolo);
+        assert_eq!(follower.current_mode(), PermissionMode::Yolo);
+        source.set_mode(PermissionMode::Plan);
+        assert_eq!(follower.current_mode(), PermissionMode::Plan);
     }
 
     #[test]

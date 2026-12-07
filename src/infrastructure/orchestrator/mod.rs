@@ -1216,8 +1216,27 @@ impl ForkJoinExecutor {
                                 %new_agent_id,
                                 "rerun patch capture skipped; delta stored without artifact"
                             );
+                            if diff.backend == crate::domain::models::ProvisioningTier::GitWorktree
+                            {
+                                // The checkout is retained (never released).
+                                self.release_rerun_reservation(slot).await;
+                                return Err(OrchestrationError::Internal(
+                                    "the rerun's isolated change could not be stored for review"
+                                        .into(),
+                                ));
+                            }
                         }
                     }
+                }
+                if isolation_diff.as_ref().is_some_and(|diff| {
+                    !diff.is_empty()
+                        && diff.backend == crate::domain::models::ProvisioningTier::GitWorktree
+                }) && self.patch_merge_back.is_none()
+                {
+                    self.release_rerun_reservation(slot).await;
+                    return Err(OrchestrationError::Internal(
+                        "no review store is bound for the rerun's isolated change".into(),
+                    ));
                 }
 
                 if isolation_diff.as_ref().is_some_and(|diff| diff.is_empty()) {
@@ -2350,8 +2369,33 @@ impl WaveCtx {
                                         %agent_id,
                                         "patch capture skipped (missing metadata or capture error); delta stored without artifact"
                                     );
+                                    // A worktree child's checkout is the only
+                                    // copy: without a stored review artifact the
+                                    // spoke did not succeed, and its checkout is
+                                    // retained (never released). Siblings go on.
+                                    if diff.backend
+                                        == crate::domain::models::ProvisioningTier::GitWorktree
+                                    {
+                                        outcomes[idx] = Some((
+                                            agent_id.clone(),
+                                            SpokeResult::Failed {
+                                                reason: "the isolated change could not be stored for review; its checkout is retained".into(),
+                                            },
+                                        ));
+                                    }
                                 }
                             }
+                        }
+                        if !diff.is_empty()
+                            && diff.backend == crate::domain::models::ProvisioningTier::GitWorktree
+                            && ctx.patch_merge_back.is_none()
+                        {
+                            outcomes[idx] = Some((
+                                agent_id.clone(),
+                                SpokeResult::Failed {
+                                    reason: "no review store is bound for the isolated change; its checkout is retained".into(),
+                                },
+                            ));
                         }
                         if diff.is_empty() {
                             // Nothing to preserve: an explicit discard.
