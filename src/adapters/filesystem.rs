@@ -1251,6 +1251,11 @@ impl StoragePort for FileSystemStorage {
                 })
             };
             envelope["mutation_pending"] = true.into();
+            envelope["op_pre_hash"] = serde_json::Value::String(match original {
+                Some(bytes) => format!("sha256:{:x}", Sha256::digest(bytes)),
+                None => "absent".into(),
+            });
+            envelope["object_token"] = serde_json::Value::Null;
             let data = serde_json::to_vec_pretty(&envelope)
                 .map_err(|e| StorageError::SerializationError(e.to_string()))?;
             Self::atomic_write(&self.sessions_dir, dest.clone(), data)
@@ -1320,6 +1325,45 @@ impl StoragePort for FileSystemStorage {
             Err(StorageError::NotSupported(
                 "finalize_authorized_snapshot".into(),
             ))
+        }
+    }
+
+    async fn record_object_token(
+        &self,
+        conversation_id: &str,
+        checkpoint: crate::domain::models::checkpoint::CheckpointId,
+        path: &crate::domain::ports::AuthorizedSnapshotPath,
+        token: &str,
+    ) -> Result<(), StorageError> {
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        {
+            let absolute = self.authorized_absolute(path.as_path())?;
+            let hash = content_hash(absolute.as_os_str().as_encoded_bytes());
+            let dest = self
+                .snapshots_dir(conversation_id)
+                .join(format!("{}_{}", checkpoint.0, hash));
+            let mut envelope = read_snapshot_envelope(&dest).await?;
+            if envelope.get("path").and_then(|v| v.as_str()) != absolute.to_str()
+                || envelope
+                    .get("mutation_pending")
+                    .is_some_and(|v| v != false && !v.is_null())
+            {
+                return Err(StorageError::Indeterminate(
+                    "snapshot is not settled for this path".into(),
+                ));
+            }
+            envelope["object_token"] = serde_json::Value::String(token.to_owned());
+            let updated = serde_json::to_vec_pretty(&envelope)
+                .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+            Self::atomic_write(&self.sessions_dir, dest, updated)
+                .await
+                .map_err(|(_, e)| StorageError::IoError(e.to_string()))?;
+            return Ok(());
+        }
+        #[cfg(not(all(target_os = "linux", feature = "sandbox")))]
+        {
+            let _ = (conversation_id, checkpoint, path, token);
+            Err(StorageError::NotSupported("record_object_token".into()))
         }
     }
 
@@ -2337,20 +2381,27 @@ impl FileSystemStorage {
             else {
                 return Ok(FileRevisionProof::NoProof);
             };
-            let Some(existed) = envelope.get("file_existed").and_then(|v| v.as_bool()) else {
+            // The record of the LAST operation on this file in this checkpoint: its own
+            // pre-image and the post-image it settled, never the checkpoint-wide original.
+            let Some(pre) = envelope.get("op_pre_hash").and_then(|v| v.as_str()) else {
                 return Ok(FileRevisionProof::NoProof);
             };
-            if existed {
-                match digest("original_hash") {
-                    // A no-op mutation proves nothing; an older change may still stand.
-                    Some(original) if original == post => continue,
-                    Some(_) => {}
-                    None => return Ok(FileRevisionProof::NoProof),
-                }
+            if pre == format!("sha256:{post}") {
+                // A no-op operation (it wrote what was already there, e.g. content an
+                // external editor had produced) proves nothing; an older change may stand.
+                continue;
             }
+            let Some(object_token) = envelope
+                .get("object_token")
+                .and_then(|v| v.as_str())
+                .filter(|token| !token.is_empty())
+            else {
+                return Ok(FileRevisionProof::NoProof);
+            };
             return Ok(FileRevisionProof::Finalized {
                 checkpoint: crate::domain::models::checkpoint::CheckpointId(id),
                 post_sha256: post.to_ascii_lowercase(),
+                object_token: object_token.to_owned(),
             });
         }
         Ok(FileRevisionProof::NoProof)

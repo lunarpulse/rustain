@@ -14,16 +14,42 @@ use std::path::{Path, PathBuf};
 
 use super::*;
 use crate::adapters::filesystem::FileSystemStorage;
-use crate::adapters::sandbox::landlock::{MIN_ABI, require_landlock};
+use crate::adapters::sandbox::landlock::{MIN_ABI, SCOPE_ABI};
 use crate::adapters::sandbox::{LandlockSandbox, NoOpSandbox, SandboxAdapterKind, SandboxError};
 use crate::domain::models::checkpoint::CheckpointId;
-use crate::domain::models::sandbox::{DocumentOnlyProfile, SandboxPolicy};
+use crate::domain::models::sandbox::{DocumentGrant, DocumentOnlyProfile, SandboxPolicy};
 use crate::domain::models::{ChatMessage, Conversation, MessageRole};
+
+/// The identity token of the file at `path`, in the production form (`dev:ino`).
+fn token_of(path: &Path) -> String {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(path).unwrap();
+    format!("{}:{}", meta.dev(), meta.ino())
+}
+
+fn grant(path: &Path) -> DocumentGrant {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(path).unwrap();
+    DocumentGrant {
+        path: path.to_path_buf(),
+        dev: meta.dev(),
+        ino: meta.ino(),
+    }
+}
 
 struct DirReader(PathBuf);
 
 #[async_trait]
 impl DocumentReader for DirReader {
+    async fn object_token(&self, relative: &Path) -> Result<String, ToolError> {
+        let path = self.0.join(relative);
+        if path.is_file() {
+            Ok(token_of(&path))
+        } else {
+            Err(ToolError::ExecutionFailed("no such file".into()))
+        }
+    }
+
     async fn read(
         &self,
         relative: &Path,
@@ -96,6 +122,7 @@ fn system_read_paths() -> Vec<PathBuf> {
 }
 
 const SERVER: &str = r##"
+for a in "$@"; do case $a in *=*) export "${a%%=*}=${a#*=}" ;; esac; done
 [ -n "${LAUNCH_MARKER-}" ] && : > "$LAUNCH_MARKER"
 [ -n "${PIDFILE-}" ] && echo $$ > "$PIDFILE"
 frame() {
@@ -124,12 +151,22 @@ DOC=$BODY
 case ${MODE-normal} in
   silent) sleep 300 & echo $! > "$CHILDFILE"; wait ;;
   swap) printf %s "$SWAP_TEXT" > "$SWAP_PATH" ;;
+  replace) printf %s "$SWAP_TEXT" > "$SWAP_PATH.new" && mv "$SWAP_PATH.new" "$SWAP_PATH" ;;
 esac
 frame
 if [ "${MODE-normal}" = env ]; then
   shopt -s nullglob dotglob
   set -- *
-  send '{"jsonrpc":"2.0","id":2,"result":{"kind":"full","items":[{"range":{"start":{"line":0,"character":0}},"message":"HOME='"${HOME-unset}"' ONLY='"${ONLY-unset}"' ENTRIES='"$#"' DIR='"${PWD##*/}"'"}]}}'
+  send '{"jsonrpc":"2.0","id":2,"result":{"kind":"full","items":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"message":"HOME='"${HOME-unset}"' ENTRIES='"$#"' DIR='"${PWD##*/}"'"}]}}'
+  exit 0
+fi
+if [ "${MODE-normal}" = fd ]; then
+  if read -r -u "$CANARY_FD" LINE; then R=readable; else R=closed; fi
+  send '{"jsonrpc":"2.0","id":2,"result":{"kind":"full","items":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"message":"FD='"$R"'"}]}}'
+  exit 0
+fi
+if [ "${MODE-normal}" = secret ]; then
+  send '{"jsonrpc":"2.0","id":2,"result":{"kind":"full","items":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"severity":1,"code":"ghp_abcdefghijklmnopqrstuvwxyz0123456789","source":"lint-AKIAABCDEFGHIJKLMNOP","message":"the literal sk-abcdefghijklmnopqrstuvwxyz0123 is exposed"}]}}'
   exit 0
 fi
 RELATED='"relatedInformation":[{"location":{"uri":"file:///ws/neighbour.rs","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}},"message":"NEIGHBOUR-CANARY"}]'
@@ -184,18 +221,22 @@ impl Host {
     }
 
     /// Write the trusted registration for `.rs` files and load the service.
-    fn register(&self, env: &[(&str, String)], read_paths: &[PathBuf]) -> LspDiagnostics {
+    fn register(&self, settings: &[(&str, String)], read_paths: &[PathBuf]) -> LspDiagnostics {
         use std::os::unix::fs::PermissionsExt as _;
-        let env: Vec<String> = env.iter().map(|(k, v)| format!("{k} = \"{v}\"")).collect();
+        // The scripted server takes `KEY=value` arguments: a registration has no environment.
+        let args: Vec<String> = settings
+            .iter()
+            .map(|(k, v)| format!("\"{k}={v}\""))
+            .collect();
         let reads: Vec<String> = read_paths
             .iter()
             .map(|path| format!("\"{}\"", path.display()))
             .collect();
         let text = format!(
             "[[server]]\nlanguage_id = \"rust\"\nextensions = [\"rs\"]\ncommand = \"{}\"\n\
-             env = {{ {} }}\nread_paths = [{}]\n",
+             args = [{}]\nread_paths = [{}]\n",
             self.server_script().display(),
-            env.join(", "),
+            args.join(", "),
             reads.join(", ")
         );
         let path = self.config.join(REGISTRY_FILE);
@@ -245,6 +286,11 @@ impl Host {
             .finalize_authorized_snapshot(conversation, checkpoint, &path, Some(post))
             .await
             .unwrap();
+        // What the production flow records at settlement: the produced file object's identity.
+        self.storage
+            .record_object_token(conversation, checkpoint, &path, &token_of(&absolute))
+            .await
+            .unwrap();
     }
 
     async fn check(
@@ -255,9 +301,21 @@ impl Host {
         file: &str,
     ) -> Result<String, DiagnosticsError> {
         let reader = DirReader(self.workspace.clone());
+        self.check_with(&reader, service, sandbox, conversation, file)
+            .await
+    }
+
+    async fn check_with(
+        &self,
+        reader: &dyn DocumentReader,
+        service: &LspDiagnostics,
+        sandbox: &dyn SandboxManager,
+        conversation: &str,
+        file: &str,
+    ) -> Result<String, DiagnosticsError> {
         let deps = CheckDeps {
             storage: &self.storage,
-            reader: &reader,
+            reader,
             sandbox,
             writable_roots: &[],
             cancel: &self.cancel,
@@ -335,6 +393,11 @@ async fn every_refusal_is_one_identical_error_and_launches_nothing() {
     // Changed bytes: a finalized edit followed by an external replacement.
     host.edit("conv", cp, "changed.rs", b"BAD").await;
     std::fs::write(host.workspace.join("changed.rs"), b"BAD, but different").unwrap();
+    // An external edit, then a no-op agent write of the externally produced content: the
+    // checkpoint-wide original differs from the post-image, but THIS operation changed nothing.
+    host.edit("conv", cp, "extnoop.rs", b"BAD").await;
+    std::fs::write(host.workspace.join("extnoop.rs"), b"BAD external").unwrap();
+    host.edit("conv", cp, "extnoop.rs", b"BAD external").await;
     // Another conversation's change.
     host.edit("conv", cp, "foreign.rs", b"BAD").await;
     // Deleted.
@@ -374,6 +437,7 @@ async fn every_refusal_is_one_identical_error_and_launches_nothing() {
         "read.rs",
         "pending.rs",
         "noop.rs",
+        "extnoop.rs",
         "changed.rs",
         "deleted.rs",
         "rewound.rs",
@@ -428,8 +492,165 @@ async fn a_replacement_during_the_check_cannot_yield_a_result() {
     let outcome = host.check(&service, &Unconfined, "conv", "a.rs").await;
     assert_eq!(
         outcome,
-        Err(DiagnosticsError::Ineligible),
+        Err(DiagnosticsError::Invalidated),
         "the stale reply is discarded"
+    );
+    let message = DiagnosticsError::Invalidated.message();
+    assert!(message.contains("already been sent"), "{message}");
+    assert!(
+        !message.contains("nothing was submitted") && !message.contains("No language server"),
+        "a post-submission discard must not claim nothing was submitted: {message}"
+    );
+}
+
+#[tokio::test]
+async fn a_same_content_atomic_replacement_is_a_different_file_object() {
+    let Some(bash) = require_bash("a_same_content_atomic_replacement") else {
+        return;
+    };
+    let host = Host::new(bash);
+    let marker = host.marker();
+    let target = host.workspace.join("a.rs");
+    let service = host.mode(
+        "replace",
+        &[
+            ("SWAP_PATH", target.display().to_string()),
+            ("SWAP_TEXT", "let x = BAD; // v2".into()),
+            ("LAUNCH_MARKER", marker.display().to_string()),
+        ],
+    );
+    let cp = host.open("conv").await;
+    host.edit("conv", cp, "a.rs", b"let x = BAD;").await;
+
+    // Before the check: identical bytes, new inode. The settled revision is not this object.
+    let replacement = host.workspace.join("a.rs.new");
+    std::fs::write(&replacement, b"let x = BAD;").unwrap();
+    std::fs::rename(&replacement, &target).unwrap();
+    let before = host.check(&service, &Unconfined, "conv", "a.rs").await;
+    assert_eq!(before, Err(DiagnosticsError::Ineligible));
+    assert!(!marker.exists(), "refused before any launch");
+
+    // During the check: the server swaps in an identical-bytes file after the document was sent.
+    host.edit("conv", cp, "a.rs", b"let x = BAD; // v2").await;
+    let during = host.check(&service, &Unconfined, "conv", "a.rs").await;
+    assert_eq!(during, Err(DiagnosticsError::Invalidated));
+}
+
+/// A reader that serves the first read and then never answers.
+struct HangsAfterFirstRead {
+    inner: DirReader,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl DocumentReader for HangsAfterFirstRead {
+    async fn read(
+        &self,
+        relative: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Vec<u8>>, ToolError> {
+        if self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+            std::future::pending::<()>().await;
+        }
+        self.inner.read(relative, cancel).await
+    }
+
+    async fn object_token(&self, relative: &Path) -> Result<String, ToolError> {
+        self.inner.object_token(relative).await
+    }
+}
+
+#[tokio::test]
+async fn the_deadline_covers_admission_and_revalidation_and_no_result_follows_expiry() {
+    let Some(bash) = require_bash("the_deadline_covers_admission") else {
+        return;
+    };
+    let host = Host::new(bash);
+    let service = host
+        .mode("normal", &[])
+        .with_deadline(Duration::from_secs(3));
+    let cp = host.open("conv").await;
+    host.edit("conv", cp, "a.rs", b"let x = 1;").await;
+    let reader = HangsAfterFirstRead {
+        inner: DirReader(host.workspace.clone()),
+        reads: std::sync::atomic::AtomicUsize::new(0),
+    };
+    // The server answers, then the final revalidation read never returns: Timeout, not a result.
+    let outcome = host
+        .check_with(&reader, &service, &Unconfined, "conv", "a.rs")
+        .await;
+    assert_eq!(outcome, Err(DiagnosticsError::Timeout));
+    // A first read that hangs ends the call in admission, before any launch.
+    let marker = host.marker();
+    let service = host
+        .mode("normal", &[("LAUNCH_MARKER", marker.display().to_string())])
+        .with_deadline(Duration::from_millis(300));
+    let stuck = HangsAfterFirstRead {
+        inner: DirReader(host.workspace.clone()),
+        reads: std::sync::atomic::AtomicUsize::new(1),
+    };
+    let outcome = host
+        .check_with(&stuck, &service, &Unconfined, "conv", "a.rs")
+        .await;
+    assert_eq!(outcome, Err(DiagnosticsError::Timeout));
+    assert!(!marker.exists());
+}
+
+#[tokio::test]
+async fn a_credential_in_any_server_field_never_reaches_the_model() {
+    let Some(bash) = require_bash("a_credential_in_any_server_field") else {
+        return;
+    };
+    let host = Host::new(bash);
+    let service = host.mode("secret", &[]);
+    let cp = host.open("conv").await;
+    host.edit("conv", cp, "a.rs", b"let x = 1;").await;
+    let text = host
+        .check(&service, &Unconfined, "conv", "a.rs")
+        .await
+        .unwrap();
+    for secret in [
+        "sk-abcdefghijklmnopqrstuvwxyz0123",
+        "AKIAABCDEFGHIJKLMNOP",
+        "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+    ] {
+        assert!(!text.contains(secret), "{text}");
+    }
+    assert!(text.contains("[redacted:"), "{text}");
+}
+
+#[tokio::test]
+async fn no_inherited_descriptor_survives_into_the_server() {
+    let Some(bash) = require_bash("no_inherited_descriptor") else {
+        return;
+    };
+    let host = Host::new(bash.clone());
+    let canary = host.workspace.parent().unwrap().join("canary.txt");
+    std::fs::write(&canary, "CANARY\n").unwrap();
+    let path = std::ffi::CString::new(canary.to_str().unwrap()).unwrap();
+    // A descriptor opened WITHOUT close-on-exec, as a launcher could leave it.
+    // SAFETY: plain open(2) of a file this test just wrote; closed below.
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY) };
+    assert!(fd >= 3);
+
+    // Control: an ordinary spawn does inherit it, so the check below is meaningful.
+    let control = std::process::Command::new(&bash)
+        .arg("-c")
+        .arg(format!("read -r -u {fd} X && echo readable"))
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&control.stdout).contains("readable"));
+
+    let service = host.mode("fd", &[("CANARY_FD", fd.to_string())]);
+    let cp = host.open("conv").await;
+    host.edit("conv", cp, "a.rs", b"let x = 1;").await;
+    let outcome = host.check(&service, &Unconfined, "conv", "a.rs").await;
+    // SAFETY: closing the descriptor opened above.
+    unsafe { libc::close(fd) };
+    let text = outcome.unwrap();
+    assert!(
+        text.contains("FD=closed"),
+        "the canary descriptor leaked: {text}"
     );
 }
 
@@ -481,10 +702,11 @@ async fn a_sandbox_that_cannot_confine_runs_nothing() {
         "the no-op sandbox never executes the server"
     );
 
-    if !require_landlock("a_sandbox_that_cannot_confine", MIN_ABI) {
+    // On a kernel below ABI 6 the profile is refused outright (same observable outcome);
+    // on ABI 6+ the pre-exec check itself reports the restriction as not enforced.
+    let Ok(abi) = LandlockSandbox::probe() else {
         return;
-    }
-    let abi = LandlockSandbox::probe().unwrap();
+    };
     let not_enforced = LandlockSandbox::new(abi, Vec::new(), &[])
         .unwrap()
         .with_injected_not_enforced(true);
@@ -592,7 +814,7 @@ async fn the_server_starts_with_an_empty_private_directory_and_no_inherited_envi
         return;
     };
     let host = Host::new(bash);
-    let service = host.mode("env", &[("ONLY", "this".into())]);
+    let service = host.mode("env", &[]);
     let cp = host.open("conv").await;
     host.edit("conv", cp, "a.rs", b"let x = 1;").await;
     let text = host
@@ -602,10 +824,6 @@ async fn the_server_starts_with_an_empty_private_directory_and_no_inherited_envi
     assert!(
         text.contains("HOME=unset"),
         "no inherited environment: {text}"
-    );
-    assert!(
-        text.contains("ONLY=this"),
-        "the registration's own variable: {text}"
     );
     assert!(
         text.contains("ENTRIES=0"),
@@ -649,13 +867,16 @@ fn the_requested_path_is_the_only_parameter() {
 fn registrations_and_errors_never_print_the_command_or_environment() {
     let registration = registry::Registration {
         language_id: "rust".into(),
-        command: PathBuf::from("/opt/secret-server"),
+        command: registry::TrustedObject {
+            path: PathBuf::from("/opt/secret-server"),
+            dev: 1,
+            ino: 2,
+        },
         args: vec!["--token=ARG-SENTINEL".into()],
-        env: vec![("KEY".into(), "ENV-SENTINEL".into())],
         read_paths: Vec::new(),
     };
     let debug = format!("{registration:?}");
-    for leaked in ["secret-server", "ARG-SENTINEL", "ENV-SENTINEL"] {
+    for leaked in ["secret-server", "ARG-SENTINEL"] {
         assert!(!debug.contains(leaked), "{debug}");
     }
     for error in [
@@ -670,6 +891,107 @@ fn registrations_and_errors_never_print_the_command_or_environment() {
 
 // ── Native confinement: real Landlock and seccomp, a probe and its descendants ──
 
+/// The strict profile needs Landlock ABI 6 (signal scoping). Hosts below it skip loudly; the
+/// refusal itself is witnessed without a kernel in `a_kernel_below_abi_6_gets_no_document_child`.
+fn scope_abi_available(test: &str) -> bool {
+    match LandlockSandbox::probe() {
+        Ok(abi) if abi >= SCOPE_ABI => {
+            eprintln!("{test}: Landlock ABI {abi} detected");
+            true
+        }
+        other => {
+            eprintln!("SKIPPED {test}: needs Landlock ABI {SCOPE_ABI}, found {other:?}");
+            false
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_kernel_below_abi_6_gets_no_document_child() {
+    for abi in [MIN_ABI, 5] {
+        let sandbox = LandlockSandbox::new(abi, Vec::new(), &[]).unwrap();
+        let mut command = tokio::process::Command::new("/bin/true");
+        let refused = sandbox
+            .apply_document_only(
+                &mut command,
+                &DocumentOnlyProfile {
+                    read_paths: Vec::new(),
+                },
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(SandboxError::Unsupported { .. })),
+            "ABI {abi}: {refused:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_grant_overlapping_a_denied_or_writable_path_is_refused_not_widened() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let denied = base.join("runtime").join("secret");
+    let writable = base.join("scratch");
+    let elsewhere = base.join("toolchain");
+    for path in [&denied, &writable, &elsewhere] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    // A kernel is not needed: the overlap check runs before any ruleset is built.
+    let sandbox =
+        LandlockSandbox::new(SCOPE_ABI, vec![denied.clone()], &[writable.clone()]).unwrap();
+    for (name, path) in [
+        (
+            "an ancestor of a denied path",
+            denied.parent().unwrap().to_path_buf(),
+        ),
+        ("the denied path", denied.clone()),
+        ("beneath the denied path", denied.join("inner")),
+        ("beneath a writable root", writable.join("planted")),
+        ("a writable root", writable.clone()),
+    ] {
+        let mut command = tokio::process::Command::new("/bin/true");
+        let profile = DocumentOnlyProfile {
+            read_paths: vec![DocumentGrant {
+                path,
+                dev: 0,
+                ino: 0,
+            }],
+        };
+        let refused = sandbox.apply_document_only(&mut command, &profile).await;
+        assert!(
+            matches!(refused, Err(SandboxError::Unsupported { .. })),
+            "{name}: {refused:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_grant_must_be_the_object_that_was_validated() {
+    if !scope_abi_available("a_grant_must_be_the_object") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let file = base.join("lib.so");
+    std::fs::write(&file, "x").unwrap();
+    let sandbox = LandlockSandbox::new(LandlockSandbox::probe().unwrap(), Vec::new(), &[]).unwrap();
+    let good = grant(&file);
+    let mut swapped = good.clone();
+    swapped.ino += 1;
+    for (profile, ok) in [(good, true), (swapped, false)] {
+        let mut command = tokio::process::Command::new("/bin/true");
+        let outcome = sandbox
+            .apply_document_only(
+                &mut command,
+                &DocumentOnlyProfile {
+                    read_paths: vec![profile],
+                },
+            )
+            .await;
+        assert_eq!(outcome.is_ok(), ok, "{outcome:?}");
+    }
+}
+
 /// The probe and the control print one `name=outcome` line per attempt.
 const PROBE: &str = r##"
 try() { if "$@"; then echo "$name=allowed"; else echo "$name=denied"; fi; }
@@ -681,6 +1003,8 @@ name=workspace_write; try "$BASH" -c 'echo x > "$WORKSPACE/created"'
 name=private_write; try "$BASH" -c 'echo x > ./created'
 name=tcp; try "$BASH" -c 'exec 3<>/dev/tcp/127.0.0.1/$TCP_PORT'
 name=udp; try "$BASH" -c 'exec 3<>/dev/udp/127.0.0.1/$UDP_PORT; echo hi >&3'
+C=$(type -P chmod); if [ -n "$C" ]; then name=chmod; try "$C" 000 "$WSFILE"; fi
+S=$(type -P setsid); if [ -n "$S" ]; then name=setsid; try "$S" -w true; fi
 "##;
 
 struct Arena {
@@ -690,6 +1014,7 @@ struct Arena {
     neighbour: PathBuf,
     workspace: PathBuf,
     private: PathBuf,
+    meta_file: PathBuf,
     script: PathBuf,
     tcp: std::net::TcpListener,
     udp: std::net::UdpSocket,
@@ -713,6 +1038,9 @@ impl Arena {
         );
         std::fs::write(granted.join("doc.txt"), "document").unwrap();
         std::fs::write(neighbour.join("canary.txt"), "CANARY").unwrap();
+        let meta_file = workspace.join("meta.txt");
+        std::fs::write(&meta_file, "meta").unwrap();
+        std::fs::set_permissions(&meta_file, std::fs::Permissions::from_mode(0o644)).unwrap();
         let script = base.join("probe.sh");
         std::fs::write(&script, format!("#!{}\n{PROBE}", bash.display())).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -727,6 +1055,7 @@ impl Arena {
             neighbour,
             workspace,
             private,
+            meta_file,
             script,
             tcp,
             udp,
@@ -741,6 +1070,7 @@ impl Arena {
             .env("CANARY", &self.canary)
             .env("NEIGHBOUR", &self.neighbour)
             .env("WORKSPACE", &self.workspace)
+            .env("WSFILE", &self.meta_file)
             .env(
                 "TCP_PORT",
                 self.tcp.local_addr().unwrap().port().to_string(),
@@ -757,14 +1087,15 @@ impl Arena {
     }
 
     fn profile(&self, bash: &Path) -> DocumentOnlyProfile {
-        let mut read_paths = system_read_paths();
-        read_paths.extend([
+        let mut paths = system_read_paths();
+        paths.extend([
             self.script.clone(),
             bash.to_path_buf(),
             self.granted.clone(),
-            self.private.clone(),
         ]);
-        DocumentOnlyProfile { read_paths }
+        DocumentOnlyProfile {
+            read_paths: paths.iter().map(|path| grant(path)).collect(),
+        }
     }
 }
 
@@ -781,7 +1112,7 @@ async fn a_confined_child_and_its_descendants_reach_only_the_granted_document_pa
     let Some(bash) = require_bash("a_confined_child") else {
         return;
     };
-    if !require_landlock("a_confined_child", MIN_ABI) {
+    if !scope_abi_available("a_confined_child") {
         return;
     }
     let arena = Arena::new(&bash);
@@ -797,12 +1128,18 @@ async fn a_confined_child_and_its_descendants_reach_only_the_granted_document_pa
         "private_write",
         "tcp",
         "udp",
+        "chmod",
     ] {
         assert_eq!(
             control.get(name).map(String::as_str),
             Some("allowed"),
             "control {name}"
         );
+    }
+    let setsid_present = control.contains_key("setsid");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&arena.meta_file, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
     std::fs::remove_file(arena.workspace.join("created")).unwrap();
     std::fs::remove_file(arena.private.join("created")).unwrap();
@@ -837,11 +1174,31 @@ async fn a_confined_child_and_its_descendants_reach_only_the_granted_document_pa
         "private_write",
         "tcp",
         "udp",
+        "chmod",
     ] {
         assert_eq!(
             confined.get(name).map(String::as_str),
             Some("denied"),
             "{name}: {confined:?}"
+        );
+    }
+    if setsid_present {
+        assert_eq!(
+            confined.get("setsid").map(String::as_str),
+            Some("denied"),
+            "a descendant cannot leave the process group the host kills: {confined:?}"
+        );
+    }
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&arena.meta_file)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o777,
+            0o644,
+            "metadata of an operator-owned file is unchanged"
         );
     }
     assert!(!arena.workspace.join("created").exists());
@@ -861,7 +1218,7 @@ async fn the_whole_exchange_runs_under_real_confinement_and_still_finds_the_defe
     let Some(bash) = require_bash("the_whole_exchange_runs_under_real") else {
         return;
     };
-    if !require_landlock("the_whole_exchange_runs_under_real", MIN_ABI) {
+    if !scope_abi_available("the_whole_exchange_runs_under_real") {
         return;
     }
     let host = Host::new(bash);

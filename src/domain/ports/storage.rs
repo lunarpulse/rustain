@@ -40,6 +40,8 @@ pub enum FileRevisionProof {
         checkpoint: CheckpointId,
         /// Lowercase hex SHA-256 of the post-image the mutation recorded.
         post_sha256: String,
+        /// The identity token of the file object that mutation produced.
+        object_token: String,
     },
     /// No proof; the reason is deliberately not distinguished.
     NoProof,
@@ -311,6 +313,20 @@ pub trait StoragePort: Send + Sync {
         Err(StorageError::NotSupported(
             "finalize_authorized_snapshot".into(),
         ))
+    }
+
+    /// Record the worker-derived identity token of the object a settled mutation produced
+    /// (Story 23.12). Call only after [`Self::finalize_authorized_snapshot`] for the same
+    /// operation; the token is cleared whenever a new mutation of the path is staged, and a
+    /// settlement without a token yields no diagnostics proof.
+    async fn record_object_token(
+        &self,
+        _conversation_id: &str,
+        _checkpoint: CheckpointId,
+        _path: &AuthorizedSnapshotPath,
+        _token: &str,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::NotSupported("record_object_token".into()))
     }
 
     /// What the checkpoint store proves about `path` in `conversation_id` (Story 23.12): the

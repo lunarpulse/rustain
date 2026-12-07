@@ -42,6 +42,18 @@ fn prefix(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
+/// A server field as it may reach the model: controls neutralised, and the whole field
+/// replaced when it matches a high-confidence credential pattern (the same detector that
+/// gates credential capture elsewhere). A diagnostic can quote the submitted source, so every
+/// server-supplied string — message, source, code — passes here, as does the echoed path.
+pub(super) fn safe(text: &str) -> String {
+    let cleaned = clean(text);
+    match crate::domain::services::secret_scan::scan_for_secrets(&cleaned) {
+        Some(pattern) => format!("[redacted: {pattern} pattern]"),
+        None => cleaned,
+    }
+}
+
 fn severity_name(severity: Option<u8>) -> &'static str {
     match severity {
         Some(1) => "error",
@@ -55,13 +67,13 @@ fn severity_name(severity: Option<u8>) -> &'static str {
 fn finding_line(finding: &Finding) -> String {
     let mut origin = String::new();
     if let Some(source) = &finding.source {
-        origin.push_str(&clean(source));
+        origin.push_str(&safe(source));
     }
     if let Some(code) = &finding.code {
         if !origin.is_empty() {
             origin.push(' ');
         }
-        origin.push_str(&clean(code));
+        origin.push_str(&safe(code));
     }
     let origin = if origin.is_empty() {
         String::new()
@@ -74,13 +86,13 @@ fn finding_line(finding: &Finding) -> String {
         u64::from(finding.character) + 1,
         severity_name(finding.severity),
         origin,
-        clean(&finding.message)
+        safe(&finding.message)
     )
 }
 
 /// The result text for a completed check of `path`.
 pub(super) fn render(path: &str, mut findings: Vec<Finding>) -> String {
-    let path: String = clean(path).chars().take(MAX_PATH_CHARS).collect();
+    let path: String = safe(path).chars().take(MAX_PATH_CHARS).collect();
     if findings.is_empty() {
         return format!(
             "Diagnostics for {path}: the language server completed the check and reported no \
@@ -214,6 +226,25 @@ mod tests {
         assert!(text.len() <= MAX_RESULT_BYTES, "{}", text.len());
         assert!(text.contains("1 of 1 diagnostics shown"));
         assert!(text.contains("rest of a long message"));
+    }
+
+    #[test]
+    fn a_credential_in_any_server_field_or_the_path_never_reaches_the_result() {
+        let key = "sk-abcdefghijklmnopqrstuvwxyz0123";
+        let aws = "AKIAABCDEFGHIJKLMNOP";
+        let mut leaking = finding(0, &format!("the literal {key} is exposed"));
+        leaking.source = Some(format!("lint-{aws}"));
+        leaking.code = Some("ghp_abcdefghijklmnopqrstuvwxyz0123456789".into());
+        let text = render(&format!("dir/{key}.rs"), vec![leaking]);
+        for secret in [key, aws, "ghp_abcdefghijklmnopqrstuvwxyz0123456789"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+        assert!(
+            text.contains("[redacted: OpenAI API key pattern]"),
+            "{text}"
+        );
+        let clean_text = render("a.rs", vec![finding(0, "an ordinary message")]);
+        assert!(clean_text.contains("an ordinary message"));
     }
 
     #[test]

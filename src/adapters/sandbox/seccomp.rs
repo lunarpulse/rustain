@@ -3,11 +3,13 @@
 //!
 //! Landlock (ABI < 9) cannot stop a process from opening UDP, raw or Unix
 //! sockets, and only handles TCP from ABI 4. A language server needs none of
-//! them, so the filter denies creating, connecting and accepting sockets (a
-//! `socketpair` stays: both ends are already inside the process tree), plus the
-//! interfaces that reach a socket or another process without a socket
-//! (`io_uring`, `ptrace`, cross-process memory access, `pidfd_getfd`) and the
-//! ones that would rebuild the namespace (`unshare`, `setns`, `mount`...).
+//! them, so the filter denies creating, connecting and accepting sockets (and
+//! `socketpair`: this profile is stdio-only), the interfaces that reach another
+//! process or IPC object without a socket (`io_uring`, `ptrace`, cross-process
+//! memory access, `pidfd_getfd`, System V and POSIX IPC), the ones that would
+//! rebuild the namespace (`unshare`, `setns`, `mount`...), the metadata-mutating
+//! calls Landlock does not mediate (mode, owner, timestamps, xattrs) and the calls
+//! a descendant would need to leave the host's process group (`setsid`, `setpgid`).
 //!
 //! The program is built in the parent; the child only issues `prctl`, which
 //! allocates nothing and is safe between `fork` and `exec`. Unknown
@@ -38,9 +40,21 @@ const AUDIT_ARCH: u32 = 0xC000_00B7;
 #[cfg(target_arch = "x86_64")]
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
+/// `fchmodat2` has no `libc` constant; the number is the same on every architecture.
+const SYS_FCHMODAT2: c_long = 452;
+
 /// Denied with `EPERM`.
+///
+/// - Sockets of every kind, `io_uring`, `ptrace`, cross-process memory, `pidfd_getfd`.
+/// - Namespace and mount changes, key management, `chroot`.
+/// - Metadata mutation, which Landlock does not mediate: permission, owner, timestamp and
+///   extended-attribute changes (including the `*at` and descriptor variants).
+/// - System V and POSIX IPC and `socketpair`: the profile is stdio-only, so every channel
+///   that could reach a process outside the child's tree is closed instead of argued private.
+/// - `setsid` and `setpgid`: no descendant can leave the process group the host kills.
 const DENIED: &[c_long] = &[
     libc::SYS_socket,
+    libc::SYS_socketpair,
     libc::SYS_connect,
     libc::SYS_bind,
     libc::SYS_listen,
@@ -64,6 +78,50 @@ const DENIED: &[c_long] = &[
     libc::SYS_mount,
     libc::SYS_umount2,
     libc::SYS_pivot_root,
+    libc::SYS_chroot,
+    libc::SYS_fchmod,
+    libc::SYS_fchmodat,
+    SYS_FCHMODAT2,
+    libc::SYS_fchown,
+    libc::SYS_fchownat,
+    libc::SYS_utimensat,
+    libc::SYS_setxattr,
+    libc::SYS_lsetxattr,
+    libc::SYS_fsetxattr,
+    libc::SYS_removexattr,
+    libc::SYS_lremovexattr,
+    libc::SYS_fremovexattr,
+    libc::SYS_shmget,
+    libc::SYS_shmat,
+    libc::SYS_shmctl,
+    libc::SYS_shmdt,
+    libc::SYS_semget,
+    libc::SYS_semop,
+    libc::SYS_semctl,
+    libc::SYS_semtimedop,
+    libc::SYS_msgget,
+    libc::SYS_msgsnd,
+    libc::SYS_msgrcv,
+    libc::SYS_msgctl,
+    libc::SYS_mq_open,
+    libc::SYS_mq_unlink,
+    libc::SYS_mq_timedsend,
+    libc::SYS_mq_timedreceive,
+    libc::SYS_mq_notify,
+    libc::SYS_mq_getsetattr,
+    libc::SYS_setsid,
+    libc::SYS_setpgid,
+];
+
+/// The legacy path-based metadata calls only x86_64 has (aarch64 has the `*at` forms alone).
+#[cfg(target_arch = "x86_64")]
+const DENIED_X86_64: &[c_long] = &[
+    libc::SYS_chmod,
+    libc::SYS_chown,
+    libc::SYS_lchown,
+    libc::SYS_utime,
+    libc::SYS_utimes,
+    libc::SYS_futimesat,
 ];
 
 /// One classic-BPF instruction (`struct sock_filter`).
@@ -101,7 +159,11 @@ impl DenyFilter {
             tests.push((BPF_JGE_K, X32_SYSCALL_BIT));
             #[cfg(not(target_arch = "x86_64"))]
             let _ = BPF_JGE_K;
-            for nr in DENIED {
+            #[cfg(target_arch = "x86_64")]
+            let denied = DENIED.iter().chain(DENIED_X86_64);
+            #[cfg(not(target_arch = "x86_64"))]
+            let denied = DENIED.iter();
+            for nr in denied {
                 let nr = u32::try_from(*nr).map_err(|_| unsupported("syscall number"))?;
                 tests.push((BPF_JEQ_K, nr));
             }
@@ -212,6 +274,30 @@ mod tests {
                     "test {index}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_filter_names_metadata_ipc_and_session_escape_calls() {
+        let filter = DenyFilter::build().unwrap();
+        let named = |nr: c_long| filter.instructions().iter().any(|i| i.k == nr as u32);
+        for nr in [
+            libc::SYS_fchmod,
+            libc::SYS_fchmodat,
+            SYS_FCHMODAT2,
+            libc::SYS_fchownat,
+            libc::SYS_utimensat,
+            libc::SYS_setxattr,
+            libc::SYS_fremovexattr,
+            libc::SYS_shmget,
+            libc::SYS_msgget,
+            libc::SYS_semget,
+            libc::SYS_mq_open,
+            libc::SYS_socketpair,
+            libc::SYS_setsid,
+            libc::SYS_setpgid,
+        ] {
+            assert!(named(nr), "syscall {nr} is denied");
         }
     }
 

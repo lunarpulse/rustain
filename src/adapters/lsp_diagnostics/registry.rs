@@ -5,14 +5,23 @@
 //! call before any entry is read: a regular file the user owns, not writable by
 //! group or others, outside every path the tools can write or read as workspace
 //! state. The registered executable and every read grant are held to the same
-//! rules. A collision between two entries rejects the whole file, so a later
-//! entry can never shadow an earlier one. There is no PATH search, no default
-//! server and no discovery: an absent entry means no server.
+//! rules, and they are validated as *objects*: the canonical path is walked
+//! directory by directory with descriptors, every ancestor must be owned by the
+//! user or root and not writable by others (a root-owned sticky directory such as
+//! `/tmp` qualifies, since only an entry's owner can replace it), and the object's
+//! device and inode are recorded so the sandbox can grant exactly that object.
+//! A collision between two entries rejects the whole file, so a later entry can
+//! never shadow an earlier one. There is no PATH search, no default server and no
+//! discovery: an absent entry means no server. The server's environment is empty
+//! (no key in the file can add to it) so a credential-looking value can never be
+//! forwarded; the fixed `args` are the only configuration.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -22,7 +31,6 @@ pub const REGISTRY_FILE: &str = "lsp-servers.toml";
 const MAX_REGISTRY_BYTES: u64 = 64 * 1024;
 const MAX_SERVERS: usize = 16;
 const MAX_ARGS: usize = 32;
-const MAX_ENV: usize = 32;
 const MAX_READ_PATHS: usize = 64;
 const MAX_FIELD_BYTES: usize = 4096;
 
@@ -42,23 +50,28 @@ struct ServerEntry {
     #[serde(default)]
     args: Vec<String>,
     #[serde(default)]
-    env: BTreeMap<String, String>,
-    #[serde(default)]
     read_paths: Vec<PathBuf>,
 }
 
-/// One validated registration. Paths are canonical.
+/// A validated object: its canonical path and the identity found there.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct TrustedObject {
+    pub path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// One validated registration.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Registration {
     pub language_id: String,
-    pub command: PathBuf,
+    pub command: TrustedObject,
     pub args: Vec<String>,
-    pub env: Vec<(String, String)>,
-    pub read_paths: Vec<PathBuf>,
+    pub read_paths: Vec<TrustedObject>,
 }
 
-/// The program, arguments and environment are operator configuration; keep them
-/// out of any `Debug` output.
+/// The program and arguments are operator configuration; keep them out of any
+/// `Debug` output.
 impl std::fmt::Debug for Registration {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Registration")
@@ -113,6 +126,13 @@ fn owner_ok(meta: &std::fs::Metadata, allow_root: bool) -> bool {
     (meta.uid() == uid || (allow_root && meta.uid() == 0)) && meta.mode() & 0o022 == 0
 }
 
+/// A directory nobody else can swap an entry in: owned by the user or root and not
+/// writable by others, or a root-owned sticky directory (`/tmp`), where only an entry's
+/// owner may rename or remove it.
+fn trusted_directory(meta: &std::fs::Metadata) -> bool {
+    owner_ok(meta, true) || (meta.uid() == 0 && meta.mode() & 0o1000 != 0)
+}
+
 fn valid_token(text: &str, extra: &[char]) -> bool {
     !text.is_empty()
         && text.len() <= 64
@@ -123,6 +143,70 @@ fn valid_token(text: &str, extra: &[char]) -> bool {
 
 fn valid_text(text: &str) -> bool {
     text.len() <= MAX_FIELD_BYTES && !text.contains('\0')
+}
+
+fn open_at(parent: i32, name: &std::ffi::CStr, flags: i32) -> std::io::Result<OwnedFd> {
+    // SAFETY: `name` is NUL-terminated and `parent` is a descriptor this function's
+    // caller owns for the duration of the call.
+    let fd = unsafe { libc::openat(parent, name.as_ptr(), flags | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just returned by `openat` and nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Walk the canonical path from `/` with descriptors, refusing a symlink anywhere and
+/// any ancestor another user could replace an entry in. Returns the object's identity
+/// and metadata, taken from the descriptor that was opened, not from a second lookup.
+fn open_trusted_object(
+    canonical: &Path,
+) -> Result<(TrustedObject, std::fs::Metadata), RegistryError> {
+    let untrusted = |_| RegistryError::Untrusted;
+    let mut current = open_at(
+        libc::AT_FDCWD,
+        c"/",
+        libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+    )
+    .map_err(untrusted)?;
+    let mut components = canonical.components().peekable();
+    let mut last_meta = None;
+    while let Some(component) = components.next() {
+        let name = match component {
+            Component::RootDir => continue,
+            Component::Normal(name) => name,
+            _ => return Err(RegistryError::Untrusted),
+        };
+        let c_name =
+            std::ffi::CString::new(name.as_bytes()).map_err(|_| RegistryError::Untrusted)?;
+        let next = open_at(
+            current.as_raw_fd(),
+            &c_name,
+            libc::O_PATH | libc::O_NOFOLLOW,
+        )
+        .map_err(untrusted)?;
+        let meta = std::fs::File::from(next.try_clone().map_err(untrusted)?)
+            .metadata()
+            .map_err(untrusted)?;
+        if components.peek().is_some() {
+            if !meta.is_dir() || !trusted_directory(&meta) {
+                return Err(RegistryError::Untrusted);
+            }
+            current = next;
+        } else {
+            last_meta = Some(meta);
+        }
+    }
+    let meta = last_meta.ok_or(RegistryError::Untrusted)?;
+    if meta.file_type().is_symlink() {
+        return Err(RegistryError::Untrusted);
+    }
+    let object = TrustedObject {
+        path: canonical.to_path_buf(),
+        dev: meta.dev(),
+        ino: meta.ino(),
+    };
+    Ok((object, meta))
 }
 
 impl Registry {
@@ -181,9 +265,11 @@ fn read_trusted_file(path: &Path, guard: &TrustGuard) -> Result<String, Registry
     if !owner_ok(&parent_meta, true) {
         return Err(RegistryError::Untrusted);
     }
+    // Non-blocking, so a FIFO planted at the path cannot stall the call before the
+    // regular-file check below.
     let mut file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(&canonical)
         .map_err(|_| RegistryError::Untrusted)?;
     let meta = file.metadata().map_err(|_| RegistryError::Untrusted)?;
@@ -201,59 +287,43 @@ fn read_trusted_file(path: &Path, guard: &TrustGuard) -> Result<String, Registry
     Ok(text)
 }
 
+fn validate_object(
+    path: &Path,
+    guard: &TrustGuard,
+    want_executable: bool,
+) -> Result<TrustedObject, RegistryError> {
+    if !path.is_absolute() {
+        return Err(RegistryError::Invalid);
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|_| RegistryError::Invalid)?;
+    let (object, meta) = open_trusted_object(&canonical)?;
+    if want_executable && (!meta.is_file() || meta.mode() & 0o111 == 0) {
+        return Err(RegistryError::Invalid);
+    }
+    if !owner_ok(&meta, true) || !guard.admits(&canonical) {
+        return Err(RegistryError::Untrusted);
+    }
+    Ok(object)
+}
+
 fn validate_entry(entry: &ServerEntry, guard: &TrustGuard) -> Result<Registration, RegistryError> {
     if !valid_token(&entry.language_id, &['_', '+', '-', '.'])
         || entry.extensions.is_empty()
         || entry.args.len() > MAX_ARGS
         || entry.args.iter().any(|arg| !valid_text(arg))
-        || entry.env.len() > MAX_ENV
         || entry.read_paths.len() > MAX_READ_PATHS
     {
         return Err(RegistryError::Invalid);
     }
-    let mut env = Vec::with_capacity(entry.env.len());
-    for (key, value) in &entry.env {
-        let mut chars = key.chars();
-        let head_ok = chars
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
-        if !head_ok
-            || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-            || key.len() > 64
-            || !valid_text(value)
-        {
-            return Err(RegistryError::Invalid);
-        }
-        env.push((key.clone(), value.clone()));
-    }
-    if !entry.command.is_absolute() {
-        return Err(RegistryError::Invalid);
-    }
-    let command = std::fs::canonicalize(&entry.command).map_err(|_| RegistryError::Invalid)?;
-    let meta = std::fs::metadata(&command).map_err(|_| RegistryError::Invalid)?;
-    if !meta.is_file() || meta.mode() & 0o111 == 0 {
-        return Err(RegistryError::Invalid);
-    }
-    if !owner_ok(&meta, true) || !guard.admits(&command) {
-        return Err(RegistryError::Untrusted);
-    }
+    let command = validate_object(&entry.command, guard, true)?;
     let mut read_paths = Vec::with_capacity(entry.read_paths.len());
     for path in &entry.read_paths {
-        if !path.is_absolute() {
-            return Err(RegistryError::Invalid);
-        }
-        let canonical = std::fs::canonicalize(path).map_err(|_| RegistryError::Invalid)?;
-        let meta = std::fs::metadata(&canonical).map_err(|_| RegistryError::Invalid)?;
-        if !owner_ok(&meta, true) || !guard.admits(&canonical) {
-            return Err(RegistryError::Untrusted);
-        }
-        read_paths.push(canonical);
+        read_paths.push(validate_object(path, guard, false)?);
     }
     Ok(Registration {
         language_id: entry.language_id.clone(),
         command,
         args: entry.args.clone(),
-        env,
         read_paths,
     })
 }
@@ -426,5 +496,48 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn an_environment_key_is_not_part_of_a_registration() {
+        let f = fixture();
+        let path = write(
+            &f.config,
+            REGISTRY_FILE,
+            &entry(&f.program, "env = { API_KEY = \"sk-secret\" }"),
+            0o600,
+        );
+        assert_eq!(
+            Registry::load(&path, &f.guard).unwrap_err(),
+            RegistryError::Invalid,
+            "no value can be forwarded into the server's environment"
+        );
+    }
+
+    #[test]
+    fn a_program_beneath_a_directory_others_can_write_is_untrusted() {
+        let f = fixture();
+        let bin = f.program.parent().unwrap();
+        std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let path = write(&f.config, REGISTRY_FILE, &entry(&f.program, ""), 0o600);
+        assert_eq!(
+            Registry::load(&path, &f.guard).unwrap_err(),
+            RegistryError::Untrusted,
+            "an intermediate directory another user can modify can redirect the path"
+        );
+    }
+
+    #[test]
+    fn validation_records_the_identity_of_the_object_it_opened() {
+        use std::os::unix::fs::MetadataExt as _;
+        let f = fixture();
+        let path = write(&f.config, REGISTRY_FILE, &entry(&f.program, ""), 0o600);
+        let registry = Registry::load(&path, &f.guard).unwrap();
+        let found = registry.for_extension("rs").unwrap();
+        let meta = std::fs::metadata(&f.program).unwrap();
+        assert_eq!(
+            (found.command.dev, found.command.ino),
+            (meta.dev(), meta.ino())
+        );
     }
 }

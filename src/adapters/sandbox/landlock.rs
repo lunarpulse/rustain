@@ -352,37 +352,76 @@ pub(crate) fn split_read_grants(
 #[cfg(feature = "lsp-diagnostics")]
 impl LandlockSandbox {
     /// The one-document ruleset (Story 23.12): a positive allowlist. Everything the
-    /// ruleset handles is denied except read access beneath `profile.read_paths`, each
-    /// opened here without following a symlink. There is no write grant, TCP is denied
-    /// from ABI 4, and signals and abstract Unix sockets are scoped from ABI 6.
+    /// ruleset handles is denied except read access beneath `profile.read_paths`.
+    ///
+    /// - It requires Landlock ABI 6: signals and abstract Unix sockets are scoped to the
+    ///   child's own domain, and TCP is denied. A kernel that cannot scope signals would let
+    ///   the child signal the application, so it gets no document child at all.
+    /// - The session read ceiling is intersected, never replaced: a grant that overlaps a
+    ///   denied path or a writable root is refused, so a registration cannot widen what a
+    ///   tool command could not read, nor expose content a tool can plant.
+    /// - Each grant is opened without following a symlink and must be the very object
+    ///   (device and inode) the caller validated; the rule is built from that descriptor.
     fn build_document_ruleset(
         &self,
         profile: &DocumentOnlyProfile,
     ) -> Result<RulesetCreated, SandboxError> {
+        use std::os::unix::fs::MetadataExt as _;
+        if self.abi < SCOPE_ABI {
+            return Err(SandboxError::Unsupported {
+                adapter: SandboxAdapterKind::Landlock,
+                reason: format!(
+                    "a one-document child needs Landlock ABI {SCOPE_ABI} (signal scoping); this \
+                     kernel has ABI {}",
+                    self.abi
+                ),
+            });
+        }
+        let overlaps =
+            |path: &Path, other: &Path| path.starts_with(other) || other.starts_with(path);
+        for grant in &profile.read_paths {
+            let denied = self
+                .deny_read
+                .iter()
+                .any(|deny| overlaps(&grant.path, deny))
+                || self
+                    .roots
+                    .iter()
+                    .any(|root| overlaps(&grant.path, &root.path));
+            if denied {
+                return Err(SandboxError::Unsupported {
+                    adapter: SandboxAdapterKind::Landlock,
+                    reason: "a one-document read grant overlaps a denied or writable path".into(),
+                });
+            }
+        }
         let err = |e: landlock::RulesetError| SandboxError::RulesetBuildFailed(e.to_string());
-        let mut ruleset = Ruleset::default()
+        let ruleset = Ruleset::default()
             .set_compatibility(CompatLevel::HardRequirement)
             .handle_access(handled_fs())
+            .and_then(|r| r.handle_access(AccessFs::IoctlDev))
+            .and_then(|r| r.handle_access(AccessNet::from_all(ABI::V4)))
+            .and_then(|r| r.scope(Scope::AbstractUnixSocket | Scope::Signal))
             .map_err(err)?;
-        if self.abi >= IOCTL_ABI {
-            ruleset = ruleset.handle_access(AccessFs::IoctlDev).map_err(err)?;
-        }
-        if self.abi >= NETWORK_ABI {
-            ruleset = ruleset
-                .handle_access(AccessNet::from_all(ABI::V4))
-                .map_err(err)?;
-        }
-        if self.abi >= SCOPE_ABI {
-            ruleset = ruleset
-                .scope(Scope::AbstractUnixSocket | Scope::Signal)
-                .map_err(err)?;
-        }
         let mut created = ruleset.create().map_err(err)?;
-        for path in &profile.read_paths {
-            let directory = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
-            let fd = open_nofollow(path, directory).map_err(|e| {
-                SandboxError::RulesetBuildFailed(format!("cannot open {}: {e}", path.display()))
-            })?;
+        for grant in &profile.read_paths {
+            let directory = std::fs::symlink_metadata(&grant.path).is_ok_and(|m| m.is_dir());
+            let open_error = |e: std::io::Error| {
+                SandboxError::RulesetBuildFailed(format!(
+                    "cannot open {}: {e}",
+                    grant.path.display()
+                ))
+            };
+            let fd = open_nofollow(&grant.path, directory).map_err(open_error)?;
+            let meta = std::fs::File::from(fd.try_clone().map_err(open_error)?)
+                .metadata()
+                .map_err(open_error)?;
+            if meta.dev() != grant.dev || meta.ino() != grant.ino {
+                return Err(SandboxError::RulesetBuildFailed(format!(
+                    "{} is not the object that was validated",
+                    grant.path.display()
+                )));
+            }
             let access = if directory {
                 AccessFs::ReadFile | AccessFs::ReadDir | AccessFs::Execute
             } else {

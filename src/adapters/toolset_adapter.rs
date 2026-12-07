@@ -567,6 +567,26 @@ impl ToolSetAdapter {
                         plan.path
                     ))
                 })?;
+            // Story 23.12: bind the settled revision to the file object it produced. A missing
+            // token only means no diagnostics proof for this revision; the edit itself stands.
+            #[cfg(feature = "lsp-diagnostics")]
+            if post.is_some() {
+                let manager = self.sandbox.load_full();
+                let token = manager
+                    .workspace_binding()
+                    .and_then(|binding| binding.object_token(&plan.relative).ok());
+                if let Some(token) = token {
+                    let _ = self
+                        .storage
+                        .record_object_token(
+                            &ctx.conversation_id,
+                            ctx.checkpoint,
+                            &snapshot_path,
+                            &token,
+                        )
+                        .await;
+                }
+            }
         }
         drop(guard);
         Ok(())
@@ -2092,6 +2112,16 @@ impl crate::adapters::lsp_diagnostics::DocumentReader for ToolSetAdapter {
         }
         self.worker_read(relative.to_path_buf(), cancel, None).await
     }
+
+    async fn object_token(&self, relative: &std::path::Path) -> Result<String, ToolError> {
+        let manager = self.sandbox.load_full();
+        let binding = manager.workspace_binding().ok_or_else(|| {
+            ToolError::ExecutionFailed("Enforced workspace file authority is unavailable".into())
+        })?;
+        binding
+            .object_token(relative)
+            .map_err(|error| ToolError::ExecutionFailed(format!("object identity: {error}")))
+    }
 }
 
 #[cfg(all(target_os = "linux", feature = "lsp-diagnostics"))]
@@ -2114,13 +2144,13 @@ impl ToolSetAdapter {
         // Without the enforced workspace authority there is no authorized read and no
         // confinement proof: nothing is looked up and nothing is launched.
         if self.file_worker.is_none() {
-            return Err(lsp::DiagnosticsError::ConfinementUnavailable.into());
+            return Err(lsp::DiagnosticsError::ConfinementUnavailable.into_tool_error());
         }
         let relative = self
             .worker_relative_path(requested)
-            .map_err(|_| lsp::DiagnosticsError::Ineligible)?;
+            .map_err(|_| lsp::DiagnosticsError::Ineligible.into_tool_error())?;
         let Some(context) = self.current_context.lock().await.clone() else {
-            return Err(lsp::DiagnosticsError::Ineligible.into());
+            return Err(lsp::DiagnosticsError::Ineligible.into_tool_error());
         };
         let sandbox = self.sandbox.load_full();
         let writable_roots = match &*self.sandbox_policy.read().await {
@@ -2138,7 +2168,10 @@ impl ToolSetAdapter {
             conversation_id: &context.conversation_id,
             relative: &relative,
         };
-        let content = service.check(&request, &deps).await?;
+        let content = service
+            .check(&request, &deps)
+            .await
+            .map_err(lsp::DiagnosticsError::into_tool_error)?;
         Ok(ToolResult {
             tool_use_id: tool_use_id.to_string(),
             content,

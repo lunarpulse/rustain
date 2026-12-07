@@ -1,13 +1,14 @@
 //! One confined language-server child (Story 23.12, AC3-AC6).
 //!
-//! The registered executable runs with a cleared environment (only the
-//! registration's own variables), an empty private working directory and no
-//! stderr, in its own process group, under the strict one-document profile. The
+//! The registered executable runs with an empty environment, only stdin and stdout
+//! (every other inherited descriptor is closed at exec), an empty private working
+//! directory and no stderr, in its own process group, under the strict one-document profile. The
 //! sandbox is applied before `spawn`: when it cannot confine the child nothing
 //! runs. Whatever the outcome — result, error, timeout, cancellation or a
 //! dropped future — the whole group is killed and the leader reaped, and nothing
 //! the server says afterwards is read.
 
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -19,7 +20,8 @@ use tokio_util::sync::CancellationToken;
 use super::DiagnosticsError;
 use super::client::{self, ClientError, Document, Finding};
 use super::registry::Registration;
-use crate::domain::models::sandbox::DocumentOnlyProfile;
+use super::registry::TrustedObject;
+use crate::domain::models::sandbox::{DocumentGrant, DocumentOnlyProfile};
 use crate::domain::ports::SandboxManager;
 
 /// How long the leader may take to be reaped after SIGKILL.
@@ -86,23 +88,48 @@ pub(super) async fn run_check(
     let cwd = std::fs::canonicalize(private.path())
         .map_err(|_| DiagnosticsError::Failed("a private working directory could not be made"))?;
 
-    let mut read_paths = Vec::with_capacity(registration.read_paths.len() + 2);
-    read_paths.push(registration.command.clone());
-    read_paths.extend(registration.read_paths.iter().cloned());
-    read_paths.push(cwd.clone());
+    let grant = |object: &TrustedObject| DocumentGrant {
+        path: object.path.clone(),
+        dev: object.dev,
+        ino: object.ino,
+    };
+    // The private directory is the child's working directory, entered before the
+    // restriction, so it needs no read grant.
+    let mut read_paths = Vec::with_capacity(registration.read_paths.len() + 1);
+    read_paths.push(grant(&registration.command));
+    read_paths.extend(registration.read_paths.iter().map(grant));
     let profile = DocumentOnlyProfile { read_paths };
 
-    let mut command = Command::new(&registration.command);
+    // The object that was validated must still be what the path names at the moment of exec.
+    let still_validated = std::fs::metadata(&registration.command.path).is_ok_and(|meta| {
+        meta.dev() == registration.command.dev && meta.ino() == registration.command.ino
+    });
+    if !still_validated {
+        return Err(DiagnosticsError::ServerUnavailable);
+    }
+
+    let mut command = Command::new(&registration.command.path);
     command
         .args(&registration.args)
         .env_clear()
-        .envs(registration.env.iter().map(|(k, v)| (k, v)))
         .current_dir(&cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .process_group(0);
+    // SAFETY: runs after fork, before exec, and only issues one syscall. CLOSE_RANGE_CLOEXEC
+    // marks every descriptor above stderr close-on-exec (leaving Rust's exec-error pipe usable
+    // until exec), so no file or socket Rustain inherited from its launcher survives into the
+    // server; the sandbox's own pre-exec hooks run after this one.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 4u32) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     // Nothing has run yet: a sandbox that cannot give this profile ends the check here.
     sandbox
         .apply_document_only(&mut command, &profile)

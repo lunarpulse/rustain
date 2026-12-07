@@ -93,7 +93,18 @@ impl SandboxPolicy {
 pub struct DocumentOnlyProfile {
     /// Read-only grants: the executable, its loader and runtime libraries, and
     /// the child's private empty working directory.
-    pub read_paths: Vec<PathBuf>,
+    pub read_paths: Vec<DocumentGrant>,
+}
+
+/// One read-only grant: a canonical path and the identity (device, inode) of the
+/// object the caller validated there. The sandbox opens the path without following
+/// a symlink and refuses the grant when the object it opens is not that object, so a
+/// grant can only ever cover what was checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentGrant {
+    pub path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
 }
 
 /// What the sandbox does in this session (ADR-23-1-01 §6).

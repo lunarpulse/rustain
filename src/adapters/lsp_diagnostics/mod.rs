@@ -10,7 +10,8 @@
 //! 1. the request is one `file_path`, nothing else (AC3);
 //! 2. the active conversation's own checkpoint store proves a finalized, definite
 //!    change of that file and records its post-image digest (AC1, AC2);
-//! 3. the document's bytes, read through the workspace worker, hash to that digest;
+//! 3. the document's bytes, read through the workspace worker, hash to that digest and
+//!    the file object is the one the settlement produced (device/inode token);
 //! 4. the trusted per-user registration names a program for the file type (AC3);
 //! 5. the sandbox confines the server to a read-only allowlist with no network
 //!    (AC4), else nothing runs;
@@ -73,6 +74,8 @@ pub enum DiagnosticsError {
     InvalidResponse(&'static str),
     /// The deadline elapsed.
     Timeout,
+    /// The file changed after the document was sent: the server's reply was discarded.
+    Invalidated,
     /// The turn was cancelled.
     Cancelled,
 }
@@ -102,15 +105,21 @@ impl DiagnosticsError {
                  Nothing was checked.",
                 DEADLINE.as_secs()
             ),
+            Self::Invalidated => "Diagnostics result discarded: the file changed while the check \
+                ran, after the language server had already been sent the earlier version. \
+                Nothing was checked."
+                .into(),
             Self::Cancelled => "Diagnostics cancelled.".into(),
         }
     }
 }
 
-impl From<DiagnosticsError> for ToolError {
-    fn from(error: DiagnosticsError) -> Self {
-        match error {
-            DiagnosticsError::Cancelled => ToolError::Cancelled,
+impl DiagnosticsError {
+    /// The tool-channel error. A named method, not a `From` impl: a second conversion into
+    /// `ToolError` makes inference of `?` error types ambiguous elsewhere in the crate.
+    pub fn into_tool_error(self) -> ToolError {
+        match self {
+            Self::Cancelled => ToolError::Cancelled,
             other => ToolError::ExecutionFailed(other.message()),
         }
     }
@@ -125,6 +134,10 @@ pub trait DocumentReader: Send + Sync {
         relative: &Path,
         cancel: &CancellationToken,
     ) -> Result<Option<Vec<u8>>, ToolError>;
+
+    /// The identity token of the regular file object currently at `relative`, in the same
+    /// form the settlement recorded.
+    async fn object_token(&self, relative: &Path) -> Result<String, ToolError>;
 }
 
 /// Who asked about which file, from the executing host, never from the model.
@@ -182,7 +195,9 @@ impl LspDiagnostics {
     }
 
     /// Check one finalized file revision. Returns the result text of a completed
-    /// check; every other outcome is an error.
+    /// check; every other outcome is an error. One absolute deadline, taken at entry,
+    /// bounds admission, registry validation, the server and the final revalidation; no
+    /// result is returned after it has passed.
     pub async fn check(
         &self,
         request: &CheckRequest<'_>,
@@ -191,19 +206,7 @@ impl LspDiagnostics {
         let deadline = Instant::now() + self.deadline;
         let path = AuthorizedSnapshotPath::new(request.relative)
             .map_err(|_| DiagnosticsError::Ineligible)?;
-        let proof = Self::prove(request, &path, deps).await?;
-        let expected = match &proof {
-            FileRevisionProof::Finalized { post_sha256, .. } => post_sha256.as_str(),
-            FileRevisionProof::NoProof => return Err(DiagnosticsError::Ineligible),
-        };
-        let bytes = Self::read_revision(request, deps, expected).await?;
-        let text = String::from_utf8(bytes)
-            .map_err(|_| DiagnosticsError::Failed("the document is not valid UTF-8"))?;
-        if text.len() > MAX_DOCUMENT_BYTES {
-            return Err(DiagnosticsError::Failed(
-                "the document is too large for a diagnostics check",
-            ));
-        }
+        let (proof, text) = within(deadline, Self::admit(request, &path, deps)).await?;
 
         let extension = request
             .relative
@@ -215,17 +218,24 @@ impl LspDiagnostics {
             protected: self.protected.clone(),
             writable: deps.writable_roots.to_vec(),
         };
-        let registry = Registry::load(&self.registry_path, &guard)
-            .map_err(|_| DiagnosticsError::ServerUnavailable)?;
-        let registration = registry
-            .for_extension(extension)
-            .ok_or(DiagnosticsError::ServerUnavailable)?;
-        if Instant::now() >= deadline {
-            return Err(DiagnosticsError::Timeout);
-        }
+        let registry_path = self.registry_path.clone();
+        let registration = within(deadline, async {
+            // Synchronous file work, kept off the async threads and under the deadline.
+            let registry =
+                tokio::task::spawn_blocking(move || Registry::load(&registry_path, &guard))
+                    .await
+                    .map_err(|_| DiagnosticsError::ServerUnavailable)?
+                    .map_err(|_| DiagnosticsError::ServerUnavailable)?;
+            registry
+                .for_extension(extension)
+                .cloned()
+                .ok_or(DiagnosticsError::ServerUnavailable)
+        })
+        .await?;
+
         let findings = launch::run_check(
             deps.sandbox,
-            registration,
+            &registration,
             extension,
             &text,
             deadline,
@@ -233,16 +243,69 @@ impl LspDiagnostics {
         )
         .await?;
 
-        // The result is about the bytes that were sent; it stands only if they are still
-        // the file's settled revision.
-        if Self::prove(request, &path, deps).await? != proof {
-            return Err(DiagnosticsError::Ineligible);
+        // The server has now seen the document. The result is about the bytes that were
+        // sent; it stands only if they are still the file's settled revision, as the very
+        // same file object.
+        let revalidated = within(deadline, Self::revalidate(request, &path, deps, &proof)).await;
+        match revalidated {
+            Ok(()) => {}
+            Err(DiagnosticsError::Ineligible) => return Err(DiagnosticsError::Invalidated),
+            Err(other) => return Err(other),
         }
-        Self::read_revision(request, deps, expected).await?;
+        if Instant::now() >= deadline {
+            return Err(DiagnosticsError::Timeout);
+        }
         Ok(render::render(
             &request.relative.to_string_lossy(),
             findings,
         ))
+    }
+
+    /// The proof, and the document text that matches it exactly.
+    async fn admit(
+        request: &CheckRequest<'_>,
+        path: &AuthorizedSnapshotPath,
+        deps: &CheckDeps<'_>,
+    ) -> Result<(FileRevisionProof, String), DiagnosticsError> {
+        let proof = Self::prove(request, path, deps).await?;
+        let FileRevisionProof::Finalized {
+            post_sha256,
+            object_token,
+            ..
+        } = &proof
+        else {
+            return Err(DiagnosticsError::Ineligible);
+        };
+        let bytes = Self::read_revision(request, deps, post_sha256, object_token).await?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| DiagnosticsError::Failed("the document is not valid UTF-8"))?;
+        if text.len() > MAX_DOCUMENT_BYTES {
+            return Err(DiagnosticsError::Failed(
+                "the document is too large for a diagnostics check",
+            ));
+        }
+        Ok((proof, text))
+    }
+
+    async fn revalidate(
+        request: &CheckRequest<'_>,
+        path: &AuthorizedSnapshotPath,
+        deps: &CheckDeps<'_>,
+        proof: &FileRevisionProof,
+    ) -> Result<(), DiagnosticsError> {
+        if Self::prove(request, path, deps).await? != *proof {
+            return Err(DiagnosticsError::Ineligible);
+        }
+        let FileRevisionProof::Finalized {
+            post_sha256,
+            object_token,
+            ..
+        } = proof
+        else {
+            return Err(DiagnosticsError::Ineligible);
+        };
+        Self::read_revision(request, deps, post_sha256, object_token).await?;
+        Ok(())
     }
 
     async fn prove(
@@ -256,22 +319,49 @@ impl LspDiagnostics {
             .map_err(|_| DiagnosticsError::Ineligible)
     }
 
-    /// The file's current bytes, only if they are exactly the proven post-image.
+    /// The file's current bytes, only if they are exactly the proven post-image and the
+    /// file object is the one the settlement produced (checked before and after the read).
     async fn read_revision(
         request: &CheckRequest<'_>,
         deps: &CheckDeps<'_>,
         expected_sha256: &str,
+        expected_token: &str,
     ) -> Result<Vec<u8>, DiagnosticsError> {
+        let map = |error: ToolError| match error {
+            ToolError::Cancelled => DiagnosticsError::Cancelled,
+            _ => DiagnosticsError::Ineligible,
+        };
+        let token = move || async move {
+            deps.reader
+                .object_token(request.relative)
+                .await
+                .map_err(map)
+        };
+        if token().await? != expected_token {
+            return Err(DiagnosticsError::Ineligible);
+        }
         let bytes = match deps.reader.read(request.relative, deps.cancel).await {
             Ok(Some(bytes)) => bytes,
-            Err(ToolError::Cancelled) => return Err(DiagnosticsError::Cancelled),
-            Ok(None) | Err(_) => return Err(DiagnosticsError::Ineligible),
+            Ok(None) => return Err(DiagnosticsError::Ineligible),
+            Err(error) => return Err(map(error)),
         };
-        if format!("{:x}", Sha256::digest(&bytes)) != expected_sha256 {
+        if format!("{:x}", Sha256::digest(&bytes)) != expected_sha256
+            || token().await? != expected_token
+        {
             return Err(DiagnosticsError::Ineligible);
         }
         Ok(bytes)
     }
+}
+
+/// Run `future` under the call's absolute deadline.
+async fn within<T>(
+    deadline: Instant,
+    future: impl std::future::Future<Output = Result<T, DiagnosticsError>>,
+) -> Result<T, DiagnosticsError> {
+    tokio::time::timeout_at(deadline, future)
+        .await
+        .unwrap_or(Err(DiagnosticsError::Timeout))
 }
 
 /// The tool input's single path. Any other parameter — a command, server, arguments,

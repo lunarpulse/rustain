@@ -115,6 +115,53 @@ impl WorkspaceBinding {
     pub(crate) fn skill_reads(&self) -> Option<Arc<dyn crate::domain::ports::SecurityPort>> {
         self.skill_reads.get().cloned()
     }
+
+    /// Identity of the regular file at `relative` beneath the held workspace root (device
+    /// and inode), resolved with `openat2` so no symlink, magic link or `..` can lead out of
+    /// the root. An atomic same-content replacement yields a different token, which a byte
+    /// digest cannot show (Story 23.12).
+    #[cfg(feature = "lsp-diagnostics")]
+    pub(crate) fn object_token(&self, relative: &Path) -> io::Result<String> {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::MetadataExt as _;
+        #[repr(C)]
+        struct OpenHow {
+            flags: u64,
+            mode: u64,
+            resolve: u64,
+        }
+        const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+        const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+        const RESOLVE_BENEATH: u64 = 0x08;
+        let path = std::ffi::CString::new(relative.as_os_str().as_bytes())
+            .map_err(|_| invalid("path contains NUL"))?;
+        let how = OpenHow {
+            flags: (libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW) as u64,
+            mode: 0,
+            resolve: RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH,
+        };
+        // SAFETY: `path` is NUL-terminated, `how` is a valid `open_how` of the size passed,
+        // and the root descriptor is owned by `self` for the whole call.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                self.held_root.as_raw_fd(),
+                path.as_ptr(),
+                std::ptr::from_ref(&how),
+                std::mem::size_of::<OpenHow>(),
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just returned by `openat2` and nothing else owns it.
+        let file = unsafe { File::from_raw_fd(fd as i32) };
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(invalid("not a regular file"));
+        }
+        Ok(format!("{}:{}", meta.dev(), meta.ino()))
+    }
 }
 
 /// A worker whose held root was checked against one external store address.

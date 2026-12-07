@@ -141,16 +141,24 @@ where
         if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
             return Err(ClientError::Invalid("not a JSON-RPC 2.0 message"));
         }
-        match (
-            message.get("method").and_then(Value::as_str),
-            message.get("id"),
-        ) {
+        // A present but non-string `method`, or a message that is both a call and a reply,
+        // is malformed: it must never be read as a plain response.
+        let method = match message.get("method") {
+            None => None,
+            Some(Value::String(method)) => Some(method.as_str()),
+            Some(_) => return Err(ClientError::Invalid("a method that is not a string")),
+        };
+        match (method, message.get("id")) {
+            (Some(_), _) if message.get("result").is_some() || message.get("error").is_some() => {
+                return Err(ClientError::Invalid("a request that carries a reply"));
+            }
             (Some(method), Some(request_id)) => answer_request(writer, method, request_id).await?,
             // Notifications — logs, progress, telemetry, any publishDiagnostics — are data
             // about nothing this client asked for.
             (Some(_), None) => {}
             (None, Some(reply_id)) => {
-                let answered = message.get("result").is_some() || message.get("error").is_some();
+                // Exactly one of `result` and `error`.
+                let answered = message.get("result").is_some() != message.get("error").is_some();
                 if reply_id.as_i64() == Some(id) && answered {
                     return Ok(message);
                 }
@@ -178,8 +186,12 @@ fn position(value: &Value) -> Option<(u32, u32)> {
 
 fn parse_finding(item: &Value) -> Result<Finding, ClientError> {
     let invalid = || ClientError::Invalid("a diagnostic is malformed");
+    // Both ends of the range are mandatory.
     let (line, character) = item
         .pointer("/range/start")
+        .and_then(position)
+        .ok_or_else(invalid)?;
+    item.pointer("/range/end")
         .and_then(position)
         .ok_or_else(invalid)?;
     let message = match item.get("message") {
@@ -436,7 +448,8 @@ mod tests {
                     "message": "NEIGHBOUR-SECRET"
                 }] } },
                 "items": [{
-                    "range": { "start": { "line": 0, "character": 0 } },
+                    "range": { "start": { "line": 0, "character": 0 },
+                               "end": { "line": 0, "character": 1 } },
                     "message": "own finding",
                     "relatedInformation": [{
                         "location": { "uri": "file:///neighbour.rs",
@@ -560,6 +573,32 @@ mod tests {
             _ => Vec::new(),
         };
         assert_eq!(run("x", erroring).await.0, Err(ClientError::ServerError));
+    }
+
+    #[tokio::test]
+    async fn a_mistyped_method_is_malformed_not_a_response() {
+        // The expected id and a full, empty result — but `method` is present and not a string.
+        let sneaky = |message: &Value| match message.get("method").and_then(Value::as_str) {
+            Some("initialize") => vec![reply(&message["id"], capabilities(json!({})))],
+            Some("textDocument/diagnostic") => vec![json!({
+                "jsonrpc": "2.0", "id": message["id"], "method": 7,
+                "result": { "kind": "full", "items": [] }
+            })],
+            _ => Vec::new(),
+        };
+        assert!(matches!(
+            run("x", sneaky).await.0,
+            Err(ClientError::Invalid(_))
+        ));
+        let both = |message: &Value| match message.get("method").and_then(Value::as_str) {
+            Some("initialize") => vec![json!({ "jsonrpc": "2.0", "id": message["id"],
+                "result": capabilities(json!({})), "error": { "code": 1, "message": "m" } })],
+            _ => Vec::new(),
+        };
+        assert!(matches!(
+            run("x", both).await.0,
+            Err(ClientError::Invalid(_))
+        ));
     }
 
     #[tokio::test]
