@@ -215,7 +215,9 @@ struct Acp {
 impl Acp {
     async fn spawn(fx: &Fx) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_rustain"))
-            .arg("acp")
+            // Startup provider is the first model of an unordered router map;
+            // `--model` pins the (primary provider, primary model) pair.
+            .args(["--model", PRIMARY_MODEL, "acp"])
             .env_clear()
             .env("HOME", fx.root.path().join("home"))
             .env("RUSTAIN_CONFIG_DIR", fx.root.path().join("config"))

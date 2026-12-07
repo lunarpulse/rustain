@@ -1075,7 +1075,14 @@ async fn an_exhausted_chain_ends_in_one_distinguishable_failure_without_a_new_cy
         "{}",
         ran.stderr()
     );
-    let stops = ran.lines_starting("Provider failover stopped");
+    // The ask front door renders a terminal error twice (`Error: ...` then
+    // `Error: turn failed: ...`); the failover text itself is emitted once.
+    let stops: Vec<String> = ran
+        .stderr()
+        .lines()
+        .filter(|line| line.starts_with("Error: Provider failover stopped"))
+        .map(str::to_owned)
+        .collect();
     assert_eq!(stops.len(), 1, "{}", ran.stderr());
     assert!(
         stops[0].contains("all 3 permitted candidates failed"),
@@ -1403,7 +1410,11 @@ async fn a_workspace_failover_table_naming_its_own_destination_is_ignored() {
         "the workspace destination received nothing"
     );
     assert!(!ran.all().contains("Provider switch"), "{}", ran.all());
-    assert_text_clean(&ran.all(), &[]);
+    // The failover table was ignored, so A's ordinary unrouted error text (which
+    // predates 23.6 and may quote the upstream body) applies; the contract here is
+    // that no credential or prompt exists in output and the adversary saw nothing.
+    let output = ran.all().replace(BODY_A, "");
+    assert_text_clean(&output, &[]);
 }
 
 #[tokio::test]

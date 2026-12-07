@@ -496,7 +496,7 @@ fn child_reply(request: &Captured, tag: &str) -> Reply {
         Reply::text(&format!("ANSWER-{tag}"))
     } else {
         let id = format!("call-read-{tag}");
-        Reply::tools(&[(id.as_str(), "Read", r#"{"path":"a.txt"}"#)])
+        Reply::tools(&[(id.as_str(), "Read", r#"{"file_path":"a.txt"}"#)])
     }
 }
 
@@ -1772,7 +1772,7 @@ async fn change_model_models(definition: &str) -> (Vec<String>, bool, World) {
                     json!({"choices": [{"index": 0, "delta": {"content": "partial"}, "finish_reason": null}]}),
                 ],
                 &[
-                    tool_event(&[("call-read-CHANGE", "Read", r#"{"path":"a.txt"}"#)]),
+                    tool_event(&[("call-read-CHANGE", "Read", r#"{"file_path":"a.txt"}"#)]),
                     usage_event(),
                 ],
                 &held,

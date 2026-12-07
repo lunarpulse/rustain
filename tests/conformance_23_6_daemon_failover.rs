@@ -384,6 +384,8 @@ struct Fx {
     a: Server,
     b: Server,
     daemon: Option<DaemonProc>,
+    /// Operator config root, kept alive for the daemon's lifetime.
+    _config_root: tempfile::TempDir,
     /// The daemon's captured stdout/stderr, kept once it has exited.
     daemon_log: String,
 }
@@ -422,9 +424,22 @@ impl Fx {
     /// a dead port); `a` is the (then unused) recording listener.
     async fn start_with(a_url: String, a: Server, b: Server, failover: bool, daily: bool) -> Self {
         let stub = Stub::start().await;
-        let env = Env::new(&stub);
+        let mut env = Env::new(&stub);
+        // The harness's own config dir lives under /tmp, a sandbox writable root, so
+        // the daemon would treat its `[failover]` as untrusted (not operator-owned)
+        // and ignore it. The operator's config root must sit outside every
+        // writable root and the workspace, exactly like the ask fixtures.
+        let config_root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("config root");
+        let config_dir = config_root
+            .path()
+            .canonicalize()
+            .expect("canonical config root");
+        env.set_extra_env(
+            "RUSTAIN_CONFIG_DIR",
+            config_dir.to_str().expect("utf-8 path"),
+        );
         std::fs::write(
-            env.config_dir.join("config.toml"),
+            config_dir.join("config.toml"),
             config_text(&a_url, &b.url, failover, daily),
         )
         .expect("write operator config");
@@ -441,6 +456,7 @@ impl Fx {
             a,
             b,
             daemon: Some(daemon),
+            _config_root: config_root,
             daemon_log: String::new(),
         }
     }
@@ -709,6 +725,17 @@ fn assert_body_free(message: &str) {
     }
 }
 
+/// A notice produced by the failover module (fixed leads of `domain::models::failover`).
+fn is_failover_notice(message: &str) -> bool {
+    [
+        SWITCH_PREFIX,
+        "Provider failover stopped",
+        "Provider failover refused",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(prefix))
+}
+
 fn model_of(request: &Value) -> &str {
     request["model"].as_str().expect("request model")
 }
@@ -733,6 +760,13 @@ fn assert_no_leak(outcome: &Outcome, fx: &Fx, allow: &[&str]) {
             if !allow.contains(&secret) {
                 assert!(!text.contains(secret), "{secret} leaked into {name}");
             }
+        }
+        // A routed turn never forwards raw provider failure text (upstream URL).
+        if !allow.contains(&A_BODY_CANARY) {
+            assert!(
+                !text.contains("127.0.0.1"),
+                "an upstream URL leaked into {name}"
+            );
         }
     }
     assert!(
@@ -763,7 +797,9 @@ fn assert_no_replacement(fx: &Fx, outcome: &Outcome, a_requests: usize) {
         );
     }
     for (_, _, message) in outcome.writer.notices() {
-        assert_body_free(&message);
+        if is_failover_notice(&message) {
+            assert_body_free(&message);
+        }
     }
 }
 
@@ -963,7 +999,9 @@ async fn negative(
             assert_no_replacement(&fx, &out, fx.a.chat_count());
         }
     }
-    assert_no_leak(&out, &fx, &[]);
+    // Without a route the ordinary provider error rendering applies unchanged.
+    let allow: &[&str] = if failover { &[] } else { &[A_BODY_CANARY] };
+    assert_no_leak(&out, &fx, allow);
     (fx, out)
 }
 
