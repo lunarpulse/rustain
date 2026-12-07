@@ -293,7 +293,8 @@ impl fmt::Debug for AnthropicAdapter {
             .field("model", &self.model)
             .field(
                 "base_url",
-                &crate::domain::models::RedactedUrl::new(self.base_url.clone()).origin_display(),
+                // Validated at construction: no userinfo, query or fragment.
+                &self.base_url,
             )
             .finish()
     }

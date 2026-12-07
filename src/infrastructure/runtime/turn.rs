@@ -480,6 +480,7 @@ pub async fn run_turn_recorded(
         TurnRoute::Refused(message) => {
             // Nothing was sent anywhere: the route could not be honoured.
             let _ = event_tx.send(AppEvent::SystemNotice {
+                // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.6 AC8 — the turn producer's own channel carries its single body-free failover notice
                 conversation_id: Some(conversation_id.clone()),
                 level: NoticeLevel::Error,
                 message,
@@ -654,6 +655,7 @@ pub async fn run_turn_recorded(
                 admitted = true;
                 if let Some(message) = pending_switch_notice.take() {
                     let _ = event_tx.send(AppEvent::SystemNotice {
+                        // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.6 AC8 — the turn producer's own channel carries its single body-free failover notice
                         conversation_id: Some(conversation_id.clone()),
                         level: NoticeLevel::Advisory,
                         message,
@@ -1484,6 +1486,7 @@ pub async fn run_turn_recorded(
                         }
                         Next::Stop(cause) => {
                             let _ = event_tx.send(AppEvent::SystemNotice {
+                                // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.6 AC8 — the turn producer's own channel carries its single body-free failover notice
                                 conversation_id: Some(conversation_id.clone()),
                                 level: NoticeLevel::Error,
                                 message: render_stop(
