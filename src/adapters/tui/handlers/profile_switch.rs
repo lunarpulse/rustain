@@ -538,6 +538,12 @@ fn apply_trusted_policy(
             .get(id)
             .and_then(|entry| serde_json::to_value(entry).ok())
     };
+    // The daily cap decides whether routed calls may have alternatives at all
+    // (foreground and children read it from this config): it follows the profile
+    // on every successful derivation, whether or not the table is adopted.
+    if let Ok(loaded) = &loaded {
+        next.budget.daily_limit_usd = loaded.budget.daily_limit_usd;
+    }
     match loaded {
         Ok(loaded)
             if loaded.failover.provider_ids().into_iter().all(|id| {
@@ -609,6 +615,19 @@ mod policy_tests {
         let mut next = config_with_route(2);
         apply_trusted_policy(&mut next, Ok(config_with_route(3)));
         assert!(next.failover.is_empty());
+
+        // Switching from an uncapped to a capped profile applies the cap, which
+        // both the foreground and the child routes read to drop alternatives.
+        let mut next = config_with_route(2);
+        assert!(next.budget.daily_limit_usd.is_none());
+        let mut capped = config_with_route(2);
+        capped.budget.daily_limit_usd = Some(5.0);
+        apply_trusted_policy(&mut next, Ok(capped));
+        assert_eq!(next.budget.daily_limit_usd, Some(5.0));
+        let mut uncapped = config_with_route(2);
+        uncapped.budget.daily_limit_usd = None;
+        apply_trusted_policy(&mut next, Ok(uncapped));
+        assert_eq!(next.budget.daily_limit_usd, None);
 
         // A profile that cannot be loaded leaves no failover.
         let mut next = config_with_route(2);

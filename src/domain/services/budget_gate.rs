@@ -29,7 +29,13 @@ pub fn daily_budget_stop(entries: &[UsageLedgerEntry], config: &AppConfig) -> Op
         .filter(|limit| limit.is_finite())?;
     let spent_usd = daily_spend(entries, config);
     let serving = cost_calculator::serving_entries(&config.failover);
-    let used = |entry: &&UsageLedgerEntry| entry.usage.tokens_in > 0 || entry.usage.tokens_out > 0;
+    let used = |entry: &&UsageLedgerEntry| {
+        let usage = &entry.usage;
+        usage.tokens_in > 0
+            || usage.tokens_out > 0
+            || usage.cache_creation_tokens.unwrap_or(0) > 0
+            || usage.cache_read_tokens.unwrap_or(0) > 0
+    };
     let unpriced_rows = entries
         .iter()
         .filter(used)
@@ -154,5 +160,23 @@ mod tests {
         };
         let stop = daily_budget_stop(&[row], &config).expect("shared model-only tariff stops");
         assert_eq!(stop.unverified_rows, 1);
+    }
+
+    #[test]
+    fn a_fully_cached_row_with_no_ordinary_counters_is_still_billable() {
+        let mut config = AppConfig::default();
+        config.pricing = pricing("model", 1.0, 0.0, 0.0, None);
+        config.budget.daily_limit_usd = Some(100.0);
+        let usage = UsageInfo {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: Some(1_000),
+            reasoning_tokens: None,
+            counters_observed: true,
+        };
+        let cached = ledger_row(&usage, "unpriced-model");
+        let stop = daily_budget_stop(&[cached], &config).expect("flagged unpriced");
+        assert_eq!(stop.unpriced_rows, 1);
     }
 }

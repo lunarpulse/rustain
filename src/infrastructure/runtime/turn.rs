@@ -408,7 +408,21 @@ pub(super) fn fit_destination(
             }
         }
         if let Some(index) = chosen {
+            // Required context carried on the first dropped user message (plan
+            // reminder, carryover) moves to the first surviving one.
+            let carried = messages[..index]
+                .iter()
+                .find(|m| m.role == MessageRole::User)
+                .and_then(|m| m.context_prefix.clone());
             messages.drain(..index);
+            if let (Some(prefix), Some(first)) = (carried, messages.first_mut())
+                && first.role == MessageRole::User
+            {
+                first.context_prefix = Some(match first.context_prefix.take() {
+                    Some(own) => format!("{prefix}\n\n{own}"),
+                    None => prefix,
+                });
+            }
             trimmed = true;
         }
     }
@@ -812,6 +826,17 @@ pub async fn run_turn_recorded(
                 return;
             }
         }
+        // Queued steering joins this request alone; it is taken BEFORE the fit
+        // check so the check measures what will actually be sent.
+        let mut steer_text: Option<String> = None;
+        if let Some(mailbox) = steering.as_ref()
+            && !turn_cancel.is_cancelled()
+            && messages
+                .last()
+                .is_some_and(|m| m.role == MessageRole::User && !m.tool_results.is_empty())
+        {
+            steer_text = mailbox.take();
+        }
         // A continuation to the current destination (after a tool result was
         // appended) passes ITS fit check again before it is admitted.
         if !after_switch
@@ -824,11 +849,18 @@ pub async fn run_turn_recorded(
                 &options,
                 window,
                 options.max_tokens,
-                0,
+                steer_text
+                    .as_ref()
+                    .map_or(0, |text| text.len().div_ceil(4) + 1),
             );
             messages = fitted;
             options.max_tokens = reserve;
-            if estimated_request_tokens(&messages, &options) + reserve as usize > window as usize {
+            let steering_tokens = steer_text
+                .as_ref()
+                .map_or(0, |text| text.len().div_ceil(4) + 1);
+            if estimated_request_tokens(&messages, &options) + steering_tokens + reserve as usize
+                > window as usize
+            {
                 send_failover_notice(
                     &event_tx,
                     &conversation_id,
@@ -919,7 +951,7 @@ pub async fn run_turn_recorded(
                     && call_messages
                         .last()
                         .is_some_and(|m| m.role == MessageRole::User && !m.tool_results.is_empty())
-                    && let Some(text) = mailbox.take()
+                    && let Some(text) = steer_text.take()
                     && let Some(tail) = call_messages.last_mut()
                 {
                     if tail.content.is_empty() {
@@ -1193,6 +1225,19 @@ pub async fn run_turn_recorded(
                 }
                 accounting = Err("could not append the provider call's usage receipt");
             }
+        }
+        // A tool-producing response whose usage could not be proved (its tail was
+        // cut off) is not continued under a possible limit: no tool is dispatched
+        // and no further paid call is admitted.
+        if drain_expired
+            && plan.is_some()
+            && stop_reason == StopReason::ToolUse
+            && accounting.is_ok()
+            && ask_execution
+                .as_ref()
+                .is_none_or(AskExecution::money_configured)
+        {
+            accounting = Err("the usage of this call could not be proved");
         }
         let mut stop_after_settlement = false;
         if let Some(execution) = &mut ask_execution {
@@ -2782,6 +2827,98 @@ mod local_trace_tests {
             Some(UsageProvenance::Unknown),
             "an earlier snapshot is never priced as final"
         );
+    }
+
+    #[tokio::test]
+    async fn a_tool_response_with_unproved_usage_dispatches_no_tool() {
+        use crate::domain::models::ModelTarget;
+        use crate::infrastructure::runtime::failover::{FailoverPlan, PlannedTarget};
+        let recorder = Arc::new(Recorder::default());
+        let provider: Arc<dyn StreamingProvider> = Arc::new(Scripted(Open::Late(
+            vec![
+                StreamChunk::ToolUse {
+                    id: "t1".into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({}),
+                },
+                terminal(StopReason::ToolUse),
+            ],
+            Duration::from_secs(30),
+            usage_chunk(7, 3),
+        )));
+        let plan = FailoverPlan::new(vec![PlannedTarget {
+            target: ModelTarget::new("scripted", "test"),
+            provider: Arc::clone(&provider),
+            context_window: Some(100_000),
+        }]);
+        let (fut, mut rx) = turn_routed(
+            Wiring {
+                provider,
+                security: Arc::new(crate::adapters::noop::NoOpSecurity),
+                tools: Arc::new(crate::adapters::noop::NoOpToolSet),
+                gate: Gate::Open,
+                ask: None,
+                cancel: CancellationToken::new(),
+            },
+            &recorder,
+            false,
+            TurnRoute::Failover(plan),
+        );
+        tokio::time::timeout(Duration::from_secs(5), fut)
+            .await
+            .expect("the turn stops");
+        let mut stopped = false;
+        let mut tool_ran = false;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AppEvent::SystemNotice { message, .. } => {
+                    stopped |= crate::domain::models::failover::is_failover_notice(&message);
+                }
+                AppEvent::ProviderChunk {
+                    chunk: StreamChunk::ToolResult { .. },
+                    ..
+                } => tool_ran = true,
+                _ => {}
+            }
+        }
+        assert!(stopped, "a body-free stop notice is shown");
+        assert!(!tool_ran, "no tool is dispatched on unproved usage");
+        assert_eq!(
+            held(&recorder.rows).len(),
+            1,
+            "one unproved row, no second call"
+        );
+    }
+
+    #[test]
+    fn trimming_carries_the_dropped_first_user_prefix_to_the_survivor() {
+        let message = |role: MessageRole, content: String, prefix: Option<&str>| Message {
+            role,
+            content,
+            images: vec![],
+            tool_results: vec![],
+            tool_uses: vec![],
+            context_prefix: prefix.map(str::to_owned),
+            reasoning_content: None,
+            provider_replay: vec![],
+        };
+        let history = vec![
+            message(MessageRole::User, "first".into(), Some("PLAN")),
+            message(MessageRole::Assistant, "x".repeat(48_000), None),
+            message(MessageRole::User, "latest".into(), Some("CTX")),
+        ];
+        let probe = CompletionOptions {
+            session_id: None,
+            model: String::new(),
+            max_tokens: 0,
+            system_prompt: String::new(),
+            temperature: None,
+            tools: Vec::<ToolDefinition>::new(),
+        };
+        let (fitted, _, trimmed) = fit_destination(history, &probe, 8192, 8192, 0);
+        assert!(trimmed);
+        assert_eq!(fitted.len(), 1);
+        assert_eq!(fitted[0].context_prefix.as_deref(), Some("PLAN\n\nCTX"));
     }
 
     #[tokio::test]
