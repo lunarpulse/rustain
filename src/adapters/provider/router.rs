@@ -169,6 +169,13 @@ impl StreamingProvider for ProviderRouter {
         "router".to_string()
     }
 
+    fn delegate(&self, provider_id: Option<&str>) -> Option<Arc<dyn StreamingProvider>> {
+        match provider_id {
+            Some(id) => self.get_provider(id),
+            None => self.get_provider(self.active.load().as_str()),
+        }
+    }
+
     fn list_models(&self) -> Vec<ModelDescriptor> {
         let routes = self.routes.load();
         let mut models = Vec::new();

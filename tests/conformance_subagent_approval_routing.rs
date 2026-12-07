@@ -160,6 +160,7 @@ async fn test_in_process_subagent_runner_launch_returns_handle() {
         isolated: false,
         delegation: rustain::domain::models::launch_spec::DelegationProfile::Child,
         inherited_skill_restriction: None,
+        model_route: None,
     };
 
     let cancel = CancellationToken::new();

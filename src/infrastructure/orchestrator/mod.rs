@@ -421,6 +421,7 @@ fn launch_spec_for(spec: &SpokeSpec) -> AgentLaunchSpec {
         isolated: true,
         delegation,
         inherited_skill_restriction: None,
+        model_route: None,
     }
 }
 

@@ -137,7 +137,9 @@ impl Rejected {
         Self {
             retryable: matches!(
                 error,
-                ProviderError::Offline(_) | ProviderError::ConnectionFailed(_)
+                ProviderError::Offline(_)
+                    | ProviderError::ConnectFailed(_)
+                    | ProviderError::ConnectionFailed(_)
             ),
             error,
             hint_ms: None,

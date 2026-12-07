@@ -126,7 +126,7 @@ impl From<reqwest::Error> for FailedSend {
     fn from(error: reqwest::Error) -> Self {
         Self {
             possibly_billed: possibly_billed_send(&error),
-            error: super::classify_reqwest_error(&error),
+            error: super::classify_send_error(&error),
         }
     }
 }

@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::domain::events::AppEvent;
 use crate::domain::models::checkpoint::CheckpointId;
+use crate::domain::models::failover::{render_stop, render_switch};
 use crate::domain::models::local_trace::{OperationOutcome, ProviderSpan};
 use crate::domain::models::{
     CompletionOptions, EscalationReason, Message, MessageRole, NotCapturedReason, NoticeLevel,
@@ -24,6 +25,7 @@ use crate::domain::services::model_router::ResolvedModel;
 use crate::domain::services::tool_scheduler::{ToolExecutionBound, ToolScheduler};
 
 use super::ask_limits::{AskExecution, Interruption, deadline_elapsed, interruptible};
+use super::failover::{Next, TurnRoute};
 
 /// Execute a turn: stream completion, execute tools, loop until EndTurn.
 ///
@@ -425,6 +427,7 @@ pub async fn run_turn(
         skill_activator,
         ask_execution,
         None,
+        TurnRoute::Single,
     )
     .await
 }
@@ -472,12 +475,26 @@ pub async fn run_turn_recorded(
     skill_activator: Option<Arc<crate::adapters::skill_activation::SkillActivator>>,
     mut ask_execution: Option<AskExecution>,
     recording: Option<TraceRecorder>,
+    failover: TurnRoute,
 ) {
     if options.session_id.as_deref() != Some(conversation_id.as_str()) {
         options.session_id = Some(conversation_id.clone());
     }
     #[cfg(any(test, feature = "test-instrumentation"))]
     RUN_TURN_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let plan = match failover {
+        TurnRoute::Single => None,
+        TurnRoute::Failover(plan) => Some(plan),
+        TurnRoute::Refused(message) => {
+            // Nothing was sent anywhere: the route could not be honoured.
+            let _ = event_tx.send(AppEvent::SystemNotice {
+                conversation_id: Some(conversation_id.clone()),
+                level: NoticeLevel::Error,
+                message,
+            });
+            return;
+        }
+    };
     // Persist the conversation before the first API call so that
     // `create_checkpoint` (called when the API returns tool_use) can load it
     // from storage. Without this, the first tool call in a new conversation
@@ -505,6 +522,16 @@ pub async fn run_turn_recorded(
         );
     }
     let mut iteration = 0;
+    // One monotonically advancing cursor per turn: a switch stays selected for
+    // every later operation of this turn and is never carried to another turn.
+    let mut cursor = 0usize;
+    // Irreversible: set when this turn has delivered any model fragment (and so
+    // issued any tool effect). A switch never follows it; it is not reset when a
+    // tool result starts the next iteration.
+    let mut latched = false;
+    // The next loop pass re-admits after a switch instead of starting a new
+    // tool iteration.
+    let mut switching = false;
     // Once remote content enters this turn's context, every later destructive
     // dispatch is self-originated even when the turn itself began interactively.
     //
@@ -536,7 +563,9 @@ pub async fn run_turn_recorded(
             });
             return;
         }
-        iteration += 1;
+        if !std::mem::take(&mut switching) {
+            iteration += 1;
+        }
         if iteration > MAX_TOOL_ITERATIONS {
             if let Some(execution) = &mut ask_execution {
                 if execution.stopped_before_work() || turn_cancel.is_cancelled() {
@@ -593,6 +622,15 @@ pub async fn run_turn_recorded(
         // Err means incomplete, unrepresentable, or omitted spend.
         let mut prior_attempt_usage: Result<Option<UsageInfo>, ()> = Ok(None);
         let mut span = SpanGuard::new(recording.as_ref(), &session_id);
+        // Model text, reasoning, a tool call or a replay item delivered by this
+        // attempt: the irreversible no-replay bit of the whole turn is set from it.
+        let mut fragment_seen = false;
+        // This attempt's own provider handle: the pinned candidate under a route,
+        // otherwise the router exactly as before. Never the active selection.
+        let dispatch: Arc<dyn StreamingProvider> = match &plan {
+            Some(plan) => Arc::clone(&plan.targets()[cursor].provider),
+            None => Arc::clone(&provider),
+        };
         let mut call_messages = messages.clone();
         let call_options = options.clone();
         let provider_call = async {
@@ -620,7 +658,7 @@ pub async fn run_turn_recorded(
             }
             admitted = true;
             span.start();
-            let stream = provider
+            let stream = dispatch
                 .stream_completion(call_messages, call_options)
                 .await?;
             futures::pin_mut!(stream);
@@ -649,6 +687,7 @@ pub async fn run_turn_recorded(
                         stop_reason = sr.clone();
                     }
                     StreamChunk::ToolUse { id, name, input } => {
+                        fragment_seen = true;
                         tool_calls.push(ToolCallInfo {
                             id: id.clone(),
                             name: name.clone(),
@@ -661,12 +700,15 @@ pub async fn run_turn_recorded(
                         });
                     }
                     StreamChunk::Text { content, .. } => {
+                        fragment_seen = true;
                         accumulated_text.push_str(content);
                     }
                     StreamChunk::Thinking { content, .. } => {
+                        fragment_seen = true;
                         accumulated_thinking.push_str(content);
                     }
                     StreamChunk::ProviderReplay { item } => {
+                        fragment_seen = true;
                         accumulated_replay.push(item.clone());
                     }
                     StreamChunk::Usage { usage, .. } => {
@@ -723,6 +765,7 @@ pub async fn run_turn_recorded(
         } else {
             Ok(provider_call.await)
         };
+        latched |= fragment_seen;
         // The operation has resolved or been interrupted: measure it now,
         // before any ledger or tool work.
         if span.is_running() {
@@ -800,7 +843,7 @@ pub async fn run_turn_recorded(
                 timestamp_ms: chrono::Utc::now().timestamp_millis(),
                 session_id: session_id.clone(),
                 conversation_id: conversation_id.clone(),
-                provider_id: provider.provider_id(),
+                provider_id: dispatch.provider_id(),
                 model: options.model.clone(),
                 tier: resolved.tier,
                 step_kind,
@@ -1403,6 +1446,39 @@ pub async fn run_turn_recorded(
                 }
             }
             Ok(Err(e)) => {
+                if let Some(plan) = &plan {
+                    // The attempt is settled (ledger row, span, limits). Only now may
+                    // the next permitted candidate be considered; the loop top
+                    // rechecks cancellation and every limit before it is admitted.
+                    match plan.next(cursor, &e, latched, &messages, &options) {
+                        Next::Switch(reason) => {
+                            let from = &plan.targets()[cursor].target;
+                            let to = &plan.targets()[cursor + 1].target;
+                            let _ = event_tx.send(AppEvent::SystemNotice {
+                                conversation_id: Some(conversation_id.clone()),
+                                level: NoticeLevel::Advisory,
+                                message: render_switch(None, from, to, reason),
+                            });
+                            cursor += 1;
+                            options.model = plan.targets()[cursor].target.model.clone();
+                            switching = true;
+                            continue;
+                        }
+                        Next::Stop(cause) => {
+                            let _ = event_tx.send(AppEvent::SystemNotice {
+                                conversation_id: Some(conversation_id.clone()),
+                                level: NoticeLevel::Error,
+                                message: render_stop(
+                                    None,
+                                    &plan.targets()[cursor].target,
+                                    cursor + 1,
+                                    &cause,
+                                ),
+                            });
+                            return;
+                        }
+                    }
+                }
                 let _ = event_tx.send(AppEvent::SystemNotice {
                     conversation_id: Some(conversation_id.clone()),
                     level: NoticeLevel::Error,
@@ -2046,6 +2122,7 @@ mod local_trace_tests {
             None,
             ask,
             recording.then_some(handle),
+            TurnRoute::Single,
         );
         (fut, rx)
     }

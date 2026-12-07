@@ -130,6 +130,7 @@ fn child_spec(
             .skill
             .clone()
             .map(crate::domain::models::SkillToolRestriction::into_inherited),
+        model_route: None,
     }
 }
 

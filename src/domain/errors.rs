@@ -123,6 +123,18 @@ pub enum ProviderError {
     #[error("Offline: {0}")]
     Offline(String),
 
+    /// The connection was never established (refused, unreachable, connect
+    /// timeout), so no request bytes left this host and nothing was generated.
+    /// Displays exactly like [`ProviderError::Offline`]. Story 23.6 AC2: the only
+    /// transport failure that proves a pre-send outcome.
+    #[error("Offline: {0}")]
+    ConnectFailed(String),
+
+    /// A final 5xx answer with its status kept typed. Displays exactly like the
+    /// `ConnectionFailed("Server error …")` it replaces. Story 23.6 AC2.
+    #[error("Connection failed: Server error {status}: {detail}")]
+    ServerError { status: u16, detail: String },
+
     /// The provider's probe endpoint is not implemented by this provider/base-url.
     /// Not a failure — the provider may still work for billable operations.
     #[error("endpoint unsupported (HTTP {0})")]
@@ -135,7 +147,10 @@ pub enum ProviderError {
 impl ProviderError {
     /// True when the error indicates network-level unreachability (connect/timeout/DNS).
     pub fn is_offline(&self) -> bool {
-        matches!(self, ProviderError::Offline(_))
+        matches!(
+            self,
+            ProviderError::Offline(_) | ProviderError::ConnectFailed(_)
+        )
     }
 }
 

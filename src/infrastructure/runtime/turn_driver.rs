@@ -307,6 +307,67 @@ impl LocalTurnDriver {
             history_source: Default::default(),
         });
 
+        // --- Model resolution (Story 7.1c) ---
+        // Resolved BEFORE assembly (Story 23.6 AC5, DF-FR41-TURN-WINDOW-FROM-SELECTED-MODEL):
+        // the request is budgeted by the window of the model that will actually
+        // receive it, not of the model the status bar shows as selected.
+        let retry_count = state.retry_state.as_ref().map_or(0, |r| r.attempt as u32);
+        let input_tokens = conversation.usage.as_ref().map_or(0, |u| u.prompt_tokens());
+        let explicit_override = agent_snapshot
+            .as_ref()
+            .and_then(|a| {
+                let m = a.model.as_ref()?;
+                if m.is_empty() { None } else { Some(m.clone()) }
+            })
+            .or_else(|| state.selected_model.clone());
+        let req = crate::domain::services::model_router::ModelResolutionRequest {
+            explicit_override,
+            tier_hint: None,
+            step_kind: None,
+            retry_count,
+            input_tokens,
+            fallback_model: config.model.clone(),
+        };
+        let resolved =
+            crate::domain::services::model_router::resolve_effective_model(&req, &config.router);
+        if resolved.escalation_reason != crate::domain::models::EscalationReason::None {
+            tracing::info!(
+                target: "router",
+                "tier escalated: reason={:?} model={}",
+                resolved.escalation_reason,
+                resolved.model
+            );
+        }
+        // Story 23.6: the operator-owned failover route keyed by the dispatching
+        // provider and this model, if any. Resolved before any request.
+        let route = crate::infrastructure::runtime::failover::TurnRoute::resolve(
+            &config.failover,
+            provider.as_ref(),
+            &resolved.model,
+            !tools.available_tools().is_empty(),
+        );
+        // The window of the destination: the smallest window on a failover route
+        // (so a larger primary's budget cannot justify an oversized request to its
+        // alternative), else the dispatching provider's window for the resolved
+        // model; the selected model's window only when it is the resolved model.
+        let dispatch_window = route
+            .min_window()
+            .or_else(|| {
+                provider.delegate(None).and_then(|active| {
+                    crate::infrastructure::runtime::failover::model_window(
+                        active.as_ref(),
+                        &resolved.model,
+                    )
+                })
+            })
+            .unwrap_or_else(|| {
+                if resolved.model == state.selected_model.as_deref().unwrap_or(&config.model) {
+                    state.active_context_window
+                } else {
+                    0
+                }
+            });
+
         // Build messages list for provider via the Story 11.0a Message-tier assembler
         // (ADR-10-4). `StaticPassthroughAssembler` is byte-identical to the legacy
         // inline `build_api_messages` and ignores the budget; Story 11.6's
@@ -316,10 +377,10 @@ impl LocalTurnDriver {
         // `None` is the reserved eval/replay bypass → fall back to
         // `build_api_messages`. Everything below this line is post-assembly
         // decoration and stays inline.
-        let assembly_budget = if state.active_context_window == 0 {
+        let assembly_budget = if dispatch_window == 0 {
             usize::MAX
         } else {
-            state.active_context_window as usize
+            dispatch_window as usize
         };
         let mut messages = match context_assembler.load().as_ref() {
             Some(assembler) => {
@@ -713,7 +774,7 @@ impl LocalTurnDriver {
                         exposure: exposure.as_ref(),
                         activator: skill_activator,
                         conversation_id: &conversation.id,
-                        context_window: state.active_context_window,
+                        context_window: dispatch_window,
                     }
                 }),
                 activation,
@@ -736,34 +797,6 @@ impl LocalTurnDriver {
                 activation,
                 workspace_path,
             );
-        // --- Model resolution (Story 7.1c) ---
-        let retry_count = state.retry_state.as_ref().map_or(0, |r| r.attempt as u32);
-        let input_tokens = conversation.usage.as_ref().map_or(0, |u| u.prompt_tokens());
-        let explicit_override = agent_snapshot
-            .as_ref()
-            .and_then(|a| {
-                let m = a.model.as_ref()?;
-                if m.is_empty() { None } else { Some(m.clone()) }
-            })
-            .or_else(|| state.selected_model.clone());
-        let req = crate::domain::services::model_router::ModelResolutionRequest {
-            explicit_override,
-            tier_hint: None,
-            step_kind: None,
-            retry_count,
-            input_tokens,
-            fallback_model: config.model.clone(),
-        };
-        let resolved =
-            crate::domain::services::model_router::resolve_effective_model(&req, &config.router);
-        if resolved.escalation_reason != crate::domain::models::EscalationReason::None {
-            tracing::info!(
-                target: "router",
-                "tier escalated: reason={:?} model={}",
-                resolved.escalation_reason,
-                resolved.model
-            );
-        }
         // Story 7.5 AC1.5 — capture resolved model for Turn.model stamping on the
         // first subsequent TurnComplete (the reducer leaves Turn.model empty).
         state.pending_resolved_model = Some(resolved.model.clone());
@@ -853,6 +886,7 @@ impl LocalTurnDriver {
                 Some(skill_activator.clone()),
                 None,
                 recording,
+                route,
             ),
         );
         let handle = if track_child_cleanup {

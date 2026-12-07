@@ -888,6 +888,14 @@ impl RustainAcpAgent {
             temperature: None,
             tools: tools_offered,
         };
+        // Story 23.6: the operator-owned route keyed by this turn's provider and
+        // model, resolved before any request.
+        let route = crate::infrastructure::runtime::failover::TurnRoute::resolve(
+            &self.app_config.failover,
+            provider.as_ref(),
+            &options.model,
+            !options.tools.is_empty(),
+        );
 
         // Already-canceled turns never reach the provider, so they must not
         // carry the recorder either.
@@ -942,6 +950,7 @@ impl RustainAcpAgent {
                 Some(skill_activator),
                 None,
                 recording,
+                route,
             ),
         ));
         drop(tools);
@@ -1151,6 +1160,20 @@ impl RustainAcpAgent {
                                 });
                                 assistant_stop_reason = DomainStopReason::Cancelled;
                                 stop_reason = Some(acp::StopReason::Refusal);
+                            } else if crate::domain::models::failover::is_failover_notice(&message) {
+                                // Story 23.6 AC8: the same client-facing channel as every
+                                // other notice; recorded as a notice, never as answer text.
+                                let rendered = format!("Notice: {message}");
+                                self.send_session_update(
+                                    session_id.clone(),
+                                    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                                        acp::ContentBlock::from(rendered.clone()),
+                                    )),
+                                ).await?;
+                                assistant_notices.push(crate::domain::models::ContentBlockType::AcpNotice {
+                                    text: rendered,
+                                    after_text_bytes: assistant_text.len(),
+                                });
                             }
                         }
                         _ => {}

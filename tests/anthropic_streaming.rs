@@ -557,10 +557,10 @@ data: {\"type\":\"message_stop\"}\n\
 
         match result {
             Ok(_) => panic!("Expected error"),
-            Err(ProviderError::ConnectionFailed(msg)) => {
-                assert!(msg.contains("500"));
+            Err(ProviderError::ServerError { status, .. }) => {
+                assert_eq!(status, 500);
             }
-            Err(other) => panic!("Expected ConnectionFailed, got {:?}", other),
+            Err(other) => panic!("Expected ServerError, got {:?}", other),
         }
         mock.assert_async().await;
     }

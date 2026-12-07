@@ -100,12 +100,16 @@ fn legacy_error(status: u16, headers: &HeaderMap, body: &str) -> ProviderError {
                 tracing::debug!("Rate limited, retry-after: {}s", secs);
             }
             ProviderError::RateLimited {
-                retry_after_ms: retry_after.map(|s| s * 1000),
+                // A quota-labelled body is not a temporary throttle, whatever hint it carries.
+                retry_after_ms: retry_after
+                    .map(|s| s * 1000)
+                    .filter(|_| !crate::adapters::responses::events::usage_limit(body)),
             }
         }
-        code if code >= 500 => {
-            ProviderError::ConnectionFailed(format!("Server error {}: {}", code, body))
-        }
+        code if code >= 500 => ProviderError::ServerError {
+            status: code,
+            detail: body.to_owned(),
+        },
         code => {
             let status = reqwest::StatusCode::from_u16(code)
                 .map(|s| s.to_string())
@@ -388,7 +392,9 @@ impl OpenAiAdapter {
             }
         }
 
+        // A redirect would carry the credential to another origin: follow none (23.6 AC6).
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| ProviderError::ConnectionFailed(e.to_string()))?;
 

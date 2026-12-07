@@ -109,7 +109,10 @@ impl AnthropicAdapter {
             validate_credential(secret.expose_secret())?;
         }
 
+        // A redirect would carry the `x-api-key` header to another origin
+        // (reqwest only strips `Authorization`): refuse to follow any (23.6 AC6).
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| ProviderError::ConnectionFailed(e.to_string()))?;
 
@@ -333,7 +336,7 @@ impl StreamingProvider for AnthropicAdapter {
                 .body(bytes)
                 .send()
                 .await
-                .map_err(|e| crate::adapters::provider::classify_reqwest_error(&e))?;
+                .map_err(|e| crate::adapters::provider::classify_send_error(&e))?;
             let status = response.status();
             tracing::debug!(status = %status, "Response received from {}", self.base_url);
             if status.is_success() {
@@ -370,10 +373,10 @@ impl StreamingProvider for AnthropicAdapter {
                         retry_after_ms: retry_after.map(|s| s * 1000),
                     })
                 }
-                code if code >= 500 => Err(ProviderError::ConnectionFailed(format!(
-                    "Server error {}: {}",
-                    code, body
-                ))),
+                code if code >= 500 => Err(ProviderError::ServerError {
+                    status: code,
+                    detail: body,
+                }),
                 _ => Err(ProviderError::Other(format!("HTTP {}: {}", status, body))),
             };
         };

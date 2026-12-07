@@ -2582,6 +2582,7 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -2727,6 +2728,7 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -2842,6 +2844,7 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -2955,6 +2958,7 @@ mod tests {
                             delegation:
                                 crate::domain::models::launch_spec::DelegationProfile::Child,
                             inherited_skill_restriction: None,
+                            model_route: None,
                         },
                         CancellationToken::new(),
                         None,
@@ -3008,6 +3012,7 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3046,6 +3051,7 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3085,6 +3091,7 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3167,6 +3174,7 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3243,6 +3251,7 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3349,6 +3358,7 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3518,6 +3528,7 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3561,6 +3572,7 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3607,6 +3619,7 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3656,6 +3669,7 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3730,6 +3744,7 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3801,6 +3816,7 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3851,6 +3867,7 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -4016,6 +4033,7 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let handle = runner
             .launch(
@@ -4121,6 +4139,7 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let cancel = CancellationToken::new();
         let mut handle = runner
@@ -4196,6 +4215,7 @@ mod tests {
             isolated: true,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let result = runner
             .launch(
@@ -4384,6 +4404,7 @@ mod tests {
             isolated: true,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let result = runner
             .launch(
@@ -4448,6 +4469,7 @@ mod tests {
             isolated: true,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let deterministic_id = crate::domain::models::AgentId::from_validated("retry-scope-id");
 
@@ -4556,6 +4578,7 @@ mod tests {
                 isolated: true,
                 delegation: DelegationProfile::Child,
                 inherited_skill_restriction: None,
+                model_route: None,
             };
             let result = runner
                 .launch(spec, CancellationToken::new(), None, id.clone())
@@ -5084,6 +5107,7 @@ mod tests {
             isolated: true,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         }
     }
 
@@ -5143,6 +5167,7 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let mut h = runner_a
             .launch(
@@ -5179,6 +5204,7 @@ mod tests {
             isolated: true,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let mut h2 = runner_b
             .launch(
@@ -5237,6 +5263,7 @@ mod tests {
                     isolated: true,
                     delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
                     inherited_skill_restriction: None,
+                    model_route: None,
                 },
                 CancellationToken::new(),
                 None,
@@ -5258,6 +5285,7 @@ mod tests {
                     isolated: false,
                     delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
                     inherited_skill_restriction: None,
+                    model_route: None,
                 },
                 CancellationToken::new(),
                 Some(&parent),
@@ -5295,6 +5323,7 @@ mod tests {
             isolated: true,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let parent = parent_runner
             .launch(
@@ -5326,6 +5355,7 @@ mod tests {
             isolated: true,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let mut nested = runner
             .launch(
@@ -7780,6 +7810,7 @@ mod tests {
             isolated: true,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
 
         let depth_one = runner
@@ -7997,6 +8028,7 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let mut handle = runner
             .launch(
@@ -9312,6 +9344,7 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction,
+            model_route: None,
         };
         let handle = rig
             .runner
@@ -9995,6 +10028,7 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         };
         let handle = runner
             .launch(spec, CancellationToken::new(), None, agent_id.clone())

@@ -1105,6 +1105,14 @@ async fn run_ask_core_with_interrupt(
         tools: tool_defs,
     };
     let model_used = options.model.clone();
+    // Story 23.6: the operator-owned route keyed by this turn's provider and
+    // model, resolved before any request; `Single` when none applies.
+    let route = crate::infrastructure::runtime::failover::TurnRoute::resolve(
+        &app_config.failover,
+        provider.as_ref(),
+        &options.model,
+        !options.tools.is_empty(),
+    );
 
     // The front door's interrupt cancels the turn and its direct Bash child.
     let turn_cancel = interrupt.child_token();
@@ -1215,6 +1223,7 @@ async fn run_ask_core_with_interrupt(
             None,
             execution,
             recording,
+            route,
         ),
     ));
     let mut turn_task = Some(turn_task);
@@ -1506,6 +1515,10 @@ async fn run_ask_core_with_interrupt(
                     }
                     turn_error = Some(parsed);
                     break;
+                } else if crate::domain::models::failover::is_failover_notice(message) {
+                    // Story 23.6 AC8: one body-free notice on the diagnostics channel,
+                    // never on answer stdout, before any replacement answer content.
+                    let _ = writeln!(err, "{message}");
                 }
             }
             // Story 13.1c (AC6): capture the last proposed plan (last-wins).

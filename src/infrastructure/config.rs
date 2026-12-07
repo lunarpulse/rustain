@@ -69,6 +69,7 @@ pub const KNOWN_TOP_LEVEL_FIELDS: &[&str] = &[
     "notifications",
     "markdown",
     "onboarding",
+    "failover",
 ];
 
 /// Top-level keys whose settings were retired: old files and `-c` overrides that still carry
@@ -334,6 +335,40 @@ fn extraction_error(error: figment::Error) -> DomainError {
     config_error(format!("invalid configuration at {key} in {source}"))
 }
 
+/// Story 23.6 AC1/AC6 — the `[failover]` table, read from operator-owned layers
+/// only (never the workspace file, local override or active profile), validated
+/// against the trusted `[provider.*]` entries, and bound to them: a provider
+/// entry the table names must be byte-for-byte the effective one, so an
+/// untrusted layer that shadows its endpoint, credential selector or adapter
+/// cannot receive a switched turn. Runs before any request exists.
+fn trusted_failover(
+    trusted: &Figment,
+    effective: &std::collections::BTreeMap<String, crate::domain::models::ProviderConfig>,
+) -> Result<crate::domain::models::FailoverConfig, DomainError> {
+    let failover: crate::domain::models::FailoverConfig = trusted
+        .extract_inner("failover")
+        .map_err(extraction_error)?;
+    if failover.is_empty() {
+        return Ok(failover);
+    }
+    let providers: std::collections::BTreeMap<String, crate::domain::models::ProviderConfig> =
+        trusted
+            .extract_inner("provider")
+            .map_err(extraction_error)?;
+    failover.validate(&providers).map_err(config_error)?;
+    for id in failover.provider_ids() {
+        let trusted_entry = serde_json::to_value(providers.get(id)).map_err(config_error)?;
+        let effective_entry = serde_json::to_value(effective.get(id)).map_err(config_error)?;
+        if trusted_entry != effective_entry {
+            return Err(config_error(format!(
+                "[failover] provider entry '{id}' is redefined by a layer that is not operator-owned \
+                 (workspace, local override or profile); remove that definition"
+            )));
+        }
+    }
+    Ok(failover)
+}
+
 impl ConfigSnapshot {
     pub(crate) fn capture(cli: &Cli) -> Result<Self, DomainError> {
         let workspace = crate::infrastructure::paths::workspace_dir().map_err(config_error)?;
@@ -578,6 +613,14 @@ impl ConfigSnapshot {
         }
         sandbox.provenance = provenance;
         config.sandbox = sandbox;
+        let operator_failover = trusted_failover(&trusted, &config.provider)?;
+        if config.failover != operator_failover {
+            tracing::warn!(
+                "Ignored `[failover]` from a layer that is not operator-owned (workspace, local \
+                 override or profile)"
+            );
+        }
+        config.failover = operator_failover;
         register_configured_credential_names(&config);
         #[cfg(feature = "models-dev")]
         crate::adapters::models_dev::merge_into_config(&mut config);

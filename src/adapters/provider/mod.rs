@@ -25,3 +25,17 @@ pub fn classify_reqwest_error(e: &reqwest::Error) -> crate::domain::errors::Prov
         crate::domain::errors::ProviderError::ConnectionFailed(e.to_string())
     }
 }
+
+/// [`classify_reqwest_error`] for the one send of a billable request. A failure
+/// to establish the connection proves no request bytes left this host, so it is
+/// the typed [`ConnectFailed`](crate::domain::errors::ProviderError::ConnectFailed)
+/// (displayed exactly like `Offline`); every other failure keeps its class,
+/// including timeouts that may have followed the send.
+#[cfg(any(feature = "anthropic", feature = "openai", feature = "ollama"))]
+pub fn classify_send_error(e: &reqwest::Error) -> crate::domain::errors::ProviderError {
+    if e.is_connect() {
+        crate::domain::errors::ProviderError::ConnectFailed(e.to_string())
+    } else {
+        classify_reqwest_error(e)
+    }
+}

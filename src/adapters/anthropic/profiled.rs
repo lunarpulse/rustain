@@ -25,15 +25,18 @@ fn legacy_error(status: u16, headers: &HeaderMap, body: &str) -> ProviderError {
     match status {
         401 => ProviderError::AuthenticationFailed,
         429 => ProviderError::RateLimited {
+            // A quota-labelled body is not a temporary throttle, whatever hint it carries.
             retry_after_ms: headers
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse::<u64>().ok())
-                .map(|s| s * 1000),
+                .map(|s| s * 1000)
+                .filter(|_| !crate::adapters::responses::events::usage_limit(body)),
         },
-        code if code >= 500 => {
-            ProviderError::ConnectionFailed(format!("Server error {}: {}", code, body))
-        }
+        code if code >= 500 => ProviderError::ServerError {
+            status: code,
+            detail: body.to_owned(),
+        },
         code => {
             let status = reqwest::StatusCode::from_u16(code)
                 .map(|s| s.to_string())

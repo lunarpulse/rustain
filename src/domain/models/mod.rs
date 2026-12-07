@@ -36,6 +36,7 @@ pub mod delegation_restrictions;
 pub mod diff;
 pub mod doc_key;
 pub mod execution_sandbox;
+pub mod failover;
 pub mod filtered_catalog;
 pub mod filtered_skill_catalog;
 mod focus;
@@ -338,6 +339,7 @@ pub use context_ref::{
     MAX_CONTEXT_SUMMARY_BYTES, TopicHead,
 };
 pub use doc_key::DocKey;
+pub use failover::{FailoverConfig, ModelTarget};
 pub use filtered_catalog::FilteredCatalog;
 pub use filtered_skill_catalog::FilteredSkillCatalog;
 pub use launch_spec::AgentLaunchSpec;

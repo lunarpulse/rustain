@@ -60,6 +60,12 @@ pub struct AgentLaunchSpec {
     /// absent to preserve legacy launch serialization byte-for-byte.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited_skill_restriction: Option<crate::domain::models::SkillToolRestriction>,
+    /// Story 23.6: the provider/model targets this child's requests are pinned to
+    /// (role mapping or a route keyed by its model). `None` keeps the legacy
+    /// dispatch: the spec's model on the active provider. Omitted when absent to
+    /// preserve legacy launch serialization byte-for-byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_route: Option<crate::domain::models::failover::ChildRoute>,
 }
 
 #[cfg(test)]
@@ -78,6 +84,7 @@ mod tests {
             isolated,
             delegation: DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
         }
     }
 
