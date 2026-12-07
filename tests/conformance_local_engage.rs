@@ -329,14 +329,27 @@ impl Rig {
         next
     }
 
-    /// Waits for the worker's terminal status stream to end.
+    /// Waits for the worker's terminal status stream to end, then for the registry's status
+    /// bridge (a detached task) to publish the terminal state, which it does only after the
+    /// terminal journal checkpoint: a read that captures the journal revision must not race
+    /// that last append.
     async fn finish(&mut self) {
+        let mut registry_state = self.registry.status_rx(&self.target.attempt).await;
         let mut completed = false;
         while let Some(status) = self.handle.status_rx.recv().await {
             completed |= status == NodeState::Completed;
         }
         assert!(completed, "the worker completes after its reply");
         assert!(self.requests.try_recv().is_err(), "no request after exit");
+        if let Some(state) = registry_state.as_mut() {
+            // Bounded: a journal too full for the checkpoint never publishes; the caller's
+            // own assertions then judge the outcome.
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                state.wait_for(|state| state.is_terminal()),
+            )
+            .await;
+        }
     }
 
     /// Provider requests whose messages carry the instruction text.

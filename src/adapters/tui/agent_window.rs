@@ -1067,7 +1067,9 @@ mod tests {
     #[test]
     fn the_draft_stored_painted_and_sent_are_the_same_admitted_bytes() {
         let mut state = editor("");
-        engage::paste(&mut state, "a\u{1b}b\u{202e}c\r\nd\re\u{7}f");
+        // `ESC` opens a terminal escape: the whole sequence (here a CSI colour) is dropped, and
+        // never the plain character after it.
+        engage::paste(&mut state, "a\u{1b}[31mb\u{202e}c\r\nd\re\u{7}f");
         assert_eq!(draft(&state), "abc\nd\nef");
         // A typed bidi override is dropped, a typed character is not.
         assert_eq!(door(&mut state, Key::Char('\u{202e}')), "Some(Consumed)");

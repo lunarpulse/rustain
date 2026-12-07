@@ -3727,8 +3727,10 @@ mod tests {
             Err(mpsc::error::TryRecvError::Empty)
         ));
         let budget = tree.mailbox_budget(&node).await.unwrap();
-        assert_eq!(budget.reserved_total(), 1);
-        assert_eq!(budget.released_total(), 1);
+        // The writer is rechecked before any mailbox slot is reserved, so the lost writer
+        // refuses with nothing reserved (the rolled-back admission is the obligation).
+        assert_eq!(budget.reserved_total(), 0);
+        assert_eq!(budget.released_total(), 0);
         assert_eq!(budget.current(), 0);
         assert!(
             !tree
@@ -4275,7 +4277,7 @@ mod tests {
         for kill in [true, false] {
             let tree = NodeTree::new();
             let node = AgentId::from_validated("child");
-            let (_commands, _cancel) =
+            let (commands, _cancel) =
                 register_operator_target(&tree, &node, OwnershipKind::Owned).await;
             tree.try_set_state(&node, NodeState::Running).await.unwrap();
             let corr = CorrelationId::new("no-journal");
@@ -4284,6 +4286,7 @@ mod tests {
                 .unwrap();
             let gate = tree.arm_operator_dispatch(&node, &corr).await.unwrap();
             if kill {
+                answer_kill(&tree, &node, commands);
                 tree.cascade_kill(&node, Duration::from_secs(5))
                     .await
                     .unwrap();
@@ -4393,6 +4396,25 @@ mod tests {
         (dir, journal, tree, node, commands)
     }
 
+    /// The runner the registry's kill waits on: on `Op::Kill` it publishes the terminal status
+    /// the real runner publishes (the registry has no runner here, so without this the kill
+    /// times out and reports the node unresponsive).
+    #[cfg(feature = "local-engage")]
+    fn answer_kill(tree: &NodeTree, node: &AgentId, mut commands: mpsc::Receiver<Op>) {
+        let tree = tree.clone();
+        let node = node.clone();
+        tokio::spawn(async move {
+            while let Some(op) = commands.recv().await {
+                if matches!(op, Op::Kill) {
+                    if let Some(status) = tree.status_sender(&node).await {
+                        let _ = status.send(NodeState::Cancelled);
+                    }
+                    break;
+                }
+            }
+        });
+    }
+
     #[cfg(feature = "local-engage")]
     async fn violations(journal: &NodeJournal) -> usize {
         journal.obligation_violations().await.unwrap().len()
@@ -4416,7 +4438,8 @@ mod tests {
     #[cfg(feature = "local-engage")]
     #[tokio::test]
     async fn cascade_kill_discharges_an_armed_operator_obligation() {
-        let (_dir, journal, tree, node, _commands) = kill_rig().await;
+        let (_dir, journal, tree, node, commands) = kill_rig().await;
+        answer_kill(&tree, &node, commands);
         let corr = CorrelationId::new("armed");
         tree.note_obligation_bounded(&node, corr.clone(), usize::MAX)
             .await
@@ -4437,7 +4460,8 @@ mod tests {
     #[cfg(feature = "local-engage")]
     #[tokio::test]
     async fn cascade_kill_violates_a_dispatched_operator_obligation() {
-        let (_dir, journal, tree, node, _commands) = kill_rig().await;
+        let (_dir, journal, tree, node, commands) = kill_rig().await;
+        answer_kill(&tree, &node, commands);
         let corr = CorrelationId::new("dispatched");
         tree.note_obligation_bounded(&node, corr.clone(), usize::MAX)
             .await
@@ -4482,7 +4506,8 @@ mod tests {
     #[cfg(feature = "local-engage")]
     #[tokio::test]
     async fn the_dispatch_gate_refuses_after_the_kill_batch() {
-        let (_dir, _journal, tree, node, _commands) = kill_rig().await;
+        let (_dir, _journal, tree, node, commands) = kill_rig().await;
+        answer_kill(&tree, &node, commands);
         tree.cascade_kill(&node, Duration::from_secs(5))
             .await
             .unwrap();
@@ -4497,7 +4522,8 @@ mod tests {
     #[cfg(feature = "local-engage")]
     #[tokio::test]
     async fn cascade_kill_still_violates_an_ordinary_obligation() {
-        let (_dir, journal, tree, node, _commands) = kill_rig().await;
+        let (_dir, journal, tree, node, commands) = kill_rig().await;
+        answer_kill(&tree, &node, commands);
         tree.note_obligation(&node, CorrelationId::new("ordinary"))
             .await;
         tree.cascade_kill(&node, Duration::from_secs(5))

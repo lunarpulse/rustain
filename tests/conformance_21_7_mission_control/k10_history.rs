@@ -291,13 +291,15 @@ async fn enter_opens_the_selected_conversation_in_the_stage_and_the_shell_is_rea
         InputAction::OpenHistoryEntry("b".to_owned())
     );
 
-    // The loop's effect for an id that is not open: the loaded conversation becomes the
-    // active tab's transcript, then the window closes and the Stage owns focus.
+    // The loop's effect for an id that is not open: a new tab takes the loaded conversation
+    // (its own render state, as in production), then the window closes and the Stage owns
+    // focus.
     let mut turn = Turn::new("fixture-model".into(), 0);
     turn.push_part(|id| TurnPart::Prose {
         id,
         text: opened.to_owned(),
     });
+    rig.f.tabs.create_tab();
     let conversation = &mut rig.f.tabs.active_tab_mut().conversation;
     conversation.turns = vec![turn];
     conversation.rebuild_messages_mirror();
