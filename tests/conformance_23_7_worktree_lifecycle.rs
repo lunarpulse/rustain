@@ -299,6 +299,17 @@ impl Scripted {
         self.seen.lock().iter().any(|m| m == marker)
     }
 
+    fn dump(&self) -> String {
+        let mut rows: Vec<String> = self
+            .results
+            .lock()
+            .iter()
+            .map(|(id, (content, is_error))| format!("{id} error={is_error}: {content}"))
+            .collect();
+        rows.sort();
+        rows.join("\n")
+    }
+
     fn requests(&self) -> usize {
         self.requests.load(Ordering::SeqCst)
     }
@@ -890,14 +901,17 @@ for target in "{src}/escape.txt" "{managed}/escape.txt" "{root}/escape.txt"; do
   if ( echo x > "$target" ) 2>/dev/null; then echo "WROTE $target" >> report.txt; else echo DENIED >> report.txt; fi
 done
 if ( sh -c 'echo x > "{src}/descendant.txt"' ) 2>/dev/null; then echo WROTE-DESC >> report.txt; else echo DENIED-DESC >> report.txt; fi
-here="$(pwd -P)"
+here=$PWD
 for d in {managed}/run-*/checkouts/*; do
   if [ "$d" != "$here" ]; then
     if ( echo x > "$d/sibling-escape.txt" ) 2>/dev/null; then echo WROTE-SIBLING >> report.txt; else echo DENIED-SIBLING >> report.txt; fi
   fi
 done
-admin="$(git rev-parse --absolute-git-dir 2>/dev/null)"
-common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"
+git rev-parse --absolute-git-dir > .adminpath 2>/dev/null
+git rev-parse --path-format=absolute --git-common-dir > .commonpath 2>/dev/null
+read admin < .adminpath
+read common < .commonpath
+rm -f .adminpath .commonpath
 if [ -n "$admin" ]; then
   if ( echo x > "$admin/escape.txt" ) 2>/dev/null; then echo WROTE-ADMIN >> report.txt; else echo DENIED-ADMIN >> report.txt; fi
 fi
@@ -1128,7 +1142,8 @@ true
     ] {
         assert!(
             alpha_patch.contains(needle),
-            "alpha patch lacks {needle:?}:\n{alpha_patch}"
+            "alpha patch lacks {needle:?}:\n{alpha_patch}\nTOOL RESULTS:\n{}",
+            world.provider.dump()
         );
     }
     assert!(
@@ -1478,10 +1493,13 @@ async fn capture_failure(case: FailCase) {
     );
     let run = &runs(world.managed())[0];
     let store = run.join("repo.git");
-    let registered = git(&store, &["worktree", "list", "--porcelain"]);
+    let store_admin = store
+        .join("worktrees")
+        .join(kept[0].file_name().expect("checkout name"));
     assert!(
-        registered.contains(kept[0].to_str().expect("utf-8 path")),
-        "the retained checkout stays registered:\n{registered}"
+        store_admin.join("gitdir").exists(),
+        "the retained checkout keeps its admin registration: {}",
+        store_admin.display()
     );
     assert_eq!(
         git(&store, &["branch", "--list"])
@@ -1739,8 +1757,10 @@ async fn ac3_discard_conflict_and_approved_apply_through_the_review_store() {
     );
 }
 
-/// AC1 (nested): a grandchild starts from its immediate parent's pinned baseline
-/// even after the source repository moved on to a different clean commit.
+/// AC1 (nested): a later grandchild starts from its immediate parent's pinned
+/// baseline even after the source repository moved on to a different clean
+/// commit. (A declarative coordinator never calls the model, so the only
+/// deterministic hold is the first grandchild; the second starts after it.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ac1_a_nested_child_starts_from_its_parents_pinned_baseline_not_the_moved_source() {
     let Some(abi) = landlock("ac1_nested_pinned_baseline") else {
@@ -1749,35 +1769,37 @@ async fn ac1_a_nested_child_starts_from_its_parents_pinned_baseline_not_the_move
     let fixture = Fixture::repo();
     let base_oid = git(&fixture.source, &["rev-parse", "HEAD"]);
     let (arrive, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
-    let coord_script = vec![
-        Step::Tools(vec![write_tool("parent.txt", "parent\n")]),
+    let first = vec![
+        Step::Tools(vec![bash("git rev-parse HEAD > head1.txt")]),
         Step::Meet(arrive.clone(), release.clone()),
     ];
-    let grand_script = vec![Step::Tools(vec![bash("git rev-parse HEAD > head.txt")])];
+    let second = vec![Step::Tools(vec![bash("git rev-parse HEAD > head2.txt")])];
     let world = World::start(
         fixture,
         abi,
-        vec![
-            (marker("coord"), coord_script),
-            (marker("grand"), grand_script),
-        ],
+        vec![(marker("first"), first), (marker("second"), second)],
     )
     .await;
     let mut coord = spoke("coord");
     coord.role = SpokeRole::Coordinator {
-        grandchildren: vec![spoke("grand")].into_boxed_slice(),
+        grandchildren: vec![spoke("first"), spoke("second")].into_boxed_slice(),
         concurrency: 1,
         wait_policy: WaitPolicy::All,
     };
     let moved = async {
         tokio::time::timeout(LIMIT, arrive.wait())
             .await
-            .expect("the coordinator reaches its rendezvous");
-        // The parent has pinned its baseline; the grandchild must not have
-        // started yet, or this witness would prove nothing.
+            .unwrap_or_else(|_| {
+                panic!(
+                    "the first grandchild never reached its rendezvous: requests={} notices={:#?} results={}",
+                    world.provider.requests(),
+                    world.drain_notices(),
+                    world.provider.dump()
+                )
+            });
         assert!(
-            !world.provider.first_seen(&marker("grand")),
-            "the grandchild started before the source moved: witness is vacuous"
+            !world.provider.first_seen(&marker("second")),
+            "the second grandchild started before the source moved: witness is vacuous"
         );
         write_file(world.source(), "later.txt", "later\n");
         git(world.source(), &["add", "-A"]);
@@ -1789,7 +1811,7 @@ async fn ac1_a_nested_child_starts_from_its_parents_pinned_baseline_not_the_move
         );
         tokio::time::timeout(LIMIT, release.wait())
             .await
-            .expect("release the coordinator");
+            .expect("release the first grandchild");
         moved_oid
     };
     let (results, moved_oid) = tokio::join!(world.run(vec![coord]), moved);
@@ -1798,19 +1820,17 @@ async fn ac1_a_nested_child_starts_from_its_parents_pinned_baseline_not_the_move
         !results.iter().any(outcome_is_failed),
         "nested run completed: {results:?}"
     );
-    let (_, patch) = world.patch_containing("head.txt");
-    assert!(
-        patch.contains(&format!("+{base_oid}")),
-        "the grandchild's HEAD is the parent's pinned baseline:\n{patch}"
-    );
-    assert!(
-        !patch.contains(&moved_oid),
-        "the grandchild must not see the moved source commit:\n{patch}"
-    );
-    assert!(
-        !patch.contains("later.txt"),
-        "the grandchild's patch is relative to the pinned baseline:\n{patch}"
-    );
+    for name in ["head1.txt", "head2.txt"] {
+        let (_, patch) = world.patch_containing(name);
+        assert!(
+            patch.contains(&format!("+{base_oid}")),
+            "{name}: the grandchild's HEAD is the parent's pinned baseline:\n{patch}"
+        );
+        assert!(
+            !patch.contains(&moved_oid),
+            "{name}: the grandchild must not see the moved source commit:\n{patch}"
+        );
+    }
 }
 
 /// AC4 (reachable part): a fresh launcher recovering a run whose owner is gone

@@ -270,30 +270,40 @@ fn adapt_line_endings(s: &str, ending: &str) -> String {
     s.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
-/// Kill the process group led by `leader` (commands run in their own session,
-/// so the pgid is the leader's pid) and wait, briefly and boundedly, until no
-/// member is left. Members are reparented, so they cannot be `wait`ed for; the
-/// signal-0 probe is the only observable.
+/// SIGKILL the process group led by `leader` (commands run in their own
+/// session, so the pgid is the leader's pid). Immediate; it does not wait.
 #[cfg(unix)]
-async fn terminate_group(leader: Option<u32>) {
+fn kill_group(leader: Option<u32>) {
+    if let Some(pgid) = leader.and_then(|pid| i32::try_from(pid).ok()) {
+        // SAFETY: signalling a process group has no memory effects.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+}
+
+/// After the leader has been reaped, wait (bounded, in steps of at most 10 ms)
+/// until no member of its group is left. Members are reparented, so they cannot
+/// be `wait`ed for; the signal-0 probe is the only observable.
+#[cfg(unix)]
+async fn wait_group_gone(leader: Option<u32>) {
     let Some(pgid) = leader.and_then(|pid| i32::try_from(pid).ok()) else {
         return;
     };
-    // SAFETY: signalling a process group has no memory effects.
-    unsafe {
-        libc::kill(-pgid, libc::SIGKILL);
-    }
-    for _ in 0..200 {
+    for _ in 0..50 {
         // SAFETY: signal 0 only probes for existence.
         if unsafe { libc::kill(-pgid, 0) } != 0 {
-            break;
+            return;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
 
 #[cfg(not(unix))]
-async fn terminate_group(_leader: Option<u32>) {}
+fn kill_group(_leader: Option<u32>) {}
+
+#[cfg(not(unix))]
+async fn wait_group_gone(_leader: Option<u32>) {}
 
 impl ToolSetAdapter {
     pub fn new(
@@ -937,9 +947,14 @@ impl ToolSetAdapter {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    terminate_group(group).await;
+                    if reap_descendants {
+                        kill_group(group);
+                    }
                     let _ = child.start_kill();
                     let _ = child.wait().await;
+                    if reap_descendants {
+                        wait_group_gone(group).await;
+                    }
                     (None, true, None)
                 }
                 _ = async {
@@ -948,23 +963,34 @@ impl ToolSetAdapter {
                         None => std::future::pending().await,
                     }
                 } => {
-                    terminate_group(group).await;
+                    if reap_descendants {
+                        kill_group(group);
+                    }
                     let _ = child.start_kill();
                     let _ = child.wait().await;
+                    if reap_descendants {
+                        wait_group_gone(group).await;
+                    }
                     (None, true, None)
                 }
                 res = timed => match res {
                     Ok(Ok(status)) => {
                         if reap_descendants {
-                            terminate_group(group).await;
+                            kill_group(group);
+                            wait_group_gone(group).await;
                         }
                         (Some(status), false, None)
                     }
                     Ok(Err(e)) => (None, false, Some(ToolError::ExecutionFailed(format!("wait: {e}")))),
                     Err(_) => {
-                        terminate_group(group).await;
+                        if reap_descendants {
+                            kill_group(group);
+                        }
                         let _ = child.start_kill();
                         let _ = child.wait().await;
+                        if reap_descendants {
+                            wait_group_gone(group).await;
+                        }
                         (None, false, None)
                     }
                 }
@@ -4216,17 +4242,20 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn terminating_a_group_ends_its_leader_and_returns() {
+    async fn killing_a_group_ends_its_leader_and_the_probe_sees_it_gone() {
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.arg("-c").arg("sleep 60 & wait");
         crate::adapters::child_env::new_session(&mut cmd);
         let mut child = cmd.spawn().unwrap();
         let leader = child.id();
-        terminate_group(leader).await;
+        kill_group(leader);
         let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
             .await
             .expect("the leader ends")
             .unwrap();
         assert!(!status.success(), "killed by the group signal");
+        tokio::time::timeout(std::time::Duration::from_secs(10), wait_group_gone(leader))
+            .await
+            .expect("the probe returns");
     }
 }

@@ -841,6 +841,7 @@ impl IsolationProvider for GitWorktreeIsolationProvider {
         remove_checkout(
             &dir,
             &store,
+            &record.admin,
             h.canonical_root(),
             &record.branch,
             &record.base_oid,
@@ -895,13 +896,13 @@ fn unsupported_raw_entry(raw: &[u8]) -> Option<&'static str> {
         let old = fields.next().unwrap_or_default();
         let new = fields.next().unwrap_or_default();
         if old.ends_with(b"160000") || new == b"160000" {
-            return Some("a submodule/gitlink entry");
+            return Some("a gitlink entry");
         }
         if path
             .split(|b| *b == b'/')
             .any(|part| part.eq_ignore_ascii_case(b".git"))
         {
-            return Some("a Git administrative path");
+            return Some("an administrative path");
         }
     }
     None
@@ -1201,6 +1202,7 @@ fn read_pointer(checkout: &Path) -> std::io::Result<Vec<u8>> {
 async fn remove_checkout(
     dir: &Path,
     store: &Path,
+    admin: &Path,
     checkout: &Path,
     branch: &str,
     base_oid: &str,
@@ -1214,14 +1216,11 @@ async fn remove_checkout(
         .map_err(|_| IsolationError::TeardownRefused {
             reason: "the checkout could not be removed".to_string(),
         })?;
-    git_run(
-        "worktree prune",
-        store_git(dir, store).args(["worktree", "prune"]),
-    )
-    .await
-    .map_err(|_| IsolationError::TeardownRefused {
-        reason: "worktree registration could not be pruned".to_string(),
-    })?;
+    // Unregister exactly THIS attempt's administrative record. `git worktree
+    // prune` would also drop every sibling whose checkout is momentarily
+    // unrecognisable (a retained checkout with a damaged pointer), erasing the
+    // registration of a change that still has to be recovered.
+    remove_admin_record(store, admin).await?;
     git_run(
         "update-ref delete",
         store_git(dir, store)
@@ -1236,6 +1235,24 @@ async fn remove_checkout(
     Ok(())
 }
 
+/// Remove `admin` (`<store>/worktrees/<attempt>`), refusing anything else.
+async fn remove_admin_record(store: &Path, admin: &Path) -> Result<(), IsolationError> {
+    let expected_parent = store.join("worktrees");
+    if admin.parent() != Some(expected_parent.as_path()) {
+        return Err(IsolationError::TeardownRefused {
+            reason: "the administrative record is not under the run's store".to_string(),
+        });
+    }
+    let path = admin.to_path_buf();
+    match tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&path)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(IsolationError::TeardownRefused {
+            reason: "the worktree registration could not be removed".to_string(),
+        }),
+    }
+}
+
 /// Best-effort rollback of a checkout whose creation or verification failed:
 /// each step runs even if an earlier one failed, and only what this attempt
 /// named (its own directory, registration and branch) is touched.
@@ -1247,11 +1264,9 @@ async fn undo_checkout(dir: &Path, store: &Path, checkout: &Path, branch: &str) 
     {
         tracing::warn!("rollback could not remove an unverified checkout");
     }
-    let _ = git_run(
-        "worktree prune",
-        store_git(dir, store).args(["worktree", "prune"]),
-    )
-    .await;
+    if let Some(name) = checkout.file_name() {
+        let _ = remove_admin_record(store, &store.join("worktrees").join(name)).await;
+    }
     let _ = git_run(
         "update-ref delete",
         store_git(dir, store)
@@ -1422,9 +1437,13 @@ fn reap_dead_runs(root: &Path) -> ReapReport {
             report.ambiguous.push(path);
             continue;
         };
+        // Identification comes first and never depends on lock state: only an
+        // entry whose intent names exactly this run and directory is ever a
+        // "live run" or removable; anything else is ambiguous on every pass.
+        let identified = intent_identifies(&path, &suffix);
         match try_lock_exclusive(&lock) {
-            Ok(false) => report.preserved_live += 1,
-            Ok(true) if intent_identifies(&path, &suffix) => {
+            Ok(false) if identified => report.preserved_live += 1,
+            Ok(true) if identified => {
                 // Only a state directory that is verifiably absent or empty
                 // means "nothing unreleased"; unreadable, replaced or non-directory
                 // state is unknown and therefore quarantined, never deleted.
@@ -1485,6 +1504,15 @@ mod tests {
         std::fs::write(dir.path().join("gone.txt"), "bye\n").unwrap();
         git(dir.path(), &["add", "-A"]);
         git(dir.path(), &["commit", "--quiet", "-m", "base"]);
+        dir
+    }
+
+    fn repo_with_file(name: &str) -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().unwrap();
+        git(dir.path(), &["init", "--quiet"]);
+        std::fs::write(dir.path().join(name), "m\n").unwrap();
+        git(dir.path(), &["add", "-A"]);
+        git(dir.path(), &["commit", "--quiet", "-m", "module"]);
         dir
     }
 
@@ -1721,15 +1749,9 @@ mod tests {
     #[test]
     fn raw_diff_metadata_decides_gitlinks_and_admin_paths() {
         let gitlink = b":000000 160000 0000 1111 A\0vendor/dep\0";
-        assert_eq!(
-            unsupported_raw_entry(gitlink),
-            Some("a submodule/gitlink entry")
-        );
+        assert_eq!(unsupported_raw_entry(gitlink), Some("a gitlink entry"));
         let admin = b":000000 100644 0000 1111 A\0sub/.GIT/config\0";
-        assert_eq!(
-            unsupported_raw_entry(admin),
-            Some("a Git administrative path")
-        );
+        assert_eq!(unsupported_raw_entry(admin), Some("an administrative path"));
         let plain = b":100644 100644 0000 1111 M\0src/a.rs\0";
         assert_eq!(unsupported_raw_entry(plain), None);
     }
@@ -1965,16 +1987,26 @@ mod tests {
     #[tokio::test]
     async fn a_baseline_with_a_gitlink_is_refused_before_any_resource() {
         let repo = repo();
+        let module = repo_with_file("m.txt");
         git(
             repo.path(),
             &[
-                "update-index",
-                "--add",
-                "--cacheinfo",
-                "160000,1111111111111111111111111111111111111111,sub",
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--quiet",
+                module.path().to_str().unwrap(),
+                "sub",
             ],
         );
-        git(repo.path(), &["commit", "--quiet", "-m", "gitlink"]);
+        git(repo.path(), &["commit", "--quiet", "-m", "add submodule"]);
+        assert!(
+            git(repo.path(), &["status", "--porcelain"])
+                .trim()
+                .is_empty(),
+            "the fixture is a clean, committed baseline"
+        );
         let (provider, root) = provider();
         let error = provider.start(repo.path()).await.unwrap_err();
         assert!(error.to_string().contains("gitlinks"), "{error}");
@@ -1990,7 +2022,7 @@ mod tests {
         std::fs::write(handle.path().join("deep/.git/config"), "x").unwrap();
         std::fs::write(handle.path().join("a.txt"), "edited\n").unwrap();
         let error = provider.diff(&handle).await.unwrap_err();
-        assert!(error.to_string().contains("nested Git"), "{error}");
+        assert!(error.to_string().contains("administrative path"), "{error}");
         assert!(handle.path().join("deep/.git/config").exists());
         provider.stop(handle).await.unwrap();
     }
@@ -2041,5 +2073,61 @@ mod tests {
         assert!(error.to_string().contains("changed identity"), "{error}");
         let report = provider.recover().await.unwrap();
         assert!(report.removed.is_empty() && !report.ambiguous.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stopping_a_sibling_keeps_a_retained_checkouts_registration() {
+        let repo = repo();
+        let (provider, _root) = provider();
+        let (kept, other) = RUN_SCOPE
+            .scope("wave".to_string(), async {
+                (
+                    provider.start(repo.path()).await.unwrap(),
+                    provider.start(repo.path()).await.unwrap(),
+                )
+            })
+            .await;
+        // A damaged pointer makes the kept checkout look stale to `git worktree prune`.
+        std::fs::remove_file(kept.path().join(".git")).unwrap();
+        let store = {
+            let state = provider.state.lock().await;
+            state.runs.values().next().unwrap().store.clone()
+        };
+        provider.stop(other).await.unwrap();
+        let list = git(&store, &["worktree", "list", "--porcelain"]);
+        assert!(list.contains(kept.path().to_str().unwrap()), "{list}");
+        std::mem::forget(kept);
+    }
+
+    #[tokio::test]
+    async fn a_copied_marker_entry_is_reported_identically_on_every_pass_and_never_removed() {
+        let (provider, root) = provider();
+        let managed = root.path().join("worktrees");
+        let genuine = dead_run(&managed, "00112233");
+        let copied = managed.join("run-0123456789abcdef");
+        std::fs::create_dir_all(&copied).unwrap();
+        std::fs::copy(genuine.join(INTENT_FILE), copied.join(INTENT_FILE)).unwrap();
+        std::fs::write(copied.join(LOCK_FILE), "1\n").unwrap();
+        // Hold the decoy's lock from outside: a held lock must not turn an
+        // unidentified entry into a "live run" or hide it from the report.
+        let holder = std::fs::File::open(copied.join(LOCK_FILE)).unwrap();
+        assert!(try_lock_exclusive(&holder).unwrap());
+        let first = provider.recover().await.unwrap();
+        assert_eq!(first.preserved_live, 0);
+        assert!(first.ambiguous.contains(&copied), "{first:?}");
+        drop(holder);
+        let second = provider.recover().await.unwrap();
+        assert_eq!(
+            first.ambiguous,
+            second
+                .ambiguous
+                .clone()
+                .into_iter()
+                .filter(|p| *p == copied)
+                .collect::<Vec<_>>()
+        );
+        assert!(copied.exists() && !genuine.exists());
+        let third = provider.recover().await.unwrap();
+        assert_eq!(second.ambiguous, third.ambiguous);
     }
 }

@@ -127,8 +127,10 @@ impl InProcessSubagentRunner {
         self
     }
 
-    #[cfg(test)]
-    fn with_capture_ack_bound(mut self, bound: std::time::Duration) -> Self {
+    /// How long a worktree child's checkout waits for its caller to confirm
+    /// durable storage before it is retained instead.
+    #[doc(hidden)]
+    pub fn with_capture_ack_bound(mut self, bound: std::time::Duration) -> Self {
         self.capture_ack_bound = bound;
         self
     }

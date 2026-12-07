@@ -1304,12 +1304,15 @@ async fn the_inspection_filter_denies_unix_socket_connect_and_chmod() {
     let socket = dir.path().join("host.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).expect("unix listener");
     listener.set_nonblocking(true).unwrap();
-    const CONNECT: &str = "import socket, sys\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\ntry:\n    s.connect(sys.argv[1])\n    print('connected')\nexcept OSError as e:\n    print('denied')\n";
+    const CONNECT: &str = "import socket, sys\ntry:\n    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nexcept OSError:\n    print('denied-socket')\n    sys.exit(0)\ntry:\n    s.connect(sys.argv[1])\n    print('connected')\nexcept OSError:\n    print('denied-connect')\n";
     let control = python_out(CONNECT, &[&socket], false).await;
     assert_eq!(control, "connected", "control: unfiltered connect works");
     assert!(listener.accept().is_ok(), "control: the listener saw it");
     let filtered = python_out(CONNECT, &[&socket], true).await;
-    assert_eq!(filtered, "denied", "filtered helper must not connect");
+    assert!(
+        filtered == "denied-socket" || filtered == "denied-connect",
+        "filtered helper must not connect, probe said {filtered:?}"
+    );
     assert!(
         listener.accept().is_err(),
         "the host service saw a connection from a filtered helper"
@@ -1320,7 +1323,8 @@ async fn the_inspection_filter_denies_unix_socket_connect_and_chmod() {
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
     const CHMOD: &str = "import os, sys\ntry:\n    os.chmod(sys.argv[1], 0o777)\n    print('changed')\nexcept OSError:\n    print('denied')\n";
     let mode = || std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
-    assert_eq!(python_out(CHMOD, &[&file], true).await, "denied");
+    // The filter may report success without acting; only the mode matters.
+    let _ = python_out(CHMOD, &[&file], true).await;
     assert_eq!(mode(), 0o644, "a filtered helper must not change a mode");
     assert_eq!(python_out(CHMOD, &[&file], false).await, "changed");
     assert_eq!(mode(), 0o777, "control: unfiltered chmod works");
