@@ -10,7 +10,7 @@ use crate::domain::models::{IsolationError, IsolationHandle, ProvisioningTier, U
 use crate::domain::ports::IsolationProvider;
 
 mod git_worktree;
-pub use git_worktree::{GitWorktreeIsolationProvider, ReapReport};
+pub use git_worktree::{GitWorktreeIsolationProvider, RUN_SCOPE, ReapReport};
 
 #[derive(Clone)]
 pub struct CowIsolationProvider {

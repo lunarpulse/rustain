@@ -56,6 +56,13 @@ pub struct InProcessSubagentRunner {
     /// outlives its immediate parent's allowance.
     child_deadlines:
         Arc<tokio::sync::Mutex<std::collections::HashMap<AgentId, tokio::time::Instant>>>,
+    /// Story 23.7 (AC3): a worktree child waits here for its caller to confirm
+    /// the captured change is durably stored (or discarded) before its checkout
+    /// is released.
+    capture_acks: Arc<
+        tokio::sync::Mutex<std::collections::HashMap<AgentId, tokio::sync::oneshot::Sender<()>>>,
+    >,
+    capture_ack_bound: std::time::Duration,
     #[cfg(feature = "session-visit")]
     session_history: Option<Arc<SessionHistory>>,
 }
@@ -105,6 +112,8 @@ impl InProcessSubagentRunner {
             ),
             child_time_limit: None,
             child_deadlines: Arc::default(),
+            capture_acks: Arc::default(),
+            capture_ack_bound: CAPTURE_ACK_BOUND,
             #[cfg(feature = "session-visit")]
             session_history: None,
         }
@@ -115,6 +124,12 @@ impl InProcessSubagentRunner {
     pub fn with_fan_out_caps(mut self, global: usize, per_parent: usize) -> Self {
         self.live_children =
             crate::infrastructure::subagent::LiveChildLimiter::new(global, per_parent);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_capture_ack_bound(mut self, bound: std::time::Duration) -> Self {
+        self.capture_ack_bound = bound;
         self
     }
 
@@ -249,6 +264,20 @@ impl SubagentRunner for InProcessSubagentRunner {
 
         // 3. Derive child cancellation token
         let child_cancel = cancel.child_token();
+        // Story 23.7 (AC5): the deadline runs from admission through workspace
+        // provisioning, provider connection and tool work. The guard stops the
+        // watchdog on every exit, early returns included.
+        let finished = CancellationToken::new();
+        let finish_guard = finished.clone().drop_guard();
+        if let Some(deadline) = child_deadline {
+            spawn_deadline_watchdog(
+                deadline,
+                child_cancel.clone(),
+                finished,
+                self.event_bus.clone(),
+                agent_id.clone(),
+            );
+        }
         let subagent_type = String::from("in-process"); // overridden by caller via TaskHandle
 
         // 4. Generate the task id; the node identity is caller-chosen.
@@ -339,7 +368,22 @@ impl SubagentRunner for InProcessSubagentRunner {
                     )));
                 }
             }
-            let handle = match self.isolation.start(base_workspace).await {
+            // Siblings of one wave share a pinned store (the wave coordinator
+            // is the run identity); a nested child starts from its parent's
+            // checkout and a direct launch gets its own run.
+            let run_scope = match parent {
+                None => crate::infrastructure::orchestrator::decode_nonce_qualified(&agent_id)
+                    .map(|(coordinator, _, _)| coordinator.as_str().to_string()),
+                Some(_) => None,
+            };
+            let started = tokio::select! {
+                biased;
+                _ = child_cancel.cancelled() => Err(crate::domain::models::IsolationError::FailClosed {
+                    reason: "cancelled while the workspace was being provisioned".to_string(),
+                }),
+                started = start_isolation(&self.isolation, base_workspace, run_scope) => started,
+            };
+            let handle = match started {
                 Ok(h) => h,
                 Err(error) => {
                     let _ = self.authority.settle(&child_token.id).await;
@@ -410,8 +454,8 @@ impl SubagentRunner for InProcessSubagentRunner {
         let deadlines_for_spawn = self.child_deadlines.clone();
         let deadline_key = agent_id.clone();
         let notice_agent = agent_id.clone();
-        let finished = CancellationToken::new();
-        let finished_for_spawn = finished.clone();
+        let acks_for_spawn = self.capture_acks.clone();
+        let ack_bound = self.capture_ack_bound;
         if let Some(deadline) = child_deadline {
             self.child_deadlines
                 .lock()
@@ -432,6 +476,8 @@ impl SubagentRunner for InProcessSubagentRunner {
             // Declared first, dropped last: the live-child slot spans the
             // child's whole life through workspace teardown.
             let _live_permit = live_permit;
+            // Dropped after teardown: stops the deadline watchdog.
+            let _finish_guard = finish_guard;
             let result = std::panic::AssertUnwindSafe(run_child(
                 spec,
                 provider,
@@ -488,6 +534,26 @@ impl SubagentRunner for InProcessSubagentRunner {
                         // child is the only other copy of its change, so an
                         // undelivered patch keeps it.
                         let handed_off = match diff_deliver {
+                            Some(tx)
+                                if backend
+                                    == crate::domain::models::ProvisioningTier::GitWorktree =>
+                            {
+                                // Delivery proves only that a receiver existed. The
+                                // checkout is released after the caller confirms the
+                                // change is durably stored (or discarded).
+                                let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                                acks_for_spawn
+                                    .lock()
+                                    .await
+                                    .insert(notice_agent.clone(), ack_tx);
+                                let delivered = tx.send(d).is_ok();
+                                let acked = delivered
+                                    && tokio::time::timeout(ack_bound, ack_rx)
+                                        .await
+                                        .is_ok_and(|ack| ack.is_ok());
+                                acks_for_spawn.lock().await.remove(&notice_agent);
+                                acked
+                            }
                             Some(tx) => tx.send(d).is_ok(),
                             None => true,
                         };
@@ -497,7 +563,7 @@ impl SubagentRunner for InProcessSubagentRunner {
                             notice(
                                 crate::domain::models::NoticeLevel::Warning,
                                 format!(
-                                    "The change of {} could not be handed off for review; its {} is retained at {} for recovery.",
+                                    "The change of {} was not confirmed as durably stored for review; its {} is retained at {} for recovery.",
                                     notice_agent.as_str(),
                                     backend.label(),
                                     scratch_path.display()
@@ -555,7 +621,6 @@ impl SubagentRunner for InProcessSubagentRunner {
                 }
             }
             deadlines_for_spawn.lock().await.remove(&deadline_key);
-            finished_for_spawn.cancel();
 
             if let Err(panic_payload) = result {
                 let msg = format!("{:?}", panic_payload);
@@ -699,16 +764,6 @@ impl SubagentRunner for InProcessSubagentRunner {
             }
         });
 
-        if let Some(deadline) = child_deadline {
-            spawn_deadline_watchdog(
-                deadline,
-                child_cancel.clone(),
-                finished,
-                self.event_bus.clone(),
-                agent_id.clone(),
-            );
-        }
-
         Ok(TaskHandle {
             agent_id,
             status_rx,
@@ -731,7 +786,32 @@ impl SubagentRunner for InProcessSubagentRunner {
             patch_provenance,
         })
     }
+
+    async fn release_capture(&self, agent_id: &AgentId) {
+        if let Some(ack) = self.capture_acks.lock().await.remove(agent_id) {
+            let _ = ack.send(());
+        }
+    }
 }
+
+async fn start_isolation(
+    isolation: &Arc<dyn IsolationProvider>,
+    lower: &std::path::Path,
+    run_scope: Option<String>,
+) -> Result<crate::domain::models::IsolationHandle, crate::domain::models::IsolationError> {
+    match run_scope {
+        Some(scope) => {
+            crate::adapters::isolation::RUN_SCOPE
+                .scope(scope, isolation.start(lower))
+                .await
+        }
+        None => isolation.start(lower).await,
+    }
+}
+
+/// How long a worktree child's checkout waits for its caller to confirm the
+/// captured change is durably stored; without it the checkout is retained.
+const CAPTURE_ACK_BOUND: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Story 23.7 (AC7): the immediate-parent identity a launch is counted under.
 /// A nested launch counts against its parent handle; a root launch counts
@@ -1678,7 +1758,37 @@ async fn run_child(
         pending_injected_headers.clear();
 
         // Stream completion
-        let stream_result = provider.stream_completion(messages.clone(), options).await;
+        // Story 23.7 (AC5): a provider that blocks before returning its stream
+        // is raced against cancellation (the child deadline cancels it).
+        let stream_result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                emit_status(
+                    NodeState::Cancelled,
+                    &status_tx,
+                    &bridge_tx,
+                    &child_state,
+                    &spool,
+                    &task_id,
+                    &subagent_type,
+                    &agent_id,
+                    started_at_ms,
+                )
+                .await;
+                drain_mailbox(
+                    &mailbox_budget,
+                    &mut parked_queue,
+                    &mut command_rx,
+                    &event_bus,
+                    &agent_id,
+                    &mut pending_injected_headers,
+                    &mut mailbox_drained,
+                )
+                .await;
+                return;
+            }
+            result = provider.stream_completion(messages.clone(), options) => result,
+        };
         let mut stream = match stream_result {
             Ok(s) => s,
             Err(e) => {
@@ -10283,7 +10393,8 @@ mod tests {
         let refused = runner
             .launch(plain_launch_spec(), cancel.clone(), None, AgentId::new())
             .await
-            .expect_err("one over the cap is refused");
+            .err()
+            .expect("one over the cap is refused");
         match refused {
             SubagentError::FanOutRefused {
                 scope,
@@ -10337,7 +10448,8 @@ mod tests {
                 spoke(&wave_one, "b"),
             )
             .await
-            .expect_err("second spoke of the same wave exceeds its parent cap");
+            .err()
+            .expect("second spoke of the same wave exceeds its parent cap");
         assert!(matches!(
             refused,
             SubagentError::FanOutRefused {
@@ -10431,7 +10543,8 @@ mod tests {
                 AgentId::new(),
             )
             .await
-            .expect_err("a zero cap denies");
+            .err()
+            .expect("a zero cap denies");
         assert!(matches!(refused, SubagentError::FanOutRefused { .. }));
         assert_eq!(
             isolation.starts.load(std::sync::atomic::Ordering::SeqCst),
@@ -10535,7 +10648,7 @@ mod tests {
         assert_ne!(a.effective_workspace, b.effective_workspace);
         assert_eq!(await_terminal(&mut a).await, NodeState::Completed);
         assert_eq!(await_terminal(&mut b).await, NodeState::Completed);
-        for handle in [&mut a, &mut b] {
+        for (runner, handle) in [(&runner_a, &mut a), (&runner_b, &mut b)] {
             let diff = handle
                 .isolation_diff_rx
                 .take()
@@ -10547,6 +10660,8 @@ mod tests {
                 crate::domain::models::ProvisioningTier::GitWorktree
             );
             assert!(diff.diff.contains("p3_marker.txt"), "{}", diff.diff);
+            // The checkout is held until the caller confirms durable storage.
+            runner.release_capture(&handle.agent_id).await;
         }
         wait_for_live(&runner_a, 0).await;
         wait_for_live(&runner_b, 0).await;
@@ -10565,5 +10680,68 @@ mod tests {
             .map(|entries| entries.count())
             .unwrap_or(0);
         assert_eq!(leftovers, 0, "no checkout, store or registration remains");
+    }
+
+    #[tokio::test]
+    async fn an_unacknowledged_worktree_capture_retains_the_checkout() {
+        let real = tempfile::tempdir().unwrap();
+        let runner = make_write_runner(real.path(), false).await;
+        std::fs::write(real.path().join("seed.txt"), "s\n").unwrap();
+        std::fs::write(real.path().join(".gitignore"), "spool/\n").unwrap();
+        run_git(real.path(), &["init", "--quiet"]);
+        run_git(real.path(), &["add", "-A"]);
+        run_git(
+            real.path(),
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "-m",
+                "base",
+            ],
+        );
+        let managed = tempfile::tempdir().unwrap();
+        let provider = Arc::new(
+            crate::adapters::isolation::GitWorktreeIsolationProvider::new(
+                managed.path().join("worktrees"),
+            ),
+        ) as Arc<dyn crate::domain::ports::IsolationProvider>;
+        let factory_storage = tempfile::tempdir().unwrap();
+        let runner = runner
+            .with_isolation(
+                real.path().to_path_buf(),
+                provider,
+                rerooting_tools_factory(factory_storage.path()),
+            )
+            .with_capture_ack_bound(std::time::Duration::from_millis(300));
+        let mut handle = runner
+            .launch(
+                isolated_launch_spec("unacked"),
+                CancellationToken::new(),
+                None,
+                AgentId::new(),
+            )
+            .await
+            .expect("worktree child");
+        assert_eq!(await_terminal(&mut handle).await, NodeState::Completed);
+        let diff = handle
+            .isolation_diff_rx
+            .take()
+            .expect("diff channel")
+            .await
+            .expect("diff delivered");
+        assert!(diff.diff.contains("p3_marker.txt"));
+        // No release_capture: the receiver existed, but nothing confirmed
+        // durable storage, so the only other copy of the change stays.
+        wait_for_live(&runner, 0).await;
+        assert!(
+            handle.effective_workspace.join("p3_marker.txt").exists(),
+            "an unconfirmed capture must keep its checkout"
+        );
     }
 }

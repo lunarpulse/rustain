@@ -17,4 +17,11 @@ pub trait SubagentRunner: Send + Sync {
         parent: Option<&TaskHandle>,
         agent_id: AgentId,
     ) -> Result<TaskHandle, SubagentError>;
+
+    /// Story 23.7: the caller of a child whose workspace must outlive its
+    /// capture (a Git worktree) confirms the captured change is durably stored
+    /// for review, or explicitly discarded. Only then may the runner release the
+    /// checkout; without it the checkout is retained for recovery. A runner with
+    /// no such workspace ignores it.
+    async fn release_capture(&self, _agent_id: &AgentId) {}
 }

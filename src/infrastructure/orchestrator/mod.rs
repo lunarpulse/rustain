@@ -1208,6 +1208,7 @@ impl ForkJoinExecutor {
                     };
                     match captured {
                         Some(patch) => {
+                            self.runner.release_capture(&new_agent_id).await;
                             next_patches.insert(new_agent_id.clone(), patch);
                         }
                         None => {
@@ -1219,6 +1220,9 @@ impl ForkJoinExecutor {
                     }
                 }
 
+                if isolation_diff.as_ref().is_some_and(|diff| diff.is_empty()) {
+                    self.runner.release_capture(&new_agent_id).await;
+                }
                 let mut next_spec = prev.spec_by_agent.clone();
                 next_spec.remove(old_id);
                 next_spec.insert(new_agent_id.clone(), spec);
@@ -2272,6 +2276,9 @@ impl WaveCtx {
                             };
                             match captured {
                                 Some(patch) => {
+                                    // The patch is durably stored: only now may
+                                    // the runner release the child's checkout.
+                                    ctx.runner.release_capture(&agent_id).await;
                                     // Story 17.3c (D1): preserve the pre-isolation
                                     // direct-write contract for owner-authorized
                                     // fanout edits. When the owner has pre-approved
@@ -2345,6 +2352,10 @@ impl WaveCtx {
                                     );
                                 }
                             }
+                        }
+                        if diff.is_empty() {
+                            // Nothing to preserve: an explicit discard.
+                            ctx.runner.release_capture(&agent_id).await;
                         }
                         delta_store.insert(agent_id.clone(), diff);
                     }
@@ -2640,6 +2651,7 @@ async fn collect_terminal(
     } else {
         std::time::Duration::from_millis(500)
     };
+    let had_capture_channel = handle.isolation_diff_rx.is_some();
     let isolation_diff = match handle.isolation_diff_rx.take() {
         Some(rx) => match tokio::time::timeout(bound, rx).await {
             Ok(Ok(d)) => Some(d),
@@ -2655,6 +2667,18 @@ async fn collect_terminal(
             }
         },
         None => None,
+    };
+    // Story 23.7 (AC3): an isolated child whose change could not be captured
+    // (sender dropped or no delivery in time) did not complete: a missing patch
+    // must not read as "completed, nothing changed".
+    let terminal = if had_capture_channel
+        && isolation_diff.is_none()
+        && terminal_reached
+        && matches!(terminal, Completed)
+    {
+        Failed
+    } else {
+        terminal
     };
     (terminal, raw_yield, isolation_diff)
 }

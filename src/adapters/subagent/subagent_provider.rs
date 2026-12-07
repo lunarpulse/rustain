@@ -537,7 +537,7 @@ impl SubagentProvider {
             },
             _ => None,
         };
-        let handle = match self
+        let mut handle = match self
             .runner
             .launch(spec, cancel.clone(), None, attempt)
             .await
@@ -603,14 +603,37 @@ impl SubagentProvider {
             last_status = Some(s);
         }
 
-        let is_error = matches!(
-            last_status,
-            Some(crate::domain::models::NodeState::Failed)
-                | Some(crate::domain::models::NodeState::Cancelled)
-        );
+        // Story 23.7 (AC3): the direct path has no review-artifact store, so an
+        // isolated child's change is consumed here and never reported as a plain
+        // success: an empty change is an explicit discard; a worktree patch or a
+        // failed capture is surfaced, and the unconfirmed checkout is retained.
+        let mut capture_problem: Option<&'static str> = None;
+        if let Some(diff_rx) = handle.isolation_diff_rx.take() {
+            match tokio::time::timeout(std::time::Duration::from_secs(30), diff_rx).await {
+                Ok(Ok(diff)) if diff.is_empty() => {
+                    self.runner.release_capture(&handle.agent_id).await;
+                }
+                Ok(Ok(diff)) => {
+                    if diff.backend == crate::domain::models::ProvisioningTier::GitWorktree {
+                        capture_problem = Some(
+                            "its isolated changes were not stored for review; the checkout is retained for recovery",
+                        );
+                    }
+                }
+                Ok(Err(_)) | Err(_) => {
+                    capture_problem = Some("its isolated changes could not be captured");
+                }
+            }
+        }
+        let is_error = capture_problem.is_some()
+            || matches!(
+                last_status,
+                Some(crate::domain::models::NodeState::Failed)
+                    | Some(crate::domain::models::NodeState::Cancelled)
+            );
 
         // 9. Read spool tail
-        let content = match self.spool.read_tail(&handle.task_id, 8192).await {
+        let mut content = match self.spool.read_tail(&handle.task_id, 8192).await {
             Ok(text) if !text.is_empty() => text,
             Ok(_) => {
                 if is_error {
@@ -631,6 +654,9 @@ impl SubagentProvider {
                 }
             }
         };
+        if let Some(problem) = capture_problem {
+            content = format!("Subagent finished, but {problem}.\n{content}");
+        }
 
         if self.registry.status_rx(&handle.agent_id).await.is_some()
             && predecessor.is_none()

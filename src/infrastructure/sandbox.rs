@@ -238,6 +238,23 @@ impl ResolvedSandbox {
     }
 }
 
+/// True when `root` and `protected` are the same directory or one lies inside
+/// the other by **inode**, however each is named: a bind mount or symlink of
+/// the source tree elsewhere compares equal here though the pathnames are
+/// disjoint. The filesystem root is never matched on its own.
+fn aliases_by_identity(root: &Path, protected: &Path) -> bool {
+    let inside = |inner: &Path, outer: &Path| {
+        outer.parent().is_some()
+            && inode_of(outer).is_some_and(|id| {
+                inner
+                    .ancestors()
+                    .filter(|ancestor| ancestor.parent().is_some())
+                    .any(|ancestor| inode_of(ancestor) == Some(id))
+            })
+    };
+    inside(root, protected) || inside(protected, root)
+}
+
 /// Story 23.7 (AC2): the write set of one worktree child. The child's own
 /// `checkout` first, then every session root that overlaps no `protected`
 /// path in either direction. A root that contains a protected path (a broad
@@ -251,9 +268,9 @@ pub(crate) fn child_writable_roots(
 ) -> Vec<PathBuf> {
     let mut roots = vec![checkout.to_path_buf()];
     for root in session_roots {
-        let overlaps = protected
-            .iter()
-            .any(|path| root.starts_with(path) || path.starts_with(root));
+        let overlaps = protected.iter().any(|path| {
+            root.starts_with(path) || path.starts_with(root) || aliases_by_identity(root, path)
+        });
         if !overlaps && !roots.contains(root) {
             roots.push(root.clone());
         }
@@ -273,7 +290,7 @@ impl ResolvedSandbox {
         &self,
         checkout: &Path,
         protected: &[PathBuf],
-        session_policy: &SandboxPolicy,
+        live: &Arc<tokio::sync::RwLock<SandboxPolicy>>,
     ) -> Result<ResolvedSandbox, SandboxResolveError> {
         let failed = |reason: String| SandboxResolveError::WorkspaceAuthority { reason };
         if self.session.scope.off || !matches!(self.session.status, SandboxStatus::Enforced { .. })
@@ -285,11 +302,18 @@ impl ResolvedSandbox {
         let checkout = std::fs::canonicalize(checkout).map_err(|e| failed(e.to_string()))?;
         let protected: Vec<PathBuf> = protected.iter().map(|p| canonical_or_lexical(p)).collect();
         let roots = child_writable_roots(&self.session.scope.writable_roots, &checkout, &protected);
-        let manager = self
+        let inner = self
             .manager
             .for_child(&roots, &checkout)
             .map_err(|e| failed(e.to_string()))?;
-        let policy = match session_policy {
+        let session_policy = live.try_read().map(|policy| policy.clone()).map_err(|_| {
+            failed("the session sandbox policy is being changed; retry the launch".to_string())
+        })?;
+        let manager: Arc<dyn SandboxManager> = Arc::new(TrackedChildSandbox {
+            inner,
+            live: Arc::clone(live),
+        });
+        let policy = match &session_policy {
             SandboxPolicy::Permissive => {
                 return Err(failed(
                     "a worktree child cannot run under a permissive policy".to_string(),
@@ -315,6 +339,84 @@ impl ResolvedSandbox {
                 ..self.session.clone()
             },
         })
+    }
+}
+
+/// Story 23.7 (AC2): the child's own held write set, narrowed at **every**
+/// dispatch by the live session policy. The child's descriptors are its private
+/// ceiling; the session cell stays the authority for "what may run now", so a
+/// switch to Plan/read-only (or network off) reaches an already running child's
+/// next command instead of being overwritten by a snapshot taken at launch.
+struct TrackedChildSandbox {
+    inner: Arc<dyn SandboxManager>,
+    live: Arc<tokio::sync::RwLock<SandboxPolicy>>,
+}
+
+/// `child` intersected with `live`; `None` when `child` is permissive (a
+/// worktree child never is).
+fn narrowed_to_live(child: &SandboxPolicy, live: &SandboxPolicy) -> Option<SandboxPolicy> {
+    let live_network = match live {
+        SandboxPolicy::Permissive => true,
+        SandboxPolicy::ReadOnly { network } | SandboxPolicy::WorkspaceWrite { network, .. } => {
+            *network
+        }
+    };
+    let live_writes = matches!(
+        live,
+        SandboxPolicy::Permissive | SandboxPolicy::WorkspaceWrite { .. }
+    );
+    match child {
+        SandboxPolicy::Permissive => None,
+        SandboxPolicy::ReadOnly { network } => Some(SandboxPolicy::ReadOnly {
+            network: *network && live_network,
+        }),
+        SandboxPolicy::WorkspaceWrite {
+            writable_roots,
+            read_only_paths,
+            network,
+        } if live_writes => Some(SandboxPolicy::WorkspaceWrite {
+            writable_roots: writable_roots.clone(),
+            read_only_paths: read_only_paths.clone(),
+            network: *network && live_network,
+        }),
+        SandboxPolicy::WorkspaceWrite { network, .. } => Some(SandboxPolicy::ReadOnly {
+            network: *network && live_network,
+        }),
+    }
+}
+
+#[async_trait::async_trait]
+impl SandboxManager for TrackedChildSandbox {
+    fn kind(&self) -> crate::adapters::sandbox::SandboxAdapterKind {
+        self.inner.kind()
+    }
+
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    fn workspace_binding(&self) -> Option<&crate::adapters::workspace_worker::WorkspaceBinding> {
+        self.inner.workspace_binding()
+    }
+
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    fn check_held_writable_roots(
+        &self,
+        check: &mut dyn FnMut(&Path, std::os::fd::BorrowedFd<'_>) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        self.inner.check_held_writable_roots(check)
+    }
+
+    async fn apply(
+        &self,
+        cmd: &mut tokio::process::Command,
+        policy: &SandboxPolicy,
+    ) -> Result<(), crate::adapters::sandbox::SandboxError> {
+        let live = self.live.read().await.clone();
+        let effective = narrowed_to_live(policy, &live).ok_or_else(|| {
+            crate::adapters::sandbox::SandboxError::Unsupported {
+                adapter: self.inner.kind(),
+                reason: "a worktree child cannot run under a permissive policy".to_string(),
+            }
+        })?;
+        self.inner.apply(cmd, &effective).await
     }
 }
 
@@ -824,11 +926,110 @@ mod tests {
     }
 
     #[test]
+    fn a_symlink_or_bind_alias_of_the_source_tree_is_dropped_by_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(source.join("nested")).unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&source, &alias).unwrap();
+        let inner_alias = alias.join("nested");
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let checkout = dir.path().join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let child = child_writable_roots(
+            &[alias.clone(), inner_alias, other.clone()],
+            &checkout,
+            &[source],
+        );
+        assert_eq!(child, vec![checkout, other]);
+    }
+
+    #[test]
+    fn the_live_session_policy_narrows_the_childs_ceiling() {
+        let ceiling = SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![PathBuf::from("/c")],
+            read_only_paths: Vec::new(),
+            network: true,
+        };
+        let read_only = SandboxPolicy::ReadOnly { network: false };
+        assert_eq!(
+            narrowed_to_live(&ceiling, &read_only),
+            Some(SandboxPolicy::ReadOnly { network: false })
+        );
+        let write_no_net = SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![PathBuf::from("/s")],
+            read_only_paths: Vec::new(),
+            network: false,
+        };
+        assert_eq!(
+            narrowed_to_live(&ceiling, &write_no_net),
+            Some(SandboxPolicy::WorkspaceWrite {
+                writable_roots: vec![PathBuf::from("/c")],
+                read_only_paths: Vec::new(),
+                network: false,
+            }),
+            "the child keeps its own roots, never the session's"
+        );
+        assert_eq!(
+            narrowed_to_live(&SandboxPolicy::Permissive, &read_only),
+            None
+        );
+    }
+
+    struct RecordingSandbox(tokio::sync::Mutex<Vec<SandboxPolicy>>);
+
+    #[async_trait::async_trait]
+    impl SandboxManager for RecordingSandbox {
+        fn kind(&self) -> crate::adapters::sandbox::SandboxAdapterKind {
+            crate::adapters::sandbox::SandboxAdapterKind::Landlock
+        }
+        async fn apply(
+            &self,
+            _cmd: &mut tokio::process::Command,
+            policy: &SandboxPolicy,
+        ) -> Result<(), crate::adapters::sandbox::SandboxError> {
+            self.0.lock().await.push(policy.clone());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_running_child_follows_a_session_switch_to_read_only_at_its_next_command() {
+        let inner = Arc::new(RecordingSandbox(Default::default()));
+        let live = Arc::new(tokio::sync::RwLock::new(SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![PathBuf::from("/s")],
+            read_only_paths: Vec::new(),
+            network: true,
+        }));
+        let tracked = TrackedChildSandbox {
+            inner: inner.clone(),
+            live: live.clone(),
+        };
+        let ceiling = SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![PathBuf::from("/c")],
+            read_only_paths: Vec::new(),
+            network: true,
+        };
+        let mut cmd = tokio::process::Command::new("true");
+        tracked.apply(&mut cmd, &ceiling).await.unwrap();
+        *live.write().await = SandboxPolicy::ReadOnly { network: false };
+        tracked.apply(&mut cmd, &ceiling).await.unwrap();
+        let seen = inner.0.lock().await.clone();
+        assert!(matches!(seen[0], SandboxPolicy::WorkspaceWrite { .. }));
+        assert_eq!(seen[1], SandboxPolicy::ReadOnly { network: false });
+    }
+
+    #[test]
     fn a_worktree_child_is_refused_without_an_enforcing_sandbox_even_in_yolo() {
         let dir = tempfile::tempdir().unwrap();
         let off = ResolvedSandbox::off();
         let error = off
-            .for_child_checkout(dir.path(), &[], &SandboxPolicy::Permissive)
+            .for_child_checkout(
+                dir.path(),
+                &[],
+                &Arc::new(tokio::sync::RwLock::new(SandboxPolicy::Permissive)),
+            )
             .unwrap_err();
         assert!(matches!(
             error,

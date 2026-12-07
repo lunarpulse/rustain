@@ -2494,17 +2494,8 @@ pub async fn run() -> Result<()> {
                     Some(root) => {
                         let mut protected = tools_factory_protected.clone();
                         protected.push(root);
-                        let session_policy = tools_factory_sandbox_policy
-                            .try_read()
-                            .map(|policy| policy.clone())
-                            .map_err(|_| {
-                                crate::domain::models::SubagentError::Internal(
-                                    "session sandbox policy is being changed; retry the launch"
-                                        .to_string(),
-                                )
-                            })?;
                         let child = tools_factory_resolved_sandbox
-                            .for_child_checkout(&path, &protected, &session_policy)
+                            .for_child_checkout(&path, &protected, &tools_factory_sandbox_policy)
                             .map_err(|error| {
                                 crate::domain::models::SubagentError::Internal(format!(
                                     "worktree child confinement unavailable: {error}"
