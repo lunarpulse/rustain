@@ -1048,6 +1048,7 @@ impl World {
             Isolation::CountingFailClosed | Isolation::HoldStop
         ) {
             let factory_tools = tools.clone();
+            #[allow(clippy::type_complexity)]
             let factory: Arc<
                 dyn Fn(&std::path::Path) -> Result<Arc<dyn ToolSetPort>, SubagentError>
                     + Send
@@ -1867,6 +1868,7 @@ async fn a_malformed_multiplicative_wave_is_refused_before_any_launch() {
     let multiplicative = (1..=3)
         .map(|i| coordinator(&format!("MC{i}"), spokes(&format!("MG{i}x"), 3)))
         .collect::<Vec<_>>();
+    #[allow(clippy::err_expect)]
     let refused = world
         .wave(multiplicative, 3, CancellationToken::new())
         .await
@@ -1881,6 +1883,7 @@ async fn a_malformed_multiplicative_wave_is_refused_before_any_launch() {
         "{refused:?}"
     );
 
+    #[allow(clippy::err_expect)]
     let too_wide = world
         .wave(
             spokes("MW", FORK_JOIN_SPAWN_CAP + 1),

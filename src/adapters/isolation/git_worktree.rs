@@ -1464,7 +1464,7 @@ fn reap_dead_runs(root: &Path) -> ReapReport {
                     report.ambiguous.push(path);
                 }
             }
-            Ok(true) | Err(_) => report.ambiguous.push(path),
+            Ok(true | false) | Err(_) => report.ambiguous.push(path),
         }
     }
     report

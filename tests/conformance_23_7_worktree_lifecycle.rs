@@ -92,7 +92,7 @@ use rustain::domain::models::{
 };
 use rustain::domain::ports::{
     ArtifactError, ArtifactStore, ForkJoinRequest, Orchestrator, ProbeOutcome, SandboxManager,
-    SecurityPort, StoragePort, StreamingProvider, SubagentRunner, ToolSetPort, WaveHandle,
+    SecurityPort, StoragePort, StreamingProvider, SubagentRunner, ToolSetPort,
 };
 use rustain::domain::services::approval_runtime::ApprovalRuntime;
 use rustain::domain::services::authority_ledger::AuthorityLedger;
@@ -617,6 +617,7 @@ impl World {
         // names the same roots (mirrors the production `tools_factory`).
         let factory_session = session.clone();
         let factory_storage = storage.clone();
+        #[allow(clippy::type_complexity)]
         let tools_factory: Arc<
             dyn Fn(&Path) -> Result<Arc<dyn ToolSetPort>, SubagentError> + Send + Sync,
         > = Arc::new(move |workspace| {
@@ -1319,12 +1320,11 @@ async fn refused_before_dispatch(test: &str, fixture: Fixture) {
     let world = World::start(fixture, abi, vec![(marker("refused"), script)]).await;
     let before = snap(world.source());
     let outcome = world.run(vec![spoke("refused")]).await;
-    match &outcome {
-        Ok(results) => assert!(
+    if let Ok(results) = &outcome {
+        assert!(
             results.iter().all(outcome_is_failed),
             "a refused launch is reported as a failure, never a success: {results:?}"
-        ),
-        Err(_) => {}
+        );
     }
     assert_eq!(
         world.provider_requests(),
