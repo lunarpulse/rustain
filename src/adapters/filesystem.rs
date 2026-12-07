@@ -135,6 +135,19 @@ enum WriteStage {
 /// Sequence for temporary-file names no two writers share.
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// The per-session stored-output bound. Only a `test-instrumentation` build honours
+/// `RUSTAIN_TEST_OFFLOAD_QUOTA_BYTES`, so a witness can reach the bound without 1 GiB of data.
+fn default_tool_output_quota() -> u64 {
+    #[cfg(feature = "test-instrumentation")]
+    if let Some(n) = std::env::var("RUSTAIN_TEST_OFFLOAD_QUOTA_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return n;
+    }
+    crate::domain::models::tool_output::OFFLOAD_SESSION_MAX_BYTES
+}
+
 /// Filesystem-backed storage for conversations.
 ///
 /// Stores each conversation as `{sessions_dir}/{id}.meta.json` (flat) or
@@ -216,7 +229,7 @@ impl FileSystemStorage {
             tool_output_pending: Arc::default(),
             persist_refused: Arc::default(),
             tool_output_base: Arc::default(),
-            tool_output_quota: crate::domain::models::tool_output::OFFLOAD_SESSION_MAX_BYTES,
+            tool_output_quota: default_tool_output_quota(),
             tool_output_verified: Arc::default(),
         }
     }
@@ -238,7 +251,7 @@ impl FileSystemStorage {
             tool_output_pending: Arc::default(),
             persist_refused: Arc::default(),
             tool_output_base: Arc::default(),
-            tool_output_quota: crate::domain::models::tool_output::OFFLOAD_SESSION_MAX_BYTES,
+            tool_output_quota: default_tool_output_quota(),
             tool_output_verified: Arc::default(),
         }
     }
@@ -2311,6 +2324,10 @@ impl StoragePort for FileSystemStorage {
 
     async fn withdraw_tool_output(&self, conversation_id: &str, reference: &str) {
         self.withdraw_offloaded(conversation_id, reference).await;
+    }
+
+    async fn settle_tool_outputs(&self, conversation_id: &str) {
+        self.settle_unadopted(conversation_id).await;
     }
 
     async fn begin_tool_output_turn(&self, conversation_id: &str) {

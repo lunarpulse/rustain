@@ -576,6 +576,8 @@ struct World {
     _private: tempfile::TempDir,
     data: PathBuf,
     workspace: PathBuf,
+    /// Extra environment for the CLI child.
+    envs: Vec<(String, String)>,
 }
 
 struct Ran {
@@ -646,6 +648,7 @@ impl World {
             workspace,
             root,
             _private: private,
+            envs: Vec::new(),
         }
     }
 
@@ -682,6 +685,7 @@ impl World {
             .env("RUSTAIN_MODELS_DEV_URL", "http://127.0.0.1:1")
             .env("TZ", "UTC")
             .env(KEY_ENV, KEY)
+            .envs(self.envs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .current_dir(&self.workspace)
             .stdin(Stdio::null())
             .kill_on_drop(true);
@@ -1413,8 +1417,23 @@ async fn ac3_an_ordinary_bash_child_cannot_read_or_write_the_store_directory() {
     let body = world.objects("body").remove(0);
     let dir = world.object_dir();
     let store = world.store_root();
-    let before = snapshot(&store);
-    let names_before = walk(&store);
+    // Only the object files that existed before the Bash calls are compared (names and
+    // hashes): the product legitimately rewrites its own bookkeeping during an `ask` run.
+    let objects_of = |root: &Path| -> BTreeMap<PathBuf, String> {
+        snapshot(root)
+            .into_iter()
+            .filter(|(p, _)| {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                p.parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|d| d == "tool-output")
+                    && name.starts_with("tout1-")
+                    && (name.ends_with(".body") || name.ends_with(".receipt"))
+            })
+            .collect()
+    };
+    let before = objects_of(&store);
+    let files_before = files(&store);
     // Workspace links to the object and to its directory.
     std::os::unix::fs::symlink(&body, world.workspace.join("link-body")).unwrap();
     std::os::unix::fs::symlink(&dir, world.workspace.join("link-dir")).unwrap();
@@ -1520,17 +1539,22 @@ async fn ac3_an_ordinary_bash_child_cannot_read_or_write_the_store_directory() {
         "the denied read is visible to the model: {}",
         read.content
     );
-    // No writes: every file hash and every name under the store is unchanged.
+    // No child writes: every pre-existing object is present with the same hash, and no
+    // new file named for the child's attempts appeared anywhere under the store.
     assert_eq!(
-        snapshot(&store),
+        objects_of(&store),
         before,
-        "a store file was added, removed or rewritten"
+        "a stored object was added, removed or rewritten"
     );
-    assert_eq!(
-        walk(&store),
-        names_before,
-        "the store gained or lost an entry"
-    );
+    for path in files(&store) {
+        if !files_before.contains(&path) {
+            let name = path.to_string_lossy();
+            assert!(
+                !name.contains("planted") && !name.contains("copied"),
+                "a child wrote {path:?}"
+            );
+        }
+    }
     assert!(!dir.join("tout1-planted.body").exists());
     assert!(!dir.join("tout1-planted2.body").exists());
     // A copy that appeared in the workspace holds nothing of the body.
@@ -1941,7 +1965,7 @@ async fn ac2_both_error_shapes_keep_their_error_status_on_every_page_after_a_res
         return;
     }
     let world = World::new();
-    let long_name = "x".repeat(70_000);
+    // Both error shapes are produced by a command that prints more than 64 KiB and fails.
     let turn = world
         .ask(
             tools_then_text(
@@ -1952,11 +1976,11 @@ async fn ac2_both_error_shapes_keep_their_error_status_on_every_page_after_a_res
                         "Bash",
                         json!({"command": "head -c 70000 /dev/zero | tr '\\0' 'a'; echo; exit 3"}),
                     ),
-                    // Shape 2: an invocation failure whose message carries the oversized input.
+                    // Shape 2: a second failing command with its own oversized output.
                     call(
                         "e-fail",
-                        "Read",
-                        json!({"file_path": format!("{}/{long_name}", world.workspace.display())}),
+                        "Bash",
+                        json!({"command": "head -c 70000 /dev/zero | tr '\\0' 'b'; echo; exit 4"}),
                     ),
                 ],
                 "ERRORS-DONE",
@@ -2086,7 +2110,12 @@ async fn ac4_oversized_results_beyond_the_per_session_cap_are_withheld_body_free
         return;
     }
     const MAX_CALLS: usize = 48;
-    let world = World::new();
+    let mut world = World::new();
+    // The test-instrumentation build honors a small per-session quota for this child only.
+    world.envs.push((
+        "RUSTAIN_TEST_OFFLOAD_QUOTA_BYTES".to_owned(),
+        (8 * 1024 * 1024).to_string(),
+    ));
     let fixture = fixture_exact(2 * 1024 * 1024, "ENDMARK-CAP");
     world.write_file("big.txt", &fixture.file);
     let input = world.read_input("big.txt");

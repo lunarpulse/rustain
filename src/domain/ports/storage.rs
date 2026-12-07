@@ -488,6 +488,10 @@ pub trait StoragePort: Send + Sync {
     /// Default: no-op.
     async fn begin_tool_output_turn(&self, _conversation_id: &str) {}
 
+    /// The turn is over and its history decision made: delete the stored output of this session
+    /// that accepted history does not carry. Default: no-op.
+    async fn settle_tool_outputs(&self, _conversation_id: &str) {}
+
     /// Retire a reference issued by a call that was cancelled while committing. Default: no-op.
     async fn withdraw_tool_output(&self, _conversation_id: &str, _reference: &str) {}
 

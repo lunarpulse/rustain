@@ -657,6 +657,34 @@ impl FileSystemStorage {
         }
     }
 
+    /// Delete this session's stored output that accepted history does not carry (the turn
+    /// ended, completed or interrupted, and its save decision is made). Needs readable history.
+    pub(super) async fn settle_unadopted(&self, id: &str) {
+        if self.tool_output_threshold.is_none() || !self.tool_output_dir_ok(id).await {
+            return;
+        }
+        let Ok(Some(held)) = session_authority::acquire_existing(&self.sessions_dir, id).await
+        else {
+            return;
+        };
+        let Ok(issued) = self.accepted_issuances(id).await else {
+            return;
+        };
+        let adopted: HashSet<String> = issued.into_iter().map(|(_, p)| p).collect();
+        let (sessions, owned_id) = (self.sessions_dir.clone(), id.to_owned());
+        let swept = blocking(
+            move || match ObjectDir::open(&sessions, &owned_id, false)? {
+                Some(dir) => dir.sweep(&adopted, &HashSet::new()).map(|_| ()),
+                None => Ok(()),
+            },
+        )
+        .await;
+        drop(held);
+        if let Err(e) = swept {
+            tracing::warn!("could not settle stored tool output: {e}");
+        }
+    }
+
     /// Record the epoch a turn was authorized against.
     pub(super) async fn capture_turn_base(&self, id: &str) {
         if self.tool_output_threshold.is_none() || !self.tool_output_dir_ok(id).await {
