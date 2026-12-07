@@ -130,6 +130,12 @@ pub enum ProviderError {
     #[error("Offline: {0}")]
     ConnectFailed(String),
 
+    /// A 429 PROVEN to be temporary throttling by the provider's own typed error
+    /// (never by a delay hint alone). Displays like `RateLimited`. Only this
+    /// variant may authorize a failover switch; `RateLimited` stays generic.
+    #[error("Rate limited{}", .retry_after_ms.map(|ms| format!(", retry after {}ms", ms)).unwrap_or_default())]
+    TemporaryThrottle { retry_after_ms: Option<u64> },
+
     /// A final 5xx answer with its status kept typed. Displays exactly like the
     /// `ConnectionFailed("Server error …")` it replaces. Story 23.6 AC2.
     #[error("Connection failed: Server error {status}: {detail}")]

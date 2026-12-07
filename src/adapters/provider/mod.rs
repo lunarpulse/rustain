@@ -33,10 +33,20 @@ pub fn temporary_throttle_evidence(body: &str) -> bool {
         return false;
     };
     let error = value.get("error").unwrap_or(&value);
-    ["type", "code"]
+    let labels: Vec<&str> = ["type", "code"]
         .iter()
         .filter_map(|key| error.get(*key).and_then(serde_json::Value::as_str))
-        .any(|label| matches!(label, "rate_limit_error" | "rate_limit_exceeded"))
+        .collect();
+    // A contradictory quota or billing label vetoes the temporary class.
+    if labels.iter().any(|label| {
+        let label = label.to_ascii_lowercase();
+        label.contains("quota") || label.contains("billing") || label.contains("usage_limit")
+    }) {
+        return false;
+    }
+    labels
+        .iter()
+        .any(|label| matches!(*label, "rate_limit_error" | "rate_limit_exceeded"))
 }
 
 pub use registry::ProviderRegistry;
@@ -87,6 +97,10 @@ mod failover_evidence_tests {
         // Quota, opaque and non-JSON 429 bodies are never proof.
         assert!(!temporary_throttle_evidence(
             r#"{"error":{"type":"insufficient_quota"}}"#
+        ));
+        // A contradictory quota label vetoes the temporary class.
+        assert!(!temporary_throttle_evidence(
+            r#"{"error":{"type":"rate_limit_error","code":"insufficient_quota"}}"#
         ));
         assert!(!temporary_throttle_evidence(""));
         assert!(!temporary_throttle_evidence("Too Many Requests"));
@@ -159,6 +173,14 @@ mod endpoint_constructor_tests {
             });
             assert!(credential_bearing_url(&derived), "{url}");
         }
+    }
+
+    #[cfg(feature = "ollama")]
+    #[test]
+    fn an_omitted_base_uses_the_adapters_own_default_and_still_builds() {
+        let mut cfg = entry("ollama", "http://localhost:11434");
+        cfg.base_url = None;
+        assert!(build_provider_for_config("ollama", &cfg).is_ok());
     }
 
     #[cfg(feature = "ollama")]

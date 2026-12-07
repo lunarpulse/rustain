@@ -233,9 +233,7 @@ impl SwitchReason {
 /// or post-send timeout, cancellation, an unclassified error) is terminal.
 pub fn switch_reason(error: &ProviderError) -> Option<SwitchReason> {
     match error {
-        ProviderError::RateLimited {
-            retry_after_ms: Some(_),
-        } => Some(SwitchReason::TemporaryRateLimit),
+        ProviderError::TemporaryThrottle { .. } => Some(SwitchReason::TemporaryRateLimit),
         ProviderError::ServerError { status, .. } if matches!(*status, 500 | 502 | 503 | 504) => {
             Some(SwitchReason::ServiceUnavailable)
         }
@@ -248,7 +246,9 @@ pub fn switch_reason(error: &ProviderError) -> Option<SwitchReason> {
 fn terminal_label(error: &ProviderError) -> &'static str {
     match error {
         ProviderError::AuthenticationFailed => "the credential was rejected",
-        ProviderError::RateLimited { .. } => "a rate limit that is not proven temporary",
+        ProviderError::RateLimited { .. } | ProviderError::TemporaryThrottle { .. } => {
+            "a rate limit that is not proven temporary"
+        }
         ProviderError::Cancelled => "the request was cancelled",
         ProviderError::Offline(_) | ProviderError::ConnectionFailed(_) => {
             "the connection outcome is unknown"
@@ -457,7 +457,7 @@ mod tests {
     fn only_the_typed_transient_classes_may_switch() {
         let switch = |error: ProviderError| switch_reason(&error);
         assert_eq!(
-            switch(ProviderError::RateLimited {
+            switch(ProviderError::TemporaryThrottle {
                 retry_after_ms: Some(1000)
             }),
             Some(SwitchReason::TemporaryRateLimit)
@@ -480,6 +480,10 @@ mod tests {
             ProviderError::AuthenticationFailed,
             ProviderError::RateLimited {
                 retry_after_ms: None,
+            },
+            // A delay hint alone never proves temporary throttling.
+            ProviderError::RateLimited {
+                retry_after_ms: Some(1000),
             },
             ProviderError::ServerError {
                 status: 501,

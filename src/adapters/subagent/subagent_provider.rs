@@ -163,12 +163,13 @@ impl SubagentProvider {
             }
         };
         let mut targets = self.failover.chain_for(&selected);
+        let authorized = targets.len();
         if self.spend_capped {
             // Fail closed: no enforceable settlement for a capped operation.
             targets.truncate(1);
         }
         let mapped = agent_def.model.is_none() && role.is_some();
-        if targets.len() < 2 && !mapped {
+        if authorized < 2 && !mapped {
             return None;
         }
         Some(crate::domain::models::failover::ChildRoute {

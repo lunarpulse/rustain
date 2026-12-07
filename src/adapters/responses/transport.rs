@@ -392,7 +392,13 @@ impl<H: Host, W: Wire> Exchange<H, W> {
                     return Err(policy.first_event_timeout());
                 }
                 other => {
-                    if attempt + 1 < ATTEMPTS {
+                    let ambiguous = match &other {
+                        Ok(Err(error)) => possibly_billed_send(error),
+                        _ => true,
+                    };
+                    if attempt + 1 < ATTEMPTS
+                        && !(ambiguous && crate::adapters::provider::ambiguous_resend_forbidden())
+                    {
                         attempt += 1;
                         policy
                             .backoff(&self.cancel, policy.default_delay(attempt), watchdog)
@@ -449,7 +455,11 @@ impl<H: Host, W: Wire> Exchange<H, W> {
                     return Err(policy.first_event_timeout());
                 }
                 _ => {
-                    if attempt + 1 < ATTEMPTS && retry::retry_status(status) {
+                    if attempt + 1 < ATTEMPTS
+                        && retry::retry_status(status)
+                        && !(status != 429
+                            && crate::adapters::provider::ambiguous_resend_forbidden())
+                    {
                         attempt += 1;
                         policy
                             .backoff(&self.cancel, policy.default_delay(attempt), watchdog)
@@ -493,7 +503,10 @@ impl<H: Host, W: Wire> Exchange<H, W> {
                 }
             };
             let hint = retry::hint(&headers, &body, crate::infrastructure::utils::auth_now_ms());
-            if attempt + 1 < ATTEMPTS && retry::retry_status(status) {
+            if attempt + 1 < ATTEMPTS
+                && retry::retry_status(status)
+                && !(status != 429 && crate::adapters::provider::ambiguous_resend_forbidden())
+            {
                 let delay = match policy {
                     RetryPolicy::Codex => hint
                         .is_none_or(|v| v <= retry::CODEX_MAX_DELAY_MS)
@@ -778,7 +791,10 @@ impl<H: Host, W: Wire> StreamState<H, W> {
                 Some(500u64 << (self.empty_retries - 1))
             } else if let Some(error) = failure {
                 self.response.take();
-                match self.replay_delay(&error) {
+                match self
+                    .replay_delay(&error)
+                    .filter(|_| !crate::adapters::provider::ambiguous_resend_forbidden())
+                {
                     Some(delay) => Some(delay),
                     None => {
                         self.finished = true;

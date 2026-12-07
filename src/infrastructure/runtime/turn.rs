@@ -843,6 +843,7 @@ pub async fn run_turn_recorded(
         let mut accounting = Ok(());
         if !interrupted
             || !limited
+            || plan.is_some()
             || usage.is_some()
             || ask_execution
                 .as_ref()
@@ -934,6 +935,15 @@ pub async fn run_turn_recorded(
                     return;
                 }
 
+                if stop_reason == StopReason::ToolUse && plan.is_some() && accounting.is_err() {
+                    // A routed turn never dispatches tools on an unsettled operation.
+                    let _ = event_tx.send(AppEvent::SystemNotice { // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.6 AC7 — the turn producer's own channel carries its single body-free stop notice
+                        conversation_id: Some(conversation_id.clone()),
+                        level: NoticeLevel::Error,
+                        message: "Provider failover stopped: this attempt's usage receipt could not be settled, so its tool calls were not run.".to_owned(),
+                    });
+                    return;
+                }
                 if stop_reason == StopReason::ToolUse {
                     // Held while the scheduler owns an executing Bash call.
                     let bash_active = std::sync::atomic::AtomicUsize::new(0);

@@ -119,7 +119,7 @@ pub fn plan_targets(
     tools_needed: bool,
 ) -> Result<Vec<PlannedTarget>, String> {
     let mut planned = Vec::with_capacity(targets.len());
-    for target in targets {
+    for (index, target) in targets.iter().enumerate() {
         let Some(delegate) = provider.delegate(Some(&target.provider)) else {
             return Err(format!(
                 "provider entry '{}' is not available (disabled, not signed in, or its \
@@ -137,13 +137,16 @@ pub fn plan_targets(
                 target.provider
             ));
         }
+        // An alternative must PROVE tool support from its own catalogue: an absent
+        // descriptor is not evidence (the primary keeps its legacy behaviour).
         if tools_needed
-            && descriptor.is_some_and(|descriptor| {
-                !descriptor.capabilities.contains(&ModelCapability::ToolUse)
+            && (index > 0 || descriptor.is_some())
+            && !descriptor.is_some_and(|descriptor| {
+                descriptor.capabilities.contains(&ModelCapability::ToolUse)
             })
         {
             return Err(format!(
-                "{target} does not support the tool use this turn needs"
+                "{target} is not proven to support the tool use this turn needs"
             ));
         }
         let context_window = model_window(delegate.as_ref(), &target.model);
@@ -255,6 +258,24 @@ impl TurnRoute {
             Self::Failover(plan) => plan.min_window(),
             Self::Single | Self::Refused(_) => None,
         }
+    }
+}
+
+fn add_usage(a: &UsageInfo, b: &UsageInfo) -> UsageInfo {
+    let add = |x: Option<u32>, y: Option<u32>| match (x, y) {
+        (None, None) => None,
+        (x, y) => Some(x.unwrap_or(0).saturating_add(y.unwrap_or(0))),
+    };
+    UsageInfo {
+        input_tokens: a.input_tokens.saturating_add(b.input_tokens),
+        output_tokens: a.output_tokens.saturating_add(b.output_tokens),
+        cache_creation_input_tokens: add(
+            a.cache_creation_input_tokens,
+            b.cache_creation_input_tokens,
+        ),
+        cache_read_input_tokens: add(a.cache_read_input_tokens, b.cache_read_input_tokens),
+        reasoning_tokens: add(a.reasoning_tokens, b.reasoning_tokens),
+        counters_observed: true,
     }
 }
 
@@ -414,6 +435,7 @@ impl ChildRouting {
             tier: self.tier,
             parent_ctx: self.parent_ctx,
             usage: None,
+            prior: None,
             unproved: false,
             pending: self.pending.clone(),
         }
@@ -432,6 +454,8 @@ pub struct AttemptReceipt {
     tier: ModelTier,
     parent_ctx: u32,
     usage: Option<UsageInfo>,
+    /// Proved usage of abandoned internal retries of this operation (M12).
+    prior: Option<UsageInfo>,
     /// An abandoned internal retry spent usage this receipt cannot attribute.
     unproved: bool,
     pending: Arc<parking_lot::Mutex<Vec<tokio::task::JoinHandle<Result<(), String>>>>>,
@@ -444,8 +468,26 @@ impl AttemptReceipt {
             StreamChunk::AccountingUsage { usage } if usage.counters_observed => {
                 self.usage = Some(usage.clone());
             }
-            StreamChunk::AccountingRetry { .. } => self.unproved = true,
+            StreamChunk::AccountingRetry { usage } => match usage {
+                Some(previous) if previous.counters_observed => {
+                    self.prior = Some(match self.prior.take() {
+                        None => previous.clone(),
+                        Some(total) => add_usage(&total, previous),
+                    });
+                    // The current attempt's counters restart after a retry.
+                    self.usage = None;
+                }
+                _ => self.unproved = true,
+            },
             _ => {}
+        }
+    }
+
+    fn total_usage(&self) -> Option<UsageInfo> {
+        match (&self.prior, &self.usage) {
+            (Some(prior), Some(current)) => Some(add_usage(prior, current)),
+            (Some(prior), None) => Some(prior.clone()),
+            (None, current) => current.clone(),
         }
     }
 
@@ -464,8 +506,8 @@ impl AttemptReceipt {
             tier: self.tier,
             step_kind: None,
             escalation_reason: EscalationReason::None,
-            usage: match &self.usage {
-                Some(usage) => TokenUsage::from_usage(usage, self.parent_ctx),
+            usage: match self.total_usage() {
+                Some(usage) => TokenUsage::from_usage(&usage, self.parent_ctx),
                 None => TokenUsage {
                     tokens_in: 0,
                     tokens_out: 0,
@@ -708,6 +750,23 @@ mod tests {
         assert!(matches!(
             TurnRoute::resolve(&alt, &stale, "big", false),
             TurnRoute::Refused(_)
+        ));
+    }
+
+    #[test]
+    fn an_alternative_without_a_descriptor_is_not_proven_for_tool_use() {
+        let router = router(vec![
+            entry("a", &[("big", 1000, true)], false),
+            entry("b", &[("other", 500, true)], false),
+        ]);
+        let alt = config(vec![ModelTarget::new("b", "unlisted")]);
+        assert!(matches!(
+            TurnRoute::resolve(&alt, &router, "big", true),
+            TurnRoute::Refused(_)
+        ));
+        assert!(matches!(
+            TurnRoute::resolve(&alt, &router, "big", false),
+            TurnRoute::Failover(_)
         ));
     }
 

@@ -59,6 +59,28 @@ fn semver(value: &str) -> Option<[(usize, &str); 3]> {
     parts.next().is_none().then_some(numeric)
 }
 
+/// Story 23.6: version negotiation may resend once, and only after a proven
+/// admission rejection (a 4xx): never after a 5xx or any ambiguous delivery, and
+/// never again on a second, higher required version.
+pub(super) fn may_negotiate(status: u16, already_negotiated: bool) -> bool {
+    !already_negotiated && (400..500).contains(&status)
+}
+
+#[cfg(test)]
+mod negotiation_tests {
+    use super::may_negotiate;
+
+    #[test]
+    fn negotiation_is_one_shot_and_only_after_a_client_error() {
+        assert!(may_negotiate(400, false));
+        assert!(may_negotiate(426, false));
+        assert!(!may_negotiate(400, true), "never a second negotiation");
+        for status in [429, 500, 502, 503, 504, 529, 200] {
+            assert!(!may_negotiate(status, false), "{status}");
+        }
+    }
+}
+
 /// Only a strictly newer wire version earns another attempt (omp fingerprint policy).
 pub(super) fn adopt_required(body: &str, sent_version: &str) -> bool {
     if crate::infrastructure::utils::env_var_trimmed("RUSTAIN_CLAUDE_CODE_VERSION").is_some()

@@ -239,7 +239,14 @@ async fn exchange(
                     body = read_body(response).await;
                 }
                 Err(error) => {
-                    if let Some(delay) = policy.and_then(|p| p.transport_delay(retries + 1)) {
+                    if let Some(delay) =
+                        policy
+                            .and_then(|p| p.transport_delay(retries + 1))
+                            .filter(|_| {
+                                !(possibly_billed_send(&error)
+                                    && super::ambiguous_resend_forbidden())
+                            })
+                    {
                         retries += 1;
                         tokio::time::sleep(retry::delay(delay)).await;
                         *ambiguous_retries += u8::from(possibly_billed_send(&error));

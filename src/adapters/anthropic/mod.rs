@@ -320,6 +320,7 @@ impl StreamingProvider for AnthropicAdapter {
 
         let (mut resolved, plan) = self.current_auth().await?;
         let mut auth_retried = false;
+        let mut negotiated = false;
         let response = loop {
             let auth = &resolved.auth;
             let profile = self.profile(auth, &plan)?;
@@ -371,8 +372,10 @@ impl StreamingProvider for AnthropicAdapter {
                 String::new()
             };
             if let Some(profile) = &profile
+                && claude_code::may_negotiate(status.as_u16(), negotiated)
                 && claude_code::adopt_required(&body, &profile.version)
             {
+                negotiated = true;
                 continue;
             }
             return match status.as_u16() {
@@ -381,12 +384,16 @@ impl StreamingProvider for AnthropicAdapter {
                     if let Some(secs) = retry_after {
                         tracing::debug!("Rate limited, retry-after: {}s", secs);
                     }
-                    Err(ProviderError::RateLimited {
-                        retry_after_ms: crate::adapters::provider::temporary_throttle_evidence(
-                            &body,
-                        )
-                        .then(|| retry_after.unwrap_or(0).saturating_mul(1000)),
-                    })
+                    let hint = retry_after.map(|s| s.saturating_mul(1000));
+                    if crate::adapters::provider::temporary_throttle_evidence(&body) {
+                        Err(ProviderError::TemporaryThrottle {
+                            retry_after_ms: hint,
+                        })
+                    } else {
+                        Err(ProviderError::RateLimited {
+                            retry_after_ms: hint,
+                        })
+                    }
                 }
                 code if code >= 500 => Err(ProviderError::ServerError {
                     status: code,

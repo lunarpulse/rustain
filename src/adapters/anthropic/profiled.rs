@@ -24,18 +24,22 @@ use crate::infrastructure::key_resolver::Resolved;
 fn legacy_error(status: u16, headers: &HeaderMap, body: &str) -> ProviderError {
     match status {
         401 => ProviderError::AuthenticationFailed,
-        429 => ProviderError::RateLimited {
-            // A quota-labelled body is not a temporary throttle, whatever hint it carries.
-            retry_after_ms: crate::adapters::provider::temporary_throttle_evidence(body).then(
-                || {
-                    headers
-                        .get("retry-after")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .map_or(0, |s| s.saturating_mul(1000))
-                },
-            ),
-        },
+        429 => {
+            let hint = headers
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(|s| s.saturating_mul(1000));
+            if crate::adapters::provider::temporary_throttle_evidence(body) {
+                ProviderError::TemporaryThrottle {
+                    retry_after_ms: hint,
+                }
+            } else {
+                ProviderError::RateLimited {
+                    retry_after_ms: hint,
+                }
+            }
+        }
         code if code >= 500 => ProviderError::ServerError {
             status: code,
             detail: body.to_owned(),

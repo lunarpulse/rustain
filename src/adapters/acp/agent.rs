@@ -1172,7 +1172,7 @@ impl RustainAcpAgent {
                                 let rendered = format!("Notice: {message}");
                                 self.send_session_update(
                                     session_id.clone(),
-                                    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                                    acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(
                                         acp::ContentBlock::from(rendered.clone()),
                                     )),
                                 ).await?;

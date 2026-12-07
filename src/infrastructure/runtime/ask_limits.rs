@@ -229,11 +229,14 @@ impl AskExecution {
         }
         let accounting = if self.daily_limit_usd.is_some() {
             match current_budget_day() {
+                // A replacement admission re-reads the snapshot: spend settled by the
+                // previous attempt must count before the next one starts (Story 23.6).
                 Ok(day)
-                    if self
-                        .last_snapshot
-                        .as_ref()
-                        .is_some_and(|snapshot| snapshot.day == day) =>
+                    if self.admitted == 0
+                        && self
+                            .last_snapshot
+                            .as_ref()
+                            .is_some_and(|snapshot| snapshot.day == day) =>
                 {
                     Ok(())
                 }
