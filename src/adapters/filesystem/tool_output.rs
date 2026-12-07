@@ -47,6 +47,18 @@ use crate::domain::models::tool_output::{
 const OBJECT_DIR: &str = "tool-output";
 const MAX_RECEIPT_BYTES: u64 = 16 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    static LAST_DENIAL: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
+/// The uniform, body-free denial; under test the branch that fired is recorded.
+fn deny(_reason: &'static str) -> OffloadReadError {
+    #[cfg(test)]
+    LAST_DENIAL.with(|c| c.set(_reason));
+    OffloadReadError::Denied
+}
+
 fn io_error(context: &str, error: std::io::Error) -> StorageError {
     StorageError::IoError(format!("{context}: {error}"))
 }
@@ -479,12 +491,12 @@ impl FileSystemStorage {
         id: &str,
         handle: &OffloadHandle,
     ) -> Result<OffloadReceipt, OffloadReadError> {
-        let live = held.live().ok_or(OffloadReadError::Denied)?;
+        let live = held.live().ok_or_else(|| deny("no-live-record"))?;
         if held
             .record()
             .is_some_and(|r| r.tombstone || r.prepared.is_some() || !r.pending.is_empty())
         {
-            return Err(OffloadReadError::Denied);
+            return Err(deny("tombstone-prepared-or-pending"));
         }
         let (sessions, owned_id) = (self.sessions_dir.clone(), id.to_owned());
         let name = format!("{}.receipt", handle.as_str());
@@ -497,7 +509,7 @@ impl FileSystemStorage {
         .await
         .map_err(|_| OffloadReadError::Io)?;
         let bytes = match found {
-            Capped::Missing => return Err(OffloadReadError::Denied),
+            Capped::Missing => return Err(deny("receipt-missing")),
             Capped::TooLarge => return Err(OffloadReadError::Integrity),
             Capped::Bytes(bytes) => bytes,
         };
@@ -508,7 +520,7 @@ impl FileSystemStorage {
             || receipt.session_id != id
             || receipt.incarnation != live.epoch
         {
-            return Err(OffloadReadError::Denied);
+            return Err(deny("receipt-binding-or-epoch"));
         }
         Ok(receipt)
     }
@@ -563,13 +575,13 @@ impl FileSystemStorage {
         let held = self
             .reader_authority(id)
             .await?
-            .ok_or(OffloadReadError::Denied)?;
+            .ok_or_else(|| deny("no-authority"))?;
         let receipt = self.receipt_under(&held, id, &handle).await?;
         if !self
             .in_accepted_view(id, &handle, &receipt.tool_use_id)
             .await
         {
-            return Err(OffloadReadError::Denied);
+            return Err(deny("not-in-accepted-view"));
         }
         let sessions = self.sessions_dir.clone();
         let owned_id = id.to_owned();
@@ -581,7 +593,7 @@ impl FileSystemStorage {
         .await
         .map_err(|_| OffloadReadError::Io)?;
         drop(held);
-        page.ok_or(OffloadReadError::Denied)?
+        page.ok_or_else(|| deny("object-dir-missing"))?
     }
 
     /// The authenticated classification of `reference`'s producer; `None` when unknown.
@@ -740,7 +752,12 @@ mod tests {
             let page = store
                 .read_offloaded_tool_output(id, handle.as_str(), offset, 700)
                 .await
-                .unwrap_or_else(|e| panic!("page at offset {offset} of {id}: {e:?}"));
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "page at offset {offset} of {id}: {e:?} ({})",
+                        LAST_DENIAL.with(|c| c.get())
+                    )
+                });
             text.push_str(&page.text);
             offset = page.range.end;
             if offset == page.total_len {
