@@ -23,6 +23,16 @@ pub enum SubagentError {
     #[error("runner panicked: {0}")]
     Panicked(String),
 
+    /// Story 23.7 (AC7): the runner's live-child admission refused the launch
+    /// before any resource, provider call or tool existed. Content-free: the
+    /// cap that bound, its value and the refused attempt's identity only.
+    #[error("fan-out cap reached: {scope} limit={limit} (refused attempt {attempt})")]
+    FanOutRefused {
+        scope: &'static str,
+        limit: usize,
+        attempt: String,
+    },
+
     #[error("cancelled")]
     Cancelled,
 

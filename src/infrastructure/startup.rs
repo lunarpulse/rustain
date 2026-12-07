@@ -2433,13 +2433,30 @@ pub async fn run() -> Result<()> {
                 1024,
             );
 
-            let isolation_provider: Arc<dyn crate::domain::ports::IsolationProvider> = Arc::new(
-                // Story 23.1 (review H3): scratch-dir git runs confined.
-                crate::adapters::isolation::CowIsolationProvider::default().with_sandbox(
-                    Arc::clone(&resolved_sandbox.manager),
-                    resolved_sandbox.session.scope.ceiling(),
-                ),
-            );
+            // Story 23.7: the managed worktree root lives in the protected data
+            // directory, outside every child write grant; only selected
+            // explicitly (`[subagents].isolation = "worktree"`).
+            let worktree_root = match app_config.subagents.isolation {
+                crate::domain::models::SubagentIsolation::Worktree => {
+                    Some(crate::infrastructure::paths::data_dir_path()?.join("worktrees"))
+                }
+                crate::domain::models::SubagentIsolation::Scratch => None,
+            };
+            let isolation_provider: Arc<dyn crate::domain::ports::IsolationProvider> =
+                match &worktree_root {
+                    Some(root) => Arc::new(
+                        crate::adapters::isolation::GitWorktreeIsolationProvider::new(root.clone()),
+                    ),
+                    None => Arc::new(
+                        // Story 23.1 (review H3): scratch-dir git runs confined.
+                        crate::adapters::isolation::CowIsolationProvider::default().with_sandbox(
+                            Arc::clone(&resolved_sandbox.manager),
+                            resolved_sandbox.session.scope.ceiling(),
+                        ),
+                    ),
+                };
+            let tools_factory_worktree_root = worktree_root;
+            let tools_factory_protected = vec![workspace_path.clone(), tools_sessions_dir.clone()];
             let tools_factory_storage = tools_storage.clone();
             let tools_factory_sandbox_slot = sandbox_slot.clone();
             let tools_factory_sandbox_policy = sandbox_policy_ref.clone();
@@ -2465,11 +2482,45 @@ pub async fn run() -> Result<()> {
                         "isolated workspace canonicalization failed: {error}"
                     ))
                 })?;
+                // Story 23.7 (AC2): a worktree child gets its own sandbox,
+                // opened after its checkout exists: write set = its checkout
+                // (plus non-overlapping session roots), never the source, the
+                // managed store, sibling checkouts or the session store.
+                let managed_root = tools_factory_worktree_root
+                    .as_ref()
+                    .and_then(|root| std::fs::canonicalize(root).ok())
+                    .filter(|root| path.starts_with(root));
+                let (child_sandbox, child_slot, child_policy) = match managed_root {
+                    Some(root) => {
+                        let mut protected = tools_factory_protected.clone();
+                        protected.push(root);
+                        let session_policy = tools_factory_sandbox_policy
+                            .try_read()
+                            .map(|policy| policy.clone())
+                            .map_err(|_| {
+                                crate::domain::models::SubagentError::Internal(
+                                    "session sandbox policy is being changed; retry the launch"
+                                        .to_string(),
+                                )
+                            })?;
+                        let child = tools_factory_resolved_sandbox
+                            .for_child_checkout(&path, &protected, &session_policy)
+                            .map_err(|error| {
+                                crate::domain::models::SubagentError::Internal(format!(
+                                    "worktree child confinement unavailable: {error}"
+                                ))
+                            })?;
+                        let (slot, cell) = (child.slot(), child.policy_cell());
+                        (child, slot, cell)
+                    }
+                    None => (
+                        tools_factory_resolved_sandbox.clone(),
+                        tools_factory_sandbox_slot.clone(),
+                        tools_factory_sandbox_policy.clone(),
+                    ),
+                };
                 tools_factory_store_address
-                    .validate_binding(
-                        &path,
-                        &tools_factory_resolved_sandbox.session.scope.writable_roots,
-                    )
+                    .validate_binding(&path, &child_sandbox.session.scope.writable_roots)
                     .map_err(|error| {
                         crate::domain::models::SubagentError::Internal(format!(
                             "isolated workspace session store validation failed: {error:#}"
@@ -2479,7 +2530,7 @@ pub async fn run() -> Result<()> {
                 #[cfg(all(target_os = "linux", feature = "sandbox"))]
                 let (storage, isolated) = {
                     use std::os::unix::fs::OpenOptionsExt as _;
-                    let manager = tools_factory_sandbox_slot.load();
+                    let manager = child_slot.load();
                     if manager.workspace_binding().is_some() {
                         let attach = || -> anyhow::Result<_> {
                             let path = path.clone();
@@ -2487,7 +2538,7 @@ pub async fn run() -> Result<()> {
                                 .read(true)
                                 .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
                                 .open(&path)?;
-                            tools_factory_resolved_sandbox
+                            child_sandbox
                                 .verify_session_store(&tools_factory_store_address, &path)?;
                             tools_factory_store_address.verify_held_workspace(&path, &root)?;
                             let binding = crate::adapters::workspace_worker::WorkspaceBinding::new(
@@ -2523,8 +2574,8 @@ pub async fn run() -> Result<()> {
                 let mut adapter = crate::adapters::toolset_adapter::ToolSetAdapter::new(
                     adapter_workspace,
                     storage,
-                    tools_factory_sandbox_slot.clone(),
-                    tools_factory_sandbox_policy.clone(),
+                    child_slot,
+                    child_policy,
                 );
                 #[cfg(all(target_os = "linux", feature = "sandbox"))]
                 if let Some(binding) = isolated {

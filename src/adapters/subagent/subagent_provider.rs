@@ -933,6 +933,13 @@ fn map_subagent_error(e: crate::domain::models::SubagentError) -> ToolResult {
         crate::domain::models::SubagentError::Panicked(ref msg) => {
             format!("Subagent panicked: {}", msg)
         }
+        crate::domain::models::SubagentError::FanOutRefused {
+            scope,
+            limit,
+            attempt,
+        } => format!(
+            "Subagent not started: {scope} live-child cap of {limit} reached (attempt {attempt})"
+        ),
         crate::domain::models::SubagentError::Cancelled => "Subagent cancelled".into(),
         crate::domain::models::SubagentError::NonIsolatedNestedLaunchRefused => {
             "Nested non-isolated launch refused from isolated parent".into()

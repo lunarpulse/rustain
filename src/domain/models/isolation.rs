@@ -50,6 +50,29 @@ impl IsolationHandle {
         })
     }
 
+    /// A handle over a checkout the backend itself owns and removes on
+    /// `stop` (no temporary directory to drop): the Git worktree backend.
+    pub fn managed(
+        path: PathBuf,
+        backend: ProvisioningTier,
+        created_at_ms: u64,
+    ) -> Result<Self, IsolationError> {
+        let canonical_root =
+            path.canonicalize()
+                .map_err(|source| IsolationError::CanonicalizeRoot {
+                    path: path.clone(),
+                    source,
+                })?;
+        Ok(Self {
+            temp_dir: None,
+            path,
+            canonical_root,
+            backend,
+            created_at_ms,
+            stopped: false,
+        })
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -97,18 +120,30 @@ impl IsolationHandle {
 
 impl Drop for IsolationHandle {
     fn drop(&mut self) {
-        if !self.stopped && self.temp_dir.is_some() {
-            tracing::warn!(path = %self.path.display(), "isolation handle dropped without explicit stop; tempdir Drop will clean scratch dir");
+        if !self.stopped {
+            tracing::warn!(path = %self.path.display(), "isolation handle dropped without explicit stop");
         }
     }
 }
 
-/// R1 provisioning tier seam. Only ScratchCopy is implemented in 14.5; R2 may
-/// add reflink/overlayfs backends behind the same provider.
+/// Provisioning tier seam: a private scratch copy (14.5) or a linked Git
+/// worktree of a runtime-managed store (23.7). R2 may add reflink/overlayfs
+/// backends behind the same provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProvisioningTier {
     ScratchCopy,
+    GitWorktree,
+}
+
+impl ProvisioningTier {
+    /// Operator-facing name of the backend, for notices.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ScratchCopy => "scratch copy",
+            Self::GitWorktree => "git worktree",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

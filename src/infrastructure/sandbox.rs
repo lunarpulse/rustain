@@ -238,6 +238,86 @@ impl ResolvedSandbox {
     }
 }
 
+/// Story 23.7 (AC2): the write set of one worktree child. The child's own
+/// `checkout` first, then every session root that overlaps no `protected`
+/// path in either direction. A root that contains a protected path (a broad
+/// temporary directory holding the managed worktree store, the source
+/// workspace's parent) or lies inside one (a nested cache under the source) is
+/// dropped, because Landlock grants are a union and cannot carve it back.
+pub(crate) fn child_writable_roots(
+    session_roots: &[PathBuf],
+    checkout: &Path,
+    protected: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut roots = vec![checkout.to_path_buf()];
+    for root in session_roots {
+        let overlaps = protected
+            .iter()
+            .any(|path| root.starts_with(path) || path.starts_with(root));
+        if !overlaps && !roots.contains(root) {
+            roots.push(root.clone());
+        }
+    }
+    roots
+}
+
+impl ResolvedSandbox {
+    /// Story 23.7 (AC2): a sandbox for one worktree child, built after its
+    /// checkout exists and before any tool or process of it starts. Refuses
+    /// unless the session sandbox enforces (a worktree child never runs
+    /// unconfined, YOLO included) and the backend can hold a distinct write
+    /// set. `session_policy` is the session's current policy: the child keeps
+    /// its mode (read-only stays read-only) and its network setting, with the
+    /// write set narrowed to [`child_writable_roots`].
+    pub(crate) fn for_child_checkout(
+        &self,
+        checkout: &Path,
+        protected: &[PathBuf],
+        session_policy: &SandboxPolicy,
+    ) -> Result<ResolvedSandbox, SandboxResolveError> {
+        let failed = |reason: String| SandboxResolveError::WorkspaceAuthority { reason };
+        if self.session.scope.off || !matches!(self.session.status, SandboxStatus::Enforced { .. })
+        {
+            return Err(failed(
+                "a worktree child requires an enforcing sandbox; none is active".to_string(),
+            ));
+        }
+        let checkout = std::fs::canonicalize(checkout).map_err(|e| failed(e.to_string()))?;
+        let protected: Vec<PathBuf> = protected.iter().map(|p| canonical_or_lexical(p)).collect();
+        let roots = child_writable_roots(&self.session.scope.writable_roots, &checkout, &protected);
+        let manager = self
+            .manager
+            .for_child(&roots, &checkout)
+            .map_err(|e| failed(e.to_string()))?;
+        let policy = match session_policy {
+            SandboxPolicy::Permissive => {
+                return Err(failed(
+                    "a worktree child cannot run under a permissive policy".to_string(),
+                ));
+            }
+            SandboxPolicy::ReadOnly { network } => SandboxPolicy::ReadOnly { network: *network },
+            SandboxPolicy::WorkspaceWrite { network, .. } => SandboxPolicy::WorkspaceWrite {
+                writable_roots: roots.clone(),
+                read_only_paths: Vec::new(),
+                network: *network,
+            },
+        };
+        let scope = SandboxScope {
+            writable_roots: roots,
+            network: self.session.scope.network,
+            off: false,
+        };
+        Ok(ResolvedSandbox {
+            manager,
+            policy,
+            session: SandboxSession {
+                scope,
+                ..self.session.clone()
+            },
+        })
+    }
+}
+
 /// A `[sandbox]` setting no session can start with.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SandboxResolveError {
@@ -714,6 +794,46 @@ mod tests {
             host: host(root),
             inject_not_enforced: false,
         }
+    }
+
+    #[test]
+    fn child_roots_hold_the_checkout_and_drop_every_overlap_with_protected_paths() {
+        let roots = vec![
+            PathBuf::from("/ws"),
+            PathBuf::from("/tmp"),
+            PathBuf::from("/data/store/inner"),
+            PathBuf::from("/home/u/.cache"),
+            PathBuf::from("/dev/null"),
+        ];
+        let protected = vec![
+            PathBuf::from("/ws"),
+            PathBuf::from("/tmp/rustain/worktrees"),
+            PathBuf::from("/data/store"),
+        ];
+        let checkout = PathBuf::from("/tmp/rustain/worktrees/run-a/checkouts/c1");
+        let child = child_writable_roots(&roots, &checkout, &protected);
+        assert_eq!(
+            child,
+            vec![
+                checkout,
+                PathBuf::from("/home/u/.cache"),
+                PathBuf::from("/dev/null")
+            ],
+            "the source workspace, a temp root holding the store and a root inside a protected path are all dropped"
+        );
+    }
+
+    #[test]
+    fn a_worktree_child_is_refused_without_an_enforcing_sandbox_even_in_yolo() {
+        let dir = tempfile::tempdir().unwrap();
+        let off = ResolvedSandbox::off();
+        let error = off
+            .for_child_checkout(dir.path(), &[], &SandboxPolicy::Permissive)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            SandboxResolveError::WorkspaceAuthority { .. }
+        ));
     }
 
     #[test]
