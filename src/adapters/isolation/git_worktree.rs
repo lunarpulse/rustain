@@ -1578,10 +1578,52 @@ mod tests {
             root.path().join("worktrees"),
             Arc::new(sandbox),
         );
-        let handle = provider
-            .start(repo.path())
-            .await
-            .expect("confined inspection and seeding succeed");
+        let handle = match provider.start(repo.path()).await {
+            Ok(handle) => handle,
+            Err(error) => {
+                // TEST-ONLY diagnosis (temporary repository, nothing sensitive):
+                // production keeps git's stderr withheld.
+                let confiner = &provider;
+                let capture = move |mut cmd: Command| async move {
+                    if let Err(error) = confiner.confine(&mut cmd, None).await {
+                        return format!("confine failed: {error}");
+                    }
+                    match cmd.output().await {
+                        Ok(out) => format!(
+                            "status={:?} stdout={:?} stderr={:?}",
+                            out.status.code(),
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        ),
+                        Err(error) => format!("spawn error: {error}"),
+                    }
+                };
+                let mut plain = admin_git(repo.path());
+                plain
+                    .arg("-C")
+                    .arg(repo.path())
+                    .args(["rev-parse", "--show-toplevel"]);
+                let mut traced = admin_git(repo.path());
+                traced
+                    .env("GIT_TRACE", "1")
+                    .arg("-C")
+                    .arg(repo.path())
+                    .args(["rev-parse", "--show-toplevel"]);
+                let mut shell = Command::new("/bin/sh");
+                shell.arg("-c").arg(format!(
+                    "id; ls -ld {0} {0}/.git; ls -ld / /tmp; cat /proc/self/mountinfo | head -5",
+                    repo.path().display()
+                ));
+                let (plain, traced, shell) = (
+                    capture(plain).await,
+                    capture(traced).await,
+                    capture(shell).await,
+                );
+                panic!(
+                    "start failed: {error}\nconfined git: {plain}\ntrace: {traced}\nshell: {shell}"
+                );
+            }
+        };
         // Witness: a command confined for inspection cannot write anywhere;
         // one confined for seeding writes only its run directory.
         let outside = scratch.path().join("outside");
