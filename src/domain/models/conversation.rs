@@ -806,6 +806,7 @@ impl PersistedConversation {
                 if msg.role == MessageRole::Assistant {
                     // The rename below must not lose the wire id: an issued tool-output
                     // reference is bound to it.
+                    #[cfg(feature = "tool-output-offload")]
                     for call in &mut msg.tool_calls {
                         if call.provider_id.is_none() {
                             call.provider_id = Some(call.id.clone());
