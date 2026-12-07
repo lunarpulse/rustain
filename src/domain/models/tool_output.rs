@@ -405,6 +405,6 @@ mod tests {
         ] {
             assert!(ReadRequest::parse(&bad).is_err(), "{bad}");
         }
-        assert!(READ_PAGE_MAX_BYTES + 1024 <= READ_PAGE_ENCODED_CAP);
+        const { assert!(READ_PAGE_MAX_BYTES + 1024 <= READ_PAGE_ENCODED_CAP) };
     }
 }

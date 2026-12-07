@@ -160,8 +160,10 @@ fn fixture_tools(storage: &Arc<FileSystemStorage>) -> Arc<dyn ToolSetPort> {
 
 // ── Offline provider and harness ─────────────────────────────────────────────
 
+type ScriptStep = Box<dyn Fn(usize, &[Message]) -> Vec<StreamChunk> + Send + Sync>;
+
 struct Script {
-    step: Box<dyn Fn(usize, &[Message]) -> Vec<StreamChunk> + Send + Sync>,
+    step: ScriptStep,
     seen: Mutex<Vec<Vec<Message>>>,
     calls: AtomicUsize,
 }
