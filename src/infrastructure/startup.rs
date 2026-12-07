@@ -2446,12 +2446,36 @@ pub async fn run() -> Result<()> {
                 match &worktree_root {
                     // Source inspection and seeding run under the session sandbox;
                     // a non-enforcing sandbox makes every worktree launch refuse.
-                    Some(root) => Arc::new(
-                        crate::adapters::isolation::GitWorktreeIsolationProvider::with_sandbox(
-                            root.clone(),
-                            Arc::clone(&resolved_sandbox.manager),
-                        ),
-                    ),
+                    Some(root) => {
+                        let provider = Arc::new(
+                            crate::adapters::isolation::GitWorktreeIsolationProvider::with_sandbox(
+                                root.clone(),
+                                Arc::clone(&resolved_sandbox.manager),
+                            ),
+                        );
+                        // Reconcile interrupted runs now and tell the operator about
+                        // any that still hold a change nobody confirmed as stored.
+                        let recovering = Arc::clone(&provider);
+                        let notices = event_bus.clone();
+                        tokio::spawn(async move {
+                            if let Ok(report) = recovering.recover().await
+                                && !report.quarantined.is_empty()
+                            {
+                                let _ = notices.emit_domain(
+                                    crate::domain::events::AppEvent::SystemNotice {
+                                        conversation_id: None,
+                                        level: crate::domain::models::NoticeLevel::Warning,
+                                        message: format!(
+                                            "{} interrupted worktree run(s) hold changes that were never confirmed as stored; they are preserved under {} for manual recovery.",
+                                            report.quarantined.len(),
+                                            recovering.managed_root().display()
+                                        ),
+                                    },
+                                );
+                            }
+                        });
+                        provider as Arc<dyn crate::domain::ports::IsolationProvider>
+                    }
                     None => Arc::new(
                         // Story 23.1 (review H3): scratch-dir git runs confined.
                         crate::adapters::isolation::CowIsolationProvider::default().with_sandbox(
@@ -2492,10 +2516,26 @@ pub async fn run() -> Result<()> {
                 // opened after its checkout exists: write set = its checkout
                 // (plus non-overlapping session roots), never the source, the
                 // managed store, sibling checkouts or the session store.
-                let managed_root = tools_factory_worktree_root
-                    .as_ref()
-                    .and_then(|root| std::fs::canonicalize(root).ok())
-                    .filter(|root| path.starts_with(root));
+                // With worktree isolation selected EVERY isolated workspace is a
+                // worktree checkout and gets child confinement; a managed root
+                // that no longer holds the checkout (retargeted symlink) refuses
+                // instead of silently selecting the session sandbox.
+                let managed_root = match &tools_factory_worktree_root {
+                    Some(root) => {
+                        let canonical = std::fs::canonicalize(root).map_err(|_| {
+                            crate::domain::models::SubagentError::Internal(
+                                "the managed worktree root is unavailable".to_string(),
+                            )
+                        })?;
+                        if !path.starts_with(&canonical) {
+                            return Err(crate::domain::models::SubagentError::Internal(
+                                "the checkout is not under the managed worktree root".to_string(),
+                            ));
+                        }
+                        Some(canonical)
+                    }
+                    None => None,
+                };
                 let (child_sandbox, child_slot, child_policy) = match managed_root {
                     Some(root) => {
                         let mut protected = tools_factory_protected.clone();
@@ -2584,6 +2624,10 @@ pub async fn run() -> Result<()> {
                         binding.path().to_path_buf(),
                         Arc::new(crate::adapters::noop::NoOpSecurity),
                     );
+                }
+                if tools_factory_worktree_root.is_some() {
+                    // A worktree child's descendants must not outlive their command.
+                    adapter.set_reap_descendants();
                 }
                 adapter.set_activator(tools_factory_skill_activator.clone());
                 adapter.set_skill_cache(tools_factory_skill_cache.clone());

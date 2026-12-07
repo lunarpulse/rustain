@@ -61,6 +61,8 @@ const CHECKOUTS_DIR: &str = "checkouts";
 const STATE_DIR: &str = "state";
 const BASE_REF: &str = "refs/rustain/base";
 const BRANCH_PREFIX: &str = "rustain/";
+/// First line of a worktree patch: the branch it was cut for.
+pub const TARGET_REF_HEADER: &str = "# rustain-target-ref: ";
 const DEV_NULL: &str = "/dev/null";
 /// Largest Git output (a patch included) read into memory; more fails the
 /// operation instead of truncating.
@@ -125,6 +127,10 @@ struct Checkout {
     identity: (u64, u64),
     /// Content of the checkout's `.git` pointer as Git wrote it.
     pointer: Vec<u8>,
+    /// The source branch (`refs/heads/..`) the run was pinned from, or `None`
+    /// for a detached HEAD: written into the patch so an apply refuses a
+    /// different current branch.
+    target_ref: Option<String>,
 }
 
 struct Run {
@@ -132,6 +138,7 @@ struct Run {
     store: PathBuf,
     source: PathBuf,
     base_oid: String,
+    target_ref: Option<String>,
     live: usize,
     _lock: std::fs::File,
 }
@@ -142,6 +149,9 @@ struct State {
     /// Scope (wave coordinator) → run id.
     scopes: HashMap<String, String>,
     checkouts: HashMap<PathBuf, Checkout>,
+    /// The managed root as first allocated into: its canonical path and
+    /// `(dev, ino)`. A root later retargeted (symlink swap) no longer matches.
+    managed: Option<(PathBuf, (u64, u64))>,
 }
 
 /// The `Git worktree` isolation backend.
@@ -186,11 +196,25 @@ impl GitWorktreeIsolationProvider {
     /// Idempotent: a second pass finds nothing more to remove.
     pub async fn recover(&self) -> Result<ReapReport, IsolationError> {
         let root = self.managed_root.clone();
-        tokio::task::spawn_blocking(move || reap_dead_runs(&root))
-            .await
-            .map_err(|_| IsolationError::FailClosed {
-                reason: "worktree recovery task failed".to_string(),
-            })
+        let pinned = self.state.lock().await.managed.clone();
+        tokio::task::spawn_blocking(move || {
+            // A root retargeted since it was first used is not the one this
+            // runtime allocated into: recover nothing from it.
+            if let Some((canonical, identity)) = pinned
+                && (std::fs::canonicalize(&root).ok().as_deref() != Some(canonical.as_path())
+                    || file_identity(&canonical).ok() != Some(identity))
+            {
+                return ReapReport {
+                    ambiguous: vec![root],
+                    ..ReapReport::default()
+                };
+            }
+            reap_dead_runs(&root)
+        })
+        .await
+        .map_err(|_| IsolationError::FailClosed {
+            reason: "worktree recovery task failed".to_string(),
+        })
     }
 
     async fn ensure_recovered(&self) {
@@ -199,10 +223,11 @@ impl GitWorktreeIsolationProvider {
         }
         match self.recover().await {
             Ok(report) => {
-                if !report.ambiguous.is_empty() {
+                if !report.ambiguous.is_empty() || !report.quarantined.is_empty() {
                     tracing::warn!(
-                        count = report.ambiguous.len(),
-                        "unidentified entries under the worktree root were preserved"
+                        ambiguous = report.ambiguous.len(),
+                        quarantined = report.quarantined.len(),
+                        "worktree recovery preserved entries it could not release"
                     );
                 }
             }
@@ -296,7 +321,10 @@ impl GitWorktreeIsolationProvider {
     }
 
     /// Verify the source is a clean, born repository root and return its HEAD.
-    async fn verify_source(&self, source: &Path) -> Result<String, IsolationError> {
+    async fn verify_source(
+        &self,
+        source: &Path,
+    ) -> Result<(String, Option<String>), IsolationError> {
         if !self.enforcing() {
             return Err(refuse(
                 "a worktree child needs an enforcing sandbox to inspect the repository",
@@ -356,7 +384,27 @@ impl GitWorktreeIsolationProvider {
                 "the index marks files assume-unchanged or skip-worktree, so their edits cannot be verified",
             ));
         }
-        Ok(head)
+        // A gitlink (submodule) is not carried by the seed (no recursion) and
+        // not captured back, so such a baseline is refused up front.
+        let stages = self
+            .inspect("ls-files stage", source, &["ls-files", "-s", "-z"])
+            .await?;
+        if stages
+            .split(|b| *b == 0)
+            .any(|entry| entry.starts_with(b"160000 "))
+        {
+            return Err(refuse(
+                "the repository contains gitlinks (submodules), which a worktree checkout does not carry",
+            ));
+        }
+        // The branch the patch is meant for (absent: a detached HEAD).
+        let target = self
+            .inspect("symbolic-ref", source, &["symbolic-ref", "-q", "HEAD"])
+            .await
+            .ok()
+            .map(|out| String::from_utf8_lossy(&out).trim().to_string())
+            .filter(|name| name.starts_with("refs/heads/"));
+        Ok((head, target))
     }
 
     /// Allocate a run (published atomically), record intent, then seed the store.
@@ -366,6 +414,7 @@ impl GitWorktreeIsolationProvider {
         scope: Option<&str>,
         source: &Path,
         oid: &str,
+        target_ref: Option<String>,
     ) -> Result<String, IsolationError> {
         let run_id = opaque_name();
         let root = self.managed_root.clone();
@@ -381,6 +430,26 @@ impl GitWorktreeIsolationProvider {
                 .map_err(|_| IsolationError::FailClosed {
                     reason: "worktree run allocation task failed".to_string(),
                 })??;
+        // The managed root is pinned by identity at its first allocation: a
+        // root symlink retargeted afterwards refuses instead of being followed.
+        let root_identity = dir.parent().and_then(|root| {
+            file_identity(root)
+                .ok()
+                .map(|identity| (root.to_path_buf(), identity))
+        });
+        let pinned_ok = match (&state.managed, &root_identity) {
+            (Some(pinned), Some(current)) => pinned == current,
+            (None, Some(_)) => true,
+            (_, None) => false,
+        };
+        if !pinned_ok {
+            let _ = remove_tree(&dir).await;
+            return Err(IsolationError::FailClosed {
+                reason: "the managed worktree root changed identity since it was first used"
+                    .to_string(),
+            });
+        }
+        state.managed = root_identity;
         let store = dir.join(STORE_DIR);
         if let Err(error) = self.seed_store(&dir, &store, source, oid).await {
             let _ = remove_tree(&dir).await;
@@ -393,6 +462,7 @@ impl GitWorktreeIsolationProvider {
                 store,
                 source: source.to_path_buf(),
                 base_oid: oid.to_string(),
+                target_ref,
                 live: 0,
                 _lock: lock,
             },
@@ -453,6 +523,7 @@ impl GitWorktreeIsolationProvider {
                 reason: "worktree run is not registered".to_string(),
             })?;
         let (dir, store) = (run.dir.clone(), run.store.clone());
+        let target_ref = run.target_ref.clone();
         let name = opaque_name();
         let branch = format!("{BRANCH_PREFIX}{name}");
         let checkouts = dir.join(CHECKOUTS_DIR);
@@ -517,6 +588,7 @@ impl GitWorktreeIsolationProvider {
                 base_oid: base_oid.to_string(),
                 identity,
                 pointer,
+                target_ref,
             },
         ))
     }
@@ -534,7 +606,6 @@ impl IsolationProvider for GitWorktreeIsolationProvider {
             })?;
         let scope = RUN_SCOPE.try_with(Clone::clone).ok();
         let mut state = self.state.lock().await;
-        evict_idle_scopes(&mut state, scope.as_deref()).await;
         let parent = state.checkouts.get(&lower).cloned();
         let (run_id, base_oid, created_run) = match parent {
             // A nested child starts from its immediate parent's agreed
@@ -563,9 +634,9 @@ impl IsolationProvider for GitWorktreeIsolationProvider {
                 match shared {
                     Some((id, oid)) => (id, oid, false),
                     None => {
-                        let oid = self.verify_source(&lower).await?;
+                        let (oid, target_ref) = self.verify_source(&lower).await?;
                         let id = self
-                            .create_run(&mut state, scope.as_deref(), &lower, &oid)
+                            .create_run(&mut state, scope.as_deref(), &lower, &oid, target_ref)
                             .await?;
                         (id, oid, true)
                     }
@@ -618,6 +689,20 @@ impl IsolationProvider for GitWorktreeIsolationProvider {
                 .args(sub);
             cmd
         };
+        // Git never stages a `.git` entry, so a nested one (a copied repository,
+        // a stray admin directory) would vanish from the patch and then from
+        // disk: look for it BEFORE staging and keep the checkout if present.
+        let scan_root = checkout.to_path_buf();
+        let nested = tokio::task::spawn_blocking(move || contains_nested_admin(&scan_root))
+            .await
+            .unwrap_or(true);
+        if nested {
+            return Err(IsolationError::FailClosed {
+                reason:
+                    "the checkout holds nested Git administrative entries that a patch cannot carry"
+                        .to_string(),
+            });
+        }
         // Stage through the admin record's own index: new, changed and deleted
         // files all enter, compared against the immutable start commit.
         git_run("add", &mut tree(&["add", "-A"])).await?;
@@ -686,7 +771,37 @@ impl IsolationProvider for GitWorktreeIsolationProvider {
                 reason: "the child left ignored output, which a patch cannot carry".to_string(),
             });
         }
+        // The patch names the branch it was cut for (`git apply` ignores text
+        // before the first diff); an apply refuses another current branch. An
+        // empty patch stays empty: it is a discard, not a change.
+        let patch = if patch.is_empty() {
+            patch
+        } else {
+            format!(
+                "{TARGET_REF_HEADER}{}\n{patch}",
+                record.target_ref.as_deref().unwrap_or("detached")
+            )
+        };
         Ok(UnifiedDiff::new(h.backend(), patch))
+    }
+
+    async fn close_scope(&self, scope: &str) {
+        let mut state = self.state.lock().await;
+        let Some(id) = state.scopes.remove(scope) else {
+            return;
+        };
+        // With live checkouts the run stays; it is removed by the last stop,
+        // now that no scope holds it.
+        let idle_dir = state
+            .runs
+            .get(&id)
+            .filter(|run| run.live == 0)
+            .map(|run| run.dir.clone());
+        if let Some(dir) = idle_dir
+            && remove_tree(&dir).await.is_ok()
+        {
+            state.runs.remove(&id);
+        }
     }
 
     async fn stop(&self, h: IsolationHandle) -> Result<(), IsolationError> {
@@ -742,9 +857,9 @@ impl IsolationProvider for GitWorktreeIsolationProvider {
             }
             None => false,
         };
-        // A scoped run keeps its pinned store and baseline for the rest of the
-        // wave: it is evicted when a different scope starts, not when the
-        // last sibling happens to finish.
+        // A scoped run keeps its pinned store and baseline until its scope is
+        // closed explicitly (`close_scope`), not when the last live sibling
+        // happens to finish.
         if last && !scoped {
             // A failed final removal is reported (the run stays registered and
             // recoverable), never announced as a clean stop.
@@ -756,27 +871,6 @@ impl IsolationProvider for GitWorktreeIsolationProvider {
         tracing::debug!(attempt = %record.name, "git worktree isolation stopped");
         h.mark_stopped();
         Ok(())
-    }
-}
-
-/// Remove scoped runs that have no live checkout and do not belong to `keep`.
-async fn evict_idle_scopes(state: &mut State, keep: Option<&str>) {
-    let idle: Vec<(String, String)> = state
-        .scopes
-        .iter()
-        .filter(|(scope, id)| {
-            Some(scope.as_str()) != keep && state.runs.get(*id).is_some_and(|run| run.live == 0)
-        })
-        .map(|(scope, id)| (scope.clone(), id.clone()))
-        .collect();
-    for (scope, id) in idle {
-        let Some(dir) = state.runs.get(&id).map(|run| run.dir.clone()) else {
-            continue;
-        };
-        if remove_tree(&dir).await.is_ok() {
-            state.runs.remove(&id);
-            state.scopes.remove(&scope);
-        }
     }
 }
 
@@ -811,6 +905,38 @@ fn unsupported_raw_entry(raw: &[u8]) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// True when anything named `.git` exists below the checkout root (the root's
+/// own pointer excluded), or the tree cannot be read completely.
+fn contains_nested_admin(root: &Path) -> bool {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return true;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return true;
+            };
+            if entry
+                .file_name()
+                .as_encoded_bytes()
+                .eq_ignore_ascii_case(b".git")
+            {
+                if dir == root {
+                    continue;
+                }
+                return true;
+            }
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => pending.push(entry.path()),
+                Ok(_) => {}
+                Err(_) => return true,
+            }
+        }
+    }
+    false
 }
 
 /// A trusted Git invocation: a fixed absolute executable with a cleared
@@ -872,14 +998,14 @@ async fn git_run(op: &'static str, cmd: &mut Command) -> Result<Vec<u8>, Isolati
     // Git runs in its own session (its pid is the process group id): on every
     // exit path, cancellation and timeout included, the whole group is killed so
     // no helper outlives the operation.
-    let _group = GroupKill(child.id());
+    let group = GroupKill(child.id());
     let (Some(stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
         let _ = child.kill().await;
         return Err(git_failed(op, "no output pipe".to_string()));
     };
     // Stderr is read only to be classified into a fixed label; its text is
     // dropped here and never stored, logged or returned.
-    let stderr_task = tokio::spawn(async move {
+    let mut stderr_task = tokio::spawn(async move {
         let mut head = Vec::new();
         let _ = (&mut stderr).take(16 * 1024).read_to_end(&mut head).await;
         let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
@@ -901,9 +1027,13 @@ async fn git_run(op: &'static str, cmd: &mut Command) -> Result<Vec<u8>, Isolati
             .wait()
             .await
             .map_err(|_| git_failed(op, "could not be awaited".to_string()))?;
-        Ok((out, status))
+        // Git is done: end its whole group NOW so no helper keeps a pipe open,
+        // then drain stderr, all inside the same deadline.
+        group.kill();
+        let label = (&mut stderr_task).await.unwrap_or("unclassified");
+        Ok((out, status, label))
     };
-    let (out, status) = match tokio::time::timeout(GIT_DEADLINE, run).await {
+    let (out, status, label) = match tokio::time::timeout(GIT_DEADLINE, run).await {
         Ok(Ok(finished)) => finished,
         Ok(Err(error)) => {
             stderr_task.abort();
@@ -917,7 +1047,6 @@ async fn git_run(op: &'static str, cmd: &mut Command) -> Result<Vec<u8>, Isolati
             ));
         }
     };
-    let label = stderr_task.await.unwrap_or("unclassified");
     if status.success() {
         Ok(out)
     } else {
@@ -934,8 +1063,8 @@ async fn git_run(op: &'static str, cmd: &mut Command) -> Result<Vec<u8>, Isolati
 /// Kills the process group led by a Git child when dropped.
 struct GroupKill(Option<u32>);
 
-impl Drop for GroupKill {
-    fn drop(&mut self) {
+impl GroupKill {
+    fn kill(&self) {
         #[cfg(unix)]
         {
             if let Some(pid) = self.0.and_then(|pid| i32::try_from(pid).ok()) {
@@ -948,6 +1077,12 @@ impl Drop for GroupKill {
         }
         #[cfg(not(unix))]
         let _ = self.0;
+    }
+}
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        self.kill();
     }
 }
 
@@ -1290,9 +1425,17 @@ fn reap_dead_runs(root: &Path) -> ReapReport {
         match try_lock_exclusive(&lock) {
             Ok(false) => report.preserved_live += 1,
             Ok(true) if intent_identifies(&path, &suffix) => {
-                let unreleased = std::fs::read_dir(path.join(STATE_DIR))
-                    .map(|mut entries| entries.next().is_some())
-                    .unwrap_or(false);
+                // Only a state directory that is verifiably absent or empty
+                // means "nothing unreleased"; unreadable, replaced or non-directory
+                // state is unknown and therefore quarantined, never deleted.
+                let state_dir = path.join(STATE_DIR);
+                let unreleased = match std::fs::symlink_metadata(&state_dir) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                    Ok(meta) if meta.is_dir() => std::fs::read_dir(&state_dir)
+                        .map(|mut entries| entries.next().is_some())
+                        .unwrap_or(true),
+                    _ => true,
+                };
                 if unreleased {
                     report.quarantined.push(path);
                 } else if std::fs::remove_dir_all(&path).is_ok() {
@@ -1410,14 +1553,20 @@ mod tests {
         assert_eq!(source_state(repo.path()), before);
         provider.stop(a).await.unwrap();
         provider.stop(b).await.unwrap();
-        assert!(store.exists(), "a scoped run is held until its scope ends");
-        let next = RUN_SCOPE
+        assert!(
+            store.exists(),
+            "a scoped run is held until its scope is closed"
+        );
+        // Another scope starting does not evict it.
+        let other = RUN_SCOPE
             .scope("other".to_string(), async {
                 provider.start(repo.path()).await.unwrap()
             })
             .await;
-        assert!(!store.exists(), "a different scope evicts the idle run");
-        provider.stop(next).await.unwrap();
+        assert!(store.exists(), "only an explicit close ends the scope");
+        provider.close_scope("wave").await;
+        assert!(!store.exists(), "closing the scope removes the idle run");
+        provider.stop(other).await.unwrap();
         assert_eq!(source_state(repo.path()), before);
     }
 
@@ -1811,5 +1960,86 @@ mod tests {
         assert_eq!(std::fs::read_dir(&state_dir).unwrap().count(), 1);
         provider.stop(handle).await.unwrap();
         assert!(!state_dir.exists() || std::fs::read_dir(&state_dir).unwrap().count() == 0);
+    }
+
+    #[tokio::test]
+    async fn a_baseline_with_a_gitlink_is_refused_before_any_resource() {
+        let repo = repo();
+        git(
+            repo.path(),
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000,1111111111111111111111111111111111111111,sub",
+            ],
+        );
+        git(repo.path(), &["commit", "--quiet", "-m", "gitlink"]);
+        let (provider, root) = provider();
+        let error = provider.start(repo.path()).await.unwrap_err();
+        assert!(error.to_string().contains("gitlinks"), "{error}");
+        assert!(!root.path().join("worktrees").exists());
+    }
+
+    #[tokio::test]
+    async fn a_nested_git_entry_fails_capture_before_git_can_drop_it() {
+        let repo = repo();
+        let (provider, _root) = provider();
+        let handle = provider.start(repo.path()).await.unwrap();
+        std::fs::create_dir_all(handle.path().join("deep/.git")).unwrap();
+        std::fs::write(handle.path().join("deep/.git/config"), "x").unwrap();
+        std::fs::write(handle.path().join("a.txt"), "edited\n").unwrap();
+        let error = provider.diff(&handle).await.unwrap_err();
+        assert!(error.to_string().contains("nested Git"), "{error}");
+        assert!(handle.path().join("deep/.git/config").exists());
+        provider.stop(handle).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_patch_names_its_target_branch_and_an_empty_patch_stays_empty() {
+        let repo = repo();
+        let (provider, _root) = provider();
+        let handle = provider.start(repo.path()).await.unwrap();
+        let empty = provider.diff(&handle).await.unwrap();
+        assert!(empty.is_empty());
+        std::fs::write(handle.path().join("a.txt"), "two\n").unwrap();
+        let diff = provider.diff(&handle).await.unwrap();
+        let head = git(repo.path(), &["symbolic-ref", "HEAD"]);
+        assert!(
+            diff.diff
+                .starts_with(&format!("{TARGET_REF_HEADER}{}\n", head.trim())),
+            "{}",
+            diff.diff
+        );
+        provider.stop(handle).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_state_entry_quarantines_instead_of_releasing() {
+        let (provider, root) = provider();
+        let managed = root.path().join("worktrees");
+        let dead = dead_run(&managed, "cafebabe");
+        std::fs::write(dead.join(STATE_DIR), "not a directory").unwrap();
+        let report = provider.recover().await.unwrap();
+        assert_eq!(report.quarantined, vec![dead.clone()]);
+        assert!(dead.exists());
+    }
+
+    #[tokio::test]
+    async fn a_retargeted_managed_root_refuses_new_runs_and_recovers_nothing() {
+        let repo = repo();
+        let (provider, root) = provider();
+        let managed = root.path().join("worktrees");
+        let first = provider.start(repo.path()).await.unwrap();
+        provider.stop(first).await.unwrap();
+        let moved = root.path().join("moved");
+        std::fs::rename(&managed, &moved).unwrap();
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &managed).unwrap();
+        let error = provider.start(repo.path()).await.unwrap_err();
+        assert!(error.to_string().contains("changed identity"), "{error}");
+        let report = provider.recover().await.unwrap();
+        assert!(report.removed.is_empty() && !report.ambiguous.is_empty());
     }
 }

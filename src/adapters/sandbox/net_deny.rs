@@ -1,39 +1,82 @@
-//! Story 23.7: a seccomp filter that denies every socket except `AF_UNIX`.
+//! Story 23.7: the seccomp filter of a confined Git that needs nothing from the
+//! host but files.
 //!
-//! Landlock's network rules cover TCP only and need ABI 4, so a process that
-//! must have **no** network (source inspection and seeding in a repository
-//! whose configuration is untrusted) cannot rely on them: UDP, raw and packet
-//! sockets stay open. This filter closes that: `socket(2)` succeeds only for
-//! `AF_UNIX`, and `io_uring_setup(2)` (which can create sockets without the
-//! syscall) is refused. It is inherited by every descendant and cannot be
-//! removed (`PR_SET_NO_NEW_PRIVS` is set first).
+//! * **No sockets at all.** `socket(2)` fails with `EACCES` for **every**
+//!   family, `AF_UNIX` included (a repository-selected helper could otherwise
+//!   connect to any user service reachable through a socket pathname), and so
+//!   does `io_uring_setup(2)`, which can create sockets without the syscall.
+//!   Landlock's own network rules cover TCP only (ABI 4+) and are not relied on.
+//! * **No metadata changes.** `chmod`/`chown`/`utime*`/`*xattr` (and the
+//!   `*xattrat` family) report success without doing anything, so a repository
+//!   filter can neither change host permissions or ownership nor plant
+//!   attributes, while a Git that merely tidies its own files carries on.
 //!
-//! Only x86-64 and aarch64 Linux are supported; elsewhere [`deny_network`]
-//! refuses, so a caller that needs the guarantee fails closed.
+//! The filter is inherited by every descendant and cannot be removed
+//! (`PR_SET_NO_NEW_PRIVS` is set first). Only x86-64 and aarch64 Linux are
+//! supported; elsewhere [`deny_network`] refuses, so a caller that needs the
+//! guarantee fails closed.
 
 use super::SandboxError;
 
-/// Register the filter on `cmd`'s child, between `fork` and `exec`.
+/// Syscalls that fail with `EACCES`.
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub fn deny_network(cmd: &mut tokio::process::Command) -> Result<(), SandboxError> {
+fn denied_syscalls() -> Vec<u32> {
+    vec![libc::SYS_socket as u32, libc::SYS_io_uring_setup as u32]
+}
+
+/// Syscalls that return success without running (`errno` 0).
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn neutralized_syscalls() -> Vec<u32> {
+    let mut calls = vec![
+        libc::SYS_fchmod as u32,
+        libc::SYS_fchmodat as u32,
+        libc::SYS_fchown as u32,
+        libc::SYS_fchownat as u32,
+        libc::SYS_utimensat as u32,
+        libc::SYS_setxattr as u32,
+        libc::SYS_lsetxattr as u32,
+        libc::SYS_fsetxattr as u32,
+        libc::SYS_removexattr as u32,
+        libc::SYS_lremovexattr as u32,
+        libc::SYS_fremovexattr as u32,
+        452, // fchmodat2
+        463, // setxattrat
+        466, // removexattrat
+    ];
+    #[cfg(target_arch = "x86_64")]
+    calls.extend([
+        libc::SYS_chmod as u32,
+        libc::SYS_chown as u32,
+        libc::SYS_lchown as u32,
+        libc::SYS_utime as u32,
+        libc::SYS_utimes as u32,
+        libc::SYS_futimesat as u32,
+    ]);
+    calls
+}
+
+/// The classic-BPF program: arch check, then a jump per listed syscall.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn program() -> Vec<libc::sock_filter> {
     const BPF_LD_W_ABS: u16 = 0x20;
     const BPF_JEQ_K: u16 = 0x15;
     const BPF_RET_K: u16 = 0x06;
     const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
     const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
     const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
-    const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
-    const OFFSET_NR: u32 = 0;
-    const OFFSET_ARCH: u32 = 4;
-    const OFFSET_ARG0: u32 = 16;
     #[cfg(target_arch = "x86_64")]
     const AUDIT_ARCH: u32 = 0xC000_003E;
     #[cfg(target_arch = "aarch64")]
     const AUDIT_ARCH: u32 = 0xC000_00B7;
-    const AF_UNIX: u32 = 1;
 
     let stmt = |code: u16, k: u32| libc::sock_filter {
         code,
@@ -41,29 +84,56 @@ pub fn deny_network(cmd: &mut tokio::process::Command) -> Result<(), SandboxErro
         jf: 0,
         k,
     };
-    let jump = |k: u32, jt: u8, jf: u8| libc::sock_filter {
-        code: BPF_JEQ_K,
-        jt,
-        jf,
-        k,
-    };
-    let deny = SECCOMP_RET_ERRNO | libc::EACCES as u32;
-    let program: Vec<libc::sock_filter> = vec![
-        stmt(BPF_LD_W_ABS, OFFSET_ARCH),             // 0
-        jump(AUDIT_ARCH, 1, 0),                      // 1
-        stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS),   // 2
-        stmt(BPF_LD_W_ABS, OFFSET_NR),               // 3
-        jump(libc::SYS_socket as u32, 3, 0),         // 4 -> 8
-        jump(libc::SYS_io_uring_setup as u32, 1, 0), // 5 -> 7
-        stmt(BPF_RET_K, SECCOMP_RET_ALLOW),          // 6
-        stmt(BPF_RET_K, deny),                       // 7
-        stmt(BPF_LD_W_ABS, OFFSET_ARG0),             // 8
-        jump(AF_UNIX, 0, 1),                         // 9 -> 10 / 11
-        stmt(BPF_RET_K, SECCOMP_RET_ALLOW),          // 10
-        stmt(BPF_RET_K, deny),                       // 11
+    let denied = denied_syscalls();
+    let neutralized = neutralized_syscalls();
+    let entries = denied.len() + neutralized.len();
+    // Layout: 0 ld arch, 1 jeq arch, 2 kill, 3 ld nr, [4, 4+entries) jumps,
+    // then allow, deny, neutralize.
+    let first = 4;
+    let allow_at = first + entries;
+    let deny_at = allow_at + 1;
+    let neutral_at = allow_at + 2;
+    let mut out = vec![
+        stmt(BPF_LD_W_ABS, 4),
+        libc::sock_filter {
+            code: BPF_JEQ_K,
+            jt: 1,
+            jf: 0,
+            k: AUDIT_ARCH,
+        },
+        stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS),
+        stmt(BPF_LD_W_ABS, 0),
     ];
+    for (index, (nr, target)) in denied
+        .iter()
+        .map(|nr| (*nr, deny_at))
+        .chain(neutralized.iter().map(|nr| (*nr, neutral_at)))
+        .enumerate()
+    {
+        out.push(libc::sock_filter {
+            code: BPF_JEQ_K,
+            jt: u8::try_from(target - (first + index) - 1).unwrap_or(u8::MAX),
+            jf: 0,
+            k: nr,
+        });
+    }
+    out.push(stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
+    out.push(stmt(BPF_RET_K, SECCOMP_RET_ERRNO | libc::EACCES as u32));
+    out.push(stmt(BPF_RET_K, SECCOMP_RET_ERRNO));
+    out
+}
+
+/// Register the filter on `cmd`'s child, between `fork` and `exec`.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub fn deny_network(cmd: &mut tokio::process::Command) -> Result<(), SandboxError> {
+    const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
+
+    let program = program();
     let len = u16::try_from(program.len()).map_err(|_| {
-        SandboxError::RulesetBuildFailed("the network filter is too long".to_string())
+        SandboxError::RulesetBuildFailed("the confinement filter is too long".to_string())
     })?;
     // SAFETY: the closure runs after fork, before exec. It only issues two
     // prctl calls on data owned by the closure (no allocation, no locks); the
@@ -114,25 +184,58 @@ mod tests {
         let mut cmd = tokio::process::Command::new("python3");
         cmd.arg("-c").arg(code);
         deny_network(&mut cmd).unwrap();
-        match cmd.status().await {
-            Ok(status) => Some(status.success()),
-            Err(_) => None,
-        }
+        cmd.status().await.ok().map(|status| status.success())
     }
 
     #[tokio::test]
-    async fn inet_inet6_and_packet_sockets_are_denied_and_unix_sockets_still_work() {
-        let Some(unix_ok) = python("import socket; socket.socket(socket.AF_UNIX)").await else {
+    async fn every_socket_family_is_denied_including_unix() {
+        let Some(control) = python("print(1)").await else {
             return; // no python3 on this host
         };
-        assert!(unix_ok, "positive control: AF_UNIX must stay available");
+        assert!(control, "positive control: the confined interpreter runs");
         for family in [
+            "AF_UNIX, socket.SOCK_STREAM",
             "AF_INET, socket.SOCK_STREAM",
             "AF_INET, socket.SOCK_DGRAM",
             "AF_INET6, socket.SOCK_DGRAM",
         ] {
             let allowed = python(&format!("import socket; socket.socket(socket.{family})")).await;
             assert_eq!(allowed, Some(false), "{family} must be denied");
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_mutation_reports_success_but_changes_nothing() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        std::fs::write(&file, "x").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let code = format!(
+            "import os; p={:?}; os.chmod(p, 0o600); os.utime(p, (0, 0)); print(1)",
+            file.display().to_string()
+        );
+        let Some(ran) = python(&code).await else {
+            return;
+        };
+        assert!(ran, "the neutralized calls must not fail");
+        let meta = std::fs::metadata(&file).unwrap();
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o644,
+            "chmod was a no-op"
+        );
+        assert_ne!(meta.mtime(), 0, "utime was a no-op");
+    }
+
+    #[test]
+    fn every_jump_stays_inside_the_filter() {
+        let program = program();
+        for (index, insn) in program.iter().enumerate() {
+            if insn.code == 0x15 && index >= 4 {
+                assert!(index + 1 + usize::from(insn.jt) < program.len());
+            }
         }
     }
 }

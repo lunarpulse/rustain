@@ -1066,8 +1066,12 @@ async fn hostile_source_configuration_never_runs_a_helper_outside_confinement() 
             let mut buf = [0u8; 8];
             assert!(
                 udp.recv_from(&mut buf).is_ok(),
-                "control: the unconfined filter's datagram must arrive"
+                "control: the unfiltered filter's datagram must arrive"
             );
+            // One datagram per re-hashed file: drain the rest of the control's.
+            udp.set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            while udp.recv_from(&mut buf).is_ok() {}
         } else {
             eprintln!("SKIPPED {NAME} (udp part): python3 is missing");
         }
@@ -1235,8 +1239,8 @@ async fn the_inspection_network_filter_denies_every_socket_but_af_unix() {
     );
     assert_eq!(
         filtered.get("unix").map(String::as_str),
-        Some("open"),
-        "AF_UNIX stays available (git's own IPC)"
+        Some("denied:13"),
+        "every socket is denied, AF_UNIX included"
     );
 
     // A descendant of the filtered process inherits it.
@@ -1262,4 +1266,62 @@ async fn the_inspection_network_filter_denies_every_socket_but_af_unix() {
         "a grandchild of the filtered process must inherit the denial: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// Run `code` under python3, optionally with the inspection filter; return stdout.
+async fn python_out(code: &str, args: &[&Path], filtered: bool) -> String {
+    let mut cmd = tokio::process::Command::new("python3");
+    cmd.arg("-c").arg(code).args(args);
+    if filtered {
+        deny_network(&mut cmd).expect("the network filter registers");
+    }
+    let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .expect("probe deadline")
+        .expect("probe spawns");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// AC2 (evidence finding): under the same filter the production code applies to
+/// the confined git, a helper can neither connect to a pathname Unix socket
+/// (a host service outside the checkout) nor change a file's mode. Each control
+/// shows the unfiltered helper can, so the denial is the filter's.
+#[tokio::test]
+async fn the_inspection_filter_denies_unix_socket_connect_and_chmod() {
+    const NAME: &str = "the_inspection_filter_denies_unix_socket_connect_and_chmod";
+    if !python3() {
+        assert!(
+            !required(),
+            "{NAME}: RUSTAIN_REQUIRE_LANDLOCK=1 but no python3"
+        );
+        eprintln!("SKIPPED {NAME}: python3 is missing");
+        return;
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("wt-23-7-unix-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("probe dir");
+    let socket = dir.path().join("host.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("unix listener");
+    listener.set_nonblocking(true).unwrap();
+    const CONNECT: &str = "import socket, sys\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\ntry:\n    s.connect(sys.argv[1])\n    print('connected')\nexcept OSError as e:\n    print('denied')\n";
+    let control = python_out(CONNECT, &[&socket], false).await;
+    assert_eq!(control, "connected", "control: unfiltered connect works");
+    assert!(listener.accept().is_ok(), "control: the listener saw it");
+    let filtered = python_out(CONNECT, &[&socket], true).await;
+    assert_eq!(filtered, "denied", "filtered helper must not connect");
+    assert!(
+        listener.accept().is_err(),
+        "the host service saw a connection from a filtered helper"
+    );
+
+    let file = dir.path().join("source_file");
+    std::fs::write(&file, "x").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    const CHMOD: &str = "import os, sys\ntry:\n    os.chmod(sys.argv[1], 0o777)\n    print('changed')\nexcept OSError:\n    print('denied')\n";
+    let mode = || std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(python_out(CHMOD, &[&file], true).await, "denied");
+    assert_eq!(mode(), 0o644, "a filtered helper must not change a mode");
+    assert_eq!(python_out(CHMOD, &[&file], false).await, "changed");
+    assert_eq!(mode(), 0o777, "control: unfiltered chmod works");
 }

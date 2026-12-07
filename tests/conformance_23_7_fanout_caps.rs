@@ -38,7 +38,7 @@
 //! one session-root parent, so two sessions are one parent
 //! (`two_sessions_direct_children_are_not_one_parent` witnesses this).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -644,25 +644,82 @@ impl StreamingProvider for PanicOn {
     }
 }
 
-/// An isolation backend that counts every workspace allocation and then fails
-/// closed: an admitted child reaches it, a refused child never does.
+/// Holds a workspace removal until the test releases it.
+struct StopGate {
+    entered: Semaphore,
+    release: Semaphore,
+}
+
+impl StopGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entered: Semaphore::new(0),
+            release: Semaphore::new(0),
+        })
+    }
+
+    /// Resolves once a removal is in progress.
+    async fn entered(&self) {
+        tokio::time::timeout(LIMIT, self.entered.acquire())
+            .await
+            .expect("a workspace removal must start")
+            .expect("gate closed")
+            .forget();
+    }
+
+    fn release(&self) {
+        self.release.add_permits(1 << 16);
+    }
+}
+
+/// An isolation backend that counts every workspace allocation. Without `hold`
+/// it then fails closed (an admitted child reaches it, a refused child never
+/// does); with `hold` it hands out a real scratch directory and parks `stop`
+/// until released.
 struct CountingIsolation {
     starts: Arc<AtomicUsize>,
+    hold: Option<Arc<StopGate>>,
 }
 
 #[async_trait]
 impl IsolationProvider for CountingIsolation {
     async fn start(&self, _lower: &std::path::Path) -> Result<IsolationHandle, IsolationError> {
         self.starts.fetch_add(1, Ordering::SeqCst);
-        Err(IsolationError::FailClosed {
-            reason: "counted".into(),
-        })
+        if self.hold.is_none() {
+            return Err(IsolationError::FailClosed {
+                reason: "counted".into(),
+            });
+        }
+        let dir = tempfile::tempdir().map_err(|error| IsolationError::FailClosed {
+            reason: error.to_string(),
+        })?;
+        IsolationHandle::new(
+            dir,
+            rustain::domain::models::ProvisioningTier::ScratchCopy,
+            0,
+        )
     }
     async fn diff(&self, _h: &IsolationHandle) -> Result<UnifiedDiff, IsolationError> {
-        unimplemented!("a counted start never yields a handle")
+        assert!(
+            self.hold.is_some(),
+            "a failed-closed start never yields a handle"
+        );
+        Ok(UnifiedDiff::new(
+            rustain::domain::models::ProvisioningTier::ScratchCopy,
+            String::new(),
+        ))
     }
-    async fn stop(&self, _h: IsolationHandle) -> Result<(), IsolationError> {
-        unimplemented!("a counted start never yields a handle")
+    async fn stop(&self, h: IsolationHandle) -> Result<(), IsolationError> {
+        let hold = self
+            .hold
+            .as_ref()
+            .expect("a failed-closed start never yields a handle");
+        hold.entered.add_permits(1);
+        if let Ok(Ok(permit)) = tokio::time::timeout(LIMIT, hold.release.acquire()).await {
+            permit.forget();
+        }
+        h.mark_stopped();
+        Ok(())
     }
 }
 
@@ -793,6 +850,11 @@ impl Tap {
     fn peak(&self) -> usize {
         self.state.peak.load(Ordering::SeqCst)
     }
+
+    /// Admitted children whose terminal state has not been seen.
+    fn live(&self) -> usize {
+        self.state.live.load(Ordering::SeqCst)
+    }
 }
 
 fn admitted_of(decisions: &[Decision]) -> Vec<String> {
@@ -827,11 +889,6 @@ fn failed_launches_of(decisions: &[Decision]) -> usize {
         .count()
 }
 
-/// The wave a node id belongs to: the nonce segment of `fq.<wave>.<spoke>.rN`.
-fn wave_key(attempt: &str) -> String {
-    attempt.split('.').nth(1).unwrap_or_default().to_owned()
-}
-
 // ───────────────────────── the world ─────────────────────────
 
 #[derive(Clone, Copy)]
@@ -840,6 +897,9 @@ enum Isolation {
     Off,
     /// Waves keep `isolated`: every admitted child allocates (and fails closed).
     CountingFailClosed,
+    /// Waves keep `isolated`; each child gets a real (scratch) workspace whose
+    /// removal is held until the test releases `stop_gate`.
+    HoldStop,
 }
 
 #[derive(Clone, Copy)]
@@ -908,6 +968,7 @@ struct World {
     cta: Arc<CompositeToolsetAdapter>,
     router: Arc<ProviderRouter>,
     isolation_starts: Arc<AtomicUsize>,
+    stop_gate: Arc<StopGate>,
     _events: mpsc::UnboundedReceiver<AppEvent>,
     _registration: RegisterHandle,
     _tmp: tempfile::TempDir,
@@ -966,6 +1027,7 @@ impl World {
         );
 
         let isolation_starts = Arc::new(AtomicUsize::new(0));
+        let stop_gate = StopGate::new();
         let mut runner = InProcessSubagentRunner::new(
             router.clone() as Arc<dyn StreamingProvider>,
             storage,
@@ -981,7 +1043,10 @@ impl World {
             root.clone(),
         )
         .with_fan_out_caps(cfg.global, cfg.per_parent);
-        if matches!(cfg.isolation, Isolation::CountingFailClosed) {
+        if matches!(
+            cfg.isolation,
+            Isolation::CountingFailClosed | Isolation::HoldStop
+        ) {
             let factory_tools = tools.clone();
             let factory: Arc<
                 dyn Fn(&std::path::Path) -> Result<Arc<dyn ToolSetPort>, SubagentError>
@@ -992,6 +1057,7 @@ impl World {
                 tmp.path().to_path_buf(),
                 Arc::new(CountingIsolation {
                     starts: isolation_starts.clone(),
+                    hold: matches!(cfg.isolation, Isolation::HoldStop).then(|| stop_gate.clone()),
                 }) as Arc<dyn IsolationProvider>,
                 factory,
             );
@@ -1091,6 +1157,7 @@ impl World {
             cta,
             router,
             isolation_starts,
+            stop_gate,
             _events: events,
             _registration: registration,
             _tmp: tmp,
@@ -1228,6 +1295,54 @@ impl World {
             let fresh = self.tap.decisions()[before..].to_vec();
             if refused_of(&fresh).is_empty() {
                 assert_eq!(admitted_of(&fresh).len(), count, "{label}: {fresh:?}");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("capacity never returned for {label}");
+    }
+
+    /// With the provider gate CLOSED, re-runs a wave of `count` leaves until all
+    /// are admitted together and every one is held at the provider at once
+    /// (observed at the listener and in the live count), then opens the gate.
+    async fn occupy_all_slots(&self, label: &str, count: usize) {
+        for attempt in 0..400 {
+            let before = self.tap.decisions().len();
+            let prefix = format!("{label}{attempt}x");
+            let spokes: Vec<SpokeSpec> =
+                (0..count).map(|i| spoke(&format!("{prefix}{i}"))).collect();
+            let cancel = CancellationToken::new();
+            let probe = async {
+                self.tap.decisions_reach(before + count).await;
+                let fresh = self.tap.decisions()[before..].to_vec();
+                if !refused_of(&fresh).is_empty() {
+                    cancel.cancel();
+                    return false;
+                }
+                tokio::time::timeout(LIMIT, async {
+                    while self
+                        .fg
+                        .child_tags()
+                        .iter()
+                        .filter(|tag| tag.starts_with(&prefix))
+                        .count()
+                        < count
+                    {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("every replacement child must reach the provider while held");
+                assert!(
+                    self.tap.live() >= count,
+                    "all {count} replacements are live together"
+                );
+                self.gate.open();
+                true
+            };
+            let (outcome, held) = tokio::join!(self.wave(spokes, count, cancel.clone()), probe);
+            let _ = outcome;
+            if held {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1560,11 +1675,11 @@ async fn flat_waves_racing_below_the_parent_sum_never_exceed_the_global_cap() {
     assert_eq!(world.fg.child_tags().len(), 4);
 }
 
-/// A per-parent cap below the global cap: each racing wave is its own parent,
-/// so each admits exactly its own cap and refuses its own overflow; the two
-/// waves together are live at once (they are not one parent).
+/// A per-parent cap below the global cap: two overlapping waves from one root
+/// share ONE per-parent allowance (a fresh wave nonce tells attempts apart, not
+/// parents), so of six spokes only the per-parent cap is admitted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn flat_waves_at_a_per_parent_cap_below_the_global_cap_are_independent_parents() {
+async fn overlapping_waves_from_one_root_share_one_per_parent_allowance() {
     let world = World::new(Cfg::caps(8, 2).raced(6)).await;
     let (a, b, (decisions, peak, inflight, requests)) = tokio::join!(
         world.wave(spokes("PA", 3), 3, CancellationToken::new()),
@@ -1585,25 +1700,41 @@ async fn flat_waves_at_a_per_parent_cap_below_the_global_cap_are_independent_par
     );
     let (a, b) = (a.expect("wave A ran"), b.expect("wave B ran"));
 
-    let mut admitted_per_wave: BTreeMap<String, usize> = BTreeMap::new();
-    for id in admitted_of(&decisions) {
-        *admitted_per_wave.entry(wave_key(&id)).or_default() += 1;
-    }
+    assert_eq!(admitted_of(&decisions).len(), 2, "{decisions:?}");
     let refused = refused_of(&decisions);
+    assert_eq!(refused.len(), 4, "{decisions:?}");
     assert_refusals_name_cap_and_attempt(&refused, "per-parent", 2);
-    let mut refused_per_wave: BTreeMap<String, usize> = BTreeMap::new();
-    for (_, _, attempt) in &refused {
-        *refused_per_wave.entry(wave_key(attempt)).or_default() += 1;
-    }
-    assert_eq!(admitted_per_wave.len(), 2, "two waves: {decisions:?}");
-    assert!(admitted_per_wave.values().all(|n| *n == 2), "{decisions:?}");
-    assert_eq!(refused_per_wave.len(), 2, "{decisions:?}");
-    assert!(refused_per_wave.values().all(|n| *n == 1), "{decisions:?}");
-    assert_eq!(peak, 4, "both waves live at once: not one parent");
-    assert_eq!(inflight, 4);
-    assert_eq!(requests, 4);
-    assert_eq!(failed_spokes(&a), 1);
-    assert_eq!(failed_spokes(&b), 1);
+    assert_eq!((peak, inflight, requests), (2, 2, 2));
+    assert_eq!(failed_spokes(&a) + failed_spokes(&b), 4);
+}
+
+/// The control for the test above: genuinely distinct parents. Two
+/// coordinators with two grandchildren each, at a per-parent cap of 2: each
+/// coordinator is its own parent, so all six attempts are admitted at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn distinct_parents_each_get_their_own_per_parent_allowance() {
+    let world = World::new(Cfg::caps(8, 2)).await;
+    let nested = vec![
+        coordinator("DA", spokes("DAG", 2)),
+        coordinator("DB", spokes("DBG", 2)),
+    ];
+    let (outcome, (decisions, peak, inflight)) =
+        tokio::join!(world.wave(nested, 2, CancellationToken::new()), async {
+            world.tap.decisions_reach(6).await;
+            world.gate.reached(4).await;
+            let seen = (
+                world.tap.decisions(),
+                world.tap.peak(),
+                world.fg.max_inflight(),
+            );
+            world.gate.open();
+            seen
+        });
+    let outcome = outcome.expect("the nested wave ran");
+    assert_eq!(admitted_of(&decisions).len(), 6, "{decisions:?}");
+    assert!(refused_of(&decisions).is_empty(), "{decisions:?}");
+    assert_eq!((peak, inflight), (6, 4));
+    assert_eq!(failed_spokes(&outcome), 0, "{:?}", outcome.spokes);
 }
 
 /// Direct and wave launches share one owner: wave children fill the runtime
@@ -1823,8 +1954,9 @@ async fn capacity_returns_after_refusal() {
     assert_eq!(world.tap.peak(), 2);
 }
 
-/// After a cancel: cancelled children release their slots and the full cap
-/// is available again.
+/// After a cancel: the provider stays blocked until cancellation is observed
+/// (the gate is never opened), both children end `Cancelled`, and replacement
+/// children then occupy both slots at the same time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn capacity_returns_after_cancel() {
     let world = World::new(Cfg::caps(2, 8)).await;
@@ -1833,13 +1965,61 @@ async fn capacity_returns_after_cancel() {
         world.tap.decisions_reach(2).await;
         world.gate.reached(2).await;
         cancel.cancel();
-        world.gate.open();
     });
-    let _ = outcome;
+    let outcome = outcome.expect("the cancelled wave reports");
+    assert_eq!(outcome.spokes.len(), 2);
+    assert!(
+        outcome
+            .spokes
+            .iter()
+            .all(|(_, result)| matches!(result, SpokeResult::Cancelled)),
+        "cancellation, not completion, ended both children: {:?}",
+        outcome.spokes
+    );
     assert_eq!(admitted_of(&world.tap.decisions()).len(), 2);
 
-    world.wave_until_admitted("CB", 2).await;
+    world.occupy_all_slots("CB", 2).await;
     assert_eq!(world.tap.peak(), 2);
+}
+
+/// The live slot spans teardown: while a finished child's workspace removal is
+/// held, the cap-1 runtime still counts it, so the next launch is refused with
+/// no workspace allocated; once removal ends, capacity returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_live_slot_is_held_until_workspace_teardown_finishes() {
+    let mut cfg = Cfg::caps(1, 1);
+    cfg.isolation = Isolation::HoldStop;
+    let world = World::new(cfg).await;
+    world.gate.open();
+
+    let (first, (second, starts_during, decisions)) = tokio::join!(
+        world.wave(spokes("TD", 1), 1, CancellationToken::new()),
+        async {
+            world.stop_gate.entered().await;
+            let second = world
+                .wave(spokes("TE", 1), 1, CancellationToken::new())
+                .await
+                .expect("the refused wave reports");
+            let seen = (
+                second,
+                world.isolation_starts.load(Ordering::SeqCst),
+                world.tap.decisions(),
+            );
+            world.stop_gate.release();
+            seen
+        }
+    );
+    first.expect("the first wave ran");
+
+    assert_eq!(admitted_of(&decisions).len(), 1, "{decisions:?}");
+    let refused = refused_of(&decisions);
+    assert_eq!(refused.len(), 1, "{decisions:?}");
+    assert_refusals_name_cap_and_attempt(&refused, "runtime-wide", 1);
+    assert_eq!(failed_spokes(&second), 1);
+    assert_eq!(starts_during, 1, "the refused child allocated no workspace");
+    assert_eq!(world.fg.child_requests().len(), 1, "and made no request");
+
+    world.wave_until_admitted("TF", 1).await;
 }
 
 /// After a child panics inside the provider call: the slot is released and the

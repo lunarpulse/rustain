@@ -203,7 +203,7 @@ class Scripted:
         last = _last_user_text(body).lstrip()
         if last.startswith(CHILD_MARK):
             return "child"
-        if last.startswith("CHILDMARK-NINTH"):
+        if "CHILDMARK-NINTH" in last:
             return "ninth"
         return "foreground"
 
@@ -217,7 +217,7 @@ class Scripted:
                     self.inflight += 1
                     self.max_inflight = max(self.max_inflight, self.inflight)
                 try:
-                    self.gate.wait(60)
+                    self.gate.wait(300)
                 finally:
                     with self._lock:
                         self.inflight -= 1
@@ -349,6 +349,7 @@ def _start_tui(workspace: Path, listener: Scripted, config_dir: Path, home: Path
         fresh=True,
         build=False,
         workspace=workspace,
+        allowed_tools=["Read", "Write", "Edit", "Bash", "Glob", "Grep", "task", "Task"],
         env_overrides=_env(listener, config_dir, home),
         timeout=60,
     )
@@ -372,11 +373,15 @@ def _git(repo: Path, *args: str) -> str:
     return done.stdout
 
 
-def _landlock_present() -> bool:
+def _landlock_abi() -> int:
+    """The kernel's Landlock ABI (landlock_create_ruleset VERSION query), or -1."""
+    import ctypes
+
     try:
-        return "landlock" in Path("/sys/kernel/security/lsm").read_text()
-    except OSError:
-        return False
+        libc = ctypes.CDLL(None, use_errno=True)
+        return int(libc.syscall(444, None, 0, 1))
+    except (OSError, AttributeError):
+        return -1
 
 
 # ── AC1/AC3: worktree per child, parent untouched, patch review surfaced ─────
@@ -385,8 +390,9 @@ def _landlock_present() -> bool:
 def test_worktree_fanout_gives_each_child_its_own_checkout_and_leaves_the_parent_untouched(
     scripted, operator_config_dir, scratch_home
 ):
-    if not _landlock_present():
-        reason = "the host has no Landlock LSM; a worktree child needs an enforcing sandbox"
+    abi = _landlock_abi()
+    if abi < 1:
+        reason = f"Landlock ABI unavailable (probe returned {abi}); a worktree child needs an enforcing sandbox"
         assert os.environ.get("RUSTAIN_REQUIRE_LANDLOCK") != "1", (
             f"RUSTAIN_REQUIRE_LANDLOCK=1 but {reason}"
         )
@@ -422,50 +428,64 @@ def test_worktree_fanout_gives_each_child_its_own_checkout_and_leaves_the_parent
             assert {r["arrival"] for r in first} == {1, 2}, first
             assert tui.wait_for_screen("Ready", timeout=60), tui.get_screen_text()
 
-            # Distinct checkouts: each Write result names the file it wrote; the two
-            # paths differ, share no checkout directory, and are not in the workspace.
-            written = []
+            # Each child's Write reported the file it was asked to write (the tool reports the
+            # supplied relative path verbatim), and neither wrote into the parent.
             for row in second:
-                paths = re.findall(r"(/[^\s'\"]*WT-[12]\.txt)", " ".join(row["tool_results"]))
-                assert paths, f"a child's Write result names no path: {row['tool_results']}"
-                written.append(Path(paths[0]))
-            assert written[0] != written[1], written
-            assert written[0].parent != written[1].parent, f"one shared checkout: {written}"
-            for path in written:
-                assert repo not in path.parents, f"a child wrote inside the parent workspace: {path}"
-
-            # The parent is untouched: no child file, no change, same HEAD.
+                joined = " ".join(row["tool_results"])
+                assert re.search(r"WT-[12]\.txt", joined), row["tool_results"]
             assert not (repo / "WT-1.txt").exists() and not (repo / "WT-2.txt").exists()
+
+            # The parent is untouched: clean tree, same HEAD, one registered worktree (the
+            # parent itself), only its own branch, no stash.
             assert _git(repo, "status", "--porcelain") == "", _git(repo, "status", "--porcelain")
             assert _git(repo, "rev-parse", "HEAD").strip() == baseline_head
             assert _git(repo, "branch", "--list").split() == ["*", "main"], "no branch published"
+            listed = [
+                line for line in _git(repo, "worktree", "list", "--porcelain").splitlines()
+                if line.startswith("worktree ")
+            ]
+            assert len(listed) == 1 and Path(listed[0].split(" ", 1)[1]).resolve() == repo.resolve(), listed
+            assert _git(repo, "stash", "list") == ""
 
-            # Two distinct, durably stored patches: each holds exactly one child's file.
-            data_root = tui.data_root
-            def holders(token: str) -> set[Path]:
-                found = set()
-                for path in data_root.rglob("*"):
-                    if path.is_file() and "worktrees" not in path.parts:
-                        try:
-                            if token.encode() in path.read_bytes():
-                                found.add(path)
-                        except OSError:
-                            continue
+            # Two distinct, durably stored patch artifacts under <workspace>/.rustain/artifacts:
+            # resolve both ids and verify each exact body.
+            artifacts = repo / ".rustain" / "artifacts"
+
+            def patch_bodies() -> dict[str, str]:
+                found = {}
+                for body in artifacts.glob("*/body"):
+                    try:
+                        text = body.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        continue
+                    if "CHECKOUT-" in text:
+                        found[body.parent.name] = text
                 return found
-            patches_1 = _wait_for(lambda: holders("CHECKOUT-1-CONTENT"), timeout=30)
-            patches_2 = _wait_for(lambda: holders("CHECKOUT-2-CONTENT"), timeout=30)
-            assert patches_1 and patches_2, "each child's change must be stored for review"
-            assert patches_1.isdisjoint(patches_2), (
-                "the two children's changes are separate patch artifacts"
-            )
 
-            # Patch review is surfaced by the real front door, and nothing was auto-applied.
-            tui.send_message("/artifacts")
-            screen = tui.wait_until(
-                lambda s: "atch" in s, "a patch row in the artifacts panel", timeout=30
-            )
-            assert "CHECKOUT-" not in screen, "the panel must not render the patch body"
-            tui.send(ESC)
+            bodies = _wait_for(lambda: len(patch_bodies()) >= 2 and patch_bodies(), timeout=60)
+            assert bodies, f"no two patch artifacts under {artifacts}: {list(artifacts.glob('*'))}"
+            assert len(bodies) == 2, sorted(bodies)
+            by_file = {}
+            for artifact_id, text in bodies.items():
+                for n in (1, 2):
+                    if f"CHECKOUT-{n}-CONTENT" in text:
+                        assert f"WT-{n}.txt" in text, text
+                        assert f"CHECKOUT-{3 - n}-CONTENT" not in text, (
+                            f"artifact {artifact_id} mixes both children's changes"
+                        )
+                        assert text.count("+CHECKOUT-") == 1, text
+                        by_file[n] = artifact_id
+            assert sorted(by_file) == [1, 2] and len(set(by_file.values())) == 2, by_file
+
+            # The real review front door surfaces each patch; nothing was auto-applied.
+            for artifact_id in by_file.values():
+                tui.send_message(f"/artifact show {artifact_id}")
+                screen = tui.wait_until(
+                    lambda s, a=artifact_id: a[:8] in s or a in s,
+                    f"the /artifact show frame for {artifact_id}", timeout=30,
+                )
+                assert "CHECKOUT-" not in screen, "the drill-down must not render the patch body"
+                tui.send(ESC)
             assert not (repo / "WT-1.txt").exists() and not (repo / "WT-2.txt").exists()
             assert _git(repo, "status", "--porcelain") == ""
 

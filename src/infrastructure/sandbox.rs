@@ -255,10 +255,39 @@ fn aliases_by_identity(root: &Path, protected: &Path) -> bool {
     inside(root, protected) || inside(protected, root)
 }
 
+/// The device files a worktree child may keep writing to (what a shell
+/// redirect or a build tool opens), by explicit path.
+const CHILD_DEVICE_FILES: [&str; 5] = [
+    "/dev/null",
+    "/dev/zero",
+    "/dev/full",
+    "/dev/random",
+    "/dev/urandom",
+];
+
+/// `root` is exactly one of [`CHILD_DEVICE_FILES`] and is a character device
+/// (not a symlink, not a regular file that happens to be named like one).
+fn is_verified_device(root: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        CHILD_DEVICE_FILES
+            .iter()
+            .any(|device| Path::new(device) == root)
+            && std::fs::symlink_metadata(root).is_ok_and(|meta| meta.file_type().is_char_device())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        false
+    }
+}
+
 /// Story 23.7 (AC2): the write set of one worktree child: its own `checkout`
-/// plus the session's **non-directory** roots (device files such as
-/// `/dev/null`) that overlap no `protected` path. Every ancillary *directory*
-/// root (temporary directories, toolchain caches, configured roots) is dropped:
+/// plus the verified device files from [`CHILD_DEVICE_FILES`] among the
+/// session's roots. Every other ancillary root (temporary directories,
+/// toolchain caches, configured directories **and** configured regular files,
+/// which may be hard links to protected inodes) is dropped:
 /// a directory grant can alias the source tree through a bind mount of a
 /// subdirectory, or hold the source's separate Git directory, and Landlock
 /// grants are a union that cannot be carved back. The cost (no shared temp or
@@ -271,7 +300,7 @@ pub(crate) fn child_writable_roots(
 ) -> Vec<PathBuf> {
     let mut roots = vec![checkout.to_path_buf()];
     for root in session_roots {
-        let is_file = std::fs::metadata(root).is_ok_and(|meta| !meta.is_dir());
+        let is_file = is_verified_device(root);
         let overlaps = protected.iter().any(|path| {
             root.starts_with(path) || path.starts_with(root) || aliases_by_identity(root, path)
         });

@@ -196,7 +196,7 @@ impl SubagentRunner for InProcessSubagentRunner {
         // task; every early return below releases it by drop.
         let live_permit = self
             .live_children
-            .try_acquire(&fan_out_parent_key(parent, &agent_id))
+            .try_acquire(&fan_out_parent_key(parent))
             .map_err(|refusal| SubagentError::FanOutRefused {
                 scope: refusal.scope.label(),
                 limit: refusal.limit,
@@ -523,6 +523,27 @@ impl SubagentRunner for InProcessSubagentRunner {
             // `remove_dir_all`. The captured `UnifiedDiff` is delivered to the
             // orchestrator for `delta_store` (NFR68 seam; write-only in R1).
             // Best-effort: capture/teardown failures are logged, never fatal.
+            // A panic is published as Failed BEFORE the teardown waits for a
+            // capture acknowledgement: the collector acknowledges only after it
+            // has seen a terminal status.
+            if let Err(panic_payload) = result {
+                let msg = format!("{:?}", panic_payload);
+                tracing::error!(%msg, "Subagent task panicked");
+                let _ = status_tx_for_panic.send(NodeState::Failed).await;
+                let _ = bridge_tx_for_panic.send(NodeState::Failed).await;
+                child_cancel_for_spawn.cancel();
+                // Story 14-4a (F4): release budget on panic — drain_mailbox is
+                // async and unavailable here (catch_unwind sits outside the
+                // async context), but the budget must not leak permanently. The
+                // agent is already Failed; receipts for individual messages are
+                // lost (acceptable: panic is an abnormal path), but every
+                // reserved slot is released so future deliveries to other agents
+                // are not starved by a ghost reservation.
+                let leaked = mailbox_budget_for_panic.current();
+                for _ in 0..leaked {
+                    mailbox_budget_for_panic.release();
+                }
+            }
             if let Some(handle) = isolation_handle.take() {
                 let scratch_path = handle.path().to_path_buf();
                 let backend = handle.backend();
@@ -535,14 +556,16 @@ impl SubagentRunner for InProcessSubagentRunner {
                         },
                     );
                 };
-                let captured =
-                    tokio::time::timeout(CAPTURE_DIFF_BOUND, isolation_provider.diff(&handle))
-                        .await
-                        .unwrap_or_else(|_| {
-                            Err(crate::domain::models::IsolationError::FailClosed {
-                                reason: "capture exceeded its deadline".to_string(),
-                            })
-                        });
+                let captured = tokio::time::timeout(
+                    crate::domain::ports::CAPTURE_DEADLINE,
+                    isolation_provider.diff(&handle),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err(crate::domain::models::IsolationError::FailClosed {
+                        reason: "capture exceeded its deadline".to_string(),
+                    })
+                });
                 match captured {
                     Ok(d) => {
                         // Handoff before release: the checkout of a worktree
@@ -636,25 +659,6 @@ impl SubagentRunner for InProcessSubagentRunner {
                 }
             }
             deadlines_for_spawn.lock().await.remove(&deadline_key);
-
-            if let Err(panic_payload) = result {
-                let msg = format!("{:?}", panic_payload);
-                tracing::error!(%msg, "Subagent task panicked");
-                let _ = status_tx_for_panic.send(NodeState::Failed).await;
-                let _ = bridge_tx_for_panic.send(NodeState::Failed).await;
-                child_cancel_for_spawn.cancel();
-                // Story 14-4a (F4): release budget on panic — drain_mailbox is
-                // async and unavailable here (catch_unwind sits outside the
-                // async context), but the budget must not leak permanently. The
-                // agent is already Failed; receipts for individual messages are
-                // lost (acceptable: panic is an abnormal path), but every
-                // reserved slot is released so future deliveries to other agents
-                // are not starved by a ghost reservation.
-                let leaked = mailbox_budget_for_panic.current();
-                for _ in 0..leaked {
-                    mailbox_budget_for_panic.release();
-                }
-            }
         });
 
         // 7. Register with registry
@@ -802,6 +806,10 @@ impl SubagentRunner for InProcessSubagentRunner {
         })
     }
 
+    async fn close_scope(&self, coordinator: &AgentId) {
+        self.isolation.close_scope(coordinator.as_str()).await;
+    }
+
     async fn release_capture(&self, agent_id: &AgentId) {
         if let Some(ack) = self.capture_acks.lock().await.remove(agent_id) {
             let _ = ack.send(());
@@ -826,22 +834,19 @@ async fn start_isolation(
 
 /// How long a worktree child's checkout waits for its caller to confirm the
 /// captured change is durably stored; without it the checkout is retained.
-/// Longest a child's final capture may take before the checkout is retained.
-const CAPTURE_DIFF_BOUND: std::time::Duration = std::time::Duration::from_secs(300);
-
 const CAPTURE_ACK_BOUND: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Story 23.7 (AC7): the immediate-parent identity a launch is counted under.
-/// A nested launch counts against its parent handle; a root launch counts
-/// against the wave coordinator embedded in its node id, so independent waves
-/// are independent parents, and every other root launch (the direct
-/// capability) against the session root.
-fn fan_out_parent_key(parent: Option<&TaskHandle>, agent_id: &AgentId) -> String {
+/// A nested launch counts against its parent handle; a root launch against the
+/// parent its caller scoped (`LAUNCH_PARENT`: the launching session for a direct
+/// task, the wave's owning coordinator for a wave, so every wave of one parent
+/// shares that parent's allowance), else the session root.
+fn fan_out_parent_key(parent: Option<&TaskHandle>) -> String {
     match parent {
         Some(handle) => handle.agent_id.as_str().to_string(),
-        None => crate::infrastructure::orchestrator::decode_nonce_qualified(agent_id)
-            .map(|(coordinator, _, _)| coordinator.as_str().to_string())
-            .unwrap_or_else(|| AgentId::root().as_str().to_string()),
+        None => crate::domain::ports::LAUNCH_PARENT
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| AgentId::root().as_str().to_string()),
     }
 }
 
@@ -10436,38 +10441,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fan_out_parent_cap_counts_per_wave_so_independent_waves_do_not_collide() {
+    async fn fan_out_parent_cap_counts_per_scoped_parent_so_independent_parents_do_not_collide() {
         let (runner, _tmp) = make_hanging_runner().await;
         let runner = runner.with_fan_out_caps(8, 1);
         let cancel = CancellationToken::new();
-        let wave_one = AgentId::from_validated("wave-one");
-        let wave_two = AgentId::from_validated("wave-two");
-        let spoke = |wave: &AgentId, name: &str| {
-            crate::infrastructure::orchestrator::nonce_qualified(
-                wave,
-                &AgentId::from_validated(name),
-                0,
+        let launch_under = |parent: &str| {
+            crate::domain::ports::LAUNCH_PARENT.scope(
+                parent.to_string(),
+                runner.launch(plain_launch_spec(), cancel.clone(), None, AgentId::new()),
             )
         };
-        runner
-            .launch(
-                plain_launch_spec(),
-                cancel.clone(),
-                None,
-                spoke(&wave_one, "a"),
-            )
+        launch_under("session-one")
             .await
-            .expect("first spoke of wave one");
-        let refused = runner
-            .launch(
-                plain_launch_spec(),
-                cancel.clone(),
-                None,
-                spoke(&wave_one, "b"),
-            )
+            .expect("first child of parent one");
+        let refused = launch_under("session-one")
             .await
             .err()
-            .expect("second spoke of the same wave exceeds its parent cap");
+            .expect("second child of the same parent exceeds its cap");
         assert!(matches!(
             refused,
             SubagentError::FanOutRefused {
@@ -10476,10 +10466,9 @@ mod tests {
                 ..
             }
         ));
-        runner
-            .launch(plain_launch_spec(), cancel, None, spoke(&wave_two, "a"))
+        launch_under("session-two")
             .await
-            .expect("an independent wave is a different parent");
+            .expect("an independent parent has its own allowance");
     }
 
     struct CountingIsolation {

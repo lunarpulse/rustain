@@ -560,11 +560,16 @@ impl SubagentProvider {
             },
             _ => None,
         };
-        let mut handle = match self
-            .runner
-            .launch(spec, cancel.clone(), None, attempt)
-            .await
-        {
+        // Counted under the launching session, not one shared root parent.
+        let launch = self.runner.launch(spec, cancel.clone(), None, attempt);
+        let launched = if conversation_id.is_empty() {
+            launch.await
+        } else {
+            crate::domain::ports::LAUNCH_PARENT
+                .scope(format!("session:{conversation_id}"), launch)
+                .await
+        };
+        let mut handle = match launched {
             Ok(h) => h,
             Err(e) => {
                 return Ok(map_subagent_error(e));

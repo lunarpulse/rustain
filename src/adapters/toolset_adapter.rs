@@ -124,6 +124,11 @@ pub struct ToolSetAdapter {
     sandbox: Arc<arc_swap::ArcSwap<Arc<dyn crate::domain::ports::SandboxManager>>>,
     /// Current policy for Bash process spawning and in-process WebFetch egress.
     sandbox_policy: Arc<tokio::sync::RwLock<SandboxPolicy>>,
+    /// Story 23.7: end the whole process group of every Bash command when it
+    /// finishes (and on every kill path), so no descendant outlives the command
+    /// and writes into a checkout being captured. Off for ordinary sessions,
+    /// where a command may legitimately leave a background process.
+    reap_descendants: bool,
     /// Story 11.1 — shared memory-port slot for the `remember` builtin tool.
     /// `None` until wired at the composition root; read via `load_full()` so a
     /// profile swap (which re-publishes into this slot) is always respected.
@@ -265,6 +270,31 @@ fn adapt_line_endings(s: &str, ending: &str) -> String {
     s.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
+/// Kill the process group led by `leader` (commands run in their own session,
+/// so the pgid is the leader's pid) and wait, briefly and boundedly, until no
+/// member is left. Members are reparented, so they cannot be `wait`ed for; the
+/// signal-0 probe is the only observable.
+#[cfg(unix)]
+async fn terminate_group(leader: Option<u32>) {
+    let Some(pgid) = leader.and_then(|pid| i32::try_from(pid).ok()) else {
+        return;
+    };
+    // SAFETY: signalling a process group has no memory effects.
+    unsafe {
+        libc::kill(-pgid, libc::SIGKILL);
+    }
+    for _ in 0..200 {
+        // SAFETY: signal 0 only probes for existence.
+        if unsafe { libc::kill(-pgid, 0) } != 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+}
+
+#[cfg(not(unix))]
+async fn terminate_group(_leader: Option<u32>) {}
+
 impl ToolSetAdapter {
     pub fn new(
         workspace_path: PathBuf,
@@ -309,6 +339,7 @@ impl ToolSetAdapter {
             skill_cache: None,
             sandbox,
             sandbox_policy,
+            reap_descendants: false,
             memory: None,
             memory_write_gate: None,
             expose_activate_skill: true,
@@ -745,6 +776,12 @@ impl ToolSetAdapter {
         self.plan_manager = Some(plan_manager);
     }
 
+    /// Story 23.7: end every Bash command's whole process group when it
+    /// finishes (see the field), for children whose workspace is captured.
+    pub fn set_reap_descendants(&mut self) {
+        self.reap_descendants = true;
+    }
+
     pub fn set_event_tx(&mut self, event_tx: tokio::sync::mpsc::UnboundedSender<AppEvent>) {
         self.event_tx = Some(event_tx);
     }
@@ -892,12 +929,15 @@ impl ToolSetAdapter {
             cancel: CancellationToken,
             stop: Option<CancellationToken>,
             timeout_ms: u64,
+            reap_descendants: bool,
         ) -> (Option<std::process::ExitStatus>, bool, Option<ToolError>) {
+            let group = child.id();
             let timed =
                 tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), child.wait());
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
+                    terminate_group(group).await;
                     let _ = child.start_kill();
                     let _ = child.wait().await;
                     (None, true, None)
@@ -908,14 +948,21 @@ impl ToolSetAdapter {
                         None => std::future::pending().await,
                     }
                 } => {
+                    terminate_group(group).await;
                     let _ = child.start_kill();
                     let _ = child.wait().await;
                     (None, true, None)
                 }
                 res = timed => match res {
-                    Ok(Ok(status)) => (Some(status), false, None),
+                    Ok(Ok(status)) => {
+                        if reap_descendants {
+                            terminate_group(group).await;
+                        }
+                        (Some(status), false, None)
+                    }
                     Ok(Err(e)) => (None, false, Some(ToolError::ExecutionFailed(format!("wait: {e}")))),
                     Err(_) => {
+                        terminate_group(group).await;
                         let _ = child.start_kill();
                         let _ = child.wait().await;
                         (None, false, None)
@@ -923,20 +970,28 @@ impl ToolSetAdapter {
                 }
             }
         }
+        let reap_descendants = self.reap_descendants;
         let (exit_status, was_cancelled, wait_error) = match registration {
             Some((permit, stop)) => {
                 // The owner outlives a dropped turn and releases the permit
                 // immediately after waiting for the direct child, not pipe EOF.
                 let child_cancel = cancel.clone();
                 tokio::spawn(async move {
-                    let outcome = wait_child(child, child_cancel, Some(stop), timeout_ms).await;
+                    let outcome = wait_child(
+                        child,
+                        child_cancel,
+                        Some(stop),
+                        timeout_ms,
+                        reap_descendants,
+                    )
+                    .await;
                     drop(permit);
                     outcome
                 })
                 .await
                 .map_err(|e| ToolError::ExecutionFailed(format!("child owner: {e}")))?
             }
-            None => wait_child(child, cancel.clone(), None, timeout_ms).await,
+            None => wait_child(child, cancel.clone(), None, timeout_ms, reap_descendants).await,
         };
 
         if was_cancelled {
@@ -4157,5 +4212,21 @@ mod tests {
             !escaped.exists(),
             "the out-of-workspace Add target must never be created"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminating_a_group_ends_its_leader_and_returns() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg("sleep 60 & wait");
+        crate::adapters::child_env::new_session(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let leader = child.id();
+        terminate_group(leader).await;
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+            .await
+            .expect("the leader ends")
+            .unwrap();
+        assert!(!status.success(), "killed by the group signal");
     }
 }

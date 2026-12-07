@@ -19,6 +19,11 @@ pub trait IsolationProvider: Send + Sync {
 
     /// Destructive teardown — consumes the handle and removes only the clone dir.
     async fn stop(&self, h: IsolationHandle) -> Result<(), IsolationError>;
+
+    /// Story 23.7: the run identified by `scope` (a wave coordinator) is
+    /// complete, so a baseline pinned for it may be released once no checkout
+    /// of it is live. Backends that pin nothing ignore it.
+    async fn close_scope(&self, _scope: &str) {}
 }
 
 #[cfg(test)]

@@ -372,6 +372,14 @@ impl WaitReason {
 #[non_exhaustive]
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum OrchestrationError {
+    /// The runner's live-child admission refused a launch (Story 23.7 AC7):
+    /// which cap, its limit and the refused attempt. Content-free.
+    #[error("fan-out cap reached: {scope} limit={limit} (refused attempt {attempt})")]
+    FanOutRefused {
+        scope: String,
+        limit: usize,
+        attempt: String,
+    },
     /// Dependency names a spoke outside this fork-join request.
     #[error("spoke {spoke} waits for unknown dependency {dependency}")]
     MissingDependency { spoke: AgentId, dependency: AgentId },

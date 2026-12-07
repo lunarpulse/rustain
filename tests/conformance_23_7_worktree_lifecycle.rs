@@ -249,11 +249,11 @@ struct Tool {
     input: Value,
 }
 
+/// A file write driven through Bash: the Write tool's file worker re-executes
+/// the running executable, which is the test harness here, so it cannot land.
 fn write_tool(path: &str, content: &str) -> Tool {
-    Tool {
-        name: "Write",
-        input: json!({"file_path": path, "content": content}),
-    }
+    let escaped = content.replace('\n', "\\n");
+    bash(&format!("printf '{escaped}' > '{path}'"))
 }
 
 fn bash(command: &str) -> Tool {
@@ -280,6 +280,8 @@ struct Scripted {
     requests: AtomicUsize,
     unmatched: AtomicUsize,
     results: parking_lot::Mutex<HashMap<String, (String, bool)>>,
+    /// Script markers in the order each first made a request.
+    seen: parking_lot::Mutex<Vec<String>>,
 }
 
 impl Scripted {
@@ -289,7 +291,12 @@ impl Scripted {
             requests: AtomicUsize::new(0),
             unmatched: AtomicUsize::new(0),
             results: parking_lot::Mutex::new(HashMap::new()),
+            seen: parking_lot::Mutex::new(Vec::new()),
         })
+    }
+
+    fn first_seen(&self, marker: &str) -> bool {
+        self.seen.lock().iter().any(|m| m == marker)
     }
 
     fn requests(&self) -> usize {
@@ -331,6 +338,13 @@ impl StreamingProvider for Scripted {
             self.unmatched.fetch_add(1, Ordering::SeqCst);
             return Ok(Box::pin(futures::stream::iter(done_chunks())));
         };
+        {
+            let name = self.scripts[index].0.clone();
+            let mut seen = self.seen.lock();
+            if !seen.contains(&name) {
+                seen.push(name);
+            }
+        }
         let mut present = HashSet::new();
         {
             let mut results = self.results.lock();
@@ -471,7 +485,7 @@ impl ArtifactStore for RecordingStore {
 /// Directories of one test: the disposable source repository, the managed
 /// worktree root, and the runner / review state, all under `CARGO_TARGET_TMPDIR`.
 struct Fixture {
-    _tmp: tempfile::TempDir,
+    _tmp: Arc<tempfile::TempDir>,
     root: PathBuf,
     source: PathBuf,
     managed: PathBuf,
@@ -500,12 +514,17 @@ impl Fixture {
             root,
             runner_dir,
             review_dir,
-            _tmp: tmp,
+            _tmp: Arc::new(tmp),
         }
     }
 
     fn repo() -> Self {
         Self::new(init_repo)
+    }
+
+    /// Keeps the directories alive after the `World` using them is dropped.
+    fn keepalive(&self) -> Arc<tempfile::TempDir> {
+        self._tmp.clone()
     }
 }
 
@@ -1152,6 +1171,9 @@ true
         "source unchanged until review"
     );
 
+    // A concurrent, unrelated edit made by the parent after capture must survive
+    // the approved apply.
+    write_file(world.source(), "keep.txt", "parent-concurrent\n");
     // Approved apply of both patches (they touch disjoint paths).
     let reviewed_alpha = world.review(&alpha_artifact, ReviewVerdict::Approved).await;
     world
@@ -1191,6 +1213,11 @@ true
         git(source, &["for-each-ref"]),
         source_refs_before,
         "no ref changed by applying"
+    );
+    assert_eq!(
+        read(source, "keep.txt").as_deref(),
+        Some("parent-concurrent\n"),
+        "an unrelated edit made after capture survives the approved apply"
     );
 }
 
@@ -1710,4 +1737,167 @@ async fn ac3_discard_conflict_and_approved_apply_through_the_review_store() {
         Some("bee\n"),
         "the discarded child's change never arrived"
     );
+}
+
+/// AC1 (nested): a grandchild starts from its immediate parent's pinned baseline
+/// even after the source repository moved on to a different clean commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ac1_a_nested_child_starts_from_its_parents_pinned_baseline_not_the_moved_source() {
+    let Some(abi) = landlock("ac1_nested_pinned_baseline") else {
+        return;
+    };
+    let fixture = Fixture::repo();
+    let base_oid = git(&fixture.source, &["rev-parse", "HEAD"]);
+    let (arrive, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+    let coord_script = vec![
+        Step::Tools(vec![write_tool("parent.txt", "parent\n")]),
+        Step::Meet(arrive.clone(), release.clone()),
+    ];
+    let grand_script = vec![Step::Tools(vec![bash("git rev-parse HEAD > head.txt")])];
+    let world = World::start(
+        fixture,
+        abi,
+        vec![
+            (marker("coord"), coord_script),
+            (marker("grand"), grand_script),
+        ],
+    )
+    .await;
+    let mut coord = spoke("coord");
+    coord.role = SpokeRole::Coordinator {
+        grandchildren: vec![spoke("grand")].into_boxed_slice(),
+        concurrency: 1,
+        wait_policy: WaitPolicy::All,
+    };
+    let moved = async {
+        tokio::time::timeout(LIMIT, arrive.wait())
+            .await
+            .expect("the coordinator reaches its rendezvous");
+        // The parent has pinned its baseline; the grandchild must not have
+        // started yet, or this witness would prove nothing.
+        assert!(
+            !world.provider.first_seen(&marker("grand")),
+            "the grandchild started before the source moved: witness is vacuous"
+        );
+        write_file(world.source(), "later.txt", "later\n");
+        git(world.source(), &["add", "-A"]);
+        git(world.source(), &["commit", "--quiet", "-m", "later"]);
+        let moved_oid = git(world.source(), &["rev-parse", "HEAD"]);
+        assert_ne!(
+            moved_oid, base_oid,
+            "the source moved to a different clean commit"
+        );
+        tokio::time::timeout(LIMIT, release.wait())
+            .await
+            .expect("release the coordinator");
+        moved_oid
+    };
+    let (results, moved_oid) = tokio::join!(world.run(vec![coord]), moved);
+    let results = results.expect("the nested wave ran");
+    assert!(
+        !results.iter().any(outcome_is_failed),
+        "nested run completed: {results:?}"
+    );
+    let (_, patch) = world.patch_containing("head.txt");
+    assert!(
+        patch.contains(&format!("+{base_oid}")),
+        "the grandchild's HEAD is the parent's pinned baseline:\n{patch}"
+    );
+    assert!(
+        !patch.contains(&moved_oid),
+        "the grandchild must not see the moved source commit:\n{patch}"
+    );
+    assert!(
+        !patch.contains("later.txt"),
+        "the grandchild's patch is relative to the pinned baseline:\n{patch}"
+    );
+}
+
+/// AC4 (reachable part): a fresh launcher recovering a run whose owner is gone
+/// never deletes an unreleased checkout or an entry it cannot identify, twice.
+/// Barrier-driven interruption at allocation / registration / handoff /
+/// partial-removal boundaries needs seams the public API does not expose.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ac4_a_fresh_launcher_preserves_unreleased_and_unidentified_entries_twice() {
+    let Some(abi) = landlock("ac4_fresh_launcher_recovery") else {
+        return;
+    };
+    let fixture = Fixture::repo();
+    let keep = fixture.keepalive();
+    let managed = fixture.managed.clone();
+    let runner_dir = fixture.runner_dir.clone();
+    let bad = vec![Step::Tools(vec![bash(
+        "printf '\\000\\001\\377' > blob.bin",
+    )])];
+    let world = World::start(fixture, abi, vec![(marker("bad"), bad)]).await;
+    let results = world.run(vec![spoke("bad")]).await.expect("wave");
+    assert!(outcome_is_failed(&results[0]), "{results:?}");
+    world.await_notices("could not be captured", 1).await;
+    let runs_now = runs(&managed);
+    assert_eq!(runs_now.len(), 1);
+    let run = runs_now[0].clone();
+    let retained = checkouts(&managed);
+    assert_eq!(retained.len(), 1, "the failed capture is retained");
+    let blob = std::fs::read(retained[0].join("blob.bin")).expect("retained bytes");
+    let store = run.join("repo.git");
+    let refs_before = git(&store, &["for-each-ref"]);
+    let worktrees_before = git(&store, &["worktree", "list", "--porcelain"]);
+    // Decoys: a copied marker (another run's intent) and a non-run directory.
+    let copied = managed.join("run-0123456789abcdef");
+    std::fs::create_dir_all(&copied).expect("decoy");
+    std::fs::copy(run.join("intent.json"), copied.join("intent.json")).expect("copy marker");
+    std::fs::write(copied.join("owner.lock"), "1\n").expect("decoy lock");
+    let stranger = managed.join("not-a-run");
+    std::fs::create_dir_all(&stranger).expect("stranger");
+    std::fs::write(stranger.join("note.txt"), "mine\n").expect("stranger file");
+
+    // The owning launcher goes away; a fresh one recovers the same root.
+    drop(world);
+    let session = Arc::new(
+        LandlockSandbox::new(abi, Vec::new(), std::slice::from_ref(&runner_dir))
+            .expect("session sandbox"),
+    ) as Arc<dyn SandboxManager>;
+    let fresh = GitWorktreeIsolationProvider::with_sandbox(managed.clone(), session);
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    let first = loop {
+        let report = fresh.recover().await.expect("recovery pass");
+        if report.preserved_live == 0 || tokio::time::Instant::now() >= deadline {
+            break report;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let second = fresh.recover().await.expect("second recovery pass");
+    for report in [&first, &second] {
+        assert!(
+            report.removed.is_empty(),
+            "nothing may be deleted: {report:?}"
+        );
+        assert!(
+            report.quarantined.contains(&run),
+            "the unreleased run is quarantined, not removed: {report:?}"
+        );
+    }
+    assert_eq!(first.quarantined, second.quarantined, "idempotent");
+    assert_eq!(first.ambiguous, second.ambiguous, "idempotent");
+    assert_eq!(
+        std::fs::read(retained[0].join("blob.bin")).expect("retained bytes"),
+        blob,
+        "the retained artifact is byte-identical"
+    );
+    assert_eq!(
+        git(&store, &["for-each-ref"]),
+        refs_before,
+        "refs unchanged"
+    );
+    assert_eq!(
+        git(&store, &["worktree", "list", "--porcelain"]),
+        worktrees_before,
+        "registrations unchanged"
+    );
+    assert!(copied.exists(), "a copied marker never authorises deletion");
+    assert!(
+        stranger.join("note.txt").exists(),
+        "non-run entries survive"
+    );
+    drop(keep);
 }

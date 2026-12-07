@@ -13,7 +13,7 @@ fn isolation_provider_surface_is_start_diff_stop_only() {
         .filter_map(|line| line.trim().strip_prefix("async fn "))
         .map(|rest| rest.split('(').next().unwrap().to_string())
         .collect();
-    assert_eq!(methods, ["start", "diff", "stop"]);
+    assert_eq!(methods, ["start", "diff", "stop", "close_scope"]);
     assert!(!src.contains("apply("));
     assert!(!src.contains("merge("));
     assert!(!src.contains("commit("));
