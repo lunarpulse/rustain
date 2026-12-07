@@ -515,10 +515,23 @@ async fn attach(
     tier: ConnectionTier,
     want_writer: bool,
 ) -> UnixStream {
-    let mut stream = tokio::time::timeout(START, UnixStream::connect(socket))
-        .await
-        .expect("connect deadline")
-        .expect("connect to the daemon socket");
+    // The pid file (the harness's readiness marker) can precede the socket under
+    // load: poll the external socket until it accepts, bounded.
+    let end = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut stream = loop {
+        match UnixStream::connect(socket).await {
+            Ok(stream) => break stream,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) && tokio::time::Instant::now() < end =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => panic!("connect to the daemon socket: {error}"),
+        }
+    };
     let signer = IdentityKeyStore::new(data_dir)
         .load_or_generate()
         .expect("machine identity key");
