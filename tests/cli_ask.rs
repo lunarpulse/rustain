@@ -36,6 +36,9 @@ mod d24b_scratch_sweep;
 #[path = "cli_ask/tool_output_offload.rs"]
 mod tool_output_offload;
 
+#[path = "cli_ask/tool_output_offload_witness.rs"]
+mod tool_output_offload_witness;
+
 fn default_config() -> rustain::domain::models::AppConfig {
     rustain::domain::models::AppConfig::default()
 }
