@@ -937,8 +937,12 @@ async fn a_grant_overlapping_a_denied_or_writable_path_is_refused_not_widened() 
         std::fs::create_dir_all(path).unwrap();
     }
     // A kernel is not needed: the overlap check runs before any ruleset is built.
-    let sandbox =
-        LandlockSandbox::new(SCOPE_ABI, vec![denied.clone()], &[writable.clone()]).unwrap();
+    let sandbox = LandlockSandbox::new(
+        SCOPE_ABI,
+        vec![denied.clone()],
+        std::slice::from_ref(&writable),
+    )
+    .unwrap();
     for (name, path) in [
         (
             "an ancestor of a denied path",
