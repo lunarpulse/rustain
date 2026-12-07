@@ -479,12 +479,7 @@ pub async fn run_turn_recorded(
         TurnRoute::Failover(plan) => Some(plan),
         TurnRoute::Refused(message) => {
             // Nothing was sent anywhere: the route could not be honoured.
-            let _ = event_tx.send(AppEvent::SystemNotice {
-                // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.6 AC8 — the turn producer's own channel carries its single body-free failover notice
-                conversation_id: Some(conversation_id.clone()),
-                level: NoticeLevel::Error,
-                message,
-            });
+            send_failover_notice(&event_tx, &conversation_id, NoticeLevel::Error, message);
             return;
         }
     };
@@ -654,12 +649,12 @@ pub async fn run_turn_recorded(
                 }
                 admitted = true;
                 if let Some(message) = pending_switch_notice.take() {
-                    let _ = event_tx.send(AppEvent::SystemNotice {
-                        // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.6 AC8 — the turn producer's own channel carries its single body-free failover notice
-                        conversation_id: Some(conversation_id.clone()),
-                        level: NoticeLevel::Advisory,
+                    send_failover_notice(
+                        &event_tx,
+                        &conversation_id,
+                        NoticeLevel::Advisory,
                         message,
-                    });
+                    );
                 }
                 span.start();
                 let stream = dispatch
@@ -1485,17 +1480,18 @@ pub async fn run_turn_recorded(
                             continue;
                         }
                         Next::Stop(cause) => {
-                            let _ = event_tx.send(AppEvent::SystemNotice {
-                                // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.6 AC8 — the turn producer's own channel carries its single body-free failover notice
-                                conversation_id: Some(conversation_id.clone()),
-                                level: NoticeLevel::Error,
-                                message: render_stop(
-                                    None,
-                                    &plan.targets()[cursor].target,
-                                    cursor + 1,
-                                    &cause,
-                                ),
-                            });
+                            let message = render_stop(
+                                None,
+                                &plan.targets()[cursor].target,
+                                cursor + 1,
+                                &cause,
+                            );
+                            send_failover_notice(
+                                &event_tx,
+                                &conversation_id,
+                                NoticeLevel::Error,
+                                message,
+                            );
                             return;
                         }
                     }
@@ -1554,6 +1550,13 @@ mod worker_report_boundary_tests {
 #[inline]
 fn span_now() -> std::time::Instant {
     std::time::Instant::now()
+}
+
+/// The single body-free failover notice the turn producer emits on its own
+/// channel (23.6 AC8): refusal, switch and stop notices all pass through here.
+#[rustfmt::skip]
+fn send_failover_notice(event_tx: &mpsc::UnboundedSender<AppEvent>, conversation_id: &str, level: NoticeLevel, message: String) {
+    let _ = event_tx.send(AppEvent::SystemNotice { conversation_id: Some(conversation_id.to_string()), level, message }); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.6 AC8 — the turn producer's own channel carries its single body-free failover notice
 }
 
 #[cfg(test)]
