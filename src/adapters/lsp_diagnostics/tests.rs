@@ -671,7 +671,7 @@ async fn a_credential_in_any_server_field_never_reaches_the_model() {
     ] {
         assert!(!text.contains(secret), "{text}");
     }
-    assert!(text.contains("[redacted:"), "{text}");
+    assert!(text.contains("[message withheld"), "{text}");
 }
 
 #[tokio::test]

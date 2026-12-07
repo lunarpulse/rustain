@@ -100,7 +100,7 @@ fn has_credential_assignment(text: &str) -> bool {
 }
 
 /// A random-looking literal: a quoted run of 12+ non-space characters with high entropy
-/// (back-quoted code identifiers need a digit and 16+ characters), or any 20+ character
+/// (back-quoted code identifiers need a digit and 16+ characters), or any 24+ character
 /// token mixing letters and digits with high entropy.
 fn has_entropic_literal(text: &str) -> bool {
     let mixed =
@@ -124,10 +124,23 @@ fn has_entropic_literal(text: &str) -> bool {
         c.is_whitespace()
             || matches!(
                 c,
-                ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | '`'
+                ',' | ';'
+                    | '='
+                    | ':'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | '"'
+                    | '\''
+                    | '`'
             )
     })
-    .any(|token| token.chars().count() >= 20 && mixed(token) && entropy_bits_per_char(token) >= 3.3)
+    .any(|token| token.chars().count() >= 24 && mixed(token) && entropy_bits_per_char(token) >= 3.3)
 }
 
 fn looks_sensitive(text: &str) -> bool {
