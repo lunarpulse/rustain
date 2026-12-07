@@ -51,6 +51,8 @@ struct Counts {
     by_parent: HashMap<String, usize>,
 }
 
+type CountsGuard<'a> = std::sync::MutexGuard<'a, Counts>; // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: guard of `counts`, never held across an await. Story 23.7 AC7.
+
 /// Shared live-attempt counters. Cheap to share through an `Arc`.
 pub struct LiveChildLimiter {
     global: usize,
@@ -98,8 +100,7 @@ impl LiveChildLimiter {
         self.lock().live
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Counts> {
-        // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: guard of the counters above, never held across an await. Story 23.7 AC7.
+    fn lock(&self) -> CountsGuard<'_> {
         // A poisoned lock still holds consistent counters: every critical
         // section is a single check-and-update.
         self.counts.lock().unwrap_or_else(|e| e.into_inner())

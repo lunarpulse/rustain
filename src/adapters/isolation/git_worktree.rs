@@ -242,9 +242,14 @@ impl GitWorktreeIsolationProvider {
                         SandboxPolicy::ReadOnly { network: false },
                     ),
                     Some(root) => {
-                        let scoped = manager
-                            .for_child(&[root.to_path_buf()], root)
-                            .map_err(|_| refuse("the seeding sandbox could not be built"))?;
+                        let scoped =
+                            manager
+                                .for_child(&[root.to_path_buf()], root)
+                                .map_err(|error| {
+                                    refuse(&format!(
+                                        "the seeding sandbox could not be built: {error}"
+                                    ))
+                                })?;
                         (
                             scoped,
                             SandboxPolicy::WorkspaceWrite {
@@ -255,10 +260,11 @@ impl GitWorktreeIsolationProvider {
                         )
                     }
                 };
-                manager
-                    .apply(cmd, &policy)
-                    .await
-                    .map_err(|_| refuse("the repository inspection could not be confined"))
+                manager.apply(cmd, &policy).await.map_err(|error| {
+                    refuse(&format!(
+                        "the repository inspection could not be confined: {error}"
+                    ))
+                })
             }
         }
     }
@@ -289,7 +295,7 @@ impl GitWorktreeIsolationProvider {
                 &["rev-parse", "--show-toplevel"],
             )
             .await
-            .map_err(|_| refuse("the workspace is not a Git repository"))?;
+            .map_err(|error| refuse(&format!("the workspace is not a Git repository ({error})")))?;
         let toplevel = PathBuf::from(String::from_utf8_lossy(&toplevel).trim());
         let toplevel = std::fs::canonicalize(&toplevel).unwrap_or(toplevel);
         if toplevel != source {
@@ -304,7 +310,11 @@ impl GitWorktreeIsolationProvider {
                 &["rev-parse", "--verify", "HEAD^{commit}"],
             )
             .await
-            .map_err(|_| refuse("the repository has no commit to branch from (unborn HEAD)"))?;
+            .map_err(|error| {
+                refuse(&format!(
+                    "the repository has no commit to branch from (unborn HEAD) ({error})"
+                ))
+            })?;
         let head = String::from_utf8_lossy(&head).trim().to_string();
         let status = self
             .inspect(
