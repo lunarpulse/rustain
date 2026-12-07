@@ -4176,12 +4176,12 @@ mod tests {
             .await
             .unwrap();
         storage
-            .snapshot_authorized_file("conv", CheckpointId(1), &path, Some(b"first"), None)
+            .snapshot_authorized_file("conv", CheckpointId(1), &path, Some(b"first"))
             .await
             .unwrap();
         assert!(
             storage
-                .snapshot_authorized_file("conv", CheckpointId(1), &path, Some(b"second"), None)
+                .snapshot_authorized_file("conv", CheckpointId(1), &path, Some(b"second"))
                 .await
                 .is_err()
         );
