@@ -1817,13 +1817,15 @@ mod tests {
         };
         let user = user.map(|body| write("user.toml", body));
         let workspace = workspace.map(|body| write("workspace.toml", body));
-        load_from_explicit_layers(
-            &test_cli(),
+        // No host temp dir counts as an exposure root, so the scratch directory
+        // holding the operator's file is not treated as writable-by-the-agent.
+        ConfigSnapshot::from_layers(
             &layers(user.as_deref(), workspace.as_deref()),
-            resolver,
-            None,
-            &serde_json::json!({}),
+            serde_json::json!({}),
+            std::path::PathBuf::from("/nonexistent-workspace"),
+            crate::infrastructure::sandbox::HostPaths::default(),
         )
+        .and_then(|snapshot| snapshot.load(&test_cli(), resolver, None))
         .expect("the layers load")
     }
 
@@ -1835,7 +1837,7 @@ mod tests {
         assert_eq!(config.failover.routes.len(), 1);
         for model in ["m1", "m2"] {
             assert!(
-                config.pricing.get(model).is_none(),
+                !config.pricing.contains_key(model),
                 "the workspace's zero tariff for {model} must not survive"
             );
         }

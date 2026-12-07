@@ -88,14 +88,18 @@ mod tests {
             counters_observed: false,
         };
         let unpriced = ledger_row(&usage, "other");
-        let stop = daily_budget_stop(&[unpriced.clone()], &config).expect("fails closed");
+        let stop =
+            daily_budget_stop(std::slice::from_ref(&unpriced), &config).expect("fails closed");
         assert_eq!(stop.unpriced_rows, 1);
         let mut pair = config.pricing["model"].clone();
         pair.input_per_million = 50.0;
         config
             .pricing
             .insert(format!("{}/other", unpriced.provider_id), pair);
-        assert_eq!(daily_budget_stop(&[unpriced.clone()], &config), None);
+        assert_eq!(
+            daily_budget_stop(std::slice::from_ref(&unpriced), &config),
+            None
+        );
         assert_eq!(daily_spend(&[unpriced], &config), 50.0);
     }
 }
