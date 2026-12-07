@@ -896,6 +896,12 @@ impl RustainAcpAgent {
             &options.model,
             !options.tools.is_empty(),
         );
+        // No daily-limit enforcement on this surface: never admit a replacement.
+        let route = if self.app_config.budget.daily_limit_usd.is_some() {
+            route.pinned()
+        } else {
+            route
+        };
 
         // Already-canceled turns never reach the provider, so they must not
         // carry the recorder either.

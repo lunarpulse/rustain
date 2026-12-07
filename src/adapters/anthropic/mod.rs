@@ -109,6 +109,14 @@ impl AnthropicAdapter {
             validate_credential(secret.expose_secret())?;
         }
 
+        if let Some(base) = &base_url
+            && crate::infrastructure::utils::credential_bearing_url(base)
+        {
+            return Err(ProviderError::Other(
+                "the Anthropic endpoint must be a plain origin URL without credentials, query or fragment"
+                    .into(),
+            ));
+        }
         // A redirect would carry the `x-api-key` header to another origin
         // (reqwest only strips `Authorization`): refuse to follow any (23.6 AC6).
         let client = reqwest::Client::builder()
@@ -283,7 +291,10 @@ impl fmt::Debug for AnthropicAdapter {
         f.debug_struct("AnthropicAdapter")
             .field("auth_mode", &auth_display)
             .field("model", &self.model)
-            .field("base_url", &self.base_url)
+            .field(
+                "base_url",
+                &crate::domain::models::RedactedUrl::new(self.base_url.clone()).origin_display(),
+            )
             .finish()
     }
 }
@@ -338,7 +349,7 @@ impl StreamingProvider for AnthropicAdapter {
                 .await
                 .map_err(|e| crate::adapters::provider::classify_send_error(&e))?;
             let status = response.status();
-            tracing::debug!(status = %status, "Response received from {}", self.base_url);
+            tracing::debug!(status = %status, "Response received from {}", crate::domain::models::RedactedUrl::new(self.base_url.clone()).origin_display());
             if status.is_success() {
                 break response;
             }
@@ -353,7 +364,7 @@ impl StreamingProvider for AnthropicAdapter {
                 .and_then(|v| v.parse::<u64>().ok());
             // Only a profile rejection can name a version to adopt; other 401/429
             // responses keep their immediate mapping without reading the body.
-            let body = if profile.is_some() || !matches!(status.as_u16(), 401 | 429) {
+            let body = if profile.is_some() || status.as_u16() != 401 {
                 response.text().await.unwrap_or_else(|_| "unknown".into())
             } else {
                 String::new()
@@ -370,7 +381,10 @@ impl StreamingProvider for AnthropicAdapter {
                         tracing::debug!("Rate limited, retry-after: {}s", secs);
                     }
                     Err(ProviderError::RateLimited {
-                        retry_after_ms: retry_after.map(|s| s * 1000),
+                        retry_after_ms: crate::adapters::provider::temporary_throttle_evidence(
+                            &body,
+                        )
+                        .then(|| retry_after.unwrap_or(0).saturating_mul(1000)),
                     })
                 }
                 code if code >= 500 => Err(ProviderError::ServerError {

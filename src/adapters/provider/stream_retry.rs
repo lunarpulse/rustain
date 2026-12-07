@@ -552,6 +552,9 @@ impl State {
                         self.provider_retry(rejected.retryable, rejected.hint_ms)
                     }
                 };
+                // A routed or limited call never resends after delivery may have happened.
+                let delay = delay
+                    .filter(|_| !(ending.possibly_billed() && super::ambiguous_resend_forbidden()));
                 let Some(delay) = delay else {
                     let mut flushed = std::mem::take(&mut self.buffered);
                     self.pending.extend(flushed.drain(..));

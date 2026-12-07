@@ -26,12 +26,15 @@ fn legacy_error(status: u16, headers: &HeaderMap, body: &str) -> ProviderError {
         401 => ProviderError::AuthenticationFailed,
         429 => ProviderError::RateLimited {
             // A quota-labelled body is not a temporary throttle, whatever hint it carries.
-            retry_after_ms: headers
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-                .map(|s| s * 1000)
-                .filter(|_| !crate::adapters::responses::events::usage_limit(body)),
+            retry_after_ms: crate::adapters::provider::temporary_throttle_evidence(body).then(
+                || {
+                    headers
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .map_or(0, |s| s.saturating_mul(1000))
+                },
+            ),
         },
         code if code >= 500 => ProviderError::ServerError {
             status: code,

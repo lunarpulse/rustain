@@ -40,7 +40,17 @@ impl OllamaAdapter {
     /// * `model` — Model identifier (e.g., `llama3.3:70b`)
     /// * `base_url` — Ollama API base URL (defaults to `http://localhost:11434`)
     pub fn new(model: String, base_url: Option<String>) -> Result<Self, ProviderError> {
+        if let Some(base) = &base_url
+            && crate::infrastructure::utils::credential_bearing_url(base)
+        {
+            return Err(ProviderError::Other(
+                "the Ollama endpoint must be a plain origin URL without credentials, query or fragment"
+                    .into(),
+            ));
+        }
+        // A redirect would carry the request to another origin: follow none.
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| ProviderError::ConnectionFailed(e.to_string()))?;
 

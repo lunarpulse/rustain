@@ -1252,6 +1252,9 @@ async fn run_ask_core_with_interrupt(
     let mut spans = Vec::new();
     // Story 13.1c: accumulate the last proposed plan (last-wins, AC6).
     let mut proposed_plan: Option<Plan> = None;
+    // The model of the latest settled provider call: after a failover, the answering
+    // attempt rather than the primary (Story 23.6 M13).
+    let mut answering_model: Option<String> = None;
     let mut renderer = AskRenderer::new(output_format, limited, out);
     let mut pending_boundary: Option<CallBoundary> = None;
     let mut producer_failed = false;
@@ -1334,6 +1337,7 @@ async fn run_ask_core_with_interrupt(
                     continue;
                 }
                 Some(boundary) = call_usage_rx.recv() => {
+                    answering_model = Some(boundary.model.clone());
                     pending_boundary = Some(boundary);
                     continue;
                 }
@@ -1663,7 +1667,10 @@ async fn run_ask_core_with_interrupt(
         turn_stop_reason,
         limit_reason,
         turn_usage: usage_total,
-        model: model_used,
+        model: open_call_model
+            .clone()
+            .or(answering_model)
+            .unwrap_or(model_used),
         session_id: conversation.id.clone(),
         deny_count: approval.rejected_count() as u32,
         dry_run: opts.dry_run,

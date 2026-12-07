@@ -27,6 +27,10 @@ pub const SWITCH_NOTICE_PREFIX: &str = "Provider switch";
 
 /// Fixed lead of every body-free failover stop notice.
 pub const STOP_NOTICE_PREFIX: &str = "Provider failover stopped";
+/// The only text a routed call's in-stream provider failure is allowed to show:
+/// provider bodies and URLs never reach events, spools or tool results.
+pub const SAFE_STREAM_ERROR: &str = "The provider stream failed (details withheld).";
+
 /// Fixed lead of the notice of a route refused before any request.
 pub const REFUSAL_NOTICE_PREFIX: &str = "Provider failover refused";
 

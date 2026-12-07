@@ -27,6 +27,11 @@ pub struct SubagentProvider {
     /// Story 10.7 — optional usage ledger for per-call TokenUsage recording (AC-10-7-12).
     ledger: Arc<tokio::sync::RwLock<Option<Arc<dyn crate::domain::ports::UsageLedgerPort>>>>,
     authority: Arc<tokio::sync::RwLock<Option<(Arc<dyn AuthorityProvider>, CapabilityToken)>>>,
+    /// Story 23.6: operator-owned role map and routes, fixed at composition.
+    failover: crate::domain::models::FailoverConfig,
+    /// A spend limit is configured: child attempts cannot be settled against it
+    /// before the next admission, so a routed child never gets alternatives.
+    spend_capped: bool,
     #[cfg(feature = "session-visit")]
     session_history: Option<Arc<SessionHistory>>,
 }
@@ -100,9 +105,63 @@ impl SubagentProvider {
             completed_tasks: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             ledger: Arc::new(tokio::sync::RwLock::new(None)),
             authority: Arc::new(tokio::sync::RwLock::new(None)),
+            failover: crate::domain::models::FailoverConfig::default(),
+            spend_capped: false,
             #[cfg(feature = "session-visit")]
             session_history: None,
         }
+    }
+
+    /// Story 23.6: the operator-owned role map and routes children resolve against.
+    pub fn with_failover(
+        mut self,
+        failover: crate::domain::models::FailoverConfig,
+        spend_capped: bool,
+    ) -> Self {
+        self.failover = failover;
+        self.spend_capped = spend_capped;
+        self
+    }
+
+    /// Story 23.6 AC4: the targets a child's requests are pinned to. An explicit
+    /// model on the resolved definition wins, then the role mapping for the
+    /// resolved definition's own name, then the tier/default model; a route keyed
+    /// by the selected pair adds its alternatives, and a pair without one stays
+    /// pinned. `None` keeps the legacy dispatch.
+    fn child_route(
+        &self,
+        agent_def: &crate::domain::models::agent::AgentDef,
+        resolved_model: &str,
+        session_id: &str,
+    ) -> Option<crate::domain::models::failover::ChildRoute> {
+        use crate::domain::models::ModelTarget;
+        if self.failover.is_empty() {
+            return None;
+        }
+        let role = self.failover.role_target(&agent_def.name);
+        let selected = match (agent_def.model.as_deref(), role) {
+            (Some(explicit), _) => {
+                ModelTarget::new(self.model_router.active_delegate_id(), explicit)
+            }
+            (None, Some(role)) => role.clone(),
+            (None, None) => {
+                ModelTarget::new(self.model_router.active_delegate_id(), resolved_model)
+            }
+        };
+        let mut targets = self.failover.chain_for(&selected);
+        if self.spend_capped {
+            // Fail closed: no enforceable settlement for a capped operation.
+            targets.truncate(1);
+        }
+        let mapped = agent_def.model.is_none() && role.is_some();
+        if targets.len() < 2 && !mapped {
+            return None;
+        }
+        Some(crate::domain::models::failover::ChildRoute {
+            role: agent_def.name.clone(),
+            session_id: session_id.to_owned(),
+            targets,
+        })
     }
 
     #[cfg(feature = "session-visit")]
@@ -390,11 +449,23 @@ impl SubagentProvider {
         // 3. Resolve model via tier router (Story 7.1c)
         let (effective_model, tier) = resolve_model(self.model_router.as_ref(), tier_hint).await;
 
+        let model_route = self.child_route(&agent_def, &effective_model, &conversation_id);
+        let (budget_provider, budget_model) = match &model_route {
+            Some(route) => (
+                route.targets[0].provider.clone(),
+                route.targets[0].model.clone(),
+            ),
+            None => (
+                self.model_router.active_delegate_id(),
+                effective_model.clone(),
+            ),
+        };
+
         // 4. Budget guard (P3 fix: uses per-invocation context, not shared state)
         if parent_ctx_tokens > 0 {
             let context_window = self
                 .model_router
-                .get_model(&self.model_router.active_delegate_id(), &effective_model)
+                .get_model(&budget_provider, &budget_model)
                 .map(|m| m.context_window)
                 .unwrap_or(200_000);
             let parent_remaining = context_window.saturating_sub(parent_ctx_tokens);
@@ -510,7 +581,7 @@ impl SubagentProvider {
         } else {
             prompt.to_string()
         };
-        let spec = LaunchSpecBuilder::from_task_tool(
+        let mut spec = LaunchSpecBuilder::from_task_tool(
             &inherited_prompt,
             &agent_def,
             &effective_model,
@@ -519,6 +590,11 @@ impl SubagentProvider {
             parent_trace,
             &parent,
         );
+        let routed = model_route.is_some();
+        if let Some(route) = model_route {
+            spec.effective_model.clone_from(&route.targets[0].model);
+            spec.model_route = Some(route);
+        }
 
         // 7. Launch
         let attempt = AgentId::new();
@@ -663,8 +739,9 @@ impl SubagentProvider {
         // Record per-call TokenUsage to ledger (P3 fix: uses conversation_id from input)
         {
             let ledger_guard = self.ledger.read().await;
+            // A routed child writes one real receipt per admitted attempt itself.
             if let Some(ref ledger) = *ledger_guard {
-                if !conversation_id.is_empty() {
+                if !conversation_id.is_empty() && !routed {
                     let tokens_in = prompt.len() as u32 / 4;
                     let tokens_out = content.len() as u32 / 4;
                     let entry = crate::domain::models::usage::UsageLedgerEntry {

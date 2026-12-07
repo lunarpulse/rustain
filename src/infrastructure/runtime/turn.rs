@@ -61,14 +61,6 @@ fn checked_add_attempt_usage(a: &UsageInfo, b: &UsageInfo) -> Option<UsageInfo> 
     })
 }
 
-fn omitted_retry_spend(usage: &UsageInfo) -> bool {
-    usage.input_tokens != 0
-        || usage.output_tokens != 0
-        || usage.cache_creation_input_tokens.unwrap_or(0) != 0
-        || usage.cache_read_input_tokens.unwrap_or(0) != 0
-        || usage.reasoning_tokens.unwrap_or(0) != 0
-}
-
 enum AttemptProof {
     Unproved,
     Display,
@@ -532,6 +524,7 @@ pub async fn run_turn_recorded(
     // The next loop pass re-admits after a switch instead of starting a new
     // tool iteration.
     let mut switching = false;
+    let mut pending_switch_notice: Option<String> = None;
     // Once remote content enters this turn's context, every later destructive
     // dispatch is self-originated even when the turn itself began interactively.
     //
@@ -633,133 +626,144 @@ pub async fn run_turn_recorded(
         };
         let mut call_messages = messages.clone();
         let call_options = options.clone();
-        let provider_call = async {
-            if let Some(execution) = &mut ask_execution {
-                execution.mark_admitted();
-            }
-            // Steering rides the trailing tool-result user message so the
-            // continuation stays in the same provider turn; any other tail leaves
-            // it pending for a later admission.
-            if let Some(mailbox) = steering.as_ref()
-                && !turn_cancel.is_cancelled()
-                && call_messages
-                    .last()
-                    .is_some_and(|m| m.role == MessageRole::User && !m.tool_results.is_empty())
-                && let Some(text) = mailbox.take()
-                && let Some(tail) = call_messages.last_mut()
-            {
-                if tail.content.is_empty() {
-                    tail.content = text;
-                } else {
-                    tail.content.push_str("\n\n");
-                    tail.content.push_str(&text);
+        let provider_call = crate::adapters::provider::NO_AMBIGUOUS_RESEND.scope(
+            plan.is_some() || limited,
+            async {
+                if let Some(execution) = &mut ask_execution {
+                    execution.mark_admitted();
                 }
-                mailbox.sent();
-            }
-            admitted = true;
-            span.start();
-            let stream = dispatch
-                .stream_completion(call_messages, call_options)
-                .await?;
-            futures::pin_mut!(stream);
-            loop {
-                // A continuously ready stream need not yield to the outer
-                // select; keep checking at the per-chunk boundary, too.
-                if limited {
-                    let cause = if turn_cancel.is_cancelled() {
-                        Some(Interruption::Cancelled)
-                    } else if deadline_elapsed(deadline) {
-                        Some(Interruption::Deadline)
+                // Steering rides the trailing tool-result user message so the
+                // continuation stays in the same provider turn; any other tail leaves
+                // it pending for a later admission.
+                if let Some(mailbox) = steering.as_ref()
+                    && !turn_cancel.is_cancelled()
+                    && call_messages
+                        .last()
+                        .is_some_and(|m| m.role == MessageRole::User && !m.tool_results.is_empty())
+                    && let Some(text) = mailbox.take()
+                    && let Some(tail) = call_messages.last_mut()
+                {
+                    if tail.content.is_empty() {
+                        tail.content = text;
                     } else {
-                        None
-                    };
-                    if cause.is_some() {
-                        boundary = cause;
-                        return Ok(false);
+                        tail.content.push_str("\n\n");
+                        tail.content.push_str(&text);
                     }
+                    mailbox.sent();
                 }
-                let Some(chunk) = stream.next().await else {
-                    return Ok::<_, crate::domain::errors::ProviderError>(true);
-                };
-                match &chunk {
-                    StreamChunk::TurnComplete { stop_reason: sr } => {
-                        received_turn_complete = true;
-                        stop_reason = sr.clone();
-                    }
-                    StreamChunk::ToolUse { id, name, input } => {
-                        fragment_seen = true;
-                        tool_calls.push(ToolCallInfo {
-                            id: id.clone(),
-                            name: name.clone(),
-                            input: input.clone(),
-                            result: None,
-                            started_at_ms: Some(now_ms()),
-                            completed_at_ms: None,
-                            status: None,
-                            provider_id: None,
-                        });
-                    }
-                    StreamChunk::Text { content, .. } => {
-                        fragment_seen = true;
-                        accumulated_text.push_str(content);
-                    }
-                    StreamChunk::Thinking { content, .. } => {
-                        fragment_seen = true;
-                        accumulated_thinking.push_str(content);
-                    }
-                    StreamChunk::ProviderReplay { item } => {
-                        fragment_seen = true;
-                        accumulated_replay.push(item.clone());
-                    }
-                    StreamChunk::Usage { usage, .. } => {
-                        if usage.counters_observed {
-                            attempt_proof = AttemptProof::Display;
-                        } else if matches!(attempt_proof, AttemptProof::Display)
-                            && let Some(previous) = display_usage.take()
-                        {
-                            attempt_proof = AttemptProof::Snapshot(previous);
+                admitted = true;
+                if let Some(message) = pending_switch_notice.take() {
+                    let _ = event_tx.send(AppEvent::SystemNotice {
+                        conversation_id: Some(conversation_id.clone()),
+                        level: NoticeLevel::Advisory,
+                        message,
+                    });
+                }
+                span.start();
+                let stream = dispatch
+                    .stream_completion(call_messages, call_options)
+                    .await?;
+                futures::pin_mut!(stream);
+                loop {
+                    // A continuously ready stream need not yield to the outer
+                    // select; keep checking at the per-chunk boundary, too.
+                    if limited {
+                        let cause = if turn_cancel.is_cancelled() {
+                            Some(Interruption::Cancelled)
+                        } else if deadline_elapsed(deadline) {
+                            Some(Interruption::Deadline)
+                        } else {
+                            None
+                        };
+                        if cause.is_some() {
+                            boundary = cause;
+                            return Ok(false);
                         }
-                        display_usage = Some(usage.clone());
                     }
-                    StreamChunk::AccountingUsage { usage } => {
-                        if usage.counters_observed {
-                            attempt_proof = AttemptProof::Snapshot(usage.clone());
+                    let Some(chunk) = stream.next().await else {
+                        return Ok::<_, crate::domain::errors::ProviderError>(true);
+                    };
+                    // A routed turn never forwards raw provider failure text.
+                    let chunk = match chunk {
+                        StreamChunk::Error { .. } if plan.is_some() => StreamChunk::Error {
+                            content: crate::domain::models::failover::SAFE_STREAM_ERROR.to_owned(),
+                        },
+                        other => other,
+                    };
+                    match &chunk {
+                        StreamChunk::TurnComplete { stop_reason: sr } => {
+                            received_turn_complete = true;
+                            stop_reason = sr.clone();
                         }
-                        continue; // Internal transport accounting is never an AppEvent.
-                    }
-                    StreamChunk::AccountingRetry { usage } => {
-                        attempt_proof = AttemptProof::Unproved;
-                        if limited {
-                            display_usage = None;
+                        StreamChunk::ToolUse { id, name, input } => {
+                            fragment_seen = true;
+                            tool_calls.push(ToolCallInfo {
+                                id: id.clone(),
+                                name: name.clone(),
+                                input: input.clone(),
+                                result: None,
+                                started_at_ms: Some(now_ms()),
+                                completed_at_ms: None,
+                                status: None,
+                                provider_id: None,
+                            });
                         }
-                        let total = std::mem::replace(&mut prior_attempt_usage, Ok(None));
-                        prior_attempt_usage = total.and_then(|total| {
-                            let previous =
-                                usage.as_ref().filter(|u| u.counters_observed).ok_or(())?;
+                        StreamChunk::Text { content, .. } => {
+                            fragment_seen = true;
+                            accumulated_text.push_str(content);
+                        }
+                        StreamChunk::Thinking { content, .. } => {
+                            fragment_seen = true;
+                            accumulated_thinking.push_str(content);
+                        }
+                        StreamChunk::ProviderReplay { item } => {
+                            fragment_seen = true;
+                            accumulated_replay.push(item.clone());
+                        }
+                        StreamChunk::Usage { usage, .. } => {
+                            if usage.counters_observed {
+                                attempt_proof = AttemptProof::Display;
+                            } else if matches!(attempt_proof, AttemptProof::Display)
+                                && let Some(previous) = display_usage.take()
+                            {
+                                attempt_proof = AttemptProof::Snapshot(previous);
+                            }
+                            display_usage = Some(usage.clone());
+                        }
+                        StreamChunk::AccountingUsage { usage } => {
+                            if usage.counters_observed {
+                                attempt_proof = AttemptProof::Snapshot(usage.clone());
+                            }
+                            continue; // Internal transport accounting is never an AppEvent.
+                        }
+                        StreamChunk::AccountingRetry { usage } => {
+                            attempt_proof = AttemptProof::Unproved;
                             if limited {
+                                display_usage = None;
+                            }
+                            let total = std::mem::replace(&mut prior_attempt_usage, Ok(None));
+                            prior_attempt_usage = total.and_then(|total| {
+                                let previous =
+                                    usage.as_ref().filter(|u| u.counters_observed).ok_or(())?;
                                 match total {
                                     Some(total) => checked_add_attempt_usage(&total, previous)
                                         .map(Some)
                                         .ok_or(()),
                                     None => Ok(Some(previous.clone())),
                                 }
-                            } else if omitted_retry_spend(previous) {
-                                Err(())
-                            } else {
-                                Ok(None)
-                            }
-                        });
-                        continue;
+                            });
+                            continue;
+                        }
+                        StreamChunk::Error { .. } => forwarded_error = true,
+                        _ => {}
                     }
-                    StreamChunk::Error { .. } => forwarded_error = true,
-                    _ => {}
+                    let _ = event_tx.send(AppEvent::ProviderChunk {
+                        conversation_id: conversation_id.clone(),
+                        chunk,
+                    });
                 }
-                let _ = event_tx.send(AppEvent::ProviderChunk {
-                    conversation_id: conversation_id.clone(),
-                    chunk,
-                });
-            }
-        };
+            },
+        );
         let call = if limited {
             interruptible(deadline, Some(&turn_cancel), provider_call).await
         } else {
@@ -821,7 +825,7 @@ pub async fn run_turn_recorded(
         } else {
             // Keep the old amount. An internal snapshot can prove it but
             // cannot substitute a different amount on this path.
-            let observed = prior_attempt_usage.is_ok()
+            let proved = prior_attempt_usage.is_ok()
                 && match &attempt_proof {
                     AttemptProof::Unproved => false,
                     AttemptProof::Display => true,
@@ -829,7 +833,15 @@ pub async fn run_turn_recorded(
                         .as_ref()
                         .is_some_and(|display| same_usage_amount(display, proof)),
                 };
-            (display_usage.as_ref().map(amount), observed)
+            // Proved usage of abandoned attempts is part of this operation's
+            // spend (Story 23.6 M12): it is summed, never dropped or priced twice.
+            match (&prior_attempt_usage, display_usage.as_ref()) {
+                (Ok(Some(prior)), Some(current)) => {
+                    let sum = checked_add_attempt_usage(prior, current);
+                    (sum.as_ref().map(amount), proved && sum.is_some())
+                }
+                _ => (display_usage.as_ref().map(amount), proved),
+            }
         };
         let mut accounting = Ok(());
         if !interrupted
@@ -1450,15 +1462,21 @@ pub async fn run_turn_recorded(
                     // The attempt is settled (ledger row, span, limits). Only now may
                     // the next permitted candidate be considered; the loop top
                     // rechecks cancellation and every limit before it is admitted.
-                    match plan.next(cursor, &e, latched, &messages, &options) {
+                    // A replacement is admitted only after this attempt's receipt
+                    // settled; a failed append stops the turn on every surface.
+                    let next = if accounting.is_err() {
+                        Next::Stop(crate::domain::models::failover::StopCause::Refused(
+                            "this attempt's usage receipt could not be settled",
+                        ))
+                    } else {
+                        plan.next(cursor, &e, latched, &messages, &options)
+                    };
+                    match next {
                         Next::Switch(reason) => {
                             let from = &plan.targets()[cursor].target;
                             let to = &plan.targets()[cursor + 1].target;
-                            let _ = event_tx.send(AppEvent::SystemNotice {
-                                conversation_id: Some(conversation_id.clone()),
-                                level: NoticeLevel::Advisory,
-                                message: render_switch(None, from, to, reason),
-                            });
+                            // Emitted once the replacement is actually admitted.
+                            pending_switch_notice = Some(render_switch(None, from, to, reason));
                             cursor += 1;
                             options.model = plan.targets()[cursor].target.model.clone();
                             switching = true;

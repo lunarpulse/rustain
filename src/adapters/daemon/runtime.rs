@@ -662,6 +662,7 @@ impl DaemonTurnRuntime {
         let conversation = conversation.capture();
         let usage_ledger = self.usage_ledger.clone();
         let failover = config.failover.clone();
+        let limited_daily = config.budget.daily_limit_usd.is_some();
 
         tokio::spawn(async move {
             // Admit cron work on the producer's first poll, even without MCP:
@@ -689,6 +690,8 @@ impl DaemonTurnRuntime {
                 &options.model,
                 !options.tools.is_empty(),
             );
+            // No daily-limit enforcement here: never admit a replacement under a limit.
+            let route = if limited_daily { route.pinned() } else { route };
             turn::run_turn_recorded(
                 provider,
                 messages,

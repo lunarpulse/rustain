@@ -105,6 +105,7 @@ async fn subagent_spawn_latency() {
         isolated: false,
         delegation: rustain::domain::models::launch_spec::DelegationProfile::Child,
         inherited_skill_restriction: None,
+        model_route: None,
     };
 
     let iterations = 1_000;
@@ -166,6 +167,7 @@ async fn cancellation_propagation_latency() {
         isolated: false,
         delegation: rustain::domain::models::launch_spec::DelegationProfile::Child,
         inherited_skill_restriction: None,
+        model_route: None,
     };
 
     let iterations = 100;
@@ -208,6 +210,7 @@ async fn memory_rss_per_agent() {
         isolated: false,
         delegation: rustain::domain::models::launch_spec::DelegationProfile::Child,
         inherited_skill_restriction: None,
+        model_route: None,
     };
 
     let before = procfs::process::Process::myself()

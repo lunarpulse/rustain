@@ -346,6 +346,12 @@ impl LocalTurnDriver {
             &resolved.model,
             !tools.available_tools().is_empty(),
         );
+        // No daily-limit enforcement on this surface: never admit a replacement.
+        let route = if config.budget.daily_limit_usd.is_some() {
+            route.pinned()
+        } else {
+            route
+        };
         // The window of the destination: the smallest window on a failover route
         // (so a larger primary's budget cannot justify an oversized request to its
         // alternative), else the dispatching provider's window for the resolved

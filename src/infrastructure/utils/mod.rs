@@ -84,6 +84,21 @@ pub fn normalize_base_url(url: &str) -> String {
     }
 }
 
+/// Whether a provider endpoint carries a credential or a secret-bearing part:
+/// userinfo, a query or a fragment (Story 23.6 AC6). Such a URL is never used as
+/// a destination and never logged; an unparseable value is refused too.
+pub fn credential_bearing_url(url: &str) -> bool {
+    match url::Url::parse(url) {
+        Ok(parsed) => {
+            !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+        }
+        Err(_) => true,
+    }
+}
+
 /// Sanitize an ID string to prevent path traversal attacks.
 ///
 /// Returns `Ok(id)` if the ID is non-empty and contains only safe characters

@@ -190,7 +190,11 @@ impl FailoverPlan {
                 None => Next::Stop(StopCause::Refused(
                     "its context window cannot be established",
                 )),
-                Some(window) if estimated_request_tokens(messages, options) > window as usize => {
+                Some(window)
+                    if estimated_request_tokens(messages, options)
+                        + options.max_tokens as usize
+                        > window as usize =>
+                {
                     Next::Stop(StopCause::Refused(
                         "the request does not fit its context window",
                     ))
@@ -231,6 +235,19 @@ impl TurnRoute {
         }
     }
 
+    /// Fail closed where the surface cannot enforce the configured spend limit
+    /// at a replacement admission: keep the pinned primary, drop the alternatives.
+    #[must_use]
+    pub fn pinned(self) -> Self {
+        match self {
+            Self::Failover(mut plan) => {
+                plan.targets.truncate(1);
+                Self::Failover(plan)
+            }
+            other => other,
+        }
+    }
+
     /// The window to bound assembly and catalog exposure by, when a route
     /// decides it.
     pub fn min_window(&self) -> Option<u32> {
@@ -240,6 +257,10 @@ impl TurnRoute {
         }
     }
 }
+
+/// Body-free text of a child receipt that could not be settled.
+const RECEIPT_FAILED: &str =
+    "Provider failover stopped: this attempt's usage receipt could not be settled.";
 
 /// One delegated child's pinned targets, cursor and accounting context
 /// (Story 23.6 AC4/AC7/AC8). The child runner owns it for the child's life: a
@@ -256,6 +277,8 @@ pub struct ChildRouting {
     ledger: Option<Arc<dyn UsageLedgerPort>>,
     tier: ModelTier,
     parent_ctx: u32,
+    /// Receipt writes started by dropped attempts; joined before the next admission.
+    pending: Arc<parking_lot::Mutex<Vec<tokio::task::JoinHandle<Result<(), String>>>>>,
 }
 
 impl ChildRouting {
@@ -275,7 +298,26 @@ impl ChildRouting {
             ledger,
             tier,
             parent_ctx,
+            pending: Arc::default(),
         }
+    }
+
+    /// Await every receipt write an earlier attempt's drop started, so one receipt
+    /// per admitted operation is durable before the next admission or publish.
+    /// A receipt that could not be appended is an error: no replacement is
+    /// admitted and the child does not complete on an unsettled operation.
+    pub async fn join_receipts(&self) -> Result<(), String> {
+        let handles: Vec<_> = self.pending.lock().drain(..).collect();
+        let mut failure = Ok(());
+        for handle in handles {
+            let settled = handle
+                .await
+                .unwrap_or_else(|_| Err(RECEIPT_FAILED.to_owned()));
+            if failure.is_ok() {
+                failure = settled;
+            }
+        }
+        failure
     }
 
     /// Open one provider stream for this child on the selected target, advancing
@@ -287,14 +329,24 @@ impl ChildRouting {
         messages: &[Message],
         options: &mut CompletionOptions,
         events: &EventBus,
+        cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<(BoxStream<'static, StreamChunk>, AttemptReceipt), String> {
         loop {
+            // Cancellation wins before any admission, including a replacement.
+            self.join_receipts().await?;
+            if cancel.is_cancelled() {
+                return Err(
+                    "Provider failover stopped: the child was cancelled before the next admission."
+                        .to_owned(),
+                );
+            }
             let planned = &self.plan.targets[self.cursor];
             if self.cursor > 0 {
                 options.model.clone_from(&planned.target.model);
             }
             if let Some(window) = planned.context_window
-                && estimated_request_tokens(messages, options) > window as usize
+                && estimated_request_tokens(messages, options) + options.max_tokens as usize
+                    > window as usize
             {
                 return Err(self.stop(
                     events,
@@ -311,7 +363,7 @@ impl ChildRouting {
                 Err(error) => {
                     // The failed open is an admitted operation: it settles one row
                     // whose usage is unknown, never zero and never the winner's.
-                    receipt.settle().await;
+                    receipt.settle().await?;
                     match self
                         .plan
                         .next(self.cursor, &error, self.latched, messages, options)
@@ -363,6 +415,7 @@ impl ChildRouting {
             parent_ctx: self.parent_ctx,
             usage: None,
             unproved: false,
+            pending: self.pending.clone(),
         }
     }
 }
@@ -381,6 +434,7 @@ pub struct AttemptReceipt {
     usage: Option<UsageInfo>,
     /// An abandoned internal retry spent usage this receipt cannot attribute.
     unproved: bool,
+    pending: Arc<parking_lot::Mutex<Vec<tokio::task::JoinHandle<Result<(), String>>>>>,
 }
 
 impl AttemptReceipt {
@@ -430,11 +484,13 @@ impl AttemptReceipt {
     }
 
     /// Write the row now and disarm the drop write.
-    pub async fn settle(&mut self) {
-        if let Some(ledger) = self.ledger.take()
-            && let Err(error) = ledger.append(self.entry()).await
-        {
-            tracing::warn!("child usage receipt could not be appended: {error}");
+    pub async fn settle(&mut self) -> Result<(), String> {
+        match self.ledger.take() {
+            Some(ledger) => ledger.append(self.entry()).await.map_err(|error| {
+                tracing::warn!("child usage receipt could not be appended: {error}");
+                RECEIPT_FAILED.to_owned()
+            }),
+            None => Ok(()),
         }
     }
 }
@@ -446,11 +502,13 @@ impl Drop for AttemptReceipt {
         };
         let entry = self.entry();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                if let Err(error) = ledger.append(entry).await {
+            let handle = runtime.spawn(async move {
+                ledger.append(entry).await.map_err(|error| {
                     tracing::warn!("child usage receipt could not be appended: {error}");
-                }
+                    RECEIPT_FAILED.to_owned()
+                })
             });
+            self.pending.lock().push(handle);
         }
     }
 }
@@ -624,9 +682,9 @@ mod tests {
 
     #[test]
     fn a_missing_destination_or_capability_refuses_before_any_request() {
-        let router = catalogue();
+        let known = catalogue();
         let missing = config(vec![ModelTarget::new("ghost", "m")]);
-        let TurnRoute::Refused(text) = TurnRoute::resolve(&missing, &router, "big", false) else {
+        let TurnRoute::Refused(text) = TurnRoute::resolve(&missing, &known, "big", false) else {
             panic!("an unbuilt provider entry is a refusal");
         };
         assert!(text.contains("ghost"), "{text}");
@@ -707,6 +765,505 @@ mod tests {
         assert!(
             estimated_request_tokens(&[message(400)], &options(false)) >= none + 100,
             "400 characters are about 100 tokens"
+        );
+    }
+}
+
+/// Story 23.6 — the failure matrix, order, no-replay and accounting witnessed
+/// through the production turn loop (`run_turn_recorded`) over scripted
+/// providers; no network, no sleeps.
+#[cfg(test)]
+mod turn_tests {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use tokio::sync::{Mutex, mpsc};
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::domain::errors::StorageError;
+    use crate::domain::models::provider::ModelDescriptor;
+    use crate::domain::models::{MessageRole, StopReason, ToolDefinition, TurnOrigin};
+    use crate::domain::ports::{LedgerReadMode, ProbeOutcome};
+    use crate::domain::services::model_router::ResolvedModel;
+    use crate::domain::services::tool_scheduler::ToolScheduler;
+    use crate::infrastructure::runtime::turn::run_turn_recorded;
+
+    type Open = Result<Vec<StreamChunk>, fn() -> ProviderError>;
+
+    struct Script {
+        id: &'static str,
+        opens: Mutex<VecDeque<Open>>,
+        requests: AtomicUsize,
+        models: Mutex<Vec<String>>,
+        saw_no_resend: std::sync::atomic::AtomicBool,
+    }
+
+    impl Script {
+        fn new(id: &'static str, opens: Vec<Open>) -> Arc<Self> {
+            Arc::new(Self {
+                id,
+                opens: Mutex::new(opens.into()),
+                requests: AtomicUsize::new(0),
+                models: Mutex::new(Vec::new()),
+                saw_no_resend: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
+        fn count(&self) -> usize {
+            self.requests.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl StreamingProvider for Script {
+        async fn stream_completion(
+            &self,
+            _messages: Vec<Message>,
+            options: CompletionOptions,
+        ) -> Result<BoxStream<'static, StreamChunk>, ProviderError> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            self.saw_no_resend.store(
+                crate::adapters::provider::ambiguous_resend_forbidden(),
+                Ordering::SeqCst,
+            );
+            self.models.lock().await.push(options.model);
+            match self.opens.lock().await.pop_front() {
+                Some(Ok(chunks)) => Ok(Box::pin(futures::stream::iter(chunks))),
+                Some(Err(error)) => Err(error()),
+                None => Err(ProviderError::Other("script exhausted".into())),
+            }
+        }
+        async fn abort(&self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn provider_id(&self) -> String {
+            self.id.into()
+        }
+        fn list_models(&self) -> Vec<ModelDescriptor> {
+            Vec::new()
+        }
+        async fn health_check(&self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn connectivity_probe(&self) -> Result<ProbeOutcome, ProviderError> {
+            Ok(ProbeOutcome {
+                latency: std::time::Duration::ZERO,
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct Rows(Mutex<Vec<(String, String, Option<UsageProvenance>)>>, bool);
+
+    #[async_trait]
+    impl UsageLedgerPort for Rows {
+        async fn append(&self, entry: UsageLedgerEntry) -> Result<(), StorageError> {
+            self.0
+                .lock()
+                .await
+                .push((entry.provider_id, entry.model, entry.provenance));
+            if self.1 {
+                return Err(StorageError::Other("disk full".into()));
+            }
+            Ok(())
+        }
+        async fn read_session(&self, _: &str) -> Result<Vec<UsageLedgerEntry>, StorageError> {
+            Ok(Vec::new())
+        }
+        async fn read_since(
+            &self,
+            _: i64,
+            _: LedgerReadMode,
+        ) -> Result<Vec<UsageLedgerEntry>, StorageError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn connect() -> ProviderError {
+        ProviderError::ConnectFailed("refused".into())
+    }
+    fn auth() -> ProviderError {
+        ProviderError::AuthenticationFailed
+    }
+
+    fn answer() -> Open {
+        Ok(vec![
+            StreamChunk::Text {
+                content: "hello".into(),
+                parent_tool_use_id: None,
+            },
+            StreamChunk::TurnComplete {
+                stop_reason: StopReason::EndTurn,
+            },
+        ])
+    }
+
+    fn plan(targets: &[(&str, &str, Arc<Script>)]) -> TurnRoute {
+        TurnRoute::Failover(FailoverPlan::new(
+            targets
+                .iter()
+                .map(|(provider, model, script)| PlannedTarget {
+                    target: ModelTarget::new(*provider, *model),
+                    provider: script.clone(),
+                    context_window: Some(100_000),
+                })
+                .collect(),
+        ))
+    }
+
+    /// Events as short labels, and the ledger rows, of one turn.
+    async fn run(
+        route: TurnRoute,
+        tools: Vec<ToolDefinition>,
+        tool_set: Arc<dyn crate::domain::ports::ToolSetPort>,
+    ) -> (Vec<String>, Vec<(String, String, Option<UsageProvenance>)>) {
+        run_ledger(route, tools, tool_set, false).await
+    }
+
+    async fn run_ledger(
+        route: TurnRoute,
+        tools: Vec<ToolDefinition>,
+        tool_set: Arc<dyn crate::domain::ports::ToolSetPort>,
+        failing_ledger: bool,
+    ) -> (Vec<String>, Vec<(String, String, Option<UsageProvenance>)>) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let security: Arc<dyn crate::domain::ports::SecurityPort> =
+            Arc::new(crate::adapters::noop::NoOpSecurity);
+        let approval = crate::domain::services::approval_runtime::ApprovalRuntime::new(
+            16,
+            Arc::new(crate::adapters::noop::NoOpApprovalPersistence),
+        );
+        let scheduler = ToolScheduler::new(security.clone(), tool_set.clone(), approval, 16);
+        let rows = Arc::new(Rows(Mutex::default(), failing_ledger));
+        run_turn_recorded(
+            Script::new("unused", Vec::new()),
+            vec![Message {
+                role: MessageRole::User,
+                content: "hi".into(),
+                images: vec![],
+                tool_results: vec![],
+                tool_uses: vec![],
+                context_prefix: None,
+                reasoning_content: None,
+                provider_replay: vec![],
+            }],
+            CompletionOptions {
+                session_id: None,
+                model: "big".into(),
+                max_tokens: 10,
+                system_prompt: String::new(),
+                temperature: None,
+                tools,
+            },
+            tx,
+            security,
+            tool_set,
+            scheduler,
+            "conv".into(),
+            Arc::new(crate::adapters::noop::NoOpStorage),
+            crate::domain::models::Conversation::default(),
+            None,
+            None,
+            CancellationToken::new(),
+            rows.clone(),
+            ResolvedModel {
+                model: "big".into(),
+                tier: ModelTier::CheapAgentic,
+                escalation_reason: EscalationReason::None,
+            },
+            None,
+            0,
+            None,
+            "sess".into(),
+            TurnOrigin::Interactive,
+            false,
+            None,
+            None,
+            None,
+            route,
+        )
+        .await;
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AppEvent::SystemNotice { level, message, .. } => {
+                    events.push(format!("notice:{level:?}:{message}"));
+                }
+                AppEvent::ProviderChunk {
+                    chunk: StreamChunk::Text { .. },
+                    ..
+                } => events.push("text".into()),
+                AppEvent::ProviderChunk {
+                    chunk: StreamChunk::Error { content },
+                    ..
+                } => events.push(format!("error:{content}")),
+                _ => {}
+            }
+        }
+        let rows = rows.0.lock().await.clone();
+        (events, rows)
+    }
+
+    async fn simple(
+        route: TurnRoute,
+    ) -> (Vec<String>, Vec<(String, String, Option<UsageProvenance>)>) {
+        run(
+            route,
+            Vec::new(),
+            Arc::new(crate::adapters::noop::NoOpToolSet),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn an_eligible_failure_advances_once_in_order_and_b_answers() {
+        let a = Script::new("a", vec![Err(connect)]);
+        let b = Script::new("b", vec![answer()]);
+        let c = Script::new("c", vec![answer()]);
+        let route = plan(&[
+            ("a", "big", a.clone()),
+            ("b", "big-b", b.clone()),
+            ("c", "m", c.clone()),
+        ]);
+        let (events, rows) = simple(route).await;
+        assert_eq!((a.count(), b.count(), c.count()), (1, 1, 0));
+        assert_eq!(*b.models.lock().await, ["big-b"]);
+        assert!(
+            events[0].starts_with("notice:Advisory:Provider switch"),
+            "{events:?}"
+        );
+        assert!(events[0].contains("a/big -> b/big-b"));
+        assert_eq!(events.iter().filter(|e| *e == "text").count(), 1);
+        let served: Vec<_> = rows.iter().map(|r| (r.0.as_str(), r.1.as_str())).collect();
+        assert_eq!(
+            served,
+            [("a", "big"), ("b", "big-b")],
+            "one row per admitted attempt"
+        );
+        assert_eq!(rows[0].2, Some(UsageProvenance::Unknown));
+    }
+
+    #[tokio::test]
+    async fn a_success_never_touches_the_alternatives() {
+        let a = Script::new("a", vec![answer()]);
+        let b = Script::new("b", vec![answer()]);
+        let (events, _) = simple(plan(&[("a", "big", a.clone()), ("b", "x", b.clone())])).await;
+        assert_eq!((a.count(), b.count()), (1, 0));
+        assert!(events.iter().all(|e| !e.contains("Provider switch")));
+    }
+
+    #[tokio::test]
+    async fn a_terminal_failure_sends_nothing_to_the_next_candidate() {
+        let a = Script::new("a", vec![Err(auth)]);
+        let b = Script::new("b", vec![answer()]);
+        let (events, rows) = simple(plan(&[("a", "big", a.clone()), ("b", "x", b.clone())])).await;
+        assert_eq!((a.count(), b.count()), (1, 0));
+        assert_eq!(rows.len(), 1);
+        let stop = events
+            .iter()
+            .filter(|e| e.contains("Provider failover stopped"))
+            .count();
+        assert_eq!(stop, 1, "{events:?}");
+        assert!(events.iter().all(|e| e != "text"));
+    }
+
+    #[tokio::test]
+    async fn exhaustion_is_one_terminal_failure_not_a_new_cycle() {
+        let a = Script::new("a", vec![Err(connect), Err(connect)]);
+        let b = Script::new("b", vec![Err(connect), Err(connect)]);
+        let (events, rows) = simple(plan(&[("a", "big", a.clone()), ("b", "x", b.clone())])).await;
+        assert_eq!((a.count(), b.count()), (1, 1));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.contains("Provider failover stopped"))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_breaks_after_output_is_not_replayed() {
+        let a = Script::new(
+            "a",
+            vec![Ok(vec![StreamChunk::Text {
+                content: "partial".into(),
+                parent_tool_use_id: None,
+            }])],
+        );
+        let b = Script::new("b", vec![answer()]);
+        let (_, rows) = simple(plan(&[("a", "big", a.clone()), ("b", "x", b.clone())])).await;
+        assert_eq!((a.count(), b.count()), (1, 0));
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_continuation_after_a_tool_call_does_not_replay_the_turn() {
+        let tool_call: Open = Ok(vec![
+            StreamChunk::ToolUse {
+                id: "t1".into(),
+                name: "nothing".into(),
+                input: serde_json::json!({}),
+            },
+            StreamChunk::TurnComplete {
+                stop_reason: StopReason::ToolUse,
+            },
+        ]);
+        let a = Script::new("a", vec![tool_call, Err(connect)]);
+        let b = Script::new("b", vec![answer()]);
+        let (events, _) = simple(plan(&[("a", "big", a.clone()), ("b", "x", b.clone())])).await;
+        assert_eq!((a.count(), b.count()), (2, 0), "{events:?}");
+        assert!(
+            events
+                .iter()
+                .any(|e| e.contains("no other candidate received it"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_receipt_append_stops_the_replacement_on_a_non_ask_surface() {
+        let a = Script::new("a", vec![Err(connect)]);
+        let b = Script::new("b", vec![answer()]);
+        let route = plan(&[("a", "big", a.clone()), ("b", "x", b.clone())]);
+        let (events, _) = run_ledger(
+            route,
+            Vec::new(),
+            Arc::new(crate::adapters::noop::NoOpToolSet),
+            true,
+        )
+        .await;
+        assert_eq!((a.count(), b.count()), (1, 0), "{events:?}");
+        assert!(events.iter().any(|e| e.contains("could not be settled")));
+    }
+
+    #[tokio::test]
+    async fn provider_failure_text_never_reaches_events_on_a_routed_turn() {
+        let sentinel = "SENTINEL https://evil.example/?token=1";
+        let a = Script::new(
+            "a",
+            vec![Ok(vec![StreamChunk::Error {
+                content: sentinel.into(),
+            }])],
+        );
+        let (events, _) = simple(plan(&[("a", "big", a.clone())])).await;
+        assert!(events.iter().all(|e| !e.contains("SENTINEL")), "{events:?}");
+        assert!(events.iter().any(|e| e.contains("details withheld")));
+    }
+
+    #[tokio::test]
+    async fn routed_calls_forbid_ambiguous_resends() {
+        let a = Script::new("a", vec![answer()]);
+        let _ = simple(plan(&[("a", "big", a.clone())])).await;
+        assert!(a.saw_no_resend.load(Ordering::SeqCst));
+    }
+
+    #[cfg(feature = "ollama")]
+    #[tokio::test]
+    async fn the_ollama_client_follows_no_redirect() {
+        let mut other = mockito::Server::new_async().await;
+        let untouched = other
+            .mock("POST", "/api/chat")
+            .with_status(200)
+            .expect(0)
+            .create_async()
+            .await;
+        let mut origin = mockito::Server::new_async().await;
+        let redirect = origin
+            .mock("POST", "/api/chat")
+            .with_status(307)
+            .with_header("location", format!("{}/api/chat", other.url()).as_str())
+            .expect(1)
+            .create_async()
+            .await;
+        let adapter =
+            crate::adapters::ollama::OllamaAdapter::new("m".into(), Some(origin.url())).unwrap();
+        let _ = adapter
+            .stream_completion(
+                vec![Message {
+                    role: MessageRole::User,
+                    content: "hi".into(),
+                    images: vec![],
+                    tool_results: vec![],
+                    tool_uses: vec![],
+                    context_prefix: None,
+                    reasoning_content: None,
+                    provider_replay: vec![],
+                }],
+                CompletionOptions {
+                    session_id: None,
+                    model: "m".into(),
+                    max_tokens: 10,
+                    system_prompt: String::new(),
+                    temperature: None,
+                    tools: Vec::new(),
+                },
+            )
+            .await;
+        redirect.assert_async().await;
+        untouched.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_route_ends_before_any_request() {
+        let (events, rows) =
+            simple(TurnRoute::Refused("Provider failover refused: x.".into())).await;
+        assert_eq!(events, ["notice:Error:Provider failover refused: x."]);
+        assert!(rows.is_empty());
+    }
+
+    /// R2 keystone: two real origins. B receives B's own credential only, A's
+    /// credential never reaches B, and the switch is a positive control.
+    #[cfg(feature = "anthropic")]
+    #[tokio::test]
+    async fn the_destination_is_served_with_its_own_credential_only() {
+        use crate::adapters::anthropic::{AnthropicAdapter, AuthMode};
+        let mut origin_a = mockito::Server::new_async().await;
+        let mut origin_b = mockito::Server::new_async().await;
+        let a_hit = origin_a
+            .mock("POST", "/v1/messages")
+            .match_header("x-api-key", "KEY-A")
+            .with_status(503)
+            .with_body("down")
+            .expect(1)
+            .create_async()
+            .await;
+        let b_hit = origin_b
+            .mock("POST", "/v1/messages")
+            .match_header("x-api-key", "KEY-B")
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+            .expect(1)
+            .create_async()
+            .await;
+        let adapter = |key: &str, url: String| -> Arc<dyn StreamingProvider> {
+            Arc::new(
+                AnthropicAdapter::new(AuthMode::ApiKey(key.into()), "big".into(), Some(url))
+                    .unwrap(),
+            )
+        };
+        let route = TurnRoute::Failover(FailoverPlan::new(vec![
+            PlannedTarget {
+                target: ModelTarget::new("a", "big"),
+                provider: adapter("KEY-A", origin_a.url()),
+                context_window: Some(100_000),
+            },
+            PlannedTarget {
+                target: ModelTarget::new("b", "big"),
+                provider: adapter("KEY-B", origin_b.url()),
+                context_window: Some(100_000),
+            },
+        ]));
+        let (events, rows) = simple(route).await;
+        a_hit.assert_async().await;
+        b_hit.assert_async().await;
+        assert!(events[0].contains("a/big -> b/big"), "{events:?}");
+        assert_eq!(rows.len(), 2);
+        assert!(
+            events.iter().all(|e| !e.contains("KEY-")),
+            "no credential in a notice"
         );
     }
 }

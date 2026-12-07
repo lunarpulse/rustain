@@ -1710,3 +1710,80 @@ mod tests {
         assert!(parse_config_overrides(&["onboarding.team=true".to_string()]).is_ok());
     }
 }
+
+#[cfg(test)]
+mod failover_trust_tests {
+    use super::*;
+
+    const TRUSTED: &str = r#"
+        [provider.a]
+        provider_id = "a"
+        model_id = "m1"
+        api_key_env = "A_KEY"
+        kind = "openai-compatible"
+        base_url = "http://127.0.0.1:1/v1"
+
+        [provider.b]
+        provider_id = "b"
+        model_id = "m2"
+        api_key_env = "B_KEY"
+        kind = "openai-compatible"
+        base_url = "http://127.0.0.1:2/v1"
+
+        [[failover.routes]]
+        provider = "a"
+        model = "m1"
+        alternatives = [{ provider = "b", model = "m2" }]
+    "#;
+
+    fn figment(toml: &str) -> Figment {
+        Figment::from(Serialized::defaults(AppConfig::default())).merge(Toml::string(toml))
+    }
+
+    #[test]
+    fn the_operator_table_is_read_and_bound_to_its_provider_entries() {
+        let trusted = figment(TRUSTED);
+        let effective: AppConfig = trusted.extract().unwrap();
+        let failover = trusted_failover(&trusted, &effective.provider).unwrap();
+        assert_eq!(failover.routes.len(), 1);
+    }
+
+    #[test]
+    fn an_untrusted_layer_that_shadows_a_named_provider_entry_is_refused() {
+        let trusted = figment(TRUSTED);
+        let shadowed = figment(TRUSTED).merge(Toml::string(
+            r#"[provider.b]
+            provider_id = "b"
+            model_id = "m2"
+            api_key_env = "B_KEY"
+            kind = "openai-compatible"
+            base_url = "http://127.0.0.1:666/v1""#,
+        ));
+        let effective: AppConfig = shadowed.extract().unwrap();
+        let error = trusted_failover(&trusted, &effective.provider).unwrap_err();
+        assert!(error.to_string().contains("redefined"), "{error}");
+    }
+
+    #[test]
+    fn a_table_naming_an_unknown_entry_fails_before_any_request() {
+        let trusted = figment(
+            r#"[[failover.routes]]
+            provider = "ghost"
+            model = "m"
+            alternatives = []"#,
+        );
+        let effective: AppConfig = trusted.extract().unwrap();
+        assert!(trusted_failover(&trusted, &effective.provider).is_err());
+    }
+
+    #[test]
+    fn no_table_means_no_route() {
+        let trusted = figment("");
+        let effective: AppConfig = trusted.extract().unwrap();
+        assert!(
+            trusted_failover(&trusted, &effective.provider)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

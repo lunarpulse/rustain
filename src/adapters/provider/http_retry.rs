@@ -195,7 +195,13 @@ async fn exchange(
         let response = match client.execute(reuse()?).await {
             Ok(response) => response,
             Err(error) => {
-                if let Some(delay) = policy.and_then(|p| p.transport_delay(retries + 1)) {
+                if let Some(delay) =
+                    policy
+                        .and_then(|p| p.transport_delay(retries + 1))
+                        .filter(|_| {
+                            !(possibly_billed_send(&error) && super::ambiguous_resend_forbidden())
+                        })
+                {
                     retries += 1;
                     tokio::time::sleep(retry::delay(delay)).await;
                     *ambiguous_retries += u8::from(possibly_billed_send(&error));
@@ -243,8 +249,9 @@ async fn exchange(
                 }
             }
         }
-        if let Some(delay) =
-            policy.and_then(|p| p.status_delay(retries + 1, status, &headers, &body))
+        if let Some(delay) = policy
+            .and_then(|p| p.status_delay(retries + 1, status, &headers, &body))
+            .filter(|_| !(status != 429 && super::ambiguous_resend_forbidden()))
         {
             retries += 1;
             tokio::time::sleep(retry::delay(delay)).await;

@@ -45,6 +45,8 @@ pub struct InProcessSubagentRunner {
     /// Defaults to [`SystemClock`]; a golden-trace test injects a `MockClock`
     /// so the recorded launch time is deterministic.
     clock: Arc<dyn Clock>,
+    /// Story 23.6: where routed children write their per-attempt usage receipts.
+    ledger: Option<Arc<dyn crate::domain::ports::UsageLedgerPort>>,
     #[cfg(feature = "session-visit")]
     session_history: Option<Arc<SessionHistory>>,
 }
@@ -88,6 +90,7 @@ impl InProcessSubagentRunner {
             authority,
             root_authority,
             clock: Arc::new(crate::domain::clock::SystemClock::default()),
+            ledger: None,
             #[cfg(feature = "session-visit")]
             session_history: None,
         }
@@ -95,6 +98,13 @@ impl InProcessSubagentRunner {
 
     /// Inject a wall clock for the child `started_at` timestamp (Story
     /// 17.3d-RC-B). Non-breaking; defaults to [`SystemClock`] in [`new`].
+    /// Story 23.6: the usage ledger routed children append one receipt per
+    /// admitted provider attempt to.
+    pub fn with_ledger(mut self, ledger: Arc<dyn crate::domain::ports::UsageLedgerPort>) -> Self {
+        self.ledger = Some(ledger);
+        self
+    }
+
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
@@ -348,6 +358,7 @@ impl SubagentRunner for InProcessSubagentRunner {
                 parent: parent_agent_id.clone(),
                 ordinal: 0,
             });
+        let ledger_for_spawn = self.ledger.clone();
         let _handle = tokio::spawn(async move {
             let result = std::panic::AssertUnwindSafe(run_child(
                 spec,
@@ -374,6 +385,7 @@ impl SubagentRunner for InProcessSubagentRunner {
                 authority_for_spawn,
                 yield_tx,
                 mailbox_budget_for_spawn,
+                ledger_for_spawn,
                 #[cfg(feature = "session-visit")]
                 visit,
             ))
@@ -761,6 +773,7 @@ async fn run_child(
     authority: Arc<dyn AuthorityProvider>,
     yield_tx: mpsc::Sender<String>,
     mailbox_budget: crate::infrastructure::subagent::MailboxBudget,
+    ledger: Option<Arc<dyn crate::domain::ports::UsageLedgerPort>>,
     #[cfg(feature = "session-visit")] mut visit: Option<ChildVisit>,
 ) {
     use crate::domain::models::tool_call::ApprovalSource;
@@ -1057,6 +1070,34 @@ async fn run_child(
         return;
     }
 
+    // Story 23.6: a routed child's requests are pinned to its own targets, each
+    // through that target's own provider handle.
+    let mut routing: Option<crate::infrastructure::runtime::failover::ChildRouting> = None;
+    let mut routing_refusal: Option<String> = None;
+    if let Some(route) = spec.model_route.as_ref() {
+        match crate::infrastructure::runtime::failover::plan_targets(
+            provider.as_ref(),
+            &route.targets,
+            !tools.available_tools().is_empty(),
+        ) {
+            Ok(targets) => {
+                routing = Some(crate::infrastructure::runtime::failover::ChildRouting::new(
+                    targets,
+                    route,
+                    ledger.clone(),
+                    spec.tier,
+                    spec.parent_ctx_tokens,
+                ));
+            }
+            Err(reason) => {
+                routing_refusal = Some(format!(
+                    "{}: {reason}.",
+                    crate::domain::models::failover::REFUSAL_NOTICE_PREFIX
+                ));
+            }
+        }
+    }
+
     let max_iterations = 10;
 
     for _iteration in 0..max_iterations {
@@ -1335,6 +1376,7 @@ async fn run_child(
                     .await;
                     break;
                 }
+                Op::ChangeModel(_) if routing.is_some() || routing_refusal.is_some() => {}
                 Op::ChangeModel(new_model) => {
                     child_state
                         .effective_model
@@ -1484,7 +1526,7 @@ async fn run_child(
                 })
             })
             .collect();
-        let options = CompletionOptions {
+        let mut options = CompletionOptions {
             session_id: Some(agent_id.as_str().to_owned()),
             model,
             max_tokens: 4096,
@@ -1505,11 +1547,29 @@ async fn run_child(
         pending_injected_headers.clear();
 
         // Stream completion
-        let stream_result = provider.stream_completion(messages.clone(), options).await;
+        let mut receipt: Option<crate::infrastructure::runtime::failover::AttemptReceipt> = None;
+        let stream_result: Result<_, String> = if let Some(refusal) = &routing_refusal {
+            Err(refusal.clone())
+        } else if let Some(routing) = routing.as_mut() {
+            crate::adapters::provider::NO_AMBIGUOUS_RESEND
+                .scope(
+                    true,
+                    routing.open(&messages, &mut options, &event_bus, &cancel),
+                )
+                .await
+                .map(|(stream, attempt)| {
+                    receipt = Some(attempt);
+                    stream
+                })
+        } else {
+            provider
+                .stream_completion(messages.clone(), options)
+                .await
+                .map_err(|e| format!("Provider error: {}", e))
+        };
         let mut stream = match stream_result {
             Ok(s) => s,
-            Err(e) => {
-                let msg = format!("Provider error: {}", e);
+            Err(msg) => {
                 if let Err(spool_err) = spool.append(&task_id, msg.as_bytes()).await {
                     tracing::warn!(task_id = %task_id, error = %spool_err, "Spool append failed for provider error");
                 }
@@ -1578,6 +1638,11 @@ async fn run_child(
                             child_state.paused.store(true, std::sync::atomic::Ordering::Release);
                             emit_status(NodeState::Suspended, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
                             break;
+                        }
+                        Some(Op::ChangeModel(_)) if routing.is_some() || routing_refusal.is_some() => {
+                            // A routed child's model, window and chain are resolved
+                            // together at launch; a mid-run change is rejected.
+                            continue;
                         }
                         Some(Op::ChangeModel(new_model)) => {
                             child_state.effective_model.store(Arc::new(new_model.clone()));
@@ -1688,6 +1753,20 @@ async fn run_child(
                 }
             };
 
+            if let Some(attempt) = receipt.as_mut() {
+                attempt.observe(&chunk);
+            }
+            if let Some(routing) = routing.as_mut()
+                && matches!(
+                    chunk,
+                    StreamChunk::Text { .. }
+                        | StreamChunk::Thinking { .. }
+                        | StreamChunk::ToolUse { .. }
+                        | StreamChunk::ProviderReplay { .. }
+                )
+            {
+                routing.latched = true;
+            }
             match &chunk {
                 StreamChunk::TurnComplete { stop_reason: sr } => {
                     received_turn_complete = true;
@@ -1730,6 +1809,11 @@ async fn run_child(
                     {
                         visit_stream_failed = true;
                     }
+                    let content = if routing.is_some() {
+                        crate::domain::models::failover::SAFE_STREAM_ERROR
+                    } else {
+                        content.as_str()
+                    };
                     if let Err(e) = spool
                         .append(&task_id, format!("ERROR: {}", content).as_bytes())
                         .await
@@ -1791,6 +1875,36 @@ async fn run_child(
                     #[cfg(feature = "session-visit")]
                     if let Some(visit) = visit_turn {
                         visit.record(&agent_id, &[], &accumulated_text).await;
+                    }
+                    // Story 23.6: every admitted attempt's receipt is durable before completion publishes.
+                    drop(receipt.take());
+                    if let Some(routing) = routing.as_ref()
+                        && let Err(text) = routing.join_receipts().await
+                    {
+                        let _ = spool.append(&task_id, text.as_bytes()).await;
+                        emit_status(
+                            NodeState::Failed,
+                            &status_tx,
+                            &bridge_tx,
+                            &child_state,
+                            &spool,
+                            &task_id,
+                            &subagent_type,
+                            &agent_id,
+                            started_at_ms,
+                        )
+                        .await;
+                        drain_mailbox(
+                            &mailbox_budget,
+                            &mut parked_queue,
+                            &mut command_rx,
+                            &event_bus,
+                            &agent_id,
+                            &mut pending_injected_headers,
+                            &mut mailbox_drained,
+                        )
+                        .await;
+                        return;
                     }
                     emit_yield(NodeState::Completed, &accumulated_text, &yield_tx).await;
                     emit_status(
@@ -2049,6 +2163,36 @@ async fn run_child(
                     visit.record(&agent_id, &[], &accumulated_text).await;
                 }
                 // P1 fix: text was already appended per-chunk during streaming; no redundant write
+                // Story 23.6: every admitted attempt's receipt is durable before completion publishes.
+                drop(receipt.take());
+                if let Some(routing) = routing.as_ref()
+                    && let Err(text) = routing.join_receipts().await
+                {
+                    let _ = spool.append(&task_id, text.as_bytes()).await;
+                    emit_status(
+                        NodeState::Failed,
+                        &status_tx,
+                        &bridge_tx,
+                        &child_state,
+                        &spool,
+                        &task_id,
+                        &subagent_type,
+                        &agent_id,
+                        started_at_ms,
+                    )
+                    .await;
+                    drain_mailbox(
+                        &mailbox_budget,
+                        &mut parked_queue,
+                        &mut command_rx,
+                        &event_bus,
+                        &agent_id,
+                        &mut pending_injected_headers,
+                        &mut mailbox_drained,
+                    )
+                    .await;
+                    return;
+                }
                 emit_yield(NodeState::Completed, &accumulated_text, &yield_tx).await;
                 emit_status(
                     NodeState::Completed,

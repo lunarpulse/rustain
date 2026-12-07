@@ -2569,7 +2569,8 @@ pub async fn run() -> Result<()> {
                 authority_provider.clone(),
                 root_authority.clone(),
             )
-            .with_isolation(workspace_path.clone(), isolation_provider, tools_factory);
+            .with_isolation(workspace_path.clone(), isolation_provider, tools_factory)
+            .with_ledger(usage_ledger.clone());
             #[cfg(feature = "session-visit")]
             let runner = runner.with_session_history(session_history.clone());
             let runner: Arc<dyn crate::domain::ports::SubagentRunner> = Arc::new(runner);
@@ -2701,6 +2702,10 @@ pub async fn run() -> Result<()> {
                 agent_registry,
                 model_router,
                 spool.clone(),
+            )
+            .with_failover(
+                app_config.failover.clone(),
+                app_config.budget.daily_limit_usd.is_some(),
             );
             #[cfg(feature = "session-visit")]
             let subagent_provider = subagent_provider.with_session_history(session_history);

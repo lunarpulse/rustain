@@ -101,9 +101,9 @@ fn legacy_error(status: u16, headers: &HeaderMap, body: &str) -> ProviderError {
             }
             ProviderError::RateLimited {
                 // A quota-labelled body is not a temporary throttle, whatever hint it carries.
-                retry_after_ms: retry_after
-                    .map(|s| s * 1000)
-                    .filter(|_| !crate::adapters::responses::events::usage_limit(body)),
+                retry_after_ms: (crate::adapters::provider::temporary_throttle_evidence(body)
+                    && !crate::adapters::responses::events::usage_limit(body))
+                .then(|| retry_after.unwrap_or(0).saturating_mul(1000)),
             }
         }
         code if code >= 500 => ProviderError::ServerError {
