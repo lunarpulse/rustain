@@ -76,6 +76,15 @@ mod conformance_23_1_sandbox_default;
 #[path = "../conformance_23_1_config_trust.rs"]
 mod conformance_23_1_config_trust;
 
+#[path = "../conformance_23_7_fanout_caps.rs"]
+mod conformance_23_7_fanout_caps;
+
+#[path = "../conformance_23_7_worktree_confinement.rs"]
+mod conformance_23_7_worktree_confinement;
+
+#[path = "../conformance_23_7_worktree_lifecycle.rs"]
+mod conformance_23_7_worktree_lifecycle;
+
 #[path = "../conformance_subagent_approval_routing.rs"]
 mod conformance_subagent_approval_routing;
 
