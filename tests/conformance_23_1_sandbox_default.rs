@@ -29,7 +29,7 @@ fn outside() -> tempfile::TempDir {
 /// The real host, with rustain's credential store moved into `data`.
 fn probe(data: &Path, inject_not_enforced: bool) -> SandboxProbe {
     let mut host = HostPaths::detect();
-    host.credential_files = vec![data.join("auth.json")];
+    host.credential_files = HostPaths::credential_paths(data);
     SandboxProbe {
         landlock: LandlockProbe::detect(),
         host,
@@ -195,6 +195,29 @@ async fn k4_the_credential_store_is_unreadable() {
     assert!(!ok && !msg.contains("secret-token"), "{msg}");
     let (ok, msg) = bash(&tools, &format!("cat {}", q(&out.join("data/sibling.txt")))).await;
     assert!(ok && msg.contains("visible"), "{msg}");
+}
+
+/// Story 23.3 H1 (feature `tool-output-offload`): the session-store namespace is denied to every
+/// command, with a permitted workspace read as the control. Skips loudly without Landlock.
+#[cfg(feature = "tool-output-offload")]
+#[tokio::test]
+async fn k7_the_session_store_namespace_is_unreadable_and_a_workspace_file_is_not() {
+    if !require_landlock(
+        "k7_the_session_store_namespace_is_unreadable_and_a_workspace_file_is_not",
+        MIN_ABI,
+    ) {
+        return;
+    }
+    let (_ws, _out, ws, out) = dirs();
+    let store = out.join("data/session-stores/v1/k7/sessions/s1/tool-output");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(store.join("tout1-x.body"), "offloaded-secret").unwrap();
+    std::fs::write(ws.join("notes.txt"), "workspace-visible").unwrap();
+    let tools = yolo_tools(&AppConfig::default(), &ws, &out, false);
+    let (ok, msg) = bash(&tools, &format!("cat {}", q(&store.join("tout1-x.body")))).await;
+    assert!(!ok && !msg.contains("offloaded-secret"), "{msg}");
+    let (ok, msg) = bash(&tools, &format!("cat {}", q(&ws.join("notes.txt")))).await;
+    assert!(ok && msg.contains("workspace-visible"), "{msg}");
 }
 
 /// K5 (AC4, AC7): a restriction the child sees as not enforced fails the tool

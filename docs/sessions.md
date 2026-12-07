@@ -124,6 +124,9 @@ prove nobody can still write them:
 
 ## Oversized tool output
 
+This is a candidate feature, off in the default build (cargo feature `tool-output-offload`) until
+its publication ordering with hook settlement lands.
+
 A text tool result larger than 64 KiB is not kept in the conversation. The model gets a
 marked excerpt (at most the first 1 KiB, cut on a character boundary, with the original
 byte length) and an opaque reference such as `tout1-…`; the full output is kept in the
@@ -136,8 +139,8 @@ whether the original was an error and whether it is tainted).
   with images is judged by its text; the images stay attached to the excerpt.
 - A result whose text looks like it contains a credential is withheld whole (the call fails);
   it is never excerpted or stored.
-- Offload is on only where the sandbox enforces the session-store boundary (Linux with the
-  sandbox active). Elsewhere, and in `ask --dry-run`, oversized results stay in the
+- Offload is on only where the sandbox enforces the session-store boundary and denies tool
+  commands any read of it (Linux with the sandbox active). Elsewhere, and in `ask --dry-run`, oversized results stay in the
   conversation as before and `ReadToolOutput` is not offered.
 - Only the session that produced a reference can read it, and only while the call is part of
   its accepted history. Another session, a fork, a

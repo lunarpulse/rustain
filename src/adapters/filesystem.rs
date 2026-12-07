@@ -170,6 +170,8 @@ pub struct FileSystemStorage {
     /// show yet (the turn is still running). Dropped once history shows them, when the session
     /// is deleted or cut past them, or when a save of the session is refused.
     tool_output_pending: Arc<parking_lot::Mutex<std::collections::HashSet<(String, String)>>>,
+    /// Sessions whose initial persistence was refused: output must be withheld, not inlined.
+    persist_refused: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
 }
 
 impl fmt::Debug for FileSystemStorage {
@@ -204,6 +206,7 @@ impl FileSystemStorage {
             snapshot_retention_count: Some(100),
             tool_output_threshold: None,
             tool_output_pending: Arc::default(),
+            persist_refused: Arc::default(),
         }
     }
 
@@ -222,6 +225,7 @@ impl FileSystemStorage {
             snapshot_retention_count: Some(100),
             tool_output_threshold: None,
             tool_output_pending: Arc::default(),
+            persist_refused: Arc::default(),
         }
     }
 
@@ -673,10 +677,13 @@ impl FileSystemStorage {
         clean_exit: bool,
     ) -> Result<(), StorageError> {
         let saved = self.save_captured(conv, clean_exit, Intent::Save).await;
-        if matches!(saved, Err(StorageError::Stale(_))) {
-            // A refused save means the history this turn built on is not the accepted one:
-            // references it issued are not part of any accepted view.
-            self.forget_pending_tool_outputs(&conv.id);
+        match &saved {
+            // A save that did not take (stale or failed) leaves the references this turn
+            // issued outside any accepted view.
+            Err(_) => self.forget_pending_tool_outputs(&conv.id),
+            Ok(()) => {
+                self.persist_refused.lock().remove(&conv.id);
+            }
         }
         saved
     }
@@ -2279,6 +2286,20 @@ impl StoragePort for FileSystemStorage {
     > {
         self.read_offloaded_page(conversation_id, reference, offset, max_bytes)
             .await
+    }
+
+    async fn withdraw_tool_output(&self, conversation_id: &str, reference: &str) {
+        self.withdraw_offloaded(conversation_id, reference).await;
+    }
+
+    fn retire_provisional_tool_outputs(&self, conversation_id: &str) {
+        self.forget_pending_tool_outputs(conversation_id);
+    }
+
+    fn note_persistence_refused(&self, conversation_id: &str) {
+        self.persist_refused
+            .lock()
+            .insert(conversation_id.to_owned());
     }
 
     async fn tool_output_taint(&self, conversation_id: &str, reference: &str) -> Option<bool> {

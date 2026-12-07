@@ -804,6 +804,13 @@ impl PersistedConversation {
         if conv.turns.is_empty() && !conv.messages.is_empty() {
             for msg in &mut conv.messages {
                 if msg.role == MessageRole::Assistant {
+                    // The rename below must not lose the wire id: an issued tool-output
+                    // reference is bound to it.
+                    for call in &mut msg.tool_calls {
+                        if call.provider_id.is_none() {
+                            call.provider_id = Some(call.id.clone());
+                        }
+                    }
                     let turn = migrate_row(msg);
                     conv.turns.push(turn);
                 }

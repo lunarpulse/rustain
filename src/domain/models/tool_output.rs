@@ -28,7 +28,6 @@ pub const READ_PAGE_ENCODED_CAP: usize = 16 * 1024;
 /// The dedicated model tool that reads an issued reference.
 pub const READ_TOOL_NAME: &str = "ReadToolOutput";
 
-const PROGRESS_LINE_MAX_BYTES: usize = 512;
 const HANDLE_PREFIX: &str = "tout1-";
 const HANDLE_HEX_LEN: usize = 32;
 const RECEIPT_VERSION: u32 = 1;
@@ -38,26 +37,6 @@ pub fn result_taints_context(tool_name: &str, is_error: bool) -> bool {
     !is_error
         && (tool_name.starts_with("a2a__")
             || (cfg!(feature = "web-fetch") && tool_name == "WebFetch"))
-}
-
-/// One progress-tail line as an observer may see it: bounded, and withheld when it looks like a
-/// credential. The final result is judged separately; this is the earlier publication point.
-pub fn progress_line(line: &str) -> String {
-    if crate::domain::services::secret_scan::scan_for_secrets(line).is_some() {
-        return "[line withheld: possible credential]".to_owned();
-    }
-    let mut end = line.len().min(PROGRESS_LINE_MAX_BYTES);
-    while !line.is_char_boundary(end) {
-        end -= 1;
-    }
-    if end == line.len() {
-        line.to_owned()
-    } else {
-        format!(
-            "{}… [line cut at {PROGRESS_LINE_MAX_BYTES} bytes]",
-            &line[..end]
-        )
-    }
 }
 
 /// Results that never enter the store: the reader's own pages (a page must not recursively
@@ -181,7 +160,8 @@ impl OffloadReceipt {
             tool_name: request.tool_name.to_owned(),
             body_kind: BodyKind::Text,
             is_error: request.is_error,
-            tainted: result_taints_context(request.tool_name, request.is_error),
+            tainted: request.origin_tainted
+                || result_taints_context(request.tool_name, request.is_error),
             byte_len: request.body.len() as u64,
             sha256,
         }
@@ -198,6 +178,9 @@ pub struct OffloadRequest<'a> {
     pub tool_use_id: &'a str,
     pub tool_name: &'a str,
     pub is_error: bool,
+    /// The scheduler's effective provenance for the call was self-originated (peer or tainted
+    /// context); recorded in the receipt whatever the tool or its status.
+    pub origin_tainted: bool,
     pub body: &'a str,
 }
 
@@ -421,15 +404,6 @@ mod tests {
             page_len("😀".as_bytes(), 3).is_err(),
             "no whole character fits"
         );
-    }
-
-    #[test]
-    fn a_progress_line_is_bounded_and_credential_screened() {
-        assert_eq!(progress_line("ordinary"), "ordinary");
-        let long = "é".repeat(600);
-        let shown = progress_line(&long);
-        assert!(shown.len() < 700 && shown.contains("line cut"));
-        assert!(progress_line("key AKIAABCDEFGHIJKLMNOP").contains("withheld"));
     }
 
     #[test]

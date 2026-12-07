@@ -373,6 +373,19 @@ fn checkpoint_refused(error: &crate::domain::errors::StorageError) -> bool {
     )
 }
 
+/// Retires the turn's not-yet-adopted tool-output references when the turn ends.
+struct RetireProvisional {
+    storage: Arc<dyn StoragePort>,
+    conversation_id: String,
+}
+
+impl Drop for RetireProvisional {
+    fn drop(&mut self) {
+        self.storage
+            .retire_provisional_tool_outputs(&self.conversation_id);
+    }
+}
+
 /// Execute a turn with no local trace recording. Delegates to
 /// [`run_turn_recorded`], so every existing caller keeps this signature.
 pub async fn run_turn(
@@ -483,6 +496,12 @@ pub async fn run_turn_recorded(
     // from storage. Without this, the first tool call in a new conversation
     // fails checkpoint creation — snapshots get the sentinel CheckpointId(0)
     // and are never revertible.
+    // Provisional tool-output references live only as long as this turn, whichever way it
+    // ends (completion, failure, cancellation, abort).
+    let _retire = RetireProvisional {
+        storage: Arc::clone(&storage),
+        conversation_id: conversation_id.clone(),
+    };
     let pre_turn_save = storage.save_conversation(&conversation_snapshot);
     let saved = if let Some(execution) = &mut ask_execution {
         if execution.stopped_before_work() {
@@ -503,6 +522,9 @@ pub async fn run_turn_recorded(
             "Pre-turn conversation save failed — checkpoint creation may fail: {}",
             e
         );
+        // An intended durable session that could not be persisted: its tool output is
+        // withheld, never inlined as if the invocation were nonpersisting.
+        storage.note_persistence_refused(&conversation_id);
     }
     let mut iteration = 0;
     // Once remote content enters this turn's context, every later destructive

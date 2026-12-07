@@ -154,6 +154,8 @@ pub trait ToolSetPort: Send + Sync {
         &self,
         _request: &crate::domain::models::ToolCallRequest,
         _invocation: &crate::domain::models::ToolInvocation<'_>,
+        _provenance: crate::domain::models::ProvenanceTag,
+        _cancel: &CancellationToken,
         result: Result<ToolResult, ToolError>,
     ) -> Result<ToolResult, ToolError> {
         result

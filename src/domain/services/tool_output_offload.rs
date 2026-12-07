@@ -11,8 +11,9 @@ use crate::domain::models::tool_output::{
     OffloadHandle, OffloadReadError, OffloadRequest, ReadRequest, excerpt, offload_exempt,
     render_page,
 };
-use crate::domain::models::{ToolCallRequest, ToolResult};
+use crate::domain::models::{ProvenanceTag, ToolCallRequest, ToolResult};
 use crate::domain::ports::StoragePort;
+use tokio_util::sync::CancellationToken;
 
 /// Project one executed call's outcome for publication.
 ///
@@ -26,6 +27,8 @@ pub async fn publish(
     storage: &dyn StoragePort,
     conversation_id: &str,
     request: &ToolCallRequest,
+    provenance: ProvenanceTag,
+    cancel: &CancellationToken,
     result: Result<ToolResult, ToolError>,
 ) -> Result<ToolResult, ToolError> {
     let Some(threshold) = storage.tool_output_threshold() else {
@@ -39,8 +42,12 @@ pub async fn publish(
             match keep(
                 storage,
                 conversation_id,
-                request,
-                threshold,
+                &Kept {
+                    request,
+                    provenance,
+                    cancel,
+                    threshold,
+                },
                 &out.content,
                 out.is_error,
             )
@@ -55,7 +62,20 @@ pub async fn publish(
             if text.len() <= threshold {
                 return Err(error);
             }
-            match keep(storage, conversation_id, request, threshold, &text, true).await? {
+            match keep(
+                storage,
+                conversation_id,
+                &Kept {
+                    request,
+                    provenance,
+                    cancel,
+                    threshold,
+                },
+                &text,
+                true,
+            )
+            .await?
+            {
                 Some(content) => Err(ToolError::Other(content)),
                 None => Err(error),
             }
@@ -64,15 +84,28 @@ pub async fn publish(
     }
 }
 
-/// Commit `body`, then return its excerpt (`None`: the session cannot hold a reference).
+/// What one commit needs besides the body.
+struct Kept<'a> {
+    request: &'a ToolCallRequest,
+    provenance: ProvenanceTag,
+    cancel: &'a CancellationToken,
+    threshold: usize,
+}
+
+/// Commit `body`, then return its excerpt (`None`: the invocation is nonpersisting).
 async fn keep(
     storage: &dyn StoragePort,
     conversation_id: &str,
-    request: &ToolCallRequest,
-    threshold: usize,
+    kept: &Kept<'_>,
     body: &str,
     is_error: bool,
 ) -> Result<Option<String>, ToolError> {
+    let Kept {
+        request,
+        provenance,
+        cancel,
+        threshold,
+    } = kept;
     if let Some(kind) = crate::domain::services::secret_scan::scan_for_secrets(body) {
         return Err(ToolError::Other(format!(
             "The {}-byte output of this tool was withheld because it appears to contain a \
@@ -87,12 +120,22 @@ async fn keep(
                 tool_use_id: &request.id,
                 tool_name: &request.tool_name,
                 is_error,
+                origin_tainted: *provenance == ProvenanceTag::SelfOriginated,
                 body,
             },
         )
         .await;
     match stored {
-        Ok(Some(handle)) => Ok(Some(excerpt(body, &handle, threshold))),
+        Ok(Some(handle)) => {
+            if cancel.is_cancelled() {
+                // Cancelled while committing: the reference is retired, never published.
+                storage
+                    .withdraw_tool_output(conversation_id, handle.as_str())
+                    .await;
+                return Err(ToolError::Cancelled);
+            }
+            Ok(Some(excerpt(body, &handle, *threshold)))
+        }
         Ok(None) => Ok(None),
         Err(error) => {
             tracing::error!(

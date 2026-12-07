@@ -631,10 +631,25 @@ impl ToolScheduler {
             .publish_results
             .load(std::sync::atomic::Ordering::Relaxed)
         {
-            self.tools.publish_result(&req, &invocation, exec).await
+            self.tools
+                .publish_result(&req, &invocation, provenance, &cancel, exec)
+                .await
         } else {
             exec
         };
+        // Cancellation during the commit retires the provisional issuance (the service has
+        // already withdrawn it) and ends the call as cancelled, with no reference.
+        if cancel.is_cancelled() && matches!(exec, Err(crate::domain::errors::ToolError::Cancelled))
+        {
+            return self.terminal(
+                &conversation_id,
+                ToolCall::Cancelled {
+                    id,
+                    request: req,
+                    reason: "cancelled-during-publication".into(),
+                },
+            );
+        }
 
         // Phase 5: Terminal
         match exec {

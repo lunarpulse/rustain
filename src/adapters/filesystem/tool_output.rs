@@ -93,6 +93,8 @@ fn open_child_dir(parent: &File, name: &str, create: bool) -> std::io::Result<Op
         Ok(dir) => Ok(Some(dir)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
             mkdir_at(parent, name)?;
+            // The new entry is durable only once its parent is.
+            parent.sync_all()?;
             open_at(parent, name, libc::O_RDONLY | libc::O_DIRECTORY, 0).map(Some)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -396,6 +398,11 @@ impl FileSystemStorage {
             Some(held) => held,
             None => {
                 if !self.has_session_footprint(id).await? {
+                    if self.persist_refused.lock().contains(id) {
+                        return Err(StorageError::Indeterminate(
+                            "the session could not be persisted, so its output is withheld".into(),
+                        ));
+                    }
                     return Ok(None);
                 }
                 session_authority::acquire(&self.sessions_dir, id).await?
@@ -606,6 +613,15 @@ impl FileSystemStorage {
             .map(|receipt| receipt.tainted)
     }
 
+    /// Retire one reference (cancelled while committing): receipt first, then the body.
+    pub(super) async fn withdraw_offloaded(&self, id: &str, reference: &str) {
+        let Some(handle) = OffloadHandle::parse(reference) else {
+            return;
+        };
+        self.reclaim_tool_outputs(id, std::slice::from_ref(&handle))
+            .await;
+    }
+
     /// Drop the not-yet-adopted references of `id` (its history was refused or cut).
     pub(super) fn forget_pending_tool_outputs(&self, id: &str) {
         self.tool_output_pending
@@ -670,6 +686,12 @@ mod tests {
     /// Create the session (a user row) or append one assistant row per result to it; every
     /// row is the call `call-0`, the call `request` names.
     async fn session(store: &FileSystemStorage, id: &str, results: &[&str]) {
+        session_rows(store, id, results, true).await;
+    }
+
+    /// `wire_id`: record the provider id on each row, as `ask` does; without it the row is the
+    /// legacy persisted shape whose call id a load renames.
+    async fn session_rows(store: &FileSystemStorage, id: &str, results: &[&str], wire_id: bool) {
         let mut conv = match store.load_conversation(id).await.unwrap() {
             Some(existing) => existing,
             None => {
@@ -707,7 +729,7 @@ mod tests {
                     completed_at_ms: None,
                     status: None,
                     // As `ask` records it: a load renames `id` but keeps the wire id here.
-                    provider_id: Some("call-0".into()),
+                    provider_id: wire_id.then(|| "call-0".to_owned()),
                 }],
                 ..Default::default()
             });
@@ -730,6 +752,7 @@ mod tests {
             tool_use_id: "call-0",
             tool_name: tool,
             is_error,
+            origin_tainted: false,
             body,
         }
     }
@@ -1142,6 +1165,7 @@ mod tests {
                     tool_use_id: &long_call,
                     tool_name: "Read",
                     is_error: false,
+                    origin_tainted: false,
                     body: &original,
                 },
             )
@@ -1267,6 +1291,113 @@ mod tests {
                 .read_offloaded_tool_output("s1", handle.as_str(), 0, 10)
                 .await,
             Err(OffloadReadError::Denied)
+        );
+    }
+
+    #[tokio::test]
+    async fn provisional_references_end_with_their_turn_even_in_the_same_store() {
+        let dir = TempDir::new().unwrap();
+        let store = store(&dir);
+        session(&store, "s1", &[]).await;
+        let handle = issue(&store, "s1", &body(2000), "Read").await;
+        assert!(
+            store
+                .read_offloaded_tool_output("s1", handle.as_str(), 0, 10)
+                .await
+                .is_ok()
+        );
+        // The turn ended (completed, failed or cancelled) and history never adopted the call.
+        store.retire_provisional_tool_outputs("s1");
+        assert_eq!(
+            store
+                .read_offloaded_tool_output("s1", handle.as_str(), 0, 10)
+                .await,
+            Err(OffloadReadError::Denied)
+        );
+        // Adopted history keeps authorizing it.
+        adopt(&store, "s1", &[&handle]).await;
+        assert!(
+            store
+                .read_offloaded_tool_output("s1", handle.as_str(), 0, 10)
+                .await
+                .is_ok()
+        );
+        // A failed save of the session retires what was still provisional.
+        let second = issue(&store, "s1", &body(2000), "Read").await;
+        store.forget_pending_tool_outputs("s1");
+        assert_eq!(
+            store
+                .read_offloaded_tool_output("s1", second.as_str(), 0, 10)
+                .await,
+            Err(OffloadReadError::Denied)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_reference_and_an_unpersistable_session_publish_nothing() {
+        let dir = TempDir::new().unwrap();
+        let store = store(&dir);
+        session(&store, "s1", &[]).await;
+        let handle = issue(&store, "s1", &body(2000), "Read").await;
+        store.withdraw_tool_output("s1", handle.as_str()).await;
+        assert_eq!(
+            store
+                .read_offloaded_tool_output("s1", handle.as_str(), 0, 10)
+                .await,
+            Err(OffloadReadError::Denied)
+        );
+        assert!(
+            names(&objects(&dir, "s1")).is_empty(),
+            "no body or receipt remains"
+        );
+
+        store.note_persistence_refused("lost");
+        let refused = store
+            .offload_tool_output("lost", request(&body(2000), "Read", false))
+            .await;
+        assert!(
+            refused.is_err(),
+            "an intended durable session without a record withholds"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_producers_origin_taint_is_recorded_whatever_the_tool() {
+        let dir = TempDir::new().unwrap();
+        let store = store(&dir);
+        session(&store, "s1", &[]).await;
+        let text = body(2000);
+        let handle = store
+            .offload_tool_output(
+                "s1",
+                OffloadRequest {
+                    origin_tainted: true,
+                    ..request(&text, "Read", false)
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store.tool_output_taint("s1", handle.as_str()).await,
+            Some(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_legacy_turns_empty_row_keeps_its_wire_id_and_its_reference() {
+        let dir = TempDir::new().unwrap();
+        let writer = store(&dir);
+        session(&writer, "s1", &[]).await;
+        let handle = issue(&writer, "s1", &body(2000), "Read").await;
+        // The persisted shape of a row with no provider id and no turns.
+        session_rows(&writer, "s1", &[&format!("[{}]", handle.as_str())], false).await;
+        let restarted = store(&dir);
+        assert!(
+            restarted
+                .read_offloaded_tool_output("s1", handle.as_str(), 0, 10)
+                .await
+                .is_ok()
         );
     }
 }

@@ -1006,10 +1006,12 @@ impl ToolSetPort for CompositeToolsetAdapter {
         &self,
         request: &crate::domain::models::ToolCallRequest,
         invocation: &crate::domain::models::ToolInvocation<'_>,
+        provenance: crate::domain::models::ProvenanceTag,
+        cancel: &CancellationToken,
         result: Result<ToolResult, ToolError>,
     ) -> Result<ToolResult, ToolError> {
         self.builtin
-            .publish_result(request, invocation, result)
+            .publish_result(request, invocation, provenance, cancel, result)
             .await
     }
     async fn execute_invocation(

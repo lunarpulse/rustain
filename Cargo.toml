@@ -426,6 +426,10 @@ procfs = "0.17"
 default = ["anthropic", "openai", "ollama", "clipboard", "mcp", "meta-search", "models-dev", "sandbox", "web-fetch", "otlp-http"]
 # Candidate read-only Visit UI; durable private event recognition is unconditional.
 session-visit = []
+# Story 23.3 (D-73): tool-output offload in production composition. Default-off until the
+# hook-dependent publication ordering lands; tests exercise the slice through an explicit
+# store binding. Enables the store only behind an enforcing sandbox that denies reads of it.
+tool-output-offload = []
 # Story 23.8: `rustain export --otlp-endpoint` (OTLP/HTTP JSON). Reuses the shared
 # reqwest/rustls stack; without it `--file` export still works.
 otlp-http = ["dep:reqwest"]

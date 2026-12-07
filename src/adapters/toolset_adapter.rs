@@ -154,8 +154,8 @@ struct StreamLinesContext {
     threshold_ms: u64,
     spawn_instant: std::time::Instant,
     emit_enabled: bool,
-    /// Tail lines are bounded and credential-screened before any observer sees them
-    /// (Epic 23 R5: the progress tail is a publication point before `publish_result`).
+    /// Progress is count-only: no line text reaches an observer before the whole result is
+    /// cleared at publication (Epic 23 R5: the tail is a publication point before it).
     bounded_tail: bool,
 }
 
@@ -186,13 +186,8 @@ async fn stream_lines(
                     let k = ctx.counter.fetch_add(1, Ordering::Relaxed) + 1;
                     // Ring buffer
                     {
-                        let shown = if ctx.bounded_tail {
-                            crate::domain::models::tool_output::progress_line(&line_owned)
-                        } else {
-                            line_owned
-                        };
                         let mut ring_guard = ctx.ring.lock().await;
-                        ring_guard.push_back(shown);
+                        ring_guard.push_back(line_owned);
                         while ring_guard.len() > ctx.tail_cap {
                             ring_guard.pop_front();
                         }
@@ -232,7 +227,9 @@ async fn stream_lines(
                                     }
                                 }
                             };
-                            if should_emit_tail {
+                            // Count-only while offload is on: a line's text is not shown until
+                            // the whole result has been cleared at publication.
+                            if should_emit_tail && !ctx.bounded_tail {
                                 if let Some(ref tx) = ctx.progress_tx {
                                     let ring_guard = ctx.ring.lock().await;
                                     let tail_text: String =
@@ -2085,12 +2082,16 @@ impl ToolSetPort for ToolSetAdapter {
         &self,
         request: &crate::domain::models::ToolCallRequest,
         invocation: &crate::domain::models::ToolInvocation<'_>,
+        provenance: crate::domain::models::ProvenanceTag,
+        cancel: &CancellationToken,
         result: Result<ToolResult, ToolError>,
     ) -> Result<ToolResult, ToolError> {
         crate::domain::services::tool_output_offload::publish(
             self.storage.as_ref(),
             invocation.conversation_id,
             request,
+            provenance,
+            cancel,
             result,
         )
         .await

@@ -25,8 +25,8 @@ use rustain::domain::models::tool_output::{
     OffloadReadError, OffloadRequest, READ_TOOL_NAME, excerpt, handles_in, read_tool_definition,
 };
 use rustain::domain::models::{
-    CompletionOptions, Message, StopReason, StreamChunk, ToolCallRequest, ToolDefinition,
-    ToolInvocation, ToolResult, ToolResultMessage,
+    CompletionOptions, Message, ProvenanceTag, StopReason, StreamChunk, ToolCallRequest,
+    ToolDefinition, ToolInvocation, ToolResult, ToolResultMessage,
 };
 use rustain::domain::ports::{StoragePort, StreamingProvider, ToolSetPort};
 use rustain::domain::services::approval_runtime::ApprovalRuntime;
@@ -141,12 +141,16 @@ impl ToolSetPort for FixtureTools {
         &self,
         request: &ToolCallRequest,
         invocation: &ToolInvocation<'_>,
+        provenance: ProvenanceTag,
+        cancel: &CancellationToken,
         result: Result<ToolResult, ToolError>,
     ) -> Result<ToolResult, ToolError> {
         tool_output_offload::publish(
             self.storage.as_ref(),
             invocation.conversation_id,
             request,
+            provenance,
+            cancel,
             result,
         )
         .await
@@ -903,6 +907,7 @@ async fn rows_that_carry_a_tainted_or_unknown_reference_taint_the_turn() {
                         tool_use_id: "t",
                         tool_name: tool,
                         is_error: false,
+                        origin_tainted: false,
                         body: &plus_one(),
                     },
                 )
@@ -940,4 +945,76 @@ async fn rows_that_carry_a_tainted_or_unknown_reference_taint_the_turn() {
         "unknown classification is not ordinary"
     );
     assert!(!tool_output_offload::history_taints_context(store.as_ref(), "off-10", &[]).await);
+}
+
+// ── Origin taint and cancellation at publication ────────────────────────────
+
+#[tokio::test]
+async fn a_remote_origin_result_is_tainted_whatever_the_tool_and_cancellation_publishes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let store = offload_store(&dir, LIMIT);
+    seeded(&store, "off-11").await;
+    let request = ToolCallRequest {
+        id: "t-origin".into(),
+        tool_name: "Read".into(),
+        input: serde_json::json!({}),
+    };
+    let ordinary = |text: String| {
+        Ok(ToolResult {
+            tool_use_id: "t-origin".into(),
+            content: text,
+            is_error: false,
+            images: Vec::new(),
+        })
+    };
+    let out = tool_output_offload::publish(
+        store.as_ref(),
+        "off-11",
+        &request,
+        ProvenanceTag::SelfOriginated,
+        &CancellationToken::new(),
+        ordinary(plus_one()),
+    )
+    .await
+    .unwrap();
+    let handle = handles_in(&out.content).remove(0);
+    assert_eq!(
+        store.tool_output_taint("off-11", handle.as_str()).await,
+        Some(true),
+        "the receipt restores the producer's taint on replay"
+    );
+    let local = tool_output_offload::publish(
+        store.as_ref(),
+        "off-11",
+        &request,
+        ProvenanceTag::UserOriginated,
+        &CancellationToken::new(),
+        ordinary(plus_one()),
+    )
+    .await
+    .unwrap();
+    let local = handles_in(&local.content).remove(0);
+    assert_eq!(
+        store.tool_output_taint("off-11", local.as_str()).await,
+        Some(false)
+    );
+
+    let before = receipts(&dir);
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let result = tool_output_offload::publish(
+        store.as_ref(),
+        "off-11",
+        &request,
+        ProvenanceTag::UserOriginated,
+        &cancelled,
+        ordinary(plus_one()),
+    )
+    .await;
+    assert!(matches!(result, Err(ToolError::Cancelled)));
+    assert_eq!(
+        receipts(&dir),
+        before,
+        "the retired issuance left no reference"
+    );
 }

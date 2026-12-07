@@ -483,6 +483,17 @@ pub trait StoragePort: Send + Sync {
         Ok(None)
     }
 
+    /// Retire a reference issued by a call that was cancelled while committing. Default: no-op.
+    async fn withdraw_tool_output(&self, _conversation_id: &str, _reference: &str) {}
+
+    /// The live turn of `conversation_id` ended (completed, failed or cancelled): references it
+    /// issued that accepted history does not show stop authorizing reads. Default: no-op.
+    fn retire_provisional_tool_outputs(&self, _conversation_id: &str) {}
+
+    /// The initial persistence of an intended durable session was refused: output of this
+    /// session must be withheld, not inlined, until a save succeeds. Default: no-op.
+    fn note_persistence_refused(&self, _conversation_id: &str) {}
+
     /// One bounded page of an issued reference, authorized against the *calling* session's
     /// current view on every call. Default: nothing is readable.
     async fn read_offloaded_tool_output(

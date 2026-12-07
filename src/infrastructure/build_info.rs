@@ -65,6 +65,7 @@ const FEATURES: &[Feature] = features![
     "telegram",
     "test-fake-mcp" test_only = true,
     "test-instrumentation" test_only = true,
+    "tool-output-offload",
     "vector-search",
     "wasm-sandbox",
     "web-fetch",

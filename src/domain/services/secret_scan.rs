@@ -47,6 +47,42 @@ static SECRET_PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| 
             "GitHub fine-grained token",
             Regex::new(r"github_pat_[A-Za-z0-9_]{20,}").expect("valid github_pat_ regex"),
         ),
+        // Slack bot / user / app-level / refresh / config tokens (`xoxb-…`, `xapp-…`, …).
+        (
+            "Slack token",
+            Regex::new(r"xox[abeoprs]-[A-Za-z0-9-]{10,}|xapp-[0-9]-[A-Za-z0-9-]{10,}")
+                .expect("valid Slack regex"),
+        ),
+        // Telegram bot token: numeric bot id, colon, 35-character secret.
+        (
+            "Telegram bot token",
+            Regex::new(r"\b[0-9]{8,10}:[A-Za-z0-9_-]{35}\b").expect("valid Telegram regex"),
+        ),
+        // Anthropic and OpenRouter keys carry hyphens the `sk-` rule above stops at.
+        (
+            "Anthropic or OpenRouter API key",
+            Regex::new(r"sk-(?:ant|or)-[A-Za-z0-9_-]{20,}").expect("valid sk-ant regex"),
+        ),
+        // Google API key and xAI key.
+        (
+            "Google API key",
+            Regex::new(r"AIza[0-9A-Za-z_-]{35}").expect("valid AIza regex"),
+        ),
+        (
+            "xAI API key",
+            Regex::new(r"xai-[A-Za-z0-9]{20,}").expect("valid xai regex"),
+        ),
+        // Other GitHub token kinds (OAuth, user-to-server, server-to-server, refresh).
+        (
+            "GitHub token",
+            Regex::new(r"gh[ousr]_[A-Za-z0-9]{36}").expect("valid gh token regex"),
+        ),
+        // A bearer credential in an authorization header.
+        (
+            "Bearer credential",
+            Regex::new(r"(?i)authorization:\s*bearer\s+[A-Za-z0-9._~+/=-]{20,}")
+                .expect("valid bearer regex"),
+        ),
         // PEM private-key block header (RSA/EC/OPENSSH/generic).
         (
             "PEM private key block",
@@ -68,6 +104,23 @@ pub fn scan_for_secrets(text: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_every_supported_credential_family() {
+        for sample in [
+            "xoxb-1234567890-abcdefghijkl",
+            "xapp-1-A0123456789-abcdefghij",
+            "123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA",
+            "AIzaAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "xai-AAAAAAAAAAAAAAAAAAAAAAAA",
+            "gho_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "Authorization: Bearer abcdefghijklmnopqrstuvwx",
+        ] {
+            assert!(scan_for_secrets(sample).is_some(), "{sample}");
+        }
+        assert!(scan_for_secrets("a plain sentence about tokens: xox").is_none());
+    }
 
     #[test]
     fn matches_aws_access_key() {

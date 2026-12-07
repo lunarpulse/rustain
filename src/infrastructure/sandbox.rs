@@ -29,6 +29,16 @@ pub struct HostPaths {
 }
 
 impl HostPaths {
+    /// The paths no tool command may read under `data_dir`: the credential store and its
+    /// temporary, and (with `tool-output-offload`) the session-store namespace that holds
+    /// offloaded tool output.
+    pub fn credential_paths(data_dir: &Path) -> Vec<PathBuf> {
+        let mut paths = vec![data_dir.join("auth.json"), data_dir.join("auth.json.tmp")];
+        #[cfg(feature = "tool-output-offload")]
+        paths.push(data_dir.join("session-stores"));
+        paths
+    }
+
     /// The running host's paths.
     pub fn detect() -> Self {
         let home = dirs::home_dir();
@@ -69,7 +79,7 @@ impl HostPaths {
         // The store and the temporary file it is written through before the
         // rename (review L2).
         let credential_files = crate::infrastructure::paths::data_dir_path()
-            .map(|dir| vec![dir.join("auth.json"), dir.join("auth.json.tmp")])
+            .map(|dir| Self::credential_paths(&dir))
             .unwrap_or_default();
         Self {
             home,
@@ -190,27 +200,68 @@ impl ResolvedSandbox {
             let checked = binding.checked_for_store(address)?;
             let storage = storage.with_file_worker(checked)?;
             binding.bind_skill_reads(security);
-            // D-44 (Epic 23 R5): oversized tool output is enabled only behind this verified,
-            // enforcing binding (the worker was checked against this very store), and only for
-            // exactly the validated address's sessions directory.
-            anyhow::ensure!(
-                storage.sessions_dir() == address.sessions(),
-                "tool-output offload requires the validated session store directory"
-            );
-            return storage.with_tool_output_offload_unverified(
-                crate::domain::models::tool_output::OFFLOAD_THRESHOLD_DEFAULT_BYTES,
-            );
+            #[cfg(feature = "tool-output-offload")]
+            return self.enable_tool_output_offload(storage, address);
+            #[cfg(not(feature = "tool-output-offload"))]
+            return Ok(storage);
         }
         #[cfg(not(all(target_os = "linux", feature = "sandbox")))]
         let _ = (security, address);
         // No enforcing storage binding: a tool process could read or rewrite the store, so
         // neither writing nor reading offloaded output is enabled. Results stay inline.
+        #[cfg(feature = "tool-output-offload")]
         tracing::warn!(
             target: "rustain::sandbox",
             "tool-output offload is unavailable: no enforcing storage binding on this host; \
              oversized tool results stay in the conversation"
         );
         Ok(storage)
+    }
+
+    /// Whether every child policy denies reading the session-store namespace: the sandbox is
+    /// enforcing, the namespace is not among the paths a command can still read, and the
+    /// rustain credential store is itself protected (the namespace rides in that same set).
+    #[cfg(feature = "tool-output-offload")]
+    pub(crate) fn denies_session_store_reads(&self, namespace: &Path) -> bool {
+        match &self.session.status {
+            SandboxStatus::Enforced {
+                unprotected,
+                credentials_unprotected,
+                ..
+            } => {
+                !*credentials_unprotected
+                    && !unprotected
+                        .iter()
+                        .any(|p| p.starts_with(namespace) || namespace.starts_with(p))
+            }
+            _ => false,
+        }
+    }
+
+    /// Enable the store only behind a verified enforcing binding that also denies tool
+    /// commands read access to the session-store namespace; otherwise refuse visibly.
+    #[cfg(feature = "tool-output-offload")]
+    fn enable_tool_output_offload(
+        &self,
+        storage: crate::adapters::filesystem::FileSystemStorage,
+        address: &crate::infrastructure::session_store::SessionStoreAddress,
+    ) -> anyhow::Result<crate::adapters::filesystem::FileSystemStorage> {
+        anyhow::ensure!(
+            storage.sessions_dir() == address.sessions(),
+            "tool-output offload requires the validated session store directory"
+        );
+        let namespace = address.data_root().join("session-stores");
+        if !self.denies_session_store_reads(&namespace) {
+            tracing::warn!(
+                target: "rustain::sandbox",
+                "tool-output offload is unavailable: tool commands could read the session store; \
+                 oversized tool results stay in the conversation"
+            );
+            return Ok(storage);
+        }
+        storage.with_tool_output_offload_unverified(
+            crate::domain::models::tool_output::OFFLOAD_THRESHOLD_DEFAULT_BYTES,
+        )
     }
 
     pub(crate) fn verify_session_store(
@@ -704,19 +755,53 @@ pub(crate) async fn apply_permission_mode(
 mod tests {
     use super::*;
 
+    /// Unconditional: with the sandbox off, no policy denies the store, so it is never enabled.
+    #[cfg(feature = "tool-output-offload")]
+    #[test]
+    fn a_sandbox_that_is_off_never_denies_store_reads() {
+        let namespace = Path::new("/data/session-stores");
+        assert!(!ResolvedSandbox::off().denies_session_store_reads(namespace));
+        let status = SandboxStatus::Enforced {
+            abi: 3,
+            network_enforced: true,
+            unprotected: vec![PathBuf::from("/data")],
+            missing_roots: vec![],
+            ipc_scoped: false,
+            broad_roots: vec![],
+            credentials_unprotected: false,
+            exposed_config: vec![],
+        };
+        let mut exposed = ResolvedSandbox::off();
+        exposed.session.status = status;
+        assert!(
+            !exposed.denies_session_store_reads(namespace),
+            "a path a command can still read that contains the store defeats the denial"
+        );
+    }
+
+    #[cfg(feature = "tool-output-offload")]
+    #[test]
+    fn the_default_deny_set_names_the_session_store_namespace() {
+        let paths = HostPaths::credential_paths(Path::new("/data"));
+        assert!(
+            paths.contains(&PathBuf::from("/data/session-stores")),
+            "{paths:?}"
+        );
+    }
+
+    /// Required on a supported host (the CI lane): the production binding with the sandbox
+    /// off leaves offload disabled. Setup failure fails the test.
+    #[cfg(feature = "tool-output-offload")]
     #[test]
     fn offload_stays_off_without_an_enforcing_storage_binding() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         std::fs::create_dir(&workspace).unwrap();
-        let Ok(address) = crate::infrastructure::session_store::SessionStoreAddress::resolve_at(
+        let address = crate::infrastructure::session_store::SessionStoreAddress::resolve_at(
             &workspace,
             dir.path().join("data"),
-        ) else {
-            // The protected-store address needs a supported local filesystem (not overlayfs);
-            // on such a host there is nothing to bind and offload cannot be enabled either.
-            return;
-        };
+        )
+        .expect("this test needs a host with a supported protected-store filesystem");
         let storage =
             crate::adapters::filesystem::FileSystemStorage::new(address.sessions().to_path_buf());
         let security: Arc<dyn crate::domain::ports::SecurityPort> =
@@ -728,6 +813,18 @@ mod tests {
             crate::domain::ports::StoragePort::tool_output_threshold(&bound),
             None,
             "a host without an enforcing binding neither writes nor reads offloaded output"
+        );
+    }
+
+    /// With the feature off, the production binding never enables offload, whatever the host.
+    #[cfg(not(feature = "tool-output-offload"))]
+    #[test]
+    fn production_binding_never_enables_offload_by_default() {
+        let storage =
+            crate::adapters::filesystem::FileSystemStorage::new(PathBuf::from("/nonexistent"));
+        assert_eq!(
+            crate::domain::ports::StoragePort::tool_output_threshold(&storage),
+            None
         );
     }
 
