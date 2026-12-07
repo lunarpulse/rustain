@@ -832,12 +832,7 @@ async fn k09_messages_provider_loop_retries_ten_times_at_most() {
         .expect_err("ten retries at most");
     assert_clean(&error, token);
     match &error {
-        ProviderError::ConnectionFailed(text) => {
-            assert!(
-                text.starts_with("GitHub Copilot server error 503: "),
-                "{text}"
-            );
-        }
+        ProviderError::ServerError { status: 503, .. } => {}
         other => panic!("expected the Copilot server error, got {other:?}"),
     }
     assert_eq!(requests(&server, "POST", &messages).await.len(), 11);

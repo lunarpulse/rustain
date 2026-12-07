@@ -1856,7 +1856,10 @@ async fn change_model_models(definition: &str) -> (Vec<String>, bool, World) {
         None,
         &DelegationRestrictions::default(),
     );
-    world.provider.route_spec(&def, &mut spec, "conv-change");
+    world
+        .provider
+        .route_spec(&def, &mut spec, "conv-change")
+        .expect("the route resolves against the unchanged provider entries");
     let routed = spec.model_route.is_some();
     let mut handle = world
         .runner

@@ -683,28 +683,12 @@ impl AttemptReceipt {
         }
     }
 
-    /// Write the row now and disarm the drop write.
-    pub async fn settle(&mut self) -> Result<(), String> {
-        // Ownership is kept until the append has completed: a cancelled settle
-        // leaves the drop write armed instead of losing the receipt.
-        let Some(ledger) = self.ledger.clone() else {
-            return Ok(());
-        };
-        let written = ledger.append(self.entry()).await.map_err(|error| {
-            tracing::warn!("child usage receipt could not be appended: {error}");
-            RECEIPT_FAILED.to_owned()
-        });
-        self.ledger = None;
-        if let Some(span) = self.span.take() {
-            span.record();
-        }
-        written
-    }
-}
-
-impl Drop for AttemptReceipt {
-    fn drop(&mut self) {
-        // An attempt dropped before it resolved is measured as aborted now.
+    /// Hand the receipt's single append to ONE owned, tracked task and disarm
+    /// the drop write. The task is the only writer: once it has started, a
+    /// cancelled caller (or this receipt's drop) can neither lose the row nor
+    /// write it a second time, and `join_receipts` still awaits it.
+    fn start_write(&mut self) -> Option<tokio::sync::oneshot::Receiver<Result<(), String>>> {
+        // An attempt not resolved by now is measured as aborted at this moment.
         let span = self.span.take().map(|mut span| {
             span.freeze(OperationOutcome::Aborted);
             span
@@ -713,25 +697,47 @@ impl Drop for AttemptReceipt {
             if let Some(span) = span {
                 span.record();
             }
-            return;
+            return None;
         };
         let entry = self.entry();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            // The span follows its receipt row, never the other way round.
-            let handle = runtime.spawn(async move {
-                let written = ledger.append(entry).await.map_err(|error| {
-                    tracing::warn!("child usage receipt could not be appended: {error}");
-                    RECEIPT_FAILED.to_owned()
-                });
-                if let Some(span) = span {
-                    span.record();
-                }
-                written
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            if let Some(span) = span {
+                span.record();
+            }
+            return None;
+        };
+        let (done, written) = tokio::sync::oneshot::channel();
+        // The span follows its receipt row, never the other way round.
+        let handle = runtime.spawn(async move {
+            let result = ledger.append(entry).await.map_err(|error| {
+                tracing::warn!("child usage receipt could not be appended: {error}");
+                RECEIPT_FAILED.to_owned()
             });
-            self.pending.lock().push(handle);
-        } else if let Some(span) = span {
-            span.record();
+            if let Some(span) = span {
+                span.record();
+            }
+            let _ = done.send(result.clone());
+            result
+        });
+        self.pending.lock().push(handle);
+        Some(written)
+    }
+
+    /// Write the row now. Cancelling this future leaves the owned write task
+    /// running and tracked; it is never started twice.
+    pub async fn settle(&mut self) -> Result<(), String> {
+        match self.start_write() {
+            Some(written) => written
+                .await
+                .unwrap_or_else(|_| Err(RECEIPT_FAILED.to_owned())),
+            None => Ok(()),
         }
+    }
+}
+
+impl Drop for AttemptReceipt {
+    fn drop(&mut self) {
+        let _ = self.start_write();
     }
 }
 
@@ -1648,5 +1654,71 @@ mod turn_tests {
         assert!(!is_trace_id("0123456789ABCDEF0123456789ABCDEF"));
         assert!(!is_trace_id(&"0".repeat(32)));
         assert!(!is_trace_id("abc"));
+    }
+
+    /// Writes the row at once, then waits on a gate (the flat file's flush).
+    struct GatedLedger {
+        rows: parking_lot::Mutex<Vec<UsageLedgerEntry>>,
+        gate: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl UsageLedgerPort for GatedLedger {
+        async fn append(
+            &self,
+            entry: UsageLedgerEntry,
+        ) -> Result<(), crate::domain::errors::StorageError> {
+            self.rows.lock().push(entry);
+            self.gate.notified().await;
+            Ok(())
+        }
+        async fn read_session(
+            &self,
+            _: &str,
+        ) -> Result<Vec<UsageLedgerEntry>, crate::domain::errors::StorageError> {
+            Ok(Vec::new())
+        }
+        async fn read_since(
+            &self,
+            _: i64,
+            _: crate::domain::ports::LedgerReadMode,
+        ) -> Result<Vec<UsageLedgerEntry>, crate::domain::errors::StorageError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_settle_cancelled_between_write_and_flush_neither_loses_nor_duplicates_the_row() {
+        let ledger = Arc::new(GatedLedger {
+            rows: Default::default(),
+            gate: tokio::sync::Notify::new(),
+        });
+        let recorder = Arc::new(Collect(Default::default()));
+        let routing = ChildRouting::new(
+            Vec::new(),
+            &ChildRoute {
+                role: "r".into(),
+                session_id: "sess".into(),
+                targets: Vec::new(),
+            },
+            Some(ledger.clone()),
+            ModelTier::CheapAgentic,
+            0,
+            true,
+        );
+        let mut receipt = traced_receipt(&recorder, "0123456789abcdef0123456789abcdef");
+        receipt.ledger = Some(ledger.clone());
+        receipt.pending = routing.pending.clone();
+        // Cancel the settle after the row was written but before the flush ended.
+        let cancelled =
+            tokio::time::timeout(std::time::Duration::from_millis(50), receipt.settle()).await;
+        assert!(cancelled.is_err());
+        drop(receipt);
+        assert_eq!(ledger.rows.lock().len(), 1, "one row, written once");
+        assert!(recorder.0.lock().is_empty(), "span waits for its row");
+        ledger.gate.notify_one();
+        routing.join_receipts().await.unwrap();
+        assert_eq!(ledger.rows.lock().len(), 1, "never written a second time");
+        assert_eq!(recorder.0.lock().len(), 1, "one span after the row");
     }
 }

@@ -81,9 +81,10 @@ pub(super) fn http_error(
                 crate::infrastructure::utils::auth_now_ms(),
             ),
         },
-        408 | 500.. => {
-            ProviderError::ConnectionFailed(format!("OpenRouter server error {status}: {message}"))
-        }
+        408 | 500.. => ProviderError::ServerError {
+            status,
+            detail: message,
+        },
         _ => ProviderError::Other(format!("OpenRouter HTTP {status}: {message}")),
     }
 }
@@ -108,7 +109,8 @@ mod tests {
 
     fn text(error: ProviderError) -> String {
         match error {
-            ProviderError::Other(text) | ProviderError::ConnectionFailed(text) => text,
+            ProviderError::Other(text) => text,
+            ProviderError::ServerError { status, detail } => format!("{status}: {detail}"),
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -133,11 +135,11 @@ mod tests {
         );
         assert_eq!(
             text(map(503, r#"{"error":{"message":"down"}}"#)),
-            "OpenRouter server error 503: down"
+            "503: down"
         );
         assert_eq!(
             text(map(408, r#"{"error":{"message":"slow"}}"#)),
-            "OpenRouter server error 408: slow"
+            "408: slow"
         );
         assert!(matches!(
             map(429, r#"{"error":{"message":"slow down"}}"#),

@@ -491,6 +491,14 @@ impl CronMarker {
         let mut marker = match self {
             Self::RuntimeUnavailable => "[cron: failed — runtime unavailable]".to_string(),
             Self::LedgerUnreadable => "[cron: skipped — usage ledger unreadable]".to_string(),
+            Self::BudgetReached(stop)
+                if stop.spent_usd < stop.limit_usd && stop.unpriced_rows > 0 =>
+            {
+                format!(
+                    "[cron: skipped — daily budget cannot be verified (unpriced usage rows: {})]",
+                    stop.unpriced_rows
+                )
+            }
             Self::BudgetReached(stop) => format!(
                 "[cron: skipped — daily budget of ${:.2} reached (${:.2} spent today)]",
                 stop.limit_usd, stop.spent_usd

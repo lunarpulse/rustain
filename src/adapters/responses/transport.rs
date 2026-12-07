@@ -307,6 +307,20 @@ fn retryable(message: &str) -> EventError {
     }
 }
 
+/// The final error of an open whose last send got no answer. A refused connection
+/// is the typed pre-send proof only when no earlier attempt of this operation may
+/// have been delivered (`pending` then holds no accounting-retry marker).
+fn final_send_error(error: &reqwest::Error, pending: &VecDeque<StreamChunk>) -> ProviderError {
+    if pending
+        .iter()
+        .any(|chunk| matches!(chunk, StreamChunk::AccountingRetry { .. }))
+    {
+        crate::adapters::provider::classify_reqwest_error(error)
+    } else {
+        crate::adapters::provider::classify_send_error(error)
+    }
+}
+
 fn record_open_retry(pending: &mut VecDeque<StreamChunk>, possibly_billed: bool) {
     if possibly_billed {
         pending.push_back(StreamChunk::AccountingRetry { usage: None });
@@ -413,7 +427,7 @@ impl<H: Host, W: Wire> Exchange<H, W> {
                         continue;
                     }
                     return Err(match other {
-                        Ok(Err(e)) => crate::adapters::provider::classify_reqwest_error(&e),
+                        Ok(Err(e)) => final_send_error(&e, pending),
                         _ => policy.first_event_timeout(),
                     });
                 }
@@ -457,8 +471,9 @@ impl<H: Host, W: Wire> Exchange<H, W> {
                 _ => {
                     if attempt + 1 < ATTEMPTS
                         && retry::retry_status(status)
-                        && !(status != 429
-                            && crate::adapters::provider::ambiguous_resend_forbidden())
+                        && !crate::adapters::provider::http_retry::resend_forbidden_after(
+                            status, "",
+                        )
                     {
                         attempt += 1;
                         policy
@@ -500,7 +515,7 @@ impl<H: Host, W: Wire> Exchange<H, W> {
                         continue;
                     }
                     return Err(match error {
-                        Some(e) => crate::adapters::provider::classify_reqwest_error(&e),
+                        Some(e) => final_send_error(&e, pending),
                         None => policy.first_event_timeout(),
                     });
                 }
@@ -508,7 +523,7 @@ impl<H: Host, W: Wire> Exchange<H, W> {
             let hint = retry::hint(&headers, &body, crate::infrastructure::utils::auth_now_ms());
             if attempt + 1 < ATTEMPTS
                 && retry::retry_status(status)
-                && !(status != 429 && crate::adapters::provider::ambiguous_resend_forbidden())
+                && !crate::adapters::provider::http_retry::resend_forbidden_after(status, &body)
             {
                 let delay = match policy {
                     RetryPolicy::Codex => hint
@@ -758,6 +773,14 @@ impl<H: Host, W: Wire> StreamState<H, W> {
                         // Decide before forwarding: a retried empty completion drops its
                         // whole terminal batch, replay items and usage included.
                         if self.mapper.terminal() && self.empty_completion(&chunks) {
+                            if crate::adapters::provider::ambiguous_resend_forbidden() {
+                                // An admitted attempt is never reissued: the completed
+                                // empty answer and its proved usage are the result.
+                                self.pending.extend(chunks);
+                                self.finished = true;
+                                self.response.take();
+                                break;
+                            }
                             empty = true;
                             retry_usage = chunks.into_iter().find_map(|chunk| match chunk {
                                 StreamChunk::Usage { usage, .. } if usage.counters_observed => {
@@ -787,11 +810,7 @@ impl<H: Host, W: Wire> StreamState<H, W> {
             if eof && failure.is_none() && !self.finished && !empty {
                 failure = Some(retryable(texts.unterminated));
             }
-            let delay = if empty && crate::adapters::provider::ambiguous_resend_forbidden() {
-                // An admitted attempt is never reissued under the no-resend policy.
-                self.finished = true;
-                None
-            } else if empty {
+            let delay = if empty {
                 self.empty_retries += 1;
                 // A fresh request, as omp re-runs the whole attempt: its replay budget restarts.
                 self.retries = 0;

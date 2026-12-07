@@ -40,13 +40,26 @@ pub struct CostBreakdown {
     pub missing_pricing_models: Vec<String>,
 }
 
+/// The tariff of one ledger row: the `(provider entry, model)` pair's own
+/// `[pricing."<entry>/<model>"]` first (Story 23.6), else the model's.
+pub(crate) fn entry_pricing<'a>(
+    pricing: &'a HashMap<String, PricingConfig>,
+    entry: &UsageLedgerEntry,
+) -> Option<&'a PricingConfig> {
+    pricing
+        .get(&format!("{}/{}", entry.provider_id, entry.model))
+        .or_else(|| {
+            crate::domain::services::pricing_resolver::lookup_pricing(pricing, &entry.model)
+        })
+}
+
 /// Compute cost in USD for a single ledger entry, or `None` if the model
 /// has no pricing entry (AC6 graceful degradation).
 pub fn cost_for_entry(
     entry: &UsageLedgerEntry,
     pricing: &HashMap<String, PricingConfig>,
 ) -> Option<f64> {
-    let p = crate::domain::services::pricing_resolver::lookup_pricing(pricing, &entry.model)?;
+    let p = entry_pricing(pricing, entry)?;
     let u = &entry.usage;
 
     let input_rate = p.input_per_million / 1_000_000.0;
@@ -150,9 +163,7 @@ pub fn cache_savings(
 ) -> f64 {
     let mut saved: f64 = 0.0;
     for entry in entries {
-        let Some(p) =
-            crate::domain::services::pricing_resolver::lookup_pricing(pricing, &entry.model)
-        else {
+        let Some(p) = entry_pricing(pricing, entry) else {
             continue;
         };
         let cache_read = entry.usage.cache_read_tokens.unwrap_or(0) as f64;

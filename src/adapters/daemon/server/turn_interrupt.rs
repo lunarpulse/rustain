@@ -521,10 +521,14 @@ impl AttachServer {
                     crate::domain::ports::LedgerReadMode::Lenient,
                 ).await {
                     Ok(entries) => crate::domain::services::budget_gate::daily_budget_stop(&entries, &config)
-                        .map(|stop| format!(
-                            "Daily budget of ${:.2} reached (${:.2} spent today). Raise [budget] daily_limit_usd or wait until tomorrow.",
-                            stop.limit_usd, stop.spent_usd
-                        )),
+                        .map(|stop| if stop.unpriced_rows > 0 {
+                            "Daily budget cannot be checked: some of today's usage has no price. Add the missing [pricing] entries.".to_string()
+                        } else {
+                            format!(
+                                "Daily budget of ${:.2} reached (${:.2} spent today). Raise [budget] daily_limit_usd or wait until tomorrow.",
+                                stop.limit_usd, stop.spent_usd
+                            )
+                        }),
                     Err(error) => {
                         tracing::warn!(%error, "daemon: channel usage ledger unreadable");
                         Some("Daily budget cannot be checked: usage ledger unreadable.".to_string())

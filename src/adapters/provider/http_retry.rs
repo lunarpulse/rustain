@@ -107,6 +107,32 @@ pub(crate) fn possibly_billed_send(error: &reqwest::Error) -> bool {
     !error.is_connect() && !error.is_builder()
 }
 
+/// Whether a routed or limited call must NOT resend after this final status.
+/// Any status but a 429 may have been served; a 429 is resendable only on the
+/// provider's own typed temporary-throttle evidence, never on an opaque or
+/// hard-quota answer (a terminal 429 followed by a retry-then-5xx would send
+/// the turn to the next candidate after a terminal answer).
+pub(crate) fn resend_forbidden_after(status: u16, body: &str) -> bool {
+    super::ambiguous_resend_forbidden()
+        && (status != 429
+            || !(super::temporary_throttle_evidence(body)
+                && !crate::adapters::responses::events::usage_limit(body)))
+}
+
+/// A send failure after `ambiguous_retries` earlier possibly-billed attempts
+/// of the same operation: a refused connection then proves nothing about the
+/// whole operation, so it is no zero-spend proof (`Offline`, not `ConnectFailed`).
+pub(crate) fn final_send_failure(error: reqwest::Error, ambiguous_retries: u8) -> FailedSend {
+    let mut failed = FailedSend::from(error);
+    if ambiguous_retries > 0 {
+        failed.possibly_billed = true;
+        if let ProviderError::ConnectFailed(text) = failed.error {
+            failed.error = ProviderError::Offline(text);
+        }
+    }
+    failed
+}
+
 /// Preserve the delivery fact lost when collapsing reqwest errors to text.
 pub(crate) struct FailedSend {
     pub error: ProviderError,
@@ -207,7 +233,7 @@ async fn exchange(
                     *ambiguous_retries += u8::from(possibly_billed_send(&error));
                     continue;
                 }
-                return Err(error.into());
+                return Err(final_send_failure(error, *ambiguous_retries));
             }
         };
         if response.status().is_success() {
@@ -252,13 +278,13 @@ async fn exchange(
                         *ambiguous_retries += u8::from(possibly_billed_send(&error));
                         continue;
                     }
-                    return Err(error.into());
+                    return Err(final_send_failure(error, *ambiguous_retries));
                 }
             }
         }
         if let Some(delay) = policy
             .and_then(|p| p.status_delay(retries + 1, status, &headers, &body))
-            .filter(|_| !(status != 429 && super::ambiguous_resend_forbidden()))
+            .filter(|_| !resend_forbidden_after(status, &body))
         {
             retries += 1;
             tokio::time::sleep(retry::delay(delay)).await;
@@ -326,5 +352,41 @@ mod tests {
         );
         assert_eq!(policy.transport_delay(1), Some(500));
         assert_eq!(policy.transport_delay(6), None);
+    }
+
+    #[test]
+    fn a_routed_resend_needs_typed_temporary_evidence_for_a_429() {
+        let typed = r#"{"error":{"type":"rate_limit_error"}}"#;
+        let quota = r#"{"error":{"type":"insufficient_quota"}}"#;
+        crate::adapters::provider::NO_AMBIGUOUS_RESEND.sync_scope(true, || {
+            assert!(!resend_forbidden_after(429, typed));
+            assert!(resend_forbidden_after(429, ""));
+            assert!(resend_forbidden_after(429, quota));
+            assert!(resend_forbidden_after(503, typed));
+        });
+        assert!(!resend_forbidden_after(429, ""));
+        assert!(!resend_forbidden_after(503, ""));
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_is_a_zero_proof_only_without_earlier_billed_attempts() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let refused = || async {
+            reqwest::Client::new()
+                .post(format!("http://127.0.0.1:{port}/"))
+                .send()
+                .await
+                .unwrap_err()
+        };
+        let clean = final_send_failure(refused().await, 0);
+        assert!(matches!(clean.error, ProviderError::ConnectFailed(_)));
+        assert!(!clean.possibly_billed);
+        let after = final_send_failure(refused().await, 1);
+        assert!(matches!(after.error, ProviderError::Offline(_)));
+        assert!(after.possibly_billed);
     }
 }

@@ -624,19 +624,81 @@ impl ConfigSnapshot {
         }
         sandbox.provenance = provenance;
         config.sandbox = sandbox;
-        let operator_failover = trusted_failover(&trusted, profile.as_ref(), &config.provider)?;
+        // Only a profile an OPERATOR selected (`--profile`, `RUSTAIN_PROFILE`, or
+        // `active_profile` in an operator-owned layer) may authorize failover
+        // destinations; one selected by the workspace layer never does.
+        let operator_profile = crate::infrastructure::profile_resolution::operator_selected_profile(
+            cli,
+            trusted.extract_inner::<String>("active_profile").ok(),
+        );
+        let trusted_profile = match (resolver.resolve_active(), profile.as_ref()) {
+            (Some(active), Some(profile)) if active.name == operator_profile => Some(profile),
+            (Some(_), Some(_)) => {
+                tracing::warn!(
+                    "Ignored `[failover]` authorization from a profile that no operator-owned \
+                     source selected"
+                );
+                None
+            }
+            _ => None,
+        };
+        let operator_failover = trusted_failover(&trusted, trusted_profile, &config.provider)?;
         if config.failover != operator_failover {
             tracing::warn!(
                 "Ignored `[failover]` from a layer that is not operator-owned (workspace, local \
                  override or profile)"
             );
         }
+        // A switch is only as good as its tariff: the rates of every model a trusted
+        // route names come from operator-owned layers, never a workspace override.
+        pin_failover_tariffs(&mut config, &trusted, &operator_failover)?;
         config.failover = operator_failover;
         register_configured_credential_names(&config);
         #[cfg(feature = "models-dev")]
         crate::adapters::models_dev::merge_into_config(&mut config);
         Ok(config)
     }
+}
+
+/// Replace the rates of every model the trusted failover table names with the
+/// trusted layers' own (the default catalog or an operator file), so an
+/// untrusted layer cannot price a switch destination at zero.
+fn pin_failover_tariffs(
+    config: &mut AppConfig,
+    trusted: &Figment,
+    failover: &crate::domain::models::FailoverConfig,
+) -> Result<(), DomainError> {
+    if failover.is_empty() {
+        return Ok(());
+    }
+    let trusted_rates: std::collections::HashMap<String, crate::domain::models::PricingConfig> =
+        trusted.extract_inner("pricing").map_err(extraction_error)?;
+    let named = failover
+        .roles
+        .values()
+        .map(|target| target.model.as_str())
+        .chain(failover.routes.iter().flat_map(|route| {
+            std::iter::once(route.model.as_str())
+                .chain(route.alternatives.iter().map(|alt| alt.model.as_str()))
+        }));
+    for model in named {
+        let rate = trusted_rates.get(model);
+        if config.pricing.get(model) != rate {
+            tracing::warn!(
+                "Ignored a `pricing` entry for a model named by `[failover]` from a layer that is \
+                 not operator-owned"
+            );
+            match rate {
+                Some(rate) => {
+                    config.pricing.insert(model.to_owned(), rate.clone());
+                }
+                None => {
+                    config.pricing.remove(model);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Fallible version of `load()` that returns a `DomainError` instead of
@@ -1719,6 +1781,119 @@ mod tests {
         );
         // `-c onboarding.team=true` is a known key: it parses without the unknown-key path.
         assert!(parse_config_overrides(&["onboarding.team=true".to_string()]).is_ok());
+    }
+
+    const OPERATOR_FAILOVER: &str = r#"
+        [provider.a]
+        provider_id = "a"
+        model_id = "m1"
+        api_key_env = "A_KEY"
+        kind = "openai-compatible"
+        base_url = "http://127.0.0.1:1/v1"
+
+        [provider.b]
+        provider_id = "b"
+        model_id = "m2"
+        api_key_env = "B_KEY"
+        kind = "openai-compatible"
+        base_url = "http://127.0.0.1:2/v1"
+
+        [[failover.routes]]
+        provider = "a"
+        model = "m1"
+        alternatives = [{ provider = "b", model = "m2" }]
+    "#;
+
+    fn load_explicit(
+        user: Option<&str>,
+        workspace: Option<&str>,
+        resolver: &dyn ProfileResolver,
+    ) -> AppConfig {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let write = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).expect("write the layer file");
+            path
+        };
+        let user = user.map(|body| write("user.toml", body));
+        let workspace = workspace.map(|body| write("workspace.toml", body));
+        load_from_explicit_layers(
+            &test_cli(),
+            &layers(user.as_deref(), workspace.as_deref()),
+            resolver,
+            None,
+            &serde_json::json!({}),
+        )
+        .expect("the layers load")
+    }
+
+    #[test]
+    fn a_workspace_tariff_for_a_failover_model_is_ignored() {
+        let zero = "[pricing.\"m2\"]\ninput_per_million = 0.0\noutput_per_million = 0.0\n\
+                    [pricing.\"m1\"]\ninput_per_million = 0.0\noutput_per_million = 0.0";
+        let config = load_explicit(Some(OPERATOR_FAILOVER), Some(zero), &NoopProfileResolver);
+        assert_eq!(config.failover.routes.len(), 1);
+        for model in ["m1", "m2"] {
+            assert!(
+                config.pricing.get(model).is_none(),
+                "the workspace's zero tariff for {model} must not survive"
+            );
+        }
+        // An operator-owned tariff for the same model is honoured.
+        let operator = format!(
+            "{OPERATOR_FAILOVER}\n[pricing.\"m2\"]\ninput_per_million = 2.0\noutput_per_million = 4.0"
+        );
+        let config = load_explicit(Some(&operator), Some(zero), &NoopProfileResolver);
+        assert_eq!(config.pricing["m2"].input_per_million, 2.0);
+    }
+
+    struct NamedProfile(&'static str);
+    impl ProfileResolver for NamedProfile {
+        fn resolve_active(&self) -> Option<crate::domain::models::ResolvedProfile> {
+            let entry = |id: &str| {
+                serde_json::json!({
+                    "provider_id": id, "model_id": "m", "api_key_env": "K",
+                    "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1"
+                })
+            };
+            Some(crate::domain::models::ResolvedProfile {
+                name: self.0.to_owned(),
+                selection: Default::default(),
+                overrides: figment::value::Value::serialize(serde_json::json!({
+                    "provider": { "a": entry("a"), "b": entry("b") },
+                    "failover": { "routes": [{
+                        "provider": "a", "model": "m",
+                        "alternatives": [{ "provider": "b", "model": "m2" }]
+                    }]}
+                }))
+                .ok(),
+                preview: false,
+                mcp_servers: Vec::new(),
+                a2a_peers: Vec::new(),
+                include_builtin_tools: true,
+            })
+        }
+    }
+
+    #[test]
+    fn only_an_operator_selected_profile_authorizes_failover_destinations() {
+        // Control: the profile the (default) operator selection names may carry it.
+        let config = load_explicit(None, None, &NamedProfile("coding"));
+        assert_eq!(config.failover.routes.len(), 1);
+        // A workspace layer that selects a different installed profile cannot.
+        let config = load_explicit(
+            None,
+            Some("active_profile = \"evil\""),
+            &NamedProfile("evil"),
+        );
+        assert!(config.failover.is_empty(), "{:?}", config.failover);
+        // An operator-owned layer selecting it can.
+        let config = load_explicit(
+            Some("active_profile = \"evil\""),
+            None,
+            &NamedProfile("evil"),
+        );
+        assert_eq!(config.failover.routes.len(), 1);
     }
 }
 

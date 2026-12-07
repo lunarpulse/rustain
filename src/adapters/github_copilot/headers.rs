@@ -304,7 +304,10 @@ pub fn http_error(
         None => redact(body, sent).chars().take(500).collect(),
     };
     if status >= 500 {
-        ProviderError::ConnectionFailed(format!("GitHub Copilot server error {status}: {message}"))
+        ProviderError::ServerError {
+            status,
+            detail: message,
+        }
     } else {
         ProviderError::Other(format!("GitHub Copilot HTTP {status}: {message}"))
     }
@@ -682,8 +685,8 @@ mod tests {
             &sent,
             "m",
         ) {
-            ProviderError::ConnectionFailed(text) => {
-                assert_eq!(text, "GitHub Copilot server error 500: boom [redacted]");
+            ProviderError::ServerError { status, detail } => {
+                assert_eq!((status, detail.as_str()), (500, "boom [redacted]"));
             }
             other => panic!("{other:?}"),
         }

@@ -315,7 +315,13 @@ impl Call {
                         || (crate::adapters::provider::http_retry::possibly_billed_send(&error)
                             && crate::adapters::provider::ambiguous_resend_forbidden())
                     {
-                        return Err(crate::adapters::provider::classify_reqwest_error(&error));
+                        // A refused connection proves no spend only when no earlier
+                        // attempt of this operation may have been delivered.
+                        return Err(if ambiguous_retries > 0 {
+                            crate::adapters::provider::classify_reqwest_error(&error)
+                        } else {
+                            crate::adapters::provider::classify_send_error(&error)
+                        });
                     }
                     self.backoff(retry::default_delay_ms(attempt), watchdog)
                         .await?;
@@ -353,7 +359,7 @@ impl Call {
             };
             if retry::retry_status(status)
                 && attempt + 1 < attempts
-                && !(status != 429 && crate::adapters::provider::ambiguous_resend_forbidden())
+                && !crate::adapters::provider::http_retry::resend_forbidden_after(status, &body)
             {
                 let hint = crate::adapters::responses::retry::hint(
                     &headers,
@@ -546,7 +552,12 @@ impl StreamState {
                     self.pending.extend(pending);
                     self.fail(message);
                 }
-                events::Finish::Empty if self.empty_retries < retry::EMPTY_RETRIES => {
+                // A re-POST of an admitted request is an ambiguous resend: never
+                // under the no-resend policy.
+                events::Finish::Empty
+                    if self.empty_retries < retry::EMPTY_RETRIES
+                        && !crate::adapters::provider::ambiguous_resend_forbidden() =>
+                {
                     self.empty_retries += 1;
                     self.retry_at = Some(
                         Instant::now() + retry::delay(retry::empty_delay_ms(self.empty_retries)),

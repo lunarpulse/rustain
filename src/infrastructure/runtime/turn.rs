@@ -107,6 +107,9 @@ struct SpanGuard<'a> {
     /// reused by every later one (a replacement attempt, a continuation), so a
     /// switch yields distinct span ids under one trace.
     trace: Option<[u8; 16]>,
+    /// The span id minted for the running operation, kept after it freezes so a
+    /// child launched by its tool calls can name it as parent.
+    span_id: Option<[u8; 8]>,
 }
 
 enum SpanState {
@@ -127,6 +130,7 @@ impl<'a> SpanGuard<'a> {
             target: recording.map(|recorder| (recorder, session_id)),
             state: SpanState::Idle,
             trace: None,
+            span_id: None,
         }
     }
 
@@ -153,8 +157,12 @@ impl<'a> SpanGuard<'a> {
         let start_unix_nano = unix_nanos_now();
         let started = span_now();
         self.begin(ids, start_unix_nano, started);
-        if let SpanState::Running { trace_id, .. } = &self.state {
+        if let SpanState::Running {
+            trace_id, span_id, ..
+        } = &self.state
+        {
             self.trace = Some(*trace_id);
+            self.span_id = Some(*span_id);
         }
     }
 
@@ -286,9 +294,11 @@ impl Drop for UnsettledReceipt {
         };
         entry.timestamp_ms = chrono::Utc::now().timestamp_millis();
         let ledger = Arc::clone(&self.ledger);
+        let pending = PendingReceipt::new();
         drop(runtime.spawn(async move {
+            let _pending = pending;
             if let Err(e) = ledger.append(entry).await {
-                tracing::warn!("Usage ledger append failed for an abandoned call: {e}");
+                tracing::error!("Usage ledger append failed for an abandoned call: {e}");
             }
         }));
     }
@@ -301,11 +311,70 @@ async fn append_owned(
     entry: UsageLedgerEntry,
 ) -> Result<(), crate::domain::errors::StorageError> {
     let ledger = Arc::clone(ledger);
-    tokio::spawn(async move { ledger.append(entry).await })
-        .await
-        .map_err(|e| {
-            crate::domain::errors::StorageError::IoError(format!("usage receipt task: {e}"))
-        })?
+    let pending = PendingReceipt::new();
+    tokio::spawn(async move {
+        let _pending = pending;
+        let result = ledger.append(entry).await;
+        if let Err(e) = &result {
+            tracing::error!("Usage ledger append failed: {e}");
+        }
+        result
+    })
+    .await
+    .map_err(|e| crate::domain::errors::StorageError::IoError(format!("usage receipt task: {e}")))?
+}
+
+static PENDING_RECEIPTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static RECEIPTS_IDLE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// One receipt append that outlives the turn task that started it (a detached
+/// settlement, or an append whose awaiting turn was aborted). Counted from the
+/// moment it is created until its task ends.
+struct PendingReceipt;
+
+impl PendingReceipt {
+    fn new() -> Self {
+        PENDING_RECEIPTS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for PendingReceipt {
+    fn drop(&mut self) {
+        if PENDING_RECEIPTS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+            RECEIPTS_IDLE.notify_waiters();
+        }
+    }
+}
+
+/// Wait, at most `limit`, until every outstanding receipt append has finished.
+/// Quit and shutdown call this so an interrupted foreground call's row is not
+/// lost to process exit. Returns whether all of them finished.
+pub(super) async fn await_receipt_settlements(limit: std::time::Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let notified = RECEIPTS_IDLE.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if PENDING_RECEIPTS.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return true;
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            return PENDING_RECEIPTS.load(std::sync::atomic::Ordering::Acquire) == 0;
+        }
+    }
+}
+
+/// After a routed operation's `TurnComplete`, how long the stream may stay open
+/// before it is abandoned: an HTTP stream can wait for EOF long after the
+/// provider is done, and the receipt must not wait with it.
+#[cfg(not(test))]
+const TERMINAL_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+#[cfg(test)]
+const TERMINAL_GRACE: std::time::Duration = std::time::Duration::from_millis(20);
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn unix_nanos_now() -> Option<u64> {
@@ -592,7 +661,7 @@ pub async fn run_turn_recorded(
             &conversation_id,
             NoticeLevel::Error,
             format!(
-                "{}: a candidate shares its model id with another provider entry and has no tariff of its own, so the spend limit cannot be enforced.",
+                "{}: a candidate has no unambiguous tariff (no price, or its model id is shared with another provider entry), so the spend limit cannot be enforced.",
                 crate::domain::models::failover::REFUSAL_NOTICE_PREFIX
             ),
         );
@@ -727,8 +796,8 @@ pub async fn run_turn_recorded(
         // other callers the old amount omits retries; only known zero fits.
         // Err means incomplete, unrepresentable, or omitted spend.
         let mut prior_attempt_usage: Result<Option<UsageInfo>, ()> = Ok(None);
-        let mut span =
-            SpanGuard::new(recording.as_ref(), &session_id).with_trace(carried_trace.take());
+        let mut span = SpanGuard::new(recording.as_ref(), &session_id)
+            .with_trace(if plan.is_some() { carried_trace } else { None });
         // A routed turn's terminal chunk is released only after the operation's
         // receipt settled: a failed append never follows a published success.
         let mut held_terminal: Option<StreamChunk> = None;
@@ -821,7 +890,15 @@ pub async fn run_turn_recorded(
                             return Ok(false);
                         }
                     }
-                    let Some(chunk) = stream.next().await else {
+                    let next = if plan.is_some() && received_turn_complete {
+                        match tokio::time::timeout(TERMINAL_GRACE, stream.next()).await {
+                            Ok(next) => next,
+                            Err(_) => return Ok::<_, crate::domain::errors::ProviderError>(true),
+                        }
+                    } else {
+                        stream.next().await
+                    };
+                    let Some(chunk) = next else {
                         return Ok::<_, crate::domain::errors::ProviderError>(true);
                     };
                     // A routed turn never forwards raw provider failure text.
@@ -915,6 +992,9 @@ pub async fn run_turn_recorded(
             Ok(provider_call.await)
         };
         latched |= fragment_seen;
+        if plan.is_some() && span.trace.is_some() {
+            carried_trace = span.trace;
+        }
         // The operation has resolved or been interrupted: measure it now,
         // before any ledger or tool work.
         if span.is_running() {
@@ -1049,6 +1129,14 @@ pub async fn run_turn_recorded(
         }
         // Accounting has settled: append the span before any early return.
         span.record();
+        let tool_parent_trace = match (plan.is_some(), span.trace, span.span_id) {
+            (true, Some(trace), Some(span_id)) => {
+                crate::domain::models::TraceContext::new(hex(&trace), hex(&span_id), 1)
+                    .ok()
+                    .or_else(|| parent_trace.clone())
+            }
+            _ => parent_trace.clone(),
+        };
         if let Some(terminal) = held_terminal.take()
             && accounting.is_ok()
         {
@@ -1225,7 +1313,7 @@ pub async fn run_turn_recorded(
                         // through a slot the adapter shares between turns.
                         let task_context = crate::domain::models::TaskCallContext {
                             parent_ctx_tokens,
-                            parent_trace: parent_trace.clone(),
+                            parent_trace: tool_parent_trace.clone(),
                         };
 
                         let indexed: Vec<(usize, ToolCallInfo)> =
@@ -1681,7 +1769,6 @@ pub async fn run_turn_recorded(
                                 options.system_prompt = prompt;
                                 options.max_tokens = max_tokens;
                             }
-                            carried_trace = span.trace;
                             // The turn that is persisted names the model that answers.
                             if let Some(mailbox) = steering.as_ref() {
                                 mailbox.set_answering_model(&options.model);
@@ -2309,6 +2396,15 @@ mod local_trace_tests {
         recorder: &Arc<Recorder>,
         recording: bool,
     ) -> (impl Future<Output = ()>, mpsc::UnboundedReceiver<AppEvent>) {
+        turn_routed(wiring, recorder, recording, TurnRoute::Single)
+    }
+
+    fn turn_routed(
+        wiring: Wiring,
+        recorder: &Arc<Recorder>,
+        recording: bool,
+        route: TurnRoute,
+    ) -> (impl Future<Output = ()>, mpsc::UnboundedReceiver<AppEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let Wiring {
             provider,
@@ -2373,7 +2469,7 @@ mod local_trace_tests {
             None,
             ask,
             recording.then_some(handle),
-            TurnRoute::Single,
+            route,
         );
         (fut, rx)
     }
@@ -2538,6 +2634,41 @@ mod local_trace_tests {
             }
         }
         out
+    }
+
+    #[tokio::test]
+    async fn a_routed_turn_settles_and_releases_its_terminal_without_waiting_for_eof() {
+        use crate::domain::models::ModelTarget;
+        use crate::infrastructure::runtime::failover::{FailoverPlan, PlannedTarget};
+        let recorder = Arc::new(Recorder::default());
+        // The stream never ends after its TurnComplete (an HTTP body waiting for EOF).
+        let provider: Arc<dyn StreamingProvider> = Arc::new(Scripted(Open::Pending(vec![
+            text(),
+            terminal(StopReason::EndTurn),
+        ])));
+        let plan = FailoverPlan::new(vec![PlannedTarget {
+            target: ModelTarget::new("scripted", "test"),
+            provider: Arc::clone(&provider),
+            context_window: Some(100_000),
+        }]);
+        let (fut, mut rx) = turn_routed(
+            Wiring {
+                provider,
+                security: Arc::new(crate::adapters::noop::NoOpSecurity),
+                tools: Arc::new(crate::adapters::noop::NoOpToolSet),
+                gate: Gate::Open,
+                ask: None,
+                cancel: CancellationToken::new(),
+            },
+            &recorder,
+            true,
+            TurnRoute::Failover(plan),
+        );
+        tokio::time::timeout(Duration::from_secs(5), fut)
+            .await
+            .expect("the turn settles without waiting for stream EOF");
+        assert_eq!(*held(&recorder.log), vec!["ledger", "span"]);
+        assert_eq!(labels(&mut rx), vec!["text", "done:EndTurn"]);
     }
 
     async fn poll_once(fut: &mut std::pin::Pin<Box<impl Future<Output = ()>>>) -> bool {

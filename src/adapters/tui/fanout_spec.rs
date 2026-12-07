@@ -131,7 +131,15 @@ pub fn parse_fanout(arg: Option<&str>) -> Result<FanOutSpec, OrchestrationError>
 /// Flat requests preserve the original root-only shape. Nested requests remain
 /// root-owned at the outer layer and declare leaf-only child waves on each
 /// coordinator spoke.
+///
+/// A non-empty `model` is an explicit user choice and pins every spoke to it. An
+/// EMPTY `model` leaves the spokes unpinned: each carries the default worker
+/// definition name, so the launch resolves the model like any default-model
+/// child (a trusted role mapping for that name may route it).
 pub fn to_request(spec: &FanOutSpec, model: &str) -> Result<ForkJoinRequest, OrchestrationError> {
+    let definition = model
+        .is_empty()
+        .then(|| crate::domain::models::agent::AgentDef::default_worker().name);
     let leaf = |label: String, prompt: String| SpokeSpec {
         id: AgentId::new(),
         label,
@@ -141,7 +149,7 @@ pub fn to_request(spec: &FanOutSpec, model: &str) -> Result<ForkJoinRequest, Orc
         tools_allow: ToolPolicy::InheritFromParent,
         waits_for: Vec::new(),
         role: SpokeRole::Leaf,
-        agent_definition: None,
+        agent_definition: definition.clone(),
     };
     let request = match spec {
         FanOutSpec::Identical { count, prompt } => {
@@ -205,7 +213,7 @@ pub fn to_request(spec: &FanOutSpec, model: &str) -> Result<ForkJoinRequest, Orc
                             concurrency: *grandchildren,
                             wait_policy: WaitPolicy::All,
                         },
-                        agent_definition: None,
+                        agent_definition: definition.clone(),
                     }
                 })
                 .collect();
@@ -293,6 +301,38 @@ mod tests {
                 "empty spoke model → provider 400 'Empty input messages'"
             );
         }
+    }
+
+    #[test]
+    fn an_empty_model_leaves_every_spoke_unpinned_under_the_default_definition() {
+        let default_name = crate::domain::models::agent::AgentDef::default_worker().name;
+        for spec in ["2 hello", "nested 1 2 hello"] {
+            let request = to_request(&parse_fanout(Some(spec)).unwrap(), "").unwrap();
+            let mut seen = 0;
+            let mut visit = |spoke: &SpokeSpec| {
+                assert!(spoke.effective_model.is_empty());
+                assert_eq!(
+                    spoke.agent_definition.as_deref(),
+                    Some(default_name.as_str())
+                );
+                seen += 1;
+            };
+            for spoke in &request.spokes {
+                visit(spoke);
+                if let SpokeRole::Coordinator { grandchildren, .. } = &spoke.role {
+                    grandchildren.iter().for_each(&mut visit);
+                }
+            }
+            assert!(seen >= 2);
+        }
+        // An explicit model stays pinned and carries no definition.
+        let request = to_request(&parse_fanout(Some("2 hello")).unwrap(), "chosen").unwrap();
+        assert!(
+            request
+                .spokes
+                .iter()
+                .all(|s| s.effective_model == "chosen" && s.agent_definition.is_none())
+        );
     }
 
     #[test]

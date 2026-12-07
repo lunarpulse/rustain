@@ -624,18 +624,44 @@ impl Drop for TuiTurnLifecycle {
     fn drop(&mut self) {
         #[cfg(feature = "session-visit")]
         let history = self.visit_history.as_deref();
+        let mut aborted = false;
         for (_root, producer) in self.producers.drain() {
             producer.steering.close();
             producer.cancel.cancel();
             if let Some(task) = producer.task_abort {
                 task.abort();
+                aborted = true;
             }
             #[cfg(feature = "session-visit")]
             if let Some(history) = history {
                 history.discard_offers(&_root);
             }
         }
+        // An aborted producer's admitted call settles its receipt from a detached
+        // task: shutdown waits for it (bounded) so the row is not lost to exit.
+        if aborted
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+            && runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            let settled =
+                tokio::task::block_in_place(|| runtime.block_on(await_outstanding_receipts()));
+            if !settled {
+                tracing::error!(
+                    "Usage receipts of interrupted calls were not all settled at shutdown"
+                );
+            }
+        }
     }
+}
+
+/// Wait, bounded, for the usage receipts of calls that were interrupted or
+/// aborted (a TUI interrupt or quit retires the producer task) to be appended.
+/// Quit and shutdown paths call this before the process exits; the first yield
+/// and short pause let an aborted producer's own drop start its settlement.
+pub async fn await_outstanding_receipts() -> bool {
+    tokio::task::yield_now().await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    super::turn::await_receipt_settlements(std::time::Duration::from_secs(3)).await
 }
 
 #[cfg(all(test, feature = "session-visit"))]

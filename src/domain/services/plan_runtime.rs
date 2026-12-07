@@ -28,8 +28,11 @@ type TaskSummary = (
 
 /// Story 23.6 AC4: resolves a delegated plan task's model route (explicit
 /// definition model > role mapping > default) at the launch boundary.
-pub type RouteHook =
-    Arc<dyn Fn(&AgentDef, &mut crate::domain::models::AgentLaunchSpec, &str) + Send + Sync>;
+pub type RouteHook = Arc<
+    dyn Fn(&AgentDef, &mut crate::domain::models::AgentLaunchSpec, &str) -> Result<(), String>
+        + Send
+        + Sync,
+>;
 
 pub struct PlanRuntime {
     route_hook: arc_swap::ArcSwapOption<RouteHook>,
@@ -89,6 +92,8 @@ pub enum TaskTurnOutcome {
 pub enum DelegateTaskError {
     #[error("subagent runner failed: {0}")]
     LaunchFailed(#[from] crate::domain::models::SubagentError),
+    #[error("{0}")]
+    RouteRefused(String),
     #[error("plan {plan_id} is being cancelled; no further task is launched")]
     PlanCancelling { plan_id: String },
     #[error("plan {plan_id} or task {task_number} not found at delegate_task call site")]
@@ -109,6 +114,22 @@ impl PlanRuntime {
     /// never a first provider's stale policy.
     pub fn set_route_hook(&self, hook: RouteHook) {
         self.route_hook.store(Some(Arc::new(hook)));
+    }
+
+    /// Resolve the delegated spec's route before any plan state changes; a
+    /// refusal leaves the task Pending.
+    fn apply_route(
+        &self,
+        agent_def: &AgentDef,
+        spec: &mut crate::domain::models::AgentLaunchSpec,
+        session: &str,
+    ) -> Result<(), DelegateTaskError> {
+        match self.route_hook.load_full() {
+            Some(hook) => {
+                (hook.as_ref())(agent_def, spec, session).map_err(DelegateTaskError::RouteRefused)
+            }
+            None => Ok(()),
+        }
     }
 
     pub fn start(
@@ -1401,7 +1422,7 @@ impl PlanRuntime {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let agent_name = agent_def.name.clone();
 
-        let (mut spec, is_sub_task) = if let Some(sub_number) = active_sub {
+        let (spec, is_sub_task) = if let Some(sub_number) = active_sub {
             // Delegating a sub-task
             let sub_idx = (sub_number - 1) as usize;
             if sub_idx >= plan.tasks[idx].sub_tasks.len()
@@ -1412,7 +1433,7 @@ impl PlanRuntime {
                     task_number,
                 });
             }
-            let spec = LaunchSpecBuilder::from_sub_task(
+            let mut spec = LaunchSpecBuilder::from_sub_task(
                 &plan.tasks[idx],
                 &plan.tasks[idx].sub_tasks[sub_idx],
                 agent_def,
@@ -1421,6 +1442,7 @@ impl PlanRuntime {
                 None,
                 &restrictions,
             );
+            self.apply_route(agent_def, &mut spec, conversation_id.as_str())?;
             plan.tasks[idx].sub_tasks[sub_idx].delegated_to = Some(DelegationInfo {
                 agent_name: agent_name.clone(),
                 agent_id: None,
@@ -1438,7 +1460,7 @@ impl PlanRuntime {
                     task_number,
                 });
             }
-            let spec = LaunchSpecBuilder::from_plan_task(
+            let mut spec = LaunchSpecBuilder::from_plan_task(
                 &plan.tasks[idx],
                 agent_def,
                 default_model,
@@ -1446,6 +1468,7 @@ impl PlanRuntime {
                 None,
                 &restrictions,
             );
+            self.apply_route(agent_def, &mut spec, conversation_id.as_str())?;
             plan.tasks[idx].delegated_to = Some(DelegationInfo {
                 agent_name: agent_name.clone(),
                 agent_id: None,
@@ -1456,9 +1479,7 @@ impl PlanRuntime {
             plan.tasks[idx].started_at_ms = Some(now_ms);
             (spec, false)
         };
-        if let Some(hook) = self.route_hook.load_full() {
-            (hook.as_ref())(agent_def, &mut spec, conversation_id.as_str());
-        }
+        // (the route hook already ran, before the task was marked Running)
 
         {
             let mut plans = self.plans.write().unwrap();

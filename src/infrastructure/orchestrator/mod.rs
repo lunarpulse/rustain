@@ -511,7 +511,10 @@ async fn dispatch_launch_routed(
 
     let mut launch_spec = launch_spec_for(spec);
     if let Some(router) = router {
-        router.route_spoke(&mut launch_spec, "").await;
+        if let Err(refusal) = router.route_spoke(&mut launch_spec, "").await {
+            let _ = authority.settle(&gate_token.id).await;
+            return Err(OrchestrationError::SpawnRefused(refusal));
+        }
     }
     if launch_spec.effective_model.is_empty() {
         let _ = authority.settle(&gate_token.id).await;

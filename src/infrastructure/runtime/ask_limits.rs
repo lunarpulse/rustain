@@ -151,15 +151,13 @@ impl AskExecution {
         self.daily_limit_usd.is_some() || self.max_cost_usd.is_some()
     }
 
-    /// Whether a money limit is configured and `(provider entry, model)` shares its
-    /// model id with another configured entry without a tariff of its own: a capped
-    /// admission to it is refused rather than priced at a guessed tariff.
+    /// Whether a money limit is configured and `(provider entry, model)` has no
+    /// unambiguous tariff (none at all, or its model id is shared with another
+    /// configured entry without a tariff of its own): a capped admission to it is
+    /// refused before any request rather than priced at a guess or stopped after
+    /// the spend.
     pub(super) fn tariff_refused(&self, provider: &str, model: &str) -> bool {
-        self.money_configured()
-            && matches!(
-                tariff(&self.pricing, &self.serving, provider, model),
-                Err(AMBIGUOUS_TARIFF)
-            )
+        self.money_configured() && tariff(&self.pricing, &self.serving, provider, model).is_err()
     }
 
     // A denied call never reaches this point. The driver caps the total number
@@ -717,6 +715,10 @@ mod tests {
         let mut execution = AskExecution::new(None, None, Some(1.0), &config, tx).unwrap();
         assert!(!execution.tariff_refused("alpha", "shared"));
         assert!(execution.tariff_refused("bravo", "shared"));
+        assert!(
+            execution.tariff_refused("alpha", "unpriced-model"),
+            "an unpriced candidate is refused before admission"
+        );
         let mut entry = ledger_row(
             &UsageInfo::from_inclusive_counts(0, 0, None, None, None),
             "shared",

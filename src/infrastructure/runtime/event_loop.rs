@@ -88,6 +88,9 @@ pub(super) fn launch_wave_request(
         return;
     };
 
+    if let Some(provider) = get_subagent_provider(&app_state.agent_core) {
+        provider.bind_spoke_session(conversation_id.as_str());
+    }
     let event_bus = app_state.event_bus.clone();
     let wave_cancel = tokio_util::sync::CancellationToken::new();
     state.wave_cancel = Some(wave_cancel.clone());
@@ -4304,7 +4307,7 @@ pub async fn run(
                                                 *coordinators = effective_n.min(cap.max(1));
                                             }
                                         }
-                                        match crate::adapters::tui::fanout_spec::to_request(&pending.spec, effective_model(&state, config)) {
+                                        match crate::adapters::tui::fanout_spec::to_request(&pending.spec, state.selected_model.as_deref().unwrap_or("")) {
                                             Ok(request) => {
                                                 launch_wave_request(
                                                     &mut state,
@@ -6781,6 +6784,9 @@ pub async fn run(
         &mut streaming,
         &mut state.pending_resolved_model,
     );
+    if !super::tui_turn_lifecycle::await_outstanding_receipts().await {
+        tracing::error!("Usage receipts of interrupted calls were not all settled at quit");
+    }
 
     // Await any in-flight save before shutdown persist
     if let Some(prev) = _pending_save.take() {

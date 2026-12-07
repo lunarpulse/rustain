@@ -464,6 +464,10 @@ impl LocalTurnDriver {
         let mut decorations: Vec<Decoration> = Vec::new();
         // Story 7.4 AC7: reshape messages when compaction is present
         crate::domain::services::compaction::shape_compacted_messages(conversation, &mut messages);
+        // The undecorated history, kept only when the primary's window is known:
+        // an oversized request is trimmed from it and the decorations replayed
+        // on the survivors, so required context is never trimmed away.
+        let base_messages = primary_window.map(|_| messages.clone());
 
         // Plan mode reminder injection (Story 6-0d AC2/AC8)
         if security.current_mode() == PermissionMode::Plan {
@@ -836,7 +840,7 @@ impl LocalTurnDriver {
             }
             None => all_tool_defs,
         };
-        let route = resolve_route(!tool_defs.is_empty());
+        let mut route = resolve_route(!tool_defs.is_empty());
         // Story 9.5 — emit telemetry after tool list is built (AC-9-5-7).
         {
             use crate::infrastructure::telemetry::{ProviderId, emit_tool_after_render};
@@ -878,6 +882,45 @@ impl LocalTurnDriver {
                 activation,
                 workspace_path,
             );
+        // The PRIMARY's own request is fit to its own window too: trim history
+        // first, then attach the decorations to what survived; a routed turn
+        // whose required material cannot fit is refused before any request.
+        let mut primary_max_tokens = 8192u32;
+        if let (Some(window), Some(base)) = (primary_window, base_messages) {
+            let probe = CompletionOptions {
+                session_id: None,
+                model: String::new(),
+                max_tokens: 0,
+                system_prompt: system_prompt.clone(),
+                temperature: None,
+                tools: tool_defs.clone(),
+            };
+            let extra = decoration_tokens(&decorations);
+            let (fitted, reserve, trimmed) = fit_destination(base, &probe, window, 8192, extra);
+            let fits =
+                crate::infrastructure::runtime::failover::estimated_request_tokens(&fitted, &probe)
+                    + extra
+                    + reserve as usize
+                    <= window as usize;
+            if !fits && matches!(route, TurnRoute::Failover(_)) {
+                route = TurnRoute::Refused(format!(
+                    "{}: the request does not fit the primary model's context window.",
+                    crate::domain::models::failover::REFUSAL_NOTICE_PREFIX
+                ));
+            } else {
+                if trimmed {
+                    messages = fitted;
+                    replay_decorations(
+                        &mut messages,
+                        &decorations,
+                        &text,
+                        conversation,
+                        fs_storage,
+                    );
+                }
+                primary_max_tokens = reserve;
+            }
+        }
         // Each replacement destination's own request material, assembled now from
         // the same canonical turn: history trimmed to ITS window, the recorded
         // decorations replayed, the skill catalog capped to ITS window.
@@ -904,13 +947,6 @@ impl LocalTurnDriver {
                 crate::domain::services::compaction::shape_compacted_messages(
                     conversation,
                     &mut alternate,
-                );
-                replay_decorations(
-                    &mut alternate,
-                    &decorations,
-                    &text,
-                    conversation,
-                    fs_storage,
                 );
                 let catalog =
                     crate::infrastructure::runtime::skill_catalog::render_turn_skill_catalog(
@@ -942,7 +978,16 @@ impl LocalTurnDriver {
                     temperature: None,
                     tools: tool_defs.clone(),
                 };
-                let (alternate, max_tokens) = fit_destination(alternate, &probe, window, 8192);
+                let extra = decoration_tokens(&decorations);
+                let (mut alternate, max_tokens, _) =
+                    fit_destination(alternate, &probe, window, 8192, extra);
+                replay_decorations(
+                    &mut alternate,
+                    &decorations,
+                    &text,
+                    conversation,
+                    fs_storage,
+                );
                 destinations.push(Some(turn::DestinationRequest {
                     messages: alternate,
                     system_prompt,
@@ -956,7 +1001,7 @@ impl LocalTurnDriver {
         let options = CompletionOptions {
             session_id: Some(conversation.id.clone()),
             model: resolved.model.clone(),
-            max_tokens: 8192,
+            max_tokens: primary_max_tokens,
             system_prompt: system_prompt.clone(),
             temperature: None,
             tools: tool_defs,
@@ -1059,29 +1104,47 @@ impl LocalTurnDriver {
     }
 }
 
-/// Fit a destination's request to ITS window from the same canonical turn: keep
-/// the wanted output reservation when the request fits with it; otherwise
-/// reserve at most a quarter of the window for output and drop the oldest whole
-/// prompt-led exchanges (tool pairs are never split, the latest user prompt is
-/// never dropped) until the rest fits. If nothing fits, the largest cut is
-/// returned and the switch's fit check refuses it.
+/// Rough tokens the recorded decorations add to a request (four characters a
+/// token, a fixed amount per image), so trimming leaves room for them.
+fn decoration_tokens(decorations: &[Decoration]) -> usize {
+    decorations
+        .iter()
+        .map(|decoration| match decoration {
+            Decoration::FirstUserPrefix(text)
+            | Decoration::MatchingOrLastPrefix(text)
+            | Decoration::LastUserPrefix(text) => text.len().div_ceil(4) + 1,
+            Decoration::Images(images) => images.len() * 1_600,
+            Decoration::Rehydrate => 0,
+        })
+        .sum()
+}
+
+/// Fit a request to ITS window from the same canonical turn, BEFORE the
+/// decorations (`extra` tokens) are attached: keep the wanted output reservation
+/// when the request fits with it; otherwise reserve at most a quarter of the
+/// window for output and drop the oldest whole prompt-led exchanges (tool pairs
+/// are never split, the latest user prompt is never dropped) until the rest
+/// fits. Returns the messages, the output reservation and whether history was
+/// dropped. If nothing fits, the largest cut is returned and the caller refuses.
 fn fit_destination(
     mut messages: Vec<Message>,
     probe: &CompletionOptions,
     window: u32,
     wanted: u32,
-) -> (Vec<Message>, u32) {
+    extra: usize,
+) -> (Vec<Message>, u32, bool) {
     use crate::infrastructure::runtime::failover::estimated_request_tokens;
     let window = window as usize;
-    if estimated_request_tokens(&messages, probe) + wanted as usize <= window {
-        return (messages, wanted);
+    if estimated_request_tokens(&messages, probe) + extra + wanted as usize <= window {
+        return (messages, wanted, false);
     }
     let reserve = wanted.min(window as u32 / 4);
-    let budget = window.saturating_sub(reserve as usize);
+    let budget = window.saturating_sub(reserve as usize + extra);
     if estimated_request_tokens(&messages, probe) <= budget {
-        return (messages, reserve);
+        return (messages, reserve, false);
     }
     let starts_exchange = |m: &Message| m.role == MessageRole::User && m.tool_results.is_empty();
+    let mut trimmed = false;
     if let Some(last) = messages.iter().rposition(starts_exchange) {
         let mut chosen = None;
         for index in (1..=last).filter(|&i| starts_exchange(&messages[i])) {
@@ -1092,9 +1155,10 @@ fn fit_destination(
         }
         if let Some(index) = chosen {
             messages.drain(..index);
+            trimmed = true;
         }
     }
-    (messages, reserve)
+    (messages, reserve, trimmed)
 }
 
 #[async_trait::async_trait]
@@ -1359,5 +1423,62 @@ mod turn_driver_allowlist_tests {
             !context_taint_for_turn(&state),
             "the cached bundle is not the current turn's context while injection is off"
         );
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::*;
+
+    fn message(role: MessageRole, content: String) -> Message {
+        Message {
+            role,
+            content,
+            images: vec![],
+            tool_results: vec![],
+            tool_uses: vec![],
+            context_prefix: None,
+            reasoning_content: None,
+            provider_replay: vec![],
+        }
+    }
+
+    fn probe() -> CompletionOptions {
+        CompletionOptions {
+            session_id: None,
+            model: String::new(),
+            max_tokens: 0,
+            system_prompt: String::new(),
+            temperature: None,
+            tools: vec![],
+        }
+    }
+
+    #[test]
+    fn history_is_trimmed_first_and_the_latest_prompt_survives_for_the_decorations() {
+        let history = vec![
+            message(MessageRole::User, "first".into()),
+            message(MessageRole::Assistant, "x".repeat(48_000)),
+            message(MessageRole::User, "latest".into()),
+        ];
+        let (fitted, reserve, trimmed) = fit_destination(history, &probe(), 8192, 8192, 100);
+        assert!(trimmed);
+        assert_eq!(reserve, 2048);
+        assert_eq!(fitted.len(), 1);
+        assert_eq!(fitted[0].content, "latest");
+        // The surviving first user message is where the replayed decorations land.
+        assert_eq!(fitted[0].role, MessageRole::User);
+    }
+
+    #[test]
+    fn a_request_that_fits_is_untouched_and_decorations_are_budgeted() {
+        let history = vec![message(MessageRole::User, "hi".into())];
+        let (fitted, reserve, trimmed) = fit_destination(history, &probe(), 200_000, 8192, 0);
+        assert_eq!((fitted.len(), reserve, trimmed), (1, 8192, false));
+        let decorations = [
+            Decoration::FirstUserPrefix("a".repeat(400)),
+            Decoration::Images(vec![]),
+        ];
+        assert_eq!(decoration_tokens(&decorations), 101);
     }
 }

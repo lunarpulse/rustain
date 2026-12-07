@@ -16,8 +16,12 @@ pub struct LaunchSpecBuilder;
 /// route when its exact (provider, model) pair has an authorized chain.
 #[async_trait::async_trait]
 pub trait SpokeRouter: Send + Sync {
-    /// Resolve `spec`'s model and route in place.
-    async fn route_spoke(&self, spec: &mut AgentLaunchSpec, session_id: &str);
+    /// Resolve `spec`'s model and route in place. `Err` is a body-free refusal
+    /// (for example a route whose provider entries changed after startup); the
+    /// spoke is then not launched. An empty `session_id` means the router's own
+    /// bound session applies.
+    async fn route_spoke(&self, spec: &mut AgentLaunchSpec, session_id: &str)
+    -> Result<(), String>;
 }
 
 impl LaunchSpecBuilder {
