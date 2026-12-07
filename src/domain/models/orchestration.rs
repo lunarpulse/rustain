@@ -125,6 +125,11 @@ pub struct SpokeSpec {
     pub waits_for: Vec<AgentId>,
     /// Declarative execution behavior. Defaults to a single leaf.
     pub role: SpokeRole,
+    /// Story 23.6: the resolved agent-definition name, when the spoke has one.
+    /// An empty `effective_model` marks the spoke unpinned: the launch resolves
+    /// its model from this definition's role mapping, else the tier default.
+    #[serde(default)]
+    pub agent_definition: Option<String>,
 }
 
 /// The declarative fork-join request handed to `run_fork_join`.
@@ -463,6 +468,7 @@ mod tests {
             tools_allow: ToolPolicy::InheritFromParent,
             waits_for: Vec::new(),
             role: SpokeRole::Leaf,
+            agent_definition: None,
         }
     }
 

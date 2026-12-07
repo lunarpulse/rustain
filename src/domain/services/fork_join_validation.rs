@@ -217,6 +217,7 @@ mod tests {
             tools_allow: ToolPolicy::InheritFromParent,
             waits_for: Vec::new(),
             role: SpokeRole::Leaf,
+            agent_definition: None,
         }
     }
 

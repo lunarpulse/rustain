@@ -74,6 +74,7 @@ use crate::domain::services::authority_ledger::AuthorityLedger;
 use crate::domain::services::fork_join_validation::{
     map_authority_construction_error, validate_nested_request,
 };
+use crate::domain::services::launch_spec_builder::SpokeRouter;
 use crate::domain::services::patch_review::MergeBackPolicy;
 use crate::infrastructure::runtime::event_bus::EventBus;
 use crate::infrastructure::supervisor::{AdmissionClass, Supervisor};
@@ -233,6 +234,9 @@ pub struct ForkJoinExecutor {
     /// Story 17.3c (D1): live session permission-mode source for the merge-back
     /// apply gate. `None` fails closed (treated as Plan → apply refused).
     permission_source: Option<Arc<dyn SecurityPort>>,
+    /// Story 23.6: per-launch model/route resolution for spokes (role map,
+    /// pinned-pair chains). `None` launches with the spoke's own model.
+    spoke_router: Option<Arc<dyn SpokeRouter>>,
 }
 
 /// Cloneable per-wave execution dependencies. Nested recursion carries this
@@ -252,6 +256,7 @@ struct WaveCtx {
     root_authority: CapabilityToken,
     merge_back_policy: MergeBackPolicy,
     permission_source: Option<Arc<dyn SecurityPort>>,
+    spoke_router: Option<Arc<dyn SpokeRouter>>,
 }
 
 impl ForkJoinExecutor {
@@ -291,6 +296,7 @@ impl ForkJoinExecutor {
             rerun_reservations: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             merge_back_policy: MergeBackPolicy::default(),
             permission_source: None,
+            spoke_router: None,
         }
     }
 
@@ -309,6 +315,7 @@ impl ForkJoinExecutor {
             root_authority: self.root_authority.clone(),
             merge_back_policy: self.merge_back_policy,
             permission_source: self.permission_source.clone(),
+            spoke_router: self.spoke_router.clone(),
         }
     }
 
@@ -359,6 +366,13 @@ impl ForkJoinExecutor {
     #[must_use]
     pub fn with_permission_source(mut self, security: Arc<dyn SecurityPort>) -> Self {
         self.permission_source = Some(security);
+        self
+    }
+
+    /// Story 23.6: bind the per-launch model/route resolver for spokes.
+    #[must_use]
+    pub fn with_spoke_router(mut self, router: Arc<dyn SpokeRouter>) -> Self {
+        self.spoke_router = Some(router);
         self
     }
 
@@ -422,6 +436,7 @@ fn launch_spec_for(spec: &SpokeSpec) -> AgentLaunchSpec {
         delegation,
         inherited_skill_restriction: None,
         model_route: None,
+        agent_definition: spec.agent_definition.clone(),
     }
 }
 
@@ -456,6 +471,34 @@ pub async fn dispatch_launch(
     parent: Option<&TaskHandle>,
     agent_id: AgentId,
 ) -> Result<TaskHandle, OrchestrationError> {
+    dispatch_launch_routed(
+        runner,
+        authority,
+        spec,
+        gate_token,
+        wave_cancel,
+        parent,
+        agent_id,
+        None,
+    )
+    .await
+}
+
+/// [`dispatch_launch`] plus Story 23.6 model resolution: after the spawn gate
+/// passes, `router` resolves the spoke's model and route against the CURRENT
+/// trusted failover snapshot, per launch. An unpinned spoke (empty model) that
+/// resolves no model is refused rather than launched on an empty model.
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_launch_routed(
+    runner: &Arc<dyn SubagentRunner>,
+    authority: &Arc<dyn AuthorityProvider>,
+    spec: &SpokeSpec,
+    gate_token: CapabilityToken,
+    wave_cancel: CancellationToken,
+    parent: Option<&TaskHandle>,
+    agent_id: AgentId,
+    router: Option<&Arc<dyn SpokeRouter>>,
+) -> Result<TaskHandle, OrchestrationError> {
     // ── Spawn gate: validate the CHILD token (not the coordinator's). ──
     if let Err(err) = authority
         .validate(&gate_token, &CapabilityFlag::Spawn, &gate_token.scope)
@@ -466,7 +509,17 @@ pub async fn dispatch_launch(
         return Err(OrchestrationError::SpawnRefused(err.to_string()));
     }
 
-    let launch_spec = launch_spec_for(spec);
+    let mut launch_spec = launch_spec_for(spec);
+    if let Some(router) = router {
+        router.route_spoke(&mut launch_spec, "").await;
+    }
+    if launch_spec.effective_model.is_empty() {
+        let _ = authority.settle(&gate_token.id).await;
+        return Err(OrchestrationError::SpawnRefused(format!(
+            "spoke {} has no model and none could be resolved",
+            spec.label
+        )));
+    }
     let cancel = wave_cancel.child_token();
     let handle = match runner.launch(launch_spec, cancel, parent, agent_id).await {
         Ok(h) => h,
@@ -495,6 +548,7 @@ pub async fn dispatch_launch(
 /// Per-spoke dispatch through the sealed `dispatch_launch` chokepoint.
 /// Both the wave loop and `rerun_spoke` reach the launch through this
 /// single intermediary — keeping the `.launch(` site count at exactly 1.
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_one(
     runner: &Arc<dyn SubagentRunner>,
     authority: &Arc<dyn AuthorityProvider>,
@@ -504,9 +558,10 @@ async fn dispatch_one(
     parent: Option<&TaskHandle>,
     coordinator_id: &AgentId,
     rerun_counter: u8,
+    router: Option<&Arc<dyn SpokeRouter>>,
 ) -> Result<TaskHandle, OrchestrationError> {
     let agent_id = nonce_qualified(coordinator_id, &spec.id, rerun_counter);
-    dispatch_launch(
+    dispatch_launch_routed(
         runner,
         authority,
         spec,
@@ -514,6 +569,7 @@ async fn dispatch_one(
         wave_cancel,
         parent,
         agent_id,
+        router,
     )
     .await
 }
@@ -1071,6 +1127,7 @@ impl ForkJoinExecutor {
             prev.parent.as_deref(),
             &prev.coordinator_id,
             rerun_counter,
+            self.spoke_router.as_ref(),
         )
         .await;
 
@@ -2005,6 +2062,7 @@ impl WaveCtx {
                             parent.as_deref(),
                             &wave_nonce_for_dispatch,
                             0,
+                            ctx.spoke_router.as_ref(),
                         )
                         .await;
                         let (
@@ -2835,6 +2893,7 @@ mod tests {
             tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
             waits_for: Vec::new(),
             role: SpokeRole::Leaf,
+            agent_definition: None,
         };
 
         assert_eq!(
@@ -3160,6 +3219,7 @@ mod tests {
                 tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
                 waits_for: Vec::new(),
                 role: SpokeRole::Leaf,
+                agent_definition: None,
             }],
             wait_policy: crate::domain::models::orchestration::WaitPolicy::All,
             concurrency: 1,
@@ -3188,6 +3248,7 @@ mod tests {
                 tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
                 waits_for: Vec::new(),
                 role: SpokeRole::Leaf,
+                agent_definition: None,
             }],
             wait_policy: crate::domain::models::orchestration::WaitPolicy::All,
             concurrency: 1,
@@ -3259,6 +3320,7 @@ mod tests {
             tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
             waits_for: Vec::new(),
             role: crate::domain::models::orchestration::SpokeRole::Leaf,
+            agent_definition: None,
         };
         let b = SpokeSpec {
             id: AgentId::new(),
@@ -3269,6 +3331,7 @@ mod tests {
             tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
             waits_for: Vec::new(),
             role: crate::domain::models::orchestration::SpokeRole::Leaf,
+            agent_definition: None,
         };
         let c = SpokeSpec {
             id: AgentId::new(),
@@ -3279,6 +3342,7 @@ mod tests {
             tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
             waits_for: vec![a.id.clone(), b.id.clone()],
             role: crate::domain::models::orchestration::SpokeRole::Leaf,
+            agent_definition: None,
         };
         let request = crate::domain::ports::ForkJoinRequest {
             coordinator: AgentId::root(),
@@ -3335,6 +3399,7 @@ mod tests {
                 tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
                 waits_for: Vec::new(),
                 role: SpokeRole::Leaf,
+                agent_definition: None,
             }],
             wait_policy: crate::domain::models::orchestration::WaitPolicy::All,
             concurrency: 1,
@@ -3530,6 +3595,7 @@ mod tests {
                     tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
                     waits_for: Vec::new(),
                     role: SpokeRole::Leaf,
+                    agent_definition: None,
                 },
                 SpokeSpec {
                     id: AgentId::new(),
@@ -3540,6 +3606,7 @@ mod tests {
                     tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
                     waits_for: Vec::new(),
                     role: SpokeRole::Leaf,
+                    agent_definition: None,
                 },
             ],
             wait_policy: crate::domain::models::orchestration::WaitPolicy::All,
@@ -3639,6 +3706,7 @@ mod tests {
             tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
             waits_for: vec![],
             role: crate::domain::models::orchestration::SpokeRole::Leaf,
+            agent_definition: None,
         };
         let c = SpokeSpec {
             id: AgentId::parse("logical-c").unwrap(),
@@ -3649,6 +3717,7 @@ mod tests {
             tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
             waits_for: vec![a.id.clone()],
             role: crate::domain::models::orchestration::SpokeRole::Leaf,
+            agent_definition: None,
         };
         let d = SpokeSpec {
             id: AgentId::parse("logical-d").unwrap(),
@@ -3659,6 +3728,7 @@ mod tests {
             tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
             waits_for: vec![],
             role: crate::domain::models::orchestration::SpokeRole::Leaf,
+            agent_definition: None,
         };
         let request = ForkJoinRequest {
             coordinator: AgentId::root(),

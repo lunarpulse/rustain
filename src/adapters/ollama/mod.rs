@@ -144,8 +144,16 @@ impl StreamingProvider for OllamaAdapter {
             ));
         }
 
-        let request_body =
-            OllamaChatRequest::from((messages.as_slice(), &options, self.model.as_str()));
+        let request_body = OllamaChatRequest::from((
+            messages.as_slice(),
+            &options,
+            // A routed call names its own model; an empty one keeps the entry default.
+            if options.model.is_empty() {
+                self.model.as_str()
+            } else {
+                options.model.as_str()
+            },
+        ));
         let url = format!("{}/api/chat", self.base_url);
 
         tracing::debug!(
@@ -177,10 +185,10 @@ impl StreamingProvider for OllamaAdapter {
                         .text()
                         .await
                         .unwrap_or_else(|_| "unknown".to_string());
-                    Err(ProviderError::ConnectionFailed(format!(
-                        "Server error {}: {}",
-                        status_code, body
-                    )))
+                    Err(ProviderError::ServerError {
+                        status: status_code,
+                        detail: body,
+                    })
                 }
                 _ => {
                     let body = response

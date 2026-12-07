@@ -63,8 +63,8 @@ fn semver(value: &str) -> Option<[(usize, &str); 3]> {
 /// admission rejection (a 4xx): never after a 5xx or any ambiguous delivery, and
 /// never again on a second, higher required version.
 pub(super) fn may_negotiate(status: u16, already_negotiated: bool) -> bool {
-    // 429 is throttling, not a version rejection.
-    !already_negotiated && (400..500).contains(&status) && status != 429
+    // 408 (timeout) and 429 (throttling) are not version rejections.
+    !already_negotiated && (400..500).contains(&status) && !matches!(status, 408 | 429)
 }
 
 #[cfg(test)]
@@ -76,7 +76,7 @@ mod negotiation_tests {
         assert!(may_negotiate(400, false));
         assert!(may_negotiate(426, false));
         assert!(!may_negotiate(400, true), "never a second negotiation");
-        for status in [429, 500, 502, 503, 504, 529, 200] {
+        for status in [408, 429, 500, 502, 503, 504, 529, 200] {
             assert!(!may_negotiate(status, false), "{status}");
         }
     }

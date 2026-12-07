@@ -64,6 +64,13 @@ const A_BODY_CANARY: &str = "FO236-A-PROVIDER-BODY-CANARY";
 const A_ANSWER: &str = "FO236-ANSWER-FROM-A";
 const B_ANSWER: &str = "FO236-ANSWER-FROM-B";
 const FILE_CANARY: &str = "FO236-WORKSPACE-FILE-CANARY";
+/// Written once, by appending, by the one counted `Bash` call of the tool test.
+const EFFECT_TOKEN: &str = "FO236-EFFECT-TOKEN-7f3a91c2";
+/// Total requests the OpenAI-wire transport makes for a 429 it keeps retrying
+/// (`ATTEMPTS` in `src/adapters/provider/http_retry.rs`: the first send plus five
+/// retries). A 429 is an admission rejection, so routed calls still resend it;
+/// a 5xx is not resent on a routed call (exactly one request).
+const ADMISSION_ATTEMPTS: usize = 6;
 const SWITCH_PREFIX: &str = "Provider switch";
 
 // ───────────────────────── scripted loopback provider ─────────────────────────
@@ -74,8 +81,8 @@ const SWITCH_PREFIX: &str = "Provider switch";
 enum Action {
     /// 200 SSE stream: `text`, then terminal and usage.
     Answer(String),
-    /// 200 SSE stream asking for one `Read` of `fixture.txt`.
-    ReadTool,
+    /// 200 SSE stream asking for one non-idempotent `Bash` append of a token.
+    EffectTool,
     /// A complete non-2xx HTTP answer.
     Http {
         status: u16,
@@ -106,10 +113,11 @@ fn answer_sse(text: &str) -> String {
     ])
 }
 
-fn read_tool_sse() -> String {
+fn effect_tool_sse() -> String {
     sse(&[
         json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"fo236-read",
-            "type":"function","function":{"name":"Read","arguments":"{\"file_path\":\"fixture.txt\"}"}}]},
+            "type":"function","function":{"name":"Bash","arguments":json!({"command":
+                format!("printf '%s\\n' {EFFECT_TOKEN} >> effect.log")}).to_string()}}]},
             "finish_reason":"tool_calls"}]}),
         json!({"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}}),
     ])
@@ -335,8 +343,15 @@ async fn serve(mut socket: TcpStream, state: Arc<ServerState>) {
             )
             .await
         }
-        Action::ReadTool => {
-            respond(&mut socket, 200, "text/event-stream", &[], &read_tool_sse()).await
+        Action::EffectTool => {
+            respond(
+                &mut socket,
+                200,
+                "text/event-stream",
+                &[],
+                &effect_tool_sse(),
+            )
+            .await
         }
         Action::Http {
             status,
@@ -649,6 +664,18 @@ async fn read_until(stream: &mut UnixStream, obs: &mut Observed, done: impl Fn(&
             .unwrap_or_else(|_| panic!("timed out waiting for the turn to end\n{}", obs.raw))
             .expect("decode daemon frame")
             .unwrap_or_else(|| panic!("daemon closed the attachment early\n{}", obs.raw));
+        if let DaemonFrame::ApprovalRequest { request_id, .. } = &frame {
+            // The writer answers the daemon's tool approval (exactly one effect call).
+            write_frame(
+                stream,
+                &ClientFrame::ApprovalResponse {
+                    request_id: request_id.clone(),
+                    outcome: rustain::domain::models::ApprovalOutcome::Once,
+                },
+            )
+            .await
+            .expect("answer the approval");
+        }
         obs.push(&frame);
     }
 }
@@ -775,6 +802,36 @@ fn assert_no_leak(outcome: &Outcome, fx: &Fx, allow: &[&str]) {
     );
 }
 
+/// Every attachment authorised to receive turn frames (the same session's
+/// observers) must have received the one switch notice, the one terminal and
+/// only the alternative's text: a dropped observer stream fails here.
+fn assert_observers_saw_the_switch(out: &Outcome, conversation: &Option<String>) {
+    for (name, obs) in [
+        ("local observer", &out.local_observer),
+        ("peer observer", &out.peer_observer),
+    ] {
+        let switches = obs.switch_notices();
+        assert_eq!(
+            switches.len(),
+            1,
+            "{name}: expected one notice\n{}",
+            obs.raw
+        );
+        assert_eq!(
+            &switches[0].0, conversation,
+            "{name}: another session's notice"
+        );
+        assert_body_free(&switches[0].1);
+        assert_eq!(
+            obs.completes(),
+            1,
+            "{name}: expected one terminal\n{}",
+            obs.raw
+        );
+        assert_eq!(obs.texts(), B_ANSWER, "{name}: answer text");
+    }
+}
+
 /// Zero replacement requests, taken after the process ended, with the third
 /// listener untouched and no switch notice anywhere.
 fn assert_no_replacement(fx: &Fx, outcome: &Outcome, a_requests: usize) {
@@ -786,6 +843,11 @@ fn assert_no_replacement(fx: &Fx, outcome: &Outcome, a_requests: usize) {
         ("local observer", &outcome.local_observer),
         ("peer observer", &outcome.peer_observer),
     ] {
+        assert!(
+            obs.turn_over(),
+            "{name} never saw the turn's terminal outcome\n{}",
+            obs.raw
+        );
         assert!(
             obs.switch_notices().is_empty(),
             "{name} saw a switch notice: {:?}",
@@ -868,26 +930,8 @@ async fn positive_control(a_script: Vec<Action>, a_min_requests: usize, a_exact:
     );
     assert!(switches[0].0.is_some(), "the notice names its conversation");
 
-    // The same session's observers see the same single notice; nobody sees
-    // a notice that does not belong to this session.
-    for (name, obs) in [
-        ("local observer", &out.local_observer),
-        ("peer observer", &out.peer_observer),
-    ] {
-        assert!(
-            obs.switch_notices().len() <= 1,
-            "{name}: more than one notice {:?}",
-            obs.switch_notices()
-        );
-        for (conversation, message) in obs.switch_notices() {
-            assert_eq!(
-                conversation, switches[0].0,
-                "{name}: another session's notice"
-            );
-            assert_body_free(&message);
-        }
-        assert!(obs.completes() <= 1, "{name}: more than one terminal");
-    }
+    // The same session's observers each see the same single notice and terminal.
+    assert_observers_saw_the_switch(&out, &switches[0].0);
     assert_no_leak(&out, &fx, &[]);
 }
 
@@ -899,16 +943,16 @@ async fn service_unavailable_at_primary_then_alternative_answers() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn typed_temporary_throttle_at_primary_then_alternative_answers() {
-    // A 429 admission rejection may be resent before acceptance (zero hint =>
-    // no wait), so the count at the primary is bounded below, not pinned.
+    // A 429 admission rejection is resent before acceptance (zero hint => no
+    // wait) up to the transport's documented attempt count, then surfaces typed.
     positive_control(
         vec![Action::Http {
             status: 429,
             headers: vec![("retry-after", "0")],
             body: json!({"error":{"type":"rate_limit_error","message":A_BODY_CANARY}}).to_string(),
         }],
-        1,
-        None,
+        ADMISSION_ATTEMPTS,
+        Some(ADMISSION_ATTEMPTS),
     )
     .await;
 }
@@ -934,6 +978,7 @@ async fn connection_never_established_to_primary_then_alternative_answers() {
     assert_body_free(&out.writer.switch_notices()[0].1);
     assert_eq!(out.writer.completes(), 1);
     assert_eq!(out.writer.texts(), B_ANSWER);
+    assert_observers_saw_the_switch(&out, &out.writer.switch_notices()[0].0);
     fx.assert_unrelated_listener_untouched();
     assert_no_leak(&out, &fx, &[]);
 }
@@ -943,10 +988,13 @@ async fn connection_never_established_to_primary_then_alternative_answers() {
 /// A daemon daily budget is not enforced at a replacement admission, so a
 /// configured limit pins the primary: the eligible failure ends the turn and no
 /// alternative is offered. The limit here is far from reached, so this also
-/// pins the *current* behaviour that "limit not reached" does not unlock the
+/// pins the *current*, by-design behaviour (pinned, not "rechecked": the daemon has
+/// no surface that enforces the daily limit at a replacement admission, so there
+/// is no successful capped switch on this surface to distinguish it from
+/// "disabled"; a rechecking daemon would need its own witness) that "limit not reached" does not unlock the
 /// switch on this surface (`src/adapters/daemon/runtime.rs`: `route.pinned()`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn daily_budget_configured_offers_no_alternative() {
+async fn daily_budget_pins_the_primary_by_design() {
     let mut fx = Fx::start(
         vec![unavailable()],
         vec![Action::Answer(B_ANSWER.into())],
@@ -979,11 +1027,7 @@ async fn same_route_without_daily_budget_switches() {
 
 // ───────────────────────────── negative controls ─────────────────────────────
 
-async fn negative(
-    a_script: Vec<Action>,
-    a_requests: Option<usize>,
-    failover: bool,
-) -> (Fx, Outcome) {
+async fn negative(a_script: Vec<Action>, a_requests: usize, failover: bool) -> (Fx, Outcome) {
     let mut fx = Fx::start(
         a_script,
         vec![Action::Answer(B_ANSWER.into())],
@@ -992,13 +1036,7 @@ async fn negative(
     )
     .await;
     let out = run_turn(&mut fx, &format!("please answer {PROMPT_CANARY}"), 1).await;
-    match a_requests {
-        Some(n) => assert_no_replacement(&fx, &out, n),
-        None => {
-            assert!(fx.a.chat_count() >= 1);
-            assert_no_replacement(&fx, &out, fx.a.chat_count());
-        }
-    }
+    assert_no_replacement(&fx, &out, a_requests);
     // Without a route the ordinary provider error rendering applies unchanged.
     let allow: &[&str] = if failover { &[] } else { &[A_BODY_CANARY] };
     assert_no_leak(&out, &fx, allow);
@@ -1017,7 +1055,7 @@ async fn hard_quota_at_primary_is_terminal() {
                 "message":A_BODY_CANARY}})
             .to_string(),
         }],
-        None,
+        ADMISSION_ATTEMPTS,
         true,
     )
     .await;
@@ -1032,7 +1070,7 @@ async fn opaque_rate_limit_without_typed_evidence_is_terminal() {
             headers: vec![("retry-after", "0")],
             body: json!({"error":{"message":A_BODY_CANARY}}).to_string(),
         }],
-        None,
+        ADMISSION_ATTEMPTS,
         true,
     )
     .await;
@@ -1042,22 +1080,17 @@ async fn opaque_rate_limit_without_typed_evidence_is_terminal() {
 /// delivery may have happened, so the outcome is ambiguous and terminal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ambiguous_drop_after_the_request_is_terminal() {
-    negative(vec![Action::DropAfterRequest], Some(1), true).await;
+    negative(vec![Action::DropAfterRequest], 1, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn disconnect_before_the_first_token_is_terminal() {
-    negative(vec![Action::CloseBeforeFirstToken], Some(1), true).await;
+    negative(vec![Action::CloseBeforeFirstToken], 1, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn disconnect_after_the_first_token_is_terminal() {
-    let (_fx, out) = negative(
-        vec![Action::CloseAfterFirstToken(A_ANSWER.into())],
-        Some(1),
-        true,
-    )
-    .await;
+    let (_fx, out) = negative(vec![Action::CloseAfterFirstToken(A_ANSWER.into())], 1, true).await;
     // What the client already saw is the primary's own fragment, never B's.
     assert!(!out.writer.texts().contains(B_ANSWER));
 }
@@ -1070,7 +1103,7 @@ async fn authentication_failure_at_primary_is_terminal() {
             headers: vec![],
             body: json!({"error":{"message":A_BODY_CANARY}}).to_string(),
         }],
-        Some(1),
+        1,
         true,
     )
     .await;
@@ -1079,7 +1112,7 @@ async fn authentication_failure_at_primary_is_terminal() {
 /// Without a `[failover]` table the same eligible 503 simply ends the turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_failover_table_means_no_alternative() {
-    let (_fx, out) = negative(vec![unavailable()], None, false).await;
+    let (_fx, out) = negative(vec![unavailable()], 1, false).await;
     assert!(
         out.writer
             .notices()
@@ -1088,30 +1121,33 @@ async fn no_failover_table_means_no_alternative() {
     );
 }
 
-/// The primary answers with a real tool call, the daemon runs it (the file
-/// content reaches the continuation request), and the continuation then fails
-/// eligibly: output and a tool effect already exist, so no replacement.
+/// The primary answers with a real, non-idempotent tool call (`Bash` appends a
+/// unique token to `effect.log`); the daemon runs it exactly once, and the
+/// continuation then fails eligibly: a tool effect already exists, so no
+/// replacement is admitted and the effect is not repeated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tool_call_then_failed_continuation_admits_no_replacement() {
     let mut fx = Fx::start(
-        vec![Action::ReadTool, unavailable()],
+        vec![Action::EffectTool, unavailable()],
         vec![Action::Answer(B_ANSWER.into())],
         true,
         false,
     )
     .await;
-    let out = run_turn(&mut fx, &format!("please read {PROMPT_CANARY}"), 2).await;
+    let out = run_turn(&mut fx, &format!("please run {PROMPT_CANARY}"), 2).await;
     assert_no_replacement(&fx, &out, 2);
-    let a = fx.a.chat();
-    assert!(
-        a[1].to_string().contains(FILE_CANARY),
-        "the tool really ran: its result must be in the continuation request"
+    let effect = std::fs::read_to_string(fx.env.workspace.join("effect.log"))
+        .expect("the counted tool call ran");
+    assert_eq!(
+        effect,
+        format!("{EFFECT_TOKEN}\n"),
+        "exactly one execution of the effect"
     );
     assert!(
         out.writer
             .seen
             .iter()
-            .any(|(_, s)| matches!(s, Seen::ToolResult(c) if c.contains(FILE_CANARY))),
+            .any(|(_, s)| matches!(s, Seen::ToolResult(_))),
         "the client saw the tool result"
     );
     assert_no_leak(&out, &fx, &[]);

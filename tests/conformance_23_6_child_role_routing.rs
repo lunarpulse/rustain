@@ -53,6 +53,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Barrier, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
+use futures::stream::BoxStream;
 use rustain::adapters::agent_registry::AgentRegistry;
 use rustain::adapters::composite_toolset_adapter::CompositeToolsetAdapter;
 use rustain::adapters::provider::{ProviderRegistry, ProviderRouter};
@@ -825,6 +826,15 @@ struct World {
 
 impl World {
     async fn new(config: FailoverConfig, spend_capped: bool, scripts: Scripts) -> Self {
+        Self::with_windows(config, spend_capped, scripts, Windows::default()).await
+    }
+
+    async fn with_windows(
+        config: FailoverConfig,
+        spend_capped: bool,
+        scripts: Scripts,
+        windows: Windows,
+    ) -> Self {
         let fg = Listener::start(scripts.fg).await;
         let cheap = Listener::start(scripts.cheap).await;
         let cheap2 = Listener::start(scripts.cheap2).await;
@@ -854,6 +864,7 @@ impl World {
                 descriptor("fg", FG_MODEL, 1_000_000),
                 descriptor("fg", FG_DEFAULT_CHILD_MODEL, 100_000),
                 descriptor("fg", "fg-pin", 100_000),
+                descriptor("fg", "fg-spoke-pin", 100_000),
             ],
         );
         let cheap_adapter = build(
@@ -861,15 +872,26 @@ impl World {
             CHEAP_MODEL,
             &cheap,
             KEY_CHEAP,
-            vec![descriptor("cheap", CHEAP_MODEL, CHEAP_WINDOW)],
+            vec![descriptor("cheap", CHEAP_MODEL, windows.cheap)],
         );
-        let cheap2_adapter = build(
-            "cheap2",
-            CHEAP2_MODEL,
-            &cheap2,
-            KEY_CHEAP2,
-            vec![descriptor("cheap2", CHEAP2_MODEL, CHEAP_WINDOW)],
-        );
+        let cheap2_adapter = match windows.cheap2 {
+            Some(window) => build(
+                "cheap2",
+                CHEAP2_MODEL,
+                &cheap2,
+                KEY_CHEAP2,
+                vec![descriptor("cheap2", CHEAP2_MODEL, window)],
+            ),
+            // No catalogue entry and no default window: the destination's window
+            // is genuinely unknown. Requests still go over the real adapter.
+            None => Arc::new(Opaque(build(
+                "cheap2",
+                CHEAP2_MODEL,
+                &cheap2,
+                KEY_CHEAP2,
+                Vec::new(),
+            ))) as Arc<dyn StreamingProvider>,
+        };
 
         let router = Arc::new(ProviderRouter::new("fg".to_owned()));
         let registry = Arc::new(ProviderRegistry::new());
@@ -1022,16 +1044,29 @@ impl World {
             .expect("a registered definition")
     }
 
-    /// SystemNotice texts emitted on the runner's bus so far.
-    fn notices(&self) -> Vec<String> {
+    /// SystemNotice `(conversation, text)` pairs emitted on the runner's bus so far.
+    fn notice_events(&self) -> Vec<(Option<String>, String)> {
         let mut notices = Vec::new();
         let mut events = self.events.lock();
         while let Ok(event) = events.try_recv() {
-            if let AppEvent::SystemNotice { message, .. } = event {
-                notices.push(message);
+            if let AppEvent::SystemNotice {
+                conversation_id,
+                message,
+                ..
+            } = event
+            {
+                notices.push((conversation_id, message));
             }
         }
         notices
+    }
+
+    /// SystemNotice texts emitted on the runner's bus so far.
+    fn notices(&self) -> Vec<String> {
+        self.notice_events()
+            .into_iter()
+            .map(|(_, message)| message)
+            .collect()
     }
 
     /// One real foreground turn on the router (active provider `fg`, model
@@ -1628,6 +1663,16 @@ async fn a_routed_child_fails_over_once_and_every_admitted_attempt_has_a_real_re
         served.last().unwrap().paired(),
         "tool_use/tool_result pairing on B"
     );
+    // The replacement request offers the same restricted tool list: the denied
+    // Bash is absent on B too, and the allowed Read is still there.
+    for replacement in &served {
+        let names = replacement.tool_names();
+        assert!(!names.contains(&"Bash".to_owned()), "Bash on B: {names:?}");
+        assert!(names.contains(&"Read".to_owned()), "{names:?}");
+    }
+    for original in world.cheap.chat() {
+        assert!(!original.tool_names().contains(&"Bash".to_owned()));
+    }
     assert_eq!(
         world.fg.with_marker("CHILDMARK-SEARCH").len(),
         0,
@@ -1659,11 +1704,16 @@ async fn a_routed_child_fails_over_once_and_every_admitted_attempt_has_a_real_re
     );
     assert_eq!(world.rows.total(), 3);
 
-    // One body-free switch notice naming the child's route.
-    let switches: Vec<String> = world
-        .notices()
+    // One body-free switch notice naming the child's route, addressed to the
+    // conversation that owns the child.
+    let switch_events: Vec<(Option<String>, String)> = world
+        .notice_events()
         .into_iter()
-        .filter(|notice| notice.starts_with(SWITCH_NOTICE_PREFIX))
+        .filter(|(_, notice)| notice.starts_with(SWITCH_NOTICE_PREFIX))
+        .collect();
+    let switches: Vec<String> = switch_events
+        .iter()
+        .map(|(_, notice)| notice.clone())
         .collect();
     assert_eq!(switches.len(), 1, "{switches:?}");
     assert!(
@@ -1672,6 +1722,12 @@ async fn a_routed_child_fails_over_once_and_every_admitted_attempt_has_a_real_re
         switches[0]
     );
     assert!(!switches[0].contains(UPSTREAM_SENTINEL));
+    assert_eq!(
+        switch_events[0].0.as_deref(),
+        Some("conv-failover"),
+        "the notice is addressed to the owning conversation"
+    );
+    assert!(switches[0].contains("subagent 'search'"), "{}", switches[0]);
 
     // The upstream body and every key stayed out of what the foreground sees.
     let followup = world.foreground_followup();
@@ -1909,6 +1965,7 @@ fn spoke(label: &str, model: &str, prompt: &str) -> SpokeSpec {
         },
         waits_for: Vec::new(),
         role: SpokeRole::Leaf,
+        agent_definition: None,
     }
 }
 
@@ -1930,17 +1987,19 @@ async fn run_wave(world: &World, spokes: Vec<SpokeSpec>) -> Vec<AgentLaunchSpec>
     );
     let (bus, rx) = EventBus::new(16);
     std::mem::forget(rx);
-    let executor = executor.with_supervisor(Arc::new(
-        rustain::infrastructure::supervisor::Supervisor::new(
-            FORK_JOIN_SPAWN_CAP,
-            FORK_JOIN_SPAWN_CAP,
-            world.authority_ledger.clone(),
-            world.root.clone(),
-            Arc::new(MockClock::at_wall_ms(0)),
-            Arc::new(bus),
-        )
-        .with_nodes(Arc::new(NodeTree::new())),
-    ));
+    let executor = executor
+        .with_spoke_router(world.provider.clone())
+        .with_supervisor(Arc::new(
+            rustain::infrastructure::supervisor::Supervisor::new(
+                FORK_JOIN_SPAWN_CAP,
+                FORK_JOIN_SPAWN_CAP,
+                world.authority_ledger.clone(),
+                world.root.clone(),
+                Arc::new(MockClock::at_wall_ms(0)),
+                Arc::new(bus),
+            )
+            .with_nodes(Arc::new(NodeTree::new())),
+        ));
     let concurrency = spokes.len().clamp(1, FORK_JOIN_SPAWN_CAP);
     let outcome = tokio::time::timeout(
         LIMIT,
@@ -2069,6 +2128,415 @@ async fn a_nested_coordinators_grandchild_keeps_its_explicit_model() {
         world.cheap.count(),
         0,
         "a label equal to a role name maps nothing"
+    );
+    world.assert_credentials_stay_home();
+}
+
+// ───────────────────── destination window: larger, smaller, unknown ─────────────────────
+
+/// Context windows of the two non-foreground destinations. `cheap2: None` makes
+/// the destination's window genuinely unknown (see [`Opaque`]).
+struct Windows {
+    cheap: u32,
+    cheap2: Option<u32>,
+}
+
+impl Default for Windows {
+    fn default() -> Self {
+        Self {
+            cheap: CHEAP_WINDOW,
+            cheap2: Some(CHEAP_WINDOW),
+        }
+    }
+}
+
+/// The real adapter, but its catalogue and default window are empty: the
+/// destination's window cannot be established. Requests still travel over the
+/// adapter's own HTTP path.
+struct Opaque(Arc<dyn StreamingProvider>);
+
+#[async_trait]
+impl StreamingProvider for Opaque {
+    async fn stream_completion(
+        &self,
+        messages: Vec<Message>,
+        options: CompletionOptions,
+    ) -> Result<
+        BoxStream<'static, rustain::domain::models::StreamChunk>,
+        rustain::domain::errors::ProviderError,
+    > {
+        self.0.stream_completion(messages, options).await
+    }
+    async fn abort(&self) -> Result<(), rustain::domain::errors::ProviderError> {
+        self.0.abort().await
+    }
+    fn provider_id(&self) -> String {
+        self.0.provider_id()
+    }
+    fn list_models(&self) -> Vec<ModelDescriptor> {
+        Vec::new()
+    }
+    fn default_context_window(&self, _model: &str) -> Option<u32> {
+        None
+    }
+    async fn health_check(&self) -> Result<(), rustain::domain::errors::ProviderError> {
+        self.0.health_check().await
+    }
+    async fn connectivity_probe(
+        &self,
+    ) -> Result<rustain::domain::ports::ProbeOutcome, rustain::domain::errors::ProviderError> {
+        self.0.connectivity_probe().await
+    }
+}
+
+/// `search` on the 30 000-token cheap provider, `worker` on `cheap2`.
+fn window_roles() -> FailoverConfig {
+    routes(
+        &[
+            ("search", "cheap", CHEAP_MODEL),
+            ("worker", "cheap2", CHEAP2_MODEL),
+        ],
+        Vec::new(),
+    )
+}
+
+fn window_scripts() -> Scripts {
+    Scripts {
+        fg: foreground_script(
+            search_and_worker("CHILDMARK-SEARCH w", "CHILDMARK-WORKER w"),
+            &[],
+        ),
+        cheap: child_script(&["SEARCH"]),
+        cheap2: child_script(&["WORKER"]),
+    }
+}
+
+/// The same parent context is refused by the small destination window and
+/// admitted by a LARGER one, although the foreground's default child window
+/// (100 000) would have refused it too: the window is the destination's, in both
+/// directions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_child_budget_follows_the_destination_window_smaller_and_larger() {
+    let world = World::with_windows(
+        window_roles(),
+        false,
+        window_scripts(),
+        Windows {
+            cheap: CHEAP_WINDOW,
+            cheap2: Some(300_000),
+        },
+    )
+    .await;
+
+    // 60 000 tokens: over half of what remains of 30 000 and of 100 000, under
+    // half of what remains of 300 000.
+    world.foreground("larger", 60_000).await;
+
+    assert_eq!(
+        world.cheap.count(),
+        0,
+        "30 000 tokens cannot hold the parent"
+    );
+    let worker = world.cheap2.with_marker("CHILDMARK-WORKER");
+    assert_eq!(worker.len(), 2, "the 300 000-token destination admits it");
+    assert!(worker.iter().all(|c| c.model() == CHEAP2_MODEL));
+    assert_eq!(
+        world.fg.with_marker("CHILDMARK-WORKER").len()
+            + world.fg.with_marker("CHILDMARK-SEARCH").len(),
+        0,
+        "neither child fell back to the foreground's provider"
+    );
+    let followup = world.foreground_followup();
+    assert!(followup.mentions("ANSWER-WORKER"));
+    assert!(!followup.mentions("ANSWER-SEARCH"));
+    assert!(
+        followup.mentions("remaining budget (0 tokens)"),
+        "the small verdict is computed from the destination's 30 000: {}",
+        followup.raw
+    );
+    world.assert_credentials_stay_home();
+}
+
+/// A destination whose window cannot be established receives nothing; the
+/// child with a known window is unaffected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_whose_destination_window_is_unknown_is_refused_with_zero_requests() {
+    let world = World::with_windows(
+        window_roles(),
+        false,
+        window_scripts(),
+        Windows {
+            cheap: CHEAP_WINDOW,
+            cheap2: None,
+        },
+    )
+    .await;
+
+    world.foreground("unknown-window", 0).await;
+
+    assert_eq!(
+        world.cheap2.count(),
+        0,
+        "an unknown window is not a licence to send"
+    );
+    assert_eq!(world.fg.with_marker("CHILDMARK-WORKER").len(), 0);
+    assert_eq!(
+        world.rows.for_provider("cheap2"),
+        0,
+        "a refused request has no receipt"
+    );
+    let followup = world.foreground_followup();
+    assert!(!followup.mentions("ANSWER-WORKER"), "{}", followup.raw);
+    assert!(
+        followup.mentions("ANSWER-SEARCH"),
+        "control: the child whose window is known still runs"
+    );
+    assert_eq!(world.cheap.count(), 2);
+}
+
+// ───────────────────── switch notices reach their own conversation ─────────────────────
+
+/// The child's switch notice is emitted on the runner's bus (the only sink the
+/// runner owns) addressed to the conversation that owns the child. Two
+/// conversations that fail over on the same route each get exactly their own.
+/// The notice names the role, not a child id, so two children of one role in ONE
+/// conversation are not distinguishable by text (reported as a gap).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_childs_switch_notice_is_addressed_to_its_owning_conversation_only() {
+    let cheap: Handler = Arc::new(|request: &Captured| {
+        if request.mentions("CHILDMARK-SEARCH") {
+            service_unavailable()
+        } else {
+            unscripted()
+        }
+    });
+    let world = World::new(
+        routes(
+            &[("search", "cheap", CHEAP_MODEL)],
+            search_to_cheap2_route(),
+        ),
+        false,
+        Scripts {
+            fg: foreground_script(
+                vec![task_call(
+                    "t-search",
+                    Some("search"),
+                    "find",
+                    "CHILDMARK-SEARCH look",
+                )],
+                &[],
+            ),
+            cheap,
+            cheap2: child_script(&["SEARCH"]),
+        },
+    )
+    .await;
+
+    world.foreground("owner-a", 0).await;
+    world.foreground("owner-b", 0).await;
+
+    let switches: Vec<(Option<String>, String)> = world
+        .notice_events()
+        .into_iter()
+        .filter(|(_, notice)| notice.starts_with(SWITCH_NOTICE_PREFIX))
+        .collect();
+    assert_eq!(switches.len(), 2, "one notice per child: {switches:?}");
+    let owners: BTreeSet<Option<String>> =
+        switches.iter().map(|(owner, _)| owner.clone()).collect();
+    assert_eq!(
+        owners,
+        BTreeSet::from([
+            Some("conv-owner-a".to_owned()),
+            Some("conv-owner-b".to_owned())
+        ]),
+        "each notice is addressed to exactly one owning conversation, never global or shared"
+    );
+    for (_, notice) in &switches {
+        assert!(notice.contains("subagent 'search'"), "{notice}");
+        assert!(!notice.contains(UPSTREAM_SENTINEL));
+    }
+    assert_eq!(world.cheap.count(), 2);
+    assert_eq!(world.cheap2.count(), 4);
+}
+
+// ───────────────────── spokes with a definition identity (intended behaviour) ─────────────────────
+//
+// Written against the intended API, ahead of the builder: `SpokeSpec` gains
+// `agent_definition: Option<String>` (the resolved definition name), and an
+// EMPTY `effective_model` means the spoke is unpinned.
+
+fn with_definition(mut spoke: SpokeSpec, definition: &str) -> SpokeSpec {
+    spoke.agent_definition = Some(definition.to_owned());
+    spoke
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unpinned_spoke_follows_its_definitions_role_and_a_pinned_spoke_stays_put() {
+    let world = World::new(
+        role_map(),
+        false,
+        Scripts {
+            fg: foreground_script(vec![], &["SPOKEW", "SPOKEP"]),
+            cheap: child_script(&["SPOKES", "SPOKEP"]),
+            cheap2: unreachable_script(),
+        },
+    )
+    .await;
+
+    let launched = run_wave(
+        &world,
+        vec![
+            // unpinned + mapped definition: the cheap provider
+            with_definition(spoke("plain", "", "CHILDMARK-SPOKES mapped"), "search"),
+            // unpinned + unmapped definition: stays on the foreground's provider
+            with_definition(spoke("search", "", "CHILDMARK-SPOKEW unmapped"), "worker"),
+            // pinned (explicit model, no chain) wins over a mapped definition
+            with_definition(
+                spoke("plain", "fg-spoke-a", "CHILDMARK-SPOKEP pinned"),
+                "search",
+            ),
+        ],
+    )
+    .await;
+
+    let route_of = |marker: &str| {
+        launched
+            .iter()
+            .find(|spec| spec.prompt.contains(marker))
+            .unwrap_or_else(|| panic!("{marker} was launched"))
+            .model_route
+            .clone()
+    };
+    assert!(
+        route_of("CHILDMARK-SPOKES").is_some(),
+        "the mapped spoke is routed"
+    );
+    assert!(route_of("CHILDMARK-SPOKEW").is_none());
+    assert!(
+        route_of("CHILDMARK-SPOKEP").is_none(),
+        "an explicit model with no chain stays pinned"
+    );
+
+    let mapped = world.cheap.with_marker("CHILDMARK-SPOKES");
+    assert_eq!(
+        mapped.len(),
+        2,
+        "the mapped spoke reached the cheap listener"
+    );
+    assert!(mapped.iter().all(|c| c.model() == CHEAP_MODEL));
+    assert!(
+        mapped
+            .iter()
+            .all(|c| !c.tool_names().contains(&"Bash".to_owned()))
+    );
+    assert_eq!(world.fg.with_marker("CHILDMARK-SPOKES").len(), 0);
+
+    let unmapped = world.fg.with_marker("CHILDMARK-SPOKEW");
+    assert!(
+        !unmapped.is_empty(),
+        "the unmapped spoke stayed on the foreground's provider"
+    );
+    assert!(
+        unmapped
+            .iter()
+            .all(|c| !c.model().is_empty() && c.model() != CHEAP_MODEL)
+    );
+    assert_eq!(world.cheap.with_marker("CHILDMARK-SPOKEW").len(), 0);
+
+    let pinned = world.fg.with_marker("CHILDMARK-SPOKEP");
+    assert!(!pinned.is_empty());
+    assert!(pinned.iter().all(|c| c.model() == "fg-spoke-a"));
+    assert_eq!(world.cheap.with_marker("CHILDMARK-SPOKEP").len(), 0);
+    assert_eq!(
+        world
+            .rows
+            .count("cheap", CHEAP_MODEL, Some(UsageProvenance::Observed)),
+        2,
+        "{:?}",
+        world.rows.shape()
+    );
+    world.assert_credentials_stay_home();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pinned_spoke_whose_exact_pair_has_a_chain_fails_over_with_receipts() {
+    let config = routes(
+        &[],
+        vec![FailoverRouteConfig {
+            provider: "fg".to_owned(),
+            model: "fg-spoke-pin".to_owned(),
+            alternatives: vec![ModelTarget::new("cheap2", CHEAP2_MODEL)],
+        }],
+    );
+    let fg: Handler = Arc::new(|request: &Captured| {
+        if request.mentions("CHILDMARK-SPOKEPIN") {
+            service_unavailable()
+        } else {
+            unscripted()
+        }
+    });
+    let world = World::new(
+        config,
+        false,
+        Scripts {
+            fg,
+            cheap: unreachable_script(),
+            cheap2: child_script(&["SPOKEPIN"]),
+        },
+    )
+    .await;
+
+    let launched = run_wave(
+        &world,
+        vec![with_definition(
+            spoke("plain", "fg-spoke-pin", "CHILDMARK-SPOKEPIN go"),
+            "worker",
+        )],
+    )
+    .await;
+
+    let route = launched[0]
+        .model_route
+        .clone()
+        .expect("a pinned pair with a chain is routed");
+    assert_eq!(route.targets.len(), 2);
+    assert_eq!(
+        world.fg.with_marker("CHILDMARK-SPOKEPIN").len(),
+        1,
+        "one admission for A"
+    );
+    let served = world.cheap2.chat();
+    assert_eq!(
+        served.len(),
+        2,
+        "B answered and kept the spoke for its continuation"
+    );
+    assert!(served.iter().all(|c| c.model() == CHEAP2_MODEL));
+    assert!(
+        served
+            .iter()
+            .all(|c| !c.tool_names().contains(&"Bash".to_owned()))
+    );
+    assert!(served.last().unwrap().paired());
+    assert_eq!(world.cheap.count(), 0);
+    assert_eq!(
+        world
+            .rows
+            .count("fg", "fg-spoke-pin", Some(UsageProvenance::Unknown)),
+        1,
+        "{:?}",
+        world.rows.shape()
+    );
+    assert_eq!(
+        world
+            .rows
+            .count("cheap2", CHEAP2_MODEL, Some(UsageProvenance::Observed)),
+        2
+    );
+    assert_eq!(
+        world.rows.total(),
+        3,
+        "no estimated row on top of the receipts"
     );
     world.assert_credentials_stay_home();
 }

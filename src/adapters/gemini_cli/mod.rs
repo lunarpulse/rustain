@@ -311,7 +311,10 @@ impl Call {
                 Err(_) => return Err(timed_out()),
                 Ok(Ok(response)) => response,
                 Ok(Err(error)) => {
-                    if attempt + 1 >= attempts {
+                    if attempt + 1 >= attempts
+                        || (crate::adapters::provider::http_retry::possibly_billed_send(&error)
+                            && crate::adapters::provider::ambiguous_resend_forbidden())
+                    {
                         return Err(crate::adapters::provider::classify_reqwest_error(&error));
                     }
                     self.backoff(retry::default_delay_ms(attempt), watchdog)
@@ -348,7 +351,10 @@ impl Call {
                 Err(_) => return Err(timed_out()),
                 Ok(body) => body.unwrap_or_default(),
             };
-            if retry::retry_status(status) && attempt + 1 < attempts {
+            if retry::retry_status(status)
+                && attempt + 1 < attempts
+                && !(status != 429 && crate::adapters::provider::ambiguous_resend_forbidden())
+            {
                 let hint = crate::adapters::responses::retry::hint(
                     &headers,
                     &body,

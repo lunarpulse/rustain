@@ -47,6 +47,8 @@ pub struct InProcessSubagentRunner {
     clock: Arc<dyn Clock>,
     /// Story 23.6: where routed children write their per-attempt usage receipts.
     ledger: Option<Arc<dyn crate::domain::ports::UsageLedgerPort>>,
+    /// Story 23.8: where routed children record one span per admitted attempt.
+    trace_recorder: Option<crate::domain::ports::local_trace::TraceRecorder>,
     #[cfg(feature = "session-visit")]
     session_history: Option<Arc<SessionHistory>>,
 }
@@ -91,6 +93,7 @@ impl InProcessSubagentRunner {
             root_authority,
             clock: Arc::new(crate::domain::clock::SystemClock::default()),
             ledger: None,
+            trace_recorder: None,
             #[cfg(feature = "session-visit")]
             session_history: None,
         }
@@ -102,6 +105,15 @@ impl InProcessSubagentRunner {
     /// admitted provider attempt to.
     pub fn with_ledger(mut self, ledger: Arc<dyn crate::domain::ports::UsageLedgerPort>) -> Self {
         self.ledger = Some(ledger);
+        self
+    }
+
+    /// Story 23.8: the local trace recorder (present only when capture is on).
+    pub fn with_trace_recorder(
+        mut self,
+        recorder: crate::domain::ports::local_trace::TraceRecorder,
+    ) -> Self {
+        self.trace_recorder = Some(recorder);
         self
     }
 
@@ -359,6 +371,7 @@ impl SubagentRunner for InProcessSubagentRunner {
                 ordinal: 0,
             });
         let ledger_for_spawn = self.ledger.clone();
+        let trace_for_spawn = self.trace_recorder.clone();
         let _handle = tokio::spawn(async move {
             let result = std::panic::AssertUnwindSafe(run_child(
                 spec,
@@ -386,6 +399,7 @@ impl SubagentRunner for InProcessSubagentRunner {
                 yield_tx,
                 mailbox_budget_for_spawn,
                 ledger_for_spawn,
+                trace_for_spawn,
                 #[cfg(feature = "session-visit")]
                 visit,
             ))
@@ -670,6 +684,29 @@ fn tool_policy_allows_offer(policy: &crate::domain::models::ToolPolicy, tool_nam
     }
 }
 
+/// The tools a child is actually offered: the registry narrowed by its tool
+/// policy and any inherited skill restriction. Capability validation and the
+/// request both use this one filter.
+fn offered_tools(
+    all_tools: Vec<crate::domain::models::ToolDefinition>,
+    policy: &crate::domain::models::ToolPolicy,
+    inherited_skill_restriction: Option<&crate::domain::models::SkillToolRestriction>,
+) -> Vec<crate::domain::models::ToolDefinition> {
+    all_tools
+        .into_iter()
+        .filter(|tool| tool_policy_allows_offer(policy, &tool.name))
+        .filter(|tool| {
+            inherited_skill_restriction.is_none_or(|restriction| {
+                restriction.items.iter().any(|item| {
+                    crate::domain::services::skill_tool_pattern::allowed_item_matches_tool(
+                        item, &tool.name,
+                    )
+                })
+            })
+        })
+        .collect()
+}
+
 fn restriction_from_policy(
     policy: &crate::domain::models::ToolPolicy,
     all_tool_names: &[String],
@@ -798,6 +835,7 @@ async fn run_child(
     yield_tx: mpsc::Sender<String>,
     mailbox_budget: crate::infrastructure::subagent::MailboxBudget,
     ledger: Option<Arc<dyn crate::domain::ports::UsageLedgerPort>>,
+    trace_recorder: Option<crate::domain::ports::local_trace::TraceRecorder>,
     #[cfg(feature = "session-visit")] mut visit: Option<ChildVisit>,
 ) {
     use crate::domain::models::tool_call::ApprovalSource;
@@ -861,6 +899,8 @@ async fn run_child(
         agent_id: &AgentId,
         started_at_ms: i64,
         ownership: OwnershipKind,
+        receipt: &mut Option<crate::infrastructure::runtime::failover::AttemptReceipt>,
+        routing: Option<&crate::infrastructure::runtime::failover::ChildRouting>,
     ) -> bool {
         match abandonment_action(ownership, true, *retry_count, ABANDONMENT_MAX_RETRIES) {
             AbandonmentAction::Continue | AbandonmentAction::Ignore => false,
@@ -885,8 +925,12 @@ async fn run_child(
                 false
             }
             AbandonmentAction::SelfDestruct => {
+                // The in-flight receipt is settled before the terminal state is
+                // published; an append error publishes Failed instead.
+                let terminal =
+                    settled_or(NodeState::Cancelled, receipt, routing, spool, task_id).await;
                 emit_status(
-                    NodeState::Cancelled,
+                    terminal,
                     status_tx,
                     bridge_tx,
                     child_state,
@@ -1099,19 +1143,36 @@ async fn run_child(
     let mut routing: Option<crate::infrastructure::runtime::failover::ChildRouting> = None;
     let mut routing_refusal: Option<String> = None;
     if let Some(route) = spec.model_route.as_ref() {
+        // Capability validation sees the child's EFFECTIVE offer, not the registry.
+        let tools_needed = !offered_tools(
+            tools.available_tools(),
+            &child_state.tools_allow.load_full(),
+            child_state.inherited_skill_restriction.as_ref(),
+        )
+        .is_empty();
         match crate::infrastructure::runtime::failover::plan_targets(
             provider.as_ref(),
             &route.targets,
-            !tools.available_tools().is_empty(),
+            tools_needed,
         ) {
             Ok(targets) => {
-                routing = Some(crate::infrastructure::runtime::failover::ChildRouting::new(
+                let mut planned = crate::infrastructure::runtime::failover::ChildRouting::new(
                     targets,
                     route,
                     ledger.clone(),
                     spec.tier,
                     spec.parent_ctx_tokens,
-                ));
+                    tools_needed,
+                );
+                if let Some(recorder) = trace_recorder.clone() {
+                    planned = planned.with_trace(
+                        recorder,
+                        spec.parent_trace
+                            .as_ref()
+                            .map(|trace| trace.trace_id.as_str()),
+                    );
+                }
+                routing = Some(planned);
             }
             Err(reason) => {
                 routing_refusal = Some(format!(
@@ -1175,7 +1236,7 @@ async fn run_child(
                            }
                            maybe_disconnect = parent_disconnect_rx.recv() => {
                                if maybe_disconnect.is_none() {
-                                   if handle_abandonment_disconnect(&mut abandonment_retry_count, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms, ownership).await {
+                                   if handle_abandonment_disconnect(&mut abandonment_retry_count, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms, ownership, &mut receipt, routing.as_ref()).await {
                                        drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
                                        return;
                                    }
@@ -1319,6 +1380,8 @@ async fn run_child(
                         &agent_id,
                         started_at_ms,
                         ownership,
+                        &mut receipt,
+                        routing.as_ref(),
                     )
                     .await
                     {
@@ -1562,19 +1625,7 @@ async fn run_child(
         let agent_restriction =
             restriction_from_policy(&policy, &all_tool_names, subagent_type.as_str());
         let inherited_skill_restriction = child_state.inherited_skill_restriction.as_ref();
-        let filtered_tools = all_tools
-            .into_iter()
-            .filter(|tool| tool_policy_allows_offer(&policy, &tool.name))
-            .filter(|tool| {
-                inherited_skill_restriction.is_none_or(|restriction| {
-                    restriction.items.iter().any(|item| {
-                        crate::domain::services::skill_tool_pattern::allowed_item_matches_tool(
-                            item, &tool.name,
-                        )
-                    })
-                })
-            })
-            .collect();
+        let filtered_tools = offered_tools(all_tools, &policy, inherited_skill_restriction);
         let mut options = CompletionOptions {
             session_id: Some(agent_id.as_str().to_owned()),
             model,
@@ -1677,24 +1728,21 @@ async fn run_child(
             let chunk = tokio::select! {
                            biased;
                            _ = cancel.cancelled() => {
-                               // Settle the interrupted attempt before publishing the terminal state.
-                               drop(receipt.take());
-                               let settled = match routing.as_ref() {
-                                   Some(routing) => routing.join_receipts().await,
-                                   None => Ok(()),
-                               };
-                               if let Err(text) = &settled {
-                                   let _ = spool.append(&task_id, text.as_bytes()).await;
+                               // Settle the interrupted attempt before ANY terminal publication
+                               // (salvage yield included); an append error makes it Failed.
+                               if let Some(attempt) = receipt.as_mut() {
+                                   attempt.interrupted();
                                }
-                               emit_yield(NodeState::Cancelled, &accumulated_text, &yield_tx).await;
+                               let terminal = settled_or(NodeState::Cancelled, &mut receipt, routing.as_ref(), &spool, &task_id).await;
+                               emit_yield(terminal, &accumulated_text, &yield_tx).await;
                                emit_status(
-            settled_or(NodeState::Cancelled, &mut receipt, routing.as_ref(), &spool, &task_id).await, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
+            terminal, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
                                drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
                                return;
                            }
                            maybe_disconnect = parent_disconnect_rx.recv() => {
                                if maybe_disconnect.is_none() {
-                                   if handle_abandonment_disconnect(&mut abandonment_retry_count, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms, ownership).await {
+                                   if handle_abandonment_disconnect(&mut abandonment_retry_count, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms, ownership, &mut receipt, routing.as_ref()).await {
                                        drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
                                        return;
                                    }
@@ -1704,18 +1752,14 @@ async fn run_child(
                            maybe_op = command_rx.recv() => {
                                match maybe_op {
                                    Some(Op::Kill) => {
-                               // Settle the interrupted attempt before publishing the terminal state.
-                               drop(receipt.take());
-                               let settled = match routing.as_ref() {
-                                   Some(routing) => routing.join_receipts().await,
-                                   None => Ok(()),
-                               };
-                               if let Err(text) = &settled {
-                                   let _ = spool.append(&task_id, text.as_bytes()).await;
-                               }
-                                       emit_yield(NodeState::Cancelled, &accumulated_text, &yield_tx).await;
+                                       // Settle before ANY terminal publication (salvage yield included).
+                                       if let Some(attempt) = receipt.as_mut() {
+                                           attempt.interrupted();
+                                       }
+                                       let terminal = settled_or(NodeState::Cancelled, &mut receipt, routing.as_ref(), &spool, &task_id).await;
+                                       emit_yield(terminal, &accumulated_text, &yield_tx).await;
                                        emit_status(
-            settled_or(NodeState::Cancelled, &mut receipt, routing.as_ref(), &spool, &task_id).await, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
+            terminal, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
                                        drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
                                        return;
                                    }
@@ -1930,6 +1974,9 @@ async fn run_child(
         }
 
         if !received_turn_complete {
+            if let Some(attempt) = receipt.as_mut() {
+                attempt.incomplete();
+            }
             tracing::warn!(agent_id = %agent_id, "Provider stream ended without TurnComplete");
             emit_status(
                 settled_or(
@@ -2023,6 +2070,43 @@ async fn run_child(
                             &task_id,
                         )
                         .await,
+                        &status_tx,
+                        &bridge_tx,
+                        &child_state,
+                        &spool,
+                        &task_id,
+                        &subagent_type,
+                        &agent_id,
+                        started_at_ms,
+                    )
+                    .await;
+                    drain_mailbox(
+                        &mailbox_budget,
+                        &mut parked_queue,
+                        &mut command_rx,
+                        &event_bus,
+                        &agent_id,
+                        &mut pending_injected_headers,
+                        &mut mailbox_drained,
+                    )
+                    .await;
+                    return;
+                }
+
+                // Story 23.6: the model operation that authorized these tools is settled
+                // BEFORE any tool effect; an unsettled receipt fails the child first.
+                if settled_or(
+                    NodeState::Running,
+                    &mut receipt,
+                    routing.as_ref(),
+                    &spool,
+                    &task_id,
+                )
+                .await
+                    == NodeState::Failed
+                {
+                    emit_status(
+                        NodeState::Failed,
                         &status_tx,
                         &bridge_tx,
                         &child_state,
@@ -2347,16 +2431,17 @@ async fn run_child(
                 return;
             }
             StopReason::Cancelled => {
-                emit_yield(NodeState::Cancelled, &accumulated_text, &yield_tx).await;
+                let terminal = settled_or(
+                    NodeState::Cancelled,
+                    &mut receipt,
+                    routing.as_ref(),
+                    &spool,
+                    &task_id,
+                )
+                .await;
+                emit_yield(terminal, &accumulated_text, &yield_tx).await;
                 emit_status(
-                    settled_or(
-                        NodeState::Cancelled,
-                        &mut receipt,
-                        routing.as_ref(),
-                        &spool,
-                        &task_id,
-                    )
-                    .await,
+                    terminal,
                     &status_tx,
                     &bridge_tx,
                     &child_state,
@@ -2650,6 +2735,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl StreamingProvider for StreamFailure {
+        fn default_context_window(&self, _model: &str) -> Option<u32> {
+            Some(100_000)
+        }
+
         async fn stream_completion(
             &self,
             _messages: Vec<Message>,
@@ -2725,6 +2814,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl StreamingProvider for Fixed {
+        fn default_context_window(&self, _model: &str) -> Option<u32> {
+            Some(100_000)
+        }
+
         async fn stream_completion(
             &self,
             _messages: Vec<Message>,
@@ -3080,6 +3173,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3226,6 +3320,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3342,6 +3437,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3456,6 +3552,7 @@ mod tests {
                                 crate::domain::models::launch_spec::DelegationProfile::Child,
                             inherited_skill_restriction: None,
                             model_route: None,
+                            agent_definition: None,
                         },
                         CancellationToken::new(),
                         None,
@@ -3510,6 +3607,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3549,6 +3647,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3589,6 +3688,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3672,6 +3772,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3749,6 +3850,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3856,6 +3958,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -4026,6 +4129,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -4070,6 +4174,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -4117,6 +4222,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -4167,6 +4273,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -4242,6 +4349,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -4314,6 +4422,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -4365,6 +4474,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -4531,6 +4641,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let handle = runner
             .launch(
@@ -4637,6 +4748,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let mut handle = runner
@@ -4713,6 +4825,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let result = runner
             .launch(
@@ -4902,6 +5015,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let result = runner
             .launch(
@@ -4967,6 +5081,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let deterministic_id = crate::domain::models::AgentId::from_validated("retry-scope-id");
 
@@ -5076,6 +5191,7 @@ mod tests {
                 delegation: DelegationProfile::Child,
                 inherited_skill_restriction: None,
                 model_route: None,
+                agent_definition: None,
             };
             let result = runner
                 .launch(spec, CancellationToken::new(), None, id.clone())
@@ -5586,6 +5702,7 @@ mod tests {
                 tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
                 waits_for: Vec::new(),
                 role: crate::domain::models::orchestration::SpokeRole::Leaf,
+                agent_definition: None,
             }],
             wait_policy: crate::domain::models::WaitPolicy::All,
             concurrency: 1,
@@ -5605,6 +5722,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         }
     }
 
@@ -5665,6 +5783,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let mut h = runner_a
             .launch(
@@ -5702,6 +5821,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let mut h2 = runner_b
             .launch(
@@ -5761,6 +5881,7 @@ mod tests {
                     delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
                     inherited_skill_restriction: None,
                     model_route: None,
+                    agent_definition: None,
                 },
                 CancellationToken::new(),
                 None,
@@ -5783,6 +5904,7 @@ mod tests {
                     delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
                     inherited_skill_restriction: None,
                     model_route: None,
+                    agent_definition: None,
                 },
                 CancellationToken::new(),
                 Some(&parent),
@@ -5821,6 +5943,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let parent = parent_runner
             .launch(
@@ -5853,6 +5976,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let mut nested = runner
             .launch(
@@ -7184,6 +7308,7 @@ mod tests {
             tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
             waits_for,
             role: crate::domain::models::orchestration::SpokeRole::Leaf,
+            agent_definition: None,
         }
     }
 
@@ -8308,6 +8433,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
 
         let depth_one = runner
@@ -8526,6 +8652,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let mut handle = runner
             .launch(
@@ -9273,6 +9400,7 @@ mod tests {
                     tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
                     waits_for: Vec::new(),
                     role: crate::domain::models::orchestration::SpokeRole::Leaf,
+                    agent_definition: None,
                 },
                 crate::domain::models::SpokeSpec {
                     id: AgentId::new(),
@@ -9283,6 +9411,7 @@ mod tests {
                     tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
                     waits_for: Vec::new(),
                     role: crate::domain::models::orchestration::SpokeRole::Leaf,
+                    agent_definition: None,
                 },
             ],
             wait_policy: crate::domain::models::WaitPolicy::All,
@@ -9842,6 +9971,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction,
             model_route: None,
+            agent_definition: None,
         };
         let handle = rig
             .runner
@@ -10526,6 +10656,7 @@ mod tests {
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         };
         let handle = runner
             .launch(spec, CancellationToken::new(), None, agent_id.clone())
@@ -10605,5 +10736,31 @@ mod tests {
             assert!(observed.requested.is_empty());
             assert!(observed.authority_denied);
         }
+    }
+
+    #[test]
+    fn the_offer_is_the_policy_filtered_set_not_the_registry() {
+        use crate::domain::models::{ToolDefinition, ToolPolicy};
+        let tool = |name: &str| ToolDefinition {
+            name: name.into(),
+            description: String::new(),
+            input_schema: serde_json::json!({}),
+            parallel_safe: false,
+        };
+        let registry = vec![tool("Read"), tool("Bash")];
+        let none = ToolPolicy::Allowlist {
+            tools: ["Edit".to_owned()].into_iter().collect(),
+        };
+        assert!(offered_tools(registry.clone(), &none, None).is_empty());
+        let some = ToolPolicy::Allowlist {
+            tools: ["Read".to_owned()].into_iter().collect(),
+        };
+        let offered = offered_tools(registry.clone(), &some, None);
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0].name, "Read");
+        assert_eq!(
+            offered_tools(registry, &ToolPolicy::InheritFromParent, None).len(),
+            2
+        );
     }
 }

@@ -722,7 +722,10 @@ async fn k07_transport_attempts_hint_ceiling_and_in_band_commit_boundary() {
         } else {
             assert!(result.is_err());
             if status == 500 {
-                assert!(matches!(&result, Err(ProviderError::ConnectionFailed(_))));
+                assert!(matches!(
+                    &result,
+                    Err(ProviderError::ServerError { status: 500, .. })
+                ));
             }
             if status == 429 {
                 assert!(matches!(

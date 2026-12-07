@@ -184,6 +184,7 @@ pub async fn child(daemon: &AttachedDaemon, name: &'static str, value: Value) {
                 delegation: rustain::domain::models::launch_spec::DelegationProfile::Child,
                 inherited_skill_restriction: None,
                 model_route: None,
+                agent_definition: None,
             },
             tokio_util::sync::CancellationToken::new(),
             None,

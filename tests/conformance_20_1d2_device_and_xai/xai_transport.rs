@@ -1211,7 +1211,7 @@ async fn k09_http_retry_policy_counts_hint_ceiling_admission_and_unretried_statu
             "500 always",
             vec![fail(500, "down")],
             6,
-            Some(r#"ConnectionFailed("xAI server error 500: down")"#.into()),
+            Some(r#"ServerError { status: 500, detail: "down" }"#.into()),
         ),
         (
             "hint above the 60 s ceiling",
@@ -1581,7 +1581,10 @@ async fn generic_backoff_doubles_between_attempts() {
     let start = Instant::now();
     let result = turn(&build("xai", None), hi(), opts()).await;
     let elapsed = start.elapsed();
-    assert!(matches!(result, Err(ProviderError::ConnectionFailed(_))));
+    assert!(matches!(
+        result,
+        Err(ProviderError::ServerError { status: 500, .. })
+    ));
     assert_eq!(received(&server, RESPONSES).await.len(), 6);
     assert!(
         elapsed >= Duration::from_millis(620),

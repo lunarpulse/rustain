@@ -93,8 +93,13 @@ pub(super) fn http_error(
         ));
     }
     if status == 429 || code == "rate_limit_exceeded" {
-        return ProviderError::RateLimited {
-            retry_after_ms: crate::adapters::responses::retry::hint(headers, body, now),
+        let retry_after_ms = crate::adapters::responses::retry::hint(headers, body, now);
+        // Explicit provider evidence of a transient throttle stays distinct
+        // from a bare 429 so failover can classify it.
+        return if crate::adapters::provider::temporary_throttle_evidence(body) {
+            ProviderError::TemporaryThrottle { retry_after_ms }
+        } else {
+            ProviderError::RateLimited { retry_after_ms }
         };
     }
     let message = match error["message"].as_str().filter(|s| !s.is_empty()) {
@@ -103,7 +108,10 @@ pub(super) fn http_error(
         None => redact(body, request).chars().take(500).collect(),
     };
     if status >= 500 {
-        ProviderError::ConnectionFailed(format!("Codex server error {status}: {message}"))
+        ProviderError::ServerError {
+            status,
+            detail: message,
+        }
     } else {
         ProviderError::Other(format!("Codex HTTP {status}: {message}"))
     }

@@ -218,6 +218,7 @@ async fn run_child(
                 delegation: rustain::domain::models::launch_spec::DelegationProfile::Child,
                 inherited_skill_restriction: None,
                 model_route: None,
+                agent_definition: None,
             },
             CancellationToken::new(),
             None,

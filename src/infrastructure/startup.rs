@@ -2571,6 +2571,15 @@ pub async fn run() -> Result<()> {
             )
             .with_isolation(workspace_path.clone(), isolation_provider, tools_factory)
             .with_ledger(usage_ledger.clone());
+            // Story 23.8: child attempts record spans through the same (stateless)
+            // recorder the foreground turn uses, only when capture is on.
+            let runner = if record_local_traces {
+                runner.with_trace_recorder(
+                    crate::adapters::ledger::local_trace::FileTraceRecorder::for_run(),
+                )
+            } else {
+                runner
+            };
             #[cfg(feature = "session-visit")]
             let runner = runner.with_session_history(session_history.clone());
             let runner: Arc<dyn crate::domain::ports::SubagentRunner> = Arc::new(runner);
@@ -2676,9 +2685,27 @@ pub async fn run() -> Result<()> {
                 ),
             )
                 as std::sync::Arc<dyn crate::domain::ports::PatchReviewRecorder>);
+            // Story 23.6: the provider reads the live trusted snapshot per
+            // launch (a /config reload applies to children launched after it),
+            // and also resolves fork/join spoke routes for the executor.
+            let subagent_provider = crate::adapters::subagent::SubagentProvider::new(
+                runner.clone(),
+                subagent_registry.clone(),
+                agent_registry,
+                model_router,
+                spool.clone(),
+            )
+            .with_live_failover(app_config_swap.clone());
+            #[cfg(feature = "session-visit")]
+            let subagent_provider = subagent_provider.with_session_history(session_history);
+            let subagent_provider = Arc::new(subagent_provider);
+            subagent_provider
+                .set_authority(authority_provider.clone(), root_authority.clone())
+                .await;
+
             let fork_join_executor = Arc::new(
                 crate::infrastructure::orchestrator::ForkJoinExecutor::new(
-                    runner.clone(),
+                    runner,
                     authority_provider.clone(),
                     authority_ledger.clone(),
                     event_bus.clone(),
@@ -2690,29 +2717,12 @@ pub async fn run() -> Result<()> {
                 .with_artifact_store(artifact_store, artifact_host)
                 .with_patch_merge_back(patch_merge_back)
                 .with_merge_back_policy(merge_back_policy)
-                .with_permission_source(security.clone()),
+                .with_permission_source(security.clone())
+                .with_spoke_router(subagent_provider.clone()),
             );
             let orchestrator_inner: Arc<dyn crate::domain::ports::Orchestrator> =
                 fork_join_executor.clone();
             orchestrator = Some(orchestrator_inner);
-
-            let subagent_provider = crate::adapters::subagent::SubagentProvider::new(
-                runner,
-                subagent_registry.clone(),
-                agent_registry,
-                model_router,
-                spool.clone(),
-            )
-            .with_failover(
-                app_config.failover.clone(),
-                app_config.budget.daily_limit_usd.is_some(),
-            );
-            #[cfg(feature = "session-visit")]
-            let subagent_provider = subagent_provider.with_session_history(session_history);
-            let subagent_provider = Arc::new(subagent_provider);
-            subagent_provider
-                .set_authority(authority_provider.clone(), root_authority.clone())
-                .await;
 
             composite.set_subagent_provider(subagent_provider);
 

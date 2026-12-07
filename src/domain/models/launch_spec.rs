@@ -66,6 +66,12 @@ pub struct AgentLaunchSpec {
     /// preserve legacy launch serialization byte-for-byte.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_route: Option<crate::domain::models::failover::ChildRoute>,
+    /// Story 23.6: the resolved agent-definition name this child runs under, when
+    /// it has one (fork/join spokes). A spoke with an empty `effective_model` is
+    /// unpinned and follows this definition's role mapping. Omitted when absent
+    /// to preserve legacy launch serialization byte-for-byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_definition: Option<String>,
 }
 
 #[cfg(test)]
@@ -85,6 +91,7 @@ mod tests {
             delegation: DelegationProfile::Child,
             inherited_skill_restriction: None,
             model_route: None,
+            agent_definition: None,
         }
     }
 

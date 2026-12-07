@@ -43,6 +43,9 @@ struct SteeringInner {
     slot: parking_lot::Mutex<SteeringSlot>,
     /// The first `run_turn` in the scoped task owns the mailbox; a nested turn never steals it.
     claimed: std::sync::atomic::AtomicBool,
+    /// The model that answers once a failover switched this turn; `None` while the
+    /// resolved model is still the one in use (Story 23.6).
+    answering: parking_lot::Mutex<Option<String>>,
 }
 
 /// One pending steering slot owned by exactly one live producer.
@@ -63,6 +66,7 @@ impl SteeringMailbox {
                     closed: false,
                 }),
                 claimed: std::sync::atomic::AtomicBool::new(false),
+                answering: parking_lot::Mutex::new(None),
             }),
         }
     }
@@ -107,6 +111,16 @@ impl SteeringMailbox {
                 .inner
                 .claimed
                 .swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// Record the model a failover switched this turn to, so the turn that is
+    /// persisted names the model that answered, not the one that failed.
+    pub(super) fn set_answering_model(&self, model: &str) {
+        *self.inner.answering.lock() = Some(model.to_owned());
+    }
+
+    fn answering_model(&self) -> Option<String> {
+        self.inner.answering.lock().clone()
     }
 
     /// Consume the pending text for the provider request about to be admitted.
@@ -510,7 +524,10 @@ impl TuiTurnLifecycle {
                     self.producers.remove(&conversation_id).map(|producer| {
                         producer.steering.close();
                         self.settled_failed = producer.failed;
-                        producer.model
+                        producer
+                            .steering
+                            .answering_model()
+                            .unwrap_or(producer.model)
                     })
                 } else {
                     None

@@ -244,6 +244,7 @@ fn spec_with_override(sandbox_override: Option<SandboxPolicy>) -> AgentLaunchSpe
         delegation: rustain::domain::models::launch_spec::DelegationProfile::Child,
         inherited_skill_restriction: None,
         model_route: None,
+        agent_definition: None,
     }
 }
 

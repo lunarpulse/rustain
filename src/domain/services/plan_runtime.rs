@@ -32,7 +32,7 @@ pub type RouteHook =
     Arc<dyn Fn(&AgentDef, &mut crate::domain::models::AgentLaunchSpec, &str) + Send + Sync>;
 
 pub struct PlanRuntime {
-    route_hook: std::sync::OnceLock<RouteHook>,
+    route_hook: arc_swap::ArcSwapOption<RouteHook>,
     plans: RwLock<HashMap<String, PlanRuntimeState>>,
     /// Source of unique local-dispatch identities.
     dispatch_seq: std::sync::atomic::AtomicU64,
@@ -98,15 +98,17 @@ pub enum DelegateTaskError {
 impl PlanRuntime {
     pub fn new() -> Arc<Self> {
         Arc::new(PlanRuntime {
-            route_hook: std::sync::OnceLock::new(),
+            route_hook: arc_swap::ArcSwapOption::empty(),
             plans: RwLock::new(HashMap::new()),
             dispatch_seq: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
-    /// Install the route resolver once; a later call is ignored.
+    /// Install the route resolver. The latest hook wins, so a delegation after
+    /// the subagent provider was recomposed resolves against the live one and
+    /// never a first provider's stale policy.
     pub fn set_route_hook(&self, hook: RouteHook) {
-        let _ = self.route_hook.set(hook);
+        self.route_hook.store(Some(Arc::new(hook)));
     }
 
     pub fn start(
@@ -1454,8 +1456,8 @@ impl PlanRuntime {
             plan.tasks[idx].started_at_ms = Some(now_ms);
             (spec, false)
         };
-        if let Some(hook) = self.route_hook.get() {
-            hook(agent_def, &mut spec, conversation_id.as_str());
+        if let Some(hook) = self.route_hook.load_full() {
+            (hook.as_ref())(agent_def, &mut spec, conversation_id.as_str());
         }
 
         {

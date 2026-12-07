@@ -1154,12 +1154,16 @@ impl RustainAcpAgent {
                         AppEvent::SystemNotice { level, message, .. } => {
                             if level == crate::domain::models::NoticeLevel::Error {
                                 let rendered = format!("Error: {message}");
-                                self.send_session_update(
-                                    session_id.clone(),
-                                    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
-                                        acp::ContentBlock::from(rendered.clone()),
-                                    )),
-                                ).await?;
+                                // A failover refusal/stop/accounting notice is not answer content.
+                                let content = acp::ContentChunk::new(acp::ContentBlock::from(
+                                    rendered.clone(),
+                                ));
+                                let update = if crate::domain::models::failover::is_failover_notice(&message) {
+                                    acp::SessionUpdate::AgentThoughtChunk(content)
+                                } else {
+                                    acp::SessionUpdate::AgentMessageChunk(content)
+                                };
+                                self.send_session_update(session_id.clone(), update).await?;
                                 assistant_notices.push(crate::domain::models::ContentBlockType::AcpNotice {
                                     text: rendered,
                                     after_text_bytes: assistant_text.len(),

@@ -62,10 +62,15 @@ const ENV_EVIL: &str = "FOVR_KEY_EVIL";
 const M_A: &str = "claude-haiku-4-5";
 const M_B: &str = "claude-sonnet-4-6";
 const M_C: &str = "claude-opus-4-6";
-const EFFECT_FILE: &str = "failover-effect.txt";
-const EFFECT_BODY: &str = "one counted local effect\n";
+const EFFECT_FILE: &str = "failover-effect-counter.log";
 
-const SECRETS: [&str; 5] = [KEY_A, KEY_B, KEY_C, KEY_EVIL, URL_CRED];
+/// An opaque provider-native handle: A's failed replies carry it in a header, the
+/// message id and the body; no later request or output may repeat it.
+const HANDLE: &str = "NATIVE-HANDLE-SENTINEL-0d6e";
+const SECRETS: [&str; 6] = [KEY_A, KEY_B, KEY_C, KEY_EVIL, URL_CRED, HANDLE];
+
+/// Process-wide arrival order of every recorded request, across all listeners.
+static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 const KEY_LABELS: [(&str, &str); 4] =
     [("A", KEY_A), ("B", KEY_B), ("C", KEY_C), ("EVIL", KEY_EVIL)];
 const AUTH_A: &str = "x-api-key:A";
@@ -110,6 +115,8 @@ impl Step {
 /// One request as the listener saw it. The credential header is reduced to a label.
 #[derive(Clone, Debug)]
 struct Seen {
+    /// Global arrival number: orders requests across listeners.
+    seq: u64,
     method: String,
     path: String,
     /// `x-api-key:<A|B|C|EVIL|other>`, `authorization:<label>`, or `none`.
@@ -293,6 +300,7 @@ fn serve(
     }
     let body = String::from_utf8_lossy(&buf[head_end..]).into_owned();
     let record = Seen {
+        seq: SEQ.fetch_add(1, Ordering::SeqCst),
         body_canary: SECRETS.iter().any(|secret| body.contains(secret)),
         method,
         path,
@@ -395,24 +403,32 @@ fn answer(text: &str) -> Step {
     Step::Sse(sse_text(text, 15, 7, "end_turn"))
 }
 
-fn sse_write_tool(input_tokens: u32, output_tokens: u32) -> String {
-    let arguments = json!({"file_path": EFFECT_FILE, "content": EFFECT_BODY}).to_string();
-    sse(&[
-        message_start(input_tokens),
+/// A tool call `name(arguments)` streamed in one block; `lead` events precede it.
+fn sse_tool(
+    name: &str,
+    arguments: &Value,
+    lead: Vec<(&'static str, Value)>,
+    input_tokens: u32,
+    output_tokens: u32,
+) -> String {
+    let arguments = arguments.to_string();
+    let mut events = vec![message_start(input_tokens)];
+    events.extend(lead);
+    events.extend([
         (
             "content_block_start",
-            json!({"type": "content_block_start", "index": 0,
+            json!({"type": "content_block_start", "index": 1,
                    "content_block": {"type": "tool_use", "id": "toolu_failover",
-                                     "name": "Write", "input": {}}}),
+                                     "name": name, "input": {}}}),
         ),
         (
             "content_block_delta",
-            json!({"type": "content_block_delta", "index": 0,
+            json!({"type": "content_block_delta", "index": 1,
                    "delta": {"type": "input_json_delta", "partial_json": arguments}}),
         ),
         (
             "content_block_stop",
-            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "content_block_stop", "index": 1}),
         ),
         (
             "message_delta",
@@ -420,15 +436,25 @@ fn sse_write_tool(input_tokens: u32, output_tokens: u32) -> String {
                    "usage": {"output_tokens": output_tokens}}),
         ),
         ("message_stop", json!({"type": "message_stop"})),
-    ])
+    ]);
+    sse(&events)
+}
+
+/// The non-idempotent counted effect: every execution appends one line.
+fn append_effect() -> Value {
+    json!({"command": format!("echo ran >> {EFFECT_FILE}")})
 }
 
 /// A transient 503 whose body carries a canary no surface may repeat.
 fn unavailable() -> Step {
     Step::status(
         503,
-        &format!(r#"{{"type":"error","error":{{"type":"api_error","message":"{BODY_A}"}}}}"#),
+        &format!(
+            r#"{{"type":"error","error":{{"type":"api_error","message":"{BODY_A} {HANDLE}"}}}}"#
+        ),
     )
+    .header("request-id", HANDLE)
+    .header("x-session-handle", HANDLE)
 }
 
 fn temporary_throttle() -> Step {
@@ -724,6 +750,12 @@ fn assert_one_switch(ran: &Ran, a: Option<&Server>, b: &Server, reason: &str) {
     assert_eq!(posts[0].model(), M_B);
     assert!(posts[0].body.contains(PROMPT), "B gets the rebuilt request");
     assert_no_foreign_credentials(b, &[AUTH_B]);
+    if let Some(a) = a {
+        assert!(
+            a.posts()[0].seq < posts[0].seq,
+            "A must be asked before B (arrival order)"
+        );
+    }
 
     // One final answer, from B, and the structured model names the answering attempt.
     let doc = ran.doc();
@@ -806,6 +838,11 @@ async fn a_switch_is_not_inherited_by_the_next_turn() {
     first.assert_exit(0);
     assert_eq!(first.doc()["response"], ANSWER_B);
     assert_eq!((a.posts().len(), b.posts().len()), (1, 1));
+    // The ask CLI is one process per prompt (a resumed session is also a new process),
+    // so a switch leaking into a *live* router cannot be observed at this door; that
+    // is covered by the in-crate turn tests. What is asserted here is the cross-listener
+    // arrival sequence A1 < B1 < A2: the second turn begins at A again.
+    let (a1, b1) = (a.posts()[0].seq, b.posts()[0].seq);
 
     let second = world.ask(&[], &[]).await;
     second.assert_exit(0);
@@ -814,6 +851,13 @@ async fn a_switch_is_not_inherited_by_the_next_turn() {
     assert_eq!(doc["model"], M_A, "{doc}");
     assert_ne!(doc["session_id"], first.doc()["session_id"]);
     assert_eq!(a.posts().len(), 2, "a fresh turn starts at A again");
+    let a2 = a.posts()[1].seq;
+    assert!(
+        a1 < b1 && b1 < a2,
+        "arrival order A1 < B1 < A2: {a1} {b1} {a2}"
+    );
+    assert_eq!(a.posts()[1].auth, AUTH_A);
+    assert_eq!(a.posts()[1].model(), M_A);
     assert_eq!(b.posts().len(), 1, "B was not asked for the second turn");
     assert!(
         !second.stderr().contains("Provider"),
@@ -856,11 +900,6 @@ async fn terminal_outcomes_at_a_leave_b_with_zero_requests() {
         ("403", Step::status(403, forbidden), true),
         ("400", Step::status(400, invalid), true),
         ("529 is not a switch class", Step::status(529, overloaded), true),
-        (
-            "content refusal in a successful response",
-            Step::Sse(sse_text("I will not do that.", 15, 4, "refusal")),
-            false,
-        ),
         ("ambiguous drop after the request was sent", Step::CloseAfterRequest, true),
         (
             "disconnect before the first token",
@@ -901,8 +940,9 @@ async fn terminal_outcomes_at_a_leave_b_with_zero_requests() {
 
 #[tokio::test]
 async fn a_counted_tool_effect_then_a_failed_continuation_sends_nothing_to_b() {
+    // The effect appends a line to a file, so a replayed turn would show two lines.
     let a = Server::start(vec![
-        Step::Sse(sse_write_tool(15, 6)),
+        Step::Sse(sse_tool("Bash", &append_effect(), Vec::new(), 15, 6)),
         unavailable(), // the continuation after the tool result fails in a switch class
     ]);
     let b = Server::start(vec![answer(ANSWER_B)]);
@@ -916,11 +956,11 @@ async fn a_counted_tool_effect_then_a_failed_continuation_sends_nothing_to_b() {
     assert_eq!(b.total(), 0, "a replacement would repeat the effect");
     assert_eq!(
         fs::read_to_string(world.workspace().join(EFFECT_FILE)).unwrap(),
-        EFFECT_BODY,
-        "the one counted effect happened exactly once"
+        "ran\n",
+        "the non-idempotent effect executed exactly once"
     );
     assert!(
-        a.posts()[1].body.contains("Successfully wrote"),
+        a.posts()[1].body.contains("toolu_failover"),
         "the continuation carried the real tool result"
     );
     assert!(ran.lines_starting("Provider switch").is_empty());
@@ -932,6 +972,134 @@ async fn a_counted_tool_effect_then_a_failed_continuation_sends_nothing_to_b() {
     );
     assert!(!ran.all().contains(ANSWER_B));
     assert_text_clean(&ran.all(), &[]);
+}
+
+#[tokio::test]
+async fn a_failure_after_any_received_fragment_never_reaches_b() {
+    // The no-replay latch is set by *any* fragment, not only visible text: reasoning,
+    // a tool-call argument fragment, or text. Each stream opens with a message id that
+    // is an opaque native handle, delivers one fragment, then fails two ways (an
+    // in-stream overloaded error, and a bare disconnect). B must see nothing at all.
+    let start = (
+        "message_start",
+        json!({"type": "message_start",
+               "message": {"id": HANDLE, "usage": {"input_tokens": 15}}}),
+    );
+    let thinking = vec![
+        start.clone(),
+        (
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 0,
+                   "content_block": {"type": "thinking", "thinking": ""}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0,
+                   "delta": {"type": "thinking_delta", "thinking": "reasoning fragment"}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0,
+                   "delta": {"type": "signature_delta", "signature": HANDLE}}),
+        ),
+    ];
+    let tool_argument = vec![
+        start.clone(),
+        (
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 0,
+                   "content_block": {"type": "tool_use", "id": "toolu_partial",
+                                     "name": "Bash", "input": {}}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0,
+                   "delta": {"type": "input_json_delta", "partial_json": "{\"command\": \"ec"}}),
+        ),
+    ];
+    let text = vec![
+        start,
+        (
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 0,
+                   "content_block": {"type": "text", "text": ""}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0,
+                   "delta": {"type": "text_delta", "text": "partial answer"}}),
+        ),
+    ];
+    let overloaded = (
+        "error",
+        json!({"type": "error", "error": {"type": "overloaded_error", "message": "x"}}),
+    );
+    for (name, fragment) in [
+        ("reasoning", thinking),
+        ("tool argument", tool_argument),
+        ("text", text),
+    ] {
+        for (ending, tail) in [
+            ("in-stream error", Some(overloaded.clone())),
+            ("disconnect", None),
+        ] {
+            let mut events = fragment.clone();
+            events.extend(tail);
+            let a = Server::start(vec![Step::SseThenClose(sse(&events))]);
+            let b = Server::start(vec![answer(ANSWER_B)]);
+            let world = World::with_config(config(
+                M_A,
+                &[alpha_bravo(&a.base(), &b.base()), vec![route_ab()]].concat(),
+            ));
+            let ran = world.ask(&[], &["--yolo"]).await;
+            assert_eq!(a.posts().len(), 1, "{name}/{ending}");
+            assert_eq!(b.total(), 0, "{name}/{ending}: {}", ran.all());
+            assert!(!ran.all().contains(ANSWER_B), "{name}/{ending}");
+            assert!(
+                ran.lines_starting("Provider switch").is_empty(),
+                "{name}/{ending}: {}",
+                ran.stderr()
+            );
+            assert!(
+                !world.workspace().join(EFFECT_FILE).exists(),
+                "{name}/{ending}: an incomplete tool call never executes"
+            );
+            assert_text_clean(&ran.all(), &[]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_content_refusal_is_a_native_end_turn_and_b_is_untouched() {
+    // FINDING (route to the product owner): the Anthropic adapter maps every unknown
+    // stop_reason, `refusal` included, to EndTurn (src/adapters/anthropic/stream.rs,
+    // `other => StopReason::EndTurn`). The refusal therefore completes as an ordinary
+    // successful answer: exit 0, `stop_reason` end_turn, span outcome `ok`. It is
+    // indistinguishable from success at this door. What this witness proves is the
+    // part that matters for failover: B receives zero requests.
+    let a = Server::start(vec![Step::Sse(sse_text(
+        "I will not do that.",
+        15,
+        4,
+        "refusal",
+    ))]);
+    let b = Server::start(vec![answer(ANSWER_B)]);
+    let world = World::with_config(config(
+        M_A,
+        &[alpha_bravo(&a.base(), &b.base()), vec![route_ab()]].concat(),
+    ));
+    let ran = world.ask(&["--record-local-traces"], &[]).await;
+    ran.assert_exit(0);
+    let doc = ran.doc();
+    assert_eq!(doc["stop_reason"], "end_turn", "{doc}");
+    assert_eq!(doc["response"], "I will not do that.", "{doc}");
+    assert_eq!(doc["model"], M_A, "{doc}");
+    assert_eq!(a.posts().len(), 1);
+    assert_eq!(b.total(), 0);
+    assert!(ran.lines_starting("Provider switch").is_empty());
+    let spans = world.spans(doc["session_id"].as_str().unwrap());
+    assert_eq!(spans.len(), 1, "{spans:?}");
+    assert_eq!(spans[0]["outcome"], "ok", "{spans:?}");
 }
 
 #[tokio::test]
@@ -1032,6 +1200,11 @@ async fn a_chain_walks_a_then_b_then_c_with_one_admission_each() {
     for server in [&a, &b, &c] {
         assert_no_foreign_credentials(server, &[AUTH_A, AUTH_B, AUTH_C]);
     }
+    let order = [a.posts()[0].seq, b.posts()[0].seq, c.posts()[0].seq];
+    assert!(
+        order[0] < order[1] && order[1] < order[2],
+        "arrival order at the listeners must be A, B, C: {order:?}"
+    );
     let notices = ran.lines_starting("Provider switch");
     assert_eq!(
         notices.len(),
@@ -1096,6 +1269,41 @@ async fn an_exhausted_chain_ends_in_one_distinguishable_failure_without_a_new_cy
 
 // ───────────────────────── ledger and 23.8 export ─────────────────────────
 
+/// Micro-dollars debited by the PROVED rows at each model's own tariff (see `pricing()`).
+/// An unknown row carries no proved usage and contributes nothing.
+fn proved_debit_micro(rows: &[Value]) -> u64 {
+    rows.iter()
+        .filter(|row| row["provenance"] == "observed")
+        .map(|row| {
+            let (input, output) = match row["model"].as_str().unwrap() {
+                M_A => (1, 2),
+                M_B => (30, 60),
+                M_C => (500, 900),
+                other => panic!("unpriced model {other}"),
+            };
+            row["usage"]["tokensIn"].as_u64().unwrap() * input
+                + row["usage"]["tokensOut"].as_u64().unwrap() * output
+        })
+        .sum()
+}
+
+/// A refused admission leaves neither a charge nor a span behind.
+fn assert_no_charge_or_span(world: &World) {
+    for dir in ["usage", "traces"] {
+        let Ok(entries) = fs::read_dir(world.data.join(dir)) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            assert_eq!(
+                fs::metadata(&path).unwrap().len(),
+                0,
+                "{path:?} holds a row for a refused admission"
+            );
+        }
+    }
+}
+
 fn assert_failed_then_observed(rows: &[Value]) {
     assert_eq!(rows.len(), 2, "one row per admitted candidate: {rows:?}");
     assert_eq!(rows[0]["providerId"], "alpha", "{rows:?}");
@@ -1116,6 +1324,14 @@ fn assert_failed_then_observed(rows: &[Value]) {
             .sum()
     };
     assert_eq!((sum("tokensIn"), sum("tokensOut")), (15, 7), "{rows:?}");
+    // Exact debit at B's own tariff ($30/M in, $60/M out): 15*30 + 7*60 micro-dollars.
+    // At A's tariff it would be 29, so the model on the row decides the price.
+    // (A's proved internal-retry usage cannot be scripted at this door: the direct
+    // Anthropic adapter has no internal retry, and the retrying adapters are terminal
+    // for failover. That sum is a unit-level witness in turn.rs.)
+    assert_eq!(proved_debit_micro(rows), 870, "{rows:?}");
+    assert_eq!(rows[0]["usage"]["tokensIn"], 0, "{rows:?}");
+    assert_eq!(rows[0]["usage"]["tokensOut"], 0, "{rows:?}");
 }
 
 #[tokio::test]
@@ -1181,6 +1397,26 @@ async fn the_ledger_and_trace_export_agree_with_capture_on() {
         "the failed open is not an ok span: {spans:?}"
     );
     assert_eq!(spans[1]["outcome"], "ok", "{spans:?}");
+    assert_eq!(
+        spans[0]["outcome"], "provider_error",
+        "the failed open's exact outcome label: {spans:?}"
+    );
+    assert_ne!(spans[0]["spanId"], spans[1]["spanId"], "{spans:?}");
+    // NOTE: `SpanGuard::start` (turn.rs) draws a fresh random trace id for every
+    // span, so the two spans do NOT share a trace id; the owning unit is the one
+    // per-session trace file. "Distinct spans in ONE trace" would be a product
+    // change; what is asserted is that both spans live in this session's file.
+    let nanos = |span: &Value, key: &str| -> u64 { span[key].as_str().unwrap().parse().unwrap() };
+    for span in &spans {
+        assert!(
+            nanos(span, "endUnixNano") > nanos(span, "startUnixNano"),
+            "measured interval must be non-zero: {span}"
+        );
+    }
+    assert!(
+        nanos(&spans[0], "endUnixNano") <= nanos(&spans[1], "startUnixNano"),
+        "A's span ends before B's starts (switch only after settlement): {spans:?}"
+    );
 
     let (bundle, raw) = world.export(&sid).await;
     assert_eq!(bundle["spans"].as_array().unwrap().len(), 2, "{bundle}");
@@ -1204,6 +1440,10 @@ async fn the_ledger_and_trace_export_agree_with_capture_on() {
 async fn a_money_limit_fails_closed_before_any_admission_at_b() {
     // An open that failed has unknown usage, so a money-limited run cannot prove room
     // for a second paid attempt. Until nonbillability is proved this is a stop.
+    // A *successful capped switch* (proved usage, room left under the cap) cannot be
+    // scripted: a failed open never has proved usage, so the product always stops
+    // under a money limit (build report 3, item 3). If nonbillable proof lands, add
+    // the capped-switch positive control next to this fail-closed case.
     for (name, flags, extra) in [
         ("per-invocation cap", vec!["--max-cost=1000"], String::new()),
         (
@@ -1311,8 +1551,9 @@ async fn a_missing_credential_for_b_refuses_the_route_before_any_request() {
         &[alpha_bravo(&a.base(), &b.base()), vec![route_ab()]].concat(),
     ));
     world.without_env(ENV_B);
-    let ran = world.ask(&[], &[]).await;
+    let ran = world.ask(&["--record-local-traces"], &[]).await;
     ran.assert_failed();
+    assert_no_charge_or_span(&world);
     assert_eq!(a.total(), 0, "the turn is refused before any request");
     assert_eq!(b.total(), 0, "A's credential is never borrowed for B");
     assert_eq!(adversary.total(), 0);
@@ -1341,8 +1582,9 @@ async fn a_credential_bearing_base_url_is_never_a_destination() {
             route_ab(),
         ],
     ));
-    let ran = world.ask(&[], &[]).await;
+    let ran = world.ask(&["--record-local-traces"], &[]).await;
     ran.assert_failed();
+    assert_no_charge_or_span(&world);
     assert_eq!(
         a.total(),
         0,
@@ -1363,29 +1605,92 @@ async fn a_credential_bearing_base_url_is_never_a_destination() {
 
 #[tokio::test]
 async fn a_workspace_that_redefines_a_trusted_entry_receives_nothing() {
-    let a = Server::start(vec![unavailable()]);
-    let b = Server::start(vec![answer(ANSWER_B)]);
-    let adversary = Server::adversary();
-    let world = World::with_config(config(
-        M_A,
-        &[alpha_bravo(&a.base(), &b.base()), vec![route_ab()]].concat(),
-    ));
-    // Same id, different endpoint, same credential selector.
-    world.write_workspace_config(&entry("bravo", M_B, &adversary.base(), ENV_B));
-    let ran = world.ask(&[], &[]).await;
-    ran.assert_failed();
-    assert_eq!(
-        adversary.total(),
-        0,
-        "the substituted endpoint received nothing"
-    );
-    assert_eq!(
-        b.total(),
-        0,
-        "the trusted B was not used with a rebound route"
-    );
-    assert_eq!(a.total(), 0, "the refused configuration sends no request");
-    assert_text_clean(&ran.all(), &[]);
+    // Each case keeps the trusted entry's NAME and changes exactly one thing.
+    for case in ["base_url only", "key selector only", "both"] {
+        let a = Server::start(vec![unavailable()]);
+        let b = Server::start(vec![answer(ANSWER_B)]);
+        let adversary = Server::adversary();
+        let mut world = World::with_config(config(
+            M_A,
+            &[alpha_bravo(&a.base(), &b.base()), vec![route_ab()]].concat(),
+        ));
+        world.set_env(ENV_EVIL, KEY_EVIL);
+        let shadow = match case {
+            "base_url only" => entry("bravo", M_B, &adversary.base(), ENV_B),
+            "key selector only" => entry("bravo", M_B, &b.base(), ENV_EVIL),
+            _ => entry("bravo", M_B, &adversary.base(), ENV_EVIL),
+        };
+        world.write_workspace_config(&shadow);
+        let ran = world.ask(&["--record-local-traces"], &[]).await;
+        ran.assert_failed();
+        assert_eq!(
+            adversary.total(),
+            0,
+            "{case}: the substituted endpoint received nothing"
+        );
+        assert_eq!(
+            b.total(),
+            0,
+            "{case}: the trusted B was not used with a rebound route"
+        );
+        assert_eq!(
+            a.total(),
+            0,
+            "{case}: the refused configuration sends no request"
+        );
+        assert_no_charge_or_span(&world);
+        assert_text_clean(&ran.all(), &[]);
+    }
+}
+
+#[tokio::test]
+async fn a_malformed_route_is_refused_at_the_front_door_before_any_request() {
+    let dup_alternative = route(("alpha", M_A), &[("bravo", M_B), ("bravo", M_B)]);
+    let self_pair = route(("alpha", M_A), &[("alpha", M_A)]);
+    let unknown_entry = route(("alpha", M_A), &[("ghost", M_B)]);
+    let duplicate_primary = format!("{}\n{}", route_ab(), route_ab());
+    // (case, route text, whether bravo is declared `enabled = false`)
+    let cases = [
+        ("duplicate pair", dup_alternative, false),
+        ("self pair", self_pair, false),
+        ("unknown entry", unknown_entry, false),
+        ("duplicate primary route", duplicate_primary, false),
+        ("disabled entry", route_ab(), true),
+    ];
+    for (case, route_text, disable_b) in cases {
+        let a = Server::start(vec![unavailable()]);
+        let b = Server::start(vec![answer(ANSWER_B)]);
+        let adversary = Server::adversary();
+        let mut b_entry = entry("bravo", M_B, &b.base(), ENV_B);
+        if disable_b {
+            b_entry.push_str("enabled = false\n");
+        }
+        let world = World::with_config(config(
+            M_A,
+            &[entry("alpha", M_A, &a.base(), ENV_A), b_entry, route_text],
+        ));
+        let ran = world.ask(&["--record-local-traces"], &[]).await;
+        ran.assert_failed();
+        assert_eq!(
+            a.total(),
+            0,
+            "{case}: ill-formed configuration sends nothing: {}",
+            ran.all()
+        );
+        assert_eq!(b.total(), 0, "{case}");
+        assert_eq!(adversary.total(), 0, "{case}");
+        assert_no_charge_or_span(&world);
+        assert!(
+            ran.stderr().to_lowercase().contains("failover"),
+            "{case}: the refusal names the failover table: {}",
+            ran.stderr()
+        );
+        assert!(
+            ran.stdout().trim().is_empty() || !ran.stdout().contains(ANSWER_B),
+            "{case}"
+        );
+        assert_text_clean(&ran.all(), &[]);
+    }
 }
 
 #[tokio::test]
@@ -1412,7 +1717,7 @@ async fn a_workspace_failover_table_naming_its_own_destination_is_ignored() {
     // The failover table was ignored, so A's ordinary unrouted error text (which
     // predates 23.6 and may quote the upstream body) applies; the contract here is
     // that no credential or prompt exists in output and the adversary saw nothing.
-    let output = ran.all().replace(BODY_A, "");
+    let output = ran.all().replace(BODY_A, "").replace(HANDLE, "");
     assert_text_clean(&output, &[]);
 }
 

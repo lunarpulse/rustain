@@ -19,11 +19,13 @@ use crate::domain::events::AppEvent;
 use crate::domain::models::failover::{
     ChildRoute, Decision, StopCause, SwitchReason, decide, render_stop, render_switch,
 };
+use crate::domain::models::local_trace::{OperationOutcome, ProviderSpan};
 use crate::domain::models::provider::ModelCapability;
 use crate::domain::models::{
     CompletionOptions, EscalationReason, FailoverConfig, Message, ModelTarget, ModelTier,
     NoticeLevel, StreamChunk, TokenUsage, UsageInfo, UsageLedgerEntry, UsageProvenance,
 };
+use crate::domain::ports::local_trace::{TraceRecorder, warn_recording_failed_once};
 use crate::domain::ports::{StreamingProvider, UsageLedgerPort};
 
 use super::event_bus::EventBus;
@@ -300,6 +302,12 @@ pub struct ChildRouting {
     parent_ctx: u32,
     /// Receipt writes started by dropped attempts; joined before the next admission.
     pending: Arc<parking_lot::Mutex<Vec<tokio::task::JoinHandle<Result<(), String>>>>>,
+    /// Whether every target was validated for the tools this child offers
+    /// (the plan is built from the child's effective, filtered tool set).
+    tools_proven: bool,
+    /// Local trace capture: the recorder and the owning trace every admitted
+    /// attempt's span joins (Story 23.8 AC2).
+    trace: Option<(TraceRecorder, String)>,
 }
 
 impl ChildRouting {
@@ -309,8 +317,11 @@ impl ChildRouting {
         ledger: Option<Arc<dyn UsageLedgerPort>>,
         tier: ModelTier,
         parent_ctx: u32,
+        tools_proven: bool,
     ) -> Self {
         Self {
+            tools_proven,
+            trace: None,
             plan: FailoverPlan { targets },
             cursor: 0,
             latched: false,
@@ -321,6 +332,18 @@ impl ChildRouting {
             parent_ctx,
             pending: Arc::default(),
         }
+    }
+
+    /// Record one span per admitted attempt into the parent turn's trace
+    /// (`parent_trace_id`, 32 lower-case hex). Without a valid parent trace the
+    /// child's attempts share one fresh trace instead of being lost.
+    pub fn with_trace(mut self, recorder: TraceRecorder, parent_trace_id: Option<&str>) -> Self {
+        let owning = parent_trace_id
+            .filter(|id| is_trace_id(id))
+            .map(str::to_owned)
+            .or_else(random_trace_id);
+        self.trace = owning.map(|id| (recorder, id));
+        self
     }
 
     /// Await every receipt write an earlier attempt's drop started, so one receipt
@@ -365,13 +388,25 @@ impl ChildRouting {
             if self.cursor > 0 {
                 options.model.clone_from(&planned.target.model);
             }
-            if let Some(window) = planned.context_window
-                && estimated_request_tokens(messages, options) + options.max_tokens as usize
-                    > window as usize
+            // A routed child needs a proven window for its destination, primary included.
+            let Some(window) = planned.context_window else {
+                return Err(self.stop(
+                    events,
+                    &StopCause::Refused("its context window cannot be established"),
+                ));
+            };
+            if estimated_request_tokens(messages, options) + options.max_tokens as usize
+                > window as usize
             {
                 return Err(self.stop(
                     events,
                     &StopCause::Refused("the request does not fit its context window"),
+                ));
+            }
+            if !options.tools.is_empty() && !self.tools_proven {
+                return Err(self.stop(
+                    events,
+                    &StopCause::Refused("its tool use was not validated for this request"),
                 ));
             }
             let mut receipt = self.receipt(planned, &options.model);
@@ -384,6 +419,7 @@ impl ChildRouting {
                 Err(error) => {
                     // The failed open is an admitted operation: it settles one row
                     // whose usage is unknown, never zero and never the winner's.
+                    receipt.fail_open();
                     receipt.settle().await?;
                     match self
                         .plan
@@ -438,6 +474,95 @@ impl ChildRouting {
             prior: None,
             unproved: false,
             pending: self.pending.clone(),
+            span: self.trace.as_ref().and_then(|(recorder, trace_id)| {
+                AttemptSpan::start(recorder.clone(), trace_id.clone(), &self.session_id)
+            }),
+        }
+    }
+}
+
+fn is_trace_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        && id.bytes().any(|byte| byte != b'0')
+}
+
+fn random_hex<const N: usize>() -> Option<String> {
+    use rand_core::{OsRng, RngCore};
+    let mut bytes = [0u8; N];
+    OsRng.try_fill_bytes(&mut bytes).ok()?;
+    bytes.iter().any(|byte| *byte != 0).then(|| {
+        bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    })
+}
+
+fn random_trace_id() -> Option<String> {
+    random_hex::<16>()
+}
+
+/// The measured span of one admitted child attempt. Started when the receipt is
+/// created (immediately before the provider call), frozen at the first
+/// resolution (terminal chunk, error, interruption, failed open or drop) and
+/// appended only after that attempt's receipt row has been written.
+struct AttemptSpan {
+    recorder: TraceRecorder,
+    session_id: String,
+    trace_id: String,
+    span_id: String,
+    start_unix_nano: u64,
+    started: std::time::Instant,
+    frozen: Option<(u64, OperationOutcome)>,
+}
+
+impl AttemptSpan {
+    fn start(recorder: TraceRecorder, trace_id: String, session_id: &str) -> Option<Self> {
+        let span_id = random_hex::<8>()?;
+        let start_unix_nano = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_nanos(),
+        )
+        .ok()
+        .filter(|nanos| *nanos > 0)?;
+        Some(Self {
+            recorder,
+            session_id: session_id.to_owned(),
+            trace_id,
+            span_id,
+            start_unix_nano,
+            started: std::time::Instant::now(),
+            frozen: None,
+        })
+    }
+
+    /// The first outcome wins.
+    fn freeze(&mut self, outcome: OperationOutcome) {
+        if self.frozen.is_none() {
+            let elapsed = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.frozen = Some((self.start_unix_nano.saturating_add(elapsed), outcome));
+        }
+    }
+
+    fn record(mut self) {
+        self.freeze(OperationOutcome::Aborted);
+        let (end, outcome) = self.frozen.expect("frozen above");
+        let span = ProviderSpan::new(
+            self.trace_id,
+            self.span_id,
+            self.start_unix_nano,
+            end,
+            outcome,
+        );
+        if span.validate().is_ok() {
+            self.recorder.record(&self.session_id, span);
+        } else {
+            warn_recording_failed_once();
         }
     }
 }
@@ -459,10 +584,43 @@ pub struct AttemptReceipt {
     /// An abandoned internal retry spent usage this receipt cannot attribute.
     unproved: bool,
     pending: Arc<parking_lot::Mutex<Vec<tokio::task::JoinHandle<Result<(), String>>>>>,
+    span: Option<AttemptSpan>,
 }
 
 impl AttemptReceipt {
+    fn freeze_span(&mut self, outcome: OperationOutcome) {
+        if let Some(span) = self.span.as_mut() {
+            span.freeze(outcome);
+        }
+    }
+
+    /// The open itself failed: the attempt's span ends as a provider error.
+    fn fail_open(&mut self) {
+        self.freeze_span(OperationOutcome::ProviderError);
+    }
+
+    /// The child interrupted the attempt (cancellation or kill).
+    pub fn interrupted(&mut self) {
+        self.freeze_span(OperationOutcome::Cancelled);
+    }
+
+    /// The stream ended without a terminal event.
+    pub fn incomplete(&mut self) {
+        self.freeze_span(OperationOutcome::Incomplete);
+    }
+
     pub fn observe(&mut self, chunk: &StreamChunk) {
+        match chunk {
+            StreamChunk::TurnComplete { stop_reason } => self.freeze_span(
+                if *stop_reason == crate::domain::models::StopReason::Cancelled {
+                    OperationOutcome::Cancelled
+                } else {
+                    OperationOutcome::Ok
+                },
+            ),
+            StreamChunk::Error { .. } => self.freeze_span(OperationOutcome::ProviderError),
+            _ => {}
+        }
         match chunk {
             StreamChunk::Usage { usage, .. } => self.usage = Some(usage.clone()),
             StreamChunk::AccountingUsage { usage } if usage.counters_observed => {
@@ -527,30 +685,52 @@ impl AttemptReceipt {
 
     /// Write the row now and disarm the drop write.
     pub async fn settle(&mut self) -> Result<(), String> {
-        match self.ledger.take() {
-            Some(ledger) => ledger.append(self.entry()).await.map_err(|error| {
-                tracing::warn!("child usage receipt could not be appended: {error}");
-                RECEIPT_FAILED.to_owned()
-            }),
-            None => Ok(()),
+        // Ownership is kept until the append has completed: a cancelled settle
+        // leaves the drop write armed instead of losing the receipt.
+        let Some(ledger) = self.ledger.clone() else {
+            return Ok(());
+        };
+        let written = ledger.append(self.entry()).await.map_err(|error| {
+            tracing::warn!("child usage receipt could not be appended: {error}");
+            RECEIPT_FAILED.to_owned()
+        });
+        self.ledger = None;
+        if let Some(span) = self.span.take() {
+            span.record();
         }
+        written
     }
 }
 
 impl Drop for AttemptReceipt {
     fn drop(&mut self) {
+        // An attempt dropped before it resolved is measured as aborted now.
+        let span = self.span.take().map(|mut span| {
+            span.freeze(OperationOutcome::Aborted);
+            span
+        });
         let Some(ledger) = self.ledger.take() else {
+            if let Some(span) = span {
+                span.record();
+            }
             return;
         };
         let entry = self.entry();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            // The span follows its receipt row, never the other way round.
             let handle = runtime.spawn(async move {
-                ledger.append(entry).await.map_err(|error| {
+                let written = ledger.append(entry).await.map_err(|error| {
                     tracing::warn!("child usage receipt could not be appended: {error}");
                     RECEIPT_FAILED.to_owned()
-                })
+                });
+                if let Some(span) = span {
+                    span.record();
+                }
+                written
             });
             self.pending.lock().push(handle);
+        } else if let Some(span) = span {
+            span.record();
         }
     }
 }
@@ -1155,7 +1335,8 @@ mod turn_tests {
             [("a", "big"), ("b", "big-b")],
             "one row per admitted attempt"
         );
-        assert_eq!(rows[0].2, Some(UsageProvenance::Unknown));
+        // A connection that was never established is proved non-billable.
+        assert_eq!(rows[0].2, Some(UsageProvenance::Observed));
     }
 
     #[tokio::test]
@@ -1384,5 +1565,88 @@ mod turn_tests {
             events.iter().all(|e| !e.contains("KEY-")),
             "no credential in a notice"
         );
+    }
+    struct Collect(parking_lot::Mutex<Vec<(String, ProviderSpan)>>);
+    impl crate::domain::ports::local_trace::LocalTraceRecorder for Collect {
+        fn record(&self, session_id: &str, span: ProviderSpan) {
+            self.0.lock().push((session_id.to_owned(), span));
+        }
+    }
+
+    fn traced_receipt(recorder: &Arc<Collect>, trace_id: &str) -> AttemptReceipt {
+        AttemptReceipt {
+            ledger: None,
+            session_id: "sess".into(),
+            provider_id: "p".into(),
+            model: "m".into(),
+            tier: ModelTier::CheapAgentic,
+            parent_ctx: 0,
+            usage: None,
+            prior: None,
+            unproved: false,
+            pending: Arc::default(),
+            span: AttemptSpan::start(recorder.clone(), trace_id.to_owned(), "sess"),
+        }
+    }
+
+    #[test]
+    fn child_attempt_spans_join_the_parents_trace_with_their_own_outcome() {
+        let recorder = Arc::new(Collect(Default::default()));
+        let trace = "0123456789abcdef0123456789abcdef";
+        let mut done = traced_receipt(&recorder, trace);
+        done.observe(&StreamChunk::TurnComplete {
+            stop_reason: crate::domain::models::StopReason::EndTurn,
+        });
+        drop(done);
+        let mut failed = traced_receipt(&recorder, trace);
+        failed.fail_open();
+        drop(failed);
+        let mut cut = traced_receipt(&recorder, trace);
+        cut.interrupted();
+        drop(cut);
+        drop(traced_receipt(&recorder, trace));
+        let spans = recorder.0.lock();
+        let outcomes: Vec<_> = spans.iter().map(|(_, span)| span.outcome).collect();
+        assert_eq!(
+            outcomes,
+            [
+                OperationOutcome::Ok,
+                OperationOutcome::ProviderError,
+                OperationOutcome::Cancelled,
+                OperationOutcome::Aborted,
+            ]
+        );
+        assert!(spans.iter().all(|(session, span)| {
+            session == "sess" && span.trace_id() == trace && span.validate().is_ok()
+        }));
+        assert_eq!(
+            spans
+                .iter()
+                .map(|(_, span)| span.span_id().to_owned())
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            4
+        );
+    }
+
+    #[test]
+    fn a_resolved_attempt_keeps_its_first_outcome() {
+        let recorder = Arc::new(Collect(Default::default()));
+        let mut receipt = traced_receipt(&recorder, "0123456789abcdef0123456789abcdef");
+        receipt.observe(&StreamChunk::Error {
+            content: "secret body".into(),
+        });
+        receipt.interrupted();
+        drop(receipt);
+        let spans = recorder.0.lock();
+        assert_eq!(spans[0].1.outcome, OperationOutcome::ProviderError);
+    }
+
+    #[test]
+    fn only_a_well_formed_parent_trace_id_is_adopted() {
+        assert!(is_trace_id("0123456789abcdef0123456789abcdef"));
+        assert!(!is_trace_id("0123456789ABCDEF0123456789ABCDEF"));
+        assert!(!is_trace_id(&"0".repeat(32)));
+        assert!(!is_trace_id("abc"));
     }
 }

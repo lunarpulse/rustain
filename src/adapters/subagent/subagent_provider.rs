@@ -14,6 +14,34 @@ use crate::domain::models::worker_report::{VisitAttemptLink, frame_visit};
 #[cfg(feature = "session-visit")]
 use crate::infrastructure::subagent::session_history::SessionHistory;
 
+/// Where child launches read the trusted failover policy and the daily-cap flag.
+/// A spend limit being configured means child attempts cannot be settled against
+/// it before the next admission, so a routed child never gets alternatives.
+enum FailoverSource {
+    Fixed {
+        config: crate::domain::models::FailoverConfig,
+        spend_capped: bool,
+    },
+    Live(Arc<arc_swap::ArcSwap<crate::domain::models::AppConfig>>),
+}
+
+impl FailoverSource {
+    /// Runs `f` on the snapshot current at this call. Synchronous, so the
+    /// snapshot guard is never held across an `.await`.
+    fn read<R>(&self, f: impl FnOnce(&crate::domain::models::FailoverConfig, bool) -> R) -> R {
+        match self {
+            Self::Fixed {
+                config,
+                spend_capped,
+            } => f(config, *spend_capped),
+            Self::Live(swap) => {
+                let current = swap.load();
+                f(&current.failover, current.budget.daily_limit_usd.is_some())
+            }
+        }
+    }
+}
+
 pub struct SubagentProvider {
     runner: Arc<dyn crate::domain::ports::SubagentRunner>,
     registry: Arc<crate::infrastructure::subagent::NodeTree>,
@@ -27,11 +55,8 @@ pub struct SubagentProvider {
     /// Story 10.7 — optional usage ledger for per-call TokenUsage recording (AC-10-7-12).
     ledger: Arc<tokio::sync::RwLock<Option<Arc<dyn crate::domain::ports::UsageLedgerPort>>>>,
     authority: Arc<tokio::sync::RwLock<Option<(Arc<dyn AuthorityProvider>, CapabilityToken)>>>,
-    /// Story 23.6: operator-owned role map and routes, fixed at composition.
-    failover: crate::domain::models::FailoverConfig,
-    /// A spend limit is configured: child attempts cannot be settled against it
-    /// before the next admission, so a routed child never gets alternatives.
-    spend_capped: bool,
+    /// Story 23.6: operator-owned role map, routes and the spend-cap flag.
+    failover: FailoverSource,
     #[cfg(feature = "session-visit")]
     session_history: Option<Arc<SessionHistory>>,
 }
@@ -105,21 +130,37 @@ impl SubagentProvider {
             completed_tasks: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             ledger: Arc::new(tokio::sync::RwLock::new(None)),
             authority: Arc::new(tokio::sync::RwLock::new(None)),
-            failover: crate::domain::models::FailoverConfig::default(),
-            spend_capped: false,
+            failover: FailoverSource::Fixed {
+                config: crate::domain::models::FailoverConfig::default(),
+                spend_capped: false,
+            },
             #[cfg(feature = "session-visit")]
             session_history: None,
         }
     }
 
-    /// Story 23.6: the operator-owned role map and routes children resolve against.
+    /// Story 23.6: the operator-owned role map and routes, fixed for the
+    /// provider's life (embedders and tests without a reloadable config).
     pub fn with_failover(
         mut self,
         failover: crate::domain::models::FailoverConfig,
         spend_capped: bool,
     ) -> Self {
-        self.failover = failover;
-        self.spend_capped = spend_capped;
+        self.failover = FailoverSource::Fixed {
+            config: failover,
+            spend_capped,
+        };
+        self
+    }
+
+    /// Story 23.6: follow the live trusted configuration. The role map, routes
+    /// and the daily-cap flag are read from the current snapshot at every new
+    /// launch, so a reload applies to children launched afterwards only.
+    pub fn with_live_failover(
+        mut self,
+        config: Arc<arc_swap::ArcSwap<crate::domain::models::AppConfig>>,
+    ) -> Self {
+        self.failover = FailoverSource::Live(config);
         self
     }
 
@@ -148,34 +189,55 @@ impl SubagentProvider {
         resolved_model: &str,
         session_id: &str,
     ) -> Option<crate::domain::models::failover::ChildRoute> {
+        self.route_for(
+            &agent_def.name,
+            agent_def.model.as_deref(),
+            resolved_model,
+            session_id,
+        )
+    }
+
+    /// The routing rule shared by `task`, plan delegation and fork/join spokes,
+    /// read against the CURRENT trusted failover snapshot at every call: a launch
+    /// started after a config reload follows the reloaded policy, while children
+    /// already running keep the route they were given at their own launch.
+    fn route_for(
+        &self,
+        role_name: &str,
+        explicit_model: Option<&str>,
+        resolved_model: &str,
+        session_id: &str,
+    ) -> Option<crate::domain::models::failover::ChildRoute> {
         use crate::domain::models::ModelTarget;
-        if self.failover.is_empty() {
-            return None;
-        }
-        let role = self.failover.role_target(&agent_def.name);
-        let selected = match (agent_def.model.as_deref(), role) {
-            (Some(explicit), _) => {
-                ModelTarget::new(self.model_router.active_delegate_id(), explicit)
+        self.failover.read(|failover, spend_capped| {
+            if failover.is_empty() {
+                return None;
             }
-            (None, Some(role)) => role.clone(),
-            (None, None) => {
-                ModelTarget::new(self.model_router.active_delegate_id(), resolved_model)
+            let role = failover.role_target(role_name);
+            let selected = match (explicit_model, role) {
+                (Some(explicit), _) => {
+                    ModelTarget::new(self.model_router.active_delegate_id(), explicit)
+                }
+                (None, Some(role)) => role.clone(),
+                (None, None) => {
+                    ModelTarget::new(self.model_router.active_delegate_id(), resolved_model)
+                }
+            };
+            let mut targets = failover.chain_for(&selected);
+            let authorized = targets.len();
+            if spend_capped {
+                // Fail closed: no enforceable settlement for a capped operation.
+                targets.truncate(1);
             }
-        };
-        let mut targets = self.failover.chain_for(&selected);
-        let authorized = targets.len();
-        if self.spend_capped {
-            // Fail closed: no enforceable settlement for a capped operation.
-            targets.truncate(1);
-        }
-        let mapped = agent_def.model.is_none() && role.is_some();
-        if authorized < 2 && !mapped {
-            return None;
-        }
-        Some(crate::domain::models::failover::ChildRoute {
-            role: agent_def.name.clone(),
-            session_id: session_id.to_owned(),
-            targets,
+            let mapped = explicit_model.is_none() && role.is_some();
+            if authorized < 2 && !mapped {
+                return None;
+            }
+            Some(crate::domain::models::failover::ChildRoute {
+                role: role_name.to_owned(),
+                session_id: session_id.to_owned(),
+                targets,
+            })
         })
     }
 
@@ -1003,6 +1065,48 @@ async fn resolve_model(
     (default_model, target_tier)
 }
 
+/// Story 23.6: fork/join spokes follow the `task` tool's selection rule. An
+/// explicit model (the spoke's own, or the resolved definition's) wins, then the
+/// role mapping for the definition's own name, then the tier default. A pinned
+/// spoke only gains a route when its exact (provider, model) pair has an
+/// authorized chain; an unknown definition resolves like the default worker, so
+/// no role entry can capture a label or a name that is not a real definition.
+#[async_trait]
+impl crate::domain::services::launch_spec_builder::SpokeRouter for SubagentProvider {
+    async fn route_spoke(&self, spec: &mut AgentLaunchSpec, session_id: &str) {
+        let definition = match spec.agent_definition.as_deref() {
+            Some(name) => self.agent_registry.read().await.find(name).cloned(),
+            None => None,
+        }
+        .unwrap_or_else(crate::domain::models::agent::AgentDef::default_worker);
+        let pinned = !spec.effective_model.is_empty();
+        let explicit = if pinned {
+            Some(spec.effective_model.clone())
+        } else {
+            definition.model.clone()
+        };
+        let fallback = match &explicit {
+            Some(model) => model.clone(),
+            None => {
+                let hint = match spec.tier {
+                    crate::domain::models::ModelTier::Flagship => "flagship",
+                    crate::domain::models::ModelTier::CheapAgentic => "cheap",
+                };
+                resolve_model(self.model_router.as_ref(), Some(hint))
+                    .await
+                    .0
+            }
+        };
+        match self.route_for(&definition.name, explicit.as_deref(), &fallback, session_id) {
+            Some(route) => {
+                spec.effective_model.clone_from(&route.targets[0].model);
+                spec.model_route = Some(route);
+            }
+            None => spec.effective_model = fallback,
+        }
+    }
+}
+
 /// Map SubagentError variants to an actionable ToolResult.
 fn map_subagent_error(e: crate::domain::models::SubagentError) -> ToolResult {
     let content = match e {
@@ -1135,6 +1239,24 @@ mod tests {
     #[test]
     fn parse_byte_range_end_before_start() {
         assert!(parse_byte_range("100-50").is_err());
+    }
+
+    #[test]
+    fn live_failover_source_reads_the_current_snapshot_at_each_call() {
+        let mut config = crate::domain::models::AppConfig::default();
+        let swap = Arc::new(arc_swap::ArcSwap::from_pointee(config.clone()));
+        let source = FailoverSource::Live(swap.clone());
+        assert!(source.read(|failover, capped| failover.is_empty() && !capped));
+
+        config.failover.roles.insert(
+            "search".into(),
+            crate::domain::models::ModelTarget::new("cheap", "m1"),
+        );
+        config.budget.daily_limit_usd = Some(5.0);
+        swap.store(Arc::new(config));
+        assert!(
+            source.read(|failover, capped| { failover.role_target("search").is_some() && capped })
+        );
     }
 }
 

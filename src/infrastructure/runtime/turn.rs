@@ -27,6 +27,19 @@ use crate::domain::services::tool_scheduler::{ToolExecutionBound, ToolScheduler}
 use super::ask_limits::{AskExecution, Interruption, deadline_elapsed, interruptible};
 use super::failover::{Next, TurnRoute};
 
+/// Request-local material assembled for one replacement destination of a
+/// routed turn, from the same canonical turn but for ITS context window.
+pub(super) struct DestinationRequest {
+    pub(super) messages: Vec<Message>,
+    pub(super) system_prompt: String,
+}
+
+tokio::task_local! {
+    /// Scoped around exactly one local producer task by its driver: the
+    /// material of each target after the primary, by plan index minus one.
+    pub(super) static DESTINATIONS: Vec<Option<DestinationRequest>>;
+}
+
 /// Execute a turn: stream completion, execute tools, loop until EndTurn.
 ///
 /// The agentic loop:
@@ -87,6 +100,10 @@ fn same_usage_amount(a: &UsageInfo, b: &UsageInfo) -> bool {
 struct SpanGuard<'a> {
     target: Option<(&'a TraceRecorder, &'a str)>,
     state: SpanState,
+    /// The owning trace of the whole turn: minted by its first operation and
+    /// reused by every later one (a replacement attempt, a continuation), so a
+    /// switch yields distinct span ids under one trace.
+    trace: Option<[u8; 16]>,
 }
 
 enum SpanState {
@@ -106,7 +123,14 @@ impl<'a> SpanGuard<'a> {
         Self {
             target: recording.map(|recorder| (recorder, session_id)),
             state: SpanState::Idle,
+            trace: None,
         }
+    }
+
+    /// Join the turn's owning trace, if an earlier operation already minted it.
+    fn with_trace(mut self, trace: Option<[u8; 16]>) -> Self {
+        self.trace = trace;
+        self
     }
 
     /// Start the span. Called once, immediately before `stream_completion`.
@@ -116,9 +140,9 @@ impl<'a> SpanGuard<'a> {
         if self.target.is_none() || !matches!(self.state, SpanState::Idle) {
             return;
         }
-        let mut trace_id = [0u8; 16];
+        let mut trace_id = self.trace.unwrap_or([0u8; 16]);
         let mut span_id = [0u8; 8];
-        let ids = (OsRng.try_fill_bytes(&mut trace_id).is_ok()
+        let ids = ((self.trace.is_some() || OsRng.try_fill_bytes(&mut trace_id).is_ok())
             && OsRng.try_fill_bytes(&mut span_id).is_ok())
         .then_some((trace_id, span_id));
         // The wall-clock start and the monotonic start are taken together,
@@ -126,6 +150,9 @@ impl<'a> SpanGuard<'a> {
         let start_unix_nano = unix_nanos_now();
         let started = span_now();
         self.begin(ids, start_unix_nano, started);
+        if let SpanState::Running { trace_id, .. } = &self.state {
+            self.trace = Some(*trace_id);
+        }
     }
 
     fn begin(
@@ -210,6 +237,72 @@ impl Drop for SpanGuard<'_> {
         self.freeze(OperationOutcome::Aborted);
         self.record();
     }
+}
+
+/// Owns the receipt of one admitted provider operation until its own settlement
+/// takes it. If the turn task is dropped or aborted after admission (a TUI
+/// interrupt or retirement aborts the producer task), the drop appends an
+/// unproved, zero-usage row from a detached task, so the admitted operation
+/// never leaves the ledger without a row.
+struct UnsettledReceipt {
+    ledger: Arc<dyn UsageLedgerPort>,
+    entry: Option<UsageLedgerEntry>,
+    /// Set once the operation is admitted; a drop before admission writes nothing.
+    armed: bool,
+}
+
+impl UnsettledReceipt {
+    fn new(ledger: Arc<dyn UsageLedgerPort>, entry: UsageLedgerEntry) -> Self {
+        Self {
+            ledger,
+            entry: Some(entry),
+            armed: false,
+        }
+    }
+
+    /// The row template, handed to the settlement that now owns the append.
+    fn take(&mut self) -> UsageLedgerEntry {
+        self.armed = false;
+        self.entry
+            .take()
+            .expect("the receipt template is taken once, by the settlement")
+    }
+}
+
+impl Drop for UnsettledReceipt {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Some(mut entry) = self.entry.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!("Usage receipt of an abandoned provider call could not be settled");
+            return;
+        };
+        entry.timestamp_ms = chrono::Utc::now().timestamp_millis();
+        let ledger = Arc::clone(&self.ledger);
+        drop(runtime.spawn(async move {
+            if let Err(e) = ledger.append(entry).await {
+                tracing::warn!("Usage ledger append failed for an abandoned call: {e}");
+            }
+        }));
+    }
+}
+
+/// Append `entry` from a task the caller cannot abort: once started, the write
+/// completes even if the turn task is dropped while awaiting it.
+async fn append_owned(
+    ledger: &Arc<dyn UsageLedgerPort>,
+    entry: UsageLedgerEntry,
+) -> Result<(), crate::domain::errors::StorageError> {
+    let ledger = Arc::clone(ledger);
+    tokio::spawn(async move { ledger.append(entry).await })
+        .await
+        .map_err(|e| {
+            crate::domain::errors::StorageError::IoError(format!("usage receipt task: {e}"))
+        })?
 }
 
 fn unix_nanos_now() -> Option<u64> {
@@ -483,6 +576,25 @@ pub async fn run_turn_recorded(
             return;
         }
     };
+    // A capped turn whose route has an entry/model pair with no unambiguous
+    // tariff cannot enforce the money limit at that admission: refuse it whole,
+    // before any request, with a body-free notice.
+    if let (Some(plan), Some(execution)) = (&plan, &ask_execution)
+        && plan.targets().iter().any(|planned| {
+            execution.tariff_refused(&planned.target.provider, &planned.target.model)
+        })
+    {
+        send_failover_notice(
+            &event_tx,
+            &conversation_id,
+            NoticeLevel::Error,
+            format!(
+                "{}: a candidate shares its model id with another provider entry and has no tariff of its own, so the spend limit cannot be enforced.",
+                crate::domain::models::failover::REFUSAL_NOTICE_PREFIX
+            ),
+        );
+        return;
+    }
     // Persist the conversation before the first API call so that
     // `create_checkpoint` (called when the API returns tool_use) can load it
     // from storage. Without this, the first tool call in a new conversation
@@ -517,6 +629,8 @@ pub async fn run_turn_recorded(
     // issued any tool effect). A switch never follows it; it is not reset when a
     // tool result starts the next iteration.
     let mut latched = false;
+    // A switch's replacement attempt joins the failed attempt's owning trace.
+    let mut carried_trace: Option<[u8; 16]> = None;
     // The next loop pass re-admits after a switch instead of starting a new
     // tool iteration.
     let mut switching = false;
@@ -610,7 +724,11 @@ pub async fn run_turn_recorded(
         // other callers the old amount omits retries; only known zero fits.
         // Err means incomplete, unrepresentable, or omitted spend.
         let mut prior_attempt_usage: Result<Option<UsageInfo>, ()> = Ok(None);
-        let mut span = SpanGuard::new(recording.as_ref(), &session_id);
+        let mut span =
+            SpanGuard::new(recording.as_ref(), &session_id).with_trace(carried_trace.take());
+        // A routed turn's terminal chunk is released only after the operation's
+        // receipt settled: a failed append never follows a published success.
+        let mut held_terminal: Option<StreamChunk> = None;
         // Model text, reasoning, a tool call or a replay item delivered by this
         // attempt: the irreversible no-replay bit of the whole turn is set from it.
         let mut fragment_seen = false;
@@ -620,6 +738,28 @@ pub async fn run_turn_recorded(
             Some(plan) => Arc::clone(&plan.targets()[cursor].provider),
             None => Arc::clone(&provider),
         };
+        let mut unsettled = UnsettledReceipt::new(
+            Arc::clone(&ledger),
+            UsageLedgerEntry {
+                timestamp_ms: 0,
+                session_id: session_id.clone(),
+                conversation_id: conversation_id.clone(),
+                provider_id: dispatch.provider_id(),
+                model: options.model.clone(),
+                tier: resolved.tier,
+                step_kind,
+                escalation_reason: resolved.escalation_reason,
+                usage: TokenUsage {
+                    tokens_in: 0,
+                    tokens_out: 0,
+                    parent_ctx: parent_ctx_tokens,
+                    cache_creation_tokens: None,
+                    cache_read_tokens: None,
+                    reasoning_tokens: None,
+                },
+                provenance: Some(UsageProvenance::Unknown),
+            },
+        );
         let mut call_messages = messages.clone();
         let call_options = options.clone();
         let provider_call = crate::adapters::provider::NO_AMBIGUOUS_RESEND.scope(
@@ -648,6 +788,7 @@ pub async fn run_turn_recorded(
                     mailbox.sent();
                 }
                 admitted = true;
+                unsettled.armed = true;
                 if let Some(message) = pending_switch_notice.take() {
                     send_failover_notice(
                         &event_tx,
@@ -754,6 +895,10 @@ pub async fn run_turn_recorded(
                         StreamChunk::Error { .. } => forwarded_error = true,
                         _ => {}
                     }
+                    if plan.is_some() && matches!(chunk, StreamChunk::TurnComplete { .. }) {
+                        held_terminal = Some(chunk);
+                        continue;
+                    }
                     let _ = event_tx.send(AppEvent::ProviderChunk {
                         conversation_id: conversation_id.clone(),
                         chunk,
@@ -840,6 +985,14 @@ pub async fn run_turn_recorded(
                 _ => (display_usage.as_ref().map(amount), proved),
             }
         };
+        // A connection that was never established proves nothing was sent: zero,
+        // Observed (Story 23.6 g). A timeout, 5xx or any other failure stays unknown.
+        let observed = observed
+            || matches!(
+                &call,
+                Ok(Err(crate::domain::errors::ProviderError::ConnectFailed(_)))
+            );
+        let mut ledger_entry = unsettled.take();
         let mut accounting = Ok(());
         if !interrupted
             || !limited
@@ -849,35 +1002,26 @@ pub async fn run_turn_recorded(
                 .as_ref()
                 .is_some_and(AskExecution::money_configured)
         {
-            let ledger_entry = UsageLedgerEntry {
-                timestamp_ms: chrono::Utc::now().timestamp_millis(),
-                session_id: session_id.clone(),
-                conversation_id: conversation_id.clone(),
-                provider_id: dispatch.provider_id(),
-                model: options.model.clone(),
-                tier: resolved.tier,
-                step_kind,
-                escalation_reason: resolved.escalation_reason,
-                usage: usage.unwrap_or(TokenUsage {
-                    tokens_in: 0,
-                    tokens_out: 0,
-                    parent_ctx: parent_ctx_tokens,
-                    cache_creation_tokens: None,
-                    cache_read_tokens: None,
-                    reasoning_tokens: None,
-                }),
-                provenance: Some(if observed {
-                    UsageProvenance::Observed
-                } else {
-                    UsageProvenance::Unknown
-                }),
-            };
+            ledger_entry.timestamp_ms = chrono::Utc::now().timestamp_millis();
+            ledger_entry.usage = usage.unwrap_or(TokenUsage {
+                tokens_in: 0,
+                tokens_out: 0,
+                parent_ctx: parent_ctx_tokens,
+                cache_creation_tokens: None,
+                cache_read_tokens: None,
+                reasoning_tokens: None,
+            });
+            ledger_entry.provenance = Some(if observed {
+                UsageProvenance::Observed
+            } else {
+                UsageProvenance::Unknown
+            });
             if let Some(execution) = &mut ask_execution {
                 accounting = execution.price_settled_call(&ledger_entry);
             }
             // Don't race the append against cancellation: once started, its
             // outcome must be known, and nothing else may be admitted first.
-            if let Err(e) = ledger.append(ledger_entry).await {
+            if let Err(e) = append_owned(&ledger, ledger_entry).await {
                 if open_failed {
                     tracing::warn!("Usage ledger append failed on error path: {e}");
                 } else {
@@ -902,6 +1046,14 @@ pub async fn run_turn_recorded(
         }
         // Accounting has settled: append the span before any early return.
         span.record();
+        if let Some(terminal) = held_terminal.take()
+            && accounting.is_ok()
+        {
+            let _ = event_tx.send(AppEvent::ProviderChunk {
+                conversation_id: conversation_id.clone(),
+                chunk: terminal,
+            });
+        }
         if stop_after_settlement {
             return;
         }
@@ -935,6 +1087,15 @@ pub async fn run_turn_recorded(
                     return;
                 }
 
+                if plan.is_some() && accounting.is_err() && stop_reason != StopReason::ToolUse {
+                    // A routed answer is not reported as a success when its receipt failed.
+                    let _ = event_tx.send(AppEvent::SystemNotice { // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.6 AC7 — the turn producer's own channel carries its single body-free stop notice
+                        conversation_id: Some(conversation_id.clone()),
+                        level: NoticeLevel::Error,
+                        message: "Provider failover stopped: the usage receipt of this answer could not be settled.".to_owned(),
+                    });
+                    return;
+                }
                 if stop_reason == StopReason::ToolUse && plan.is_some() && accounting.is_err() {
                     // A routed turn never dispatches tools on an unsettled operation.
                     let _ = event_tx.send(AppEvent::SystemNotice { // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.6 AC7 — the turn producer's own channel carries its single body-free stop notice
@@ -1471,10 +1632,30 @@ pub async fn run_turn_recorded(
                     // rechecks cancellation and every limit before it is admitted.
                     // A replacement is admitted only after this attempt's receipt
                     // settled; a failed append stops the turn on every surface.
+                    // The replacement's own assembly (history trimmed to its window, its
+                    // skill catalog cap) replaces the request-local material; it is the
+                    // same canonical turn, and nothing was delivered yet (`latched`).
+                    let rebuilt: Option<(Vec<Message>, String)> =
+                        if steering.is_some() && accounting.is_ok() {
+                            DESTINATIONS
+                                .try_with(|all| {
+                                    all.get(cursor).and_then(Option::as_ref).map(|request| {
+                                        (request.messages.clone(), request.system_prompt.clone())
+                                    })
+                                })
+                                .ok()
+                                .flatten()
+                        } else {
+                            None
+                        };
                     let next = if accounting.is_err() {
                         Next::Stop(crate::domain::models::failover::StopCause::Refused(
                             "this attempt's usage receipt could not be settled",
                         ))
+                    } else if let Some((alternate, prompt)) = &rebuilt {
+                        let mut probe = options.clone();
+                        probe.system_prompt.clone_from(prompt);
+                        plan.next(cursor, &e, latched, alternate, &probe)
                     } else {
                         plan.next(cursor, &e, latched, &messages, &options)
                     };
@@ -1486,6 +1667,15 @@ pub async fn run_turn_recorded(
                             pending_switch_notice = Some(render_switch(None, from, to, reason));
                             cursor += 1;
                             options.model = plan.targets()[cursor].target.model.clone();
+                            if let Some((alternate, prompt)) = rebuilt {
+                                messages = alternate;
+                                options.system_prompt = prompt;
+                            }
+                            carried_trace = span.trace;
+                            // The turn that is persisted names the model that answers.
+                            if let Some(mailbox) = steering.as_ref() {
+                                mailbox.set_answering_model(&options.model);
+                            }
                             switching = true;
                             continue;
                         }
@@ -1816,6 +2006,23 @@ mod local_trace_tests {
             assert_eq!(span.validate(), Ok(()));
         }
         assert_ne!(spans[0].1.trace_id(), spans[1].1.trace_id());
+        assert_ne!(spans[0].1.span_id(), spans[1].1.span_id());
+    }
+
+    #[test]
+    fn a_replacement_attempt_joins_the_owning_trace_with_its_own_span() {
+        let (recorder, handle) = recorder();
+        let mut carried = None;
+        for _ in 0..2 {
+            let mut guard = SpanGuard::new(Some(&handle), "sess").with_trace(carried.take());
+            guard.start();
+            carried = guard.trace;
+            guard.freeze(OperationOutcome::Ok);
+            guard.record();
+        }
+        let spans = recorder.spans();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].1.trace_id(), spans[1].1.trace_id());
         assert_ne!(spans[0].1.span_id(), spans[1].1.span_id());
     }
 
@@ -2880,5 +3087,92 @@ mod local_trace_tests {
         assert_eq!(recorded.spans[0].1.outcome(), OperationOutcome::Ok);
         assert!(plain.spans.is_empty());
         assert_eq!(plain.observable(), recorded.observable());
+    }
+}
+
+#[cfg(test)]
+mod unsettled_receipt_tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::domain::errors::StorageError;
+    use crate::domain::models::router::ModelTier;
+    use crate::domain::ports::LedgerReadMode;
+
+    #[derive(Default)]
+    struct Rows(Mutex<Vec<UsageLedgerEntry>>);
+
+    #[async_trait]
+    impl UsageLedgerPort for Rows {
+        async fn append(&self, entry: UsageLedgerEntry) -> Result<(), StorageError> {
+            self.0.lock().unwrap().push(entry);
+            Ok(())
+        }
+        async fn read_session(&self, _: &str) -> Result<Vec<UsageLedgerEntry>, StorageError> {
+            Ok(vec![])
+        }
+        async fn read_since(
+            &self,
+            _: i64,
+            _: LedgerReadMode,
+        ) -> Result<Vec<UsageLedgerEntry>, StorageError> {
+            Ok(vec![])
+        }
+    }
+
+    fn template() -> UsageLedgerEntry {
+        UsageLedgerEntry {
+            timestamp_ms: 0,
+            session_id: "s".into(),
+            conversation_id: "c".into(),
+            provider_id: "p".into(),
+            model: "m".into(),
+            tier: ModelTier::Flagship,
+            step_kind: None,
+            escalation_reason: EscalationReason::None,
+            usage: TokenUsage {
+                tokens_in: 0,
+                tokens_out: 0,
+                parent_ctx: 0,
+                cache_creation_tokens: None,
+                cache_read_tokens: None,
+                reasoning_tokens: None,
+            },
+            provenance: Some(UsageProvenance::Unknown),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_admitted_call_still_gets_an_unknown_row() {
+        let rows = Arc::new(Rows::default());
+        let ledger: Arc<dyn UsageLedgerPort> = rows.clone();
+        let mut guard = UnsettledReceipt::new(Arc::clone(&ledger), template());
+        guard.armed = true;
+        drop(guard);
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        let written = rows.0.lock().unwrap();
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].provenance, Some(UsageProvenance::Unknown));
+        assert!(written[0].timestamp_ms > 0);
+    }
+
+    #[tokio::test]
+    async fn a_settled_or_unadmitted_call_writes_no_second_row() {
+        let rows = Arc::new(Rows::default());
+        let ledger: Arc<dyn UsageLedgerPort> = rows.clone();
+        drop(UnsettledReceipt::new(Arc::clone(&ledger), template()));
+        let mut guard = UnsettledReceipt::new(Arc::clone(&ledger), template());
+        guard.armed = true;
+        let entry = guard.take();
+        append_owned(&ledger, entry).await.unwrap();
+        drop(guard);
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(rows.0.lock().unwrap().len(), 1);
     }
 }

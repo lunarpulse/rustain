@@ -64,6 +64,8 @@ enum Reply {
         body: &'static str,
         retry_after: Option<&'static str>,
     },
+    /// The inner reply, delivered only after `millis` (a window to act in).
+    Delayed(Box<Reply>, u64),
 }
 
 impl Reply {
@@ -90,6 +92,9 @@ impl Reply {
                     template = template.insert_header("retry-after", *seconds);
                 }
                 template
+            }
+            Reply::Delayed(inner, millis) => {
+                inner.template().set_delay(Duration::from_millis(*millis))
             }
         }
     }
@@ -267,6 +272,35 @@ impl Acp {
         line.push(b'\n');
         self.stdin.write_all(&line).await.unwrap();
         self.stdin.flush().await.unwrap();
+    }
+
+    async fn notify(&mut self, method: &str, params: Value) {
+        let mut line =
+            serde_json::to_vec(&json!({"jsonrpc": "2.0", "method": method, "params": params}))
+                .unwrap();
+        line.push(b'\n');
+        self.stdin.write_all(&line).await.unwrap();
+        self.stdin.flush().await.unwrap();
+    }
+
+    /// Stream position of the first `session/update` of `kind` for `session`
+    /// whose text satisfies `pred`.
+    fn first_update(
+        &self,
+        session: &str,
+        kind: &str,
+        pred: impl Fn(&str) -> bool,
+    ) -> Option<usize> {
+        self.seen.iter().position(|value| {
+            value["method"] == "session/update"
+                && value["params"]["sessionId"] == session
+                && value["params"]["update"]["sessionUpdate"] == kind
+                && pred(
+                    value["params"]["update"]["content"]["text"]
+                        .as_str()
+                        .unwrap_or_default(),
+                )
+        })
     }
 
     fn response(&self, id: u64) -> &Value {
@@ -470,6 +504,20 @@ async fn acp_switches_once_on_an_eligible_failure_without_contaminating_the_answ
         );
     }
 
+    // One stream: the advisory (sent when the replacement is admitted) precedes
+    // the first answer chunk of the same session.
+    let notice_at = acp
+        .first_update(&one, "agent_thought_chunk", |text| text.contains(ADVISORY))
+        .unwrap();
+    let answer_at = acp
+        .first_update(&one, "agent_message_chunk", |_| true)
+        .unwrap();
+    assert!(
+        notice_at < answer_at,
+        "{notice_at} !< {answer_at}: {:?}",
+        acp.raw
+    );
+
     // Session 2: its own primary answer, and never session 1's advisory.
     assert_eq!(
         acp.updates(&two, "agent_message_chunk").join(""),
@@ -547,60 +595,72 @@ async fn acp_switches_once_on_an_eligible_failure_without_contaminating_the_answ
     );
 }
 
-/// Run one prompt whose primary reply is `reply`; returns
-/// `(primary POSTs, standby POSTs, all stdout, the prompt's response)`.
-async fn scenario(reply: Reply, daily_limit: bool) -> (usize, usize, Vec<String>, Value) {
-    let fx = Fx::new(daily_limit).await;
-    fx.script("primary", TAG_ONE, reply).await;
-    // The standby WOULD answer: only a request count can show it was not asked.
-    fx.script("standby", TAG_ONE, Reply::Answer(ANSWER_STANDBY))
-        .await;
-    let (acp, _session) = one_prompt(&fx, TAG_ONE).await;
-    let response = acp.response(3).clone();
-    let (stdout, stderr) = acp.finish().await;
-    assert_no_credentials(&stdout, &stderr);
-    (
-        Fx::chats(&fx.primary).await.len(),
-        Fx::chats(&fx.standby).await.len(),
-        stdout,
-        response,
-    )
+struct Run {
+    primary: usize,
+    standby: usize,
+    stdout: Vec<String>,
+    response: Value,
+    /// Client-concatenated `agent_message_chunk` text.
+    answer: String,
+    /// Texts of every `agent_thought_chunk`.
+    thoughts: Vec<String>,
 }
 
-/// Negative controls: a terminal 401 and a hard quota 429 stop the turn; the
-/// standby is never asked and no advisory or standby answer reaches the client.
+/// Run one prompt with the given listener replies; observe both listeners.
+async fn scenario(primary_reply: Reply, standby_reply: Reply, daily_limit: bool) -> Run {
+    let fx = Fx::new(daily_limit).await;
+    fx.script("primary", TAG_ONE, primary_reply).await;
+    // A standby that WOULD answer: only a request count shows it was not asked.
+    fx.script("standby", TAG_ONE, standby_reply).await;
+    let (acp, session) = one_prompt(&fx, TAG_ONE).await;
+    let response = acp.response(3).clone();
+    let answer = acp.updates(&session, "agent_message_chunk").join("");
+    let thoughts = acp.updates(&session, "agent_thought_chunk");
+    let (stdout, stderr) = acp.finish().await;
+    assert_no_credentials(&stdout, &stderr);
+    Run {
+        primary: Fx::chats(&fx.primary).await.len(),
+        standby: Fx::chats(&fx.standby).await.len(),
+        stdout,
+        response,
+        answer,
+        thoughts,
+    }
+}
+
+fn status(status: u16, body: &'static str, retry_after: Option<&'static str>) -> Reply {
+    Reply::Status {
+        status,
+        body,
+        retry_after,
+    }
+}
+
+/// Negative controls: a terminal 401 and a hard quota 429 stop the turn with the
+/// agent's native terminal outcome (`stopReason: refusal` result, no JSON-RPC
+/// error); exactly one primary attempt, zero standby requests, and neither a
+/// switch advisory nor the standby's answer reaches the client.
 #[tokio::test]
 async fn acp_terminal_auth_and_hard_quota_never_reach_the_standby() {
     for (label, reply) in [
-        (
-            "401",
-            Reply::Status {
-                status: 401,
-                body: AUTH_BODY,
-                retry_after: None,
-            },
-        ),
-        (
-            "hard quota 429",
-            Reply::Status {
-                status: 429,
-                body: QUOTA_BODY,
-                retry_after: Some("1"),
-            },
-        ),
+        ("401", status(401, AUTH_BODY, None)),
+        ("hard quota 429", status(429, QUOTA_BODY, Some("1"))),
     ] {
-        let (primary, standby, stdout, response) = scenario(reply, false).await;
-        assert_eq!(primary, 1, "{label}: one primary attempt");
-        assert_eq!(standby, 0, "{label}: zero standby requests");
+        let run = scenario(reply, Reply::Answer(ANSWER_STANDBY), false).await;
+        assert_eq!(run.primary, 1, "{label}: exactly one primary attempt");
+        assert_eq!(run.standby, 0, "{label}: zero standby requests");
         assert!(
-            response.get("result").is_some() || response.get("error").is_some(),
-            "{label}: {response}"
+            run.response.get("error").is_none(),
+            "{label}: {}",
+            run.response
         );
+        assert_eq!(run.response["result"]["stopReason"], "refusal", "{label}");
         assert!(
-            stdout
+            run.stdout
                 .iter()
                 .all(|line| !line.contains(ADVISORY) && !line.contains(ANSWER_STANDBY)),
-            "{label}: {stdout:?}"
+            "{label}: {:?}",
+            run.stdout
         );
     }
 }
@@ -609,18 +669,16 @@ async fn acp_terminal_auth_and_hard_quota_never_reach_the_standby() {
 /// 429 IS eligible, in contrast to the hard quota above.
 #[tokio::test]
 async fn acp_a_typed_temporary_throttle_switches_to_the_standby() {
-    let (primary, standby, stdout, response) = scenario(
-        Reply::Status {
-            status: 429,
-            body: THROTTLE_BODY,
-            retry_after: Some("1"),
-        },
+    let run = scenario(
+        status(429, THROTTLE_BODY, Some("1")),
+        Reply::Answer(ANSWER_STANDBY),
         false,
     )
     .await;
-    assert_eq!((primary, standby), (1, 1), "{stdout:?}");
-    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
-    assert!(stdout.iter().any(|line| line.contains(ANSWER_STANDBY)));
+    assert_eq!((run.primary, run.standby), (1, 1), "{:?}", run.stdout);
+    assert_eq!(run.response["result"]["stopReason"], "end_turn");
+    assert_eq!(run.answer, ANSWER_STANDBY);
+    assert_eq!(run.thoughts.len(), 1, "{:?}", run.thoughts);
 }
 
 /// The ACP surface cannot enforce `[budget].daily_limit_usd` at a replacement
@@ -628,25 +686,115 @@ async fn acp_a_typed_temporary_throttle_switches_to_the_standby() {
 /// otherwise eligible 503 reaches no alternative.
 #[tokio::test]
 async fn acp_with_a_daily_limit_configured_offers_no_alternative() {
-    let (primary, standby, stdout, response) = scenario(
-        Reply::Status {
-            status: 503,
-            body: UNAVAILABLE_BODY,
-            retry_after: None,
-        },
+    let run = scenario(
+        status(503, UNAVAILABLE_BODY, None),
+        Reply::Answer(ANSWER_STANDBY),
         true,
     )
     .await;
-    assert_eq!(primary, 1, "{stdout:?}");
-    assert_eq!(standby, 0, "zero standby requests under a daily limit");
+    assert_eq!(run.primary, 1, "{:?}", run.stdout);
+    assert_eq!(run.standby, 0, "zero standby requests under a daily limit");
+    assert!(run.response.get("error").is_none(), "{}", run.response);
+    assert_eq!(run.response["result"]["stopReason"], "refusal");
     assert!(
-        response.get("result").is_some() || response.get("error").is_some(),
-        "{response}"
-    );
-    assert!(
-        stdout
+        run.stdout
             .iter()
             .all(|line| !line.contains(ADVISORY) && !line.contains(ANSWER_STANDBY)),
-        "{stdout:?}"
+        "{:?}",
+        run.stdout
     );
+}
+
+/// Exhausted chain (both providers 503): each is tried once, no answer text is
+/// produced, and the stop notice is NOT an answer chunk (it is a thought chunk,
+/// like the switch advisory). The turn does not report `end_turn`.
+#[tokio::test]
+async fn acp_an_exhausted_chain_reports_its_stop_notice_outside_the_answer() {
+    let run = scenario(
+        status(503, UNAVAILABLE_BODY, None),
+        status(503, UNAVAILABLE_BODY, None),
+        false,
+    )
+    .await;
+    assert_eq!((run.primary, run.standby), (1, 1), "{:?}", run.stdout);
+    assert_eq!(
+        run.answer, "",
+        "the client-concatenated answer must be empty: {:?}",
+        run.stdout
+    );
+    assert!(
+        run.thoughts
+            .iter()
+            .any(|text| text.contains("Provider failover stopped")),
+        "the stop notice is a thought chunk: {:?}",
+        run.stdout
+    );
+    assert_ne!(
+        run.response["result"]["stopReason"], "end_turn",
+        "{}",
+        run.response
+    );
+}
+
+/// Cancel between the primary's failure and the standby's admission. Both
+/// sessions' primary requests are held at the listener (a 3 s response delay is
+/// the window; the cancel is sent as soon as both requests have ARRIVED, which
+/// the listeners' own order log proves). Session 1 is cancelled: the standby
+/// gets zero requests and no advisory appears; session 2's request completes.
+/// NOTE: not a strict barrier — wiremock responders are synchronous, so the
+/// window is a delay, not a latch; a stall of > 3 s between arrival and cancel
+/// would fail the test (never pass it falsely).
+#[tokio::test]
+async fn acp_a_cancelled_switching_turn_never_reaches_the_standby_and_spares_the_other_session() {
+    let fx = Fx::new(false).await;
+    fx.script(
+        "primary",
+        TAG_ONE,
+        Reply::Delayed(Box::new(status(503, UNAVAILABLE_BODY, None)), 3000),
+    )
+    .await;
+    fx.script(
+        "primary",
+        TAG_TWO,
+        Reply::Delayed(Box::new(Reply::Answer(ANSWER_PRIMARY)), 3000),
+    )
+    .await;
+    fx.script("standby", TAG_ONE, Reply::Answer(ANSWER_STANDBY))
+        .await;
+    fx.script("standby", TAG_TWO, Reply::Answer(ANSWER_STANDBY))
+        .await;
+
+    let mut acp = Acp::spawn(&fx).await;
+    let one = acp.new_session(2).await;
+    let two = acp.new_session(3).await;
+    acp.prompt(4, &one, TAG_ONE).await;
+    acp.prompt(5, &two, TAG_TWO).await;
+    // Bounded wait until both held requests have reached the primary.
+    let arrived = [format!("primary:{TAG_ONE}"), format!("primary:{TAG_TWO}")];
+    tokio::time::timeout(STEP, async {
+        while !arrived.iter().all(|entry| fx.order().contains(entry)) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both primary requests arrive");
+    acp.notify("session/cancel", json!({"sessionId": one}))
+        .await;
+    acp.wait_for(&[4, 5]).await;
+
+    assert_eq!(acp.response(4)["result"]["stopReason"], "cancelled");
+    assert_eq!(acp.response(5)["result"]["stopReason"], "end_turn");
+    assert_eq!(
+        acp.updates(&two, "agent_message_chunk").join(""),
+        ANSWER_PRIMARY
+    );
+    assert!(
+        acp.raw.iter().all(|line| !line.contains(ADVISORY)),
+        "no advisory for a switch that was never admitted: {:?}",
+        acp.raw
+    );
+    let (stdout, stderr) = acp.finish().await;
+    assert_no_credentials(&stdout, &stderr);
+    assert_eq!(Fx::chats(&fx.primary).await.len(), 2);
+    assert_eq!(Fx::chats(&fx.standby).await.len(), 0, "{:?}", fx.order());
 }

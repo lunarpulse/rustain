@@ -488,7 +488,10 @@ impl<H: Host, W: Wire> Exchange<H, W> {
                     if error.is_none() && policy == RetryPolicy::Generic {
                         return Err(policy.first_event_timeout());
                     }
-                    if attempt + 1 < ATTEMPTS {
+                    let ambiguous = error.as_ref().is_none_or(possibly_billed_send);
+                    if attempt + 1 < ATTEMPTS
+                        && !(ambiguous && crate::adapters::provider::ambiguous_resend_forbidden())
+                    {
                         attempt += 1;
                         policy
                             .backoff(&self.cancel, policy.default_delay(attempt), watchdog)
@@ -784,7 +787,11 @@ impl<H: Host, W: Wire> StreamState<H, W> {
             if eof && failure.is_none() && !self.finished && !empty {
                 failure = Some(retryable(texts.unterminated));
             }
-            let delay = if empty {
+            let delay = if empty && crate::adapters::provider::ambiguous_resend_forbidden() {
+                // An admitted attempt is never reissued under the no-resend policy.
+                self.finished = true;
+                None
+            } else if empty {
                 self.empty_retries += 1;
                 // A fresh request, as omp re-runs the whole attempt: its replay budget restarts.
                 self.retries = 0;

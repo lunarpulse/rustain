@@ -49,7 +49,7 @@ use crate::adapters::tui::handlers;
 use crate::adapters::tui::state::TuiState;
 use crate::domain::events::AppEvent;
 use crate::domain::models::{
-    ActiveAgent, AppConfig, ChatMessage, CompletionOptions, Conversation, ImageAttachment,
+    ActiveAgent, AppConfig, ChatMessage, CompletionOptions, Conversation, ImageAttachment, Message,
     MessageRole, PermissionMode, SessionManager, SkillActivationSet, StatusState, StreamingState,
     TurnOrigin, generate_conversation_id,
 };
@@ -63,6 +63,7 @@ use crate::domain::services::tool_scheduler::ToolScheduler;
 use crate::infrastructure::runtime::event_loop::{
     persist_image_attachments, rehydrate_historical_images,
 };
+use crate::infrastructure::runtime::failover::{TurnRoute, model_window};
 use crate::infrastructure::runtime::turn;
 use crate::infrastructure::telemetry::ActiveRatioWindow;
 
@@ -157,6 +158,11 @@ pub struct LocalTurnDriver {
     plan_injector: Arc<DefaultPlanInjector>,
     usage_ledger: Arc<dyn UsageLedgerPort>,
     telemetry: Arc<ActiveRatioWindow>,
+    /// The `[provider.*]` table the router was built from (captured at
+    /// construction, as JSON). A reload publishes a new `app_config` but never
+    /// rebuilds the router, so a failover route is honoured only while the
+    /// entries it names are still exactly these.
+    dispatch_providers: Option<serde_json::Value>,
 }
 
 impl LocalTurnDriver {
@@ -183,7 +189,9 @@ impl LocalTurnDriver {
         usage_ledger: Arc<dyn UsageLedgerPort>,
         telemetry: Arc<ActiveRatioWindow>,
     ) -> Self {
+        let dispatch_providers = serde_json::to_value(&app_config.load().provider).ok();
         Self {
+            dispatch_providers,
             provider,
             app_config,
             domain_tx,
@@ -202,6 +210,26 @@ impl LocalTurnDriver {
             usage_ledger,
             telemetry,
         }
+    }
+
+    /// Whether every provider entry the failover table names is, now, exactly
+    /// the entry the router dispatches from.
+    fn route_entries_match_dispatch(&self, config: &AppConfig) -> bool {
+        let Some(built) = self
+            .dispatch_providers
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+        else {
+            return false;
+        };
+        config.failover.provider_ids().into_iter().all(|id| {
+            match (built.get(id), config.provider.get(id)) {
+                (Some(built), Some(now)) => {
+                    serde_json::to_value(now).is_ok_and(|now| &now == built)
+                }
+                _ => false,
+            }
+        })
     }
 
     /// Originate one turn: assemble the API message list, decorate it
@@ -340,39 +368,66 @@ impl LocalTurnDriver {
         }
         // Story 23.6: the operator-owned failover route keyed by the dispatching
         // provider and this model, if any. Resolved before any request.
-        let route = crate::infrastructure::runtime::failover::TurnRoute::resolve(
-            &config.failover,
-            provider.as_ref(),
-            &resolved.model,
-            !tools.available_tools().is_empty(),
-        );
-        // No daily-limit enforcement on this surface: never admit a replacement.
-        let route = if config.budget.daily_limit_usd.is_some() {
-            route.pinned()
-        } else {
-            route
-        };
-        // The window of the destination: the smallest window on a failover route
-        // (so a larger primary's budget cannot justify an oversized request to its
-        // alternative), else the dispatching provider's window for the resolved
-        // model; the selected model's window only when it is the resolved model.
-        let dispatch_window = route
-            .min_window()
-            .or_else(|| {
-                provider.delegate(None).and_then(|active| {
-                    crate::infrastructure::runtime::failover::model_window(
-                        active.as_ref(),
-                        &resolved.model,
-                    )
-                })
-            })
-            .unwrap_or_else(|| {
-                if resolved.model == state.selected_model.as_deref().unwrap_or(&config.model) {
-                    state.active_context_window
-                } else {
-                    0
+        // The route is resolved twice, both before any request: now without a
+        // tool requirement, only to learn the primary's window for assembly; and
+        // again once the turn's EFFECTIVE tool offer (after agent and skill
+        // filters) is known, which is the route the turn dispatches.
+        let resolve_route = |tools_needed: bool| {
+            let route = TurnRoute::resolve(
+                &config.failover,
+                provider.as_ref(),
+                &resolved.model,
+                tools_needed,
+            );
+            // A reload publishes a new config but never rebuilds the router: the
+            // route is honoured only against the provider entries that dispatch it.
+            let route = match route {
+                TurnRoute::Failover(_) if !self.route_entries_match_dispatch(config) => {
+                    TurnRoute::Refused(format!(
+                        "{}: the provider entries of this route changed after startup (config reload); restart to apply them.",
+                        crate::domain::models::failover::REFUSAL_NOTICE_PREFIX
+                    ))
                 }
-            });
+                other => other,
+            };
+            // No daily-limit enforcement on this surface: never admit a replacement.
+            let route = if config.budget.daily_limit_usd.is_some() {
+                route.pinned()
+            } else {
+                route
+            };
+            // The PRIMARY's own window budgets the request (a replacement gets its
+            // own assembly below): an unknown one refuses a routed turn.
+            match route {
+                TurnRoute::Failover(plan)
+                    if plan
+                        .targets()
+                        .first()
+                        .and_then(|target| target.context_window)
+                        .is_none() =>
+                {
+                    TurnRoute::Refused(format!(
+                        "{}: the context window of the primary model cannot be established.",
+                        crate::domain::models::failover::REFUSAL_NOTICE_PREFIX
+                    ))
+                }
+                other => other,
+            }
+        };
+        let window_route = resolve_route(false);
+        let primary_window = match &window_route {
+            TurnRoute::Failover(plan) => plan.targets().first().and_then(|t| t.context_window),
+            TurnRoute::Single | TurnRoute::Refused(_) => provider
+                .delegate(None)
+                .and_then(|active| model_window(active.as_ref(), &resolved.model)),
+        };
+        let dispatch_window = primary_window.unwrap_or_else(|| {
+            if resolved.model == state.selected_model.as_deref().unwrap_or(&config.model) {
+                state.active_context_window
+            } else {
+                0
+            }
+        });
 
         // Build messages list for provider via the Story 11.0a Message-tier assembler
         // (ADR-10-4). `StaticPassthroughAssembler` is byte-identical to the legacy
@@ -404,6 +459,9 @@ impl LocalTurnDriver {
             None => message_builder::build_api_messages(conversation),
         };
 
+        // Request-local additions, recorded as data so a replacement
+        // destination replays them on its own assembly (Story 23.6).
+        let mut decorations: Vec<Decoration> = Vec::new();
         // Story 7.4 AC7: reshape messages when compaction is present
         crate::domain::services::compaction::shape_compacted_messages(conversation, &mut messages);
 
@@ -414,6 +472,7 @@ impl LocalTurnDriver {
                     if let Some(first_user_msg) =
                         messages.iter_mut().find(|m| m.role == MessageRole::User)
                     {
+                        decorations.push(Decoration::FirstUserPrefix(reminder.clone()));
                         first_user_msg.context_prefix =
                             Some(crate::domain::services::compaction::compose_context_prefix(
                                 first_user_msg.context_prefix.take(),
@@ -441,6 +500,7 @@ impl LocalTurnDriver {
                 .rev()
                 .find(|m| m.role == MessageRole::User && m.content == text)
             {
+                decorations.push(Decoration::Images(images.clone()));
                 last_user_msg.images = images;
             }
         }
@@ -453,6 +513,7 @@ impl LocalTurnDriver {
         // skipped (its `images` vec is already populated with the raw base64
         // and we don't need to re-read it from disk).
         rehydrate_historical_images(conversation, &mut messages, fs_storage);
+        decorations.push(Decoration::Rehydrate);
 
         // If session manager indicates history rebuild needed, prepend context
         if session_manager.needs_history_rebuild() {
@@ -460,6 +521,7 @@ impl LocalTurnDriver {
             let context = history_rebuild::build_history_context(
                 &conversation.messages[..conversation.messages.len().saturating_sub(1)],
             );
+            decorations.push(Decoration::MatchingOrLastPrefix(context.clone()));
             // Attach context_prefix to the actual user input message (matching `text`),
             // not to a synthetic tool-result message that build_api_messages may have appended.
             if let Some(target_msg) = messages
@@ -501,11 +563,13 @@ impl LocalTurnDriver {
 
         // Story 7.4 AC11: consume pending context carryover on first turn of new conversation
         if let Some(carry) = state.pending_context_carryover.take() {
+            let summary = format!("<conversation-summary>\n{}\n</conversation-summary>", carry);
             if let Some(first_user) = messages.iter_mut().find(|m| m.role == MessageRole::User) {
+                decorations.push(Decoration::FirstUserPrefix(summary.clone()));
                 first_user.context_prefix =
                     Some(crate::domain::services::compaction::compose_context_prefix(
                         first_user.context_prefix.take(),
-                        format!("<conversation-summary>\n{}\n</conversation-summary>", carry),
+                        summary,
                     ));
             }
         }
@@ -515,6 +579,16 @@ impl LocalTurnDriver {
         // the session toggle is OFF (AC7).
         handlers::context_command::inject_assembled_context(state, context, &text, &mut messages)
             .await;
+        // The handler leaves the bundle it just assembled (cleared on failure) in
+        // the state: its prefix is what it composed onto the last user message.
+        if state.context_injection_on
+            && let Some(prefix) = state
+                .last_context_bundle
+                .as_ref()
+                .and_then(|bundle| bundle.to_prefix())
+        {
+            decorations.push(Decoration::LastUserPrefix(prefix));
+        }
         // Story 18.4a (FR151) — the taint bridge. The bundle the front door just
         // cached is the only place that knows whether this turn is carrying a
         // teammate's assertions, and `has_peer_origin` recomputes the bit from
@@ -762,6 +836,7 @@ impl LocalTurnDriver {
             }
             None => all_tool_defs,
         };
+        let route = resolve_route(!tool_defs.is_empty());
         // Story 9.5 — emit telemetry after tool list is built (AC-9-5-7).
         {
             use crate::infrastructure::telemetry::{ProviderId, emit_tool_after_render};
@@ -803,6 +878,67 @@ impl LocalTurnDriver {
                 activation,
                 workspace_path,
             );
+        // Each replacement destination's own request material, assembled now from
+        // the same canonical turn: history trimmed to ITS window, the recorded
+        // decorations replayed, the skill catalog capped to ITS window.
+        let mut destinations: Vec<Option<turn::DestinationRequest>> = Vec::new();
+        if let TurnRoute::Failover(plan) = &route {
+            for planned in plan.targets().iter().skip(1) {
+                let Some(window) = planned.context_window else {
+                    destinations.push(None);
+                    continue;
+                };
+                let mut alternate = match context_assembler.load().as_ref() {
+                    Some(assembler) => {
+                        assembler
+                            .assemble(
+                                conversation,
+                                crate::domain::models::AssemblyBudget {
+                                    max_tokens: window as usize,
+                                },
+                            )
+                            .messages
+                    }
+                    None => message_builder::build_api_messages(conversation),
+                };
+                crate::domain::services::compaction::shape_compacted_messages(
+                    conversation,
+                    &mut alternate,
+                );
+                replay_decorations(
+                    &mut alternate,
+                    &decorations,
+                    &text,
+                    conversation,
+                    fs_storage,
+                );
+                let catalog =
+                    crate::infrastructure::runtime::skill_catalog::render_turn_skill_catalog(
+                        skill_exposure.as_ref().as_ref().map(|exposure| {
+                            crate::infrastructure::runtime::skill_catalog::SkillCatalogSource {
+                                exposure: exposure.as_ref(),
+                                activator: skill_activator,
+                                conversation_id: &conversation.id,
+                                context_window: window,
+                            }
+                        }),
+                        activation,
+                        &tool_defs,
+                    )
+                    .await;
+                destinations.push(Some(turn::DestinationRequest {
+                    messages: alternate,
+                    system_prompt:
+                        crate::domain::services::skill_context::assemble_system_prompt_with_agent(
+                            &persona_prompt,
+                            agent_body,
+                            catalog.block.as_deref(),
+                            activation,
+                            workspace_path,
+                        ),
+                }));
+            }
+        }
         // Story 7.5 AC1.5 — capture resolved model for Turn.model stamping on the
         // first subsequent TurnComplete (the reducer leaves Turn.model empty).
         state.pending_resolved_model = Some(resolved.model.clone());
@@ -865,34 +1001,37 @@ impl LocalTurnDriver {
         let steering = lifecycle
             .steering(&conversation.id, producer_id)
             .expect("registered producer");
-        let turn = super::tui_turn_lifecycle::STEERING.scope(
-            steering,
-            turn::run_turn_recorded(
-                provider.clone(),
-                messages,
-                options,
-                producer_tx,
-                security.clone(),
-                tools.clone(),
-                tool_scheduler.clone(),
-                conversation.id.clone(),
-                storage.clone(),
-                conversation.capture(),
-                activation_set,
-                agent_restriction,
-                turn_cancel,
-                usage_ledger.clone(),
-                resolved,
-                None,
-                parent_ctx_tokens,
-                parent_trace,
-                session_id,
-                TurnOrigin::Interactive,
-                context_tainted,
-                Some(skill_activator.clone()),
-                None,
-                recording,
-                route,
+        let turn = turn::DESTINATIONS.scope(
+            destinations,
+            super::tui_turn_lifecycle::STEERING.scope(
+                steering,
+                turn::run_turn_recorded(
+                    provider.clone(),
+                    messages,
+                    options,
+                    producer_tx,
+                    security.clone(),
+                    tools.clone(),
+                    tool_scheduler.clone(),
+                    conversation.id.clone(),
+                    storage.clone(),
+                    conversation.capture(),
+                    activation_set,
+                    agent_restriction,
+                    turn_cancel,
+                    usage_ledger.clone(),
+                    resolved,
+                    None,
+                    parent_ctx_tokens,
+                    parent_trace,
+                    session_id,
+                    TurnOrigin::Interactive,
+                    context_tainted,
+                    Some(skill_activator.clone()),
+                    None,
+                    recording,
+                    route,
+                ),
             ),
         );
         let handle = if track_child_cleanup {
@@ -918,6 +1057,80 @@ impl TurnDriver for LocalTurnDriver {
     /// boxing/byte-identical behavior (the 12.2a snapshot suite is untouched).
     async fn submit(&self, sub: UserSubmission, view: TurnViewState<'_>) {
         self.submit(sub, view).await
+    }
+}
+
+/// A request-local addition to a request's messages, recorded as data when the
+/// primary request is built so a replacement destination replays it, in order,
+/// on its own assembly of the same canonical turn.
+enum Decoration {
+    /// Composed onto the first user message (plan reminder, context carryover).
+    FirstUserPrefix(String),
+    /// Attached to the last user message carrying the submitted text.
+    Images(Vec<ImageAttachment>),
+    /// Historical images re-read from disk.
+    Rehydrate,
+    /// The rebuilt-history context: the submitted-text message, else the last one.
+    MatchingOrLastPrefix(String),
+    /// The injected memory context: the last user message.
+    LastUserPrefix(String),
+}
+
+fn replay_decorations(
+    messages: &mut [Message],
+    decorations: &[Decoration],
+    text: &str,
+    conversation: &Conversation,
+    fs_storage: &FileSystemStorage,
+) {
+    use crate::domain::services::compaction::compose_context_prefix;
+    for decoration in decorations {
+        match decoration {
+            Decoration::FirstUserPrefix(prefix) => {
+                if let Some(target) = messages.iter_mut().find(|m| m.role == MessageRole::User) {
+                    target.context_prefix = Some(compose_context_prefix(
+                        target.context_prefix.take(),
+                        prefix.clone(),
+                    ));
+                }
+            }
+            Decoration::Images(images) => {
+                if let Some(target) = messages
+                    .iter_mut()
+                    .rev()
+                    .find(|m| m.role == MessageRole::User && m.content == text)
+                {
+                    target.images = images.clone();
+                }
+            }
+            Decoration::Rehydrate => {
+                rehydrate_historical_images(conversation, messages, fs_storage)
+            }
+            Decoration::MatchingOrLastPrefix(prefix) => {
+                let index = messages
+                    .iter()
+                    .rposition(|m| m.role == MessageRole::User && m.content == text)
+                    .or_else(|| messages.len().checked_sub(1));
+                if let Some(target) = index.and_then(|index| messages.get_mut(index)) {
+                    target.context_prefix = Some(compose_context_prefix(
+                        target.context_prefix.take(),
+                        prefix.clone(),
+                    ));
+                }
+            }
+            Decoration::LastUserPrefix(prefix) => {
+                if let Some(target) = messages
+                    .iter_mut()
+                    .rev()
+                    .find(|m| m.role == MessageRole::User)
+                {
+                    target.context_prefix = Some(compose_context_prefix(
+                        target.context_prefix.take(),
+                        prefix.clone(),
+                    ));
+                }
+            }
+        }
     }
 }
 

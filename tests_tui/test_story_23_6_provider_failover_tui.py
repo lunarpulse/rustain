@@ -55,6 +55,7 @@ PROMPT = "failover witness PROMPT-MARKER-c05e"
 SWITCH = "Provider switch"
 STOP = "Provider failover stopped"
 TITLE_PROMPT = "Generate a concise title"
+HIST_START, HIST_END = "HIST-START-canary-0d77", "HIST-END-canary-93ab"
 
 _ORDER = itertools.count(1)
 _ORDER_LOCK = threading.Lock()
@@ -114,6 +115,7 @@ class Listener:
 
     def __init__(self, name: str, mode: str, answer: str, error_body: str):
         self.name, self.mode, self.answer, self.error_body = name, mode, answer, error_body
+        self.gate: threading.Event | None = None
         self.rows: list[dict] = []
         self._lock = threading.Lock()
         listener = self
@@ -152,7 +154,7 @@ class Listener:
                 path = self.path.split("?", 1)[0]
                 title = TITLE_PROMPT in raw.decode("utf-8", "replace")
                 kind = "title" if title else "turn"
-                listener._record(self, path, "POST", body, kind=kind)
+                listener._record(self, path, "POST", body, kind=kind, raw_text=raw.decode("utf-8", "replace"))
                 if path != "/v1/chat/completions":
                     self._send(404, b"{}", "application/json")
                 elif title:
@@ -161,6 +163,8 @@ class Listener:
                     payload = json.dumps({"error": {"message": listener.error_body}}).encode()
                     self._send(503, payload, "application/json")
                 else:
+                    if listener.gate is not None:
+                        listener.gate.wait(30)
                     self._send(200, _openai_sse(listener.answer), "text/event-stream")
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -168,7 +172,7 @@ class Listener:
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
         self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
 
-    def _record(self, handler, path: str, method: str, body, kind: str = "probe") -> None:
+    def _record(self, handler, path: str, method: str, body, kind: str = "probe", raw_text: str = "") -> None:
         row = {
             "seq": _next_order(),
             "listener": self.name,
@@ -178,6 +182,9 @@ class Listener:
             "auth": handler.headers.get("Authorization"),
             "model": (body or {}).get("model"),
             "last_user": _last_user_text(body or {}),
+            "n_messages": len((body or {}).get("messages") or []),
+            "body_chars": len(raw_text),
+            "raw": raw_text,
         }
         with self._lock:
             self.rows.append(row)
@@ -242,8 +249,10 @@ def workspace(tmp_path) -> Path:
     return ws
 
 
-def _write_operator_config(config_dir: Path, a: Listener, b: Listener) -> None:
-    def entry(pid: str, model: str, key_env: str, listener: Listener) -> str:
+def _write_operator_config(
+    config_dir: Path, a: Listener, b: Listener, window_a: int = 131072, window_b: int = 131072
+) -> None:
+    def entry(pid: str, model: str, key_env: str, listener: Listener, window: int) -> str:
         return (
             f"[provider.{pid}]\n"
             f'provider_id = "{pid}"\n'
@@ -251,7 +260,7 @@ def _write_operator_config(config_dir: Path, a: Listener, b: Listener) -> None:
             f'model_id = "{model}"\n'
             f'api_key_env = "{key_env}"\n'
             f'base_url = "{listener.url}/v1"\n'
-            "context_window = 131072\n"
+            f"context_window = {window}\n"
             "supports_tools = true\n"
             "discover_models = false\n"
             "enabled = true\n\n"
@@ -259,8 +268,8 @@ def _write_operator_config(config_dir: Path, a: Listener, b: Listener) -> None:
 
     (config_dir / "config.toml").write_text(
         f'model = "{MODEL_A}"\n\n'
-        + entry(PRIMARY_ID, MODEL_A, KEY_A_ENV, a)
-        + entry(BACKUP_ID, MODEL_B, KEY_B_ENV, b)
+        + entry(PRIMARY_ID, MODEL_A, KEY_A_ENV, a, window_a)
+        + entry(BACKUP_ID, MODEL_B, KEY_B_ENV, b, window_b)
         + "[[failover.routes]]\n"
         + f'provider = "{PRIMARY_ID}"\n'
         + f'model = "{MODEL_A}"\n'
@@ -353,11 +362,17 @@ def test_eligible_failure_switches_once_and_the_answer_renders_once(
     with _start_tui(workspace, a, operator_config_dir, scratch_home) as tui:
         (workspace / ".env").unlink(missing_ok=True)
         mark = tui.notification_mark()
+        gate = b.gate = threading.Event()
         tui.send_message(PROMPT)
 
+        # The switch is announced on admission of B, before B's answer exists:
+        # B's listener holds its reply until the notice row is seen.
+        assert _wait_for(lambda: b.turns(), timeout=60), b.snapshot()
+        tui.wait_for_notification(SWITCH, mark, severity="Warning", timeout=30)
+        assert ANSWER not in tui.get_screen_text()
+        gate.set()
         assert tui.wait_for_screen(ANSWER, timeout=60), tui.get_screen_text()
         assert tui.wait_for_screen("Ready", timeout=30), tui.get_screen_text()
-        tui.wait_for_notification(SWITCH, mark, severity="Warning", timeout=30)
 
         # Ordered requests at EVERY listener: exactly one turn request each,
         # A strictly before B, the right model at each, the same prompt replayed.
@@ -394,6 +409,23 @@ def test_eligible_failure_switches_once_and_the_answer_renders_once(
 
         _assert_no_canary(tui, KEY_A, KEY_B, BODY_A)
 
+        # The persisted conversation names the answering model (B), not A's.
+        def _answer_record():
+            root = tui.sessions_dir
+            if root is None:
+                return ""
+            for path in sorted(root.rglob("*")):
+                if path.is_file():
+                    text = path.read_text(encoding="utf-8", errors="replace")
+                    if ANSWER in text:
+                        return text
+            return ""
+
+        record = _wait_for(_answer_record, timeout=20)
+        assert record, "no persisted session record holds the answer"
+        assert MODEL_B in record, "persisted turn does not name the answering model"
+        assert KEY_A not in record and KEY_B not in record
+
         # No late replacement request appears after the turn settled.
         settled = (len(a.turns()), len(b.turns()))
         assert not _wait_for(lambda: (len(a.turns()), len(b.turns())) != settled, timeout=1.0)
@@ -429,9 +461,9 @@ def test_exhausted_candidates_show_one_body_free_stop_notice(
         assert "all 2 permitted candidates failed" in detail, detail
         assert f"{BACKUP_ID}/{MODEL_B}" in detail and "service unavailable" in detail, detail
         assert BODY_A not in detail and BODY_B not in detail, detail
-        # A switch notice was never claimed: B never answered.
+        # B was admitted before it failed: exactly one switch notice, one stop notice.
         switches, _ = _log_rows_containing(tui, SWITCH)
-        assert len(switches) <= 1, switches
+        assert len(switches) == 1, switches
 
         screen = tui.get_screen_text()
         assert screen.count(STOP) <= 1, screen
@@ -440,3 +472,49 @@ def test_exhausted_candidates_show_one_body_free_stop_notice(
 
         settled = (len(a.turns()), len(b.turns()))
         assert not _wait_for(lambda: (len(a.turns()), len(b.turns())) != settled, timeout=1.0)
+
+
+def test_smaller_backup_window_bounds_the_replacement_not_the_primary_history(
+    make_listener, operator_config_dir, scratch_home, workspace
+):
+    """A (large window) answers turn 1 with a long reply, then 503s turn 2; B (small
+    window) answers. A's turn-2 request keeps the long history it was assembled
+    with for A's own window; B's request is assembled smaller (fewer history
+    items). Message count and body size are captured at both listeners.
+
+    The skill-catalog entry count is not observable through the listener without
+    a catalog fixture; only history inclusion and request size are asserted.
+    """
+    long_answer = HIST_START + (" filler-word" * 4000) + HIST_END  # ~48k chars, ~12k tokens
+    a = make_listener("A", "answer", long_answer, BODY_A)
+    b = make_listener("B", "answer", ANSWER, BODY_B)
+    _write_operator_config(operator_config_dir, a, b, window_a=200000, window_b=8192)
+
+    with _start_tui(workspace, a, operator_config_dir, scratch_home) as tui:
+        (workspace / ".env").unlink(missing_ok=True)
+        tui.send_message("first turn")
+        assert tui.wait_for_screen(HIST_END, timeout=60), tui.get_screen_text()
+        assert tui.wait_for_screen("Ready", timeout=30), tui.get_screen_text()
+        assert len(a.turns()) == 1 and not b.turns(), (a.snapshot(), b.snapshot())
+
+        a.mode = "fail503"
+        mark = tui.notification_mark()
+        tui.send_message(PROMPT)
+        assert tui.wait_for_screen(ANSWER, timeout=60), tui.get_screen_text()
+        assert tui.wait_for_screen("Ready", timeout=30), tui.get_screen_text()
+        tui.wait_for_notification(SWITCH, mark, severity="Warning", timeout=30)
+
+        a_turns, b_turns = a.turns(), b.turns()
+        assert len(a_turns) == 2 and len(b_turns) == 1, (a.snapshot(), b.snapshot())
+        a_second, b_only = a_turns[1], b_turns[0]
+        assert a_second["seq"] < b_only["seq"], (a_second, b_only)
+        assert PROMPT in a_second["last_user"] and PROMPT in b_only["last_user"]
+        # A's primary request was assembled for A's own window: it keeps the history.
+        assert HIST_START in a_second["raw"] and HIST_END in a_second["raw"], a_second["n_messages"]
+        assert a_second["n_messages"] >= 3, a_second["n_messages"]
+        # B's request was assembled for the smaller window: fewer messages or fewer bytes.
+        assert b_only["body_chars"] < a_second["body_chars"], (b_only["body_chars"], a_second["body_chars"])
+        assert b_only["n_messages"] <= a_second["n_messages"]
+        assert b_only["body_chars"] // 4 <= 8192, b_only["body_chars"]
+        _assert_listener_hygiene(a, b)
+        _assert_no_canary(tui, KEY_A, KEY_B)

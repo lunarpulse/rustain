@@ -568,6 +568,7 @@ mod tests {
             tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
             waits_for,
             role: crate::domain::models::orchestration::SpokeRole::Leaf,
+            agent_definition: None,
         }
     }
 

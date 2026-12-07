@@ -1283,6 +1283,7 @@ mod park_claim_tests {
             tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
             waits_for: vec![AgentId::new()],
             role: crate::domain::models::orchestration::SpokeRole::Leaf,
+            agent_definition: None,
         }
     }
 

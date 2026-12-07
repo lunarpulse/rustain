@@ -141,6 +141,7 @@ pub fn to_request(spec: &FanOutSpec, model: &str) -> Result<ForkJoinRequest, Orc
         tools_allow: ToolPolicy::InheritFromParent,
         waits_for: Vec::new(),
         role: SpokeRole::Leaf,
+        agent_definition: None,
     };
     let request = match spec {
         FanOutSpec::Identical { count, prompt } => {
@@ -204,6 +205,7 @@ pub fn to_request(spec: &FanOutSpec, model: &str) -> Result<ForkJoinRequest, Orc
                             concurrency: *grandchildren,
                             wait_policy: WaitPolicy::All,
                         },
+                        agent_definition: None,
                     }
                 })
                 .collect();

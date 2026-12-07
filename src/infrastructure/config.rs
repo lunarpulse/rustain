@@ -343,18 +343,29 @@ fn extraction_error(error: figment::Error) -> DomainError {
 /// cannot receive a switched turn. Runs before any request exists.
 fn trusted_failover(
     trusted: &Figment,
+    profile: Option<&Value>,
     effective: &std::collections::BTreeMap<String, crate::domain::models::ProviderConfig>,
 ) -> Result<crate::domain::models::FailoverConfig, DomainError> {
-    let failover: crate::domain::models::FailoverConfig = trusted
+    let mut failover: crate::domain::models::FailoverConfig = trusted
         .extract_inner("failover")
         .map_err(extraction_error)?;
+    // The operator-owned ACTIVE PROFILE may carry the table when the trusted
+    // files do not (Story 23.6 AC1); a workspace layer never can.
+    let mut view = trusted.clone();
+    if let Some(profile) = profile {
+        if failover.is_empty() {
+            failover = Figment::from(Serialized::defaults(AppConfig::default()))
+                .merge(Serialized::defaults(profile))
+                .extract_inner("failover")
+                .map_err(extraction_error)?;
+        }
+        view = Figment::from(Serialized::defaults(profile)).merge(trusted.clone());
+    }
     if failover.is_empty() {
         return Ok(failover);
     }
     let providers: std::collections::BTreeMap<String, crate::domain::models::ProviderConfig> =
-        trusted
-            .extract_inner("provider")
-            .map_err(extraction_error)?;
+        view.extract_inner("provider").map_err(extraction_error)?;
     failover.validate(&providers).map_err(config_error)?;
     for id in failover.provider_ids() {
         let trusted_entry = serde_json::to_value(providers.get(id)).map_err(config_error)?;
@@ -613,7 +624,7 @@ impl ConfigSnapshot {
         }
         sandbox.provenance = provenance;
         config.sandbox = sandbox;
-        let operator_failover = trusted_failover(&trusted, &config.provider)?;
+        let operator_failover = trusted_failover(&trusted, profile.as_ref(), &config.provider)?;
         if config.failover != operator_failover {
             tracing::warn!(
                 "Ignored `[failover]` from a layer that is not operator-owned (workspace, local \
@@ -1744,7 +1755,7 @@ mod failover_trust_tests {
     fn the_operator_table_is_read_and_bound_to_its_provider_entries() {
         let trusted = figment(TRUSTED);
         let effective: AppConfig = trusted.extract().unwrap();
-        let failover = trusted_failover(&trusted, &effective.provider).unwrap();
+        let failover = trusted_failover(&trusted, None, &effective.provider).unwrap();
         assert_eq!(failover.routes.len(), 1);
     }
 
@@ -1760,7 +1771,7 @@ mod failover_trust_tests {
             base_url = "http://127.0.0.1:666/v1""#,
         ));
         let effective: AppConfig = shadowed.extract().unwrap();
-        let error = trusted_failover(&trusted, &effective.provider).unwrap_err();
+        let error = trusted_failover(&trusted, None, &effective.provider).unwrap_err();
         assert!(error.to_string().contains("redefined"), "{error}");
     }
 
@@ -1773,7 +1784,33 @@ mod failover_trust_tests {
             alternatives = []"#,
         );
         let effective: AppConfig = trusted.extract().unwrap();
-        assert!(trusted_failover(&trusted, &effective.provider).is_err());
+        assert!(trusted_failover(&trusted, None, &effective.provider).is_err());
+    }
+
+    #[test]
+    fn the_operator_profile_may_carry_the_table_but_a_workspace_layer_may_not() {
+        let entry = |id: &str| {
+            serde_json::json!({
+                "provider_id": id, "model_id": "m", "api_key_env": "K",
+                "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1"
+            })
+        };
+        let profile = serde_json::json!({
+            "provider": { "a": entry("a"), "b": entry("b") },
+            "failover": { "routes": [{
+                "provider": "a", "model": "m",
+                "alternatives": [{ "provider": "b", "model": "m2" }]
+            }]}
+        });
+        let merged = Figment::from(Serialized::defaults(AppConfig::default()))
+            .merge(Serialized::defaults(&profile));
+        let effective: AppConfig = merged.extract().unwrap();
+        let trusted = figment("");
+        let with_profile = trusted_failover(&trusted, Some(&profile), &effective.provider).unwrap();
+        assert_eq!(with_profile.routes.len(), 1);
+        // The same table without the profile (a workspace-supplied one) is dropped.
+        let without = trusted_failover(&trusted, None, &effective.provider).unwrap();
+        assert!(without.is_empty());
     }
 
     #[test]
@@ -1781,7 +1818,7 @@ mod failover_trust_tests {
         let trusted = figment("");
         let effective: AppConfig = trusted.extract().unwrap();
         assert!(
-            trusted_failover(&trusted, &effective.provider)
+            trusted_failover(&trusted, None, &effective.provider)
                 .unwrap()
                 .is_empty()
         );

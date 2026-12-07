@@ -7,6 +7,19 @@ use crate::domain::services::plan_runtime::{format_sub_task_prompt, format_task_
 
 pub struct LaunchSpecBuilder;
 
+/// Story 23.6: resolves the model route of a fork/join spoke at launch, by the
+/// same rules the `task` tool uses (explicit model > role mapping by definition
+/// name > tier/default), against the operator's CURRENT trusted failover
+/// snapshot. An empty `effective_model` on `spec` marks the spoke unpinned; on
+/// return it is non-empty unless the model could not be determined (the caller
+/// then refuses the launch). A pinned spoke keeps its model and only gains a
+/// route when its exact (provider, model) pair has an authorized chain.
+#[async_trait::async_trait]
+pub trait SpokeRouter: Send + Sync {
+    /// Resolve `spec`'s model and route in place.
+    async fn route_spoke(&self, spec: &mut AgentLaunchSpec, session_id: &str);
+}
+
 impl LaunchSpecBuilder {
     /// Build a launch spec for a plan task delegated to `agent_def`.
     /// Default model fallback chain:
@@ -131,6 +144,7 @@ fn child_spec(
             .clone()
             .map(crate::domain::models::SkillToolRestriction::into_inherited),
         model_route: None,
+        agent_definition: None,
     }
 }
 

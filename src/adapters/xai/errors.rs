@@ -90,16 +90,22 @@ pub(super) fn http_error(
         .or_else(|| value["code"].as_str())
         .unwrap_or("");
     if status == 429 || code.eq_ignore_ascii_case("rate_limit_exceeded") {
-        return ProviderError::RateLimited {
-            retry_after_ms: crate::adapters::responses::retry::hint(
-                headers,
-                body,
-                crate::infrastructure::utils::auth_now_ms(),
-            ),
+        let retry_after_ms = crate::adapters::responses::retry::hint(
+            headers,
+            body,
+            crate::infrastructure::utils::auth_now_ms(),
+        );
+        return if crate::adapters::provider::temporary_throttle_evidence(body) {
+            ProviderError::TemporaryThrottle { retry_after_ms }
+        } else {
+            ProviderError::RateLimited { retry_after_ms }
         };
     }
     if status >= 500 {
-        ProviderError::ConnectionFailed(format!("xAI server error {status}: {message}"))
+        ProviderError::ServerError {
+            status,
+            detail: message,
+        }
     } else {
         ProviderError::Other(format!("xAI HTTP {status}: {message}"))
     }
@@ -159,11 +165,15 @@ mod tests {
                 400,
                 r#"{"error":{"code":"rate_limit_exceeded","message":"slow"}}"#
             ),
+            ProviderError::TemporaryThrottle { .. }
+        ));
+        assert!(matches!(
+            map(429, r#"{"error":{"message":"slow"}}"#),
             ProviderError::RateLimited { .. }
         ));
         match map(503, r#"{"error":{"message":"down"}}"#) {
-            ProviderError::ConnectionFailed(message) => {
-                assert_eq!(message, "xAI server error 503: down");
+            ProviderError::ServerError { status, detail } => {
+                assert_eq!((status, detail.as_str()), (503, "down"));
             }
             other => panic!("5xx mapped to {other:?}"),
         }
