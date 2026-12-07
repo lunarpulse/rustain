@@ -1149,6 +1149,8 @@ async fn run_ask_core_with_interrupt(
     // Dry-run takes no session write path: the producer's pre-save and first-tool checkpoint
     // go to a store that discards them, and the loaded conversation carries no capture state.
     let turn_storage: Arc<dyn StoragePort> = if opts.dry_run {
+        // The tools adapter keeps its own store: no result may be written there either.
+        tool_scheduler.withhold_result_publication();
         conversation.persist = Default::default();
         Arc::new(crate::adapters::noop::NoOpStorage)
     } else {

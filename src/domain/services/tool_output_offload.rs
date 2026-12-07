@@ -16,9 +16,11 @@ use crate::domain::ports::StoragePort;
 
 /// Project one executed call's outcome for publication.
 ///
-/// A result at or below the store's limit, one carrying images, a cancellation or timeout,
-/// an exempt tool's result ([`offload_exempt`]), and any result of a session the store cannot hold a
-/// reference for, stay exactly as produced. Both scheduler error shapes (a returned error
+/// A result at or below the store's limit, a cancellation or timeout, an exempt tool's result
+/// ([`offload_exempt`]), and any result of an explicitly nonpersisting session, stay exactly as
+/// produced. The *text* of a result with images is judged like any other text; its images stay
+/// attached to the excerpt unchanged. The complete text is screened for credentials first:
+/// a blocked result is withheld, so neither the excerpt nor a stored page can disclose it. Both scheduler error shapes (a returned error
 /// flag and a failed invocation) keep their error classification.
 pub async fn publish(
     storage: &dyn StoragePort,
@@ -33,7 +35,7 @@ pub async fn publish(
         return result;
     }
     match result {
-        Ok(out) if out.images.is_empty() && out.content.len() > threshold => {
+        Ok(out) if out.content.len() > threshold => {
             match keep(
                 storage,
                 conversation_id,
@@ -71,6 +73,13 @@ async fn keep(
     body: &str,
     is_error: bool,
 ) -> Result<Option<String>, ToolError> {
+    if let Some(kind) = crate::domain::services::secret_scan::scan_for_secrets(body) {
+        return Err(ToolError::Other(format!(
+            "The {}-byte output of this tool was withheld because it appears to contain a \
+             credential ({kind}); it was not stored and not given to the model.",
+            body.len()
+        )));
+    }
     let stored = storage
         .offload_tool_output(
             conversation_id,
@@ -129,4 +138,30 @@ pub async fn read(
         is_error,
         images: Vec::new(),
     })
+}
+
+/// Whether any tool result in the rows given to the provider carries a reference whose
+/// producer raised the context taint. The receipt in the trusted store is the authenticated
+/// record; a reference whose classification cannot be established counts as tainted.
+pub async fn history_taints_context(
+    storage: &dyn StoragePort,
+    conversation_id: &str,
+    messages: &[crate::domain::models::Message],
+) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    for handle in messages
+        .iter()
+        .flat_map(|m| &m.tool_results)
+        .flat_map(|r| crate::domain::models::tool_output::handles_in(&r.content))
+    {
+        if seen.insert(handle.clone())
+            && storage
+                .tool_output_taint(conversation_id, handle.as_str())
+                .await
+                != Some(false)
+        {
+            return true;
+        }
+    }
+    false
 }

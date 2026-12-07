@@ -22,7 +22,7 @@ use rustain::adapters::noop::{NoOpApprovalPersistence, NoOpSecurity, NoOpUsageLe
 use rustain::adapters::toolset_adapter::ToolSetAdapter;
 use rustain::domain::errors::ToolError;
 use rustain::domain::models::tool_output::{
-    OffloadReadError, READ_TOOL_NAME, excerpt, handles_in, read_tool_definition,
+    OffloadReadError, OffloadRequest, READ_TOOL_NAME, excerpt, handles_in, read_tool_definition,
 };
 use rustain::domain::models::{
     CompletionOptions, Message, StopReason, StreamChunk, ToolCallRequest, ToolDefinition,
@@ -41,6 +41,8 @@ use super::d24_session_store::{seeded, tree};
 use super::{default_config, make_opts};
 
 const LIMIT: usize = 2048;
+/// Matches the credential screen; placed before and after the excerpt boundary below.
+const SECRET: &str = "AKIAABCDEFGHIJKLMNOP";
 
 // ── Controlled results ───────────────────────────────────────────────────────
 
@@ -61,6 +63,7 @@ enum Fixture {
     Output(String),
     ErrorFlag(String),
     Fails(String),
+    WithImage(String),
 }
 
 /// Real publication and read-back wiring around fixed tool results, so a test controls the
@@ -124,6 +127,13 @@ impl ToolSetPort for FixtureTools {
             Fixture::Output(text) => Ok(result(text, false)),
             Fixture::ErrorFlag(text) => Ok(result(text, true)),
             Fixture::Fails(text) => Err(ToolError::ExecutionFailed(text.clone())),
+            Fixture::WithImage(text) => Ok(ToolResult {
+                images: vec![rustain::domain::models::ImageAttachment {
+                    media_type: "image/png".into(),
+                    data: "AAAA".into(),
+                }],
+                ..result(text, false)
+            }),
         }
     }
 
@@ -151,6 +161,15 @@ fn fixture_tools(storage: &Arc<FileSystemStorage>) -> Arc<dyn ToolSetPort> {
         ("small", Fixture::Output("tiny".into())),
         ("errflag", Fixture::ErrorFlag(plus_one())),
         ("fails", Fixture::Fails(big())),
+        (
+            "secret_head",
+            Fixture::Output(format!("{SECRET}{}", "h".repeat(3000))),
+        ),
+        (
+            "secret_tail",
+            Fixture::Output(format!("{}{SECRET}", "t".repeat(3000))),
+        ),
+        ("image", Fixture::WithImage(plus_one())),
     ]);
     Arc::new(FixtureTools {
         storage: storage.clone(),
@@ -292,7 +311,7 @@ fn sessions(dir: &TempDir) -> std::path::PathBuf {
 fn offload_store(dir: &TempDir, limit: usize) -> Arc<FileSystemStorage> {
     Arc::new(
         FileSystemStorage::with_workspace_root(sessions(dir), dir.path().to_path_buf())
-            .with_tool_output_offload(limit)
+            .with_tool_output_offload_unverified(limit)
             .unwrap(),
     )
 }
@@ -303,6 +322,17 @@ async fn ask(
     tools: Arc<dyn ToolSetPort>,
     session: &str,
     workspace: &Path,
+) -> (ExitCode, String) {
+    ask_with(provider, storage, tools, session, workspace, false).await
+}
+
+async fn ask_with(
+    provider: Arc<Script>,
+    storage: &Arc<FileSystemStorage>,
+    tools: Arc<dyn ToolSetPort>,
+    session: &str,
+    workspace: &Path,
+    dry_run: bool,
 ) -> (ExitCode, String) {
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
     let security: Arc<dyn rustain::domain::ports::SecurityPort> = Arc::new(NoOpSecurity);
@@ -322,6 +352,7 @@ async fn ask(
     };
     let mut opts = make_opts("go");
     opts.session_id = Some(session.into());
+    opts.dry_run = dry_run;
     let config = default_config();
     let (mut out, mut err) = (Cursor::new(Vec::new()), Cursor::new(Vec::new()));
     let exit = rustain::adapters::cli::ask::run_ask_core(
@@ -772,4 +803,141 @@ fn reference_of(request: &[Message]) -> String {
         .expect("an issued reference earlier in the request")
         .as_str()
         .to_owned()
+}
+
+// ── Disclosure: a credential on either side of the excerpt boundary ─────────
+
+#[tokio::test]
+async fn a_result_carrying_a_credential_is_withheld_whole_wherever_it_sits() {
+    let dir = TempDir::new().unwrap();
+    let store = offload_store(&dir, LIMIT);
+    seeded(&store, "off-7").await;
+    let provider = producer(&["secret_head", "secret_tail"]);
+    let (exit, err) = ask(
+        provider.clone(),
+        &store,
+        fixture_tools(&store),
+        "off-7",
+        dir.path(),
+    )
+    .await;
+    assert_eq!(exit, ExitCode::SUCCESS, "{err}");
+    for result in results(&provider.seen.lock().unwrap()[1]) {
+        assert!(result.is_error);
+        assert!(result.content.contains("withheld"), "{}", result.content);
+        assert!(!result.content.contains("AKIA") && !result.content.contains("tout1-"));
+    }
+    assert_eq!(receipts(&dir), 0, "nothing readable was created");
+    for (path, bytes) in tree(&sessions(&dir)) {
+        assert!(!String::from_utf8_lossy(&bytes).contains("AKIA"), "{path}");
+    }
+}
+
+// ── Mixed results: the text honors the limit, the image stays attached ──────
+
+#[tokio::test]
+async fn the_text_of_a_result_with_an_image_honors_the_limit_and_keeps_its_image() {
+    let dir = TempDir::new().unwrap();
+    let store = offload_store(&dir, LIMIT);
+    seeded(&store, "off-8").await;
+    let provider = producer(&["image"]);
+    let (exit, err) = ask(
+        provider.clone(),
+        &store,
+        fixture_tools(&store),
+        "off-8",
+        dir.path(),
+    )
+    .await;
+    assert_eq!(exit, ExitCode::SUCCESS, "{err}");
+    let result = results(&provider.seen.lock().unwrap()[1]).remove(0);
+    assert!(
+        result.content.starts_with("[output truncated"),
+        "{}",
+        result.content
+    );
+    assert_eq!(
+        result.images.len(),
+        1,
+        "the image is neither dropped nor transcoded"
+    );
+    assert_eq!(receipts(&dir), 1);
+}
+
+// ── A dry run writes nothing, even when the session already exists ──────────
+
+#[tokio::test]
+async fn a_resumed_dry_run_writes_nothing_to_the_store() {
+    let dir = TempDir::new().unwrap();
+    let store = offload_store(&dir, LIMIT);
+    seeded(&store, "off-9").await;
+    let before = tree(&sessions(&dir));
+    let provider = producer(&["big"]);
+    let (_, err) = ask_with(
+        provider.clone(),
+        &store,
+        fixture_tools(&store),
+        "off-9",
+        dir.path(),
+        true,
+    )
+    .await;
+    assert_eq!(tree(&sessions(&dir)), before, "{err}");
+    assert_eq!(receipts(&dir), 0);
+}
+
+// ── Taint follows the reference into rows given to the provider ─────────────
+
+#[tokio::test]
+async fn rows_that_carry_a_tainted_or_unknown_reference_taint_the_turn() {
+    let dir = TempDir::new().unwrap();
+    let store = offload_store(&dir, LIMIT);
+    seeded(&store, "off-10").await;
+    let issue = |tool: &'static str| {
+        let store = store.clone();
+        async move {
+            store
+                .offload_tool_output(
+                    "off-10",
+                    OffloadRequest {
+                        tool_use_id: "t",
+                        tool_name: tool,
+                        is_error: false,
+                        body: &plus_one(),
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let tainted = issue("a2a__peer__skill").await;
+    let ordinary = issue("Read").await;
+    let row = |reference: &str| Message {
+        role: rustain::domain::models::MessageRole::User,
+        content: String::new(),
+        images: vec![],
+        tool_results: vec![ToolResultMessage {
+            tool_use_id: "t".into(),
+            content: format!("[{reference}]"),
+            is_error: false,
+            images: vec![],
+        }],
+        tool_uses: vec![],
+        context_prefix: None,
+        reasoning_content: None,
+        provider_replay: vec![],
+    };
+    let taints = |reference: &str| {
+        let store = store.clone();
+        let rows = [row(reference)];
+        async move { tool_output_offload::history_taints_context(store.as_ref(), "off-10", &rows).await }
+    };
+    assert!(taints(tainted.as_str()).await);
+    assert!(!taints(ordinary.as_str()).await);
+    assert!(
+        taints(&format!("tout1-{}", "0".repeat(32))).await,
+        "unknown classification is not ordinary"
+    );
+    assert!(!tool_output_offload::history_taints_context(store.as_ref(), "off-10", &[]).await);
 }

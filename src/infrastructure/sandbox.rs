@@ -185,25 +185,31 @@ impl ResolvedSandbox {
         security: Arc<dyn crate::domain::ports::SecurityPort>,
         address: &crate::infrastructure::session_store::SessionStoreAddress,
     ) -> anyhow::Result<crate::adapters::filesystem::FileSystemStorage> {
-        // D-44 (Epic 23 R5): the one place oversized tool output is enabled. The caller has
-        // resolved `address` and verified its separation from the workspace and every writable
-        // root, and this store must be exactly that address's sessions directory.
-        anyhow::ensure!(
-            storage.sessions_dir() == address.sessions(),
-            "tool-output offload requires the validated session store directory"
-        );
-        let storage = storage.with_tool_output_offload(
-            crate::domain::models::tool_output::OFFLOAD_THRESHOLD_DEFAULT_BYTES,
-        )?;
         #[cfg(all(target_os = "linux", feature = "sandbox"))]
         if let Some(binding) = self.manager.workspace_binding() {
             let checked = binding.checked_for_store(address)?;
             let storage = storage.with_file_worker(checked)?;
             binding.bind_skill_reads(security);
-            return Ok(storage);
+            // D-44 (Epic 23 R5): oversized tool output is enabled only behind this verified,
+            // enforcing binding (the worker was checked against this very store), and only for
+            // exactly the validated address's sessions directory.
+            anyhow::ensure!(
+                storage.sessions_dir() == address.sessions(),
+                "tool-output offload requires the validated session store directory"
+            );
+            return storage.with_tool_output_offload_unverified(
+                crate::domain::models::tool_output::OFFLOAD_THRESHOLD_DEFAULT_BYTES,
+            );
         }
         #[cfg(not(all(target_os = "linux", feature = "sandbox")))]
         let _ = (security, address);
+        // No enforcing storage binding: a tool process could read or rewrite the store, so
+        // neither writing nor reading offloaded output is enabled. Results stay inline.
+        tracing::warn!(
+            target: "rustain::sandbox",
+            "tool-output offload is unavailable: no enforcing storage binding on this host; \
+             oversized tool results stay in the conversation"
+        );
         Ok(storage)
     }
 
@@ -697,6 +703,30 @@ pub(crate) async fn apply_permission_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offload_stays_off_without_an_enforcing_storage_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        let address = crate::infrastructure::session_store::SessionStoreAddress::resolve_at(
+            &workspace,
+            dir.path().join("data"),
+        )
+        .unwrap();
+        let storage =
+            crate::adapters::filesystem::FileSystemStorage::new(address.sessions().to_path_buf());
+        let security: Arc<dyn crate::domain::ports::SecurityPort> =
+            Arc::new(crate::adapters::noop::NoOpSecurity);
+        let bound = ResolvedSandbox::off()
+            .bind_workspace_storage(storage, security, &address)
+            .unwrap();
+        assert_eq!(
+            crate::domain::ports::StoragePort::tool_output_threshold(&bound),
+            None,
+            "a host without an enforcing binding neither writes nor reads offloaded output"
+        );
+    }
 
     fn host(root: &Path) -> HostPaths {
         let home = root.join("home");

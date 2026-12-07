@@ -132,9 +132,15 @@ same excerpt and reference. The model reads the rest with the `ReadToolOutput` t
 bounded page at a time (`reference`, `offset`, `length`; every page names the next offset,
 whether the original was an error and whether it is tainted).
 
-- A result at or below the limit, a result with images, and `task` and team-proposal results
-  stay inline.
-- Only the session that produced a reference can read it. Another session, a fork, a
+- A result at or below the limit and `task` and team-proposal results stay inline. A result
+  with images is judged by its text; the images stay attached to the excerpt.
+- A result whose text looks like it contains a credential is withheld whole (the call fails);
+  it is never excerpted or stored.
+- Offload is on only where the sandbox enforces the session-store boundary (Linux with the
+  sandbox active). Elsewhere, and in `ask --dry-run`, oversized results stay in the
+  conversation as before and `ReadToolOutput` is not offered.
+- Only the session that produced a reference can read it, and only while the call is part of
+  its accepted history. Another session, a fork, a
   pasted path, a guessed or damaged reference all get the same "not available" error with no
   content. Rewinding the session past the call revokes the reference and removes the stored
   body; deleting the session removes all of its stored outputs.

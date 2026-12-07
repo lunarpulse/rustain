@@ -17,6 +17,8 @@ pub const OFFLOAD_THRESHOLD_DEFAULT_BYTES: usize = 64 * 1024;
 pub const OFFLOAD_THRESHOLD_MIN_BYTES: usize = 256;
 /// Largest original body a store keeps.
 pub const OFFLOAD_BODY_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Integrity chunk size: a page read verifies only the chunks it touches.
+pub const OFFLOAD_CHUNK_BYTES: u64 = 1024 * 1024;
 /// Cap on the excerpt prefix (also capped by the threshold, so it is never the whole body).
 pub const EXCERPT_PREFIX_BYTES: usize = 1024;
 /// Largest body slice one read page carries.
@@ -26,6 +28,7 @@ pub const READ_PAGE_ENCODED_CAP: usize = 16 * 1024;
 /// The dedicated model tool that reads an issued reference.
 pub const READ_TOOL_NAME: &str = "ReadToolOutput";
 
+const PROGRESS_LINE_MAX_BYTES: usize = 512;
 const HANDLE_PREFIX: &str = "tout1-";
 const HANDLE_HEX_LEN: usize = 32;
 const RECEIPT_VERSION: u32 = 1;
@@ -35,6 +38,26 @@ pub fn result_taints_context(tool_name: &str, is_error: bool) -> bool {
     !is_error
         && (tool_name.starts_with("a2a__")
             || (cfg!(feature = "web-fetch") && tool_name == "WebFetch"))
+}
+
+/// One progress-tail line as an observer may see it: bounded, and withheld when it looks like a
+/// credential. The final result is judged separately; this is the earlier publication point.
+pub fn progress_line(line: &str) -> String {
+    if crate::domain::services::secret_scan::scan_for_secrets(line).is_some() {
+        return "[line withheld: possible credential]".to_owned();
+    }
+    let mut end = line.len().min(PROGRESS_LINE_MAX_BYTES);
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == line.len() {
+        line.to_owned()
+    } else {
+        format!(
+            "{}… [line cut at {PROGRESS_LINE_MAX_BYTES} bytes]",
+            &line[..end]
+        )
+    }
 }
 
 /// Results that never enter the store: the reader's own pages (a page must not recursively
@@ -130,19 +153,30 @@ pub struct OffloadReceipt {
     pub tainted: bool,
     pub byte_len: u64,
     pub sha256: String,
+    /// The session incarnation (authority epoch) that issued it.
+    pub incarnation: String,
+    /// Size of the integrity chunks the body is verified in, one page at a time.
+    pub chunk_bytes: u64,
+    /// SHA-256 of each chunk, in order.
+    pub chunks: Vec<String>,
 }
 
 impl OffloadReceipt {
     pub fn new(
         handle: &OffloadHandle,
         session_id: &str,
+        incarnation: &str,
         request: &OffloadRequest<'_>,
         sha256: String,
+        chunks: Vec<String>,
     ) -> Self {
         Self {
             version: RECEIPT_VERSION,
             handle: handle.as_str().to_owned(),
             session_id: session_id.to_owned(),
+            incarnation: incarnation.to_owned(),
+            chunk_bytes: OFFLOAD_CHUNK_BYTES,
+            chunks,
             tool_use_id: request.tool_use_id.to_owned(),
             tool_name: request.tool_name.to_owned(),
             body_kind: BodyKind::Text,
@@ -212,35 +246,31 @@ fn utf8_prefix(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
-/// The byte range of one page: starts at `offset` (which must lie on a character boundary),
-/// holds at most `max_bytes`, and never splits a character.
-pub fn page_range(
-    body: &str,
-    offset: u64,
-    max_bytes: usize,
-) -> Result<Range<usize>, OffloadReadError> {
-    let len = body.len() as u64;
-    let start = usize::try_from(offset)
-        .ok()
-        .filter(|start| offset < len && body.is_char_boundary(*start))
-        .ok_or_else(|| {
-            OffloadReadError::Range(format!(
-                "offset {offset} is outside the stored output or not on a character boundary \
-                 (it holds {len} bytes; use the next_offset of the previous page)"
-            ))
-        })?;
-    let mut end = start
-        .saturating_add(max_bytes.min(READ_PAGE_MAX_BYTES))
-        .min(body.len());
-    while !body.is_char_boundary(end) {
-        end -= 1;
+/// The length of one page within `window`, which starts at the requested offset and holds up to
+/// one byte more than `max_bytes` (or the rest of the output). The page never splits a
+/// character, and the offset itself must lie on a character boundary.
+pub fn page_len(window: &[u8], max_bytes: usize) -> Result<usize, OffloadReadError> {
+    let max = max_bytes.min(READ_PAGE_MAX_BYTES);
+    let continuation = |b: u8| b & 0xC0 == 0x80;
+    if window.first().is_none_or(|b| continuation(*b)) {
+        return Err(OffloadReadError::Range(
+            "offset is outside the stored output or not on a character boundary \
+             (use the next_offset of the previous page)"
+                .to_owned(),
+        ));
     }
-    if end == start && start < body.len() {
+    let mut end = window.len().min(max);
+    if window.len() > max {
+        while end > 0 && continuation(window[end]) {
+            end -= 1;
+        }
+    }
+    if end == 0 {
         return Err(OffloadReadError::Range(
             "length is smaller than the next character".to_owned(),
         ));
     }
-    Ok(start..end)
+    Ok(end)
 }
 
 /// A page as the model sees it: one header line, then exactly the page's bytes.
@@ -373,22 +403,33 @@ mod tests {
 
     #[test]
     fn pages_never_split_a_character_and_cover_the_body_exactly() {
-        let body = "aé€😀".repeat(5000);
+        let body = "aé€😀 line\n".repeat(5000);
+        let bytes = body.as_bytes();
         let mut offset = 0;
-        let mut rebuilt = String::new();
-        while offset < body.len() as u64 {
-            let range = page_range(&body, offset, 1000).unwrap();
-            assert!(range.len() <= 1000);
-            rebuilt.push_str(&body[range.clone()]);
-            offset = range.end as u64;
+        let mut rebuilt = Vec::new();
+        while offset < bytes.len() {
+            let window = &bytes[offset..bytes.len().min(offset + 1001)];
+            let len = page_len(window, 1000).unwrap();
+            assert!(len <= 1000);
+            rebuilt.extend_from_slice(&window[..len]);
+            offset += len;
         }
-        assert_eq!(rebuilt, body);
-        assert!(page_range(&body, 2, 10).is_err(), "inside a character");
+        assert_eq!(rebuilt, bytes);
+        assert!(page_len(&bytes[2..8], 5).is_err(), "inside a character");
+        assert!(page_len(&[], 5).is_err(), "past the end");
         assert!(
-            page_range(&body, body.len() as u64, 10).is_err(),
-            "past the end"
+            page_len("😀".as_bytes(), 3).is_err(),
+            "no whole character fits"
         );
-        assert!(page_range("😀", 0, 3).is_err(), "no whole character fits");
+    }
+
+    #[test]
+    fn a_progress_line_is_bounded_and_credential_screened() {
+        assert_eq!(progress_line("ordinary"), "ordinary");
+        let long = "é".repeat(600);
+        let shown = progress_line(&long);
+        assert!(shown.len() < 700 && shown.contains("line cut"));
+        assert!(progress_line("key AKIAABCDEFGHIJKLMNOP").contains("withheld"));
     }
 
     #[test]

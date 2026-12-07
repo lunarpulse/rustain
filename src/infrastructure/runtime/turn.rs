@@ -516,6 +516,16 @@ pub async fn run_turn_recorded(
     // driver of a destructive action"* was false.
     let mut context_tainted =
         context_tainted || turn_origin.provenance() == ProvenanceTag::SelfOriginated;
+    // Rows replayed to the provider may carry references whose producers were tainted; the
+    // receipts in the trusted store, not the row text, say so (Epic 23 R5).
+    if !context_tainted {
+        context_tainted = crate::domain::services::tool_output_offload::history_taints_context(
+            storage.as_ref(),
+            &conversation_id,
+            &messages,
+        )
+        .await;
+    }
     // Local steering belongs only to the outermost turn of a scoped producer task.
     let steering = super::tui_turn_lifecycle::STEERING
         .try_with(Clone::clone)
@@ -1231,9 +1241,8 @@ pub async fn run_turn_recorded(
                                     && !result.is_error
                                     && let Some(reference) =
                                         request.input.get("reference").and_then(|v| v.as_str())
-                                    && storage
-                                        .tool_output_tainted(&conversation_id, reference)
-                                        .await
+                                    && storage.tool_output_taint(&conversation_id, reference).await
+                                        != Some(false)
                                 {
                                     context_tainted = true;
                                 }

@@ -495,9 +495,10 @@ pub trait StoragePort: Send + Sync {
         Err(OffloadReadError::Denied)
     }
 
-    /// Whether the call that produced `reference` raised the context taint; `false` for
-    /// anything the calling session may not read. Default: `false`.
-    async fn tool_output_tainted(&self, _conversation_id: &str, _reference: &str) -> bool {
-        false
+    /// The authenticated classification of the call that produced `reference`: `Some(true)`
+    /// when it raised the context taint, `Some(false)` when verified ordinary, `None` when
+    /// it cannot be established (callers treat that as tainted). Default: `None`.
+    async fn tool_output_taint(&self, _conversation_id: &str, _reference: &str) -> Option<bool> {
+        None
     }
 }

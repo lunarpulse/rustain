@@ -166,6 +166,10 @@ pub struct FileSystemStorage {
     snapshot_retention_count: Option<usize>,
     /// Byte limit above which a text tool result is offloaded; `None` = inline always.
     tool_output_threshold: Option<usize>,
+    /// References issued by this process whose producing call the accepted history does not
+    /// show yet (the turn is still running). Dropped once history shows them, when the session
+    /// is deleted or cut past them, or when a save of the session is refused.
+    tool_output_pending: Arc<parking_lot::Mutex<std::collections::HashSet<(String, String)>>>,
 }
 
 impl fmt::Debug for FileSystemStorage {
@@ -199,6 +203,7 @@ impl FileSystemStorage {
             last_noted: Arc::new(AtomicU64::new(0)),
             snapshot_retention_count: Some(100),
             tool_output_threshold: None,
+            tool_output_pending: Arc::default(),
         }
     }
 
@@ -216,6 +221,7 @@ impl FileSystemStorage {
             last_noted: Arc::new(AtomicU64::new(0)),
             snapshot_retention_count: Some(100),
             tool_output_threshold: None,
+            tool_output_pending: Arc::default(),
         }
     }
 
@@ -247,11 +253,11 @@ impl FileSystemStorage {
 
     /// Enable tool-output offload above `threshold` bytes (Epic 23 R5).
     ///
-    /// ⛔ The caller owns the proof that `sessions_dir` is the protected external session
+    /// ⛔ Unverified: the caller owns the proof that `sessions_dir` is the protected external session
     /// bucket (D-44): production enables this only through
     /// `ResolvedSandbox::bind_workspace_storage`, after the address and sandbox binding were
     /// verified. An unprotected directory must never be enabled.
-    pub fn with_tool_output_offload(mut self, threshold: usize) -> anyhow::Result<Self> {
+    pub fn with_tool_output_offload_unverified(mut self, threshold: usize) -> anyhow::Result<Self> {
         anyhow::ensure!(
             threshold >= crate::domain::models::tool_output::OFFLOAD_THRESHOLD_MIN_BYTES,
             "the tool-output limit must be at least {} bytes",
@@ -666,7 +672,13 @@ impl FileSystemStorage {
         conv: &Conversation,
         clean_exit: bool,
     ) -> Result<(), StorageError> {
-        self.save_captured(conv, clean_exit, Intent::Save).await
+        let saved = self.save_captured(conv, clean_exit, Intent::Save).await;
+        if matches!(saved, Err(StorageError::Stale(_))) {
+            // A refused save means the history this turn built on is not the accepted one:
+            // references it issued are not part of any accepted view.
+            self.forget_pending_tool_outputs(&conv.id);
+        }
+        saved
     }
 
     /// Load a conversation and return its `clean_exit` flag for crash detection.
@@ -2269,10 +2281,8 @@ impl StoragePort for FileSystemStorage {
             .await
     }
 
-    async fn tool_output_tainted(&self, conversation_id: &str, reference: &str) -> bool {
-        self.offloaded_receipt(conversation_id, reference)
-            .await
-            .is_ok_and(|receipt| receipt.tainted)
+    async fn tool_output_taint(&self, conversation_id: &str, reference: &str) -> Option<bool> {
+        self.offloaded_taint(conversation_id, reference).await
     }
 }
 

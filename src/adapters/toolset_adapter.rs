@@ -154,6 +154,9 @@ struct StreamLinesContext {
     threshold_ms: u64,
     spawn_instant: std::time::Instant,
     emit_enabled: bool,
+    /// Tail lines are bounded and credential-screened before any observer sees them
+    /// (Epic 23 R5: the progress tail is a publication point before `publish_result`).
+    bounded_tail: bool,
 }
 
 async fn stream_lines(
@@ -183,8 +186,13 @@ async fn stream_lines(
                     let k = ctx.counter.fetch_add(1, Ordering::Relaxed) + 1;
                     // Ring buffer
                     {
+                        let shown = if ctx.bounded_tail {
+                            crate::domain::models::tool_output::progress_line(&line_owned)
+                        } else {
+                            line_owned
+                        };
                         let mut ring_guard = ctx.ring.lock().await;
-                        ring_guard.push_back(line_owned);
+                        ring_guard.push_back(shown);
                         while ring_guard.len() > ctx.tail_cap {
                             ring_guard.pop_front();
                         }
@@ -874,6 +882,7 @@ impl ToolSetAdapter {
             threshold_ms,
             spawn_instant,
             emit_enabled,
+            bounded_tail: self.storage.tool_output_threshold().is_some(),
         };
         let mut stdout_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(stream_lines(
             child_stdout.map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),

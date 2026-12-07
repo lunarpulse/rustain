@@ -802,10 +802,10 @@ impl FileSystemStorage {
             persisted.messages.len(),
         );
         let (publish, effects) = layout_effects(id, directory, &meta, extra)?;
-        // Fail closed: a discarded call's reference stops authorizing reads before the cut
-        // can become visible; only a refusal that proves nothing changed gives it back.
-        self.revoke_tool_outputs(id, &discarded).await?;
-        let committed = match self
+        // A cut needs no marker: a read is authorized against the accepted view, which this
+        // commit changes atomically, so a discarded call stops authorizing the moment the cut
+        // is visible. The bodies are reclaimed after it (a crash only leaves unreadable bytes).
+        let committed = self
             .commit(
                 held,
                 Plan {
@@ -818,16 +818,7 @@ impl FileSystemStorage {
                     best_effort_effects: false,
                 },
             )
-            .await
-        {
-            Ok(committed) => committed,
-            Err(error) => {
-                if matches!(error, StorageError::Stale(_)) {
-                    self.restore_tool_outputs(id, &discarded).await;
-                }
-                return Err(error);
-            }
-        };
+            .await?;
         self.reclaim_tool_outputs(id, &discarded).await;
         Self::settle(held, stamp.as_ref(), &committed);
         let installed = Self::installed(conv, held, &committed);
