@@ -528,6 +528,7 @@ impl FileSystemStorage {
         OsRng.fill_bytes(&mut random);
         let handle = OffloadHandle::from_random(random);
         let bytes = request.body.as_bytes();
+        #[cfg_attr(not(feature = "tool-output-offload"), allow(unused_mut))]
         let mut receipt = OffloadReceipt::new(
             &handle,
             id,
