@@ -915,7 +915,7 @@ mod reply_read_tests {
         outcomes: Vec<Result<Option<LocalEngageReply>, VisitError>>,
     ) -> (ReplyRead, usize) {
         let reads = AtomicUsize::new(0);
-        let outcomes = std::sync::Mutex::new(outcomes.into_iter());
+        let outcomes = std::sync::Mutex::new(outcomes.into_iter()); // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: test double, short critical section, never held across .await (process-architecture 1.2)
         let result = read_reply(|| {
             reads.fetch_add(1, Ordering::SeqCst);
             let next = outcomes.lock().unwrap().next().expect("an unscripted read");

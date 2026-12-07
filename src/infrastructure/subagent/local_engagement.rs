@@ -2080,7 +2080,7 @@ mod tests {
     /// (or its envelope or body) is formatted.
     #[tokio::test]
     async fn the_operator_delivery_never_debug_prints_its_instruction() {
-        struct CaptureBus(std::sync::Mutex<Option<Envelope<AgentMessage>>>);
+        struct CaptureBus(std::sync::Mutex<Option<Envelope<AgentMessage>>>); // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: test double, short critical section, never held across .await (process-architecture 1.2)
 
         #[async_trait::async_trait]
         impl AgentMessageBus for CaptureBus {
