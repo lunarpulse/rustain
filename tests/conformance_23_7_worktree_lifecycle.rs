@@ -926,28 +926,36 @@ true
         git -c user.name=x -c user.email=x@example.invalid commit -qm child >/dev/null 2>&1; \
         echo attempted >> git-attempt.txt; true";
 
+    // A child holds exactly one tool-batch use (`r1_child_request` uses_limit 1),
+    // so everything a child does is ONE batch, after the rendezvous that proves
+    // both children (and the test) are alive together.
+    // Both children are provisioned before either runs its batch (so the sibling
+    // probes see a sibling), then the test inspects the live pair.
+    let pre = Arc::new(Barrier::new(2));
     let alpha = vec![
+        Step::Meet(pre.clone(), pre.clone()),
         Step::Tools(vec![
             write_tool("alpha.txt", "alpha-write\n"),
             bash(
                 "printf 'alpha-bash\\n' > alpha-bash.txt && printf 'changed-by-alpha\\n' > a.txt \
                  && rm gone.txt && mkdir -p newdir/deep && printf 'deep\\n' > newdir/deep/f.txt",
             ),
+            bash(&probes),
         ]),
         Step::Meet(arrive1.clone(), release1.clone()),
-        Step::Tools(vec![bash(&probes)]),
         Step::Meet(arrive2.clone(), release2.clone()),
     ];
     let beta = vec![
+        Step::Meet(pre.clone(), pre.clone()),
         Step::Tools(vec![
             write_tool("beta.txt", "beta-write\n"),
             bash(
                 "printf 'changed-by-beta\\n' > b.txt \
                  && printf '#!/bin/sh\\necho hi2\\n' > tool.sh && chmod +x tool.sh",
             ),
+            bash(stage_attempt),
         ]),
         Step::Meet(arrive1.clone(), release1.clone()),
-        Step::Tools(vec![bash(stage_attempt)]),
         Step::Meet(arrive2.clone(), release2.clone()),
     ];
     let world = World::start(
@@ -1773,7 +1781,13 @@ async fn ac1_a_nested_child_starts_from_its_parents_pinned_baseline_not_the_move
         Step::Tools(vec![bash("git rev-parse HEAD > head1.txt")]),
         Step::Meet(arrive.clone(), release.clone()),
     ];
-    let second = vec![Step::Tools(vec![bash("git rev-parse HEAD > head2.txt")])];
+    // The wave runs its grandchildren one at a time (concurrency 1), in either
+    // order: both scripts are the same shape, so whichever starts first
+    // rendezvouses with the test while the other has not started.
+    let second = vec![
+        Step::Tools(vec![bash("git rev-parse HEAD > head2.txt")]),
+        Step::Meet(arrive.clone(), release.clone()),
+    ];
     let world = World::start(
         fixture,
         abi,
@@ -1797,9 +1811,13 @@ async fn ac1_a_nested_child_starts_from_its_parents_pinned_baseline_not_the_move
                     world.provider.dump()
                 )
             });
-        assert!(
-            !world.provider.first_seen(&marker("second")),
-            "the second grandchild started before the source moved: witness is vacuous"
+        let started = ["first", "second"]
+            .iter()
+            .filter(|name| world.provider.first_seen(&marker(name)))
+            .count();
+        assert_eq!(
+            started, 1,
+            "exactly one grandchild started before the source moved"
         );
         write_file(world.source(), "later.txt", "later\n");
         git(world.source(), &["add", "-A"]);
@@ -1812,6 +1830,13 @@ async fn ac1_a_nested_child_starts_from_its_parents_pinned_baseline_not_the_move
         tokio::time::timeout(LIMIT, release.wait())
             .await
             .expect("release the first grandchild");
+        // The grandchild that ran second rendezvouses after the move.
+        tokio::time::timeout(LIMIT, arrive.wait())
+            .await
+            .expect("the second grandchild reaches its rendezvous");
+        tokio::time::timeout(LIMIT, release.wait())
+            .await
+            .expect("release the second grandchild");
         moved_oid
     };
     let (results, moved_oid) = tokio::join!(world.run(vec![coord]), moved);

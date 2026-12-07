@@ -699,7 +699,7 @@ impl IsolationProvider for GitWorktreeIsolationProvider {
         if nested {
             return Err(IsolationError::FailClosed {
                 reason:
-                    "the checkout holds nested Git administrative entries that a patch cannot carry"
+                    "the checkout holds a nested administrative path (.git: an embedded repository or gitlink) that a patch cannot carry"
                         .to_string(),
             });
         }
