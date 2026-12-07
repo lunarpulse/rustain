@@ -880,6 +880,58 @@ mod turn_tests {
         }
     }
 
+    /// Allows everything without asking, so a scripted tool call never waits.
+    struct Yolo;
+
+    impl crate::domain::ports::SecurityPort for Yolo {
+        fn check_blocklist(
+            &self,
+            _command: &str,
+        ) -> Result<(), crate::domain::errors::PermissionError> {
+            Ok(())
+        }
+        fn check_workspace_access(
+            &self,
+            _path: &std::path::Path,
+            _op: crate::domain::models::FileOperation,
+        ) -> Result<crate::domain::models::PathAccessType, crate::domain::errors::PermissionError>
+        {
+            Ok(crate::domain::models::PathAccessType::Workspace)
+        }
+        fn current_mode(&self) -> crate::domain::models::PermissionMode {
+            crate::domain::models::PermissionMode::Yolo
+        }
+        fn set_mode(&self, _mode: crate::domain::models::PermissionMode) {}
+    }
+
+    /// A `Read` tool that always succeeds.
+    struct ReadTool;
+
+    #[async_trait]
+    impl crate::domain::ports::ToolSetPort for ReadTool {
+        fn available_tools(&self) -> Vec<ToolDefinition> {
+            vec![ToolDefinition {
+                name: "Read".into(),
+                description: "read".into(),
+                input_schema: serde_json::json!({}),
+                parallel_safe: false,
+            }]
+        }
+        async fn execute(
+            &self,
+            _tool_name: &str,
+            _input: serde_json::Value,
+            _cancel: CancellationToken,
+        ) -> Result<crate::domain::models::ToolResult, crate::domain::errors::ToolError> {
+            Ok(crate::domain::models::ToolResult {
+                tool_use_id: String::new(),
+                content: "ok".into(),
+                is_error: false,
+                images: vec![],
+            })
+        }
+    }
+
     fn connect() -> ProviderError {
         ProviderError::ConnectFailed("refused".into())
     }
@@ -928,62 +980,65 @@ mod turn_tests {
         failing_ledger: bool,
     ) -> (Vec<String>, Vec<(String, String, Option<UsageProvenance>)>) {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let security: Arc<dyn crate::domain::ports::SecurityPort> =
-            Arc::new(crate::adapters::noop::NoOpSecurity);
+        let security: Arc<dyn crate::domain::ports::SecurityPort> = Arc::new(Yolo);
         let approval = crate::domain::services::approval_runtime::ApprovalRuntime::new(
             16,
             Arc::new(crate::adapters::noop::NoOpApprovalPersistence),
         );
         let scheduler = ToolScheduler::new(security.clone(), tool_set.clone(), approval, 16);
         let rows = Arc::new(Rows(Mutex::default(), failing_ledger));
-        run_turn_recorded(
-            Script::new("unused", Vec::new()),
-            vec![Message {
-                role: MessageRole::User,
-                content: "hi".into(),
-                images: vec![],
-                tool_results: vec![],
-                tool_uses: vec![],
-                context_prefix: None,
-                reasoning_content: None,
-                provider_replay: vec![],
-            }],
-            CompletionOptions {
-                session_id: None,
-                model: "big".into(),
-                max_tokens: 10,
-                system_prompt: String::new(),
-                temperature: None,
-                tools,
-            },
-            tx,
-            security,
-            tool_set,
-            scheduler,
-            "conv".into(),
-            Arc::new(crate::adapters::noop::NoOpStorage),
-            crate::domain::models::Conversation::default(),
-            None,
-            None,
-            CancellationToken::new(),
-            rows.clone(),
-            ResolvedModel {
-                model: "big".into(),
-                tier: ModelTier::CheapAgentic,
-                escalation_reason: EscalationReason::None,
-            },
-            None,
-            0,
-            None,
-            "sess".into(),
-            TurnOrigin::Interactive,
-            false,
-            None,
-            None,
-            None,
-            route,
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_turn_recorded(
+                Script::new("unused", Vec::new()),
+                vec![Message {
+                    role: MessageRole::User,
+                    content: "hi".into(),
+                    images: vec![],
+                    tool_results: vec![],
+                    tool_uses: vec![],
+                    context_prefix: None,
+                    reasoning_content: None,
+                    provider_replay: vec![],
+                }],
+                CompletionOptions {
+                    session_id: None,
+                    model: "big".into(),
+                    max_tokens: 10,
+                    system_prompt: String::new(),
+                    temperature: None,
+                    tools,
+                },
+                tx,
+                security,
+                tool_set,
+                scheduler,
+                "conv".into(),
+                Arc::new(crate::adapters::noop::NoOpStorage),
+                crate::domain::models::Conversation::default(),
+                None,
+                None,
+                CancellationToken::new(),
+                rows.clone(),
+                ResolvedModel {
+                    model: "big".into(),
+                    tier: ModelTier::CheapAgentic,
+                    escalation_reason: EscalationReason::None,
+                },
+                None,
+                0,
+                None,
+                "sess".into(),
+                TurnOrigin::Interactive,
+                false,
+                None,
+                None,
+                None,
+                route,
+            ),
         )
-        .await;
+        .await
+        .expect("the turn must finish, not stall");
         let mut events = Vec::new();
         while let Ok(event) = rx.try_recv() {
             match event {
@@ -1104,7 +1159,7 @@ mod turn_tests {
         let tool_call: Open = Ok(vec![
             StreamChunk::ToolUse {
                 id: "t1".into(),
-                name: "nothing".into(),
+                name: "Read".into(),
                 input: serde_json::json!({}),
             },
             StreamChunk::TurnComplete {
@@ -1113,7 +1168,12 @@ mod turn_tests {
         ]);
         let a = Script::new("a", vec![tool_call, Err(connect)]);
         let b = Script::new("b", vec![answer()]);
-        let (events, _) = simple(plan(&[("a", "big", a.clone()), ("b", "x", b.clone())])).await;
+        let (events, _) = run(
+            plan(&[("a", "big", a.clone()), ("b", "x", b.clone())]),
+            Vec::new(),
+            Arc::new(ReadTool),
+        )
+        .await;
         assert_eq!((a.count(), b.count()), (2, 0), "{events:?}");
         assert!(
             events
