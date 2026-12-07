@@ -14,7 +14,7 @@ pub(super) const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Everything read from the server during one check, headers included.
 pub(super) const MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 /// Messages read from the server during one check.
-pub(super) const MAX_MESSAGES: usize = 256;
+pub(super) const MAX_MESSAGES: usize = 4096;
 const MAX_HEADER_LINE: usize = 256;
 const MAX_HEADER_LINES: usize = 8;
 

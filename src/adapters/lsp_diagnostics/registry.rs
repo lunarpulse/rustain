@@ -51,6 +51,23 @@ struct ServerEntry {
     args: Vec<String>,
     #[serde(default)]
     read_paths: Vec<PathBuf>,
+    /// A typed, fixed project setup (never free-form JSON): the client builds the server's
+    /// options from its own template.
+    #[serde(default)]
+    initialization: Option<Initialization>,
+    /// The Rust sysroot a `rust-project` setup links; validated like an executable's grant.
+    #[serde(default)]
+    sysroot: Option<PathBuf>,
+}
+
+/// The fixed project setups a registration can ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum Initialization {
+    /// rust-analyzer: the document is written into the server's private directory as the root
+    /// module of a single linked crate (sysroot from `sysroot`, build scripts and proc macros
+    /// off, no check-on-save); the server must prove it loaded the project before it is asked.
+    RustProject,
 }
 
 /// A validated object: its canonical path and the identity found there.
@@ -68,6 +85,9 @@ pub(super) struct Registration {
     pub command: TrustedObject,
     pub args: Vec<String>,
     pub read_paths: Vec<TrustedObject>,
+    pub initialization: Option<Initialization>,
+    /// Present exactly when `initialization` is `RustProject`; also a read grant.
+    pub sysroot: Option<TrustedObject>,
 }
 
 /// The program and arguments are operator configuration; keep them out of any
@@ -345,11 +365,32 @@ fn validate_entry(entry: &ServerEntry, guard: &TrustGuard) -> Result<Registratio
     for path in &entry.read_paths {
         read_paths.push(validate_object(path, guard, false)?);
     }
+    // A rust-project setup needs a Rust file type and a sysroot; a sysroot alone means nothing.
+    let sysroot = match (entry.initialization, &entry.sysroot) {
+        (Some(Initialization::RustProject), Some(path)) => {
+            if entry
+                .extensions
+                .iter()
+                .any(|e| !e.eq_ignore_ascii_case("rs"))
+            {
+                return Err(RegistryError::Invalid);
+            }
+            let object = validate_object(path, guard, false)?;
+            if !std::fs::metadata(&object.path).is_ok_and(|meta| meta.is_dir()) {
+                return Err(RegistryError::Invalid);
+            }
+            Some(object)
+        }
+        (None, None) => None,
+        _ => return Err(RegistryError::Invalid),
+    };
     Ok(Registration {
         language_id: entry.language_id.clone(),
         command,
         args: entry.args.clone(),
         read_paths,
+        initialization: entry.initialization,
+        sysroot,
     })
 }
 
@@ -563,6 +604,64 @@ mod tests {
         assert_eq!(
             (found.command.dev, found.command.ino),
             (meta.dev(), meta.ino())
+        );
+    }
+
+    #[test]
+    fn a_rust_project_setup_needs_a_trusted_sysroot_directory_and_a_rust_extension() {
+        let f = fixture();
+        let sysroot = f.program.parent().unwrap().join("sysroot");
+        std::fs::create_dir(&sysroot).unwrap();
+        std::fs::set_permissions(&sysroot, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let good = format!(
+            "initialization = \"rust-project\"\nsysroot = \"{}\"",
+            sysroot.display()
+        );
+        let path = write(&f.config, REGISTRY_FILE, &entry(&f.program, &good), 0o600);
+        let registry = Registry::load(&path, &f.guard).expect("a typed project setup");
+        let found = registry.for_extension("rs").unwrap();
+        assert_eq!(found.initialization, Some(Initialization::RustProject));
+        assert_eq!(found.sysroot.as_ref().unwrap().path, sysroot);
+
+        let file_sysroot = f.program.display().to_string();
+        for (name, extra) in [
+            ("no sysroot", "initialization = \"rust-project\"".to_owned()),
+            (
+                "sysroot without a setup",
+                format!("sysroot = \"{}\"", sysroot.display()),
+            ),
+            (
+                "a file is not a sysroot",
+                format!("initialization = \"rust-project\"\nsysroot = \"{file_sysroot}\""),
+            ),
+            (
+                "an unknown kind",
+                format!(
+                    "initialization = \"cargo\"\nsysroot = \"{}\"",
+                    sysroot.display()
+                ),
+            ),
+            (
+                "free-form options",
+                format!("{good}\ninitialization_options = {{ a = 1 }}"),
+            ),
+        ] {
+            let path = write(&f.config, REGISTRY_FILE, &entry(&f.program, &extra), 0o600);
+            assert_eq!(
+                Registry::load(&path, &f.guard).unwrap_err(),
+                RegistryError::Invalid,
+                "{name}"
+            );
+        }
+        let python = "[[server]]\nlanguage_id = \"py\"\nextensions = [\"py\"]\ncommand = \"{}\"\n"
+            .to_owned()
+            + &good;
+        let python = python.replacen("{}", &f.program.display().to_string(), 1);
+        let path = write(&f.config, REGISTRY_FILE, &python, 0o600);
+        assert_eq!(
+            Registry::load(&path, &f.guard).unwrap_err(),
+            RegistryError::Invalid,
+            "the rust-project setup is for Rust files only"
         );
     }
 }

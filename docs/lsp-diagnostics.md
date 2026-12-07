@@ -18,7 +18,28 @@ extensions  = ["rs"]
 command     = "/home/me/.cargo/bin/rust-analyzer"   # absolute path; no PATH search
 args        = []                                    # fixed arguments (no secrets: they are on the command line)
 read_paths  = ["/usr", "/etc/ld.so.cache"]          # everything else the server may read
+initialization = "rust-project"                     # rust-analyzer only: see below
+sysroot     = "/home/me/.rustup/toolchains/stable-x86_64-unknown-linux-gnu"   # a directory; read-only grant
 ```
+
+### rust-analyzer needs `initialization = "rust-project"`
+
+Asked about a document that belongs to no loaded project, rust-analyzer answers "no diagnostics" for
+anything, even a syntax error — a false clean. With `initialization = "rust-project"` (a fixed, typed
+setup, never free-form JSON from the registry; Rust file types only) the client instead:
+
+- writes the document into the server's private directory (owner-only, removed afterwards) and links it
+  as the root module of one crate (edition 2021, `sysroot` from the registration, build scripts, proc
+  macros and check-on-save off);
+- requires the server to prove it loaded the project (`experimental/serverStatus` with
+  `quiescent: true` and `health: "ok"`) *before* it opens the document or asks for diagnostics. If that
+  proof does not arrive in time the call fails with "could not establish that the language server loaded
+  the project"; it is never reported as clean.
+
+The private directory is created under `XDG_RUNTIME_DIR`; where that is unset the temp directory is used
+and the sandbox refuses the grant when the temp directory is writable by tool commands, so such a host
+reports confinement unavailable. A server registered without `initialization` is asked the bare protocol
+question and its empty answer is trusted only as far as that server's pull diagnostics can be.
 
 There is no `env` key: the server starts with an empty environment, so no credential can be forwarded.
 The file and each program or read path must be owned by you (or root), not group- or world-writable, with

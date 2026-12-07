@@ -1,7 +1,8 @@
 //! The one-shot language-server client (Story 23.12).
 //!
-//! One exchange over a private stdio pair: `initialize` (no root, no workspace
-//! folders, no dynamic registration), `initialized`, one `textDocument/didOpen`
+//! One exchange over a private stdio pair: `initialize` (no workspace folders, no dynamic
+//! registration; a project root and initialization options only from a fixed template, see
+//! [`Setup`]), `initialized`, readiness proof when the setup demands it, one `textDocument/didOpen`
 //! of the admitted document and one pull request, `textDocument/diagnostic`,
 //! for that document. Only the correlated reply to that request is a result.
 //! Anything else the server sends — notifications, `publishDiagnostics` for any
@@ -25,6 +26,20 @@ pub(super) struct Document<'a> {
     pub uri: &'a str,
     pub language_id: &'a str,
     pub text: &'a str,
+}
+
+/// What a registered `initialization` kind adds to the exchange. Built by the host from fixed
+/// templates, never from registry text. Without it the exchange is the bare protocol.
+#[derive(Default)]
+pub(super) struct Setup {
+    /// `rootUri`: the private directory that holds the document.
+    pub root_uri: Option<String>,
+    /// `initializationOptions`.
+    pub options: Option<Value>,
+    /// When set, the server must prove it loaded the project (`experimental/serverStatus`
+    /// with `quiescent: true` and `health: "ok"`) before this instant; the pull is not sent
+    /// before that proof, and never proving it is a failure, never a clean result.
+    pub ready_by: Option<tokio::time::Instant>,
 }
 
 /// One diagnostic about the document, reduced to the fields the result carries.
@@ -53,6 +68,8 @@ pub(super) enum ClientError {
     TooLarge,
     /// The reply is malformed, uncorrelated or not a complete report.
     Invalid(&'static str),
+    /// The server did not prove, in time, that it loaded the project in a healthy state.
+    NotReady,
 }
 
 impl From<FrameError> for ClientError {
@@ -72,11 +89,11 @@ async fn send<W: AsyncWrite + Unpin>(writer: &mut W, message: Value) -> Result<(
         .map_err(|_| ClientError::Io)
 }
 
-fn initialize_params() -> Value {
-    json!({
+fn initialize_params(setup: &Setup) -> Value {
+    let mut params = json!({
         "processId": null,
         "clientInfo": { "name": "rustain" },
-        "rootUri": null,
+        "rootUri": setup.root_uri,
         "workspaceFolders": null,
         "capabilities": {
             "textDocument": {
@@ -96,7 +113,14 @@ fn initialize_params() -> Value {
                 "didChangeWatchedFiles": { "dynamicRegistration": false }
             }
         }
-    })
+    });
+    if setup.ready_by.is_some() {
+        params["capabilities"]["experimental"] = json!({ "serverStatusNotification": true });
+    }
+    if let Some(options) = &setup.options {
+        params["initializationOptions"] = options.clone();
+    }
+    params
 }
 
 /// Answer a server-initiated request without acting on it.
@@ -125,13 +149,18 @@ async fn answer_request<W: AsyncWrite + Unpin>(
     send(writer, reply).await
 }
 
-/// Read until the reply to request `id`, answering server requests on the way.
-async fn reply_to<R, W>(
+/// One classified server message.
+enum Event {
+    Notification(Value),
+    Response(Value),
+}
+
+/// Read the next message, validate its shape and answer server requests on the way.
+async fn next_event<R, W>(
     reader: &mut R,
     writer: &mut W,
     budget: &mut Budget,
-    id: i64,
-) -> Result<Value, ClientError>
+) -> Result<Event, ClientError>
 where
     R: tokio::io::AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -153,18 +182,85 @@ where
                 return Err(ClientError::Invalid("a request that carries a reply"));
             }
             (Some(method), Some(request_id)) => answer_request(writer, method, request_id).await?,
-            // Notifications — logs, progress, telemetry, any publishDiagnostics — are data
-            // about nothing this client asked for.
-            (Some(_), None) => {}
-            (None, Some(reply_id)) => {
+            (Some(_), None) => return Ok(Event::Notification(message)),
+            (None, Some(_)) => {
                 // Exactly one of `result` and `error`.
-                let answered = message.get("result").is_some() != message.get("error").is_some();
-                if reply_id.as_i64() == Some(id) && answered {
+                if message.get("result").is_some() == message.get("error").is_some() {
+                    return Err(ClientError::Invalid("reply to a request that was not made"));
+                }
+                return Ok(Event::Response(message));
+            }
+            (None, None) => return Err(ClientError::Invalid("unrecognized message")),
+        }
+    }
+}
+
+/// Read until the reply to request `id`, answering server requests on the way. Notifications —
+/// logs, progress, telemetry, any publishDiagnostics — are data about nothing this client asked
+/// for and are dropped.
+async fn reply_to<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    budget: &mut Budget,
+    id: i64,
+) -> Result<Value, ClientError>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    loop {
+        match next_event(reader, writer, budget).await? {
+            Event::Notification(_) => {}
+            Event::Response(message) => {
+                if message.get("id").and_then(Value::as_i64) == Some(id) {
                     return Ok(message);
                 }
                 return Err(ClientError::Invalid("reply to a request that was not made"));
             }
-            (None, None) => return Err(ClientError::Invalid("unrecognized message")),
+        }
+    }
+}
+
+/// Wait for the server's proof that it loaded the project: an `experimental/serverStatus`
+/// notification with `quiescent: true`. Anything but `health: "ok"` there, or no such
+/// notification before `ready_by`, is [`ClientError::NotReady`].
+async fn await_ready<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    budget: &mut Budget,
+    ready_by: tokio::time::Instant,
+) -> Result<(), ClientError>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    loop {
+        let event = tokio::time::timeout_at(ready_by, next_event(reader, writer, budget))
+            .await
+            .map_err(|_| ClientError::NotReady)??;
+        match event {
+            Event::Notification(message) => {
+                if message.get("method").and_then(Value::as_str)
+                    != Some("experimental/serverStatus")
+                {
+                    continue;
+                }
+                let params = message.get("params");
+                let quiescent = params
+                    .and_then(|p| p.get("quiescent"))
+                    .and_then(Value::as_bool);
+                if quiescent == Some(true) {
+                    let health = params.and_then(|p| p.get("health")).and_then(Value::as_str);
+                    return if health == Some("ok") {
+                        Ok(())
+                    } else {
+                        Err(ClientError::NotReady)
+                    };
+                }
+            }
+            Event::Response(_) => {
+                return Err(ClientError::Invalid("reply to a request that was not made"));
+            }
         }
     }
 }
@@ -247,6 +343,7 @@ pub(super) async fn check_document<R, W>(
     reader: R,
     writer: &mut W,
     document: &Document<'_>,
+    setup: &Setup,
 ) -> Result<Vec<Finding>, ClientError>
 where
     R: AsyncRead + Unpin,
@@ -261,7 +358,7 @@ where
             "jsonrpc": "2.0",
             "id": INITIALIZE_ID,
             "method": "initialize",
-            "params": initialize_params()
+            "params": initialize_params(setup)
         }),
     )
     .await?;
@@ -283,6 +380,9 @@ where
         json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
     )
     .await?;
+    if let Some(ready_by) = setup.ready_by {
+        await_ready(&mut reader, writer, &mut budget, ready_by).await?;
+    }
     send(
         writer,
         json!({
@@ -388,7 +488,7 @@ mod tests {
         let (client, server) = tokio::io::duplex(64 * 1024);
         let server = serve(server, respond);
         let (read, mut write) = split(client);
-        let outcome = check_document(read, &mut write, &document(text)).await;
+        let outcome = check_document(read, &mut write, &document(text), &Setup::default()).await;
         drop(write);
         (outcome, server.await.unwrap())
     }
@@ -677,7 +777,7 @@ mod tests {
             let (client, server) = tokio::io::duplex(64 * 1024);
             tokio::spawn(hang_up_after_request(server, last));
             let (read, mut write) = split(client);
-            let outcome = check_document(read, &mut write, &document("x")).await;
+            let outcome = check_document(read, &mut write, &document("x"), &Setup::default()).await;
             assert_eq!(outcome, Err(expected));
         }
     }
@@ -710,12 +810,98 @@ mod tests {
         let (read, mut write) = split(client);
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            check_document(read, &mut write, &document("x")),
+            check_document(read, &mut write, &document("x"), &Setup::default()),
         )
         .await;
         assert!(
             outcome.is_err(),
             "the deadline elapsed with no reply: {outcome:?}"
         );
+    }
+
+    fn status(health: &str, quiescent: bool) -> Value {
+        json!({ "jsonrpc": "2.0", "method": "experimental/serverStatus",
+            "params": { "health": health, "quiescent": quiescent } })
+    }
+
+    /// A pull server that answers `initialized` with `statuses`.
+    fn project_server(statuses: Vec<Value>) -> impl FnMut(&Value) -> Vec<Value> + Send + 'static {
+        let mut inner = pull_server(errors_for_bad);
+        move |message| {
+            if message.get("method").and_then(Value::as_str) == Some("initialized") {
+                return statuses.clone();
+            }
+            inner(message)
+        }
+    }
+
+    async fn run_project(
+        text: &str,
+        respond: impl FnMut(&Value) -> Vec<Value> + Send + 'static,
+        ready_in: std::time::Duration,
+    ) -> (Result<Vec<Finding>, ClientError>, Vec<Value>) {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let server = serve(server, respond);
+        let (read, mut write) = split(client);
+        let setup = Setup {
+            root_uri: Some("file:///private".into()),
+            options: Some(json!({ "linkedProjects": [] })),
+            ready_by: Some(tokio::time::Instant::now() + ready_in),
+        };
+        let outcome = check_document(read, &mut write, &document(text), &setup).await;
+        drop(write);
+        (outcome, server.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn the_pull_waits_for_a_healthy_quiescent_server_and_the_setup_is_sent() {
+        let respond = project_server(vec![status("ok", false), status("ok", true)]);
+        let (outcome, sent) =
+            run_project("let x = BAD;", respond, std::time::Duration::from_secs(5)).await;
+        assert_eq!(outcome.unwrap().len(), 1);
+        let methods: Vec<&str> = sent.iter().map(|m| m["method"].as_str().unwrap()).collect();
+        assert_eq!(
+            methods,
+            [
+                "initialize",
+                "initialized",
+                "textDocument/didOpen",
+                "textDocument/diagnostic"
+            ],
+            "nothing is opened or pulled before the proof"
+        );
+        let init = &sent[0]["params"];
+        assert_eq!(init["rootUri"], "file:///private");
+        assert_eq!(
+            init["capabilities"]["experimental"]["serverStatusNotification"],
+            true
+        );
+        assert_eq!(
+            init["initializationOptions"],
+            json!({ "linkedProjects": [] })
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_never_proves_readiness_is_a_failure_not_a_clean_check() {
+        let respond = project_server(vec![status("ok", false)]);
+        let (outcome, sent) =
+            run_project("let x = 1;", respond, std::time::Duration::from_secs(9)).await;
+        assert_eq!(outcome, Err(ClientError::NotReady));
+        assert!(
+            sent.iter()
+                .all(|m| m["method"] != "textDocument/diagnostic"),
+            "no pull is sent without the proof"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unhealthy_quiescent_server_is_not_ready() {
+        for health in ["error", "warning"] {
+            let respond = project_server(vec![status(health, true)]);
+            let (outcome, _) =
+                run_project("let x = 1;", respond, std::time::Duration::from_secs(5)).await;
+            assert_eq!(outcome, Err(ClientError::NotReady), "{health}");
+        }
     }
 }

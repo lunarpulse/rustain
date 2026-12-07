@@ -139,6 +139,7 @@ case ${MODE-normal} in
   crash) exit 3 ;;
 esac
 frame
+INIT=$BODY
 case ${MODE-normal} in
   nopull) send '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}'; exit 0 ;;
   garbage) printf 'this is not a frame\r\n\r\n'; exit 0 ;;
@@ -146,6 +147,12 @@ case ${MODE-normal} in
 esac
 send '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"diagnosticProvider":{"interFileDependencies":false,"workspaceDiagnostics":false}}}}'
 frame
+STATUS='{"jsonrpc":"2.0","method":"experimental/serverStatus","params":{"health":"%s","quiescent":%s}}'
+case ${MODE-normal} in
+  project) send "$(printf "$STATUS" ok false)"; send "$(printf "$STATUS" ok true)" ;;
+  neverready) send "$(printf "$STATUS" ok false)"; frame; exit 0 ;;
+  unhealthy) send "$(printf "$STATUS" error true)"; frame; exit 0 ;;
+esac
 frame
 DOC=$BODY
 case ${MODE-normal} in
@@ -168,6 +175,15 @@ fi
 if [ "${MODE-normal}" = secret ]; then
   send '{"jsonrpc":"2.0","id":2,"result":{"kind":"full","items":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"severity":1,"code":"ghp_abcdefghijklmnopqrstuvwxyz0123456789","source":"lint-AKIAABCDEFGHIJKLMNOP","message":"the literal sk-abcdefghijklmnopqrstuvwxyz0123 is exposed"}]}}'
   exit 0
+fi
+if [ "${PROJECT-}" = 1 ]; then
+  RM=${INIT#*\"root_module\":\"}; RM=${RM%%\"*}
+  case $INIT in *linkedProjects*serverStatusNotification*|*serverStatusNotification*linkedProjects*) ;; *)
+    send '{"jsonrpc":"2.0","id":2,"result":{"kind":"full","items":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"message":"SETUP-MISSING"}]}}'; exit 0 ;;
+  esac
+  if [ -f "$RM" ]; then DOC=$(<"$RM"); else
+    send '{"jsonrpc":"2.0","id":2,"result":{"kind":"full","items":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"message":"FILE-MISSING"}]}}'; exit 0
+  fi
 fi
 RELATED='"relatedInformation":[{"location":{"uri":"file:///ws/neighbour.rs","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}},"message":"NEIGHBOUR-CANARY"}]'
 OTHER='"relatedDocuments":{"file:///ws/neighbour.rs":{"kind":"full","items":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"message":"NEIGHBOUR-CANARY"}]}}'
@@ -194,7 +210,13 @@ impl Host {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let (workspace, config, bin) = (base.join("ws"), base.join("cfg"), base.join("bin"));
-        for path in [&workspace, &config, &bin, &base.join("sessions")] {
+        for path in [
+            &workspace,
+            &config,
+            &bin,
+            &base.join("sessions"),
+            &base.join("sysroot"),
+        ] {
             std::fs::create_dir(path).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
@@ -222,6 +244,21 @@ impl Host {
 
     /// Write the trusted registration for `.rs` files and load the service.
     fn register(&self, settings: &[(&str, String)], read_paths: &[PathBuf]) -> LspDiagnostics {
+        self.register_with(settings, read_paths, false)
+    }
+
+    /// A rust-analyzer-style registration: the typed `rust-project` setup with a sysroot.
+    fn mode_project(&self, mode: &str) -> LspDiagnostics {
+        let settings = [("MODE", mode.to_owned()), ("PROJECT", "1".to_owned())];
+        self.register_with(&settings, &[], true)
+    }
+
+    fn register_with(
+        &self,
+        settings: &[(&str, String)],
+        read_paths: &[PathBuf],
+        project: bool,
+    ) -> LspDiagnostics {
         use std::os::unix::fs::PermissionsExt as _;
         // The scripted server takes `KEY=value` arguments: a registration has no environment.
         let args: Vec<String> = settings
@@ -232,9 +269,17 @@ impl Host {
             .iter()
             .map(|path| format!("\"{}\"", path.display()))
             .collect();
+        let setup = if project {
+            format!(
+                "initialization = \"rust-project\"\nsysroot = \"{}\"\n",
+                self.workspace.parent().unwrap().join("sysroot").display()
+            )
+        } else {
+            String::new()
+        };
         let text = format!(
             "[[server]]\nlanguage_id = \"rust\"\nextensions = [\"rs\"]\ncommand = \"{}\"\n\
-             args = [{}]\nread_paths = [{}]\n",
+             args = [{}]\nread_paths = [{}]\n{setup}",
             self.server_script().display(),
             args.join(", "),
             reads.join(", ")
@@ -504,6 +549,57 @@ async fn a_replacement_during_the_check_cannot_yield_a_result() {
         !message.contains("nothing was submitted") && !message.contains("No language server"),
         "a post-submission discard must not claim nothing was submitted: {message}"
     );
+}
+
+#[tokio::test]
+async fn a_project_registration_loads_the_document_and_waits_for_readiness() {
+    let Some(bash) = require_bash("a_project_registration_loads") else {
+        return;
+    };
+    let host = Host::new(bash);
+    let service = host.mode_project("project");
+    let cp = host.open("conv").await;
+    host.edit("conv", cp, "a.rs", b"let x: u32 = BAD;").await;
+    let bad = host
+        .check(&service, &Unconfined, "conv", "a.rs")
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message()));
+    assert!(bad.contains("1:5 error [fake E1]"), "{bad}");
+    assert!(
+        !bad.contains("SETUP-MISSING") && !bad.contains("FILE-MISSING"),
+        "{bad}"
+    );
+    host.edit("conv", cp, "a.rs", b"let x: u32 = 1;").await;
+    let fixed = host
+        .check(&service, &Unconfined, "conv", "a.rs")
+        .await
+        .unwrap();
+    assert!(fixed.contains("reported no diagnostics"), "{fixed}");
+}
+
+#[tokio::test]
+async fn a_project_server_that_never_proves_readiness_is_a_failure_not_clean() {
+    let Some(bash) = require_bash("a_project_server_that_never") else {
+        return;
+    };
+    let host = Host::new(bash);
+    let cp = host.open("conv").await;
+    host.edit("conv", cp, "a.rs", b"let x = 1;").await;
+    for mode in ["neverready", "unhealthy"] {
+        let service = host
+            .mode_project(mode)
+            .with_deadline(Duration::from_secs(3));
+        let outcome = host.check(&service, &Unconfined, "conv", "a.rs").await;
+        let error = outcome.expect_err(mode);
+        assert!(
+            error
+                .message()
+                .contains("could not establish that the language server loaded the project"),
+            "{mode}: {}",
+            error.message()
+        );
+        assert!(error.message().contains("Nothing was checked"), "{mode}");
+    }
 }
 
 #[tokio::test]
@@ -929,6 +1025,8 @@ fn registrations_and_errors_never_print_the_command_or_environment() {
         },
         args: vec!["--token=ARG-SENTINEL".into()],
         read_paths: Vec::new(),
+        initialization: None,
+        sysroot: None,
     };
     let debug = format!("{registration:?}");
     for leaked in ["secret-server", "ARG-SENTINEL"] {

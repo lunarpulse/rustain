@@ -18,9 +18,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::DiagnosticsError;
-use super::client::{self, ClientError, Document, Finding};
-use super::registry::Registration;
-use super::registry::TrustedObject;
+use super::client::{self, ClientError, Document, Finding, Setup};
+use super::registry::{Initialization, Registration, TrustedObject};
 use crate::domain::models::sandbox::{DocumentGrant, DocumentOnlyProfile};
 use crate::domain::ports::SandboxManager;
 
@@ -81,23 +80,77 @@ pub(super) async fn run_check(
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> Result<Vec<Finding>, DiagnosticsError> {
-    let private = tempfile::Builder::new()
-        .prefix("rustain-lsp-")
-        .tempdir()
-        .map_err(|_| DiagnosticsError::Failed("a private working directory could not be made"))?;
-    let cwd = std::fs::canonicalize(private.path())
-        .map_err(|_| DiagnosticsError::Failed("a private working directory could not be made"))?;
+    let rust_project = registration.initialization == Some(Initialization::RustProject);
+    let private_error = DiagnosticsError::Failed("a private working directory could not be made");
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("rustain-lsp-");
+    // A project server reads the document from its private directory, so that directory is
+    // granted to it. It lives under the user's runtime directory (`XDG_RUNTIME_DIR`, which
+    // the tools cannot write) when there is one; otherwise under the temp directory, which
+    // the sandbox refuses to grant when it is a tool-writable root.
+    let private = if rust_project {
+        let base = crate::infrastructure::utils::env_var_trimmed("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .filter(|dir| dir.is_absolute() && dir.is_dir())
+            .unwrap_or_else(std::env::temp_dir);
+        builder.tempdir_in(base)
+    } else {
+        builder.tempdir()
+    }
+    .map_err(|_| private_error)?;
+    let cwd = std::fs::canonicalize(private.path()).map_err(|_| private_error)?;
 
     let grant = |object: &TrustedObject| DocumentGrant {
         path: object.path.clone(),
         dev: object.dev,
         ino: object.ino,
     };
-    // The private directory is the child's working directory, entered before the
-    // restriction, so it needs no read grant.
-    let mut read_paths = Vec::with_capacity(registration.read_paths.len() + 1);
+    // The private directory is the child's working directory, entered before the restriction,
+    // so a bare-protocol server needs no read grant for it.
+    let mut read_paths = Vec::with_capacity(registration.read_paths.len() + 3);
     read_paths.push(grant(&registration.command));
     read_paths.extend(registration.read_paths.iter().map(grant));
+
+    // The fixed project setup: the document is written into the private directory as the root
+    // module of one linked crate, and the server's options are built from this template only.
+    let mut setup = Setup::default();
+    let mut document_uri = format!("{}/document.{extension}", file_uri(&cwd));
+    if rust_project {
+        let sysroot = registration
+            .sysroot
+            .as_ref()
+            .ok_or(DiagnosticsError::ServerUnavailable)?;
+        read_paths.push(grant(sysroot));
+        let root_module = cwd.join("document.rs");
+        write_private_file(&root_module, text).map_err(|_| private_error)?;
+        let private_meta = std::fs::metadata(&cwd).map_err(|_| private_error)?;
+        read_paths.push(DocumentGrant {
+            path: cwd.clone(),
+            dev: private_meta.dev(),
+            ino: private_meta.ino(),
+        });
+        document_uri = file_uri(&root_module);
+        setup.root_uri = Some(file_uri(&cwd));
+        setup.options = Some(serde_json::json!({
+            "linkedProjects": [{
+                "sysroot": sysroot.path.to_string_lossy(),
+                "crates": [{
+                    "root_module": root_module.to_string_lossy(),
+                    "edition": "2021",
+                    "deps": []
+                }]
+            }],
+            "cargo": { "buildScripts": { "enable": false } },
+            "procMacro": { "enable": false },
+            "checkOnSave": false
+        }));
+        // Readiness must be proven before the deadline, leaving the pull a second to run.
+        setup.ready_by = Some(
+            deadline
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or(deadline),
+        );
+    }
     let profile = DocumentOnlyProfile { read_paths };
 
     // The object that was validated must still be what the path names at the moment of exec.
@@ -156,13 +209,12 @@ pub(super) async fn run_check(
     };
     let reaper = Reaper { child };
 
-    let uri = format!("{}/document.{extension}", file_uri(&cwd));
     let document = Document {
-        uri: &uri,
+        uri: &document_uri,
         language_id: &registration.language_id,
         text,
     };
-    let exchange = client::check_document(stdout, &mut stdin, &document);
+    let exchange = client::check_document(stdout, &mut stdin, &document, &setup);
     let outcome = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(DiagnosticsError::Cancelled),
@@ -196,5 +248,21 @@ fn client_failure(error: ClientError) -> DiagnosticsError {
             "the language server sent more output than one check allows",
         ),
         ClientError::Invalid(reason) => DiagnosticsError::InvalidResponse(reason),
+        ClientError::NotReady => DiagnosticsError::Failed(
+            "could not establish that the language server loaded the project",
+        ),
     }
+}
+
+/// Create `path` (owner-only, never overwriting) with `text`.
+fn write_private_file(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    file.write_all(text.as_bytes())
 }
