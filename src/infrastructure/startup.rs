@@ -2444,8 +2444,13 @@ pub async fn run() -> Result<()> {
             };
             let isolation_provider: Arc<dyn crate::domain::ports::IsolationProvider> =
                 match &worktree_root {
+                    // Source inspection and seeding run under the session sandbox;
+                    // a non-enforcing sandbox makes every worktree launch refuse.
                     Some(root) => Arc::new(
-                        crate::adapters::isolation::GitWorktreeIsolationProvider::new(root.clone()),
+                        crate::adapters::isolation::GitWorktreeIsolationProvider::with_sandbox(
+                            root.clone(),
+                            Arc::clone(&resolved_sandbox.manager),
+                        ),
                     ),
                     None => Arc::new(
                         // Story 23.1 (review H3): scratch-dir git runs confined.
