@@ -526,6 +526,7 @@ pub async fn run_turn_recorded(
         // withheld, never inlined as if the invocation were nonpersisting.
         storage.note_persistence_refused(&conversation_id);
     }
+    storage.begin_tool_output_turn(&conversation_id).await;
     let mut iteration = 0;
     // Once remote content enters this turn's context, every later destructive
     // dispatch is self-originated even when the turn itself began interactively.
@@ -540,7 +541,7 @@ pub async fn run_turn_recorded(
         context_tainted || turn_origin.provenance() == ProvenanceTag::SelfOriginated;
     // Rows replayed to the provider may carry references whose producers were tainted; the
     // receipts in the trusted store, not the row text, say so (Epic 23 R5).
-    if !context_tainted {
+    if !context_tainted && storage.tool_output_threshold().is_some() {
         context_tainted = crate::domain::services::tool_output_offload::history_taints_context(
             storage.as_ref(),
             &conversation_id,

@@ -483,6 +483,11 @@ pub trait StoragePort: Send + Sync {
         Ok(None)
     }
 
+    /// A live turn of `conversation_id` starts on the accepted base it was authorized against:
+    /// output it issues later is refused if the session was deleted or recreated since.
+    /// Default: no-op.
+    async fn begin_tool_output_turn(&self, _conversation_id: &str) {}
+
     /// Retire a reference issued by a call that was cancelled while committing. Default: no-op.
     async fn withdraw_tool_output(&self, _conversation_id: &str, _reference: &str) {}
 

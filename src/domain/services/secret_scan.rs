@@ -56,7 +56,7 @@ static SECRET_PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| 
         // Telegram bot token: numeric bot id, colon, 35-character secret.
         (
             "Telegram bot token",
-            Regex::new(r"\b[0-9]{8,10}:[A-Za-z0-9_-]{35}\b").expect("valid Telegram regex"),
+            Regex::new(r"\b[0-9]{8,10}:[A-Za-z0-9_-]{35}").expect("valid Telegram regex"),
         ),
         // Anthropic and OpenRouter keys carry hyphens the `sk-` rule above stops at.
         (
@@ -82,6 +82,15 @@ static SECRET_PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| 
             "Bearer credential",
             Regex::new(r"(?i)authorization:\s*bearer\s+[A-Za-z0-9._~+/=-]{20,}")
                 .expect("valid bearer regex"),
+        ),
+        // A named application credential assigned a value (`NAME=value`, `NAME: value`),
+        // including the per-server MCP HTTP auth-token family: the value may be opaque.
+        (
+            "Named credential assignment",
+            Regex::new(
+                r#"(?:RUSTAIN_MCP_HTTP_AUTH_TOKEN\w*|[A-Z][A-Z0-9_]*_(?:API_KEY|AUTH_TOKEN|OAUTH_TOKEN|BOT_TOKEN|APP_TOKEN|GITHUB_TOKEN))\s*[=:]\s*["']?[^\s"']{8,}"#,
+            )
+            .expect("valid named credential regex"),
         ),
         // PEM private-key block header (RSA/EC/OPENSSH/generic).
         (
@@ -116,6 +125,11 @@ mod tests {
             "xai-AAAAAAAAAAAAAAAAAAAAAAAA",
             "gho_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             "Authorization: Bearer abcdefghijklmnopqrstuvwx",
+            "123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA- trailing",
+            "123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA-",
+            "RUSTAIN_MCP_HTTP_AUTH_TOKEN_DOCS=opaque-value-123",
+            "RUSTAIN_MCP_HTTP_AUTH_TOKEN: \"opaquevalue\"",
+            "SLACK_BOT_TOKEN=opaquevalue",
         ] {
             assert!(scan_for_secrets(sample).is_some(), "{sample}");
         }

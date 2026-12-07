@@ -22,7 +22,8 @@ use rustain::adapters::noop::{NoOpApprovalPersistence, NoOpSecurity, NoOpUsageLe
 use rustain::adapters::toolset_adapter::ToolSetAdapter;
 use rustain::domain::errors::ToolError;
 use rustain::domain::models::tool_output::{
-    OffloadReadError, OffloadRequest, READ_TOOL_NAME, excerpt, handles_in, read_tool_definition,
+    EXCERPT_MARK, OffloadReadError, OffloadRequest, READ_TOOL_NAME, excerpt, handles_in,
+    read_tool_definition,
 };
 use rustain::domain::models::{
     CompletionOptions, Message, ProvenanceTag, StopReason, StreamChunk, ToolCallRequest,
@@ -580,7 +581,10 @@ async fn both_error_shapes_keep_their_status_on_the_excerpt_and_on_every_read() 
     let pages = results(&reads.seen.lock().unwrap()[1]);
     assert_eq!(pages.len(), 2);
     for page in &pages {
-        assert!(!page.is_error, "a successful lookup is not itself an error");
+        assert!(
+            page.is_error,
+            "the page keeps the failed producer's classification"
+        );
         let header = page.content.split_once('\n').unwrap().0;
         assert!(header.contains("original result: error"), "{header}");
     }
@@ -840,7 +844,7 @@ async fn a_result_carrying_a_credential_is_withheld_whole_wherever_it_sits() {
 // ── Mixed results: the text honors the limit, the image stays attached ──────
 
 #[tokio::test]
-async fn the_text_of_a_result_with_an_image_honors_the_limit_and_keeps_its_image() {
+async fn a_mixed_result_over_the_limit_is_withheld_not_inlined_and_not_text_offloaded() {
     let dir = TempDir::new().unwrap();
     let store = offload_store(&dir, LIMIT);
     seeded(&store, "off-8").await;
@@ -855,17 +859,15 @@ async fn the_text_of_a_result_with_an_image_honors_the_limit_and_keeps_its_image
     .await;
     assert_eq!(exit, ExitCode::SUCCESS, "{err}");
     let result = results(&provider.seen.lock().unwrap()[1]).remove(0);
+    assert!(result.is_error, "{}", result.content);
     assert!(
-        result.content.starts_with("[output truncated"),
+        result.content.contains("images cannot be offloaded"),
         "{}",
         result.content
     );
-    assert_eq!(
-        result.images.len(),
-        1,
-        "the image is neither dropped nor transcoded"
-    );
-    assert_eq!(receipts(&dir), 1);
+    assert!(result.images.is_empty(), "no image reached the provider");
+    assert!(!result.content.contains("tout1-"));
+    assert_eq!(receipts(&dir), 0);
 }
 
 // ── A dry run writes nothing, even when the session already exists ──────────
@@ -924,7 +926,7 @@ async fn rows_that_carry_a_tainted_or_unknown_reference_taint_the_turn() {
         images: vec![],
         tool_results: vec![ToolResultMessage {
             tool_use_id: "t".into(),
-            content: format!("[{reference}]"),
+            content: format!("{EXCERPT_MARK}stored under reference {reference}; read it]"),
             is_error: false,
             images: vec![],
         }],

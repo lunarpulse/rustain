@@ -36,6 +36,13 @@ mod d24b_scratch_sweep;
 #[path = "cli_ask/tool_output_offload.rs"]
 mod tool_output_offload;
 
+#[cfg(all(
+    unix,
+    target_os = "linux",
+    feature = "tool-output-offload",
+    feature = "sandbox",
+    feature = "anthropic"
+))]
 #[path = "cli_ask/tool_output_offload_witness.rs"]
 mod tool_output_offload_witness;
 

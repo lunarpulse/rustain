@@ -19,6 +19,8 @@ pub const OFFLOAD_THRESHOLD_MIN_BYTES: usize = 256;
 pub const OFFLOAD_BODY_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Integrity chunk size: a page read verifies only the chunks it touches.
 pub const OFFLOAD_CHUNK_BYTES: u64 = 1024 * 1024;
+/// Upper bound on one session's stored tool output, bodies together.
+pub const OFFLOAD_SESSION_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 /// Cap on the excerpt prefix (also capped by the threshold, so it is never the whole body).
 pub const EXCERPT_PREFIX_BYTES: usize = 1024;
 /// Largest body slice one read page carries.
@@ -87,21 +89,46 @@ pub fn handles_in(text: &str) -> Vec<OffloadHandle> {
         .collect()
 }
 
-/// Handles carried by the tool results of `messages` (what a rewind discards).
+/// The first words of every excerpt this module publishes.
+pub const EXCERPT_MARK: &str = "[output truncated: ";
+/// The first words of every read-back page this module renders.
+const PAGE_MARK: &str = "[tool output page: reference ";
+
+/// The reference a published row carries: only a row that *begins* with an excerpt or page
+/// header counts, never a handle mentioned somewhere in arbitrary result text.
+pub fn carried_handle(content: &str) -> Option<OffloadHandle> {
+    if content.starts_with(EXCERPT_MARK) || content.starts_with(PAGE_MARK) {
+        handles_in(content).into_iter().next()
+    } else {
+        None
+    }
+}
+
+/// SHA-256, hex, of `text`: how a receipt names a call or a published row without copying it.
+pub fn text_digest(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(text.as_bytes()))
+}
+
+/// Handles carried by the tool results of `messages`.
 pub fn handles_in_messages(messages: &[ChatMessage]) -> Vec<OffloadHandle> {
     messages
         .iter()
         .flat_map(|m| &m.tool_calls)
         .filter_map(|call| call.result.as_ref())
-        .flat_map(|result| handles_in(&result.content))
+        .filter_map(|result| carried_handle(&result.content))
         .collect()
 }
 
 /// Handles only the rows from `keep` on carry: what cutting `messages` to `keep` rows discards.
 pub fn discarded_handles(messages: &[ChatMessage], keep: usize) -> Vec<OffloadHandle> {
     let (kept, cut) = messages.split_at(keep.min(messages.len()));
-    let still = handles_in_messages(kept);
-    let mut gone = handles_in_messages(cut);
+    let mut gone: Vec<OffloadHandle> = handles_in_messages(cut);
+    if gone.is_empty() {
+        return gone;
+    }
+    let still: std::collections::HashSet<OffloadHandle> =
+        handles_in_messages(kept).into_iter().collect();
     gone.retain(|handle| !still.contains(handle));
     gone.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     gone.dedup();
@@ -123,8 +150,13 @@ pub struct OffloadReceipt {
     pub version: u32,
     pub handle: String,
     pub session_id: String,
-    pub tool_use_id: String,
-    pub tool_name: String,
+    /// SHA-256 of the provider call id: the receipt never holds it verbatim.
+    pub call_sha256: String,
+    /// SHA-256 of the excerpt published for this reference: the row that carries exactly it
+    /// is the producing occurrence.
+    pub published_sha256: String,
+    /// The session's cut generation when issued: a provisional grant dies with any later cut.
+    pub cut_generation: u64,
     pub body_kind: BodyKind,
     /// The producing call's own error classification (not the lookup's).
     pub is_error: bool,
@@ -148,6 +180,8 @@ impl OffloadReceipt {
         request: &OffloadRequest<'_>,
         sha256: String,
         chunks: Vec<String>,
+        published_sha256: String,
+        cut_generation: u64,
     ) -> Self {
         Self {
             version: RECEIPT_VERSION,
@@ -156,8 +190,9 @@ impl OffloadReceipt {
             incarnation: incarnation.to_owned(),
             chunk_bytes: OFFLOAD_CHUNK_BYTES,
             chunks,
-            tool_use_id: request.tool_use_id.to_owned(),
-            tool_name: request.tool_name.to_owned(),
+            call_sha256: text_digest(request.tool_use_id),
+            published_sha256,
+            cut_generation,
             body_kind: BodyKind::Text,
             is_error: request.is_error,
             tainted: request.origin_tainted
@@ -213,7 +248,7 @@ pub enum OffloadReadError {
 pub fn excerpt(body: &str, handle: &OffloadHandle, threshold: usize) -> String {
     let prefix = utf8_prefix(body, EXCERPT_PREFIX_BYTES.min(threshold));
     format!(
-        "[output truncated: the first {} of {} bytes follow; the full output is stored under \
+        "{EXCERPT_MARK}the first {} of {} bytes follow; the full output is stored under \
          reference {}; call {READ_TOOL_NAME} with that reference to read it in pages]\n{prefix}",
         prefix.len(),
         body.len(),
@@ -264,7 +299,7 @@ pub fn render_page(handle: &OffloadHandle, page: &OffloadPage) -> String {
         "end of output".to_owned()
     };
     format!(
-        "[tool output page: reference {} bytes {}..{} of {}; {next}; original result: {}; \
+        "{PAGE_MARK}{} bytes {}..{} of {}; {next}; original result: {}; \
          trust: {}; sha256 {}]\n{}",
         handle.as_str(),
         page.range.start,
@@ -368,6 +403,18 @@ mod tests {
         }
         let text = format!("see {} and {}.", h.as_str(), h.as_str());
         assert_eq!(handles_in(&text), vec![h.clone(), h]);
+    }
+
+    #[test]
+    fn only_a_row_that_begins_with_a_published_header_carries_a_handle() {
+        let h = handle();
+        let published = excerpt(&"x".repeat(5000), &h, 4096);
+        assert_eq!(carried_handle(&published), Some(h.clone()));
+        assert_eq!(
+            carried_handle(&format!("see {} in the log", h.as_str())),
+            None
+        );
+        assert_eq!(carried_handle(&format!("ok\n{published}")), None);
     }
 
     #[test]

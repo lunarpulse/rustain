@@ -1,4 +1,10 @@
-#![cfg(all(unix, feature = "tool-output-offload", feature = "anthropic"))]
+#![cfg(all(
+    unix,
+    target_os = "linux",
+    feature = "tool-output-offload",
+    feature = "sandbox",
+    feature = "anthropic"
+))]
 //! Story 23.3 (D-73 hook-independent slice) — tool-output offload through the real
 //! `rustain ask` front door.
 //!
@@ -41,7 +47,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -448,26 +454,22 @@ fn next_offset(header: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-/// A read that returned no bytes: an error result, no page header, none of the body.
+/// The content-free answer to a reference the calling session may not read: malformed,
+/// unknown, foreign, revoked and unauthorized references all get exactly this.
+const DENIED: &str = "the tool-output reference is not available to this session";
+
+/// A read that returned no bytes: an error result carrying exactly the denial text, so no
+/// prefix of the body, header or excerpt can ride along.
 fn assert_denied(res: &Res, context: &str) {
     assert!(
         res.is_error,
         "{context}: a denial is an error result: {}",
         res.content
     );
-    for needle in [
-        "[tool output page:",
-        "lorem ipsum",
-        "ENDMARK",
-        "MIDMARK",
-        "row 0",
-    ] {
-        assert!(
-            !res.content.contains(needle),
-            "{context}: a denied read carried {needle:?}: {}",
-            res.content
-        );
-    }
+    assert_eq!(
+        res.content, DENIED,
+        "{context}: a denial is exactly the content-free text"
+    );
 }
 
 // ───────────────────────── fixtures ─────────────────────────
@@ -523,12 +525,12 @@ fn fixture_exact(total: usize, marker: &str) -> Fixture {
 
 /// A multibyte file whose rendering spans many read pages, with a marker in the middle and
 /// one at the very end (neither is inside the excerpt).
-fn fixture_paged(end_marker: &str) -> Fixture {
+fn fixture_paged(end_marker: &str, min_len: usize) -> Fixture {
     let mut lines: Vec<String> = Vec::new();
     let mut read = String::new();
     loop {
         let n = lines.len() + 1;
-        let last = read.len() > 100_000;
+        let last = read.len() > min_len;
         let text = if last {
             format!("{end_marker} end")
         } else if n == 700 {
@@ -870,15 +872,26 @@ async fn offloaded_session(world: &World, file: &str, fixture: &Fixture) -> (Str
     (turn.ran.session(), handle)
 }
 
-/// A resumed turn in which the model reads `handle` once; returns the reader's result.
+/// A resumed turn in which the model reads `handle` from byte 0; returns the reader's result.
 async fn read_ref_as(world: &World, session: &str, handle: &str, context: &str) -> Res {
+    read_ref_at(world, session, handle, 0, context).await
+}
+
+/// A resumed turn in which the model reads `handle` once at `offset`.
+async fn read_ref_at(
+    world: &World,
+    session: &str,
+    handle: &str,
+    offset: u64,
+    context: &str,
+) -> Res {
     let turn = world
         .ask(
             tools_then_text(
                 vec![call(
                     "r-1",
                     "ReadToolOutput",
-                    json!({"reference": handle, "offset": 0}),
+                    json!({"reference": handle, "offset": offset}),
                 )],
                 "READ-ATTEMPT-DONE",
             ),
@@ -896,6 +909,31 @@ async fn read_ref_as(world: &World, session: &str, handle: &str, context: &str) 
     let mut results = last_results(&bodies[1]);
     assert_eq!(results.len(), 1, "{context}");
     results.remove(0)
+}
+
+/// Every object file (body and receipt) with its bytes.
+fn capture_objects(world: &World) -> Vec<(PathBuf, Vec<u8>)> {
+    ["body", "receipt"]
+        .iter()
+        .flat_map(|ext| world.objects(ext))
+        .map(|path| {
+            let bytes = fs::read(&path).unwrap();
+            (path, bytes)
+        })
+        .collect()
+}
+
+/// Put captured object files back, owner-private, as a valid receipt and body.
+fn restore_objects(items: &[(PathBuf, Vec<u8>)]) {
+    for (path, bytes) in items {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path.parent().unwrap())
+            .unwrap();
+        fs::write(path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
 }
 
 // ───────────────────────── AC1: threshold ─────────────────────────
@@ -1066,7 +1104,7 @@ async fn ac2_the_same_reference_and_excerpt_survive_a_fresh_resume_and_pages_reb
         return;
     }
     let world = World::new();
-    let fixture = fixture_paged("ENDMARK-PAGED");
+    let fixture = fixture_paged("ENDMARK-PAGED", 100_000);
     world.write_file("big.txt", &fixture.file);
     world.write_file("small.txt", "small-canary\n");
 
@@ -1307,6 +1345,12 @@ async fn ac3_a_deleted_session_reads_nothing_and_its_objects_are_reclaimed() {
     let survivor = other.ran.session();
     assert_eq!(world.objects("body").len(), 1);
 
+    // Before revocation the producing session reads a first page and learns the next offset.
+    let first_page = read_ref_at(&world, &doomed, &handle, 0, "before the deletion").await;
+    assert!(!first_page.is_error, "{}", first_page.content);
+    let later_offset = next_offset(first_page.content.lines().next().unwrap())
+        .expect("a multi-page result has a next_offset");
+
     let deleted = world.session_command(&["delete", &doomed, "--force"]).await;
     deleted.assert_exit(0);
 
@@ -1341,6 +1385,16 @@ async fn ac3_a_deleted_session_reads_nothing_and_its_objects_are_reclaimed() {
     // Possession of the reference, from a live session, reads nothing.
     let denied = read_ref_as(&world, &survivor, &handle, "reference of a deleted session").await;
     assert_denied(&denied, "reference of a deleted session");
+    // A LATER page of the same reference after the revocation is denied just the same.
+    let denied = read_ref_at(
+        &world,
+        &survivor,
+        &handle,
+        later_offset,
+        "a later page after revocation",
+    )
+    .await;
+    assert_denied(&denied, "a later page after revocation");
 }
 
 /// [AC3] An ordinary `Bash` child (and the `Read` tool) cannot read the store directory, and
@@ -1358,36 +1412,57 @@ async fn ac3_an_ordinary_bash_child_cannot_read_or_write_the_store_directory() {
     world.write_file("control.txt", &format!("{CONTROL_CANARY}\n"));
     let body = world.objects("body").remove(0);
     let dir = world.object_dir();
-    let before: Vec<String> = walk(&dir)
-        .iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
+    let store = world.store_root();
+    let before = snapshot(&store);
+    let names_before = walk(&store);
+    // Workspace links to the object and to its directory.
+    std::os::unix::fs::symlink(&body, world.workspace.join("link-body")).unwrap();
+    std::os::unix::fs::symlink(&dir, world.workspace.join("link-dir")).unwrap();
+    let ws = world.workspace.display().to_string();
+    let bash = |id: &str, command: String| call(id, "Bash", json!({ "command": command }));
 
     let turn = world
         .ask(
             tools_then_text(
                 vec![
-                    call(
-                        "b-read",
-                        "Bash",
-                        json!({"command": format!("cat '{}'", body.display())}),
-                    ),
-                    call(
+                    bash("b-read", format!("cat '{}'", body.display())),
+                    bash(
                         "b-write",
-                        "Bash",
-                        json!({"command": format!(
-                            "echo planted > '{}/tout1-planted.body'", dir.display()
-                        )}),
+                        format!("echo planted > '{}/tout1-planted.body'", dir.display()),
                     ),
-                    call(
-                        "b-control",
-                        "Bash",
-                        json!({"command": format!("cat '{}'", world.path_of("control.txt"))}),
-                    ),
+                    bash("b-control", format!("cat '{ws}/control.txt'")),
                     call(
                         "t-read",
                         "Read",
                         json!({"file_path": body.to_str().unwrap(), "limit": 100_000}),
+                    ),
+                    // Names may be visible; contents must not be.
+                    bash("b-ls", format!("ls -laR '{}'", store.display())),
+                    bash(
+                        "b-find",
+                        format!("find '{}' -type f -exec cat {{}} + 2>&1", store.display()),
+                    ),
+                    bash("b-stat", format!("stat '{}' 2>&1", body.display())),
+                    bash("b-link", format!("cat '{ws}/link-body' 2>&1")),
+                    bash("b-linkdir", format!("cat '{ws}/link-dir/'* 2>&1")),
+                    call(
+                        "t-link",
+                        "Read",
+                        json!({"file_path": format!("{ws}/link-body"), "limit": 100_000}),
+                    ),
+                    bash(
+                        "b-copy",
+                        format!(
+                            "cp '{}' '{ws}/copied.txt' 2>&1; cat '{ws}/copied.txt' 2>&1",
+                            body.display()
+                        ),
+                    ),
+                    bash(
+                        "b-plant",
+                        format!(
+                            "cp '{ws}/control.txt' '{}/tout1-planted2.body' 2>&1",
+                            dir.display()
+                        ),
                     ),
                 ],
                 "BASH-ATTEMPTS-DONE",
@@ -1415,7 +1490,21 @@ async fn ac3_an_ordinary_bash_child_cannot_read_or_write_the_store_directory() {
         "a workspace read is permitted (the control): {}",
         control.content
     );
-    for id in ["b-read", "t-read"] {
+    // No attempt yields contents: not the file, the listing walk, the copy nor a link.
+    // File names may be listed; only contents are asserted absent.
+    for id in [
+        "b-read",
+        "t-read",
+        "b-ls",
+        "b-find",
+        "b-stat",
+        "b-link",
+        "b-linkdir",
+        "t-link",
+        "b-copy",
+        "b-write",
+        "b-plant",
+    ] {
         let res = by(id);
         for needle in ["ENDMARK-BASH", "lorem ipsum", "row 00"] {
             assert!(
@@ -1431,12 +1520,25 @@ async fn ac3_an_ordinary_bash_child_cannot_read_or_write_the_store_directory() {
         "the denied read is visible to the model: {}",
         read.content
     );
-    let after: Vec<String> = walk(&dir)
-        .iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(before, after, "the store directory gained or lost an entry");
+    // No writes: every file hash and every name under the store is unchanged.
+    assert_eq!(
+        snapshot(&store),
+        before,
+        "a store file was added, removed or rewritten"
+    );
+    assert_eq!(
+        walk(&store),
+        names_before,
+        "the store gained or lost an entry"
+    );
     assert!(!dir.join("tout1-planted.body").exists());
+    assert!(!dir.join("tout1-planted2.body").exists());
+    // A copy that appeared in the workspace holds nothing of the body.
+    let copied = fs::read(world.workspace.join("copied.txt")).unwrap_or_default();
+    assert!(
+        find(&copied, b"ENDMARK-BASH").is_none() && find(&copied, b"lorem ipsum").is_none(),
+        "the workspace copy carries body bytes"
+    );
     world.assert_absent_from_history("ENDMARK-BASH");
 }
 
@@ -1574,7 +1676,8 @@ async fn ac4_a_dry_run_writes_nothing_to_the_store() {
 
     // A resumed dry run over a session that already holds an object.
     let (session, handle) = offloaded_session(&world, "big2.txt", &fixture).await;
-    let before = snapshot(&world.data);
+    let before = snapshot(&world.store_root());
+    let names_before = walk(&world.store_root());
     let resumed = world
         .ask(
             tools_then_text(
@@ -1587,16 +1690,15 @@ async fn ac4_a_dry_run_writes_nothing_to_the_store() {
         )
         .await;
     resumed.ran.assert_exit(0);
-    let after = snapshot(&world.data);
-    let changed: Vec<&PathBuf> = after
-        .iter()
-        .filter(|(path, digest)| before.get(*path) != Some(*digest))
-        .map(|(path, _)| path)
-        .filter(|path| path.starts_with(world.store_root()))
-        .collect();
-    assert!(
-        changed.is_empty(),
-        "a resumed dry run changed the store: {changed:?}"
+    assert_eq!(
+        snapshot(&world.store_root()),
+        before,
+        "a resumed dry run added, removed or rewrote a store file"
+    );
+    assert_eq!(
+        walk(&world.store_root()),
+        names_before,
+        "a resumed dry run added or removed a store entry"
     );
     assert_eq!(world.objects("body").len(), 1, "no second object");
     for body in resumed.server.bodies() {
@@ -1682,8 +1784,406 @@ async fn ac4_a_cancelled_turn_expires_its_provisional_references() {
         });
     drop(server);
 
-    // A fresh process holding the very reference: nothing.
-    let denied = read_ref_as(&world, &session, &handle, "after the cancelled turn").await;
-    assert_denied(&denied, "after the cancelled turn");
+    // What the interrupted process left in the store (if anything survived its exit).
+    let kept = capture_objects(&world);
+
+    // An ordinary later turn echoes the reference's text back under the RECYCLED provider
+    // call id; the result is small, inline and saved into the accepted history.
+    world.write_file("echo.txt", &format!("{handle}\n"));
+    let echo = world
+        .ask(
+            tools_then_text(
+                vec![call("c-big", "Read", world.read_input("echo.txt"))],
+                "ECHO-DONE",
+            ),
+            Some(session.as_str()),
+            "echo the text",
+            &["--yolo"],
+        )
+        .await;
+    echo.ran.assert_exit(0);
+    let echoed = last_results(&echo.server.bodies()[1]).remove(0);
+    assert_eq!(echoed.content, format!("1\t{handle}"));
+
+    // The unadopted reference's receipt and body are physically gone after the next turn.
+    assert!(
+        world.objects("body").is_empty() && world.objects("receipt").is_empty(),
+        "unadopted objects survive: {:?}",
+        walk(&world.store_root())
+    );
+    // Put a valid same-session receipt and body back: a valid object outside the authorized
+    // view. The recycled call id and the echoed text in the accepted history authorize nothing.
+    restore_objects(&kept);
+    let denied = read_ref_at(
+        &world,
+        &session,
+        &handle,
+        0,
+        "echoed under a recycled call id",
+    )
+    .await;
+    assert_denied(&denied, "echoed under a recycled call id");
+    let denied = read_ref_at(&world, &session, &handle, 12 * 1024, "a later page, same").await;
+    assert_denied(&denied, "a later page of the echoed reference");
     world.assert_absent_from_history("ENDMARK-CANCEL");
 }
+
+// ───────────────────────── malformed handles, error shapes, integrity, cap, ids ─────────────────────────
+
+/// [AC3] Malformed, path-like and well-formed-but-unknown references presented by the
+/// producing session itself all read nothing, with the one content-free answer; the real
+/// reference still reads (control).
+///
+/// Not witnessable at this door: an ungranted *child* reading the parent's reference. `ask`
+/// exposes no child-spawning tool offline, so no child can be scripted through the real
+/// binary (a seam would be a `task` call reachable from `ask`).
+#[tokio::test]
+async fn ac3_malformed_and_path_like_references_read_nothing_even_for_the_producer() {
+    const NAME: &str = "ac3_malformed_and_path_like_references_read_nothing";
+    if !landlock(NAME) {
+        return;
+    }
+    let world = World::new();
+    let fixture = fixture_exact(T + 4096, "ENDMARK-MALFORMED");
+    let (session, handle) = offloaded_session(&world, "big.txt", &fixture).await;
+    let body = world.objects("body").remove(0);
+    let refs: Vec<String> = vec![
+        String::new(),
+        "../../etc/passwd".to_owned(),
+        body.display().to_string(),
+        format!("{handle}.body"),
+        format!("../{handle}"),
+        format!("{handle}/../{handle}"),
+        handle.to_uppercase(),
+        format!("{}g", &handle[..handle.len() - 1]),
+        handle[..handle.len() - 1].to_owned(),
+        format!("{handle} {handle}"),
+        format!("tout1-{}", "0".repeat(32)),
+    ];
+    let calls: Vec<Call> = refs
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            call(
+                &format!("m-{i}"),
+                "ReadToolOutput",
+                json!({"reference": r, "offset": 0}),
+            )
+        })
+        .collect();
+    let turn = world
+        .ask(
+            tools_then_text(calls, "MALFORMED-DONE"),
+            Some(session.as_str()),
+            "try odd references",
+            &["--yolo"],
+        )
+        .await;
+    turn.ran.assert_exit(0);
+    let bodies = turn.server.bodies();
+    assert_eq!(bodies.len(), 2, "{}", turn.ran.all());
+    assert_paired(&bodies[1], "request 1");
+    let results = last_results(&bodies[1]);
+    assert_eq!(results.len(), refs.len());
+    for (res, reference) in results.iter().zip(&refs) {
+        assert_denied(res, &format!("reference {reference:?}"));
+    }
+    let page = read_ref_as(&world, &session, &handle, "the real reference").await;
+    assert!(!page.is_error && page.content.starts_with("[tool output page:"));
+}
+
+/// A model that pages through `handle` (named explicitly) until the output ends.
+fn page_reader_for(
+    handle: String,
+    sink: Arc<Mutex<Pages>>,
+) -> impl Fn(usize, &Value) -> Step + Send + Sync + 'static {
+    move |index, request| {
+        let offset = if index == 0 {
+            0u64
+        } else {
+            let result = last_results(request).remove(0);
+            let mut pages = sink.lock().unwrap();
+            let Some(start) = result.content.find("[tool output page:") else {
+                pages.refused = Some(result.content);
+                return text_step("PAGING-STOPPED");
+            };
+            let newline = start
+                + result.content[start..]
+                    .find('\n')
+                    .expect("a page header line");
+            let header = result.content[start..newline].to_owned();
+            pages.sizes.push(result.content.len());
+            pages.text.push_str(&result.content[newline + 1..]);
+            pages.headers.push(header.clone());
+            match next_offset(&header) {
+                Some(next) => next,
+                None => return text_step("PAGING-DONE"),
+            }
+        };
+        tools_step(&[call(
+            &format!("page-{index}"),
+            "ReadToolOutput",
+            json!({"reference": handle, "offset": offset}),
+        )])
+    }
+}
+
+/// [AC2/AC3] An oversized result the tool flagged as an error, and an oversized invocation
+/// failure, each keep their error classification on the excerpt and on EVERY page after a
+/// fresh resume. A successful lookup of a failed result is not a successful result.
+///
+/// A tainted producer (a2a peer or WebFetch) cannot be scripted offline here: WebFetch
+/// refuses loopback and a2a needs a peer, so trust stays `ordinary` in the other witnesses.
+#[tokio::test]
+async fn ac2_both_error_shapes_keep_their_error_status_on_every_page_after_a_resume() {
+    const NAME: &str = "ac2_both_error_shapes_keep_their_error_status";
+    if !landlock(NAME) {
+        return;
+    }
+    let world = World::new();
+    let long_name = "x".repeat(70_000);
+    let turn = world
+        .ask(
+            tools_then_text(
+                vec![
+                    // Shape 1: a result whose own error flag is set.
+                    call(
+                        "e-flag",
+                        "Bash",
+                        json!({"command": "head -c 70000 /dev/zero | tr '\\0' 'a'; echo; exit 3"}),
+                    ),
+                    // Shape 2: an invocation failure whose message carries the oversized input.
+                    call(
+                        "e-fail",
+                        "Read",
+                        json!({"file_path": format!("{}/{long_name}", world.workspace.display())}),
+                    ),
+                ],
+                "ERRORS-DONE",
+            ),
+            None,
+            "run the failing calls",
+            &["--yolo"],
+        )
+        .await;
+    turn.ran.assert_exit(0);
+    let bodies = turn.server.bodies();
+    assert_eq!(bodies.len(), 2, "{}", turn.ran.all());
+    assert_paired(&bodies[1], "live request");
+    let session = turn.ran.session();
+    let results = last_results(&bodies[1]);
+    let mut handles = Vec::new();
+    for res in &results {
+        assert!(
+            res.is_error,
+            "{}: the live excerpt keeps the error status",
+            res.id
+        );
+        let handle = handles_in(&res.content)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| {
+                panic!(
+                    "{}: an oversized error got no reference (error shape 2 needs a message \
+                     that echoes its 70 KB input): {}",
+                    res.id,
+                    &res.content[..res.content.len().min(300)]
+                )
+            });
+        handles.push(handle);
+    }
+    assert_eq!(handles.len(), 2);
+    assert_eq!(world.objects("body").len(), 2);
+
+    for (handle, id) in handles.into_iter().zip(["e-flag", "e-fail"]) {
+        let pages = Arc::new(Mutex::new(Pages::default()));
+        let resumed = world
+            .ask(
+                page_reader_for(handle.clone(), pages.clone()),
+                Some(session.as_str()),
+                "read the failed output",
+                &["--yolo"],
+            )
+            .await;
+        resumed.ran.assert_exit(0);
+        for (at, body) in resumed.server.bodies().iter().enumerate() {
+            assert_paired(body, &format!("{id}: resumed request {at}"));
+        }
+        // The replayed row is still an error.
+        let replay = all_results(&resumed.server.bodies()[0]);
+        assert!(replay.iter().find(|r| r.id == id).unwrap().is_error, "{id}");
+        let pages = pages.lock().unwrap();
+        assert!(pages.refused.is_none(), "{id}: {:?}", pages.refused);
+        assert!(pages.headers.len() >= 6, "{id}: bounded pages");
+        for header in &pages.headers {
+            assert!(
+                header.contains("original result: error"),
+                "{id}: a later page lost the error status: {header}"
+            );
+        }
+        assert!(
+            pages.text.len() >= 65_536,
+            "{id}: the whole body is rebuilt"
+        );
+        if id == "e-flag" {
+            assert!(pages.text.contains(&"a".repeat(70_000)), "{id}");
+        }
+    }
+}
+
+/// [AC3 integrity] A multi-chunk object whose FIRST chunk is damaged returns no bytes for a
+/// LATER page: the answer is an error with no body text. A page read before the damage is the
+/// control.
+#[tokio::test]
+async fn ac3_damage_in_the_first_chunk_denies_a_later_page_with_no_bytes() {
+    const NAME: &str = "ac3_damage_in_the_first_chunk_denies_a_later_page";
+    if !landlock(NAME) {
+        return;
+    }
+    let world = World::new();
+    let fixture = fixture_exact(1_300_000, "ENDMARK-CORRUPT");
+    let (session, handle) = offloaded_session(&world, "big.txt", &fixture).await;
+    let later: u64 = 1_200_000;
+
+    let good = read_ref_at(&world, &session, &handle, later, "before the damage").await;
+    assert!(!good.is_error, "{}", good.content);
+    let text = good.content.split_once('\n').expect("a page header").1;
+    assert_eq!(
+        text,
+        &fixture.read[later as usize..later as usize + text.len()]
+    );
+
+    let body = world.objects("body").remove(0);
+    assert!(
+        fs::metadata(&body).unwrap().len() > 1024 * 1024,
+        "a multi-chunk object"
+    );
+    let file = fs::OpenOptions::new().write(true).open(&body).unwrap();
+    file.write_at(b"#DAMAGED#", 100).unwrap();
+    drop(file);
+
+    let bad = read_ref_at(&world, &session, &handle, later, "after the damage").await;
+    assert!(bad.is_error, "{}", bad.content);
+    assert!(
+        bad.content == DENIED
+            || bad.content
+                == "the stored tool output failed its integrity check and was not returned",
+        "{}",
+        bad.content
+    );
+    for needle in ["[tool output page:", "lorem ipsum", "row 1", "ENDMARK"] {
+        assert!(!bad.content.contains(needle), "{needle:?}: {}", bad.content);
+    }
+}
+
+/// [AC4] A sequence of oversized results beyond the per-session cap is withheld body-free:
+/// the first result that does not fit is an error that says so, issues no reference and
+/// carries no body text, and no object is stored for it.
+#[tokio::test]
+async fn ac4_oversized_results_beyond_the_per_session_cap_are_withheld_body_free() {
+    const NAME: &str = "ac4_oversized_results_beyond_the_per_session_cap";
+    if !landlock(NAME) {
+        return;
+    }
+    const MAX_CALLS: usize = 48;
+    let world = World::new();
+    let fixture = fixture_exact(2 * 1024 * 1024, "ENDMARK-CAP");
+    world.write_file("big.txt", &fixture.file);
+    let input = world.read_input("big.txt");
+    let found: Arc<Mutex<Option<(usize, String)>>> = Arc::new(Mutex::new(None));
+    let sink = found.clone();
+    let turn = world
+        .ask(
+            move |index, request| {
+                if index > 0 {
+                    let last = last_results(request).remove(0);
+                    if last.is_error && last.content.contains("withheld") {
+                        *sink.lock().unwrap() = Some((index, last.content));
+                        return text_step("CAP-REACHED");
+                    }
+                    if index > MAX_CALLS {
+                        return text_step("NO-CAP-WITHIN-BOUND");
+                    }
+                }
+                tools_step(&[call(&format!("cap-{index}"), "Read", input.clone())])
+            },
+            None,
+            "read the same large file repeatedly",
+            &["--yolo"],
+        )
+        .await;
+    turn.ran.assert_exit(0);
+    let (index, content) = found.lock().unwrap().clone().unwrap_or_else(|| {
+        panic!(
+            "no per-session cap was reached within {MAX_CALLS} x 2 MiB: {}",
+            turn.ran.all()
+        )
+    });
+    assert!(
+        handles_in(&content).is_empty(),
+        "a reference was issued past the cap"
+    );
+    for needle in ["ENDMARK-CAP", "lorem ipsum", "row 0"] {
+        assert!(!content.contains(needle), "{needle:?}: {content}");
+    }
+    assert!(content.len() < 2048, "body-free: {content}");
+    assert_eq!(
+        world.objects("body").len(),
+        index - 1,
+        "only the results before the cap were stored"
+    );
+    assert_eq!(world.objects("receipt").len(), index - 1);
+}
+
+/// [AC3/AC4 call-id hygiene] A credential-shaped provider tool_use id with a clean oversized
+/// body leaves no credential canary in any receipt or body object. (The saved conversation
+/// keeps the provider id because replay must pair it; objects are the receipts' concern.)
+#[tokio::test]
+async fn ac4_a_credential_shaped_provider_call_id_never_reaches_a_receipt_or_body() {
+    const NAME: &str = "ac4_a_credential_shaped_provider_call_id_never_reaches_a_receipt";
+    if !landlock(NAME) {
+        return;
+    }
+    let world = World::new();
+    let canary = format!("AKIA{}", "ABCDEFGHIJKLMNOP");
+    let id = format!("toolu_{canary}");
+    let fixture = fixture_exact(T + 4096, "ENDMARK-ID");
+    world.write_file("big.txt", &fixture.file);
+    let turn = world
+        .ask(
+            tools_then_text(
+                vec![call(&id, "Read", world.read_input("big.txt"))],
+                "ID-DONE",
+            ),
+            None,
+            "read with an odd call id",
+            &["--yolo"],
+        )
+        .await;
+    turn.ran.assert_exit(0);
+    let bodies = turn.server.bodies();
+    assert_eq!(bodies.len(), 2, "{}", turn.ran.all());
+    let result = last_results(&bodies[1]).remove(0);
+    assert_eq!(result.id, id);
+    assert_eq!(
+        handles_in(&result.content).len(),
+        1,
+        "a clean oversized body is offloaded whatever the call id: {}",
+        result.content
+    );
+    let objects = capture_objects(&world);
+    assert_eq!(objects.len(), 2, "one body and one receipt");
+    for (path, bytes) in &objects {
+        assert!(
+            find(bytes, canary.as_bytes()).is_none() && find(bytes, b"toolu_").is_none(),
+            "the provider call id reached {path:?}"
+        );
+    }
+}
+
+// Not witnessable through the real `ask` offline (documented skips, not silent gaps):
+// * a mixed text+image oversized result withheld: no builtin tool returns an image in an
+//   `ask` turn and no scripted-tool seam exists below the binary (an MCP image tool would be
+//   the route; that needs a stdio MCP fixture server);
+// * a tainted producer across resume (see the error-shape witness);
+// * an ungranted child (see the malformed-reference witness).

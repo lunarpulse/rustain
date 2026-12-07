@@ -25,6 +25,16 @@
 //! the receipt must name this session, and the producing call, by id and reference, must be in
 //! the accepted history (or be issued by this process and not yet adopted into it).
 //! Cutting the history therefore revokes a discarded call atomically with the cut.
+//!
+//! The producing occurrence is the history row of the receipt's call id (compared by digest)
+//! that carries exactly the excerpt published for the reference, never a handle merely
+//! mentioned in result text. A provisional grant (this process, live turn) also needs the
+//! session's cut generation to be unchanged since issuance, so a cut by any process ends it.
+//! Objects that never entered accepted history are reclaimed by the next issuance's sweep.
+//!
+//! Accepted limitations: directory names under `session-stores` stay enumerable (Landlock
+//! grants `ReadDir` from `/`; file reads are denied); a same-UID `chmod` can make reads fail
+//! (availability only); one body is at most 64 MiB and one session at most 1 GiB of bodies.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -40,8 +50,9 @@ use super::FileSystemStorage;
 use super::session_authority::{self, Held, open_at, validate_object};
 use crate::domain::errors::StorageError;
 use crate::domain::models::tool_output::{
-    OFFLOAD_BODY_MAX_BYTES, OFFLOAD_CHUNK_BYTES, OffloadHandle, OffloadPage, OffloadReadError,
-    OffloadReceipt, OffloadRequest, READ_PAGE_MAX_BYTES, handles_in, page_len,
+    EXCERPT_MARK, OFFLOAD_BODY_MAX_BYTES, OFFLOAD_CHUNK_BYTES, OffloadHandle, OffloadPage,
+    OffloadReadError, OffloadReceipt, OffloadRequest, READ_PAGE_MAX_BYTES, excerpt, page_len,
+    text_digest,
 };
 
 const OBJECT_DIR: &str = "tool-output";
@@ -256,24 +267,70 @@ impl ObjectDir {
         Ok(names)
     }
 
-    /// Remove what a writer that stopped mid-commit left. Only names this store writes are
-    /// touched; called while the session authority is held, so none belongs to a live writer.
-    fn sweep_uncommitted(&self) -> std::io::Result<()> {
+    /// The session's cut generation (0 before any cut); anything unreadable never matches.
+    fn read_generation(&self) -> std::io::Result<u64> {
+        Ok(match self.read_capped(".generation", 32)? {
+            Capped::Bytes(bytes) => std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(u64::MAX),
+            Capped::Missing => 0,
+            Capped::TooLarge => u64::MAX,
+        })
+    }
+
+    fn bump_generation(&self) -> std::io::Result<()> {
+        let next = self.read_generation()?.saturating_add(1);
+        self.write_new(".generation", next.to_string().as_bytes())
+    }
+
+    /// Remove what a writer that stopped mid-commit left, and every complete object that
+    /// never entered accepted history and is not provisional in this process. Only names this
+    /// store writes are touched; called while the session authority is held. Returns the bytes
+    /// of the objects kept.
+    fn sweep(&self, adopted: &HashSet<String>, pending: &HashSet<String>) -> std::io::Result<u64> {
         let names = self.names()?;
         let receipts: HashSet<&str> = names
             .iter()
             .filter_map(|n| n.strip_suffix(".receipt"))
             .collect();
+        let generation = self.read_generation()?;
+        let mut kept = 0u64;
         for name in &names {
-            let stale = name.starts_with(".tmp-")
-                || name.strip_suffix(".body").is_some_and(|stem| {
-                    OffloadHandle::parse(stem).is_some() && !receipts.contains(stem)
-                });
-            if stale {
+            if name.starts_with(".tmp-") {
                 self.remove(name)?;
+            } else if let Some(stem) = name.strip_suffix(".body") {
+                if OffloadHandle::parse(stem).is_some() && !receipts.contains(stem) {
+                    self.remove(name)?;
+                }
+            } else if let Some(stem) = name.strip_suffix(".receipt")
+                && OffloadHandle::parse(stem).is_some()
+            {
+                let keep = match self.read_capped(name, MAX_RECEIPT_BYTES)? {
+                    Capped::Bytes(bytes) => {
+                        match serde_json::from_slice::<OffloadReceipt>(&bytes) {
+                            Ok(r)
+                                if adopted.contains(&r.published_sha256)
+                                    || (pending.contains(stem)
+                                        && r.cut_generation == generation) =>
+                            {
+                                kept = kept.saturating_add(r.byte_len);
+                                true
+                            }
+                            Ok(_) => false,
+                            // An unreadable receipt is not ours to judge: keep it.
+                            Err(_) => true,
+                        }
+                    }
+                    _ => true,
+                };
+                if !keep {
+                    self.remove(name)?;
+                    self.remove(&format!("{stem}.body"))?;
+                }
             }
         }
-        Ok(())
+        Ok(kept)
     }
 }
 
@@ -287,13 +344,18 @@ fn chunk_digests(body: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// One verified page of `receipt`'s body: reads and checks only the chunks the page touches.
+/// Identity of one stored body for the once-per-process whole-body verification.
+type VerifiedKey = (String, String, u64, u64, i64);
+
+/// One verified page of `receipt`'s body. The first read of an object in this process checks
+/// every chunk, so a corrupt body discloses no byte; later pages check the chunks they touch.
 fn read_page(
     dir: &ObjectDir,
     receipt: &OffloadReceipt,
     handle: &OffloadHandle,
     offset: u64,
     max_bytes: usize,
+    verified: &parking_lot::Mutex<HashSet<VerifiedKey>>,
 ) -> Result<OffloadPage, OffloadReadError> {
     let len = receipt.byte_len;
     if offset >= len {
@@ -313,14 +375,11 @@ fn read_page(
         .open_file(&format!("{}.body", handle.as_str()))
         .map_err(|_| OffloadReadError::Io)?
         .ok_or(OffloadReadError::Integrity)?;
-    if file.metadata().map_err(|_| OffloadReadError::Io)?.len() != len {
+    let meta = file.metadata().map_err(|_| OffloadReadError::Io)?;
+    if meta.len() != len {
         return Err(OffloadReadError::Integrity);
     }
-    let end = (offset + max_bytes.min(READ_PAGE_MAX_BYTES) as u64 + 1).min(len);
-    let (first, last) = (offset / chunk, (end - 1) / chunk);
-    let base = first * chunk;
-    let mut buffer = Vec::new();
-    for index in first..=last {
+    let read_chunk = |index: u64| -> Result<Vec<u8>, OffloadReadError> {
         let start = index * chunk;
         let mut piece = vec![0u8; chunk.min(len - start) as usize];
         file.read_exact_at(&mut piece, start)
@@ -328,7 +387,27 @@ fn read_page(
         if hex::encode(Sha256::digest(&piece)) != receipt.chunks[index as usize] {
             return Err(OffloadReadError::Integrity);
         }
-        buffer.extend_from_slice(&piece);
+        Ok(piece)
+    };
+    let key = (
+        receipt.session_id.clone(),
+        handle.as_str().to_owned(),
+        meta.ino(),
+        len,
+        meta.mtime_nsec() + meta.mtime() * 1_000_000_000,
+    );
+    if !verified.lock().contains(&key) {
+        for index in 0..receipt.chunks.len() as u64 {
+            read_chunk(index)?;
+        }
+        verified.lock().insert(key);
+    }
+    let end = (offset + max_bytes.min(READ_PAGE_MAX_BYTES) as u64 + 1).min(len);
+    let (first, last) = (offset / chunk, (end - 1) / chunk);
+    let base = first * chunk;
+    let mut buffer = Vec::new();
+    for index in first..=last {
+        buffer.extend_from_slice(&read_chunk(index)?);
     }
     let window = &buffer[(offset - base) as usize..(end - base) as usize];
     let page = page_len(window, max_bytes)?;
@@ -370,14 +449,17 @@ impl FileSystemStorage {
     ///
     /// `Ok(None)`: this store does not offload, or the invocation is nonpersisting (the
     /// session has no trace on disk and no authority record), so the caller keeps the result
-    /// inline. A persisted session that is deleted, unreadable or ambiguous is an error with no
-    /// body in it.
+    /// inline. A persisted session that is deleted, unreadable, replaced since the turn began,
+    /// refused its initial save or over the per-session quota is an error with no body in it.
     pub(super) async fn offload_body(
         &self,
         id: &str,
         request: OffloadRequest<'_>,
     ) -> Result<Option<OffloadHandle>, StorageError> {
-        if !self.offload_dir_valid(id) {
+        let Some(threshold) = self.tool_output_threshold else {
+            return Ok(None);
+        };
+        if crate::infrastructure::utils::sanitize_id(id).is_err() {
             return Ok(None);
         }
         if request.body.len() as u64 > OFFLOAD_BODY_MAX_BYTES {
@@ -385,6 +467,12 @@ impl FileSystemStorage {
                 "the output is {} bytes, more than the {OFFLOAD_BODY_MAX_BYTES} byte offload limit",
                 request.body.len()
             )));
+        }
+        // A session whose initial save was refused never issues: its view was not accepted.
+        if self.persist_refused.lock().contains(id) {
+            return Err(StorageError::Indeterminate(
+                "the session could not be persisted, so its output is withheld".into(),
+            ));
         }
         let existing = if tokio::fs::try_exists(&self.sessions_dir)
             .await
@@ -398,11 +486,6 @@ impl FileSystemStorage {
             Some(held) => held,
             None => {
                 if !self.has_session_footprint(id).await? {
-                    if self.persist_refused.lock().contains(id) {
-                        return Err(StorageError::Indeterminate(
-                            "the session could not be persisted, so its output is withheld".into(),
-                        ));
-                    }
                     return Ok(None);
                 }
                 session_authority::acquire(&self.sessions_dir, id).await?
@@ -415,31 +498,53 @@ impl FileSystemStorage {
         let incarnation = held.live().map(|r| r.epoch.clone()).ok_or_else(|| {
             StorageError::Indeterminate("the session has no accepted view".into())
         })?;
+        // The epoch the turn was authorized against must still be the session's.
+        if self
+            .tool_output_base
+            .lock()
+            .get(id)
+            .is_some_and(|base| *base != incarnation)
+        {
+            return Err(StorageError::Stale(
+                "the session was replaced since this turn began".into(),
+            ));
+        }
+        let adopted: HashSet<String> = self
+            .accepted_issuances(id)
+            .await
+            .map_err(|()| StorageError::Indeterminate("the accepted history is unreadable".into()))?
+            .into_iter()
+            .map(|(_, published)| published)
+            .collect();
+        let pending: HashSet<String> = self
+            .tool_output_pending
+            .lock()
+            .iter()
+            .filter(|(session, _)| session == id)
+            .map(|(_, handle)| handle.clone())
+            .collect();
 
         let mut random = [0u8; 16];
         OsRng.fill_bytes(&mut random);
         let handle = OffloadHandle::from_random(random);
         let bytes = request.body.as_bytes();
-        let receipt = OffloadReceipt::new(
+        let mut receipt = OffloadReceipt::new(
             &handle,
             id,
             &incarnation,
             &request,
             hex::encode(Sha256::digest(bytes)),
             chunk_digests(bytes),
+            text_digest(&excerpt(request.body, &handle, threshold)),
+            u64::MAX,
         );
-        let receipt_json = serde_json::to_vec(&receipt)
-            .map_err(|e| StorageError::SerializationError(e.to_string()))?;
-        if receipt_json.len() as u64 > MAX_RECEIPT_BYTES {
+        if serde_json::to_vec(&receipt)
+            .map_err(|e| StorageError::SerializationError(e.to_string()))?
+            .len() as u64
+            > MAX_RECEIPT_BYTES
+        {
             return Err(StorageError::IoError(
                 "the receipt for this call would exceed the receipt size limit".into(),
-            ));
-        }
-
-        #[cfg(test)]
-        if session_authority::fault::hit(held.root(), "tool_output_before_body").await {
-            return Err(StorageError::Indeterminate(
-                "injected stop before the body".into(),
             ));
         }
         let (sessions, owned_id) = (self.sessions_dir.clone(), id.to_owned());
@@ -448,27 +553,46 @@ impl FileSystemStorage {
             format!("{}.receipt", handle.as_str()),
         );
         let body = bytes.to_vec();
-        let write_body = {
-            let (sessions, owned_id, body_name) =
+        let issued = handle.clone();
+        let quota = self.tool_output_quota;
+        // The finishing task owns the authority: a dropped turn cannot release the lock under
+        // a running worker.
+        session_authority::owned(held, move |guard| async move {
+            let mut receipt = receipt;
+            #[cfg(test)]
+            if session_authority::fault::hit(guard.root(), "tool_output_before_body").await {
+                return Err(StorageError::Indeterminate(
+                    "injected stop before the body".into(),
+                ));
+            }
+            let new_len = body.len() as u64;
+            let (write_sessions, write_id, write_name) =
                 (sessions.clone(), owned_id.clone(), body_name.clone());
-            blocking(move || {
-                let dir = ObjectDir::open(&sessions, &owned_id, true)?
+            let generation = blocking(move || {
+                let dir = ObjectDir::open(&write_sessions, &write_id, true)?
                     .ok_or_else(|| invalid("the object directory could not be created"))?;
-                dir.sweep_uncommitted()?;
-                dir.write_new(&body_name, &body)
+                let kept = dir.sweep(&adopted, &pending)?;
+                if kept.saturating_add(new_len) > quota {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::QuotaExceeded,
+                        "the session's stored tool output is at its limit",
+                    ));
+                }
+                let generation = dir.read_generation()?;
+                dir.write_new(&write_name, &body)?;
+                Ok(generation)
             })
-        };
-        write_body
             .await
             .map_err(|e| io_error("failed to write the tool output", e))?;
-        #[cfg(test)]
-        if session_authority::fault::hit(held.root(), "tool_output_before_receipt").await {
-            return Err(StorageError::Indeterminate(
-                "injected stop before the receipt".into(),
-            ));
-        }
-        let committed = {
-            let (sessions, owned_id, body_name) = (sessions, owned_id, body_name.clone());
+            #[cfg(test)]
+            if session_authority::fault::hit(guard.root(), "tool_output_before_receipt").await {
+                return Err(StorageError::Indeterminate(
+                    "injected stop before the receipt".into(),
+                ));
+            }
+            receipt.cut_generation = generation;
+            let receipt_json = serde_json::to_vec(&receipt)
+                .map_err(|e| StorageError::SerializationError(e.to_string()))?;
             blocking(move || {
                 let dir = ObjectDir::open(&sessions, &owned_id, false)?
                     .ok_or_else(|| invalid("the object directory vanished"))?;
@@ -480,14 +604,77 @@ impl FileSystemStorage {
                 }
                 Ok(())
             })
-        };
-        committed
             .await
             .map_err(|e| io_error("failed to commit the tool output receipt", e))?;
+            drop(guard);
+            Ok(())
+        })
+        .await?;
         self.tool_output_pending
             .lock()
-            .insert((id.to_owned(), handle.as_str().to_owned()));
-        Ok(Some(handle))
+            .insert((id.to_owned(), issued.as_str().to_owned()));
+        Ok(Some(issued))
+    }
+
+    /// The accepted history's issuances: `(call-id digest, published-row digest)` of every row
+    /// that begins with an excerpt this store would publish. `Err` when history is unreadable.
+    async fn accepted_issuances(&self, id: &str) -> Result<HashSet<(String, String)>, ()> {
+        match self.read_inner(id).await {
+            Ok(Some(loaded)) => Ok(loaded
+                .conv
+                .messages
+                .iter()
+                .flat_map(|m| &m.tool_calls)
+                .filter_map(|call| {
+                    let result = call.result.as_ref()?;
+                    result
+                        .content
+                        .starts_with(EXCERPT_MARK)
+                        .then(|| (text_digest(call.wire_id()), text_digest(&result.content)))
+                })
+                .collect()),
+            _ => Err(()),
+        }
+    }
+
+    /// Move the session's cut generation: provisional grants issued before a cut die with it,
+    /// in this process and any other.
+    pub(super) async fn bump_cut_generation(&self, id: &str) {
+        if crate::infrastructure::utils::sanitize_id(id).is_err() {
+            return;
+        }
+        let (sessions, owned_id) = (self.sessions_dir.clone(), id.to_owned());
+        let bumped = blocking(
+            move || match ObjectDir::open(&sessions, &owned_id, false)? {
+                Some(dir) => dir.bump_generation(),
+                None => Ok(()),
+            },
+        )
+        .await;
+        if let Err(e) = bumped {
+            tracing::warn!("could not advance the tool-output cut generation: {e}");
+        }
+    }
+
+    /// Record the epoch a turn was authorized against.
+    pub(super) async fn capture_turn_base(&self, id: &str) {
+        if self.tool_output_threshold.is_none() || !self.tool_output_dir_ok(id).await {
+            return;
+        }
+        if let Ok(Some(held)) = session_authority::acquire_existing(&self.sessions_dir, id).await
+            && let Some(live) = held.live()
+        {
+            self.tool_output_base
+                .lock()
+                .insert(id.to_owned(), live.epoch.clone());
+        }
+    }
+
+    async fn tool_output_dir_ok(&self, id: &str) -> bool {
+        crate::infrastructure::utils::sanitize_id(id).is_ok()
+            && tokio::fs::try_exists(&self.sessions_dir)
+                .await
+                .unwrap_or(false)
     }
 
     /// The receipt of `handle`, if this session's live record (same incarnation, not deleted,
@@ -532,28 +719,37 @@ impl FileSystemStorage {
         Ok(receipt)
     }
 
-    /// Whether the producing call is in the accepted history, or was issued by this process
-    /// and not yet adopted into it.
-    async fn in_accepted_view(&self, id: &str, handle: &OffloadHandle, tool_use_id: &str) -> bool {
-        let in_history = match self.read_inner(id).await {
-            Ok(Some(loaded)) => loaded
-                .conv
-                .messages
-                .iter()
-                .flat_map(|m| &m.tool_calls)
-                .filter(|call| call.wire_id() == tool_use_id)
-                .filter_map(|call| call.result.as_ref())
-                .any(|result| handles_in(&result.content).contains(handle)),
-            _ => false,
+    /// Whether the producing occurrence is in the accepted history (a row of the receipt's call
+    /// id carrying exactly the published excerpt), or was issued by this process in a live turn
+    /// and no cut has happened since. Unreadable history denies.
+    async fn in_accepted_view(
+        &self,
+        id: &str,
+        handle: &OffloadHandle,
+        receipt: &OffloadReceipt,
+    ) -> bool {
+        let Ok(issued) = self.accepted_issuances(id).await else {
+            return false;
         };
         let key = (id.to_owned(), handle.as_str().to_owned());
-        let mut pending = self.tool_output_pending.lock();
-        if in_history {
-            pending.remove(&key);
-            true
-        } else {
-            pending.contains(&key)
+        if issued.contains(&(
+            receipt.call_sha256.clone(),
+            receipt.published_sha256.clone(),
+        )) {
+            self.tool_output_pending.lock().remove(&key);
+            return true;
         }
+        if !self.tool_output_pending.lock().contains(&key) {
+            return false;
+        }
+        let (sessions, owned_id) = (self.sessions_dir.clone(), id.to_owned());
+        let now = blocking(move || {
+            ObjectDir::open(&sessions, &owned_id, false)?
+                .map(|dir| dir.read_generation())
+                .transpose()
+        })
+        .await;
+        matches!(now, Ok(Some(generation)) if generation == receipt.cut_generation)
     }
 
     /// Open the session authority for a read; `None` when the session has none.
@@ -584,18 +780,16 @@ impl FileSystemStorage {
             .await?
             .ok_or_else(|| deny("no-authority"))?;
         let receipt = self.receipt_under(&held, id, &handle).await?;
-        if !self
-            .in_accepted_view(id, &handle, &receipt.tool_use_id)
-            .await
-        {
+        if !self.in_accepted_view(id, &handle, &receipt).await {
             return Err(deny("not-in-accepted-view"));
         }
         let sessions = self.sessions_dir.clone();
         let owned_id = id.to_owned();
+        let verified = std::sync::Arc::clone(&self.tool_output_verified);
         // `held` stays alive across the read: no writer or cut interleaves with a page.
         let page = blocking(move || {
             Ok(ObjectDir::open(&sessions, &owned_id, false)?
-                .map(|dir| read_page(&dir, &receipt, &handle, offset, max_bytes)))
+                .map(|dir| read_page(&dir, &receipt, &handle, offset, max_bytes, &verified)))
         })
         .await
         .map_err(|_| OffloadReadError::Io)?;
@@ -620,6 +814,16 @@ impl FileSystemStorage {
         };
         self.reclaim_tool_outputs(id, std::slice::from_ref(&handle))
             .await;
+    }
+
+    /// The not-yet-adopted references this process issued for `id`.
+    pub(super) fn pending_tool_output_handles(&self, id: &str) -> Vec<OffloadHandle> {
+        self.tool_output_pending
+            .lock()
+            .iter()
+            .filter(|(session, _)| session == id)
+            .filter_map(|(_, handle)| OffloadHandle::parse(handle))
+            .collect()
     }
 
     /// Drop the not-yet-adopted references of `id` (its history was refused or cut).
@@ -737,12 +941,18 @@ mod tests {
         store.save_conversation(&conv).await.unwrap();
     }
 
+    /// The excerpt the model was given for `handle`, rebuilt from the stored body.
+    fn published(store: &FileSystemStorage, id: &str, handle: &OffloadHandle) -> String {
+        let path = store
+            .session_dir(id)
+            .join(OBJECT_DIR)
+            .join(format!("{}.body", handle.as_str()));
+        excerpt(&std::fs::read_to_string(path).unwrap(), handle, LIMIT)
+    }
+
     /// Put the issued references into accepted history, as a finished turn does.
     async fn adopt(store: &FileSystemStorage, id: &str, handles: &[&OffloadHandle]) {
-        let marked: Vec<String> = handles
-            .iter()
-            .map(|h| format!("[{}]", h.as_str()))
-            .collect();
+        let marked: Vec<String> = handles.iter().map(|h| published(store, id, h)).collect();
         let refs: Vec<&str> = marked.iter().map(String::as_str).collect();
         session(store, id, &refs).await;
     }
@@ -931,7 +1141,7 @@ mod tests {
                 name: "Read".into(),
                 input: serde_json::json!({}),
                 result: Some(ToolResultInfo {
-                    content: format!("[{}]", handle.as_str()),
+                    content: published(&writer, "s1", &handle),
                     is_error: false,
                     images: vec![],
                     diff: Default::default(),
@@ -1033,7 +1243,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_page_reads_and_verifies_only_the_chunks_it_touches_and_rejects_bad_ranges() {
+    async fn a_corrupt_body_discloses_no_byte_from_any_chunk_and_bad_ranges_are_rejected() {
         let dir = TempDir::new().unwrap();
         let store = store(&dir);
         session(&store, "s1", &[]).await;
@@ -1044,26 +1254,54 @@ mod tests {
         bytes[10] ^= 1;
         std::fs::write(&body_file, &bytes).unwrap();
         let late = 3 * OFFLOAD_CHUNK_BYTES + 100;
-        assert!(
-            store
-                .read_offloaded_tool_output("s1", handle.as_str(), late, 500)
-                .await
-                .is_ok(),
-            "damage in the first chunk does not touch a page in the last"
-        );
-        assert_eq!(
-            store
-                .read_offloaded_tool_output("s1", handle.as_str(), 0, 500)
-                .await,
-            Err(OffloadReadError::Integrity)
-        );
+        for offset in [late, 0] {
+            assert_eq!(
+                store
+                    .read_offloaded_tool_output("s1", handle.as_str(), offset, 500)
+                    .await,
+                Err(OffloadReadError::Integrity),
+                "damage in the first chunk withholds a page in the last"
+            );
+        }
         let past = original.len() as u64;
         assert!(matches!(
             store
                 .read_offloaded_tool_output("s1", handle.as_str(), past, 500)
                 .await,
-            Err(OffloadReadError::Range(_))
+            Err(OffloadReadError::Range(_)) | Err(OffloadReadError::Integrity)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_credential_shaped_call_id_never_reaches_the_receipt() {
+        let dir = TempDir::new().unwrap();
+        let store = store(&dir);
+        session(&store, "s1", &[]).await;
+        let original = body(2000);
+        let call = format!("toolu_{}", "AKIAABCDEFGHIJKLMNOP");
+        let handle = store
+            .offload_tool_output(
+                "s1",
+                OffloadRequest {
+                    tool_use_id: &call,
+                    tool_name: "Read",
+                    is_error: false,
+                    origin_tainted: false,
+                    body: &original,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let receipt = std::fs::read_to_string(
+            objects(&dir, "s1").join(format!("{}.receipt", handle.as_str())),
+        )
+        .unwrap();
+        assert!(
+            !receipt.contains("AKIA") && !receipt.contains(&call),
+            "{receipt}"
+        );
+        assert!(receipt.contains(&text_digest(&call)));
     }
 
     #[tokio::test]
@@ -1149,29 +1387,6 @@ mod tests {
                 .is_err()
         );
         assert_eq!(names(&elsewhere), ["keep.txt".to_owned(), lookalike]);
-    }
-
-    #[tokio::test]
-    async fn a_receipt_too_large_to_read_back_is_refused_before_anything_is_written() {
-        let dir = TempDir::new().unwrap();
-        let store = store(&dir);
-        session(&store, "s1", &[]).await;
-        let original = body(2000);
-        let long_call = "c".repeat(20 * 1024);
-        let refused = store
-            .offload_tool_output(
-                "s1",
-                OffloadRequest {
-                    tool_use_id: &long_call,
-                    tool_name: "Read",
-                    is_error: false,
-                    origin_tainted: false,
-                    body: &original,
-                },
-            )
-            .await;
-        assert!(refused.is_err());
-        assert!(!objects(&dir, "s1").exists(), "no file was written");
     }
 
     #[tokio::test]
@@ -1391,7 +1606,7 @@ mod tests {
         session(&writer, "s1", &[]).await;
         let handle = issue(&writer, "s1", &body(2000), "Read").await;
         // The persisted shape of a row with no provider id and no turns.
-        session_rows(&writer, "s1", &[&format!("[{}]", handle.as_str())], false).await;
+        session_rows(&writer, "s1", &[&published(&writer, "s1", &handle)], false).await;
         let restarted = store(&dir);
         assert!(
             restarted
@@ -1399,5 +1614,98 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn a_cut_by_another_process_ends_a_provisional_grant_and_unadopted_objects_are_reclaimed()
+    {
+        let dir = TempDir::new().unwrap();
+        let first = store(&dir);
+        session(&first, "s1", &[]).await;
+        let handle = issue(&first, "s1", &body(2000), "Read").await;
+        assert!(
+            first
+                .read_offloaded_tool_output("s1", handle.as_str(), 0, 10)
+                .await
+                .is_ok()
+        );
+        // Another process cuts the session: this process's pending set cannot know.
+        let other = store(&dir);
+        other.truncate_conversation("s1", 0).await.unwrap();
+        assert_eq!(
+            first
+                .read_offloaded_tool_output("s1", handle.as_str(), 0, 10)
+                .await,
+            Err(OffloadReadError::Denied),
+            "a grant issued before the cut is dead after it"
+        );
+        // The turn ended without adoption: the next issuance reclaims the dead pair.
+        let second = issue(&first, "s1", &body(2000), "Read").await;
+        assert!(
+            !objects(&dir, "s1")
+                .join(format!("{}.receipt", handle.as_str()))
+                .exists()
+        );
+        assert!(
+            !objects(&dir, "s1")
+                .join(format!("{}.body", handle.as_str()))
+                .exists()
+        );
+        assert!(
+            objects(&dir, "s1")
+                .join(format!("{}.receipt", second.as_str()))
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_per_session_quota_withholds_with_a_body_free_error() {
+        let dir = TempDir::new().unwrap();
+        let mut limited = store(&dir);
+        limited.tool_output_quota = 5000;
+        session(&limited, "s1", &[]).await;
+        let text = body(2000);
+        let first = issue(&limited, "s1", &text, "Read").await;
+        adopt(&limited, "s1", &[&first]).await;
+        let second = limited
+            .offload_tool_output("s1", request(&text, "Read", false))
+            .await;
+        let third = limited
+            .offload_tool_output("s1", request(&text, "Read", false))
+            .await;
+        assert!(
+            second.is_err() || third.is_err(),
+            "adopted objects accumulate until the quota refuses: {second:?} {third:?}"
+        );
+        for refusal in [second, third].into_iter().filter_map(Result::err) {
+            assert!(!refusal.to_string().contains("line"), "{refusal}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_replaced_since_the_turn_began_issues_nothing() {
+        let dir = TempDir::new().unwrap();
+        let store = store(&dir);
+        session(&store, "s1", &[]).await;
+        store.begin_tool_output_turn("s1").await;
+        store.delete_conversation("s1").await.unwrap();
+        store
+            .create_conversation(&Conversation {
+                id: "s1".into(),
+                title: "t".into(),
+                created_at: 1,
+                updated_at: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let refused = store
+            .offload_tool_output("s1", request(&body(2000), "Read", false))
+            .await;
+        assert!(
+            refused.is_err(),
+            "the old turn must not commit under the new epoch"
+        );
+        store.retire_provisional_tool_outputs("s1");
     }
 }

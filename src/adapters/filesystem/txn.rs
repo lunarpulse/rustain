@@ -820,7 +820,9 @@ impl FileSystemStorage {
             )
             .await?;
         self.reclaim_tool_outputs(id, &discarded).await;
-        // The accepted base changed: nothing provisional carries over it.
+        // The accepted base changed: nothing provisional carries over it, here or in any
+        // other process.
+        self.bump_cut_generation(id).await;
         self.forget_pending_tool_outputs(id);
         Self::settle(held, stamp.as_ref(), &committed);
         let installed = Self::installed(conv, held, &committed);

@@ -30,17 +30,14 @@ pub struct HostPaths {
 
 impl HostPaths {
     /// The paths no tool command may read under `data_dir`: the credential store and its
-    /// temporary, and (with `tool-output-offload`) the session-store namespace that holds
-    /// offloaded tool output.
+    /// temporary, and the session-store namespace. Sessions are private data, and any
+    /// offloaded tool output a feature-enabled build left there stays protected in every build.
     pub fn credential_paths(data_dir: &Path) -> Vec<PathBuf> {
-        #[cfg(feature = "tool-output-offload")]
-        let extra = [data_dir.join("session-stores")];
-        #[cfg(not(feature = "tool-output-offload"))]
-        let extra: [PathBuf; 0] = [];
-        [data_dir.join("auth.json"), data_dir.join("auth.json.tmp")]
-            .into_iter()
-            .chain(extra)
-            .collect()
+        vec![
+            data_dir.join("auth.json"),
+            data_dir.join("auth.json.tmp"),
+            data_dir.join("session-stores"),
+        ]
     }
 
     /// The running host's paths.
@@ -783,7 +780,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "tool-output-offload")]
     #[test]
     fn the_default_deny_set_names_the_session_store_namespace() {
         let paths = HostPaths::credential_paths(Path::new("/data"));
@@ -793,13 +789,14 @@ mod tests {
         );
     }
 
-    /// Needs a supported protected-store filesystem: skips loudly without one unless
-    /// `RUSTAIN_REQUIRE_STORE_FS=1`, then fails.
-    #[cfg(feature = "tool-output-offload")]
-    #[test]
-    fn offload_stays_off_without_an_enforcing_storage_binding() {
-        // Candidate roots on a possibly supported filesystem: an explicit override, then a
-        // directory under the home directory. The default temp dir may be overlayfs.
+    /// A workspace and a validated store address on a supported filesystem, or `None` (loudly
+    /// skipped) when this host has none, unless `RUSTAIN_REQUIRE_STORE_FS=1`.
+    fn supported_store_fixture(
+        name: &str,
+    ) -> Option<(
+        tempfile::TempDir,
+        crate::infrastructure::session_store::SessionStoreAddress,
+    )> {
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Some(dir) = env_var_trimmed("RUSTAIN_TEST_STORE_DIR") {
             candidates.push(PathBuf::from(dir));
@@ -808,7 +805,6 @@ mod tests {
             candidates.push(home);
         }
         candidates.push(std::env::temp_dir());
-        let mut found = None;
         for base in candidates {
             let Ok(dir) = tempfile::Builder::new()
                 .prefix("rustain-offload-store")
@@ -826,20 +822,26 @@ mod tests {
                     dir.path().join("data"),
                 )
             {
-                found = Some((dir, address));
-                break;
+                return Some((dir, address));
             }
         }
-        let Some((_dir, address)) = found else {
-            assert!(
-                env_var_trimmed("RUSTAIN_REQUIRE_STORE_FS").as_deref() != Some("1"),
-                "no supported protected-store filesystem found for this test"
-            );
-            eprintln!(
-                "SKIPPED offload_stays_off_without_an_enforcing_storage_binding: no supported \
-                 protected-store filesystem (set RUSTAIN_TEST_STORE_DIR; RUSTAIN_REQUIRE_STORE_FS=1 \
-                 makes this a failure)"
-            );
+        assert!(
+            env_var_trimmed("RUSTAIN_REQUIRE_STORE_FS").as_deref() != Some("1"),
+            "{name}: no supported protected-store filesystem found"
+        );
+        eprintln!(
+            "SKIPPED {name}: no supported protected-store filesystem (set RUSTAIN_TEST_STORE_DIR; \
+             RUSTAIN_REQUIRE_STORE_FS=1 makes this a failure)"
+        );
+        None
+    }
+
+    /// The production binding, in this build, with the sandbox off: offload is never enabled,
+    /// whatever the feature (the default build never enables it at all).
+    #[test]
+    fn offload_stays_off_without_an_enforcing_storage_binding() {
+        let name = "offload_stays_off_without_an_enforcing_storage_binding";
+        let Some((_dir, address)) = supported_store_fixture(name) else {
             return;
         };
         let storage =
@@ -853,18 +855,6 @@ mod tests {
             crate::domain::ports::StoragePort::tool_output_threshold(&bound),
             None,
             "a host without an enforcing binding neither writes nor reads offloaded output"
-        );
-    }
-
-    /// With the feature off, the production binding never enables offload, whatever the host.
-    #[cfg(not(feature = "tool-output-offload"))]
-    #[test]
-    fn production_binding_never_enables_offload_by_default() {
-        let storage =
-            crate::adapters::filesystem::FileSystemStorage::new(PathBuf::from("/nonexistent"));
-        assert_eq!(
-            crate::domain::ports::StoragePort::tool_output_threshold(&storage),
-            None
         );
     }
 

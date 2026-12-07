@@ -19,8 +19,8 @@ use tokio_util::sync::CancellationToken;
 ///
 /// A result at or below the store's limit, a cancellation or timeout, an exempt tool's result
 /// ([`offload_exempt`]), and any result of an explicitly nonpersisting session, stay exactly as
-/// produced. The *text* of a result with images is judged like any other text; its images stay
-/// attached to the excerpt unchanged. The complete text is screened for credentials first:
+/// produced. A result with images counts its image payload bytes too, and one over the limit is
+/// withheld (media cannot be offloaded here). The complete text is screened for credentials first:
 /// a blocked result is withheld, so neither the excerpt nor a stored page can disclose it. Both scheduler error shapes (a returned error
 /// flag and a failed invocation) keep their error classification.
 pub async fn publish(
@@ -38,6 +38,15 @@ pub async fn publish(
         return result;
     }
     match result {
+        Ok(out) if payload_len(&out) > threshold && !out.images.is_empty() => {
+            // Typed, lossless read-back of media is outside this slice: a mixed result over
+            // the limit is withheld, never sent inline and never offloaded as text alone.
+            Err(ToolError::Other(format!(
+                "The {}-byte output of this tool was withheld: output too large; images \
+                 cannot be offloaded.",
+                payload_len(&out)
+            )))
+        }
         Ok(out) if out.content.len() > threshold => {
             match keep(
                 storage,
@@ -82,6 +91,11 @@ pub async fn publish(
         }
         other => other,
     }
+}
+
+/// Original payload bytes: the text plus every image's data.
+fn payload_len(out: &ToolResult) -> usize {
+    out.content.len() + out.images.iter().map(|i| i.data.len()).sum::<usize>()
 }
 
 /// What one commit needs besides the body.
@@ -171,7 +185,8 @@ pub async fn read(
         )
         .await;
     let (content, is_error) = match (outcome, OffloadHandle::parse(&request.reference)) {
-        (Ok(page), Some(handle)) => (render_page(&handle, &page), false),
+        // The page keeps the producer's own classification: a failed original stays an error.
+        (Ok(page), Some(handle)) => (render_page(&handle, &page), page.is_error),
         (Ok(_), None) => (OffloadReadError::Denied.to_string(), true),
         (Err(error), _) => (error.to_string(), true),
     };
@@ -195,7 +210,7 @@ pub async fn history_taints_context(
     for handle in messages
         .iter()
         .flat_map(|m| &m.tool_results)
-        .flat_map(|r| crate::domain::models::tool_output::handles_in(&r.content))
+        .filter_map(|r| crate::domain::models::tool_output::carried_handle(&r.content))
     {
         if seen.insert(handle.clone())
             && storage
