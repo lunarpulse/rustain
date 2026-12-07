@@ -739,7 +739,9 @@ impl FileSystemStorage {
             }
             Cut::Message(index) => index + 1,
         };
-        conv.messages.truncate(keep.min(conv.messages.len()));
+        let keep = keep.min(conv.messages.len());
+        let discarded = crate::domain::models::tool_output::discarded_handles(&conv.messages, keep);
+        conv.messages.truncate(keep);
         conv.updated_at = crate::domain::models::session_meta::now_unix();
         if matches!(cut, Cut::Message(_)) {
             let surviving: std::collections::HashSet<String> =
@@ -800,7 +802,10 @@ impl FileSystemStorage {
             persisted.messages.len(),
         );
         let (publish, effects) = layout_effects(id, directory, &meta, extra)?;
-        let committed = self
+        // Fail closed: a discarded call's reference stops authorizing reads before the cut
+        // can become visible; only a refusal that proves nothing changed gives it back.
+        self.revoke_tool_outputs(id, &discarded).await?;
+        let committed = match self
             .commit(
                 held,
                 Plan {
@@ -813,7 +818,17 @@ impl FileSystemStorage {
                     best_effort_effects: false,
                 },
             )
-            .await?;
+            .await
+        {
+            Ok(committed) => committed,
+            Err(error) => {
+                if matches!(error, StorageError::Stale(_)) {
+                    self.restore_tool_outputs(id, &discarded).await;
+                }
+                return Err(error);
+            }
+        };
+        self.reclaim_tool_outputs(id, &discarded).await;
         Self::settle(held, stamp.as_ref(), &committed);
         let installed = Self::installed(conv, held, &committed);
         Ok((installed, committed))

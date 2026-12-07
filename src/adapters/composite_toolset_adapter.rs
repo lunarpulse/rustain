@@ -1000,6 +1000,18 @@ impl ToolSetPort for CompositeToolsetAdapter {
             .execute_with_id(tool_name, tool_use_id, input, cancel, progress_tx)
             .await
     }
+    /// Every tool this adapter routes (builtin, MCP, A2A, subagent) publishes through the
+    /// builtin adapter's session store, so no route can show an oversized body first.
+    async fn publish_result(
+        &self,
+        request: &crate::domain::models::ToolCallRequest,
+        invocation: &crate::domain::models::ToolInvocation<'_>,
+        result: Result<ToolResult, ToolError>,
+    ) -> Result<ToolResult, ToolError> {
+        self.builtin
+            .publish_result(request, invocation, result)
+            .await
+    }
     async fn execute_invocation(
         &self,
         tool_name: &str,
@@ -1011,6 +1023,19 @@ impl ToolSetPort for CompositeToolsetAdapter {
     ) -> Result<ToolResult, ToolError> {
         #[cfg(not(feature = "a2a"))]
         let _ = invocation;
+        if tool_name == crate::domain::models::tool_output::READ_TOOL_NAME {
+            return self
+                .builtin
+                .execute_invocation(
+                    tool_name,
+                    tool_use_id,
+                    input,
+                    cancel,
+                    progress_tx,
+                    invocation,
+                )
+                .await;
+        }
         #[cfg(feature = "a2a")]
         if tool_name == crate::domain::models::team_proposal::TEAM_PROPOSAL_TOOL_NAME {
             if let Some(tool) = self.team_proposal_tool.get() {

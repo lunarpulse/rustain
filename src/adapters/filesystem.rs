@@ -17,6 +17,7 @@ use crate::domain::ports::{StoragePort, WorkspaceRegistrarPort};
 mod legacy_validation;
 mod scratch;
 mod session_authority;
+mod tool_output;
 mod txn;
 
 pub(crate) use legacy_validation::validate_legacy_staging;
@@ -163,6 +164,8 @@ pub struct FileSystemStorage {
     /// Older checkpoints are pruned opportunistically in `create_checkpoint`.
     /// `None` = unlimited (test use only). Default: 100.
     snapshot_retention_count: Option<usize>,
+    /// Byte limit above which a text tool result is offloaded; `None` = inline always.
+    tool_output_threshold: Option<usize>,
 }
 
 impl fmt::Debug for FileSystemStorage {
@@ -195,6 +198,7 @@ impl FileSystemStorage {
             workspace_registrar: None,
             last_noted: Arc::new(AtomicU64::new(0)),
             snapshot_retention_count: Some(100),
+            tool_output_threshold: None,
         }
     }
 
@@ -211,6 +215,7 @@ impl FileSystemStorage {
             workspace_registrar: None,
             last_noted: Arc::new(AtomicU64::new(0)),
             snapshot_retention_count: Some(100),
+            tool_output_threshold: None,
         }
     }
 
@@ -232,6 +237,27 @@ impl FileSystemStorage {
             "workspace worker was checked for a different workspace"
         );
         self.file_worker = Some((checked.worker(), checked.root().to_path_buf()));
+        Ok(self)
+    }
+
+    /// The sessions directory this store persists into.
+    pub(crate) fn sessions_dir(&self) -> &Path {
+        &self.sessions_dir
+    }
+
+    /// Enable tool-output offload above `threshold` bytes (Epic 23 R5).
+    ///
+    /// ⛔ The caller owns the proof that `sessions_dir` is the protected external session
+    /// bucket (D-44): production enables this only through
+    /// `ResolvedSandbox::bind_workspace_storage`, after the address and sandbox binding were
+    /// verified. An unprotected directory must never be enabled.
+    pub fn with_tool_output_offload(mut self, threshold: usize) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            threshold >= crate::domain::models::tool_output::OFFLOAD_THRESHOLD_MIN_BYTES,
+            "the tool-output limit must be at least {} bytes",
+            crate::domain::models::tool_output::OFFLOAD_THRESHOLD_MIN_BYTES
+        );
+        self.tool_output_threshold = Some(threshold);
         Ok(self)
     }
 
@@ -2215,6 +2241,38 @@ impl StoragePort for FileSystemStorage {
             }
             Err(e) => tracing::warn!("session scratch sweep failed: {e}"),
         }
+    }
+
+    fn tool_output_threshold(&self) -> Option<usize> {
+        self.tool_output_threshold
+    }
+
+    async fn offload_tool_output(
+        &self,
+        conversation_id: &str,
+        request: crate::domain::models::tool_output::OffloadRequest<'_>,
+    ) -> Result<Option<crate::domain::models::tool_output::OffloadHandle>, StorageError> {
+        self.offload_body(conversation_id, request).await
+    }
+
+    async fn read_offloaded_tool_output(
+        &self,
+        conversation_id: &str,
+        reference: &str,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Result<
+        crate::domain::models::tool_output::OffloadPage,
+        crate::domain::models::tool_output::OffloadReadError,
+    > {
+        self.read_offloaded_page(conversation_id, reference, offset, max_bytes)
+            .await
+    }
+
+    async fn tool_output_tainted(&self, conversation_id: &str, reference: &str) -> bool {
+        self.offloaded_receipt(conversation_id, reference)
+            .await
+            .is_ok_and(|receipt| receipt.tainted)
     }
 }
 

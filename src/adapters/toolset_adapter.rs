@@ -1946,6 +1946,9 @@ impl ToolSetPort for ToolSetAdapter {
             #[cfg(feature = "meta-search")]
             crate::adapters::tool_exposure::meta_search::build_search_tools_tool_definition(),
         ];
+        if self.storage.tool_output_threshold().is_some() {
+            tools.push(crate::domain::models::tool_output::read_tool_definition());
+        }
         if !self.expose_activate_skill {
             tools.retain(|tool| tool.name != "activate_skill");
         }
@@ -2040,6 +2043,48 @@ impl ToolSetPort for ToolSetAdapter {
                 self.execute(tool_name, input, cancel).await
             }
         }
+    }
+
+    /// The read-back tool needs the calling session, which only the invocation carries (never
+    /// the adapter's shared execution context).
+    async fn execute_invocation(
+        &self,
+        tool_name: &str,
+        tool_use_id: &str,
+        input: serde_json::Value,
+        cancel: CancellationToken,
+        progress_tx: Option<tokio::sync::mpsc::UnboundedSender<ToolProgressEvent>>,
+        invocation: &crate::domain::models::ToolInvocation<'_>,
+    ) -> Result<ToolResult, ToolError> {
+        if tool_name == crate::domain::models::tool_output::READ_TOOL_NAME {
+            if self.storage.tool_output_threshold().is_none() {
+                return Err(ToolError::NotFound(tool_name.to_string()));
+            }
+            return crate::domain::services::tool_output_offload::read(
+                self.storage.as_ref(),
+                invocation.conversation_id,
+                tool_use_id,
+                &input,
+            )
+            .await;
+        }
+        self.execute_with_id(tool_name, tool_use_id, input, cancel, progress_tx)
+            .await
+    }
+
+    async fn publish_result(
+        &self,
+        request: &crate::domain::models::ToolCallRequest,
+        invocation: &crate::domain::models::ToolInvocation<'_>,
+        result: Result<ToolResult, ToolError>,
+    ) -> Result<ToolResult, ToolError> {
+        crate::domain::services::tool_output_offload::publish(
+            self.storage.as_ref(),
+            invocation.conversation_id,
+            request,
+            result,
+        )
+        .await
     }
 
     /// Set the active checkpoint context for file snapshotting (Story 4-3b, AC2).

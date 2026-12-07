@@ -185,6 +185,16 @@ impl ResolvedSandbox {
         security: Arc<dyn crate::domain::ports::SecurityPort>,
         address: &crate::infrastructure::session_store::SessionStoreAddress,
     ) -> anyhow::Result<crate::adapters::filesystem::FileSystemStorage> {
+        // D-44 (Epic 23 R5): the one place oversized tool output is enabled. The caller has
+        // resolved `address` and verified its separation from the workspace and every writable
+        // root, and this store must be exactly that address's sessions directory.
+        anyhow::ensure!(
+            storage.sessions_dir() == address.sessions(),
+            "tool-output offload requires the validated session store directory"
+        );
+        let storage = storage.with_tool_output_offload(
+            crate::domain::models::tool_output::OFFLOAD_THRESHOLD_DEFAULT_BYTES,
+        )?;
         #[cfg(all(target_os = "linux", feature = "sandbox"))]
         if let Some(binding) = self.manager.workspace_binding() {
             let checked = binding.checked_for_store(address)?;

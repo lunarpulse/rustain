@@ -146,6 +146,19 @@ pub trait ToolSetPort: Send + Sync {
             .await
     }
 
+    /// Publish one executed call's outcome: the scheduler hands every result through here
+    /// before any observer, event or model sees it (Epic 23 R5). A tools adapter that keeps
+    /// oversized output in a trusted store returns the bounded excerpt and issued reference
+    /// in place of the body, or an error when it could not store it. Default: unchanged.
+    async fn publish_result(
+        &self,
+        _request: &crate::domain::models::ToolCallRequest,
+        _invocation: &crate::domain::models::ToolInvocation<'_>,
+        result: Result<ToolResult, ToolError>,
+    ) -> Result<ToolResult, ToolError> {
+        result
+    }
+
     /// Validate tool input against its declared schema.
     /// Default implementation accepts everything; strict validation is deferred
     /// to MCP integration (Story 9-2) where schemas matter.

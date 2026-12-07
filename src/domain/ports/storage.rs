@@ -5,6 +5,9 @@ use async_trait::async_trait;
 
 use crate::domain::errors::StorageError;
 use crate::domain::models::checkpoint::{CheckpointId, CheckpointMeta, RevertedFile};
+use crate::domain::models::tool_output::{
+    OffloadHandle, OffloadPage, OffloadReadError, OffloadRequest,
+};
 use crate::domain::models::transaction::{RewindTxn, RewindTxnPhase};
 use crate::domain::models::{Conversation, ConversationSummary, SessionMeta};
 
@@ -455,4 +458,46 @@ pub trait StoragePort: Send + Sync {
     ///
     /// Default: no-op (a store without scratch files).
     async fn sweep_session_scratch(&self) {}
+
+    // ── Tool-output offload (Epic 23 R5, ADR-23-3-01) ────────────────────────────
+    //
+    // Only a store that keeps oversized originals under trusted session protection
+    // (D-44) enables these; every other store leaves results inline.
+
+    /// The byte limit above which this store keeps a text result, or `None` when it does
+    /// not offload. Default: `None`.
+    fn tool_output_threshold(&self) -> Option<usize> {
+        None
+    }
+
+    /// Durably keep `request.body` for `conversation_id` and return its issued reference.
+    /// The reference exists only after the body and its receipt are both committed; any
+    /// failure leaves no usable reference. `Ok(None)`: this session cannot hold one (not
+    /// persisted, or the store does not offload), so the caller keeps the result inline.
+    /// Default: `Ok(None)`.
+    async fn offload_tool_output(
+        &self,
+        _conversation_id: &str,
+        _request: OffloadRequest<'_>,
+    ) -> Result<Option<OffloadHandle>, StorageError> {
+        Ok(None)
+    }
+
+    /// One bounded page of an issued reference, authorized against the *calling* session's
+    /// current view on every call. Default: nothing is readable.
+    async fn read_offloaded_tool_output(
+        &self,
+        _conversation_id: &str,
+        _reference: &str,
+        _offset: u64,
+        _max_bytes: usize,
+    ) -> Result<OffloadPage, OffloadReadError> {
+        Err(OffloadReadError::Denied)
+    }
+
+    /// Whether the call that produced `reference` raised the context taint; `false` for
+    /// anything the calling session may not read. Default: `false`.
+    async fn tool_output_tainted(&self, _conversation_id: &str, _reference: &str) -> bool {
+        false
+    }
 }

@@ -615,6 +615,10 @@ impl ToolScheduler {
         }
         let duration_ms = (chrono::Utc::now().timestamp_millis() - started_ms).max(0) as u64;
 
+        // The only door to every observer: an oversized result is committed to the session's
+        // store here, before the terminal transition is emitted (Epic 23 R5).
+        let exec = self.tools.publish_result(&req, &invocation, exec).await;
+
         // Phase 5: Terminal
         match exec {
             Ok(out) => self.terminal(

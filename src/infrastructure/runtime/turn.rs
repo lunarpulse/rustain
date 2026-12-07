@@ -1211,17 +1211,32 @@ pub async fn run_turn_recorded(
                             if terminal.iter().any(|call| {
                                 matches!(
                                     call,
-                                    ToolCall::Success {
-                                        request,
-                                        result,
-                                        ..
-                                    } if (request.tool_name.starts_with("a2a__")
-                                        || (cfg!(feature = "web-fetch")
-                                            && request.tool_name == "WebFetch"))
-                                        && !result.is_error
+                                    ToolCall::Success { request, result, .. }
+                                        if crate::domain::models::tool_output::result_taints_context(
+                                            &request.tool_name,
+                                            result.is_error,
+                                        )
                                 )
                             }) {
                                 context_tainted = true;
+                            }
+                            // Reading back a stored result carries the producer's taint into
+                            // this turn, whichever turn (or process) produced it.
+                            for call in &terminal {
+                                if let ToolCall::Success {
+                                    request, result, ..
+                                } = call
+                                    && request.tool_name
+                                        == crate::domain::models::tool_output::READ_TOOL_NAME
+                                    && !result.is_error
+                                    && let Some(reference) =
+                                        request.input.get("reference").and_then(|v| v.as_str())
+                                    && storage
+                                        .tool_output_tainted(&conversation_id, reference)
+                                        .await
+                                {
+                                    context_tainted = true;
+                                }
                             }
                             // Paths a Write in THIS batch has already
                             // snapshotted. Snapshots are first-write-wins per
