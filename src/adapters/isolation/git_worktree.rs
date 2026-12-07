@@ -276,7 +276,10 @@ impl GitWorktreeIsolationProvider {
         args: &[&str],
     ) -> Result<Vec<u8>, IsolationError> {
         let mut cmd = admin_git(source);
-        cmd.env("GIT_OPTIONAL_LOCKS", "0").args(args);
+        cmd.env("GIT_OPTIONAL_LOCKS", "0")
+            .arg("-C")
+            .arg(source)
+            .args(args);
         self.confine(&mut cmd, None).await?;
         git_run(op, &mut cmd).await
     }
@@ -814,14 +817,22 @@ async fn git_run(op: &'static str, cmd: &mut Command) -> Result<Vec<u8>, Isolati
 
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
+        .stderr(std::process::Stdio::piped());
     let mut child = cmd
         .spawn()
         .map_err(|_| git_failed(op, "could not start (output withheld)".to_string()))?;
-    let Some(stdout) = child.stdout.take() else {
+    let (Some(stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
         let _ = child.kill().await;
         return Err(git_failed(op, "no output pipe".to_string()));
     };
+    // Stderr is read only to be classified into a fixed label; its text is
+    // dropped here and never stored, logged or returned.
+    let stderr_task = tokio::spawn(async move {
+        let mut head = Vec::new();
+        let _ = (&mut stderr).take(16 * 1024).read_to_end(&mut head).await;
+        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+        classify_git_stderr(&head)
+    });
     let mut out = Vec::new();
     let read = stdout
         .take(MAX_GIT_OUTPUT as u64 + 1)
@@ -829,6 +840,7 @@ async fn git_run(op: &'static str, cmd: &mut Command) -> Result<Vec<u8>, Isolati
         .await;
     if read.is_err() || out.len() > MAX_GIT_OUTPUT {
         let _ = child.kill().await;
+        stderr_task.abort();
         return Err(git_failed(
             op,
             "output unreadable or over the capture limit".to_string(),
@@ -838,6 +850,7 @@ async fn git_run(op: &'static str, cmd: &mut Command) -> Result<Vec<u8>, Isolati
         .wait()
         .await
         .map_err(|_| git_failed(op, "could not be awaited".to_string()))?;
+    let label = stderr_task.await.unwrap_or("unclassified");
     if status.success() {
         Ok(out)
     } else {
@@ -846,8 +859,36 @@ async fn git_run(op: &'static str, cmd: &mut Command) -> Result<Vec<u8>, Isolati
             .map_or_else(|| "signal".to_string(), |code| code.to_string());
         Err(git_failed(
             op,
-            format!("exit status {code} (output withheld)"),
+            format!("exit status {code}, cause {label} (output withheld)"),
         ))
+    }
+}
+
+/// A fixed label for what Git's stderr says, chosen by substring match and
+/// never carrying any of its text. `unsafe-ownership` is Git's `safe.directory`
+/// check (the directory is owned by another user, or an overlay/container
+/// presents a different owner): it is reported, not disabled.
+fn classify_git_stderr(stderr: &[u8]) -> &'static str {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    let has = |needle: &str| text.contains(needle);
+    if has("dubious ownership") || has("safe.directory") {
+        "unsafe-ownership"
+    } else if has("not a git repository") {
+        "not-a-repository"
+    } else if has("cannot change to") || has("cannot chdir") {
+        "cannot-chdir"
+    } else if has("permission denied") || has("operation not permitted") {
+        "permission-denied"
+    } else if has("unable to access") || has("could not open") {
+        "access-failed"
+    } else if has("no such file or directory") {
+        "missing-path"
+    } else if has("unknown option") || has("usage:") {
+        "bad-arguments"
+    } else if text.is_empty() {
+        "no-message"
+    } else {
+        "unclassified"
     }
 }
 
@@ -1409,6 +1450,24 @@ mod tests {
         let diff = provider.diff(&handle).await.unwrap();
         assert!(diff.diff.contains("+Subproject commit abc"));
         provider.stop(handle).await.unwrap();
+    }
+
+    #[test]
+    fn git_stderr_is_classified_into_fixed_labels_only() {
+        assert_eq!(
+            classify_git_stderr(b"fatal: detected dubious ownership in repository at '/x'"),
+            "unsafe-ownership"
+        );
+        assert_eq!(
+            classify_git_stderr(b"fatal: not a git repository (or any parent)"),
+            "not-a-repository"
+        );
+        assert_eq!(
+            classify_git_stderr(b"error: open(\"a\"): Permission denied"),
+            "permission-denied"
+        );
+        assert_eq!(classify_git_stderr(b"secret filename"), "unclassified");
+        assert_eq!(classify_git_stderr(b""), "no-message");
     }
 
     #[test]
