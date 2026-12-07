@@ -58,14 +58,14 @@ pub trait SandboxManager: Send + Sync {
     }
 
     /// Story 23.7 (AC2): a manager for one child that may write exactly
-    /// `writable_roots` (which hold `workspace`), opened now and held for the
+    /// `writable_roots` (which hold `workspace`, when given), opened now and held for the
     /// child's lifetime. The session manager and its allowlist are unchanged.
     /// A backend that cannot enforce a distinct write set refuses, so a
     /// confined child never falls back to the session's broader grants.
     fn for_child(
         &self,
         _writable_roots: &[std::path::PathBuf],
-        _workspace: &std::path::Path,
+        _workspace: Option<&std::path::Path>,
     ) -> Result<std::sync::Arc<dyn SandboxManager>, crate::adapters::sandbox::SandboxError> {
         Err(crate::adapters::sandbox::SandboxError::Unsupported {
             adapter: self.kind(),

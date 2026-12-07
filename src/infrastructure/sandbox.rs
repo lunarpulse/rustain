@@ -304,7 +304,7 @@ impl ResolvedSandbox {
         let roots = child_writable_roots(&self.session.scope.writable_roots, &checkout, &protected);
         let inner = self
             .manager
-            .for_child(&roots, &checkout)
+            .for_child(&roots, Some(&checkout))
             .map_err(|e| failed(e.to_string()))?;
         let session_policy = live.try_read().map(|policy| policy.clone()).map_err(|_| {
             failed("the session sandbox policy is being changed; retry the launch".to_string())

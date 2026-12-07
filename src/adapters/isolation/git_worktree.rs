@@ -58,6 +58,7 @@ const STORE_DIR: &str = "repo.git";
 const CHECKOUTS_DIR: &str = "checkouts";
 const BASE_REF: &str = "refs/rustain/base";
 const BRANCH_PREFIX: &str = "rustain/";
+const DEV_NULL: &str = "/dev/null";
 /// Largest Git output (a patch included) read into memory; more fails the
 /// operation instead of truncating.
 const MAX_GIT_OUTPUT: usize = 32 * 1024 * 1024;
@@ -236,30 +237,24 @@ impl GitWorktreeIsolationProvider {
                         "a worktree child needs an enforcing sandbox to inspect the repository",
                     ));
                 }
-                let (manager, policy) = match write_root {
-                    None => (
-                        Arc::clone(manager),
-                        SandboxPolicy::ReadOnly { network: false },
-                    ),
-                    Some(root) => {
-                        let scoped =
-                            manager
-                                .for_child(&[root.to_path_buf()], root)
-                                .map_err(|error| {
-                                    refuse(&format!(
-                                        "the seeding sandbox could not be built: {error}"
-                                    ))
-                                })?;
-                        (
-                            scoped,
-                            SandboxPolicy::WorkspaceWrite {
-                                writable_roots: vec![root.to_path_buf()],
-                                read_only_paths: Vec::new(),
-                                network: false,
-                            },
-                        )
-                    }
+                // Git always opens /dev/null read-write at startup
+                // (sanitize_stdfds), so that one device file is the only write
+                // grant inspection gets; seeding adds its run directory. Both
+                // go through the same held-descriptor mechanism as the session
+                // sandbox's device files.
+                let mut roots = vec![PathBuf::from(DEV_NULL)];
+                if let Some(root) = write_root {
+                    roots.push(root.to_path_buf());
+                }
+                let scoped = manager.for_child(&roots, write_root).map_err(|error| {
+                    refuse(&format!("the git sandbox could not be built: {error}"))
+                })?;
+                let policy = SandboxPolicy::WorkspaceWrite {
+                    writable_roots: roots,
+                    read_only_paths: Vec::new(),
+                    network: false,
                 };
+                let manager = scoped;
                 manager.apply(cmd, &policy).await.map_err(|error| {
                     refuse(&format!(
                         "the repository inspection could not be confined: {error}"

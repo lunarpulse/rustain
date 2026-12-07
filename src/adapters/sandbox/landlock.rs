@@ -372,12 +372,15 @@ impl SandboxManager for LandlockSandbox {
     fn for_child(
         &self,
         writable_roots: &[PathBuf],
-        workspace: &Path,
+        workspace: Option<&Path>,
     ) -> Result<std::sync::Arc<dyn SandboxManager>, SandboxError> {
-        let child = Self::new(self.abi, self.deny_read.clone(), writable_roots)?
-            .bind_workspace(workspace.to_path_buf())?
-            .with_injected_not_enforced(self.inject_not_enforced);
-        Ok(std::sync::Arc::new(child))
+        let mut child = Self::new(self.abi, self.deny_read.clone(), writable_roots)?;
+        if let Some(workspace) = workspace {
+            child = child.bind_workspace(workspace.to_path_buf())?;
+        }
+        Ok(std::sync::Arc::new(
+            child.with_injected_not_enforced(self.inject_not_enforced),
+        ))
     }
 
     async fn apply(&self, cmd: &mut Command, policy: &SandboxPolicy) -> Result<(), SandboxError> {
