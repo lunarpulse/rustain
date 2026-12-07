@@ -123,6 +123,20 @@ impl SubagentProvider {
         self
     }
 
+    /// Apply the same explicit-model > role > default selection to a spec built
+    /// elsewhere (plan task delegation). The definition's own model is explicit.
+    pub fn route_spec(
+        &self,
+        agent_def: &crate::domain::models::agent::AgentDef,
+        spec: &mut AgentLaunchSpec,
+        session_id: &str,
+    ) {
+        if let Some(route) = self.child_route(agent_def, &spec.effective_model, session_id) {
+            spec.effective_model.clone_from(&route.targets[0].model);
+            spec.model_route = Some(route);
+        }
+    }
+
     /// Story 23.6 AC4: the targets a child's requests are pinned to. An explicit
     /// model on the resolved definition wins, then the role mapping for the
     /// resolved definition's own name, then the tier/default model; a route keyed

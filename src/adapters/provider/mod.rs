@@ -102,3 +102,72 @@ mod failover_evidence_tests {
         assert!(!credential_bearing_url("https://host.example/v1"));
     }
 }
+
+#[cfg(test)]
+mod endpoint_constructor_tests {
+    use crate::domain::models::{ProviderConfig, RedactedUrl};
+    use crate::infrastructure::provider_factory::{anthropic_base_url, build_provider_for_config};
+    use crate::infrastructure::utils::credential_bearing_url;
+
+    const BAD: [&str; 3] = [
+        "https://user:pw@host.example/v1",
+        "https://host.example/v1?key=SECRET",
+        "https://host.example/v1#SECRET",
+    ];
+
+    fn entry(kind: &str, url: &str) -> ProviderConfig {
+        ProviderConfig {
+            provider_id: kind.into(),
+            model_id: "m".into(),
+            api_key_env: "RUSTAIN_TEST_UNSET_KEY".into(),
+            auth_header: None,
+            enabled: true,
+            kind: Some(kind.into()),
+            base_url: Some(RedactedUrl::new(url.into())),
+            context_window: Some(1000),
+            supports_tools: None,
+            discover_models: false,
+            model_filter: vec!["*".into()],
+            cache_ttl_seconds: 3600,
+        }
+    }
+
+    #[test]
+    fn every_adapter_refuses_a_credential_bearing_endpoint_before_a_client_exists() {
+        for url in BAD {
+            for kind in ["anthropic", "openai", "openai-compatible", "ollama"] {
+                let error = build_provider_for_config(kind, &entry(kind, url))
+                    .err()
+                    .unwrap_or_else(|| panic!("{kind} accepted {url}"));
+                assert!(!error.to_string().contains("SECRET"), "{error}");
+                assert!(!error.to_string().contains("pw@"), "{error}");
+            }
+        }
+    }
+
+    #[cfg(feature = "anthropic")]
+    #[test]
+    fn the_anthropic_constructor_and_the_env_derived_base_are_checked() {
+        use crate::adapters::anthropic::{AnthropicAdapter, AuthMode};
+        for url in BAD {
+            assert!(
+                AnthropicAdapter::new(AuthMode::ApiKey("k".into()), "m".into(), Some(url.into()))
+                    .is_err()
+            );
+            let derived = anthropic_base_url(None, &|name| {
+                (name == "ANTHROPIC_BASE_URL").then(|| url.to_owned())
+            });
+            assert!(credential_bearing_url(&derived), "{url}");
+        }
+    }
+
+    #[cfg(feature = "ollama")]
+    #[test]
+    fn the_ollama_constructor_refuses_them_too() {
+        for url in BAD {
+            assert!(
+                crate::adapters::ollama::OllamaAdapter::new("m".into(), Some(url.into())).is_err()
+            );
+        }
+    }
+}

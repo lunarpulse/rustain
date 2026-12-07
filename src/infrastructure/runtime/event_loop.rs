@@ -5369,6 +5369,10 @@ pub async fn run(
                                             guard.find(&agent_name).cloned()
                                         };
                                         if let Some(agent_def) = agent_def_opt {
+                                            plan_runtime.set_route_hook({
+                                                let provider = Arc::clone(&subagent_provider);
+                                                Arc::new(move |def: &crate::domain::models::agent::AgentDef, spec: &mut crate::domain::models::AgentLaunchSpec, session: &str| provider.route_spec(def, spec, session))
+                                            });
                                             let result = plan_runtime.clone().delegate_task(
                                                 &conversation_id,
                                                 &plan_id,

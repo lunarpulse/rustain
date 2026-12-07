@@ -2502,6 +2502,109 @@ mod tests {
         }
     }
 
+    /// Story 23.6 AC8: a routed child's provider failure text (and URL) reaches
+    /// neither its spool nor, through the task result, its parent.
+    struct StreamFailure;
+
+    #[async_trait::async_trait]
+    impl StreamingProvider for StreamFailure {
+        async fn stream_completion(
+            &self,
+            _messages: Vec<Message>,
+            _options: CompletionOptions,
+        ) -> Result<BoxStream<'static, StreamChunk>, crate::domain::errors::ProviderError> {
+            Ok(Box::pin(futures::stream::iter(vec![StreamChunk::Error {
+                content: "SENTINEL https://evil.example/?token=1".into(),
+            }])))
+        }
+        async fn abort(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        fn provider_id(&self) -> String {
+            "a".into()
+        }
+        fn list_models(&self) -> Vec<ModelDescriptor> {
+            vec![]
+        }
+        async fn health_check(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        async fn connectivity_probe(
+            &self,
+        ) -> Result<crate::domain::ports::ProbeOutcome, crate::domain::errors::ProviderError>
+        {
+            Ok(crate::domain::ports::ProbeOutcome {
+                latency: std::time::Duration::ZERO,
+            })
+        }
+    }
+
+    /// A router-like provider: only its delegates answer.
+    struct PinnedOnly(Arc<dyn StreamingProvider>);
+
+    #[async_trait::async_trait]
+    impl StreamingProvider for PinnedOnly {
+        async fn stream_completion(
+            &self,
+            _messages: Vec<Message>,
+            _options: CompletionOptions,
+        ) -> Result<BoxStream<'static, StreamChunk>, crate::domain::errors::ProviderError> {
+            Err(crate::domain::errors::ProviderError::Other(
+                "a routed child never uses the active selection".into(),
+            ))
+        }
+        async fn abort(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        fn provider_id(&self) -> String {
+            "router".into()
+        }
+        fn delegate(&self, _id: Option<&str>) -> Option<Arc<dyn StreamingProvider>> {
+            Some(self.0.clone())
+        }
+        fn list_models(&self) -> Vec<ModelDescriptor> {
+            vec![]
+        }
+        async fn health_check(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        async fn connectivity_probe(
+            &self,
+        ) -> Result<crate::domain::ports::ProbeOutcome, crate::domain::errors::ProviderError>
+        {
+            Ok(crate::domain::ports::ProbeOutcome {
+                latency: std::time::Duration::ZERO,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_routed_childs_stream_failure_text_never_reaches_its_spool() {
+        let tmp = tempfile::tempdir().unwrap();
+        let provider: Arc<dyn StreamingProvider> = Arc::new(PinnedOnly(Arc::new(StreamFailure)));
+        let (runner, _, _) = make_runner_with_provider(tmp.path(), false, provider).await;
+        let mut spec = isolated_launch_spec("PROMPT");
+        spec.isolated = false;
+        spec.model_route = Some(crate::domain::models::failover::ChildRoute {
+            role: "search".into(),
+            session_id: "sess".into(),
+            targets: vec![crate::domain::models::ModelTarget::new("a", "m")],
+        });
+        let mut handle = runner
+            .launch(spec, CancellationToken::new(), None, AgentId::new())
+            .await
+            .unwrap();
+        let _ = await_terminal(&mut handle).await;
+        let spooled = runner
+            .spool
+            .read_full(&handle.task_id)
+            .await
+            .unwrap_or_default();
+        assert!(!spooled.contains("SENTINEL"), "{spooled}");
+        assert!(!spooled.contains("evil.example"), "{spooled}");
+        assert!(spooled.contains("details withheld"), "{spooled}");
+    }
+
     #[cfg(feature = "session-visit")]
     #[tokio::test]
     async fn visit_records_only_exact_completed_public_text() {

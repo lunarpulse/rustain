@@ -26,7 +26,13 @@ type TaskSummary = (
     Option<TaskResult>,
 );
 
+/// Story 23.6 AC4: resolves a delegated plan task's model route (explicit
+/// definition model > role mapping > default) at the launch boundary.
+pub type RouteHook =
+    Arc<dyn Fn(&AgentDef, &mut crate::domain::models::AgentLaunchSpec, &str) + Send + Sync>;
+
 pub struct PlanRuntime {
+    route_hook: std::sync::OnceLock<RouteHook>,
     plans: RwLock<HashMap<String, PlanRuntimeState>>,
     /// Source of unique local-dispatch identities.
     dispatch_seq: std::sync::atomic::AtomicU64,
@@ -92,9 +98,15 @@ pub enum DelegateTaskError {
 impl PlanRuntime {
     pub fn new() -> Arc<Self> {
         Arc::new(PlanRuntime {
+            route_hook: std::sync::OnceLock::new(),
             plans: RwLock::new(HashMap::new()),
             dispatch_seq: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// Install the route resolver once; a later call is ignored.
+    pub fn set_route_hook(&self, hook: RouteHook) {
+        let _ = self.route_hook.set(hook);
     }
 
     pub fn start(
@@ -1387,7 +1399,7 @@ impl PlanRuntime {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let agent_name = agent_def.name.clone();
 
-        let (spec, is_sub_task) = if let Some(sub_number) = active_sub {
+        let (mut spec, is_sub_task) = if let Some(sub_number) = active_sub {
             // Delegating a sub-task
             let sub_idx = (sub_number - 1) as usize;
             if sub_idx >= plan.tasks[idx].sub_tasks.len()
@@ -1442,6 +1454,9 @@ impl PlanRuntime {
             plan.tasks[idx].started_at_ms = Some(now_ms);
             (spec, false)
         };
+        if let Some(hook) = self.route_hook.get() {
+            hook(agent_def, &mut spec, conversation_id.as_str());
+        }
 
         {
             let mut plans = self.plans.write().unwrap();

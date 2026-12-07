@@ -2693,8 +2693,8 @@ mod local_trace_tests {
     #[tokio::test]
     async fn a_retry_stays_inside_one_span_and_a_tool_continuation_starts_another() {
         let observed = Some(UsageProvenance::Observed);
-        // An `ask` limit settles the abandoned attempt exactly (10 + 20 in);
-        // the unlimited path keeps its old amount and cannot prove it.
+        // Both paths settle the abandoned attempt exactly (10 + 20 in): proved
+        // usage of an abandoned attempt is summed, never dropped (Story 23.6 M12).
         let cases = [
             (
                 Some(Limits {
@@ -2703,10 +2703,7 @@ mod local_trace_tests {
                 }),
                 [(30, 3, observed), (5, 1, observed)],
             ),
-            (
-                None,
-                [(20, 2, Some(UsageProvenance::Unknown)), (5, 1, observed)],
-            ),
+            (None, [(30, 3, observed), (5, 1, observed)]),
         ];
         for (index, (limits, rows)) in cases.into_iter().enumerate() {
             let recorded = run(
