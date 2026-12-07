@@ -68,6 +68,7 @@ fn request(coordinator: AgentId, spokes: Vec<SpokeSpec>) -> ForkJoinRequest {
         spokes,
         wait_policy: WaitPolicy::All,
         concurrency: n.clamp(1, FORK_JOIN_SPAWN_CAP),
+        session_id: None,
     }
 }
 

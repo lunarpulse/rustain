@@ -521,8 +521,8 @@ impl AttachServer {
                     crate::domain::ports::LedgerReadMode::Lenient,
                 ).await {
                     Ok(entries) => crate::domain::services::budget_gate::daily_budget_stop(&entries, &config)
-                        .map(|stop| if stop.unpriced_rows > 0 {
-                            "Daily budget cannot be checked: some of today's usage has no price. Add the missing [pricing] entries.".to_string()
+                        .map(|stop| if stop.unpriced_rows > 0 || stop.unverified_rows > 0 {
+                            "Daily budget cannot be checked: some of today's usage is unpriced or unverified. Add the missing [pricing] entries.".to_string()
                         } else {
                             format!(
                                 "Daily budget of ${:.2} reached (${:.2} spent today). Raise [budget] daily_limit_usd or wait until tomorrow.",

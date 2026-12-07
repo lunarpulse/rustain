@@ -14,6 +14,33 @@ use crate::domain::models::worker_report::{VisitAttemptLink, frame_visit};
 #[cfg(feature = "session-visit")]
 use crate::infrastructure::subagent::session_history::SessionHistory;
 
+/// What determines where a provider entry sends a request and with which
+/// credential. Edits to anything else (discovery TTL, model filter, window
+/// hints) never change the destination, so they must not refuse a child.
+fn destination_key(entry: &crate::domain::models::ProviderConfig) -> serde_json::Value {
+    serde_json::json!({
+        "provider_id": entry.provider_id,
+        "model_id": entry.model_id,
+        "api_key_env": entry.api_key_env,
+        "auth_header": entry.auth_header,
+        "enabled": entry.enabled,
+        "kind": entry.kind,
+        "base_url": entry.base_url,
+    })
+}
+
+/// The destination key of every configured provider entry, by id.
+fn destination_table(
+    providers: &std::collections::BTreeMap<String, crate::domain::models::ProviderConfig>,
+) -> serde_json::Value {
+    serde_json::Value::Object(
+        providers
+            .iter()
+            .map(|(id, entry)| (id.clone(), destination_key(entry)))
+            .collect(),
+    )
+}
+
 /// Where child launches read the trusted failover policy and the daily-cap flag.
 /// A spend limit being configured means child attempts cannot be settled against
 /// it before the next admission, so a routed child never gets alternatives.
@@ -71,9 +98,7 @@ impl FailoverSource {
                         built.get(&target.provider),
                         current.provider.get(&target.provider),
                     ) {
-                        (Some(built), Some(now)) => {
-                            serde_json::to_value(now).is_ok_and(|now| &now == built)
-                        }
+                        (Some(built), Some(now)) => &destination_key(now) == built,
                         // Not a configured entry on either side (a built-in).
                         (None, None) => true,
                         _ => false,
@@ -99,9 +124,6 @@ pub struct SubagentProvider {
     authority: Arc<tokio::sync::RwLock<Option<(Arc<dyn AuthorityProvider>, CapabilityToken)>>>,
     /// Story 23.6: operator-owned role map, routes and the spend-cap flag.
     failover: FailoverSource,
-    /// The conversation owning the fork/join waves launched now (set by the
-    /// front door before a wave); an empty id in a spoke launch resolves to it.
-    spoke_session: arc_swap::ArcSwap<String>,
     #[cfg(feature = "session-visit")]
     session_history: Option<Arc<SessionHistory>>,
 }
@@ -179,7 +201,6 @@ impl SubagentProvider {
                 config: crate::domain::models::FailoverConfig::default(),
                 spend_capped: false,
             },
-            spoke_session: arc_swap::ArcSwap::from_pointee(String::new()),
             #[cfg(feature = "session-visit")]
             session_history: None,
         }
@@ -206,16 +227,9 @@ impl SubagentProvider {
         mut self,
         config: Arc<arc_swap::ArcSwap<crate::domain::models::AppConfig>>,
     ) -> Self {
-        let built = serde_json::to_value(&config.load().provider).ok();
+        let built = Some(destination_table(&config.load().provider));
         self.failover = FailoverSource::Live { config, built };
         self
-    }
-
-    /// Bind the conversation that owns the fork/join waves launched from now on,
-    /// so routed spokes carry a real session id for ledger rows, spans and
-    /// notices. Waves already launched keep the route they were given.
-    pub fn bind_spoke_session(&self, session_id: &str) {
-        self.spoke_session.store(Arc::new(session_id.to_owned()));
     }
 
     /// Apply the same explicit-model > role > default selection to a spec built
@@ -1157,6 +1171,11 @@ impl crate::domain::services::launch_spec_builder::SpokeRouter for SubagentProvi
             None => None,
         }
         .unwrap_or_else(crate::domain::models::agent::AgentDef::default_worker);
+        // The definition's own allowances and denials narrow the spec's policy.
+        spec.tools_allow = crate::domain::services::launch_spec_builder::narrow_tool_policy(
+            &spec.tools_allow,
+            &definition.tool_policy(),
+        );
         let pinned = !spec.effective_model.is_empty();
         let explicit = if pinned {
             Some(spec.effective_model.clone())
@@ -1180,13 +1199,6 @@ impl crate::domain::services::launch_spec_builder::SpokeRouter for SubagentProvi
                         .0
                 }
             },
-        };
-        let bound;
-        let session_id = if session_id.is_empty() {
-            bound = self.spoke_session.load_full();
-            bound.as_str()
-        } else {
-            session_id
         };
         match self.route_for(&definition.name, explicit.as_deref(), &fallback, session_id) {
             Ok(Some(route)) => {
@@ -1343,7 +1355,7 @@ mod tests {
         let swap = Arc::new(arc_swap::ArcSwap::from_pointee(config.clone()));
         let source = FailoverSource::Live {
             config: swap.clone(),
-            built: serde_json::to_value(&swap.load().provider).ok(),
+            built: Some(destination_table(&swap.load().provider)),
         };
         assert!(source.read(|failover, capped| failover.is_empty() && !capped));
 
@@ -1370,12 +1382,21 @@ mod tests {
         let swap = Arc::new(arc_swap::ArcSwap::from_pointee(config.clone()));
         let source = FailoverSource::Live {
             config: swap.clone(),
-            built: serde_json::to_value(&config.provider).ok(),
+            built: Some(destination_table(&config.provider)),
         };
         let targets = [ModelTarget::new("cheap", "m1")];
         assert!(source.entries_match_dispatch(&targets));
         // A built-in (configured on neither side) is not a reloadable entry.
         assert!(source.entries_match_dispatch(&[ModelTarget::new("builtin", "m")]));
+
+        // An unrelated edit (discovery TTL) does not change the destination.
+        let mut ttl = config.clone();
+        ttl.provider
+            .get_mut("cheap")
+            .expect("entry")
+            .cache_ttl_seconds = 1;
+        swap.store(Arc::new(ttl));
+        assert!(source.entries_match_dispatch(&targets));
 
         let mut reloaded = config;
         reloaded.provider.get_mut("cheap").expect("entry").model_id = "m2".into();

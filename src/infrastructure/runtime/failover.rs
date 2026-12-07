@@ -281,6 +281,15 @@ fn add_usage(a: &UsageInfo, b: &UsageInfo) -> UsageInfo {
     }
 }
 
+/// After an operation's `TurnComplete` its stream may stay open for at most
+/// this ABSOLUTE time (one deadline, not one wait per poll) before it is
+/// abandoned; usage still arriving is drained inside it. An HTTP stream can wait
+/// for EOF long after the provider is done, and the receipt must not wait with it.
+#[cfg(not(test))]
+pub(crate) const TERMINAL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(test)]
+pub(crate) const TERMINAL_GRACE: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Body-free text of a child receipt that could not be settled.
 const RECEIPT_FAILED: &str =
     "Provider failover stopped: this attempt's usage receipt could not be settled.";
@@ -375,6 +384,8 @@ impl ChildRouting {
         events: &EventBus,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<(BoxStream<'static, StreamChunk>, AttemptReceipt), String> {
+        // The switch notice is held until the replacement is admitted.
+        let mut switch_notice: Option<String> = None;
         loop {
             // Cancellation wins before any admission, including a replacement.
             self.join_receipts().await?;
@@ -409,6 +420,9 @@ impl ChildRouting {
                     &StopCause::Refused("its tool use was not validated for this request"),
                 ));
             }
+            if let Some(text) = switch_notice.take() {
+                self.notify(events, NoticeLevel::Advisory, text);
+            }
             let mut receipt = self.receipt(planned, &options.model);
             match planned
                 .provider
@@ -428,11 +442,8 @@ impl ChildRouting {
                         Next::Switch(reason) => {
                             let from = &self.plan.targets[self.cursor].target;
                             let to = &self.plan.targets[self.cursor + 1].target;
-                            self.notify(
-                                events,
-                                NoticeLevel::Advisory,
-                                render_switch(Some(&self.subject), from, to, reason),
-                            );
+                            switch_notice =
+                                Some(render_switch(Some(&self.subject), from, to, reason));
                             self.cursor += 1;
                         }
                         Next::Stop(cause) => return Err(self.stop(events, &cause)),
@@ -602,6 +613,12 @@ impl AttemptReceipt {
     /// The child interrupted the attempt (cancellation or kill).
     pub fn interrupted(&mut self) {
         self.freeze_span(OperationOutcome::Cancelled);
+    }
+
+    /// The stream outlived its terminal grace and was abandoned: usage that
+    /// might still have followed is unproved, so the row is Unknown provenance.
+    pub fn abandoned(&mut self) {
+        self.unproved = true;
     }
 
     /// The stream ended without a terminal event.
@@ -1720,5 +1737,87 @@ mod turn_tests {
         routing.join_receipts().await.unwrap();
         assert_eq!(ledger.rows.lock().len(), 1, "never written a second time");
         assert_eq!(recorder.0.lock().len(), 1, "one span after the row");
+    }
+
+    /// Fails its open with a refused connection after cancelling the child.
+    struct CancelThenRefuse(CancellationToken);
+
+    #[async_trait]
+    impl StreamingProvider for CancelThenRefuse {
+        async fn stream_completion(
+            &self,
+            _messages: Vec<Message>,
+            _options: CompletionOptions,
+        ) -> Result<BoxStream<'static, StreamChunk>, ProviderError> {
+            self.0.cancel();
+            Err(connect())
+        }
+        async fn abort(&self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn provider_id(&self) -> String {
+            "a".into()
+        }
+        fn list_models(&self) -> Vec<crate::domain::models::provider::ModelDescriptor> {
+            Vec::new()
+        }
+        async fn health_check(&self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn connectivity_probe(&self) -> Result<ProbeOutcome, ProviderError> {
+            Ok(ProbeOutcome {
+                latency: std::time::Duration::ZERO,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_child_switch_notice_waits_for_the_replacement_admission() {
+        let cancel = CancellationToken::new();
+        let b = Script::new("b", vec![answer()]);
+        let plan = vec![
+            PlannedTarget {
+                target: ModelTarget::new("a", "m"),
+                provider: Arc::new(CancelThenRefuse(cancel.clone())),
+                context_window: Some(100_000),
+            },
+            PlannedTarget {
+                target: ModelTarget::new("b", "m"),
+                provider: b.clone(),
+                context_window: Some(100_000),
+            },
+        ];
+        let mut routing = ChildRouting::new(
+            plan,
+            &ChildRoute {
+                role: "r".into(),
+                session_id: "sess".into(),
+                targets: Vec::new(),
+            },
+            None,
+            ModelTier::CheapAgentic,
+            0,
+            true,
+        );
+        let (events, mut rx) = crate::infrastructure::runtime::event_bus::EventBus::new(16);
+        let mut options = CompletionOptions {
+            session_id: None,
+            model: "m".into(),
+            max_tokens: 10,
+            system_prompt: String::new(),
+            temperature: None,
+            tools: Vec::new(),
+        };
+        let result = routing.open(&[], &mut options, &events, &cancel).await;
+        let Err(text) = result else {
+            panic!("a cancelled child must not be admitted to the replacement");
+        };
+        assert!(text.contains("cancelled"), "{text}");
+        assert_eq!(b.count(), 0, "nothing was sent to B");
+        while let Ok(event) = rx.try_recv() {
+            if let AppEvent::SystemNotice { message, .. } = event {
+                assert!(!message.contains("Provider switch"), "{message}");
+            }
+        }
     }
 }

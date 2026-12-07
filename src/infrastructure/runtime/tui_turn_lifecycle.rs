@@ -661,7 +661,12 @@ impl Drop for TuiTurnLifecycle {
 pub async fn await_outstanding_receipts() -> bool {
     tokio::task::yield_now().await;
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    super::turn::await_receipt_settlements(std::time::Duration::from_secs(3)).await
+    let settled = super::turn::await_receipt_settlements(std::time::Duration::from_secs(3)).await;
+    if !settled {
+        // Loud, not silent: the caller reports it at quit (usage rows may be missing).
+        tracing::error!("Usage receipts of interrupted calls were not all settled before quit");
+    }
+    settled
 }
 
 #[cfg(all(test, feature = "session-visit"))]

@@ -496,6 +496,127 @@ pub async fn handle_profile_swap_continuation(
     })
 }
 
+/// Story 23.6: after a successful `/profile` switch, re-derive the trusted
+/// failover table, role map and tariffs from the NEW profile (the hot switch
+/// otherwise keeps cloning the old profile's policy). Fail closed: a profile that
+/// cannot be loaded, or whose destinations name provider entries the running
+/// router was not built from, leaves no failover at all.
+pub fn refresh_trusted_policy(
+    app_config: &ArcSwap<crate::domain::models::AppConfig>,
+    cli: &crate::adapters::cli::commands::Cli,
+    cli_config_overrides: Option<&serde_json::Value>,
+    profiles_dir: PathBuf,
+    profile_name: &str,
+) {
+    let loaded = crate::adapters::profile_resolver::toml_resolver::TomlProfileResolver::new(
+        profile_name,
+        profiles_dir,
+    )
+    .map_err(|e| e.to_string())
+    .and_then(|resolver| {
+        crate::infrastructure::config::load_for_switched_profile(
+            cli,
+            &resolver,
+            cli_config_overrides,
+            profile_name,
+        )
+        .map_err(|e| e.to_string())
+    });
+    let mut next = (*app_config.load_full()).clone();
+    apply_trusted_policy(&mut next, loaded);
+    next.active_profile = profile_name.to_owned();
+    app_config.store(Arc::new(next));
+}
+
+fn apply_trusted_policy(
+    next: &mut crate::domain::models::AppConfig,
+    loaded: Result<crate::domain::models::AppConfig, String>,
+) {
+    let entry = |config: &crate::domain::models::AppConfig, id: &str| {
+        config
+            .provider
+            .get(id)
+            .and_then(|entry| serde_json::to_value(entry).ok())
+    };
+    match loaded {
+        Ok(loaded)
+            if loaded.failover.provider_ids().into_iter().all(|id| {
+                entry(&loaded, id).is_some() && entry(&loaded, id) == entry(next, id)
+            }) =>
+        {
+            next.failover = loaded.failover;
+            next.pricing = loaded.pricing;
+        }
+        Ok(_) => {
+            tracing::warn!(
+                "The new profile authorizes failover destinations the running providers were \
+                 not built from; failover is off until restart"
+            );
+            next.failover = Default::default();
+        }
+        Err(error) => {
+            tracing::warn!(%error, "Could not derive failover policy for the new profile; failover is off");
+            next.failover = Default::default();
+        }
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    use crate::domain::models::failover::FailoverRouteConfig;
+    use crate::domain::models::{AppConfig, ModelTarget, ProviderConfig};
+
+    fn entry(id: &str, port: u16) -> ProviderConfig {
+        serde_json::from_value(serde_json::json!({
+            "provider_id": id, "model_id": "m", "api_key_env": "K",
+            "kind": "openai-compatible", "base_url": format!("http://127.0.0.1:{port}/v1")
+        }))
+        .expect("a provider entry")
+    }
+
+    fn config_with_route(b_port: u16) -> AppConfig {
+        let mut config = AppConfig::default();
+        config.provider.insert("a".into(), entry("a", 1));
+        config.provider.insert("b".into(), entry("b", b_port));
+        config.failover.routes.push(FailoverRouteConfig {
+            provider: "a".into(),
+            model: "m".into(),
+            alternatives: vec![ModelTarget::new("b", "m2")],
+        });
+        config
+    }
+
+    #[test]
+    fn a_destination_the_new_profile_forbids_is_dropped_and_one_it_authorizes_is_adopted() {
+        // Running config authorizes A -> B; the new profile authorizes nothing.
+        let mut next = config_with_route(2);
+        let mut loaded = next.clone();
+        loaded.failover = Default::default();
+        apply_trusted_policy(&mut next, Ok(loaded));
+        assert!(
+            next.failover.is_empty(),
+            "B is unauthorized after the switch"
+        );
+
+        // The new profile authorizes A -> B against the same entries: adopted.
+        let mut next = config_with_route(2);
+        next.failover = Default::default();
+        apply_trusted_policy(&mut next, Ok(config_with_route(2)));
+        assert_eq!(next.failover.routes.len(), 1);
+
+        // It names an entry the running router was not built from: refused.
+        let mut next = config_with_route(2);
+        apply_trusted_policy(&mut next, Ok(config_with_route(3)));
+        assert!(next.failover.is_empty());
+
+        // A profile that cannot be loaded leaves no failover.
+        let mut next = config_with_route(2);
+        apply_trusted_policy(&mut next, Err("unreadable".into()));
+        assert!(next.failover.is_empty());
+    }
+}
+
 async fn execute_warm_swap(
     diff: &PortDiff,
     agent_core: &AgentCore,

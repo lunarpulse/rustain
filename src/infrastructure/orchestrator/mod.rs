@@ -257,6 +257,8 @@ struct WaveCtx {
     merge_back_policy: MergeBackPolicy,
     permission_source: Option<Arc<dyn SecurityPort>>,
     spoke_router: Option<Arc<dyn SpokeRouter>>,
+    /// Owning session of the wave being run (set per wave from the request).
+    session_id: Option<String>,
 }
 
 impl ForkJoinExecutor {
@@ -316,6 +318,7 @@ impl ForkJoinExecutor {
             merge_back_policy: self.merge_back_policy,
             permission_source: self.permission_source.clone(),
             spoke_router: self.spoke_router.clone(),
+            session_id: None,
         }
     }
 
@@ -480,6 +483,7 @@ pub async fn dispatch_launch(
         parent,
         agent_id,
         None,
+        None,
     )
     .await
 }
@@ -498,6 +502,7 @@ async fn dispatch_launch_routed(
     parent: Option<&TaskHandle>,
     agent_id: AgentId,
     router: Option<&Arc<dyn SpokeRouter>>,
+    session: Option<&str>,
 ) -> Result<TaskHandle, OrchestrationError> {
     // ── Spawn gate: validate the CHILD token (not the coordinator's). ──
     if let Err(err) = authority
@@ -511,7 +516,10 @@ async fn dispatch_launch_routed(
 
     let mut launch_spec = launch_spec_for(spec);
     if let Some(router) = router {
-        if let Err(refusal) = router.route_spoke(&mut launch_spec, "").await {
+        if let Err(refusal) = router
+            .route_spoke(&mut launch_spec, session.unwrap_or(""))
+            .await
+        {
             let _ = authority.settle(&gate_token.id).await;
             return Err(OrchestrationError::SpawnRefused(refusal));
         }
@@ -562,6 +570,7 @@ async fn dispatch_one(
     coordinator_id: &AgentId,
     rerun_counter: u8,
     router: Option<&Arc<dyn SpokeRouter>>,
+    session: Option<&str>,
 ) -> Result<TaskHandle, OrchestrationError> {
     let agent_id = nonce_qualified(coordinator_id, &spec.id, rerun_counter);
     dispatch_launch_routed(
@@ -573,6 +582,7 @@ async fn dispatch_one(
         parent,
         agent_id,
         router,
+        session,
     )
     .await
 }
@@ -971,6 +981,7 @@ impl ForkJoinExecutor {
                 spokes: request_spokes,
                 wait_policy: WaitPolicy::All,
                 concurrency,
+                session_id: None,
             };
             let seed = ResumeSeed {
                 wave_nonce: wave_nonce.clone(),
@@ -1131,6 +1142,7 @@ impl ForkJoinExecutor {
             &prev.coordinator_id,
             rerun_counter,
             self.spoke_router.as_ref(),
+            prev.session_id.as_deref(),
         )
         .await;
 
@@ -1309,6 +1321,7 @@ impl ForkJoinExecutor {
                     artifact_by_spoke: next_artifacts,
                     patch_by_agent: next_patches,
                     slots: next_slots,
+                    session_id: prev.session_id.clone(),
                     parent: prev.parent.clone(),
                     coordinator_id: prev.coordinator_id.clone(),
                     resolve_count: AtomicUsize::new(0),
@@ -1410,6 +1423,8 @@ pub struct ForkJoinRun {
     /// committed rerun). The rerun commit guard compares this to detect a
     /// stale prev (newer wave / sibling commit).
     pub(crate) generation: u64,
+    /// Owning session of this wave, for routed rerun launches.
+    pub(crate) session_id: Option<String>,
 }
 
 impl std::fmt::Debug for ForkJoinRun {
@@ -1713,7 +1728,10 @@ impl WaveCtx {
         parent: Option<TaskHandle>,
         resume: Option<ResumeSeed>,
     ) -> futures::future::BoxFuture<'static, Result<ForkJoinRun, OrchestrationError>> {
-        let ctx = self.clone();
+        let mut ctx = self.clone();
+        if request.session_id.is_some() {
+            ctx.session_id.clone_from(&request.session_id);
+        }
         Box::pin(async move {
             let wave_ctx = ctx.clone();
             // 17.2d-b (AC-b3): destructure the resume seed BEFORE any use —
@@ -2066,6 +2084,7 @@ impl WaveCtx {
                             &wave_nonce_for_dispatch,
                             0,
                             ctx.spoke_router.as_ref(),
+                            ctx.session_id.as_deref(),
                         )
                         .await;
                         let (
@@ -2096,6 +2115,7 @@ impl WaveCtx {
                                     concurrency: *concurrency,
                                     spokes: grandchildren,
                                     wait_policy: *wait_policy,
+                                    session_id: ctx.session_id.clone(),
                                 };
                                 match Box::pin(ctx.run_wave_body(
                                     nested_request,
@@ -2560,6 +2580,7 @@ impl WaveCtx {
                 artifact_by_spoke,
                 patch_by_agent,
                 slots,
+                session_id: ctx.session_id.clone(),
                 parent,
                 coordinator_id: wave_nonce,
                 resolve_count: AtomicUsize::new(0),
@@ -3207,6 +3228,65 @@ mod tests {
         }
     }
 
+    /// Records the `(prompt, session)` each routed spoke was resolved for.
+    #[derive(Default)]
+    struct RecordingRouter {
+        seen: tokio::sync::Mutex<Vec<(String, String)>>,
+    }
+    #[async_trait::async_trait]
+    impl SpokeRouter for RecordingRouter {
+        async fn route_spoke(
+            &self,
+            spec: &mut AgentLaunchSpec,
+            session_id: &str,
+        ) -> Result<(), String> {
+            self.seen
+                .lock()
+                .await
+                .push((spec.prompt.clone(), session_id.to_owned()));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn story_23_6_overlapping_waves_route_each_spoke_under_its_own_session() {
+        let router = Arc::new(RecordingRouter::default());
+        let exe = build_exe_for_rerun().with_spoke_router(router.clone());
+        let request = |prompt: &str, session: &str| crate::domain::ports::ForkJoinRequest {
+            coordinator: AgentId::root(),
+            spokes: vec![SpokeSpec {
+                id: AgentId::new(),
+                label: prompt.into(),
+                prompt: prompt.into(),
+                effective_model: "m".into(),
+                tier: crate::domain::models::ModelTier::Flagship,
+                tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
+                waits_for: Vec::new(),
+                role: SpokeRole::Leaf,
+                agent_definition: None,
+            }],
+            wait_policy: crate::domain::models::orchestration::WaitPolicy::All,
+            concurrency: 1,
+            session_id: Some(session.to_owned()),
+        };
+        use crate::domain::ports::Orchestrator;
+        let (first, second) = tokio::join!(
+            exe.run_wave(request("first", "sess-1"), CancellationToken::new(), None),
+            exe.run_wave(request("second", "sess-2"), CancellationToken::new(), None),
+        );
+        first.expect("wave one runs");
+        second.expect("wave two runs");
+        let mut seen = router.seen.lock().await.clone();
+        seen.sort();
+        assert_eq!(
+            seen,
+            vec![
+                ("first".to_owned(), "sess-1".to_owned()),
+                ("second".to_owned(), "sess-2".to_owned()),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn dc_generation_guard_rejects_stale_rerun_after_newer_wave() {
         let exe = build_exe_for_rerun();
@@ -3226,6 +3306,7 @@ mod tests {
             }],
             wait_policy: crate::domain::models::orchestration::WaitPolicy::All,
             concurrency: 1,
+            session_id: None,
         };
         use crate::domain::ports::Orchestrator;
         exe.run_wave(req_a, CancellationToken::new(), None)
@@ -3255,6 +3336,7 @@ mod tests {
             }],
             wait_policy: crate::domain::models::orchestration::WaitPolicy::All,
             concurrency: 1,
+            session_id: None,
         };
         exe.run_wave(req_b, CancellationToken::new(), None)
             .await
@@ -3352,6 +3434,7 @@ mod tests {
             spokes: vec![a, b, c],
             wait_policy: crate::domain::models::orchestration::WaitPolicy::All,
             concurrency: 2,
+            session_id: None,
         };
 
         exe.run_wave(request, CancellationToken::new(), None)
@@ -3406,6 +3489,7 @@ mod tests {
             }],
             wait_policy: crate::domain::models::orchestration::WaitPolicy::All,
             concurrency: 1,
+            session_id: None,
         };
 
         let run = exe
@@ -3614,6 +3698,7 @@ mod tests {
             ],
             wait_policy: crate::domain::models::orchestration::WaitPolicy::All,
             concurrency: 2,
+            session_id: None,
         };
         let run = exe
             .run_fork_join_run(request, CancellationToken::new(), None)
@@ -3738,6 +3823,7 @@ mod tests {
             spokes: vec![a.clone(), c.clone(), d.clone()],
             wait_policy: WaitPolicy::All,
             concurrency: 2,
+            session_id: None,
         };
         let _ = exe
             .run_wave(request, CancellationToken::new(), None)

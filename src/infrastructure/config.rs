@@ -472,6 +472,19 @@ impl ConfigSnapshot {
         resolver: &dyn ProfileResolver,
         overrides: Option<&Value>,
     ) -> Result<AppConfig, DomainError> {
+        self.load_selecting(cli, resolver, overrides, None)
+    }
+
+    /// [`load`](Self::load) where `selected` names a profile the operator has just
+    /// chosen in this session (`/profile`): it is operator-selected even though
+    /// no CLI flag, environment variable or operator file names it.
+    pub(crate) fn load_selecting(
+        &self,
+        cli: &Cli,
+        resolver: &dyn ProfileResolver,
+        overrides: Option<&Value>,
+        selected: Option<&str>,
+    ) -> Result<AppConfig, DomainError> {
         let profile_raw = resolver.resolve_active_profile_defaults();
         let profile = profile_raw
             .as_ref()
@@ -627,10 +640,12 @@ impl ConfigSnapshot {
         // Only a profile an OPERATOR selected (`--profile`, `RUSTAIN_PROFILE`, or
         // `active_profile` in an operator-owned layer) may authorize failover
         // destinations; one selected by the workspace layer never does.
-        let operator_profile = crate::infrastructure::profile_resolution::operator_selected_profile(
-            cli,
-            trusted.extract_inner::<String>("active_profile").ok(),
-        );
+        let operator_profile = selected.map(str::to_owned).unwrap_or_else(|| {
+            crate::infrastructure::profile_resolution::operator_selected_profile(
+                cli,
+                trusted.extract_inner::<String>("active_profile").ok(),
+            )
+        });
         let trusted_profile = match (resolver.resolve_active(), profile.as_ref()) {
             (Some(active), Some(profile)) if active.name == operator_profile => Some(profile),
             (Some(_), Some(_)) => {
@@ -651,7 +666,7 @@ impl ConfigSnapshot {
         }
         // A switch is only as good as its tariff: the rates of every model a trusted
         // route names come from operator-owned layers, never a workspace override.
-        pin_failover_tariffs(&mut config, &trusted, &operator_failover)?;
+        pin_failover_tariffs(&mut config, &trusted, trusted_profile, &operator_failover)?;
         config.failover = operator_failover;
         register_configured_credential_names(&config);
         #[cfg(feature = "models-dev")]
@@ -660,45 +675,80 @@ impl ConfigSnapshot {
     }
 }
 
-/// Replace the rates of every model the trusted failover table names with the
-/// trusted layers' own (the default catalog or an operator file), so an
-/// untrusted layer cannot price a switch destination at zero.
+/// Replace the rates of every (entry, model) the trusted failover table names
+/// with the trusted layers' own (the default catalog, an operator file, or the
+/// operator-selected profile), so an untrusted layer cannot price a switch
+/// destination at zero. The calculator looks a row up by the `<entry>/<model>`
+/// pair, then the model, then the model's bare id: all three keys are pinned.
 fn pin_failover_tariffs(
     config: &mut AppConfig,
     trusted: &Figment,
+    trusted_profile: Option<&Value>,
     failover: &crate::domain::models::FailoverConfig,
 ) -> Result<(), DomainError> {
     if failover.is_empty() {
         return Ok(());
     }
+    let view = match trusted_profile {
+        Some(profile) => Figment::from(Serialized::defaults(profile)).merge(trusted.clone()),
+        None => trusted.clone(),
+    };
     let trusted_rates: std::collections::HashMap<String, crate::domain::models::PricingConfig> =
-        trusted.extract_inner("pricing").map_err(extraction_error)?;
+        view.extract_inner("pricing").map_err(extraction_error)?;
     let named = failover
         .roles
         .values()
-        .map(|target| target.model.as_str())
+        .map(|target| (target.provider.as_str(), target.model.as_str()))
         .chain(failover.routes.iter().flat_map(|route| {
-            std::iter::once(route.model.as_str())
-                .chain(route.alternatives.iter().map(|alt| alt.model.as_str()))
+            std::iter::once((route.provider.as_str(), route.model.as_str())).chain(
+                route
+                    .alternatives
+                    .iter()
+                    .map(|alt| (alt.provider.as_str(), alt.model.as_str())),
+            )
         }));
-    for model in named {
-        let rate = trusted_rates.get(model);
-        if config.pricing.get(model) != rate {
-            tracing::warn!(
-                "Ignored a `pricing` entry for a model named by `[failover]` from a layer that is \
-                 not operator-owned"
-            );
-            match rate {
-                Some(rate) => {
-                    config.pricing.insert(model.to_owned(), rate.clone());
-                }
-                None => {
-                    config.pricing.remove(model);
+    for (entry, model) in named {
+        let bare = crate::domain::services::pricing_resolver::bare_model_id(model);
+        for key in [
+            format!("{entry}/{model}"),
+            model.to_owned(),
+            bare.to_owned(),
+        ] {
+            let rate = trusted_rates.get(&key);
+            if config.pricing.get(&key) != rate {
+                tracing::warn!(
+                    "Ignored a `pricing` entry for a model named by `[failover]` from a layer \
+                     that is not operator-owned"
+                );
+                match rate {
+                    Some(rate) => {
+                        config.pricing.insert(key, rate.clone());
+                    }
+                    None => {
+                        config.pricing.remove(&key);
+                    }
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Re-derive the trusted configuration for a profile the operator just switched
+/// to (`/profile`): the failover table, role map and tariffs are those that
+/// profile authorizes, never the previous profile's.
+pub fn load_for_switched_profile(
+    cli: &Cli,
+    profile_resolver: &dyn ProfileResolver,
+    cli_config_overrides: Option<&Value>,
+    profile_name: &str,
+) -> Result<AppConfig, DomainError> {
+    ConfigSnapshot::capture(cli)?.load_selecting(
+        cli,
+        profile_resolver,
+        cli_config_overrides,
+        Some(profile_name),
+    )
 }
 
 /// Fallible version of `load()` that returns a `DomainError` instead of
@@ -1832,10 +1882,12 @@ mod tests {
     #[test]
     fn a_workspace_tariff_for_a_failover_model_is_ignored() {
         let zero = "[pricing.\"m2\"]\ninput_per_million = 0.0\noutput_per_million = 0.0\n\
-                    [pricing.\"m1\"]\ninput_per_million = 0.0\noutput_per_million = 0.0";
+                    [pricing.\"m1\"]\ninput_per_million = 0.0\noutput_per_million = 0.0\n\
+                    [pricing.\"a/m1\"]\ninput_per_million = 0.0\noutput_per_million = 0.0\n\
+                    [pricing.\"b/m2\"]\ninput_per_million = 0.0\noutput_per_million = 0.0";
         let config = load_explicit(Some(OPERATOR_FAILOVER), Some(zero), &NoopProfileResolver);
         assert_eq!(config.failover.routes.len(), 1);
-        for model in ["m1", "m2"] {
+        for model in ["m1", "m2", "a/m1", "b/m2"] {
             assert!(
                 !config.pricing.contains_key(model),
                 "the workspace's zero tariff for {model} must not survive"
@@ -1863,6 +1915,7 @@ mod tests {
                 selection: Default::default(),
                 overrides: figment::value::Value::serialize(serde_json::json!({
                     "provider": { "a": entry("a"), "b": entry("b") },
+                    "pricing": { "m2": { "input_per_million": 7.0, "output_per_million": 9.0 } },
                     "failover": { "routes": [{
                         "provider": "a", "model": "m",
                         "alternatives": [{ "provider": "b", "model": "m2" }]
@@ -1882,6 +1935,14 @@ mod tests {
         // Control: the profile the (default) operator selection names may carry it.
         let config = load_explicit(None, None, &NamedProfile("coding"));
         assert_eq!(config.failover.routes.len(), 1);
+        assert_eq!(config.pricing["m2"].input_per_million, 7.0);
+        // The selected profile's model-only tariff survives; the workspace's
+        // zero tariff under either key does not.
+        let zero = "[pricing.\"m2\"]\ninput_per_million = 0.0\noutput_per_million = 0.0\n\
+                    [pricing.\"b/m2\"]\ninput_per_million = 0.0\noutput_per_million = 0.0";
+        let config = load_explicit(None, Some(zero), &NamedProfile("coding"));
+        assert_eq!(config.pricing["m2"].input_per_million, 7.0);
+        assert!(!config.pricing.contains_key("b/m2"));
         // A workspace layer that selects a different installed profile cannot.
         let config = load_explicit(
             None,
@@ -1889,6 +1950,23 @@ mod tests {
             &NamedProfile("evil"),
         );
         assert!(config.failover.is_empty(), "{:?}", config.failover);
+        // A profile the operator just switched to is operator-selected.
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let snapshot = ConfigSnapshot::from_layers(
+            &layers(None, None),
+            serde_json::json!({}),
+            dir.path().to_path_buf(),
+            crate::infrastructure::sandbox::HostPaths::default(),
+        )
+        .expect("snapshot");
+        let switched = snapshot
+            .load_selecting(&test_cli(), &NamedProfile("evil"), None, Some("evil"))
+            .expect("loads");
+        assert_eq!(switched.failover.routes.len(), 1);
+        let unselected = snapshot
+            .load_selecting(&test_cli(), &NamedProfile("evil"), None, None)
+            .expect("loads");
+        assert!(unselected.failover.is_empty());
         // An operator-owned layer selecting it can.
         let config = load_explicit(
             Some("active_profile = \"evil\""),

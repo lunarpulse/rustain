@@ -64,7 +64,7 @@ use crate::infrastructure::runtime::event_loop::{
     persist_image_attachments, rehydrate_historical_images,
 };
 use crate::infrastructure::runtime::failover::{TurnRoute, model_window};
-use crate::infrastructure::runtime::turn;
+use crate::infrastructure::runtime::turn::{self, fit_destination};
 use crate::infrastructure::telemetry::ActiveRatioWindow;
 
 /// The warning when the agent's and the skill's tool lists share no tool.
@@ -895,29 +895,26 @@ impl LocalTurnDriver {
                 temperature: None,
                 tools: tool_defs.clone(),
             };
-            let extra = decoration_tokens(&decorations);
+            let extra = decoration_tokens(&decorations, conversation);
             let (fitted, reserve, trimmed) = fit_destination(base, &probe, window, 8192, extra);
-            let fits =
-                crate::infrastructure::runtime::failover::estimated_request_tokens(&fitted, &probe)
-                    + extra
-                    + reserve as usize
-                    <= window as usize;
-            if !fits && matches!(route, TurnRoute::Failover(_)) {
-                route = TurnRoute::Refused(format!(
-                    "{}: the request does not fit the primary model's context window.",
-                    crate::domain::models::failover::REFUSAL_NOTICE_PREFIX
-                ));
-            } else {
-                if trimmed {
-                    messages = fitted;
-                    replay_decorations(
-                        &mut messages,
-                        &decorations,
-                        &text,
-                        conversation,
-                        fs_storage,
-                    );
+            if trimmed {
+                messages = fitted;
+                replay_decorations(&mut messages, &decorations, &text, conversation, fs_storage);
+            }
+            // The FINAL decorated request (rehydrated images included) must fit;
+            // otherwise the turn is refused before any request, on any route.
+            let fits = crate::infrastructure::runtime::failover::estimated_request_tokens(
+                &messages, &probe,
+            ) + reserve as usize
+                <= window as usize;
+            if !fits {
+                if !matches!(route, TurnRoute::Refused(_)) {
+                    route = TurnRoute::Refused(format!(
+                        "{}: the request does not fit the primary model's context window.",
+                        crate::domain::models::failover::REFUSAL_NOTICE_PREFIX
+                    ));
                 }
+            } else {
                 primary_max_tokens = reserve;
             }
         }
@@ -978,7 +975,7 @@ impl LocalTurnDriver {
                     temperature: None,
                     tools: tool_defs.clone(),
                 };
-                let extra = decoration_tokens(&decorations);
+                let extra = decoration_tokens(&decorations, conversation);
                 let (mut alternate, max_tokens, _) =
                     fit_destination(alternate, &probe, window, 8192, extra);
                 replay_decorations(
@@ -1105,8 +1102,10 @@ impl LocalTurnDriver {
 }
 
 /// Rough tokens the recorded decorations add to a request (four characters a
-/// token, a fixed amount per image), so trimming leaves room for them.
-fn decoration_tokens(decorations: &[Decoration]) -> usize {
+/// token, a fixed amount per image), so trimming leaves room for them. Rehydrated
+/// historical images count at their persisted number (an upper bound: some may
+/// be trimmed away with their history).
+fn decoration_tokens(decorations: &[Decoration], conversation: &Conversation) -> usize {
     decorations
         .iter()
         .map(|decoration| match decoration {
@@ -1114,51 +1113,16 @@ fn decoration_tokens(decorations: &[Decoration]) -> usize {
             | Decoration::MatchingOrLastPrefix(text)
             | Decoration::LastUserPrefix(text) => text.len().div_ceil(4) + 1,
             Decoration::Images(images) => images.len() * 1_600,
-            Decoration::Rehydrate => 0,
+            Decoration::Rehydrate => {
+                conversation
+                    .messages
+                    .iter()
+                    .map(|message| message.images.len())
+                    .sum::<usize>()
+                    * 1_600
+            }
         })
         .sum()
-}
-
-/// Fit a request to ITS window from the same canonical turn, BEFORE the
-/// decorations (`extra` tokens) are attached: keep the wanted output reservation
-/// when the request fits with it; otherwise reserve at most a quarter of the
-/// window for output and drop the oldest whole prompt-led exchanges (tool pairs
-/// are never split, the latest user prompt is never dropped) until the rest
-/// fits. Returns the messages, the output reservation and whether history was
-/// dropped. If nothing fits, the largest cut is returned and the caller refuses.
-fn fit_destination(
-    mut messages: Vec<Message>,
-    probe: &CompletionOptions,
-    window: u32,
-    wanted: u32,
-    extra: usize,
-) -> (Vec<Message>, u32, bool) {
-    use crate::infrastructure::runtime::failover::estimated_request_tokens;
-    let window = window as usize;
-    if estimated_request_tokens(&messages, probe) + extra + wanted as usize <= window {
-        return (messages, wanted, false);
-    }
-    let reserve = wanted.min(window as u32 / 4);
-    let budget = window.saturating_sub(reserve as usize + extra);
-    if estimated_request_tokens(&messages, probe) <= budget {
-        return (messages, reserve, false);
-    }
-    let starts_exchange = |m: &Message| m.role == MessageRole::User && m.tool_results.is_empty();
-    let mut trimmed = false;
-    if let Some(last) = messages.iter().rposition(starts_exchange) {
-        let mut chosen = None;
-        for index in (1..=last).filter(|&i| starts_exchange(&messages[i])) {
-            chosen = Some(index);
-            if estimated_request_tokens(&messages[index..], probe) <= budget {
-                break;
-            }
-        }
-        if let Some(index) = chosen {
-            messages.drain(..index);
-            trimmed = true;
-        }
-    }
-    (messages, reserve, trimmed)
 }
 
 #[async_trait::async_trait]
@@ -1479,6 +1443,14 @@ mod fit_tests {
             Decoration::FirstUserPrefix("a".repeat(400)),
             Decoration::Images(vec![]),
         ];
-        assert_eq!(decoration_tokens(&decorations), 101);
+        assert_eq!(
+            decoration_tokens(&decorations, &Conversation::default()),
+            101
+        );
+        assert_eq!(
+            decoration_tokens(&[Decoration::Rehydrate], &Conversation::default()),
+            0,
+            "no persisted images, no rehydrated cost"
+        );
     }
 }

@@ -171,6 +171,7 @@ pub fn to_request(spec: &FanOutSpec, model: &str) -> Result<ForkJoinRequest, Orc
                     .collect(),
                 wait_policy: WaitPolicy::All,
                 concurrency: *count,
+                session_id: None,
             }
         }
         FanOutSpec::Nested {
@@ -222,6 +223,7 @@ pub fn to_request(spec: &FanOutSpec, model: &str) -> Result<ForkJoinRequest, Orc
                 spokes,
                 wait_policy: WaitPolicy::All,
                 concurrency: *coordinators,
+                session_id: None,
             }
         }
     };

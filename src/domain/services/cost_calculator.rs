@@ -40,6 +40,45 @@ pub struct CostBreakdown {
     pub missing_pricing_models: Vec<String>,
 }
 
+/// Every configured failover entry serving each model id (Story 23.6): a model
+/// id served by two entries has no model-only tariff.
+pub fn serving_entries(
+    failover: &crate::domain::models::FailoverConfig,
+) -> HashMap<String, std::collections::BTreeSet<String>> {
+    let mut serving: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
+    let mut add = |provider: &str, model: &str| {
+        serving
+            .entry(model.to_owned())
+            .or_default()
+            .insert(provider.to_owned());
+    };
+    for target in failover.roles.values() {
+        add(&target.provider, &target.model);
+    }
+    for route in &failover.routes {
+        add(&route.provider, &route.model);
+        for alternative in &route.alternatives {
+            add(&alternative.provider, &alternative.model);
+        }
+    }
+    serving
+}
+
+/// Whether a row has no tariff of its own pair and its model id is also served
+/// by another configured entry: the model-only tariff cannot be trusted for it.
+pub fn fallback_is_ambiguous(
+    pricing: &HashMap<String, PricingConfig>,
+    serving: &HashMap<String, std::collections::BTreeSet<String>>,
+    entry: &UsageLedgerEntry,
+) -> bool {
+    !pricing.contains_key(&format!("{}/{}", entry.provider_id, entry.model))
+        && serving.get(&entry.model).is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|provider| provider != &entry.provider_id)
+        })
+}
+
 /// The tariff of one ledger row: the `(provider entry, model)` pair's own
 /// `[pricing."<entry>/<model>"]` first (Story 23.6), else the model's.
 pub(crate) fn entry_pricing<'a>(

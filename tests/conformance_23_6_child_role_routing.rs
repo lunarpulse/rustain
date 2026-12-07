@@ -2012,6 +2012,7 @@ async fn run_wave(world: &World, spokes: Vec<SpokeSpec>) -> Vec<AgentLaunchSpec>
                 spokes,
                 wait_policy: WaitPolicy::All,
                 concurrency,
+                session_id: None,
             },
             CancellationToken::new(),
             None,
@@ -2540,6 +2541,39 @@ async fn a_pinned_spoke_whose_exact_pair_has_a_chain_fails_over_with_receipts() 
         world.rows.total(),
         3,
         "no estimated row on top of the receipts"
+    );
+    world.assert_credentials_stay_home();
+}
+
+/// The denial lives on the DEFINITION (`search` denies Bash), not on the spoke:
+/// a spoke that inherits everything must still not be offered the denied tool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_definitions_tool_denial_applies_to_a_spoke_that_carries_none() {
+    let world = World::new(
+        role_map(),
+        false,
+        Scripts {
+            fg: foreground_script(vec![], &[]),
+            cheap: child_script(&["SPOKEDENY"]),
+            cheap2: unreachable_script(),
+        },
+    )
+    .await;
+    let mut inheriting = with_definition(spoke("plain", "", "CHILDMARK-SPOKEDENY go"), "search");
+    inheriting.tools_allow = ToolPolicy::InheritFromParent;
+
+    let launched = run_wave(&world, vec![inheriting]).await;
+    assert_ne!(
+        launched[0].tools_allow,
+        ToolPolicy::InheritFromParent,
+        "the definition's policy narrowed the spoke's"
+    );
+    let served = world.cheap.with_marker("CHILDMARK-SPOKEDENY");
+    assert!(!served.is_empty(), "the spoke reached the cheap listener");
+    assert!(
+        served
+            .iter()
+            .all(|c| !c.tool_names().contains(&"Bash".to_owned()))
     );
     world.assert_credentials_stay_home();
 }

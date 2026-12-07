@@ -238,6 +238,7 @@ mod tests {
             spokes,
             wait_policy: WaitPolicy::All,
             concurrency,
+            session_id: None,
         }
     }
 

@@ -25,7 +25,7 @@ use crate::domain::services::model_router::ResolvedModel;
 use crate::domain::services::tool_scheduler::{ToolExecutionBound, ToolScheduler};
 
 use super::ask_limits::{AskExecution, Interruption, deadline_elapsed, interruptible};
-use super::failover::{Next, TurnRoute};
+use super::failover::{Next, TERMINAL_GRACE, TurnRoute, estimated_request_tokens};
 
 /// Request-local material assembled for one replacement destination of a
 /// routed turn, from the same canonical turn but for ITS context window.
@@ -260,6 +260,9 @@ struct UnsettledReceipt {
     entry: Option<UsageLedgerEntry>,
     /// Set once the operation is admitted; a drop before admission writes nothing.
     armed: bool,
+    /// Counted from construction (before the provider call can be aborted) until
+    /// the settlement ends: shutdown never sees zero while a receipt is owed.
+    pending: Option<PendingReceipt>,
 }
 
 impl UnsettledReceipt {
@@ -268,6 +271,7 @@ impl UnsettledReceipt {
             ledger,
             entry: Some(entry),
             armed: false,
+            pending: Some(PendingReceipt::new()),
         }
     }
 
@@ -282,6 +286,7 @@ impl UnsettledReceipt {
 
 impl Drop for UnsettledReceipt {
     fn drop(&mut self) {
+        let pending = self.pending.take();
         if !self.armed {
             return;
         }
@@ -294,7 +299,7 @@ impl Drop for UnsettledReceipt {
         };
         entry.timestamp_ms = chrono::Utc::now().timestamp_millis();
         let ledger = Arc::clone(&self.ledger);
-        let pending = PendingReceipt::new();
+        let pending = pending.unwrap_or_else(PendingReceipt::new);
         drop(runtime.spawn(async move {
             let _pending = pending;
             if let Err(e) = ledger.append(entry).await {
@@ -365,16 +370,49 @@ pub(super) async fn await_receipt_settlements(limit: std::time::Duration) -> boo
     }
 }
 
-/// After a routed operation's `TurnComplete`, how long the stream may stay open
-/// before it is abandoned: an HTTP stream can wait for EOF long after the
-/// provider is done, and the receipt must not wait with it.
-#[cfg(not(test))]
-const TERMINAL_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
-#[cfg(test)]
-const TERMINAL_GRACE: std::time::Duration = std::time::Duration::from_millis(20);
-
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Fit a request to ITS window from the same canonical turn, BEFORE decorations
+/// (`extra` tokens) are attached: keep the wanted output reservation when the
+/// request fits with it; otherwise reserve at most a quarter of the window for
+/// output and drop the oldest whole prompt-led exchanges (tool pairs are never
+/// split, the latest user prompt is never dropped) until the rest fits. Returns
+/// the messages, the output reservation and whether history was dropped. If
+/// nothing fits, the largest cut is returned and the caller refuses.
+pub(super) fn fit_destination(
+    mut messages: Vec<Message>,
+    probe: &CompletionOptions,
+    window: u32,
+    wanted: u32,
+    extra: usize,
+) -> (Vec<Message>, u32, bool) {
+    let window = window as usize;
+    if estimated_request_tokens(&messages, probe) + extra + wanted as usize <= window {
+        return (messages, wanted, false);
+    }
+    let reserve = wanted.min(window as u32 / 4);
+    let budget = window.saturating_sub(reserve as usize + extra);
+    if estimated_request_tokens(&messages, probe) <= budget {
+        return (messages, reserve, false);
+    }
+    let starts_exchange = |m: &Message| m.role == MessageRole::User && m.tool_results.is_empty();
+    let mut trimmed = false;
+    if let Some(last) = messages.iter().rposition(starts_exchange) {
+        let mut chosen = None;
+        for index in (1..=last).filter(|&i| starts_exchange(&messages[i])) {
+            chosen = Some(index);
+            if estimated_request_tokens(&messages[index..], probe) <= budget {
+                break;
+            }
+        }
+        if let Some(index) = chosen {
+            messages.drain(..index);
+            trimmed = true;
+        }
+    }
+    (messages, reserve, trimmed)
 }
 
 fn unix_nanos_now() -> Option<u64> {
@@ -738,7 +776,8 @@ pub async fn run_turn_recorded(
             });
             return;
         }
-        if !std::mem::take(&mut switching) {
+        let after_switch = std::mem::take(&mut switching);
+        if !after_switch {
             iteration += 1;
         }
         if iteration > MAX_TOOL_ITERATIONS {
@@ -773,6 +812,35 @@ pub async fn run_turn_recorded(
                 return;
             }
         }
+        // A continuation to the current destination (after a tool result was
+        // appended) passes ITS fit check again before it is admitted.
+        if !after_switch
+            && iteration > 1
+            && let Some(plan) = &plan
+            && let Some(window) = plan.targets()[cursor].context_window
+        {
+            let (fitted, reserve, _) = fit_destination(
+                std::mem::take(&mut messages),
+                &options,
+                window,
+                options.max_tokens,
+                0,
+            );
+            messages = fitted;
+            options.max_tokens = reserve;
+            if estimated_request_tokens(&messages, &options) + reserve as usize > window as usize {
+                send_failover_notice(
+                    &event_tx,
+                    &conversation_id,
+                    NoticeLevel::Error,
+                    format!(
+                        "{}: the request no longer fits the context window of the current model.",
+                        crate::domain::models::failover::REFUSAL_NOTICE_PREFIX
+                    ),
+                );
+                return;
+            }
+        }
         // Steering is taken only at provider-call admission and joins this request
         // alone (after any tool results); canonical history never holds it, so it
         // is never replayed or resent.
@@ -801,6 +869,9 @@ pub async fn run_turn_recorded(
         // A routed turn's terminal chunk is released only after the operation's
         // receipt settled: a failed append never follows a published success.
         let mut held_terminal: Option<StreamChunk> = None;
+        // One absolute deadline for the stream's tail after its TurnComplete.
+        let mut drain_deadline: Option<tokio::time::Instant> = None;
+        let mut drain_expired = false;
         // Model text, reasoning, a tool call or a replay item delivered by this
         // attempt: the irreversible no-replay bit of the whole turn is set from it.
         let mut fragment_seen = false;
@@ -891,9 +962,14 @@ pub async fn run_turn_recorded(
                         }
                     }
                     let next = if plan.is_some() && received_turn_complete {
-                        match tokio::time::timeout(TERMINAL_GRACE, stream.next()).await {
+                        let drain_by = *drain_deadline
+                            .get_or_insert_with(|| tokio::time::Instant::now() + TERMINAL_GRACE);
+                        match tokio::time::timeout_at(drain_by, stream.next()).await {
                             Ok(next) => next,
-                            Err(_) => return Ok::<_, crate::domain::errors::ProviderError>(true),
+                            Err(_) => {
+                                drain_expired = true;
+                                return Ok::<_, crate::domain::errors::ProviderError>(true);
+                            }
                         }
                     } else {
                         stream.next().await
@@ -992,6 +1068,11 @@ pub async fn run_turn_recorded(
             Ok(provider_call.await)
         };
         latched |= fragment_seen;
+        if drain_expired {
+            // The tail was cut off: an earlier snapshot is not the call's final
+            // usage, so nothing is proved and a capped run stops conservatively.
+            attempt_proof = AttemptProof::Unproved;
+        }
         if plan.is_some() && span.trace.is_some() {
             carried_trace = span.trace;
         }
@@ -2272,6 +2353,8 @@ mod local_trace_tests {
     enum Open {
         Stream(Vec<StreamChunk>),
         Pending(Vec<StreamChunk>),
+        /// Chunks, then one more chunk after a delay (a usage frame in the stream's tail).
+        Late(Vec<StreamChunk>, Duration, StreamChunk),
         Fail,
     }
 
@@ -2297,6 +2380,17 @@ mod local_trace_tests {
                         .map(tick)
                         .chain(futures::stream::pending()),
                 )),
+                Open::Late(chunks, delay, late) => {
+                    let (delay, late) = (*delay, late.clone());
+                    Ok(Box::pin(
+                        futures::stream::iter(chunks.clone()).map(tick).chain(
+                            futures::stream::once(async move {
+                                tokio::time::sleep(delay).await;
+                                late
+                            }),
+                        ),
+                    ))
+                }
             }
         }
 
@@ -2634,6 +2728,60 @@ mod local_trace_tests {
             }
         }
         out
+    }
+
+    /// A routed turn whose first usage snapshot precedes the terminal and whose
+    /// final usage frame arrives `delay` after it; returns the settled rows.
+    async fn rows_with_late_usage(delay: Duration) -> Vec<Row> {
+        use crate::domain::models::ModelTarget;
+        use crate::infrastructure::runtime::failover::{FailoverPlan, PlannedTarget};
+        let recorder = Arc::new(Recorder::default());
+        let provider: Arc<dyn StreamingProvider> = Arc::new(Scripted(Open::Late(
+            vec![usage_chunk(5, 1), text(), terminal(StopReason::EndTurn)],
+            delay,
+            usage_chunk(7, 3),
+        )));
+        let plan = FailoverPlan::new(vec![PlannedTarget {
+            target: ModelTarget::new("scripted", "test"),
+            provider: Arc::clone(&provider),
+            context_window: Some(100_000),
+        }]);
+        let (fut, _rx) = turn_routed(
+            Wiring {
+                provider,
+                security: Arc::new(crate::adapters::noop::NoOpSecurity),
+                tools: Arc::new(crate::adapters::noop::NoOpToolSet),
+                gate: Gate::Open,
+                ask: None,
+                cancel: CancellationToken::new(),
+            },
+            &recorder,
+            false,
+            TurnRoute::Failover(plan),
+        );
+        tokio::time::timeout(Duration::from_secs(5), fut)
+            .await
+            .expect("the turn settles");
+        held(&recorder.rows).clone()
+    }
+
+    #[tokio::test]
+    async fn a_usage_frame_inside_the_drain_deadline_is_the_calls_final_proved_usage() {
+        assert_eq!(
+            rows_with_late_usage(Duration::from_millis(5)).await,
+            vec![(7, 3, Some(UsageProvenance::Observed))]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_usage_frame_after_the_drain_deadline_leaves_the_call_unproved() {
+        let rows = rows_with_late_usage(Duration::from_secs(30)).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].2,
+            Some(UsageProvenance::Unknown),
+            "an earlier snapshot is never priced as final"
+        );
     }
 
     #[tokio::test]

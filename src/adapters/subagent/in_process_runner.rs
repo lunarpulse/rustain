@@ -1722,6 +1722,7 @@ async fn run_child(
         #[cfg(feature = "session-visit")]
         let mut visit_stream_failed = false;
         let mut received_turn_complete = false;
+        let mut terminal_deadline: Option<tokio::time::Instant> = None;
         let mut stop_reason = StopReason::EndTurn;
 
         loop {
@@ -1878,14 +1879,27 @@ async fn run_child(
                            maybe_chunk = async {
                                // Policy lives as long as the stream: internal reissues obey it too.
                                if routing.is_some() {
-                                   crate::adapters::provider::NO_AMBIGUOUS_RESEND.scope(true, stream.next()).await
+                                   let next = crate::adapters::provider::NO_AMBIGUOUS_RESEND.scope(true, stream.next());
+                                   match terminal_deadline {
+                                       // One absolute grace after TurnComplete, usage drained inside it.
+                                       Some(deadline) => match tokio::time::timeout_at(deadline, next).await {
+                                           Ok(next) => (next, false),
+                                           Err(_) => (None, true),
+                                       },
+                                       None => (next.await, false),
+                                   }
                                } else {
-                                   stream.next().await
+                                   (stream.next().await, false)
                                }
                            } => {
                                match maybe_chunk {
-                                   Some(c) => c,
-                                   None => break,
+                                   (Some(c), _) => c,
+                                   (None, expired) => {
+                                       if expired && let Some(attempt) = receipt.as_mut() {
+                                           attempt.abandoned();
+                                       }
+                                       break;
+                                   }
                                }
                            }
                        };
@@ -1908,6 +1922,12 @@ async fn run_child(
                 StreamChunk::TurnComplete { stop_reason: sr } => {
                     received_turn_complete = true;
                     stop_reason = sr.clone();
+                    if routing.is_some() && terminal_deadline.is_none() {
+                        terminal_deadline = Some(
+                            tokio::time::Instant::now()
+                                + crate::infrastructure::runtime::failover::TERMINAL_GRACE,
+                        );
+                    }
                 }
                 StreamChunk::Usage { usage, .. } => {
                     child_state.update_metrics(|m| {
@@ -5706,6 +5726,7 @@ mod tests {
             }],
             wait_policy: crate::domain::models::WaitPolicy::All,
             concurrency: 1,
+            session_id: None,
         }
     }
 
@@ -7428,6 +7449,7 @@ mod tests {
                     ],
                     wait_policy: crate::domain::models::WaitPolicy::All,
                     concurrency: 2,
+                    session_id: None,
                 };
                 crate::infrastructure::runtime::event_loop::spawn_wave_run(
                     executor as Arc<dyn crate::domain::ports::Orchestrator>,
@@ -7829,6 +7851,7 @@ mod tests {
                     ],
                     wait_policy: crate::domain::models::WaitPolicy::All,
                     concurrency: 2,
+                    session_id: None,
                 };
                 crate::infrastructure::runtime::event_loop::spawn_wave_run(
                     executor as Arc<dyn crate::domain::ports::Orchestrator>,
@@ -9416,6 +9439,7 @@ mod tests {
             ],
             wait_policy: crate::domain::models::WaitPolicy::All,
             concurrency: 1,
+            session_id: None,
         };
         let run = executor
             .run_fork_join_run(request, CancellationToken::new(), None)
@@ -10762,5 +10786,72 @@ mod tests {
             offered_tools(registry, &ToolPolicy::InheritFromParent, None).len(),
             2
         );
+    }
+
+    /// A routed child whose stream never ends after TurnComplete is abandoned
+    /// after one absolute grace and still completes.
+    #[tokio::test]
+    async fn a_routed_child_abandons_a_stream_that_never_ends_after_turn_complete() {
+        struct Endless;
+        #[async_trait::async_trait]
+        impl StreamingProvider for Endless {
+            fn default_context_window(&self, _model: &str) -> Option<u32> {
+                Some(100_000)
+            }
+            async fn stream_completion(
+                &self,
+                _messages: Vec<Message>,
+                _options: CompletionOptions,
+            ) -> Result<BoxStream<'static, StreamChunk>, crate::domain::errors::ProviderError>
+            {
+                let head = vec![
+                    StreamChunk::Text {
+                        content: "done".into(),
+                        parent_tool_use_id: None,
+                    },
+                    StreamChunk::TurnComplete {
+                        stop_reason: crate::domain::models::StopReason::EndTurn,
+                    },
+                ];
+                Ok(Box::pin(
+                    futures::stream::iter(head).chain(futures::stream::pending()),
+                ))
+            }
+            async fn abort(&self) -> Result<(), crate::domain::errors::ProviderError> {
+                Ok(())
+            }
+            fn provider_id(&self) -> String {
+                "a".into()
+            }
+            fn list_models(&self) -> Vec<ModelDescriptor> {
+                vec![]
+            }
+            async fn health_check(&self) -> Result<(), crate::domain::errors::ProviderError> {
+                Ok(())
+            }
+            async fn connectivity_probe(
+                &self,
+            ) -> Result<crate::domain::ports::ProbeOutcome, crate::domain::errors::ProviderError>
+            {
+                Ok(crate::domain::ports::ProbeOutcome {
+                    latency: std::time::Duration::ZERO,
+                })
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let provider: Arc<dyn StreamingProvider> = Arc::new(PinnedOnly(Arc::new(Endless)));
+        let (runner, _, _) = make_runner_with_provider(tmp.path(), false, provider).await;
+        let mut spec = isolated_launch_spec("PROMPT");
+        spec.isolated = false;
+        spec.model_route = Some(crate::domain::models::failover::ChildRoute {
+            role: "search".into(),
+            session_id: "sess".into(),
+            targets: vec![crate::domain::models::ModelTarget::new("a", "m")],
+        });
+        let mut handle = runner
+            .launch(spec, CancellationToken::new(), None, AgentId::new())
+            .await
+            .unwrap();
+        assert_eq!(await_terminal(&mut handle).await, NodeState::Completed);
     }
 }
