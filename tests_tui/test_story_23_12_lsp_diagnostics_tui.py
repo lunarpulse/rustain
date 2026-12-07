@@ -317,7 +317,7 @@ def _toml_list(items) -> str:
 class World:
     """Operator config dir + program dir + probe (under HOME: the target tmp chain is group-writable)."""
 
-    def __init__(self, provider: Provider, mode="normal", extra=None, real=None, tui_env=None):
+    def __init__(self, provider: Provider, mode="normal", extra=None, real=None, tui_env=None, sysroot=None):
         self._root = tempfile.TemporaryDirectory(prefix=".rustain_lsp_", dir=Path.home())
         root = Path(os.path.realpath(self._root.name))
         self.cfg, self.bin = root / "cfg", root / "bin"
@@ -338,7 +338,8 @@ class World:
         registry.write_text(
             "[[server]]\nlanguage_id = \"rust\"\nextensions = [\"rs\"]\n"
             f"command = {json.dumps(command)}\nargs = [{_toml_list(args)}]\n"
-            f"read_paths = [{_toml_list(reads)}]\n")
+            f"read_paths = [{_toml_list(reads)}]\n"
+            + (f'initialization = "rust-project"\nsysroot = {json.dumps(sysroot)}\n' if sysroot else ""))
         registry.chmod(0o600)
         allow = ["Read", "Write", "Edit", "Bash", "Glob", "Grep", "Diagnostics"]
         (self.cfg / "config.toml").write_text(
@@ -508,20 +509,53 @@ def _real_rust_analyzer():
     return None
 
 
-def test_real_rust_analyzer_reports_a_broken_snippet_and_a_clean_fixed_one(run_exchange):
-    real = _real_rust_analyzer()
+def _rustc_sysroot() -> str | None:
+    import subprocess
+    try:
+        out = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return os.path.realpath(out.stdout.strip()) if out.returncode == 0 and out.stdout.strip() else None
+
+
+def _real_setup():
+    real, sysroot = _real_rust_analyzer(), _rustc_sysroot()
     if real is None:
         pytest.skip("SKIPPED: no rust-analyzer binary under ~/.rustup/toolchains")
-    broken = 'fn main() { let x: u32 = "s"; let = ; }\n'
+    if sysroot is None:
+        pytest.skip("SKIPPED: `rustc --print sysroot` is unavailable")
+    return real, sysroot
+
+
+def test_real_rust_analyzer_with_a_rust_project_setup_finds_type_and_syntax_errors(run_exchange):
+    real, sysroot = _real_setup()
+    mismatch = 'fn main() { let x: u32 = "s"; }\n'
     fixed_src = "fn main() { let x: u32 = 1; let _ = x; }\n"
+    syntax = "fn main( {\n"
     provider, screen, workspace, world = run_exchange([
-        write("a.rs", broken), diagnostics("a.rs"),
+        write("a.rs", mismatch), diagnostics("a.rs"),
         write("a.rs", fixed_src), diagnostics("a.rs"),
-    ], real=real)
+        write("b.rs", syntax), diagnostics("b.rs"),
+    ], real=real, sysroot=sysroot)
     _require_offered(provider)
     results = _results(provider)
-    bad, fixed = results[1], results[3]
-    report = (f"REAL SERVER {real[0]} returned\n  broken snippet -> {bad!r}\n  fixed snippet  -> {fixed!r}")
+    bad, fixed, broken = results[1], results[3], results[5]
+    report = (f"REAL SERVER {real[0]} (sysroot {sysroot}) returned\n  type mismatch -> {bad!r}\n"
+              f"  fixed snippet -> {fixed!r}\n  syntax error  -> {broken!r}")
     print(report)
-    assert FOUND_MARK in bad, f"the product contract says a broken file yields findings; {report}"
-    assert CLEAN_MARK in fixed, f"the product contract says the fixed file is explicitly clean; {report}"
+    assert FOUND_MARK in bad and "E0308" in bad, f"a type mismatch must yield an E0308 finding; {report}"
+    assert CLEAN_MARK in fixed, f"the fixed file must be explicitly clean; {report}"
+    assert FOUND_MARK in broken, f"a syntax error must yield findings; {report}"
+
+
+def test_real_rust_analyzer_without_the_setup_is_reported_not_asserted(run_exchange):
+    real, _sysroot = _real_setup()
+    provider, screen, workspace, world = run_exchange([
+        write("a.rs", 'fn main() { let x: u32 = "s"; }\n'), diagnostics("a.rs"),
+    ], real=real)
+    _require_offered(provider)
+    text = _results(provider)[1]
+    # Docs say an unconfigured rust-analyzer can yield a false clean; nothing is asserted on that
+    # verdict, only reported so the evidence shows what the product returned.
+    print(f"REAL SERVER {real[0]} registered WITHOUT `initialization` returned: {text!r}"
+          f" ({'plain clean' if CLEAN_MARK in text else 'not a plain clean'})")
