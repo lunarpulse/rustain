@@ -926,16 +926,27 @@ impl LocalTurnDriver {
                         &tool_defs,
                     )
                     .await;
+                let system_prompt =
+                    crate::domain::services::skill_context::assemble_system_prompt_with_agent(
+                        &persona_prompt,
+                        agent_body,
+                        catalog.block.as_deref(),
+                        activation,
+                        workspace_path,
+                    );
+                let probe = CompletionOptions {
+                    session_id: None,
+                    model: String::new(),
+                    max_tokens: 0,
+                    system_prompt: system_prompt.clone(),
+                    temperature: None,
+                    tools: tool_defs.clone(),
+                };
+                let (alternate, max_tokens) = fit_destination(alternate, &probe, window, 8192);
                 destinations.push(Some(turn::DestinationRequest {
                     messages: alternate,
-                    system_prompt:
-                        crate::domain::services::skill_context::assemble_system_prompt_with_agent(
-                            &persona_prompt,
-                            agent_body,
-                            catalog.block.as_deref(),
-                            activation,
-                            workspace_path,
-                        ),
+                    system_prompt,
+                    max_tokens,
                 }));
             }
         }
@@ -1046,6 +1057,44 @@ impl LocalTurnDriver {
         state.status = StatusState::Streaming;
         state.needs_redraw = true;
     }
+}
+
+/// Fit a destination's request to ITS window from the same canonical turn: keep
+/// the wanted output reservation when the request fits with it; otherwise
+/// reserve at most a quarter of the window for output and drop the oldest whole
+/// prompt-led exchanges (tool pairs are never split, the latest user prompt is
+/// never dropped) until the rest fits. If nothing fits, the largest cut is
+/// returned and the switch's fit check refuses it.
+fn fit_destination(
+    mut messages: Vec<Message>,
+    probe: &CompletionOptions,
+    window: u32,
+    wanted: u32,
+) -> (Vec<Message>, u32) {
+    use crate::infrastructure::runtime::failover::estimated_request_tokens;
+    let window = window as usize;
+    if estimated_request_tokens(&messages, probe) + wanted as usize <= window {
+        return (messages, wanted);
+    }
+    let reserve = wanted.min(window as u32 / 4);
+    let budget = window.saturating_sub(reserve as usize);
+    if estimated_request_tokens(&messages, probe) <= budget {
+        return (messages, reserve);
+    }
+    let starts_exchange = |m: &Message| m.role == MessageRole::User && m.tool_results.is_empty();
+    if let Some(last) = messages.iter().rposition(starts_exchange) {
+        let mut chosen = None;
+        for index in (1..=last).filter(|&i| starts_exchange(&messages[i])) {
+            chosen = Some(index);
+            if estimated_request_tokens(&messages[index..], probe) <= budget {
+                break;
+            }
+        }
+        if let Some(index) = chosen {
+            messages.drain(..index);
+        }
+    }
+    (messages, reserve)
 }
 
 #[async_trait::async_trait]

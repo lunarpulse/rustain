@@ -32,6 +32,9 @@ use super::failover::{Next, TurnRoute};
 pub(super) struct DestinationRequest {
     pub(super) messages: Vec<Message>,
     pub(super) system_prompt: String,
+    /// The output reservation that fits the destination's window with the
+    /// fitted request.
+    pub(super) max_tokens: u32,
 }
 
 tokio::task_local! {
@@ -1636,12 +1639,16 @@ pub async fn run_turn_recorded(
                     // The replacement's own assembly (history trimmed to its window, its
                     // skill catalog cap) replaces the request-local material; it is the
                     // same canonical turn, and nothing was delivered yet (`latched`).
-                    let rebuilt: Option<(Vec<Message>, String)> =
+                    let rebuilt: Option<(Vec<Message>, String, u32)> =
                         if steering.is_some() && accounting.is_ok() {
                             DESTINATIONS
                                 .try_with(|all| {
                                     all.get(cursor).and_then(Option::as_ref).map(|request| {
-                                        (request.messages.clone(), request.system_prompt.clone())
+                                        (
+                                            request.messages.clone(),
+                                            request.system_prompt.clone(),
+                                            request.max_tokens,
+                                        )
                                     })
                                 })
                                 .ok()
@@ -1653,9 +1660,10 @@ pub async fn run_turn_recorded(
                         Next::Stop(crate::domain::models::failover::StopCause::Refused(
                             "this attempt's usage receipt could not be settled",
                         ))
-                    } else if let Some((alternate, prompt)) = &rebuilt {
+                    } else if let Some((alternate, prompt, max_tokens)) = &rebuilt {
                         let mut probe = options.clone();
                         probe.system_prompt.clone_from(prompt);
+                        probe.max_tokens = *max_tokens;
                         plan.next(cursor, &e, latched, alternate, &probe)
                     } else {
                         plan.next(cursor, &e, latched, &messages, &options)
@@ -1668,9 +1676,10 @@ pub async fn run_turn_recorded(
                             pending_switch_notice = Some(render_switch(None, from, to, reason));
                             cursor += 1;
                             options.model = plan.targets()[cursor].target.model.clone();
-                            if let Some((alternate, prompt)) = rebuilt {
+                            if let Some((alternate, prompt, max_tokens)) = rebuilt {
                                 messages = alternate;
                                 options.system_prompt = prompt;
+                                options.max_tokens = max_tokens;
                             }
                             carried_trace = span.trace;
                             // The turn that is persisted names the model that answers.
