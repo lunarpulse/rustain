@@ -48,7 +48,10 @@ pub struct WindowingAssembler {
 
 impl ContextAssemblerPort for WindowingAssembler {
     fn assemble(&self, conversation: &Conversation, budget: AssemblyBudget) -> AssembledContext {
-        let turns = &conversation.turns;
+        // A display-only typed partial (a cancelled turn kept for the Stage) is
+        // never grouped, counted or windowed.
+        let durable = conversation.durable_turns();
+        let turns = &*durable;
         // Passthrough baseline — the apples-to-apples comparison for token
         // savings and the degenerate-case fallback.
         let passthrough = build_api_messages(conversation);

@@ -286,10 +286,11 @@ use crate::domain::ports::{
 };
 use crate::domain::services::message_builder;
 use crate::domain::services::plan_mode_injector::PlanModeInjector;
-use crate::domain::services::reducer::{reduce, update_streaming_mirror};
+use crate::domain::services::reducer::update_streaming_mirror;
 use crate::domain::services::turn_queue::TurnQueue;
 use crate::infrastructure::runtime::app_context::AppContext;
 use crate::infrastructure::runtime::app_state::AppState;
+use crate::infrastructure::runtime::provider_chunk;
 use crate::infrastructure::runtime::turn;
 
 // Context-warning handlers extracted to `crate::adapters::tui::handlers::context_warning`
@@ -4467,20 +4468,16 @@ pub async fn run(
                             }
                             // Active tab — apply chunk via reduce() + mirror sync
                             let clock = tab_manager.active_tab().clock.clone();
-                            let action = reduce(
+                            let provider_chunk::Applied { action, committed } = provider_chunk::apply_chunk(
                                 &mut tab_manager.active_tab_mut().reducer,
+                                &mut streaming,
+                                &mut conversation,
                                 chunk,
                                 &*clock,
                             );
-                            update_streaming_mirror(&tab_manager.active_tab().reducer, &mut streaming);
-
-                            // Propagate pending usage to conversation clone
-                            if let Some(usage) = tab_manager.active_tab_mut().reducer.pending_usage.take() {
-                                conversation.usage = Some(usage);
-                            }
 
                             // Drain committed turn into the conversation clone (syncs to tab_manager via save_active_tab)
-                            if let Some(committed) = tab_manager.active_tab_mut().reducer.committed_turn.take() {
+                            if let Some(committed) = committed {
                                 #[cfg(feature = "session-visit")]
                                 let committed = {
                                     let mut committed = committed;
@@ -4492,16 +4489,15 @@ pub async fn run(
                                     ).await;
                                     committed
                                 };
-                                conversation.turns.push(committed);
-                                conversation.rebuild_messages_mirror();
+                                provider_chunk::commit_turn(&mut conversation, committed);
                             }
                             #[cfg(feature = "session-visit")]
                             if owned_completion {
                                 turn_lifecycle.discard_visit_offers(&conversation_id);
                             }
                             // Compute title-generation trigger after committed turn is drained
-                            let title_trigger = conversation.turns.len() == 2
-                                && conversation.title.is_empty();
+                            let title_trigger = conversation.title.is_empty()
+                                && conversation.durable_turn_count() == 2;
 
                             match action {
                                 ChunkAction::NeedsRedraw => {
@@ -4715,22 +4711,19 @@ pub async fn run(
                             }
                         } else if let Some(tab) = tab_manager.find_by_conversation_mut(&conversation_id) {
                             // Background tab — route chunk via reduce() + mirror sync
-                            let action = reduce(
+                            let bg_clock = tab.clock.clone();
+                            let provider_chunk::Applied { action, committed } = provider_chunk::apply_chunk(
                                 &mut tab.reducer,
+                                &mut tab.streaming,
+                                &mut tab.conversation,
                                 chunk,
-                                &*tab.clock.clone(),
+                                &*bg_clock,
                             );
-                            update_streaming_mirror(&tab.reducer, &mut tab.streaming);
-
-                            // Propagate pending usage to conversation
-                            if let Some(usage) = tab.reducer.pending_usage.take() {
-                                tab.conversation.usage = Some(usage);
-                            }
                             let bg_owned = completed_model.is_some();
                             let mut bg_stop = None;
 
                             // Drain committed turn into Conversation.turns
-                            if let Some(mut committed) = tab.reducer.committed_turn.take() {
+                            if let Some(mut committed) = committed {
                                 if let Some(model) = completed_model {
                                     committed.model = model;
                                 }
@@ -4741,8 +4734,7 @@ pub async fn run(
                                     &mut committed,
                                 ).await;
                                 bg_stop = committed.stop_reason.clone();
-                                tab.conversation.turns.push(committed);
-                                tab.conversation.rebuild_messages_mirror();
+                                provider_chunk::commit_turn(&mut tab.conversation, committed);
                             }
                             #[cfg(feature = "session-visit")]
                             if owned_completion {
@@ -4750,8 +4742,8 @@ pub async fn run(
                             }
 
                             // Compute title-generation trigger after committed turn is drained
-                            let bg_title_trigger = tab.conversation.turns.len() == 2
-                                && tab.conversation.title.is_empty();
+                            let bg_title_trigger = tab.conversation.title.is_empty()
+                                && tab.conversation.durable_turn_count() == 2;
 
                             if let ChunkAction::TurnComplete { persist, .. } = action {
                                 // FR191: one terminal notice per settled background-tab turn

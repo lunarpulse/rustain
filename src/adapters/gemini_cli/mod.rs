@@ -912,4 +912,252 @@ mod tests {
         );
         assert_eq!(base_url(Some("  ")), base_url(None));
     }
+
+    /// 22-0a AC6: a thought, call, EOF or `[DONE]` closes the contiguous visible
+    /// run before it. Every case enters through `stream_completion` over a
+    /// loopback SSE server, so framing, EOF/`[DONE]`, retry and replay are the
+    /// production ones.
+    mod ac6_run_boundaries {
+        use super::*;
+        use serde_json::{Value, json};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const FLASH: &str = "gemini-2.5-flash";
+        const PRO: &str = "gemini-2.5-pro";
+
+        fn text(t: &str) -> Value {
+            json!({ "text": t })
+        }
+        fn thought(t: &str) -> Value {
+            json!({ "text": t, "thought": true })
+        }
+        fn signed(mut part: Value, signature: &str) -> Value {
+            part["thoughtSignature"] = json!(signature);
+            part
+        }
+        fn call(id: &str) -> Value {
+            json!({ "functionCall": { "id": id, "name": "read", "args": { "p": 1 } } })
+        }
+
+        struct Run {
+            /// `X:` Text, `T:` Thinking, `U:` ToolUse, `E:` Error, `END:` stop.
+            shape: Vec<String>,
+            replay: Option<Value>,
+            requests: usize,
+        }
+
+        /// One part per frame, then a `STOP` frame; the body ends with `[DONE]`
+        /// (`done`) or at EOF.
+        async fn run(model: &str, parts: &[Value], done: bool) -> Run {
+            let (handle, _refresh, _dir) = stored_oauth(PROVIDER_KIND, false, identity()).await;
+            let server = MockServer::start().await;
+            let mut body = String::new();
+            for part in parts {
+                let frame = json!({"response": {"candidates": [{"content": {"parts": [part]}}]}});
+                body.push_str(&format!("data: {frame}\n\n"));
+            }
+            body.push_str(
+                "data: {\"response\":{\"candidates\":[{\"finishReason\":\"STOP\"}]}}\n\n",
+            );
+            if done {
+                body.push_str("data: [DONE]\n\n");
+            }
+            Mock::given(method("POST"))
+                .and(path("/v1internal:streamGenerateContent"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .mount(&server)
+                .await;
+            let adapter = GeminiCliAdapter::new(handle, server.uri()).unwrap();
+            let chunks = within(async {
+                adapter
+                    .stream_completion(vec![user("hi")], options(model))
+                    .await
+                    .unwrap()
+                    .collect::<Vec<_>>()
+                    .await
+            })
+            .await;
+            let mut shape = Vec::new();
+            let mut replay = None;
+            for chunk in chunks {
+                match chunk {
+                    StreamChunk::Text { content, .. } => shape.push(format!("X:{content}")),
+                    StreamChunk::Thinking { content, .. } => shape.push(format!("T:{content}")),
+                    StreamChunk::ToolUse { id, .. } => shape.push(format!("U:{id}")),
+                    StreamChunk::Error { content } => shape.push(format!("E:{content}")),
+                    StreamChunk::TurnComplete { stop_reason } => {
+                        shape.push(format!("END:{stop_reason:?}"));
+                    }
+                    StreamChunk::ProviderReplay { item } => {
+                        replay = Some(item.payload["gemini_parts"].clone());
+                    }
+                    _ => {}
+                }
+            }
+            let requests = server.received_requests().await.unwrap().len();
+            Run {
+                shape,
+                replay,
+                requests,
+            }
+        }
+
+        const END: &str = "END:EndTurn";
+
+        /// The same expectation on both terminals (real EOF and `[DONE]`).
+        async fn both(model: &str, parts: &[Value]) -> Run {
+            let eof = run(model, parts, false).await;
+            let done = run(model, parts, true).await;
+            assert_eq!(eof.shape, done.shape, "EOF and [DONE] agree");
+            assert_eq!(eof.replay, done.replay, "EOF and [DONE] agree on replay");
+            assert_eq!(eof.requests, done.requests);
+            done
+        }
+
+        #[tokio::test]
+        async fn pending_prefix_resolves_before_a_thought_and_the_next_text_is_a_fresh_run() {
+            let r = both(FLASH, &[text("{"), thought("B"), text("answer")]).await;
+            assert_eq!(r.shape, ["X:{", "T:B", "X:answer", END]);
+            assert_eq!(
+                r.replay,
+                Some(json!([{"text":"{"},{"thought":true,"text":"B"},{"text":"answer"}]))
+            );
+        }
+
+        #[tokio::test]
+        async fn a_signature_only_frame_stays_with_the_pending_text_not_the_thought_or_call() {
+            let sig = json!({ "text": "", "thoughtSignature": "S1" });
+            let r = both(FLASH, &[text("{"), sig.clone(), thought("B")]).await;
+            assert_eq!(r.shape, ["X:{", "T:B", END]);
+            assert_eq!(
+                r.replay,
+                Some(json!([{"text":"{","thoughtSignature":"S1"},{"thought":true,"text":"B"}]))
+            );
+            let r = both(FLASH, &[text("{"), sig, call("c1")]).await;
+            assert_eq!(r.shape, ["X:{", "U:c1", "END:ToolUse"]);
+            assert_eq!(
+                r.replay,
+                Some(json!([
+                    {"text":"{","thoughtSignature":"S1"},
+                    {"functionCall":{"name":"read","args":{"p":1}},"callId":"c1"}
+                ]))
+            );
+        }
+
+        #[tokio::test]
+        async fn eof_only_release_and_a_call_keep_the_ordinary_prefix() {
+            let r = both(FLASH, &[text("{")]).await;
+            assert_eq!(r.shape, ["X:{", END]);
+            let r = both(FLASH, &[text("{"), call("c1")]).await;
+            assert_eq!(r.shape, ["X:{", "U:c1", "END:ToolUse"]);
+        }
+
+        #[tokio::test]
+        async fn a_recognized_incomplete_leak_is_removed_not_turned_into_thinking() {
+            let leak = text(r#"{"thought": "unterminated"#);
+            let r = both(FLASH, &[leak.clone(), thought("B"), text("answer")]).await;
+            assert_eq!(r.shape, ["T:B", "X:answer", END]);
+            assert_eq!(
+                r.replay,
+                Some(json!([{"thought":true,"text":"B"},{"text":"answer"}]))
+            );
+            let r = both(FLASH, &[leak, call("c1")]).await;
+            assert_eq!(r.shape, ["U:c1", "END:ToolUse"]);
+            // A complete leak drops only its recognized prefix.
+            let r = both(FLASH, &[text(r#"{"thought":"p"}ok"#), thought("B")]).await;
+            assert_eq!(r.shape, ["X:ok", "T:B", END]);
+        }
+
+        #[tokio::test]
+        async fn a_non_flash_model_never_holds_prose_back() {
+            let r = both(PRO, &[text("{"), thought("B"), text("answer")]).await;
+            assert_eq!(r.shape, ["X:{", "T:B", "X:answer", END]);
+            let r = both(PRO, &[thought("B"), text("answer")]).await;
+            assert_eq!(r.shape, ["T:B", "X:answer", END]);
+        }
+
+        #[tokio::test]
+        async fn same_run_continuation_is_not_split() {
+            // `{"thou` stays pending until the object closes, then drops its
+            // recognized prefix and keeps the suffix of the same run.
+            let r = both(FLASH, &[text("{\"thou"), text("ght\":\"x\"} ok")]).await;
+            assert_eq!(r.shape, ["X: ok", END]);
+        }
+
+        #[tokio::test]
+        async fn the_prelude_table_holds_on_both_terminals_and_both_profiles() {
+            for model in [FLASH, PRO] {
+                // ws → meaningful thought → meaningful text
+                let r = both(model, &[text("\n"), thought("T"), text("A")]).await;
+                assert_eq!(r.shape, ["X:\n", "T:T", "X:A", END], "{model}");
+                assert_eq!(
+                    r.replay,
+                    Some(json!([{"text":"\n"},{"thought":true,"text":"T"},{"text":"A"}]))
+                );
+                // ws → blank thought → meaningful text
+                let r = both(model, &[text("\n"), thought(" "), text("A")]).await;
+                assert_eq!(r.shape, ["X:\n", "X:A", END], "{model}");
+                assert_eq!(
+                    r.replay,
+                    Some(json!([{"text":"\n"},{"thought":true,"text":" "},{"text":"A"}]))
+                );
+                // ws → function call
+                let r = both(model, &[text("\n"), call("c1")]).await;
+                assert_eq!(r.shape, ["X:\n", "U:c1", "END:ToolUse"], "{model}");
+                assert_eq!(
+                    r.replay,
+                    Some(json!([
+                        {"text":"\n"},
+                        {"functionCall":{"name":"read","args":{"p":1}},"callId":"c1"}
+                    ]))
+                );
+                // blank thought → meaningful text → later meaningful thought
+                let r = both(model, &[thought(" "), text("A"), thought("T")]).await;
+                assert_eq!(r.shape, ["X:A", "T:T", END], "{model}");
+                assert_eq!(
+                    r.replay,
+                    Some(json!([
+                        {"thought":true,"text":" "},{"text":"A"},{"thought":true,"text":"T"}
+                    ]))
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn whitespace_then_thinking_only_ends_in_the_existing_outcomes() {
+            for model in [FLASH, PRO] {
+                // ws → unsigned blank thought: empty attempt, retried, nothing public.
+                for done in [false, true] {
+                    let r = run(model, &[text("\n"), thought(" ")], done).await;
+                    assert_eq!(r.requests, 1 + usize::from(retry::EMPTY_RETRIES), "{model}");
+                    assert!(
+                        !r.shape
+                            .iter()
+                            .any(|c| c.starts_with(['X', 'T', 'U']) || c == END),
+                        "{:?}",
+                        r.shape
+                    );
+                    assert_eq!(r.replay, None);
+                }
+                // ws → meaningful thought: the Thinking bytes, then THOUGHT_ONLY.
+                for done in [false, true] {
+                    let r = run(model, &[text("\n"), thought("T")], done).await;
+                    assert_eq!(r.requests, 1);
+                    assert_eq!(r.shape.len(), 2, "{:?}", r.shape);
+                    assert_eq!(r.shape[0], "T:T");
+                    assert!(r.shape[1].starts_with("E:") && r.shape[1].contains("thought-only"));
+                    assert_eq!(r.replay, None);
+                }
+                // ws → signed blank thought: THOUGHT_ONLY, nothing fabricated.
+                for done in [false, true] {
+                    let r = run(model, &[text("\n"), signed(thought(" "), "S")], done).await;
+                    assert_eq!(r.requests, 1);
+                    assert_eq!(r.shape.len(), 1, "{:?}", r.shape);
+                    assert!(r.shape[0].starts_with("E:") && r.shape[0].contains("thought-only"));
+                    assert_eq!(r.replay, None);
+                }
+            }
+        }
+    }
 }

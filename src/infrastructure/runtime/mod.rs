@@ -25,6 +25,7 @@ pub(crate) mod model_fallback;
 pub(crate) mod notice_actions;
 pub mod panel_bridge;
 pub mod peer_bridge;
+pub mod provider_chunk;
 pub(crate) mod quit_guard;
 pub mod recipient_view;
 pub(crate) mod recovery_prompt;
