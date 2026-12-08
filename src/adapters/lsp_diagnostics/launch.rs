@@ -89,11 +89,7 @@ pub(super) async fn run_check(
     // the tools cannot write) when there is one; otherwise under the temp directory, which
     // the sandbox refuses to grant when it is a tool-writable root.
     let private = if rust_project {
-        let base = crate::infrastructure::utils::env_var_trimmed("XDG_RUNTIME_DIR")
-            .map(std::path::PathBuf::from)
-            .filter(|dir| dir.is_absolute() && dir.is_dir())
-            .unwrap_or_else(std::env::temp_dir);
-        builder.tempdir_in(base)
+        builder.tempdir_in(project_base())
     } else {
         builder.tempdir()
     }
@@ -252,6 +248,32 @@ fn client_failure(error: ClientError) -> DiagnosticsError {
             "could not establish that the language server loaded the project",
         ),
     }
+}
+
+/// Where a project server's private directory lives: the user's runtime directory, else a
+/// `lsp-runtime` directory (owner-only) in the application data directory — neither is a root
+/// the tools can write — and only as a last resort the temp directory, which the sandbox
+/// refuses to grant when tool commands can write it.
+fn project_base() -> std::path::PathBuf {
+    use std::os::unix::fs::DirBuilderExt as _;
+    if let Some(dir) = crate::infrastructure::utils::env_var_trimmed("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|dir| dir.is_absolute() && dir.is_dir())
+    {
+        return dir;
+    }
+    if let Ok(data) = crate::infrastructure::paths::data_dir_path() {
+        let dir = data.join("lsp-runtime");
+        if std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .is_ok()
+        {
+            return dir;
+        }
+    }
+    std::env::temp_dir()
 }
 
 /// Create `path` (owner-only, never overwriting) with `text`.

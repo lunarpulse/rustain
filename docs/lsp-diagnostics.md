@@ -36,9 +36,9 @@ setup, never free-form JSON from the registry; Rust file types only) the client 
   proof does not arrive in time the call fails with "could not establish that the language server loaded
   the project"; it is never reported as clean.
 
-The private directory is created under `XDG_RUNTIME_DIR`; where that is unset the temp directory is used
-and the sandbox refuses the grant when the temp directory is writable by tool commands, so such a host
-reports confinement unavailable. A server registered without `initialization` is asked the bare protocol
+The private directory is created under `XDG_RUNTIME_DIR`, else under `lsp-runtime` in the application data
+directory; only as a last resort the temp directory is used, and the sandbox refuses that grant when tool
+commands can write it (the host then reports confinement unavailable). A server registered without `initialization` is asked the bare protocol
 question and its empty answer is trusted only as far as that server's pull diagnostics can be.
 
 There is no `env` key: the server starts with an empty environment, so no credential can be forwarded.
