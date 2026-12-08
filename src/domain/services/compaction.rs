@@ -452,3 +452,35 @@ mod tests {
         );
     }
 }
+
+/// Story 22.0b AC1: the compaction transcript carries each assistant row's
+/// answer, never its thinking.
+#[cfg(test)]
+mod thinking_hygiene_tests {
+    use super::*;
+    use crate::domain::models::MessageRole;
+    use crate::domain::models::conversation::ChatMessage;
+    use crate::domain::services::thinking_fixture::{
+        ANSWER_1, ANSWER_2, THINK_1, THINK_2, marked_conversation,
+    };
+
+    #[test]
+    fn the_prompt_input_carries_the_answer_and_no_thinking() {
+        let mut conversation = marked_conversation();
+        conversation.messages.push(ChatMessage {
+            id: "next".into(),
+            role: MessageRole::User,
+            content: "next".into(),
+            ..Default::default()
+        });
+        let input = build_compaction_prompt_input(&conversation, "next", 100_000);
+        assert!(
+            input.contains(&format!("[Assistant]: {ANSWER_1}{ANSWER_2}")),
+            "{input}"
+        );
+        assert!(
+            !input.contains(THINK_1) && !input.contains(THINK_2),
+            "{input}"
+        );
+    }
+}

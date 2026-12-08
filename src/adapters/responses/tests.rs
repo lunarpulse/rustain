@@ -1323,3 +1323,53 @@ fn eval2_usage_prices_each_token_once() {
     let p = pricing("sonnet", 3.00, 15.00, 0.30, Some(3.75));
     assert_usd(cost_of(usage, "sonnet", &p), 0.0003045, "responses");
 }
+
+/// Story 22.0b AC5: the Responses input for a thinking turn, on the marked-span
+/// and fallback history paths. Plain thinking is never an input item: only
+/// replay items of the matching provider, model and scope (none here) precede
+/// the visible output.
+mod thinking_goldens {
+    use super::*;
+    use crate::domain::services::thinking_fixture::{self, ANSWER_1, ANSWER_2, THINK_1, THINK_2};
+
+    fn input(messages: &[Message]) -> Value {
+        let options = options();
+        let profile = Profile(json!({"session_id":"conversation"}));
+        let request = ResponsesRequest::new(messages, &options, &profile, None);
+        let value: Value = serde_json::to_value(&request).unwrap();
+        let text = value.to_string();
+        assert!(!text.contains(THINK_1) && !text.contains(THINK_2), "{text}");
+        value["input"].clone()
+    }
+
+    fn assistant(text: &str) -> Value {
+        json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text,"annotations":[]}]})
+    }
+
+    #[test]
+    fn marked_path_input() {
+        assert_eq!(
+            input(&thinking_fixture::marked()),
+            json!([
+                {"role":"user","content":[{"type":"input_text","text":"go"}]},
+                assistant(ANSWER_1),
+                {"type":"function_call","call_id":"A","name":"read","arguments":"{\"p\":1}"},
+                {"type":"function_call_output","call_id":"A","output":"result-a"},
+                assistant(ANSWER_2),
+            ])
+        );
+    }
+
+    #[test]
+    fn fallback_path_input() {
+        assert_eq!(
+            input(&thinking_fixture::fallback()),
+            json!([
+                {"role":"user","content":[{"type":"input_text","text":"go"}]},
+                assistant(&format!("{ANSWER_1}{ANSWER_2}")),
+                {"type":"function_call","call_id":"A","name":"read","arguments":"{\"p\":1}"},
+                {"type":"function_call_output","call_id":"A","output":"result-a"},
+            ])
+        );
+    }
+}

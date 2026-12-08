@@ -486,8 +486,22 @@ impl Turn {
         id
     }
 
-    /// The mirror's display text: prose and reasoning in part order.
-    pub fn display_text(&self) -> String {
+    /// The answer text: `Prose` parts in part order, never thinking. This is
+    /// the mirror `content` of a turn-backed row (Story 22.0b).
+    pub fn prose_text(&self) -> String {
+        let mut text = String::new();
+        for part in &self.parts {
+            if let TurnPart::Prose { text: t, .. } = part {
+                text.push_str(t);
+            }
+        }
+        text
+    }
+
+    /// The mirror's pre-22.0b fold: prose and reasoning in part order. Only
+    /// legacy session files carry it as `content`; it is recognised, never
+    /// written.
+    pub fn legacy_display_text(&self) -> String {
         let mut text = String::new();
         for part in &self.parts {
             if let TurnPart::Prose { text: t, .. } | TurnPart::Reasoning { text: t, .. } = part {

@@ -718,3 +718,65 @@ mod tests {
         assert_eq!(content[0]["type"], "text");
     }
 }
+
+/// Story 22.0b AC5: the request body Anthropic gets for a thinking turn, on the
+/// marked-span and fallback history paths. The Messages request has no field
+/// for plain thinking: neither path may put it in a text block.
+#[cfg(test)]
+mod thinking_goldens {
+    use super::*;
+    use crate::domain::services::thinking_fixture::{self, ANSWER_1, ANSWER_2, THINK_1, THINK_2};
+    use serde_json::json;
+
+    fn body(messages: &[Message]) -> serde_json::Value {
+        let options = CompletionOptions {
+            session_id: None,
+            model: "claude-sonnet-4.6".into(),
+            max_tokens: 1024,
+            system_prompt: "system".into(),
+            temperature: None,
+            tools: vec![],
+        };
+        serde_json::to_value(AnthropicRequest::from((messages, &options))).unwrap()
+    }
+
+    fn no_thinking(body: &serde_json::Value) {
+        let text = body.to_string();
+        assert!(!text.contains(THINK_1) && !text.contains(THINK_2), "{text}");
+    }
+
+    #[test]
+    fn marked_path_body() {
+        let body = body(&thinking_fixture::marked());
+        no_thinking(&body);
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role":"user","content":[{"type":"text","text":"go"}]},
+                {"role":"assistant","content":[
+                    {"type":"text","text":ANSWER_1},
+                    {"type":"tool_use","id":"A","name":"read","input":{"p":1}}
+                ]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"A","content":"result-a"}]},
+                {"role":"assistant","content":[{"type":"text","text":ANSWER_2}]}
+            ])
+        );
+    }
+
+    #[test]
+    fn fallback_path_body() {
+        let body = body(&thinking_fixture::fallback());
+        no_thinking(&body);
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role":"user","content":[{"type":"text","text":"go"}]},
+                {"role":"assistant","content":[
+                    {"type":"text","text":format!("{ANSWER_1}{ANSWER_2}")},
+                    {"type":"tool_use","id":"A","name":"read","input":{"p":1}}
+                ]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"A","content":"result-a"}]}
+            ])
+        );
+    }
+}

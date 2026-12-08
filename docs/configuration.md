@@ -464,6 +464,17 @@ deliberate:
   and not a fork or rewind target. If only the display buffers survived the
   cancel, its thinking shows as a separate `◇ Thinking · historical order
   unavailable` row (folded by default) and is never added to the answer text.
+- Thinking is never sent as ordinary prompt text. The answer text kept on each
+  assistant message is the answer alone: compaction, the title prompt, the
+  post-compaction usage estimate and Telegram and cron replies read it, so they
+  carry no thinking. Sessions saved before this change store the old
+  thinking-then-answer text; they load unchanged and are not rewritten on load.
+  Their requests send the answer only, and the first time the session is
+  rebuilt the stored text becomes the answer alone (the thinking stays in its
+  turn). Plain thinking is echoed back to a model only where its Chat dialect
+  requires it: DeepSeek models, with tools, on every earlier assistant turn.
+  Gemini sends thinking it cannot replay as a fenced `thinking` text block
+  (unchanged); Anthropic, Responses and Ollama never send plain thinking.
 
 This describes local sessions only; it does not describe attached sessions.
 

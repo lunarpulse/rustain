@@ -952,7 +952,8 @@ fn parse_replay(payload: &Value) -> Option<Vec<ReplayPart<'_>>> {
 
 /// The consistency guard: the item's calls and text are exactly this message's.
 /// An unedited message carries one of two forms of the text: the visible text
-/// alone (turn loop, `ask`, daemon), or the TUI history mirror's fold, where
+/// alone (turn loop, `ask`, daemon, and the TUI mirror since Story 22.0b), or
+/// the pre-22.0b TUI history mirror's fold (legacy session files), where
 /// each call-free run of parts contributes its visible text and then its
 /// thinking (`reduce` flushes prose before reasoning, and
 /// `Conversation::rebuild_messages_mirror` joins the parts). Any other text is
@@ -1031,6 +1032,14 @@ fn select_replay<'a>(message: &'a Message, model: &str, scope: &str) -> Option<R
 }
 
 /// omp `renderDemotedThinking` for a Gemini target (`gemini.ts:533-536`).
+///
+/// Pinned policy (Story 22.0b AC4): thinking that no signed replay item of this
+/// model and account can carry (another model, a foreign or unscoped item, an
+/// edited message) is demoted to this fenced text, never dropped and never sent
+/// bare. It is the only adapter that does so; Chat echoes it only for the
+/// DeepSeek family, and Anthropic, Responses and Ollama never send plain
+/// thinking. Pins: `reasoning_content_is_demoted_to_a_thinking_fence` and
+/// `story22_0b_foreign_thinking_stays_a_fenced_block_on_both_history_paths`.
 fn demoted_thinking(text: &str) -> Cow<'static, str> {
     Cow::Owned(format!("```thinking\n{text}\n```"))
 }
@@ -1697,6 +1706,37 @@ mod tests {
                 r#"{"role":"model","parts":[{"text":"done"}]}]"#
             )
         );
+    }
+
+    /// Story 22.0b AC4 and AC5: with no signed replay for this model and
+    /// account, Gemini keeps demoting each response's thinking to a fenced text
+    /// block ahead of its answer, on the marked-span path and the fallback path
+    /// alike. The fence is the policy; plain thinking is never bare text.
+    #[test]
+    fn story22_0b_foreign_thinking_stays_a_fenced_block_on_both_history_paths() {
+        use crate::domain::services::thinking_fixture::{
+            self, ANSWER_1, ANSWER_2, THINK_1, THINK_2,
+        };
+        let fence = |text: &str| format!(r#"{{"text":"```thinking\n{text}\n```"}}"#);
+        let marked = wire(&thinking_fixture::marked(), PRO31);
+        let first = format!(r#"{},{{"text":"{ANSWER_1}"}}"#, fence(THINK_1));
+        let second = format!(r#"{},{{"text":"{ANSWER_2}"}}"#, fence(THINK_2));
+        assert!(marked.contains(&first), "{marked}");
+        assert!(marked.contains(&second), "{marked}");
+        let fallback = wire(&thinking_fixture::fallback(), PRO31);
+        let joined = format!(
+            r#"{},{{"text":"{ANSWER_1}{ANSWER_2}"}}"#,
+            fence(&format!("{THINK_1}{THINK_2}"))
+        );
+        assert!(fallback.contains(&joined), "{fallback}");
+        // Never as bare text: every occurrence sits inside a fence.
+        for body in [&marked, &fallback] {
+            assert_eq!(
+                body.matches(THINK_1).count(),
+                body.matches(&format!("thinking\\n{THINK_1}")).count(),
+                "{body}"
+            );
+        }
     }
 
     fn replay_item(provider: &str, model: &str, call_a_signature: &str) -> ProviderReplayItem {

@@ -458,6 +458,7 @@ impl ChatProfile for CopilotProfile {
                 ChatImages::Omitted
             },
             anthropic_cache_control: false,
+            echo_reasoning_content: false,
         }
     }
 

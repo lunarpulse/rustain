@@ -232,6 +232,7 @@ impl ChatProfile for OpenRouterChatProfile {
                 ChatImages::Omitted
             },
             anthropic_cache_control: anthropic_class(model),
+            echo_reasoning_content: false,
         }
     }
 }
