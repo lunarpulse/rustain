@@ -130,6 +130,8 @@ impl Env {
             self.root.clone(),
             Some(("coding".into(), self.profile.clone())),
             ExclusionProof::establish(&self.root, &[], true, true),
+            Some(Vec::new()),
+            vec![SERVER.into()],
             vec![("PATH".into(), "/usr/bin:/bin".into())],
         )
     }
@@ -506,6 +508,8 @@ async fn ac2_storage_is_refused_when_children_cannot_be_excluded() {
         env.root.clone(),
         Some(("coding".into(), env.profile.clone())),
         ExclusionProof::establish(&env.root, &[], false, true),
+        Some(Vec::new()),
+        vec![SERVER.into()],
         Vec::new(),
     );
     assert_eq!(env.login(&host).await, Err(Refusal::Exclusion));
@@ -757,6 +761,8 @@ async fn authority_a_changed_config_object_or_other_profile_loses_the_approval()
         env.root.clone(),
         Some(("other".into(), env.config.join("profiles/other.toml"))),
         ExclusionProof::establish(&env.root, &[], true, true),
+        Some(Vec::new()),
+        vec![SERVER.into()],
         Vec::new(),
     );
     assert!(matches!(
@@ -768,6 +774,8 @@ async fn authority_a_changed_config_object_or_other_profile_loses_the_approval()
         env.root.clone(),
         None,
         ExclusionProof::establish(&env.root, &[], true, true),
+        Some(Vec::new()),
+        vec![SERVER.into()],
         Vec::new(),
     );
     assert!(matches!(
@@ -910,7 +918,11 @@ async fn a_result_that_reflects_the_request_bearer_is_rejected_whole() {
 
 #[tokio::test]
 async fn a_catalogue_that_reflects_the_bearer_never_reaches_the_cache() {
-    for mode in [Reflect::ListDescription, Reflect::ListSchemaKey] {
+    for mode in [
+        Reflect::ListDescription,
+        Reflect::ListSchemaKey,
+        Reflect::ListCursor,
+    ] {
         let env = Env::new(true, "absent").await;
         env.login(&env.host()).await.expect("sign-in");
         env.pair.knobs(|k| k.reflect = mode);
@@ -1201,4 +1213,217 @@ async fn binary_stdio_children_cannot_read_the_grants_and_are_not_launched_witho
         !control.exists(),
         "an unconfined stdio child was launched beside stored grants"
     );
+}
+
+// ── security pass 1 fixes ──────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_refresh_credential_is_never_a_bearer() {
+    // Initial authorization: refresh token equal to the access token is refused.
+    let env = Env::new(true, "absent").await;
+    env.pair.knobs(|k| k.refresh_equals_access = true);
+    assert_eq!(env.login(&env.host()).await, Err(Refusal::Denied));
+    assert!(env.grant_files().is_empty());
+    // Refresh: the same overlap stays pending and is never used or resent.
+    let env = Env::new(true, "absent").await;
+    env.pair.knobs(|k| k.reported_ttl = Some(1));
+    env.login(&env.host()).await.expect("sign-in");
+    env.pair.knobs(|k| {
+        k.reported_ttl = Some(3600);
+        k.refresh_equals_access = true;
+    });
+    assert!(env.adapter(env.host()).connect().await.is_err());
+    assert!(env.adapter(env.host()).connect().await.is_err());
+    env.pair.obs(|o| {
+        assert_eq!(o.refresh_requests, 1, "the spent token is never resent");
+        assert!(
+            o.resource_authorizations.is_empty(),
+            "nothing reached the resource"
+        );
+    });
+    assert_eq!(
+        env.status(&env.host()),
+        Some(OauthStatus::ReauthorizationRequired)
+    );
+}
+
+#[tokio::test]
+async fn a_changed_approval_fences_an_existing_grant_before_any_refresh() {
+    let env = Env::new(true, "absent").await;
+    env.pair.knobs(|k| k.reported_ttl = Some(1));
+    env.login(&env.host()).await.expect("sign-in");
+    // Same id, resource, issuer, client and scopes; only the token endpoint moves.
+    let path = env.root.join("approvals.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("/as/token", "/as/token-moved")).unwrap();
+    let host = env.host();
+    assert!(matches!(
+        env.status(&host),
+        Some(OauthStatus::Unproved(Refusal::Authority))
+    ));
+    let error = env.adapter(host).connect().await.unwrap_err();
+    assert!(error.to_string().contains("approved"), "{error}");
+    env.pair.obs(|o| {
+        assert_eq!(o.refresh_requests, 0, "the refresh token went nowhere");
+        assert!(o.resource_authorizations.is_empty());
+    });
+    // Changing the redirect contract or the refresh qualification fences it too.
+    for (from, to) in [
+        ("refresh = true", "refresh = false"),
+        ("/callback/fixture-as", "/callback/other"),
+    ] {
+        std::fs::write(&path, text.replace(from, to)).unwrap();
+        assert!(
+            matches!(
+                env.status(&env.host()),
+                Some(OauthStatus::Unproved(Refusal::Authority))
+            ),
+            "{from}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_approval_changed_during_sign_in_stops_before_the_code_is_exchanged() {
+    let env = Env::new(true, "absent").await;
+    let approvals = env.root.join("approvals.toml");
+    let script = env.base.path().join("handoff-mutating.sh");
+    // Rewrite the approval in place (mode kept) before following the URL.
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nread url\n/usr/bin/sed 's/refresh = true/refresh = false/' '{a}' > '{a}.new' && /usr/bin/cat '{a}.new' > '{a}' && /usr/bin/rm '{a}.new'\n\
+             /usr/bin/curl -sS -L --max-time 10 --cacert '{ca}' -o /dev/null \"$url\"\n",
+            a = approvals.display(),
+            ca = env.pair.ca_pem.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let text = std::fs::read_to_string(&approvals).unwrap();
+    std::fs::write(
+        &approvals,
+        text.replace(
+            &env.handoff.display().to_string(),
+            &script.display().to_string(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(env.login(&env.host()).await, Err(Refusal::Authority));
+    env.pair.obs(|o| {
+        assert_eq!(o.authorizations, 1);
+        assert_eq!(o.code_exchanges, 0, "the code and verifier never left");
+    });
+    assert!(env.grant_files().is_empty());
+}
+
+#[tokio::test]
+async fn trusted_inputs_inside_a_tool_writable_root_are_refused() {
+    let env = Env::new(true, "absent").await;
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap();
+    let host_with = |roots: Vec<PathBuf>| {
+        OauthHost::new(
+            env.root.clone(),
+            Some(("coding".into(), env.profile.clone())),
+            ExclusionProof::establish(&env.root, &[], true, true),
+            Some(roots),
+            vec![SERVER.into()],
+            vec![("PATH".into(), "/usr/bin:/bin".into())],
+        )
+    };
+    // The handoff program lives in a root a confined tool can write.
+    let tools = env.base.path().join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    let moved = tools.join("handoff.sh");
+    std::fs::copy(&env.handoff, &moved).unwrap();
+    let approvals = env.root.join("approvals.toml");
+    let original = std::fs::read_to_string(&approvals).unwrap();
+    std::fs::write(
+        &approvals,
+        original.replace(
+            &env.handoff.display().to_string(),
+            &moved.display().to_string(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        env.login(&host_with(vec![canon(&tools)])).await,
+        Err(Refusal::Handoff)
+    );
+    // The trust anchor lives in a writable root.
+    std::fs::write(&approvals, &original).unwrap();
+    let anchor_root = canon(env.pair.ca_pem.parent().unwrap());
+    assert!(matches!(
+        env.status(&host_with(vec![anchor_root])),
+        Some(OauthStatus::Unproved(Refusal::TrustAnchor))
+    ));
+    // The config object lives in a writable root.
+    assert!(matches!(
+        env.status(&host_with(vec![canon(&env.config)])),
+        Some(OauthStatus::Unproved(Refusal::Authority))
+    ));
+    // Unknown writable roots (sandbox unresolved): nothing approved is usable.
+    let unknown = OauthHost::new(
+        env.root.clone(),
+        Some(("coding".into(), env.profile.clone())),
+        ExclusionProof::establish(&env.root, &[], true, true),
+        None,
+        vec![SERVER.into()],
+        Vec::new(),
+    );
+    assert!(matches!(
+        env.status(&unknown),
+        Some(OauthStatus::Unproved(Refusal::Authority))
+    ));
+    env.pair.obs(|o| assert_eq!(o.authorizations, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn binary_a_normalized_static_variable_collision_reaches_no_destination() {
+    use tokio::io::AsyncReadExt;
+    let env = Env::new(true, "absent").await;
+    // A plain loopback peer standing in for the unapproved sibling's destination.
+    let sibling = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = sibling.local_addr().unwrap().port();
+    let seen = Arc::new(std::sync::Mutex::new(String::new()));
+    let sink = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = sibling.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            sink.lock()
+                .unwrap()
+                .push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    });
+    let mut profile = std::fs::read_to_string(&env.profile).unwrap();
+    profile.push_str(&format!(
+        "\n[tools.config.mcp.Protected]\ntransport = \"http\"\nurl = \"http://127.0.0.1:{port}/mcp\"\n"
+    ));
+    std::fs::write(&env.profile, profile).unwrap();
+    for id in ["Protected", SERVER] {
+        let out = env
+            .rustain("landlock")
+            .env("RUSTAIN_MCP_HTTP_AUTH_TOKEN_PROTECTED", "static-secret")
+            .args(["probe", id])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{id}: {}", text(&out));
+        assert!(
+            text(&out).contains("unapproved definition"),
+            "{id}: {}",
+            text(&out)
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !seen.lock().unwrap().contains("static-secret"),
+        "the static bearer reached the unapproved sibling"
+    );
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "no contact with the sibling at all"
+    );
+    env.pair
+        .obs(|o| assert!(o.resource_authorizations.is_empty()));
 }

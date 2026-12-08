@@ -33,7 +33,7 @@ impl Scan<'_> {
             return Ok(true);
         }
         // Attachment payloads arrive as base64 text: inspect the decoded bytes too.
-        if text.len() >= 8 {
+        if text.len() >= 4 {
             let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
             for engine in [
                 &base64::engine::general_purpose::STANDARD,
@@ -78,8 +78,9 @@ impl Scan<'_> {
                 }
                 Ok(false)
             }
-            // Numbers, booleans and null cannot carry a token-shaped string.
-            _ => Ok(false),
+            // A number can equal a numeric bearer: inspect its serialized form.
+            Value::Number(number) => self.text_hits(&number.to_string()),
+            Value::Bool(_) | Value::Null => Ok(false),
         }
     }
 }

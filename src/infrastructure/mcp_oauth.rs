@@ -14,76 +14,50 @@ use tokio_util::sync::CancellationToken;
 
 use crate::adapters::cli::commands::McpOauthAction;
 use crate::adapters::mcp::oauth::{ExclusionProof, OauthHost, OauthStatus, Refusal};
-use crate::domain::models::sandbox::SandboxStatus;
-use crate::domain::models::{AppConfig, McpServerSpec, McpTransport, PermissionMode};
-use crate::infrastructure::sandbox::{SandboxProbe, resolve_sandbox};
+use crate::domain::models::{AppConfig, McpServerSpec, McpTransport};
+use crate::infrastructure::sandbox::SandboxProbe;
 
 const LOGIN_DEADLINE: Duration = Duration::from_secs(180);
 
 /// The private subtree: `<data dir>/mcp-oauth`. Never created by this call.
 pub fn oauth_root() -> Result<PathBuf> {
-    Ok(crate::infrastructure::paths::data_dir_path()?.join("mcp-oauth"))
+    crate::infrastructure::paths::mcp_oauth_root()
 }
 
-/// The nearest-existing-ancestor canonical spelling of `path`.
-fn canonical_prefix(path: &Path) -> PathBuf {
-    let mut missing = Vec::new();
-    let mut ancestor = path;
-    loop {
-        if let Ok(real) = std::fs::canonicalize(ancestor) {
-            return missing.iter().rev().fold(real, |acc, name| acc.join(name));
-        }
-        match (ancestor.parent(), ancestor.file_name()) {
-            (Some(parent), Some(name)) => {
-                missing.push(name.to_owned());
-                ancestor = parent;
-            }
-            _ => return path.to_path_buf(),
-        }
-    }
-}
-
-/// The child-exclusion proof: the sandbox the sessions use is enforced, the
-/// subtree is in its deny set (it is listed with the credential files), no part
-/// of it is readable through a writable root, and no writable root overlaps or
-/// aliases it.
+/// The child-exclusion proof and the effective tool-writable roots: the sandbox
+/// the sessions use is enforced, the subtree is in its deny set, no part of it
+/// is readable through a writable root, and no writable root overlaps or
+/// aliases it. Roots are `None` when the sandbox cannot be resolved.
 pub fn exclusion_for(
     app_config: &AppConfig,
     workspace: &Path,
     probe: &SandboxProbe,
     root: &Path,
-) -> std::result::Result<ExclusionProof, Refusal> {
-    let resolved = resolve_sandbox(app_config, workspace, PermissionMode::Normal, probe)
-        .map_err(|_| Refusal::Exclusion)?;
-    let root = canonical_prefix(root);
-    let (enforced, denied) = match &resolved.session.status {
-        SandboxStatus::Enforced {
-            unprotected,
-            credentials_unprotected,
-            ..
-        } => (
-            true,
-            !credentials_unprotected
-                && !unprotected
-                    .iter()
-                    .any(|path| path.starts_with(&root) || root.starts_with(path)),
-        ),
-        _ => (false, false),
+) -> (
+    Option<Vec<PathBuf>>,
+    std::result::Result<ExclusionProof, Refusal>,
+) {
+    let Some((enforced, denied, roots)) =
+        crate::infrastructure::sandbox::subtree_facts(app_config, workspace, probe, root)
+    else {
+        return (None, Err(Refusal::Exclusion));
     };
-    ExclusionProof::establish(
-        &root,
-        &resolved.session.scope.writable_roots,
-        enforced,
-        denied,
-    )
+    let proof = ExclusionProof::establish(root, &roots, enforced, denied);
+    (Some(roots), proof)
 }
 
 /// Build and install the process-wide OAuth host for the active profile.
-pub fn install(app_config: &AppConfig, profile_name: &str, workspace: &Path) {
+pub fn install(
+    app_config: &AppConfig,
+    profile_name: &str,
+    workspace: &Path,
+    effective_ids: Vec<String>,
+) {
     let Ok(root) = oauth_root() else {
         return;
     };
-    let exclusion = exclusion_for(app_config, workspace, &SandboxProbe::detect(), &root);
+    let (writable_roots, exclusion) =
+        exclusion_for(app_config, workspace, &SandboxProbe::detect(), &root);
     let config_object = crate::infrastructure::paths::config_dir()
         .ok()
         .map(|dir| dir.join("profiles").join(format!("{profile_name}.toml")))
@@ -109,6 +83,8 @@ pub fn install(app_config: &AppConfig, profile_name: &str, workspace: &Path) {
         root,
         config_object.map(|path| (profile_name.to_owned(), path)),
         exclusion,
+        writable_roots,
+        effective_ids,
         platform_env,
     );
     crate::adapters::mcp::oauth::install_host(host);

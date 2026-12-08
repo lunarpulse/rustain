@@ -473,12 +473,18 @@ impl McpClientAdapter {
             config.auth_header = legacy_static;
             return Ok(None);
         };
-        let prepared = tokio::time::timeout(
-            Duration::from_secs(10),
-            host.prepare(&self.spec, url, legacy_static.clone()),
-        )
-        .await
-        .unwrap_or(Err(Refusal::Timeout));
+        // A static bearer that another effective server could also read (same
+        // normalized variable or the shared one) is refused for both sides.
+        let prepared = if legacy_static.is_some() && host.static_collides(&self.spec.id) {
+            Err(Refusal::Collision)
+        } else {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                host.prepare(&self.spec, url, legacy_static.clone()),
+            )
+            .await
+            .unwrap_or(Err(Refusal::Timeout))
+        };
         match prepared {
             Ok(Prepared::Unmanaged) => {
                 self.oauth_managed.store(false, Ordering::SeqCst);
@@ -898,7 +904,14 @@ impl McpClientAdapter {
         // for discovery and any legacy fallback.
         // Each connection, including HTTP, has an independent generation.
         // Story 23.11: a stdio child must not start while stored OAuth grants
-        // exist and children cannot be proved unable to read them.
+        // exist and children cannot be proved unable to read them (every build).
+        if self.spec.transport == McpTransport::Stdio
+            && let Some(reason) = crate::adapters::child_env::grant_guard_refusal()
+        {
+            self.record_failure_class(FailureClass::Config);
+            self.handle_connection_failure(reason);
+            return Err(McpError::SpawnFailed(reason.to_owned()));
+        }
         #[cfg(feature = "mcp-oauth")]
         if self.spec.transport == McpTransport::Stdio
             && let Some(host) = &self.oauth
@@ -1092,7 +1105,22 @@ impl McpClientAdapter {
                     )
                     .await;
                     let tools = match running.list_tools(None).await {
-                        Ok(ListToolsResult { tools, .. }) => tools,
+                        Ok(list) => {
+                            // The whole response (cursor and metadata included) is
+                            // inspected before it is destructured or cached.
+                            #[cfg(feature = "mcp-oauth")]
+                            if let Err(refusal) = self.reject_reflection(attempt_generation, &list)
+                            {
+                                let error = McpError::Http {
+                                    kind: HttpFailureKind::ServerError,
+                                    local: http_local.unwrap_or(false),
+                                    detail: refusal.to_string(),
+                                };
+                                self.record_failure_class(FailureClass::from_error(&error));
+                                return Err(error);
+                            }
+                            list.tools
+                        }
                         Err(e) if self.spec.transport == McpTransport::Http => {
                             let error = http::classify_service_error(
                                 e,
@@ -1126,17 +1154,6 @@ impl McpClientAdapter {
                             return Err(McpError::ToolsListFailed(reason));
                         }
                     };
-
-                    #[cfg(feature = "mcp-oauth")]
-                    if let Err(refusal) = self.reject_reflection(attempt_generation, &tools) {
-                        let error = McpError::Http {
-                            kind: HttpFailureKind::ServerError,
-                            local: http_local.unwrap_or(false),
-                            detail: refusal.to_string(),
-                        };
-                        self.record_failure_class(FailureClass::from_error(&error));
-                        return Err(error);
-                    }
 
                     let mut running_guard = self.running.lock().await;
                     if ct.is_cancelled() {
@@ -1648,7 +1665,17 @@ impl McpClientAdapter {
         let result = peer.list_tools(None).await;
 
         let tools = match result {
-            Ok(rmcp::model::ListToolsResult { tools, .. }) => tools,
+            Ok(list) => {
+                #[cfg(feature = "mcp-oauth")]
+                if let Err(refusal) = self.reject_reflection(generation, &list) {
+                    return Err(McpError::Http {
+                        kind: HttpFailureKind::ServerError,
+                        local: self.http_local.unwrap_or(false),
+                        detail: refusal.to_string(),
+                    });
+                }
+                list.tools
+            }
             Err(e) if self.http_local.is_some() => {
                 let expired = is_expired_http_session(&e);
                 let error = http::classify_service_error(e, self.http_local.expect("HTTP verdict"));
@@ -1659,15 +1686,6 @@ impl McpClientAdapter {
             }
             Err(e) => return Err(safe_service_error(e, true)),
         };
-        #[cfg(feature = "mcp-oauth")]
-        if let Err(refusal) = self.reject_reflection(generation, &tools) {
-            return Err(McpError::Http {
-                kind: HttpFailureKind::ServerError,
-                local: self.http_local.unwrap_or(false),
-                detail: refusal.to_string(),
-            });
-        }
-
         let running_guard = self.running.lock().await;
         if self.running_generation.load(Ordering::SeqCst) != generation || running_guard.is_none() {
             return Ok(());

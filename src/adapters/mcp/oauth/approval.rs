@@ -176,6 +176,47 @@ impl Approval {
     pub(crate) fn scope_string(&self) -> String {
         self.scopes.join(" ")
     }
+
+    /// The protected authority revision: a digest over **every** security-relevant
+    /// approval field, including the trust anchor's bytes. A grant and every
+    /// in-flight attempt is bound to it; any change fences both.
+    pub(crate) fn revision(&self, roots: &[PathBuf]) -> Result<String, Refusal> {
+        fsx::outside_roots(&self.trust_anchor, roots).map_err(|_| Refusal::TrustAnchor)?;
+        let anchor = fsx::read_trusted_file(&self.trust_anchor, MAX_ANCHOR_BYTES)
+            .map_err(|_| Refusal::TrustAnchor)?;
+        let anchor_digest = sha256_hex(&[&anchor]);
+        let config_object = self.config_object.to_string_lossy();
+        let trust_anchor = self.trust_anchor.to_string_lossy();
+        let handoff = self
+            .handoff
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let scopes = self.scopes.join(" ");
+        let mode = format!("{:?}", self.iss_mode);
+        let refresh = if self.refresh { "1" } else { "0" };
+        Ok(sha256_hex(&[
+            b"rustain-mcp-oauth-authority-v2",
+            self.id.as_bytes(),
+            self.profile.as_bytes(),
+            config_object.as_bytes(),
+            self.entry_digest.as_bytes(),
+            self.resource.as_str().as_bytes(),
+            self.prm_url.as_str().as_bytes(),
+            self.issuer.as_str().as_bytes(),
+            self.issuer_metadata_url.as_str().as_bytes(),
+            self.authorization_endpoint.as_str().as_bytes(),
+            self.token_endpoint.as_str().as_bytes(),
+            self.client_id.as_bytes(),
+            scopes.as_bytes(),
+            self.redirect_path.as_bytes(),
+            mode.as_bytes(),
+            trust_anchor.as_bytes(),
+            anchor_digest.as_bytes(),
+            handoff.as_bytes(),
+            refresh.as_bytes(),
+        ]))
+    }
 }
 
 /// All approvals, loaded from the protected subtree.
@@ -237,6 +278,8 @@ pub(crate) struct Effective {
     pub(crate) profile: String,
     /// The absolute config object the active profile was loaded from.
     pub(crate) config_object: PathBuf,
+    /// Every effective tool-writable root: trusted inputs must lie outside them.
+    pub(crate) roots: Vec<PathBuf>,
 }
 
 /// Digest of the raw configuration entry exactly as the operator wrote it.
@@ -280,6 +323,9 @@ pub(crate) fn entry_digest_for(config_text: &str, id: &str) -> Result<String, Re
 #[derive(Clone, Debug)]
 pub(crate) struct Verified {
     pub(crate) approval: Approval,
+    /// The protected authority revision at verification time.
+    pub(crate) revision: String,
+    pub(crate) roots: Vec<PathBuf>,
 }
 
 /// Prove that the effective definition of `spec` is the one the operator
@@ -317,6 +363,8 @@ pub(crate) fn verify(
     {
         return Err(Refusal::Authority);
     }
+    fsx::outside_roots(&approval.config_object, &effective.roots)
+        .map_err(|_| Refusal::Authority)?;
     let bytes = fsx::read_trusted_file(&approval.config_object, MAX_CONFIG_BYTES)
         .map_err(|_| Refusal::Authority)?;
     let text = std::str::from_utf8(&bytes).map_err(|_| Refusal::Authority)?;
@@ -336,7 +384,9 @@ pub(crate) fn verify(
         return Err(Refusal::Authority);
     }
     Ok(Some(Verified {
+        revision: approval.revision(&effective.roots)?,
         approval: approval.clone(),
+        roots: effective.roots.clone(),
     }))
 }
 

@@ -142,7 +142,7 @@ pub(crate) async fn token_request(
                     || body
                         .refresh_token
                         .as_deref()
-                        .is_some_and(|t| !net::valid_token(t))
+                        .is_some_and(|t| !net::valid_token(t) || t == body.access_token)
                 {
                     return TokenOutcome::Uncertain;
                 }

@@ -49,6 +49,9 @@ pub(crate) struct Grant {
     /// SHA-256 of the refresh token a pending refresh spent.
     pub(crate) pending_spent: Option<String>,
     pub(crate) scope: String,
+    /// The authority revision this record was issued and last committed under.
+    #[serde(default)]
+    pub(crate) authority: String,
 }
 
 impl std::fmt::Debug for Grant {
@@ -351,6 +354,7 @@ impl Grant {
             refresh_token: None,
             pending_spent: None,
             scope: String::new(),
+            authority: String::new(),
         }
     }
 }

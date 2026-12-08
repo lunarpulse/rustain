@@ -224,3 +224,52 @@ pub(crate) fn separate(root: &Path, other: &Path) -> Result<(), Refusal> {
     }
     Ok(())
 }
+
+/// A trusted input (config object, trust anchor, handoff program) must lie
+/// outside every effective tool-writable root, by canonical name and by inode
+/// ancestry, so a confined same-UID tool cannot replace it or an ancestor.
+pub(crate) fn outside_roots(path: &Path, roots: &[std::path::PathBuf]) -> Result<(), Refusal> {
+    let real = std::fs::canonicalize(path).map_err(|_| Refusal::Storage)?;
+    for root in roots {
+        if real.starts_with(root) {
+            return Err(Refusal::Exclusion);
+        }
+        let root_meta = std::fs::metadata(root).map_err(|_| Refusal::Exclusion)?;
+        for ancestor in real.ancestors() {
+            if let Ok(meta) = std::fs::metadata(ancestor)
+                && same_object(&meta, &root_meta)
+            {
+                return Err(Refusal::Exclusion);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trusted_inputs_inside_or_aliasing_a_writable_root_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let writable = dir.path().join("w");
+        let safe = dir.path().join("safe");
+        std::fs::create_dir_all(&writable).unwrap();
+        std::fs::create_dir_all(&safe).unwrap();
+        let inside = writable.join("handoff");
+        let outside = safe.join("handoff");
+        std::fs::write(&inside, "x").unwrap();
+        std::fs::write(&outside, "x").unwrap();
+        let roots = vec![std::fs::canonicalize(&writable).unwrap()];
+        assert_eq!(outside_roots(&inside, &roots), Err(Refusal::Exclusion));
+        assert_eq!(outside_roots(&outside, &roots), Ok(()));
+        // A symlink into the root resolves to the inside and is refused.
+        let link = safe.join("link");
+        std::os::unix::fs::symlink(&inside, &link).unwrap();
+        assert_eq!(outside_roots(&link, &roots), Err(Refusal::Exclusion));
+        // A root that is an ancestor of the input is refused too.
+        let parent = vec![std::fs::canonicalize(dir.path()).unwrap()];
+        assert_eq!(outside_roots(&outside, &parent), Err(Refusal::Exclusion));
+    }
+}

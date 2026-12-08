@@ -35,6 +35,7 @@ pub enum Reflect {
     CallAttachment,
     ListDescription,
     ListSchemaKey,
+    ListCursor,
 }
 
 #[derive(Default)]
@@ -56,6 +57,8 @@ pub struct Knobs {
     pub reflect: Reflect,
     /// Redirect the browser with a wrong `state`.
     pub wrong_state: bool,
+    /// Answer token requests with a refresh token equal to the access token.
+    pub refresh_equals_access: bool,
 }
 
 #[derive(Default)]
@@ -399,7 +402,10 @@ async fn token_endpoint(shared: &Arc<Shared>, request: &Request) -> Response {
         let scope = entry.scope.clone();
         let family = shared.next_id.fetch_add(1, Ordering::SeqCst);
         let mut body = issue(shared, &mut state, family, &resource, &scope);
-        let refresh = random("rt", shared);
+        let mut refresh = random("rt", shared);
+        if state.knobs.refresh_equals_access {
+            refresh = body["access_token"].as_str().unwrap().to_owned();
+        }
         state.refresh.insert(refresh.clone(), (family, false));
         body["refresh_token"] = json!(refresh);
         return Response::json(200, body);
@@ -458,6 +464,8 @@ async fn token_endpoint(shared: &Arc<Shared>, request: &Request) -> Response {
     } else if state.knobs.unchanged_replacement_refresh {
         state.knobs.unchanged_replacement_refresh = false;
         body["refresh_token"] = json!(presented);
+    } else if state.knobs.refresh_equals_access {
+        body["refresh_token"] = body["access_token"].clone();
     } else {
         body["refresh_token"] = json!(replacement);
     }
@@ -546,7 +554,11 @@ async fn resource_handle(shared: &Arc<Shared>, request: Request) -> Response {
         })),
         "tools/list" => {
             shared.state.lock().unwrap().obs.authorized_lists += 1;
-            rpc(json!({"tools": tools(reflect, &bearer)}))
+            let mut result = json!({"tools": tools(reflect, &bearer)});
+            if reflect == Reflect::ListCursor {
+                result["nextCursor"] = json!(bearer);
+            }
+            rpc(result)
         }
         "tools/call" => {
             shared.state.lock().unwrap().obs.authorized_tool_calls += 1;
@@ -643,7 +655,8 @@ async fn serve<F, Fut>(
 impl OauthPair {
     pub async fn start() -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let dir = tempfile::tempdir().unwrap();
+        // Outside every sandbox writable root (`/tmp`): the trust anchor is a trusted input.
+        let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
         let (config, ca_pem) = tls_config(dir.path());
         let acceptor = TlsAcceptor::from(config);
         let resource_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

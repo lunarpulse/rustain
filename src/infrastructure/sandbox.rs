@@ -73,9 +73,9 @@ impl HostPaths {
             .map(|dir| vec![dir.join("auth.json"), dir.join("auth.json.tmp")])
             .unwrap_or_default();
         // Story 23.11: the MCP OAuth subtree (grants, staging, leases) is denied
-        // to tool and stdio children as a whole, including files created later.
-        #[cfg(feature = "mcp-oauth")]
-        if let Ok(root) = crate::infrastructure::mcp_oauth::oauth_root() {
+        // to tool and stdio children as a whole, including files created later,
+        // in every build (a default build must still protect an opt-in build's grants).
+        if let Ok(root) = crate::infrastructure::paths::mcp_oauth_root() {
             credential_files.push(root);
         }
         Self {
@@ -369,6 +369,45 @@ pub fn resolve_sandbox(
         policy,
         session: session(scope, status),
     })
+}
+
+/// What the sandbox the sessions use says about `root` (a credential subtree):
+/// `(enforced, denied, writable roots)`. `denied` means the subtree is in the
+/// deny set and not readable through any writable root. `None` when the
+/// sandbox cannot be resolved (nothing is then proved).
+pub fn subtree_facts(
+    app_config: &AppConfig,
+    workspace: &Path,
+    probe: &SandboxProbe,
+    root: &Path,
+) -> Option<(bool, bool, Vec<PathBuf>)> {
+    let resolved = resolve_sandbox(app_config, workspace, PermissionMode::Normal, probe).ok()?;
+    let root = canonical_or_lexical(root);
+    let (enforced, denied) = match &resolved.session.status {
+        SandboxStatus::Enforced {
+            unprotected,
+            credentials_unprotected,
+            ..
+        } => (
+            true,
+            !credentials_unprotected
+                && !unprotected
+                    .iter()
+                    .any(|path| path.starts_with(&root) || root.starts_with(path))
+                && !resolved
+                    .session
+                    .scope
+                    .writable_roots
+                    .iter()
+                    .any(|w| w.starts_with(&root) || root.starts_with(w)),
+        ),
+        _ => (false, false),
+    };
+    Some((
+        enforced,
+        denied,
+        resolved.session.scope.writable_roots.clone(),
+    ))
 }
 
 /// The Landlock manager, holding a descriptor of every writable root opened
@@ -692,6 +731,12 @@ pub(crate) async fn apply_permission_mode(
 }
 
 #[cfg(test)]
+#[test]
+fn the_mcp_oauth_subtree_is_in_the_credential_deny_set_in_every_build() {
+    let root = crate::infrastructure::paths::mcp_oauth_root().unwrap();
+    assert!(HostPaths::detect().credential_files.contains(&root));
+}
+
 mod tests {
     use super::*;
 

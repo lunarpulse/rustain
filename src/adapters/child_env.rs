@@ -52,3 +52,49 @@ pub fn new_session(cmd: &mut tokio::process::Command) {
     #[cfg(not(unix))]
     let _ = cmd;
 }
+
+/// Story 23.11: the reserved credential subtree whose children are not proved
+/// unable to read it. Installed at startup only when exclusion is NOT proved.
+static GRANT_GUARD: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Remember `root` (`<data dir>/mcp-oauth`) as a subtree unconfined children
+/// could read.
+pub fn install_grant_guard(root: std::path::PathBuf) {
+    let _ = GRANT_GUARD.set(root);
+}
+
+/// Whether stored grant records exist under `root`.
+pub fn grants_present(root: &std::path::Path) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(root.join("grants")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+/// A fixed refusal text when a child about to be launched could read stored
+/// grants: they exist and the sandbox does not exclude the subtree.
+pub fn grant_guard_refusal() -> Option<&'static str> {
+    let root = GRANT_GUARD.get()?;
+    grants_present(root).then_some(
+        "child launch refused: stored MCP credentials exist and this child cannot be proved unable to read them",
+    )
+}
+
+#[cfg(test)]
+mod grant_guard_tests {
+    use super::*;
+
+    #[test]
+    fn grants_present_distinguishes_absent_from_any_other_state() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!grants_present(dir.path()));
+        std::fs::create_dir(dir.path().join("grants")).unwrap();
+        assert!(grants_present(dir.path()));
+        let other = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/nonexistent", other.path().join("grants")).unwrap();
+        assert!(
+            grants_present(other.path()),
+            "a dangling link is not absence"
+        );
+    }
+}

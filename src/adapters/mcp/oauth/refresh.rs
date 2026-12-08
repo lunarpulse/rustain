@@ -31,13 +31,16 @@ fn fresh(grant: &Grant) -> bool {
 pub(crate) async fn access_token(
     store: &Store,
     approval: &Approval,
+    revision: &str,
     client: &reqwest13::Client,
 ) -> Result<Secret, Refusal> {
     let key = approval.grant_key();
-    // A fresh grant needs no lock.
+    // A fresh grant needs no lock (but only under the current authority).
     match store.read(&key)? {
         None => return Err(Refusal::SignInRequired),
-        Some(grant) if fresh(&grant) => return Ok(Secret::new(grant.access_token.clone())),
+        Some(grant) if fresh(&grant) && grant.authority == revision => {
+            return Ok(Secret::new(grant.access_token.clone()));
+        }
         // A pending row may be another live caller's refresh in flight: only the
         // lease holder can tell it from a crashed one, so decide under the lease.
         Some(_) => {}
@@ -47,6 +50,11 @@ pub(crate) async fn access_token(
         return Err(Refusal::SignInRequired);
     };
     // Another process may have rotated while we waited: adopt it.
+    // A record issued under another authority revision is never used, refreshed
+    // or sent to the (possibly changed) token endpoint.
+    if current.authority != revision {
+        return Err(Refusal::Authority);
+    }
     if fresh(&current) {
         return Ok(Secret::new(current.access_token.clone()));
     }
@@ -64,6 +72,7 @@ pub(crate) async fn access_token(
     pending.refresh_token = Some(spent.clone());
     pending.pending_spent = Some(sha256_hex(&[spent.as_bytes()]));
     pending.scope = current.scope.clone();
+    pending.authority = revision.to_owned();
     store.cas(&lease, Some(current.generation), pending)?;
     let pending_generation = current.generation + 1;
 
@@ -82,8 +91,18 @@ pub(crate) async fn access_token(
 
     match outcome {
         TokenOutcome::Success(token) => {
-            let replacement = token.refresh_token.clone().filter(|next| *next != spent);
-            let scope = wire::scope_within(token.scope.as_deref(), &approval.scopes);
+            // The replacement must differ from the spent token and from the new
+            // access token (a refresh credential is never a bearer), and the
+            // new access token must not be the spent refresh token.
+            let replacement = token
+                .refresh_token
+                .clone()
+                .filter(|next| *next != spent && *next != token.access_token);
+            let scope = if token.access_token == spent {
+                None
+            } else {
+                refresh_scope(&current.scope, token.scope.as_deref(), &approval.scopes)
+            };
             let (Some(replacement), Some(scope)) = (replacement, scope) else {
                 // Missing, unchanged or escalated: uncertain. Stay pending.
                 return Err(Refusal::ReauthorizationRequired);
@@ -93,6 +112,7 @@ pub(crate) async fn access_token(
             next.expires_at = now() + token.expires_in;
             next.refresh_token = Some(replacement);
             next.scope = scope;
+            next.authority = revision.to_owned();
             let bearer = Secret::new(token.access_token.clone());
             match store.cas(&lease, Some(pending_generation), next) {
                 Ok(()) => Ok(bearer),
@@ -102,7 +122,8 @@ pub(crate) async fn access_token(
         }
         TokenOutcome::Definitive => {
             // Refuse only the unchanged row this attempt marked.
-            let refused = Grant::new(&key, GrantStatus::Refused);
+            let mut refused = Grant::new(&key, GrantStatus::Refused);
+            refused.authority = revision.to_owned();
             let _ = store.cas(&lease, Some(pending_generation), refused);
             Err(Refusal::ReauthorizationRequired)
         }
@@ -113,9 +134,53 @@ pub(crate) async fn access_token(
             restored.expires_at = current.expires_at;
             restored.refresh_token = Some(spent);
             restored.scope = current.scope.clone();
+            restored.authority = revision.to_owned();
             let _ = store.cas(&lease, Some(pending_generation), restored);
             Err(Refusal::Unavailable)
         }
         TokenOutcome::Uncertain => Err(Refusal::ReauthorizationRequired),
+    }
+}
+
+/// The scope a refreshed grant may carry: never wider than the scope already
+/// granted (falling back to the approved set only for a record without one);
+/// an omitted scope inherits it.
+pub(crate) fn refresh_scope(
+    current: &str,
+    granted: Option<&str>,
+    approved: &[String],
+) -> Option<String> {
+    let allowed: Vec<String> = if current.trim().is_empty() {
+        approved.to_vec()
+    } else {
+        current
+            .split(' ')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    match granted {
+        None => Some(allowed.join(" ")),
+        Some(_) => wire::scope_within(granted, &allowed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refresh_never_widens_the_stored_scope() {
+        let approved = vec!["read".to_owned(), "write".to_owned()];
+        // Narrowed at consent; omitted scope inherits the narrow grant.
+        assert_eq!(refresh_scope("read", None, &approved), Some("read".into()));
+        // An explicit wider response is an escalation.
+        assert_eq!(refresh_scope("read", Some("read write"), &approved), None);
+        // A subset is fine; an unapproved scope is not.
+        assert_eq!(
+            refresh_scope("read write", Some("read"), &approved),
+            Some("read".into())
+        );
+        assert_eq!(refresh_scope("read write", Some("admin"), &approved), None);
     }
 }

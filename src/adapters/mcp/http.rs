@@ -61,6 +61,20 @@ pub fn auth_token_env_for(server_id: &str) -> String {
     name
 }
 
+/// The environment variable that would supply `server_id`'s static bearer:
+/// the per-server variable when set, else the shared one when set.
+pub(crate) fn token_variable(server_id: &str) -> Option<String> {
+    let set = |key: &str| std::env::var(key).is_ok_and(|v| !v.trim().is_empty()); // CONFORMANCE_EXCEPTION: adapters/mcp cannot import the infrastructure wrapper
+    let per_server = auth_token_env_for(server_id);
+    if set(&per_server) {
+        Some(per_server)
+    } else if set(AUTH_TOKEN_ENV) {
+        Some(AUTH_TOKEN_ENV.to_owned())
+    } else {
+        None
+    }
+}
+
 fn auth_token(server_id: &str) -> Option<String> {
     // The shared `env_var_trimmed` wrapper lives in `infrastructure/`, which
     // `adapters/mcp` production code is forbidden to import (17.5a R-4,

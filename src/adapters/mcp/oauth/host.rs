@@ -61,6 +61,8 @@ pub struct OauthHost {
     effective: Option<Effective>,
     exclusion: Result<ExclusionProof, Refusal>,
     platform_env: Vec<(String, String)>,
+    /// Every effective MCP server id (for static-variable collision checks).
+    effective_ids: Vec<String>,
 }
 
 impl OauthHost {
@@ -71,16 +73,46 @@ impl OauthHost {
         root: PathBuf,
         profile: Option<(String, PathBuf)>,
         exclusion: Result<ExclusionProof, Refusal>,
+        writable_roots: Option<Vec<PathBuf>>,
+        effective_ids: Vec<String>,
         platform_env: Vec<(String, String)>,
     ) -> Arc<Self> {
-        Arc::new(Self {
-            root,
-            effective: profile.map(|(profile, config_object)| Effective {
+        // Without the effective tool-writable roots no trusted input can be
+        // proved out of a tool's reach: every approved server is then refused.
+        let effective = profile
+            .zip(writable_roots)
+            .map(|((profile, config_object), roots)| Effective {
                 profile,
                 config_object,
-            }),
+                roots,
+            });
+        Arc::new(Self {
+            root,
+            effective,
             exclusion,
             platform_env,
+            effective_ids,
+        })
+    }
+
+    /// Would a static bearer for `id` also reach another effective server whose
+    /// token variable is the same (normalization or the shared fallback), where
+    /// either side is OAuth-approved? Such a collision is refused, never sent.
+    pub(crate) fn static_collides(&self, id: &str) -> bool {
+        use super::super::http::token_variable;
+        let Some(variable) = token_variable(id) else {
+            return false;
+        };
+        let Ok(approvals) = Approvals::load(&self.root) else {
+            return true;
+        };
+        if approvals.is_empty() {
+            return false;
+        }
+        self.effective_ids.iter().any(|other| {
+            other != id
+                && token_variable(other).as_deref() == Some(variable.as_str())
+                && (approvals.by_id(id).is_some() || approvals.by_id(other).is_some())
         })
     }
 
@@ -120,6 +152,9 @@ impl OauthHost {
         };
         let approval = &verified.approval;
         let client = net::anchored_client(&approval.anchor()?)?;
+        if static_token.is_some() && self.static_collides(&spec.id) {
+            return Err(Refusal::Collision);
+        }
         if let Some(token) = static_token {
             if !net::valid_token(&token) {
                 return Err(Refusal::Authority);
@@ -132,7 +167,7 @@ impl OauthHost {
         }
         let proof = self.exclusion.as_ref().map_err(|refusal| *refusal)?;
         let store = Store::open(&self.root, proof, false)?.ok_or(Refusal::SignInRequired)?;
-        let bearer = refresh::access_token(&store, approval, &client).await?;
+        let bearer = refresh::access_token(&store, approval, &verified.revision, &client).await?;
         Ok(Prepared::Managed(Credential {
             kind: CredentialKind::Stored,
             bearer,
@@ -162,6 +197,7 @@ impl OauthHost {
     ) -> Result<(), Refusal> {
         let verified = self.verified(spec, url)?.ok_or(Refusal::Authority)?;
         let program = verified.approval.handoff.clone().ok_or(Refusal::Handoff)?;
+        super::fsx::outside_roots(&program, &verified.roots).map_err(|_| Refusal::Handoff)?;
         let handoff = ProgramHandoff::new(program, self.platform_env.clone());
         self.login_with(spec, url, &handoff, cancel, deadline).await
     }
@@ -180,9 +216,7 @@ impl OauthHost {
         let key = verified.approval.grant_key();
         let recheck = || -> Result<(), Refusal> {
             let again = self.verified(spec, url)?.ok_or(Refusal::Authority)?;
-            if again.approval.grant_key() == key
-                && again.approval.entry_digest == verified.approval.entry_digest
-            {
+            if again.approval.grant_key() == key && again.revision == verified.revision {
                 Ok(())
             } else {
                 Err(Refusal::Authority)
@@ -191,6 +225,7 @@ impl OauthHost {
         flow::login(
             &store,
             &verified.approval,
+            &verified.revision,
             handoff,
             cancel,
             deadline,
@@ -217,6 +252,9 @@ impl OauthHost {
         let approval = &verified.approval;
         Some(match store.read(&approval.grant_key()) {
             Ok(None) => OauthStatus::SignInRequired,
+            Ok(Some(grant)) if grant.authority != verified.revision => {
+                OauthStatus::Unproved(Refusal::Authority)
+            }
             Ok(Some(grant)) => match grant.status {
                 GrantStatus::Active if grant.expires_at > refresh::now() + 15 => {
                     OauthStatus::Authorized

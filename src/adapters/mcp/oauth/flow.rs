@@ -330,6 +330,7 @@ async fn wait_for_callback(
 pub(crate) async fn login(
     store: &Store,
     approval: &Approval,
+    revision: &str,
     handoff: &dyn Handoff,
     cancel: CancellationToken,
     deadline: Duration,
@@ -392,6 +393,17 @@ pub(crate) async fn login(
         }
     };
 
+    // Revalidate the protected authority before the code and verifier leave.
+    if cancel.is_cancelled() || started.elapsed() >= deadline {
+        code.zeroize();
+        verifier.zeroize();
+        return Err(Refusal::Cancelled);
+    }
+    if let Err(refusal) = recheck() {
+        code.zeroize();
+        verifier.zeroize();
+        return Err(refusal);
+    }
     let outcome = wire::token_request(
         &client,
         &approval.token_endpoint,
@@ -427,6 +439,7 @@ pub(crate) async fn login(
     // A refresh token is kept only for a pair qualified for refresh.
     grant.refresh_token = token.refresh_token.clone().filter(|_| approval.refresh);
     grant.scope = granted_scope;
+    grant.authority = revision.to_owned();
     store.cas(&lease, expected, grant)
 }
 
