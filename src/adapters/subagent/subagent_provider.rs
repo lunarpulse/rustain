@@ -124,6 +124,10 @@ pub struct SubagentProvider {
     authority: Arc<tokio::sync::RwLock<Option<(Arc<dyn AuthorityProvider>, CapabilityToken)>>>,
     /// Story 23.6: operator-owned role map, routes and the spend-cap flag.
     failover: FailoverSource,
+    /// Story 23.7: set when isolated children are Git worktrees. This path has
+    /// no durable review artifact for an isolated change, so such a launch is
+    /// refused before it starts.
+    isolated_direct_refused: bool,
     #[cfg(feature = "session-visit")]
     session_history: Option<Arc<SessionHistory>>,
 }
@@ -201,6 +205,7 @@ impl SubagentProvider {
                 config: crate::domain::models::FailoverConfig::default(),
                 spend_capped: false,
             },
+            isolated_direct_refused: false,
             #[cfg(feature = "session-visit")]
             session_history: None,
         }
@@ -317,6 +322,12 @@ impl SubagentProvider {
             )),
             other => Ok(other),
         }
+    }
+
+    /// Refuse isolated direct tasks (worktree backend: no durable review here).
+    pub fn refusing_isolated_direct_tasks(mut self) -> Self {
+        self.isolated_direct_refused = true;
+        self
     }
 
     #[cfg(feature = "session-visit")]
@@ -761,6 +772,18 @@ impl SubagentProvider {
             spec.model_route = Some(route);
         }
 
+        if spec.isolated && self.isolated_direct_refused {
+            return Ok(ToolResult {
+                tool_use_id: String::new(),
+                content: "Isolated direct tasks are unavailable with worktree isolation: \
+                          their changes have no durable review path here. Run them through a \
+                          fan-out, or use scratch isolation."
+                    .into(),
+                is_error: true,
+                images: Vec::new(),
+            });
+        }
+
         // 7. Launch
         let attempt = AgentId::new();
         #[cfg(feature = "session-visit")]
@@ -778,11 +801,16 @@ impl SubagentProvider {
             },
             _ => None,
         };
-        let handle = match self
-            .runner
-            .launch(spec, cancel.clone(), None, attempt)
-            .await
-        {
+        // Counted under the launching session, not one shared root parent.
+        let launch = self.runner.launch(spec, cancel.clone(), None, attempt);
+        let launched = if conversation_id.is_empty() {
+            launch.await
+        } else {
+            crate::domain::ports::LAUNCH_PARENT
+                .scope(format!("session:{conversation_id}"), launch)
+                .await
+        };
+        let mut handle = match launched {
             Ok(h) => h,
             Err(e) => {
                 return Ok(map_subagent_error(e));
@@ -844,14 +872,37 @@ impl SubagentProvider {
             last_status = Some(s);
         }
 
-        let is_error = matches!(
-            last_status,
-            Some(crate::domain::models::NodeState::Failed)
-                | Some(crate::domain::models::NodeState::Cancelled)
-        );
+        // Story 23.7 (AC3): the direct path has no review-artifact store, so an
+        // isolated child's change is consumed here and never reported as a plain
+        // success: an empty change is an explicit discard; a worktree patch or a
+        // failed capture is surfaced, and the unconfirmed checkout is retained.
+        let mut capture_problem: Option<&'static str> = None;
+        if let Some(diff_rx) = handle.isolation_diff_rx.take() {
+            match tokio::time::timeout(std::time::Duration::from_secs(30), diff_rx).await {
+                Ok(Ok(diff)) if diff.is_empty() => {
+                    self.runner.release_capture(&handle.agent_id).await;
+                }
+                Ok(Ok(diff)) => {
+                    if diff.backend == crate::domain::models::ProvisioningTier::GitWorktree {
+                        capture_problem = Some(
+                            "its isolated changes were not stored for review; the checkout is retained for recovery",
+                        );
+                    }
+                }
+                Ok(Err(_)) | Err(_) => {
+                    capture_problem = Some("its isolated changes could not be captured");
+                }
+            }
+        }
+        let is_error = capture_problem.is_some()
+            || matches!(
+                last_status,
+                Some(crate::domain::models::NodeState::Failed)
+                    | Some(crate::domain::models::NodeState::Cancelled)
+            );
 
         // 9. Read spool tail
-        let content = match self.spool.read_tail(&handle.task_id, 8192).await {
+        let mut content = match self.spool.read_tail(&handle.task_id, 8192).await {
             Ok(text) if !text.is_empty() => text,
             Ok(_) => {
                 if is_error {
@@ -872,6 +923,9 @@ impl SubagentProvider {
                 }
             }
         };
+        if let Some(problem) = capture_problem {
+            content = format!("Subagent finished, but {problem}.\n{content}");
+        }
 
         if self.registry.status_rx(&handle.agent_id).await.is_some()
             && predecessor.is_none()
@@ -1237,6 +1291,13 @@ fn map_subagent_error(e: crate::domain::models::SubagentError) -> ToolResult {
         crate::domain::models::SubagentError::Panicked(ref msg) => {
             format!("Subagent panicked: {}", msg)
         }
+        crate::domain::models::SubagentError::FanOutRefused {
+            scope,
+            limit,
+            attempt,
+        } => format!(
+            "Subagent not started: {scope} live-child cap of {limit} reached (attempt {attempt})"
+        ),
         crate::domain::models::SubagentError::Cancelled => "Subagent cancelled".into(),
         crate::domain::models::SubagentError::NonIsolatedNestedLaunchRefused => {
             "Nested non-isolated launch refused from isolated parent".into()

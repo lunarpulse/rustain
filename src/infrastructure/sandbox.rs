@@ -238,6 +238,212 @@ impl ResolvedSandbox {
     }
 }
 
+/// True when `root` and `protected` are the same directory or one lies inside
+/// the other by **inode**, however each is named: a bind mount or symlink of
+/// the source tree elsewhere compares equal here though the pathnames are
+/// disjoint. The filesystem root is never matched on its own.
+fn aliases_by_identity(root: &Path, protected: &Path) -> bool {
+    let inside = |inner: &Path, outer: &Path| {
+        outer.parent().is_some()
+            && inode_of(outer).is_some_and(|id| {
+                inner
+                    .ancestors()
+                    .filter(|ancestor| ancestor.parent().is_some())
+                    .any(|ancestor| inode_of(ancestor) == Some(id))
+            })
+    };
+    inside(root, protected) || inside(protected, root)
+}
+
+/// The device files a worktree child may keep writing to (what a shell
+/// redirect or a build tool opens), by explicit path.
+const CHILD_DEVICE_FILES: [&str; 5] = [
+    "/dev/null",
+    "/dev/zero",
+    "/dev/full",
+    "/dev/random",
+    "/dev/urandom",
+];
+
+/// `root` is exactly one of [`CHILD_DEVICE_FILES`] and is a character device
+/// (not a symlink, not a regular file that happens to be named like one).
+fn is_verified_device(root: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        CHILD_DEVICE_FILES
+            .iter()
+            .any(|device| Path::new(device) == root)
+            && std::fs::symlink_metadata(root).is_ok_and(|meta| meta.file_type().is_char_device())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        false
+    }
+}
+
+/// Story 23.7 (AC2): the write set of one worktree child: its own `checkout`
+/// plus the verified device files from [`CHILD_DEVICE_FILES`] among the
+/// session's roots. Every other ancillary root (temporary directories,
+/// toolchain caches, configured directories **and** configured regular files,
+/// which may be hard links to protected inodes) is dropped:
+/// a directory grant can alias the source tree through a bind mount of a
+/// subdirectory, or hold the source's separate Git directory, and Landlock
+/// grants are a union that cannot be carved back. The cost (no shared temp or
+/// cache writes for a worktree child) is an owner decision to revisit with
+/// verified mount coordinates.
+pub(crate) fn child_writable_roots(
+    session_roots: &[PathBuf],
+    checkout: &Path,
+    protected: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut roots = vec![checkout.to_path_buf()];
+    for root in session_roots {
+        let is_file = is_verified_device(root);
+        let overlaps = protected.iter().any(|path| {
+            root.starts_with(path) || path.starts_with(root) || aliases_by_identity(root, path)
+        });
+        if is_file && !overlaps && !roots.contains(root) {
+            roots.push(root.clone());
+        }
+    }
+    roots
+}
+
+impl ResolvedSandbox {
+    /// Story 23.7 (AC2): a sandbox for one worktree child, built after its
+    /// checkout exists and before any tool or process of it starts. Refuses
+    /// unless the session sandbox enforces (a worktree child never runs
+    /// unconfined, YOLO included) and the backend can hold a distinct write
+    /// set. The child's policy is a **ceiling** (its write set from
+    /// [`child_writable_roots`], the session's network setting); what it may do
+    /// at each dispatch is that ceiling narrowed by the live session policy the
+    /// tool adapter passes in.
+    pub(crate) fn for_child_checkout(
+        &self,
+        checkout: &Path,
+        protected: &[PathBuf],
+    ) -> Result<ResolvedSandbox, SandboxResolveError> {
+        let failed = |reason: String| SandboxResolveError::WorkspaceAuthority { reason };
+        if self.session.scope.off || !matches!(self.session.status, SandboxStatus::Enforced { .. })
+        {
+            return Err(failed(
+                "a worktree child requires an enforcing sandbox; none is active".to_string(),
+            ));
+        }
+        let checkout = std::fs::canonicalize(checkout).map_err(|e| failed(e.to_string()))?;
+        let protected: Vec<PathBuf> = protected.iter().map(|p| canonical_or_lexical(p)).collect();
+        let roots = child_writable_roots(&self.session.scope.writable_roots, &checkout, &protected);
+        let inner = self
+            .manager
+            .for_child(&roots, Some(&checkout))
+            .map_err(|e| failed(e.to_string()))?;
+        let policy = SandboxPolicy::WorkspaceWrite {
+            writable_roots: roots.clone(),
+            read_only_paths: Vec::new(),
+            network: self.session.scope.network,
+        };
+        let manager: Arc<dyn SandboxManager> = Arc::new(TrackedChildSandbox {
+            inner,
+            ceiling: policy.clone(),
+        });
+        let scope = SandboxScope {
+            writable_roots: roots,
+            network: self.session.scope.network,
+            off: false,
+        };
+        Ok(ResolvedSandbox {
+            manager,
+            policy,
+            session: SandboxSession {
+                scope,
+                ..self.session.clone()
+            },
+        })
+    }
+}
+
+/// Story 23.7 (AC2): the child's own held write set, narrowed at **every**
+/// dispatch by the live session policy. The child's descriptors are its private
+/// ceiling; the session cell stays the authority for "what may run now", so a
+/// switch to Plan/read-only (or network off) reaches an already running child's
+/// next command instead of being overwritten by a snapshot taken at launch.
+struct TrackedChildSandbox {
+    inner: Arc<dyn SandboxManager>,
+    /// Write set and network the child may ever use.
+    ceiling: SandboxPolicy,
+}
+
+/// `child` intersected with `live`; `None` when `child` is permissive (a
+/// worktree child never is).
+fn narrowed_to_live(child: &SandboxPolicy, live: &SandboxPolicy) -> Option<SandboxPolicy> {
+    let live_network = match live {
+        SandboxPolicy::Permissive => true,
+        SandboxPolicy::ReadOnly { network } | SandboxPolicy::WorkspaceWrite { network, .. } => {
+            *network
+        }
+    };
+    let live_writes = matches!(
+        live,
+        SandboxPolicy::Permissive | SandboxPolicy::WorkspaceWrite { .. }
+    );
+    match child {
+        SandboxPolicy::Permissive => None,
+        SandboxPolicy::ReadOnly { network } => Some(SandboxPolicy::ReadOnly {
+            network: *network && live_network,
+        }),
+        SandboxPolicy::WorkspaceWrite {
+            writable_roots,
+            read_only_paths,
+            network,
+        } if live_writes => Some(SandboxPolicy::WorkspaceWrite {
+            writable_roots: writable_roots.clone(),
+            read_only_paths: read_only_paths.clone(),
+            network: *network && live_network,
+        }),
+        SandboxPolicy::WorkspaceWrite { network, .. } => Some(SandboxPolicy::ReadOnly {
+            network: *network && live_network,
+        }),
+    }
+}
+
+#[async_trait::async_trait]
+impl SandboxManager for TrackedChildSandbox {
+    fn kind(&self) -> crate::adapters::sandbox::SandboxAdapterKind {
+        self.inner.kind()
+    }
+
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    fn workspace_binding(&self) -> Option<&crate::adapters::workspace_worker::WorkspaceBinding> {
+        self.inner.workspace_binding()
+    }
+
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    fn check_held_writable_roots(
+        &self,
+        check: &mut dyn FnMut(&Path, std::os::fd::BorrowedFd<'_>) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        self.inner.check_held_writable_roots(check)
+    }
+
+    async fn apply(
+        &self,
+        cmd: &mut tokio::process::Command,
+        policy: &SandboxPolicy,
+    ) -> Result<(), crate::adapters::sandbox::SandboxError> {
+        // `policy` is the live session policy: the child's tool adapter shares the
+        // session cell, so it is current at this very dispatch.
+        let effective = narrowed_to_live(&self.ceiling, policy).ok_or_else(|| {
+            crate::adapters::sandbox::SandboxError::Unsupported {
+                adapter: self.inner.kind(),
+                reason: "a worktree child cannot run under a permissive policy".to_string(),
+            }
+        })?;
+        self.inner.apply(cmd, &effective).await
+    }
+}
+
 /// A `[sandbox]` setting no session can start with.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SandboxResolveError {
@@ -714,6 +920,147 @@ mod tests {
             host: host(root),
             inject_not_enforced: false,
         }
+    }
+
+    #[test]
+    fn child_roots_hold_the_checkout_and_drop_every_overlap_with_protected_paths() {
+        let roots = vec![
+            PathBuf::from("/ws"),
+            PathBuf::from("/tmp"),
+            PathBuf::from("/data/store/inner"),
+            PathBuf::from("/home/u/.cache"),
+            PathBuf::from("/dev/null"),
+        ];
+        let protected = vec![
+            PathBuf::from("/ws"),
+            PathBuf::from("/tmp/rustain/worktrees"),
+            PathBuf::from("/data/store"),
+        ];
+        let checkout = PathBuf::from("/tmp/rustain/worktrees/run-a/checkouts/c1");
+        let child = child_writable_roots(&roots, &checkout, &protected);
+        assert_eq!(
+            child,
+            vec![checkout, PathBuf::from("/dev/null")],
+            "every directory root is dropped; only the device file survives"
+        );
+    }
+
+    #[test]
+    fn directory_roots_are_never_granted_so_aliases_and_separate_git_dirs_cannot_leak() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(source.join("nested")).unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&source, &alias).unwrap();
+        let inner_alias = alias.join("nested");
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let checkout = dir.path().join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let child = child_writable_roots(
+            &[alias.clone(), inner_alias, other.clone()],
+            &checkout,
+            &[source],
+        );
+        assert_eq!(
+            child,
+            vec![checkout],
+            "a symlink or bind alias of the source, a directory holding the source's \
+             separate Git directory, and an unrelated directory are all dropped"
+        );
+        assert!(other.is_dir());
+    }
+
+    #[test]
+    fn the_live_session_policy_narrows_the_childs_ceiling() {
+        let ceiling = SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![PathBuf::from("/c")],
+            read_only_paths: Vec::new(),
+            network: true,
+        };
+        let read_only = SandboxPolicy::ReadOnly { network: false };
+        assert_eq!(
+            narrowed_to_live(&ceiling, &read_only),
+            Some(SandboxPolicy::ReadOnly { network: false })
+        );
+        let write_no_net = SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![PathBuf::from("/s")],
+            read_only_paths: Vec::new(),
+            network: false,
+        };
+        assert_eq!(
+            narrowed_to_live(&ceiling, &write_no_net),
+            Some(SandboxPolicy::WorkspaceWrite {
+                writable_roots: vec![PathBuf::from("/c")],
+                read_only_paths: Vec::new(),
+                network: false,
+            }),
+            "the child keeps its own roots, never the session's"
+        );
+        assert_eq!(
+            narrowed_to_live(&SandboxPolicy::Permissive, &read_only),
+            None
+        );
+    }
+
+    struct RecordingSandbox(tokio::sync::Mutex<Vec<SandboxPolicy>>);
+
+    #[async_trait::async_trait]
+    impl SandboxManager for RecordingSandbox {
+        fn kind(&self) -> crate::adapters::sandbox::SandboxAdapterKind {
+            crate::adapters::sandbox::SandboxAdapterKind::Landlock
+        }
+        async fn apply(
+            &self,
+            _cmd: &mut tokio::process::Command,
+            policy: &SandboxPolicy,
+        ) -> Result<(), crate::adapters::sandbox::SandboxError> {
+            self.0.lock().await.push(policy.clone());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_running_child_follows_a_session_switch_to_read_only_at_its_next_command() {
+        let inner = Arc::new(RecordingSandbox(Default::default()));
+        let live = Arc::new(tokio::sync::RwLock::new(SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![PathBuf::from("/s")],
+            read_only_paths: Vec::new(),
+            network: true,
+        }));
+        let ceiling = SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![PathBuf::from("/c")],
+            read_only_paths: Vec::new(),
+            network: true,
+        };
+        let tracked = TrackedChildSandbox {
+            inner: inner.clone(),
+            ceiling,
+        };
+        let mut cmd = tokio::process::Command::new("true");
+        tracked
+            .apply(&mut cmd, &live.read().await.clone())
+            .await
+            .unwrap();
+        *live.write().await = SandboxPolicy::ReadOnly { network: false };
+        tracked
+            .apply(&mut cmd, &live.read().await.clone())
+            .await
+            .unwrap();
+        let seen = inner.0.lock().await.clone();
+        assert!(matches!(seen[0], SandboxPolicy::WorkspaceWrite { .. }));
+        assert_eq!(seen[1], SandboxPolicy::ReadOnly { network: false });
+    }
+
+    #[test]
+    fn a_worktree_child_is_refused_without_an_enforcing_sandbox_even_in_yolo() {
+        let dir = tempfile::tempdir().unwrap();
+        let off = ResolvedSandbox::off();
+        let error = off.for_child_checkout(dir.path(), &[]).unwrap_err();
+        assert!(matches!(
+            error,
+            SandboxResolveError::WorkspaceAuthority { .. }
+        ));
     }
 
     #[test]

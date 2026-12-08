@@ -46,6 +46,7 @@
     "test_story_23_1_workspace_worker.py": "native_nightly",
     "test_story_23_14_local_steering_native.py": "native_nightly",
     "test_story_23_6_provider_failover_tui.py": "core",
+    "test_story_23_7_fanout_worktree_tui.py": "core",
     "test_story_23_8_trace_delegation.py": "native_nightly",
     "test_story_23_8_trace_capture.py": "native_nightly",
     "test_story_4_5_import.py": "core",

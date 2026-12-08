@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 pub mod authority_trust;
+pub mod live_children;
 pub mod node_handle;
 pub mod node_journal;
 pub mod node_recovery;
@@ -11,6 +12,10 @@ pub mod registry;
 pub mod session_history;
 pub mod spool;
 
+pub use live_children::{
+    DEFAULT_GLOBAL_LIVE_CHILDREN, DEFAULT_PARENT_LIVE_CHILDREN, FanOutRefusal, FanOutScope,
+    LiveChildLimiter, LiveChildPermit,
+};
 pub use node_handle::{NodeHandle, NodeHandleError};
 pub use node_journal::{
     JournalArtifactSink, JournalError, NodeJournal, NodeRoomJournal, RecoveryError,

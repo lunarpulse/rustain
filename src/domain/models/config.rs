@@ -144,17 +144,34 @@ impl Default for AutoApprovePolicy {
     }
 }
 
+/// Workspace backend for isolated subagents (Story 23.7).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SubagentIsolation {
+    /// A private scratch copy with a fresh repository (the original backend).
+    #[default]
+    Scratch,
+    /// A linked Git worktree per child over a runtime-managed store. An
+    /// unusable baseline or unavailable confinement refuses the launch; it
+    /// never falls back to a scratch copy.
+    Worktree,
+}
+
 /// Subagent configuration (Story 10.X-AUTO).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubagentsConfig {
     #[serde(default)]
     pub auto_approve: AutoApprovePolicy,
+    /// Story 23.7: which workspace backend isolated children use.
+    #[serde(default)]
+    pub isolation: SubagentIsolation,
 }
 
 impl Default for SubagentsConfig {
     fn default() -> Self {
         Self {
             auto_approve: AutoApprovePolicy::default(),
+            isolation: SubagentIsolation::default(),
         }
     }
 }

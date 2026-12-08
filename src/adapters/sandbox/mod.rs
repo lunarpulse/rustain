@@ -4,7 +4,9 @@
 //! (Linux only, `sandbox` cargo feature, part of `default`). The composition
 //! root picks one through `infrastructure::sandbox::resolve_sandbox`.
 
+pub mod net_deny;
 pub mod noop;
+pub use net_deny::deny_network;
 pub use noop::NoOpSandbox;
 
 #[cfg(all(target_os = "linux", feature = "sandbox"))]

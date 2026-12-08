@@ -49,6 +49,24 @@ pub struct InProcessSubagentRunner {
     ledger: Option<Arc<dyn crate::domain::ports::UsageLedgerPort>>,
     /// Story 23.8: where routed children record one span per admitted attempt.
     trace_recorder: Option<crate::domain::ports::local_trace::TraceRecorder>,
+    /// Story 23.7 (AC7): the runner-wide bound on live child attempts,
+    /// shared by every clone and by every launch path (direct capability,
+    /// flat and nested waves, parked-run resume).
+    live_children: Arc<crate::infrastructure::subagent::LiveChildLimiter>,
+    /// Story 23.7 (AC5): the wall-clock allowance of one child, measured on
+    /// the monotonic clock from admission. `None` until a policy sets it.
+    child_time_limit: Option<std::time::Duration>,
+    /// Absolute monotonic deadlines of live children, so a nested child never
+    /// outlives its immediate parent's allowance.
+    child_deadlines:
+        Arc<tokio::sync::Mutex<std::collections::HashMap<AgentId, tokio::time::Instant>>>,
+    /// Story 23.7 (AC3): a worktree child waits here for its caller to confirm
+    /// the captured change is durably stored (or discarded) before its checkout
+    /// is released.
+    capture_acks: Arc<
+        tokio::sync::Mutex<std::collections::HashMap<AgentId, tokio::sync::oneshot::Sender<()>>>,
+    >,
+    capture_ack_bound: std::time::Duration,
     #[cfg(feature = "session-visit")]
     session_history: Option<Arc<SessionHistory>>,
 }
@@ -94,9 +112,40 @@ impl InProcessSubagentRunner {
             clock: Arc::new(crate::domain::clock::SystemClock::default()),
             ledger: None,
             trace_recorder: None,
+            live_children: crate::infrastructure::subagent::LiveChildLimiter::new(
+                crate::infrastructure::subagent::DEFAULT_GLOBAL_LIVE_CHILDREN,
+                crate::infrastructure::subagent::DEFAULT_PARENT_LIVE_CHILDREN,
+            ),
+            child_time_limit: None,
+            child_deadlines: Arc::default(),
+            capture_acks: Arc::default(),
+            capture_ack_bound: CAPTURE_ACK_BOUND,
             #[cfg(feature = "session-visit")]
             session_history: None,
         }
+    }
+
+    /// Story 23.7 (AC7): bound live child attempts runtime-wide and under one
+    /// immediate parent. Zero denies. Call before the runner is cloned.
+    pub fn with_fan_out_caps(mut self, global: usize, per_parent: usize) -> Self {
+        self.live_children =
+            crate::infrastructure::subagent::LiveChildLimiter::new(global, per_parent);
+        self
+    }
+
+    /// How long a worktree child's checkout waits for its caller to confirm
+    /// durable storage before it is retained instead.
+    #[doc(hidden)]
+    pub fn with_capture_ack_bound(mut self, bound: std::time::Duration) -> Self {
+        self.capture_ack_bound = bound;
+        self
+    }
+
+    /// Story 23.7 (AC5): give every child a monotonic wall-clock allowance.
+    /// A nested child gets no more than its parent's remainder.
+    pub fn with_child_time_limit(mut self, limit: std::time::Duration) -> Self {
+        self.child_time_limit = Some(limit);
+        self
     }
 
     /// Inject a wall clock for the child `started_at` timestamp (Story
@@ -166,6 +215,43 @@ impl SubagentRunner for InProcessSubagentRunner {
         if parent.is_some_and(|handle| handle.isolated) && !spec.isolated {
             return Err(SubagentError::NonIsolatedNestedLaunchRefused);
         }
+        // Story 23.7 (AC7): admission before any side effect (authority,
+        // workspace, provider or tool). Held through teardown by the child's
+        // task; every early return below releases it by drop.
+        let live_permit = self
+            .live_children
+            .try_acquire(&fan_out_parent_key(parent))
+            .map_err(|refusal| SubagentError::FanOutRefused {
+                scope: refusal.scope.label(),
+                limit: refusal.limit,
+                attempt: agent_id.as_str().to_string(),
+            })?;
+        // Story 23.7 (AC5): the child's absolute monotonic deadline: its own
+        // allowance, capped by what its immediate parent has left.
+        let admitted_at = tokio::time::Instant::now();
+        let parent_deadline = match parent {
+            Some(handle) => self
+                .child_deadlines
+                .lock()
+                .await
+                .get(&handle.agent_id)
+                .copied(),
+            None => None,
+        };
+        let remaining = match (
+            self.child_time_limit,
+            parent_deadline.map(|deadline| deadline.saturating_duration_since(admitted_at)),
+        ) {
+            (Some(own), Some(inherited)) => Some(own.min(inherited)),
+            (own, inherited) => own.or(inherited),
+        };
+        if remaining == Some(std::time::Duration::ZERO) {
+            return Err(SubagentError::Internal(format!(
+                "child allowance exhausted: time (attempt {})",
+                agent_id.as_str()
+            )));
+        }
+        let child_deadline = remaining.map(|remaining| admitted_at + remaining);
         let base_workspace = parent
             .map(|handle| handle.effective_workspace.as_path())
             .unwrap_or(self.workspace_path.as_path());
@@ -202,6 +288,20 @@ impl SubagentRunner for InProcessSubagentRunner {
 
         // 3. Derive child cancellation token
         let child_cancel = cancel.child_token();
+        // Story 23.7 (AC5): the deadline runs from admission through workspace
+        // provisioning, provider connection and tool work. The guard stops the
+        // watchdog on every exit, early returns included.
+        let finished = CancellationToken::new();
+        let finish_guard = finished.clone().drop_guard();
+        if let Some(deadline) = child_deadline {
+            spawn_deadline_watchdog(
+                deadline,
+                child_cancel.clone(),
+                finished,
+                self.event_bus.clone(),
+                agent_id.clone(),
+            );
+        }
         let subagent_type = String::from("in-process"); // overridden by caller via TaskHandle
 
         // 4. Generate the task id; the node identity is caller-chosen.
@@ -292,7 +392,22 @@ impl SubagentRunner for InProcessSubagentRunner {
                     )));
                 }
             }
-            let handle = match self.isolation.start(base_workspace).await {
+            // Siblings of one wave share a pinned store (the wave coordinator
+            // is the run identity); a nested child starts from its parent's
+            // checkout and a direct launch gets its own run.
+            let run_scope = match parent {
+                None => crate::infrastructure::orchestrator::decode_nonce_qualified(&agent_id)
+                    .map(|(coordinator, _, _)| coordinator.as_str().to_string()),
+                Some(_) => None,
+            };
+            let started = tokio::select! {
+                biased;
+                _ = child_cancel.cancelled() => Err(crate::domain::models::IsolationError::FailClosed {
+                    reason: "cancelled while the workspace was being provisioned".to_string(),
+                }),
+                started = start_isolation(&self.isolation, base_workspace, run_scope) => started,
+            };
+            let handle = match started {
                 Ok(h) => h,
                 Err(error) => {
                     let _ = self.authority.settle(&child_token.id).await;
@@ -309,9 +424,16 @@ impl SubagentRunner for InProcessSubagentRunner {
                     return Err(error);
                 }
             };
-            let security = Arc::new(crate::adapters::security_adapter::SecurityAdapter::new(
+            let mut child_security = crate::adapters::security_adapter::SecurityAdapter::new(
                 handle.path().to_path_buf(),
-            )) as Arc<dyn crate::domain::ports::SecurityPort>;
+            );
+            // A worktree child follows the session's live permission mode (a
+            // switch to Plan reaches its next tool call), not the mode it was
+            // launched under.
+            if handle.backend() == crate::domain::models::ProvisioningTier::GitWorktree {
+                child_security = child_security.following_mode_of(self.security.clone());
+            }
+            let security = Arc::new(child_security) as Arc<dyn crate::domain::ports::SecurityPort>;
             // AC4 defect fix (uncovered by the P3 keystone, 2026-06-30): the
             // scheduler EXECUTES tools via its OWN internal ToolSetAdapter, so
             // re-rooting only `tools` (used just for listing) + `security` left
@@ -360,6 +482,17 @@ impl SubagentRunner for InProcessSubagentRunner {
         // scratch cleanup is surfaced to the user — "never silently vanished".
         let notice_event_bus = self.event_bus.clone();
         let registry_for_spawn = self.registry.clone();
+        let deadlines_for_spawn = self.child_deadlines.clone();
+        let deadline_key = agent_id.clone();
+        let notice_agent = agent_id.clone();
+        let acks_for_spawn = self.capture_acks.clone();
+        let ack_bound = self.capture_ack_bound;
+        if let Some(deadline) = child_deadline {
+            self.child_deadlines
+                .lock()
+                .await
+                .insert(agent_id.clone(), deadline);
+        }
         #[cfg(feature = "session-visit")]
         let visit = self
             .session_history
@@ -373,6 +506,11 @@ impl SubagentRunner for InProcessSubagentRunner {
         let ledger_for_spawn = self.ledger.clone();
         let trace_for_spawn = self.trace_recorder.clone();
         let _handle = tokio::spawn(async move {
+            // Declared first, dropped last: the live-child slot spans the
+            // child's whole life through workspace teardown.
+            let _live_permit = live_permit;
+            // Dropped after teardown: stops the deadline watchdog.
+            let _finish_guard = finish_guard;
             let result = std::panic::AssertUnwindSafe(run_child(
                 spec,
                 provider,
@@ -413,56 +551,9 @@ impl SubagentRunner for InProcessSubagentRunner {
             // `remove_dir_all`. The captured `UnifiedDiff` is delivered to the
             // orchestrator for `delta_store` (NFR68 seam; write-only in R1).
             // Best-effort: capture/teardown failures are logged, never fatal.
-            if let Some(handle) = isolation_handle.take() {
-                let scratch_path = handle.path().to_path_buf();
-                match isolation_provider.diff(&handle).await {
-                    Ok(d) => {
-                        if let Some(tx) = diff_deliver {
-                            let _ = tx.send(d);
-                        }
-                        if let Err(e) = isolation_provider.stop(handle).await {
-                            tracing::warn!(
-                                error = %e,
-                                "isolation stop failed; TempDir Drop still cleans the scratch dir"
-                            );
-                        }
-                        // Story 14.5 Task 7: surface the cleanup so it is never
-                        // silently vanished.
-                        let _ = notice_event_bus.emit_domain(
-                            crate::domain::events::AppEvent::SystemNotice {
-                                conversation_id: None,
-                                level: crate::domain::models::NoticeLevel::Info,
-                                message: "Scratch for this isolated run was cleaned up."
-                                    .to_string(),
-                            },
-                        );
-                    }
-                    Err(e) => {
-                        // P7: a diff-capture failure (disk/git, or the new
-                        // fail-closed non-UTF-8 path) must NOT silently vanish a
-                        // write-producing child. Surface it to the user and RETAIN
-                        // the scratch dir (forget the handle) so its edits stay
-                        // recoverable instead of being cleaned away; the liveness
-                        // reaper reclaims the orphan after this process exits.
-                        tracing::error!(
-                            error = %e,
-                            path = %scratch_path.display(),
-                            "isolation diff capture failed; delta not stored, scratch retained for recovery"
-                        );
-                        let _ = notice_event_bus
-                            .emit_domain(crate::domain::events::AppEvent::SystemNotice {
-                                conversation_id: None,
-                                level: crate::domain::models::NoticeLevel::Warning,
-                                message: format!(
-                                    "An isolated child completed but its edits could not be captured for review ({e}); scratch retained at {} for manual recovery.",
-                                    scratch_path.display()
-                                ),
-                            });
-                        std::mem::forget(handle);
-                    }
-                }
-            }
-
+            // A panic is published as Failed BEFORE the teardown waits for a
+            // capture acknowledgement: the collector acknowledges only after it
+            // has seen a terminal status.
             if let Err(panic_payload) = result {
                 let msg = format!("{:?}", panic_payload);
                 tracing::error!(%msg, "Subagent task panicked");
@@ -481,6 +572,121 @@ impl SubagentRunner for InProcessSubagentRunner {
                     mailbox_budget_for_panic.release();
                 }
             }
+            if let Some(handle) = isolation_handle.take() {
+                let scratch_path = handle.path().to_path_buf();
+                let backend = handle.backend();
+                let notice = |level: crate::domain::models::NoticeLevel, message: String| {
+                    let _ = notice_event_bus.emit_domain(
+                        crate::domain::events::AppEvent::SystemNotice {
+                            conversation_id: None,
+                            level,
+                            message,
+                        },
+                    );
+                };
+                let captured = tokio::time::timeout(
+                    crate::domain::ports::CAPTURE_DEADLINE,
+                    isolation_provider.diff(&handle),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err(crate::domain::models::IsolationError::FailClosed {
+                        reason: "capture exceeded its deadline".to_string(),
+                    })
+                });
+                match captured {
+                    Ok(d) => {
+                        // Handoff before release: the checkout of a worktree
+                        // child is the only other copy of its change, so an
+                        // undelivered patch keeps it.
+                        let handed_off = match diff_deliver {
+                            Some(tx)
+                                if backend
+                                    == crate::domain::models::ProvisioningTier::GitWorktree =>
+                            {
+                                // Delivery proves only that a receiver existed. The
+                                // checkout is released after the caller confirms the
+                                // change is durably stored (or discarded).
+                                let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                                acks_for_spawn
+                                    .lock()
+                                    .await
+                                    .insert(notice_agent.clone(), ack_tx);
+                                let delivered = tx.send(d).is_ok();
+                                let acked = delivered
+                                    && tokio::time::timeout(ack_bound, ack_rx)
+                                        .await
+                                        .is_ok_and(|ack| ack.is_ok());
+                                acks_for_spawn.lock().await.remove(&notice_agent);
+                                acked
+                            }
+                            Some(tx) => tx.send(d).is_ok(),
+                            None => true,
+                        };
+                        if !handed_off
+                            && backend == crate::domain::models::ProvisioningTier::GitWorktree
+                        {
+                            notice(
+                                crate::domain::models::NoticeLevel::Warning,
+                                format!(
+                                    "The change of {} was not confirmed as durably stored for review; its {} is retained at {} for recovery.",
+                                    notice_agent.as_str(),
+                                    backend.label(),
+                                    scratch_path.display()
+                                ),
+                            );
+                            std::mem::forget(handle);
+                        } else {
+                            match isolation_provider.stop(handle).await {
+                                Ok(()) => notice(
+                                    crate::domain::models::NoticeLevel::Info,
+                                    format!(
+                                        "Isolated workspace ({}) of {} was cleaned up.",
+                                        backend.label(),
+                                        notice_agent.as_str()
+                                    ),
+                                ),
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "isolation stop failed");
+                                    notice(
+                                        crate::domain::models::NoticeLevel::Warning,
+                                        format!(
+                                            "Cleanup of the isolated workspace ({}) of {} failed ({e}); it is retained at {} and recovered on the next start.",
+                                            backend.label(),
+                                            notice_agent.as_str(),
+                                            scratch_path.display()
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        // P7: a diff-capture failure (disk/git, or the new
+                        // fail-closed non-UTF-8 path) must NOT silently vanish a
+                        // write-producing child. Surface it to the user and RETAIN
+                        // the workspace (forget the handle) so its edits stay
+                        // recoverable instead of being cleaned away; the liveness
+                        // reaper reclaims the orphan after this process exits.
+                        tracing::error!(
+                            error = %e,
+                            path = %scratch_path.display(),
+                            "isolation diff capture failed; delta not stored, workspace retained for recovery"
+                        );
+                        notice(
+                            crate::domain::models::NoticeLevel::Warning,
+                            format!(
+                                "An isolated child ({}) completed but its edits could not be captured for review ({e}); its {} is retained at {} for manual recovery.",
+                                notice_agent.as_str(),
+                                backend.label(),
+                                scratch_path.display()
+                            ),
+                        );
+                        std::mem::forget(handle);
+                    }
+                }
+            }
+            deadlines_for_spawn.lock().await.remove(&deadline_key);
         });
 
         // 7. Register with registry
@@ -627,6 +833,78 @@ impl SubagentRunner for InProcessSubagentRunner {
             patch_provenance,
         })
     }
+
+    async fn close_scope(&self, coordinator: &AgentId) {
+        self.isolation.close_scope(coordinator.as_str()).await;
+    }
+
+    async fn release_capture(&self, agent_id: &AgentId) {
+        if let Some(ack) = self.capture_acks.lock().await.remove(agent_id) {
+            let _ = ack.send(());
+        }
+    }
+}
+
+async fn start_isolation(
+    isolation: &Arc<dyn IsolationProvider>,
+    lower: &std::path::Path,
+    run_scope: Option<String>,
+) -> Result<crate::domain::models::IsolationHandle, crate::domain::models::IsolationError> {
+    match run_scope {
+        Some(scope) => {
+            crate::adapters::isolation::RUN_SCOPE
+                .scope(scope, isolation.start(lower))
+                .await
+        }
+        None => isolation.start(lower).await,
+    }
+}
+
+/// How long a worktree child's checkout waits for its caller to confirm the
+/// captured change is durably stored; without it the checkout is retained.
+const CAPTURE_ACK_BOUND: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Story 23.7 (AC7): the immediate-parent identity a launch is counted under.
+/// A nested launch counts against its parent handle; a root launch against the
+/// parent its caller scoped (`LAUNCH_PARENT`: the launching session for a direct
+/// task, the wave's owning coordinator for a wave, so every wave of one parent
+/// shares that parent's allowance), else the session root.
+fn fan_out_parent_key(parent: Option<&TaskHandle>) -> String {
+    match parent {
+        Some(handle) => handle.agent_id.as_str().to_string(),
+        None => crate::domain::ports::LAUNCH_PARENT
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| AgentId::root().as_str().to_string()),
+    }
+}
+
+/// Story 23.7 (AC5): cancel the child when its monotonic deadline passes. The
+/// cancel reaches an in-flight stream, a running tool and the processes the
+/// tool owns; a sibling with allowance is untouched. The notice names the
+/// child and the limiting dimension only; it claims no remote refund.
+fn spawn_deadline_watchdog(
+    deadline: tokio::time::Instant,
+    cancel: CancellationToken,
+    finished: CancellationToken,
+    event_bus: Arc<crate::infrastructure::runtime::event_bus::EventBus>,
+    agent_id: AgentId,
+) {
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                let _ = event_bus.emit_domain(crate::domain::events::AppEvent::SystemNotice {
+                    conversation_id: None,
+                    level: crate::domain::models::NoticeLevel::Warning,
+                    message: format!(
+                        "Child {} was stopped: its time allowance is exhausted.",
+                        agent_id.as_str()
+                    ),
+                });
+                cancel.cancel();
+            }
+            _ = finished.cancelled() => {}
+        }
+    });
 }
 
 /// DF-310: Build and emit a structured `SpokeYield` through the yield channel
@@ -1671,10 +1949,39 @@ async fn run_child(
                 stream
             })
         } else {
-            provider
-                .stream_completion(messages.clone(), options)
-                .await
-                .map_err(|e| format!("Provider error: {}", e))
+            // Story 23.7 (AC5): a provider that blocks before returning its stream
+            // is raced against cancellation (the child deadline cancels it).
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    emit_status(
+                        NodeState::Cancelled,
+                        &status_tx,
+                        &bridge_tx,
+                        &child_state,
+                        &spool,
+                        &task_id,
+                        &subagent_type,
+                        &agent_id,
+                        started_at_ms,
+                    )
+                    .await;
+                    drain_mailbox(
+                        &mailbox_budget,
+                        &mut parked_queue,
+                        &mut command_rx,
+                        &event_bus,
+                        &agent_id,
+                        &mut pending_injected_headers,
+                        &mut mailbox_drained,
+                    )
+                    .await;
+                    return;
+                }
+                result = provider.stream_completion(messages.clone(), options) => {
+                    result.map_err(|e| format!("Provider error: {}", e))
+                }
+            }
         };
         let mut stream = match stream_result {
             Ok(s) => s,
@@ -10853,5 +11160,374 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(await_terminal(&mut handle).await, NodeState::Completed);
+    }
+    // ── Story 23.7 (AC7): the runner-wide live-child bound ────────────────
+
+    fn plain_launch_spec() -> AgentLaunchSpec {
+        let mut spec = isolated_launch_spec("fan-out");
+        spec.isolated = false;
+        spec
+    }
+
+    async fn wait_for_live(runner: &InProcessSubagentRunner, expected: usize) {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while runner.live_children.live() != expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the live-child count must settle");
+    }
+
+    #[tokio::test]
+    async fn fan_out_global_cap_admits_exactly_the_cap_and_refuses_one_over() {
+        let (runner, _tmp) = make_hanging_runner().await;
+        let runner = runner.with_fan_out_caps(2, 8);
+        let cancel = CancellationToken::new();
+        let first = runner
+            .launch(plain_launch_spec(), cancel.clone(), None, AgentId::new())
+            .await
+            .expect("first child fits");
+        let _second = runner
+            .launch(plain_launch_spec(), cancel.clone(), None, AgentId::new())
+            .await
+            .expect("the child at the limit runs");
+        let refused = runner
+            .launch(plain_launch_spec(), cancel.clone(), None, AgentId::new())
+            .await
+            .err()
+            .expect("one over the cap is refused");
+        match refused {
+            SubagentError::FanOutRefused {
+                scope,
+                limit,
+                attempt,
+            } => {
+                assert_eq!(scope, "runtime-wide");
+                assert_eq!(limit, 2);
+                assert!(!attempt.is_empty(), "the refusal names the attempt");
+            }
+            other => panic!("expected a fan-out refusal, got {other:?}"),
+        }
+        assert_eq!(runner.live_children.live(), 2, "a refusal holds no slot");
+        // Finishing releases the slot exactly once; the next launch fits.
+        first.cancel.cancel();
+        wait_for_live(&runner, 1).await;
+        runner
+            .launch(plain_launch_spec(), cancel, None, AgentId::new())
+            .await
+            .expect("capacity returned after the child ended");
+    }
+
+    #[tokio::test]
+    async fn fan_out_parent_cap_counts_per_scoped_parent_so_independent_parents_do_not_collide() {
+        let (runner, _tmp) = make_hanging_runner().await;
+        let runner = runner.with_fan_out_caps(8, 1);
+        let cancel = CancellationToken::new();
+        let launch_under = |parent: &str| {
+            crate::domain::ports::LAUNCH_PARENT.scope(
+                parent.to_string(),
+                runner.launch(plain_launch_spec(), cancel.clone(), None, AgentId::new()),
+            )
+        };
+        launch_under("session-one")
+            .await
+            .expect("first child of parent one");
+        let refused = launch_under("session-one")
+            .await
+            .err()
+            .expect("second child of the same parent exceeds its cap");
+        assert!(matches!(
+            refused,
+            SubagentError::FanOutRefused {
+                scope: "per-parent",
+                limit: 1,
+                ..
+            }
+        ));
+        launch_under("session-two")
+            .await
+            .expect("an independent parent has its own allowance");
+    }
+
+    struct CountingIsolation {
+        starts: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl crate::domain::ports::IsolationProvider for CountingIsolation {
+        async fn start(
+            &self,
+            _lower: &std::path::Path,
+        ) -> Result<crate::domain::models::IsolationHandle, crate::domain::models::IsolationError>
+        {
+            self.starts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(crate::domain::models::IsolationError::FailClosed {
+                reason: "counted".into(),
+            })
+        }
+        async fn diff(
+            &self,
+            _: &crate::domain::models::IsolationHandle,
+        ) -> Result<crate::domain::models::UnifiedDiff, crate::domain::models::IsolationError>
+        {
+            unimplemented!("never started")
+        }
+        async fn stop(
+            &self,
+            _: crate::domain::models::IsolationHandle,
+        ) -> Result<(), crate::domain::models::IsolationError> {
+            unimplemented!("never started")
+        }
+    }
+
+    fn rerooting_tools_factory(
+        storage_root: &std::path::Path,
+    ) -> Arc<
+        dyn Fn(
+                &std::path::Path,
+            ) -> Result<Arc<dyn crate::domain::ports::ToolSetPort>, SubagentError>
+            + Send
+            + Sync,
+    > {
+        let storage = Arc::new(FileSystemStorage::new(storage_root.to_path_buf()))
+            as Arc<dyn crate::domain::ports::StoragePort>;
+        let sandbox = Arc::new(ArcSwap::from_pointee(
+            Arc::new(NoOpSandbox) as Arc<dyn crate::domain::ports::SandboxManager>
+        ));
+        let policy = Arc::new(tokio::sync::RwLock::new(
+            crate::domain::models::SandboxPolicy::Permissive,
+        ));
+        Arc::new(move |path| {
+            Ok(Arc::new(ToolSetAdapter::new(
+                path.to_path_buf(),
+                storage.clone(),
+                sandbox.clone(),
+                policy.clone(),
+            )) as Arc<dyn crate::domain::ports::ToolSetPort>)
+        })
+    }
+
+    #[tokio::test]
+    async fn a_refused_fan_out_launch_allocates_no_workspace() {
+        let (runner, tmp) = make_runner().await;
+        let isolation = Arc::new(CountingIsolation {
+            starts: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let runner = runner
+            .with_isolation(
+                tmp.path().to_path_buf(),
+                isolation.clone() as Arc<dyn crate::domain::ports::IsolationProvider>,
+                rerooting_tools_factory(tmp.path()),
+            )
+            .with_fan_out_caps(0, 8);
+        let refused = runner
+            .launch(
+                isolated_launch_spec("denied"),
+                CancellationToken::new(),
+                None,
+                AgentId::new(),
+            )
+            .await
+            .err()
+            .expect("a zero cap denies");
+        assert!(matches!(refused, SubagentError::FanOutRefused { .. }));
+        assert_eq!(
+            isolation.starts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no workspace is allocated for a refused launch"
+        );
+        assert_eq!(runner.live_children.live(), 0);
+    }
+
+    // ── Story 23.7 (AC5): the monotonic child deadline ────────────────────
+
+    #[tokio::test(start_paused = true)]
+    async fn the_child_deadline_cancels_a_blocked_child_and_frees_its_slot() {
+        let (runner, _tmp) = make_hanging_runner().await;
+        let runner = runner.with_child_time_limit(std::time::Duration::from_secs(5));
+        let handle = runner
+            .launch(
+                plain_launch_spec(),
+                CancellationToken::new(),
+                None,
+                AgentId::new(),
+            )
+            .await
+            .expect("launch");
+        assert!(!handle.cancel.is_cancelled());
+        tokio::time::advance(std::time::Duration::from_secs(6)).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            handle.cancel.cancelled(),
+        )
+        .await
+        .expect("the deadline must cancel the blocked child");
+        wait_for_live(&runner, 0).await;
+    }
+
+    // ── Story 23.7 (AC1-4): a real Git worktree through the real runner ───
+
+    #[tokio::test]
+    async fn git_worktree_children_write_only_their_own_checkout_and_hand_off_a_patch() {
+        let real = tempfile::tempdir().unwrap();
+        let runner_a = make_write_runner(real.path(), false).await;
+        let runner_b = make_write_runner(real.path(), false).await;
+        std::fs::write(real.path().join("seed.txt"), "s\n").unwrap();
+        std::fs::write(real.path().join(".gitignore"), "spool/\n").unwrap();
+        run_git(real.path(), &["init", "--quiet"]);
+        run_git(real.path(), &["add", "-A"]);
+        run_git(
+            real.path(),
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "-m",
+                "base",
+            ],
+        );
+        let before = std::process::Command::new("git")
+            .args(["status", "--porcelain", "--ignored=no"])
+            .current_dir(real.path())
+            .output()
+            .unwrap()
+            .stdout;
+        let managed = tempfile::tempdir().unwrap();
+        let provider = Arc::new(
+            crate::adapters::isolation::GitWorktreeIsolationProvider::new(
+                managed.path().join("worktrees"),
+            ),
+        ) as Arc<dyn crate::domain::ports::IsolationProvider>;
+        let factory_storage = tempfile::tempdir().unwrap();
+        let wire = |runner: InProcessSubagentRunner| {
+            runner.with_isolation(
+                real.path().to_path_buf(),
+                provider.clone(),
+                rerooting_tools_factory(factory_storage.path()),
+            )
+        };
+        let (runner_a, runner_b) = (wire(runner_a), wire(runner_b));
+        let mut a = runner_a
+            .launch(
+                isolated_launch_spec("a"),
+                CancellationToken::new(),
+                None,
+                AgentId::new(),
+            )
+            .await
+            .expect("first worktree child");
+        let mut b = runner_b
+            .launch(
+                isolated_launch_spec("b"),
+                CancellationToken::new(),
+                None,
+                AgentId::new(),
+            )
+            .await
+            .expect("second worktree child");
+        assert_ne!(a.effective_workspace, b.effective_workspace);
+        assert_eq!(await_terminal(&mut a).await, NodeState::Completed);
+        assert_eq!(await_terminal(&mut b).await, NodeState::Completed);
+        for (runner, handle) in [(&runner_a, &mut a), (&runner_b, &mut b)] {
+            let diff = handle
+                .isolation_diff_rx
+                .take()
+                .expect("an isolated child delivers its diff")
+                .await
+                .expect("diff handed off");
+            assert_eq!(
+                diff.backend,
+                crate::domain::models::ProvisioningTier::GitWorktree
+            );
+            assert!(diff.diff.contains("p3_marker.txt"), "{}", diff.diff);
+            // The checkout is held until the caller confirms durable storage.
+            runner.release_capture(&handle.agent_id).await;
+        }
+        wait_for_live(&runner_a, 0).await;
+        wait_for_live(&runner_b, 0).await;
+        assert!(
+            !real.path().join("p3_marker.txt").exists(),
+            "the source workspace is untouched"
+        );
+        let after = std::process::Command::new("git")
+            .args(["status", "--porcelain", "--ignored=no"])
+            .current_dir(real.path())
+            .output()
+            .unwrap()
+            .stdout;
+        assert_eq!(before, after, "the source index and tree are unchanged");
+        let leftovers = std::fs::read_dir(managed.path().join("worktrees"))
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(leftovers, 0, "no checkout, store or registration remains");
+    }
+
+    #[tokio::test]
+    async fn an_unacknowledged_worktree_capture_retains_the_checkout() {
+        let real = tempfile::tempdir().unwrap();
+        let runner = make_write_runner(real.path(), false).await;
+        std::fs::write(real.path().join("seed.txt"), "s\n").unwrap();
+        std::fs::write(real.path().join(".gitignore"), "spool/\n").unwrap();
+        run_git(real.path(), &["init", "--quiet"]);
+        run_git(real.path(), &["add", "-A"]);
+        run_git(
+            real.path(),
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "-m",
+                "base",
+            ],
+        );
+        let managed = tempfile::tempdir().unwrap();
+        let provider = Arc::new(
+            crate::adapters::isolation::GitWorktreeIsolationProvider::new(
+                managed.path().join("worktrees"),
+            ),
+        ) as Arc<dyn crate::domain::ports::IsolationProvider>;
+        let factory_storage = tempfile::tempdir().unwrap();
+        let runner = runner
+            .with_isolation(
+                real.path().to_path_buf(),
+                provider,
+                rerooting_tools_factory(factory_storage.path()),
+            )
+            .with_capture_ack_bound(std::time::Duration::from_millis(300));
+        let mut handle = runner
+            .launch(
+                isolated_launch_spec("unacked"),
+                CancellationToken::new(),
+                None,
+                AgentId::new(),
+            )
+            .await
+            .expect("worktree child");
+        assert_eq!(await_terminal(&mut handle).await, NodeState::Completed);
+        let diff = handle
+            .isolation_diff_rx
+            .take()
+            .expect("diff channel")
+            .await
+            .expect("diff delivered");
+        assert!(diff.diff.contains("p3_marker.txt"));
+        // No release_capture: the receiver existed, but nothing confirmed
+        // durable storage, so the only other copy of the change stays.
+        wait_for_live(&runner, 0).await;
+        assert!(
+            handle.effective_workspace.join("p3_marker.txt").exists(),
+            "an unconfirmed capture must keep its checkout"
+        );
     }
 }

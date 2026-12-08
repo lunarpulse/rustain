@@ -544,7 +544,18 @@ async fn dispatch_launch_routed(
             // spurious BudgetPaused). FakeRunner could not trigger this (its
             // launch is infallible); only a real runner launch-Err reaches it.
             let _ = authority.settle(&gate_token.id).await;
-            return Err(OrchestrationError::Runner(e.to_string()));
+            return Err(match e {
+                crate::domain::models::SubagentError::FanOutRefused {
+                    scope,
+                    limit,
+                    attempt,
+                } => OrchestrationError::FanOutRefused {
+                    scope: scope.to_string(),
+                    limit,
+                    attempt,
+                },
+                other => OrchestrationError::Runner(other.to_string()),
+            });
         }
     };
 
@@ -1132,19 +1143,30 @@ impl ForkJoinExecutor {
         // Story 14.3a (F3): use the provided cancel token (child of wave root),
         // NOT a fresh orphan `CancellationToken::new()`.
         let rerun_counter = rerun_generation;
-        let launched = dispatch_one(
-            &self.runner,
-            &self.authority,
-            &spec,
-            gate_token,
-            cancel,
-            prev.parent.as_deref(),
-            &prev.coordinator_id,
-            rerun_counter,
-            self.spoke_router.as_ref(),
-            prev.session_id.as_deref(),
-        )
-        .await;
+        let launch_parent = format!(
+            "wave-parent:{}",
+            prev.parent
+                .as_ref()
+                .map_or_else(AgentId::root, |handle| handle.agent_id.clone())
+                .as_str()
+        );
+        let launched = crate::domain::ports::LAUNCH_PARENT
+            .scope(
+                launch_parent,
+                dispatch_one(
+                    &self.runner,
+                    &self.authority,
+                    &spec,
+                    gate_token,
+                    cancel,
+                    prev.parent.as_deref(),
+                    &prev.coordinator_id,
+                    rerun_counter,
+                    self.spoke_router.as_ref(),
+                    prev.session_id.as_deref(),
+                ),
+            )
+            .await;
 
         let mut handle = match launched {
             Ok(h) => h,
@@ -1281,6 +1303,7 @@ impl ForkJoinExecutor {
                     };
                     match captured {
                         Some(patch) => {
+                            self.runner.release_capture(&new_agent_id).await;
                             next_patches.insert(new_agent_id.clone(), patch);
                         }
                         None => {
@@ -1288,10 +1311,32 @@ impl ForkJoinExecutor {
                                 %new_agent_id,
                                 "rerun patch capture skipped; delta stored without artifact"
                             );
+                            if diff.backend == crate::domain::models::ProvisioningTier::GitWorktree
+                            {
+                                // The checkout is retained (never released).
+                                self.release_rerun_reservation(slot).await;
+                                return Err(OrchestrationError::Internal(
+                                    "the rerun's isolated change could not be stored for review"
+                                        .into(),
+                                ));
+                            }
                         }
                     }
                 }
+                if isolation_diff.as_ref().is_some_and(|diff| {
+                    !diff.is_empty()
+                        && diff.backend == crate::domain::models::ProvisioningTier::GitWorktree
+                }) && self.patch_merge_back.is_none()
+                {
+                    self.release_rerun_reservation(slot).await;
+                    return Err(OrchestrationError::Internal(
+                        "no review store is bound for the rerun's isolated change".into(),
+                    ));
+                }
 
+                if isolation_diff.as_ref().is_some_and(|diff| diff.is_empty()) {
+                    self.runner.release_capture(&new_agent_id).await;
+                }
                 let mut next_spec = prev.spec_by_agent.clone();
                 next_spec.remove(old_id);
                 next_spec.insert(new_agent_id.clone(), spec);
@@ -1365,6 +1410,9 @@ impl ForkJoinExecutor {
             }
             // CANCELLED / FAILED / EMPTY: Reverted (prior untouched — DD-B6). Release.
             _ => {
+                if isolation_diff.as_ref().is_some_and(|diff| diff.is_empty()) {
+                    self.runner.release_capture(&new_agent_id).await;
+                }
                 self.release_rerun_reservation(slot).await;
                 Ok(RerunOutcome::Reverted { slot })
             }
@@ -2024,6 +2072,9 @@ impl WaveCtx {
                     let admission = Arc::clone(&admission);
                     let admission_coordinator = coordinator.clone();
                     let wave_nonce_for_dispatch = wave_nonce.clone();
+                    // Every wave of one parent counts against that parent's allowance.
+                    let launch_parent_for_dispatch =
+                        format!("wave-parent:{}", coordinator.as_str());
                     let tx = result_tx.clone();
                     let clock = Arc::clone(&ctx.clock);
                     let parent = parent.clone();
@@ -2074,19 +2125,23 @@ impl WaveCtx {
                             }
                         };
                         let dispatched_at_ms = clock.wall_now_ms();
-                        let launched = dispatch_one(
-                            &ctx.runner,
-                            &ctx.authority,
-                            &spoke,
-                            gate_token,
-                            wave_cancel_child.clone(),
-                            parent.as_deref(),
-                            &wave_nonce_for_dispatch,
-                            0,
-                            ctx.spoke_router.as_ref(),
-                            ctx.session_id.as_deref(),
-                        )
-                        .await;
+                        let launched = crate::domain::ports::LAUNCH_PARENT
+                            .scope(
+                                launch_parent_for_dispatch,
+                                dispatch_one(
+                                    &ctx.runner,
+                                    &ctx.authority,
+                                    &spoke,
+                                    gate_token,
+                                    wave_cancel_child.clone(),
+                                    parent.as_deref(),
+                                    &wave_nonce_for_dispatch,
+                                    0,
+                                    ctx.spoke_router.as_ref(),
+                                    ctx.session_id.as_deref(),
+                                ),
+                            )
+                            .await;
                         let (
                             agent_id,
                             label,
@@ -2159,12 +2214,20 @@ impl WaveCtx {
                                             .and_then(|parent| Arc::try_unwrap(parent).ok())
                                         {
                                             coordinator_handle.cancel.cancel();
-                                            let _ = collect_terminal(
+                                            let (_, _, coordinator_diff) = collect_terminal(
                                                 &mut coordinator_handle,
                                                 clock.as_ref(),
                                                 clock.wall_now_ms(),
                                             )
                                             .await;
+                                            // A pure coordinator's clean checkout is
+                                            // an explicit discard: release it now.
+                                            if coordinator_diff.is_some_and(|diff| diff.is_empty())
+                                            {
+                                                ctx.runner
+                                                    .release_capture(&coordinator_handle.agent_id)
+                                                    .await;
+                                            }
                                         }
                                         (
                                             agent_id,
@@ -2216,6 +2279,10 @@ impl WaveCtx {
                                 )
                             }
                             Err(error) => {
+                                // Content-free by construction (operation, cause
+                                // label, cap numbers): the operator's only trace of
+                                // why a spoke never started.
+                                tracing::warn!(%error, "spoke launch failed");
                                 admission
                                     .refund_failed_spawn(
                                         &admission_coordinator,
@@ -2269,6 +2336,26 @@ impl WaveCtx {
                     } = outcome;
                     delta_store.extend(nested_deltas);
                     patch_by_agent.extend(nested_patches);
+                    // A worktree child's change that cannot be stored for review
+                    // never reaches evidence or the ResultStore as a success: the
+                    // verdict is decided BEFORE publication, and its checkout is
+                    // retained (never released).
+                    let result = match &isolation_diff {
+                        Some(diff)
+                            if !diff.is_empty()
+                                && diff.backend
+                                    == crate::domain::models::ProvisioningTier::GitWorktree
+                                && !(ctx.patch_merge_back.is_some()
+                                    && patch_authority.is_some()
+                                    && patch_provenance.is_some()
+                                    && ctx.artifact_host.is_some()) =>
+                        {
+                            SpokeResult::Failed {
+                                reason: "no review store is available for the isolated change; its checkout is retained".into(),
+                            }
+                        }
+                        _ => result,
+                    };
                     if let Some(artifact_store) = &ctx.artifact_store {
                         let dependencies = dependency_lineage
                             .get(&spokes[idx].id)
@@ -2354,6 +2441,9 @@ impl WaveCtx {
                             };
                             match captured {
                                 Some(patch) => {
+                                    // The patch is durably stored: only now may
+                                    // the runner release the child's checkout.
+                                    ctx.runner.release_capture(&agent_id).await;
                                     // Story 17.3c (D1): preserve the pre-isolation
                                     // direct-write contract for owner-authorized
                                     // fanout edits. When the owner has pre-approved
@@ -2425,8 +2515,37 @@ impl WaveCtx {
                                         %agent_id,
                                         "patch capture skipped (missing metadata or capture error); delta stored without artifact"
                                     );
+                                    // A worktree child's checkout is the only
+                                    // copy: without a stored review artifact the
+                                    // spoke did not succeed, and its checkout is
+                                    // retained (never released). Siblings go on.
+                                    if diff.backend
+                                        == crate::domain::models::ProvisioningTier::GitWorktree
+                                    {
+                                        outcomes[idx] = Some((
+                                            agent_id.clone(),
+                                            SpokeResult::Failed {
+                                                reason: "the isolated change could not be stored for review; its checkout is retained".into(),
+                                            },
+                                        ));
+                                    }
                                 }
                             }
+                        }
+                        if !diff.is_empty()
+                            && diff.backend == crate::domain::models::ProvisioningTier::GitWorktree
+                            && ctx.patch_merge_back.is_none()
+                        {
+                            outcomes[idx] = Some((
+                                agent_id.clone(),
+                                SpokeResult::Failed {
+                                    reason: "no review store is bound for the isolated change; its checkout is retained".into(),
+                                },
+                            ));
+                        }
+                        if diff.is_empty() {
+                            // Nothing to preserve: an explicit discard.
+                            ctx.runner.release_capture(&agent_id).await;
                         }
                         delta_store.insert(agent_id.clone(), diff);
                     }
@@ -2569,6 +2688,8 @@ impl WaveCtx {
             // DN-3 (AC4) storm-cap: per-slot re-run counter, starts at 0.
             let rerun_counts = vec![0u8; slots.len()];
 
+            // The wave is over: its pinned baseline can be released.
+            ctx.runner.close_scope(&wave_nonce).await;
             Ok(ForkJoinRun {
                 outcome: ForkJoinOutcome {
                     spokes: final_outcomes,
@@ -2619,6 +2740,11 @@ fn sanitize_failure(err: &OrchestrationError) -> String {
     match err {
         OrchestrationError::SpawnRefused(_) => "spawn refused by authority gate".into(),
         OrchestrationError::Runner(_) => "subagent runner error".into(),
+        OrchestrationError::FanOutRefused {
+            scope,
+            limit,
+            attempt,
+        } => format!("fan-out cap reached: {scope} limit {limit} (attempt {attempt})"),
         OrchestrationError::StuckWaiting(label) => format!("spoke `{label}` stuck waiting"),
         _ => "spoke failed".into(),
     }
@@ -2719,10 +2845,11 @@ async fn collect_terminal(
     // applies. A dropped sender (failed capture, panic) resolves to `None` at once.
     let terminal_reached = matches!(terminal, Completed | Failed | Cancelled);
     let bound = if terminal_reached {
-        std::time::Duration::from_secs(30)
+        crate::domain::ports::CAPTURE_DEADLINE + std::time::Duration::from_secs(30)
     } else {
         std::time::Duration::from_millis(500)
     };
+    let had_capture_channel = handle.isolation_diff_rx.is_some();
     let isolation_diff = match handle.isolation_diff_rx.take() {
         Some(rx) => match tokio::time::timeout(bound, rx).await {
             Ok(Ok(d)) => Some(d),
@@ -2738,6 +2865,18 @@ async fn collect_terminal(
             }
         },
         None => None,
+    };
+    // Story 23.7 (AC3): an isolated child whose change could not be captured
+    // (sender dropped or no delivery in time) did not complete: a missing patch
+    // must not read as "completed, nothing changed".
+    let terminal = if had_capture_channel
+        && isolation_diff.is_none()
+        && terminal_reached
+        && matches!(terminal, Completed)
+    {
+        Failed
+    } else {
+        terminal
     };
     (terminal, raw_yield, isolation_diff)
 }

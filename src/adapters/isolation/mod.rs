@@ -9,6 +9,9 @@ use crate::domain::clock::{Clock, SystemClock};
 use crate::domain::models::{IsolationError, IsolationHandle, ProvisioningTier, UnifiedDiff};
 use crate::domain::ports::IsolationProvider;
 
+mod git_worktree;
+pub use git_worktree::{GitWorktreeIsolationProvider, RUN_SCOPE, ReapReport, TARGET_REF_HEADER};
+
 #[derive(Clone)]
 pub struct CowIsolationProvider {
     clock: Arc<dyn Clock>,

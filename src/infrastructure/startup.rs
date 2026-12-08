@@ -2433,13 +2433,60 @@ pub async fn run() -> Result<()> {
                 1024,
             );
 
-            let isolation_provider: Arc<dyn crate::domain::ports::IsolationProvider> = Arc::new(
-                // Story 23.1 (review H3): scratch-dir git runs confined.
-                crate::adapters::isolation::CowIsolationProvider::default().with_sandbox(
-                    Arc::clone(&resolved_sandbox.manager),
-                    resolved_sandbox.session.scope.ceiling(),
-                ),
-            );
+            // Story 23.7: the managed worktree root lives in the protected data
+            // directory, outside every child write grant; only selected
+            // explicitly (`[subagents].isolation = "worktree"`).
+            let worktree_root = match app_config.subagents.isolation {
+                crate::domain::models::SubagentIsolation::Worktree => {
+                    Some(crate::infrastructure::paths::data_dir_path()?.join("worktrees"))
+                }
+                crate::domain::models::SubagentIsolation::Scratch => None,
+            };
+            let isolation_provider: Arc<dyn crate::domain::ports::IsolationProvider> =
+                match &worktree_root {
+                    // Source inspection and seeding run under the session sandbox;
+                    // a non-enforcing sandbox makes every worktree launch refuse.
+                    Some(root) => {
+                        let provider = Arc::new(
+                            crate::adapters::isolation::GitWorktreeIsolationProvider::with_sandbox(
+                                root.clone(),
+                                Arc::clone(&resolved_sandbox.manager),
+                            ),
+                        );
+                        // Reconcile interrupted runs now and tell the operator about
+                        // any that still hold a change nobody confirmed as stored.
+                        let recovering = Arc::clone(&provider);
+                        let notices = event_bus.clone();
+                        tokio::spawn(async move {
+                            if let Ok(report) = recovering.recover().await
+                                && !report.quarantined.is_empty()
+                            {
+                                let _ = notices.emit_domain(
+                                    crate::domain::events::AppEvent::SystemNotice {
+                                        conversation_id: None,
+                                        level: crate::domain::models::NoticeLevel::Warning,
+                                        message: format!(
+                                            "{} interrupted worktree run(s) hold changes that were never confirmed as stored; they are preserved under {} for manual recovery.",
+                                            report.quarantined.len(),
+                                            recovering.managed_root().display()
+                                        ),
+                                    },
+                                );
+                            }
+                        });
+                        provider as Arc<dyn crate::domain::ports::IsolationProvider>
+                    }
+                    None => Arc::new(
+                        // Story 23.1 (review H3): scratch-dir git runs confined.
+                        crate::adapters::isolation::CowIsolationProvider::default().with_sandbox(
+                            Arc::clone(&resolved_sandbox.manager),
+                            resolved_sandbox.session.scope.ceiling(),
+                        ),
+                    ),
+                };
+            let worktree_selected = worktree_root.is_some();
+            let tools_factory_worktree_root = worktree_root;
+            let tools_factory_protected = vec![workspace_path.clone(), tools_sessions_dir.clone()];
             let tools_factory_storage = tools_storage.clone();
             let tools_factory_sandbox_slot = sandbox_slot.clone();
             let tools_factory_sandbox_policy = sandbox_policy_ref.clone();
@@ -2465,11 +2512,54 @@ pub async fn run() -> Result<()> {
                         "isolated workspace canonicalization failed: {error}"
                     ))
                 })?;
+                // Story 23.7 (AC2): a worktree child gets its own sandbox,
+                // opened after its checkout exists: write set = its checkout
+                // (plus non-overlapping session roots), never the source, the
+                // managed store, sibling checkouts or the session store.
+                // With worktree isolation selected EVERY isolated workspace is a
+                // worktree checkout and gets child confinement; a managed root
+                // that no longer holds the checkout (retargeted symlink) refuses
+                // instead of silently selecting the session sandbox.
+                let managed_root = match &tools_factory_worktree_root {
+                    Some(root) => {
+                        let canonical = std::fs::canonicalize(root).map_err(|_| {
+                            crate::domain::models::SubagentError::Internal(
+                                "the managed worktree root is unavailable".to_string(),
+                            )
+                        })?;
+                        if !path.starts_with(&canonical) {
+                            return Err(crate::domain::models::SubagentError::Internal(
+                                "the checkout is not under the managed worktree root".to_string(),
+                            ));
+                        }
+                        Some(canonical)
+                    }
+                    None => None,
+                };
+                let (child_sandbox, child_slot, child_policy) = match managed_root {
+                    Some(root) => {
+                        let mut protected = tools_factory_protected.clone();
+                        protected.push(root);
+                        let child = tools_factory_resolved_sandbox
+                            .for_child_checkout(&path, &protected)
+                            .map_err(|error| {
+                                crate::domain::models::SubagentError::Internal(format!(
+                                    "worktree child confinement unavailable: {error}"
+                                ))
+                            })?;
+                        // The tool adapter shares the live session policy cell: the
+                        // child's own ceiling is applied inside its sandbox manager.
+                        let slot = child.slot();
+                        (child, slot, tools_factory_sandbox_policy.clone())
+                    }
+                    None => (
+                        tools_factory_resolved_sandbox.clone(),
+                        tools_factory_sandbox_slot.clone(),
+                        tools_factory_sandbox_policy.clone(),
+                    ),
+                };
                 tools_factory_store_address
-                    .validate_binding(
-                        &path,
-                        &tools_factory_resolved_sandbox.session.scope.writable_roots,
-                    )
+                    .validate_binding(&path, &child_sandbox.session.scope.writable_roots)
                     .map_err(|error| {
                         crate::domain::models::SubagentError::Internal(format!(
                             "isolated workspace session store validation failed: {error:#}"
@@ -2479,7 +2569,7 @@ pub async fn run() -> Result<()> {
                 #[cfg(all(target_os = "linux", feature = "sandbox"))]
                 let (storage, isolated) = {
                     use std::os::unix::fs::OpenOptionsExt as _;
-                    let manager = tools_factory_sandbox_slot.load();
+                    let manager = child_slot.load();
                     if manager.workspace_binding().is_some() {
                         let attach = || -> anyhow::Result<_> {
                             let path = path.clone();
@@ -2487,7 +2577,7 @@ pub async fn run() -> Result<()> {
                                 .read(true)
                                 .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
                                 .open(&path)?;
-                            tools_factory_resolved_sandbox
+                            child_sandbox
                                 .verify_session_store(&tools_factory_store_address, &path)?;
                             tools_factory_store_address.verify_held_workspace(&path, &root)?;
                             let binding = crate::adapters::workspace_worker::WorkspaceBinding::new(
@@ -2523,8 +2613,8 @@ pub async fn run() -> Result<()> {
                 let mut adapter = crate::adapters::toolset_adapter::ToolSetAdapter::new(
                     adapter_workspace,
                     storage,
-                    tools_factory_sandbox_slot.clone(),
-                    tools_factory_sandbox_policy.clone(),
+                    child_slot,
+                    child_policy,
                 );
                 #[cfg(all(target_os = "linux", feature = "sandbox"))]
                 if let Some(binding) = isolated {
@@ -2534,6 +2624,10 @@ pub async fn run() -> Result<()> {
                         binding.path().to_path_buf(),
                         Arc::new(crate::adapters::noop::NoOpSecurity),
                     );
+                }
+                if tools_factory_worktree_root.is_some() {
+                    // A worktree child's descendants must not outlive their command.
+                    adapter.set_reap_descendants();
                 }
                 adapter.set_activator(tools_factory_skill_activator.clone());
                 adapter.set_skill_cache(tools_factory_skill_cache.clone());
@@ -2696,6 +2790,11 @@ pub async fn run() -> Result<()> {
                 spool.clone(),
             )
             .with_live_failover(app_config_swap.clone());
+            let subagent_provider = if worktree_selected {
+                subagent_provider.refusing_isolated_direct_tasks()
+            } else {
+                subagent_provider
+            };
             #[cfg(feature = "session-visit")]
             let subagent_provider = subagent_provider.with_session_history(session_history);
             let subagent_provider = Arc::new(subagent_provider);

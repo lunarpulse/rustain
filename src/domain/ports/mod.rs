@@ -159,7 +159,7 @@ pub use scheduler::SchedulerPort;
 pub use security::SecurityPort;
 pub use session_holder::{HeldSession, HolderState, SessionHolderPort};
 pub use session_port::SessionPort;
-pub use subagent_runner::SubagentRunner;
+pub use subagent_runner::{CAPTURE_DEADLINE, LAUNCH_PARENT, SubagentRunner};
 pub use supervised_nodes::{SupervisedNodes, SupervisedNodesError};
 pub use task_nodes::{TaskNodeHandle, TaskNodes, TaskNodesError};
 pub use team_proposal::TeamProposalSink;

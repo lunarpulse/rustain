@@ -51,9 +51,43 @@ impl GitPatchApplier {
     }
 }
 
+/// The branch a worktree patch was cut for: its first line, if it is the
+/// `# rustain-target-ref: <ref|detached>` header.
+fn patch_target_ref(body: &[u8]) -> Option<String> {
+    let header = crate::adapters::isolation::TARGET_REF_HEADER.as_bytes();
+    let rest = body.strip_prefix(header)?;
+    let line = rest.split(|byte| *byte == b'\n').next()?;
+    Some(String::from_utf8_lossy(line).trim().to_string())
+}
+
 #[async_trait]
 impl PatchApplier for GitPatchApplier {
     async fn apply(&self, workspace: &Path, body: &[u8]) -> Result<(), PatchApplyError> {
+        // A worktree patch names the branch it was cut for (first line). It is
+        // applied only while that branch is still the one checked out: a clean
+        // apply onto another branch would edit the wrong line of history.
+        if let Some(target) = patch_target_ref(body) {
+            let current = Self::git(workspace, &self.sandbox)
+                .await?
+                .args(["symbolic-ref", "-q", "HEAD"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output()
+                .await
+                .map_err(|source| PatchApplyError::Io(source.to_string()))?;
+            let current = if current.status.success() {
+                String::from_utf8_lossy(&current.stdout).trim().to_string()
+            } else {
+                "detached".to_string()
+            };
+            if current != target {
+                return Err(PatchApplyError::Conflict(
+                    "the patch was cut for a different branch than the one now checked out"
+                        .to_string(),
+                ));
+            }
+        }
         let mut child = Self::git(workspace, &self.sandbox)
             .await?
             .args(["apply", "--whitespace=nowarn", "-"])
@@ -115,5 +149,78 @@ impl PatchApplier for GitPatchApplier {
         }
         let revision = String::from_utf8(output.stdout).ok()?.trim().to_owned();
         (!revision.is_empty()).then_some(revision)
+    }
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    #[test]
+    fn the_target_header_is_read_from_the_first_line_only() {
+        assert_eq!(
+            patch_target_ref(b"# rustain-target-ref: refs/heads/main\ndiff --git a/x b/x\n"),
+            Some("refs/heads/main".to_string())
+        );
+        assert_eq!(
+            patch_target_ref(b"# rustain-target-ref: detached\n"),
+            Some("detached".to_string())
+        );
+        assert_eq!(patch_target_ref(b"diff --git a/x b/x\n"), None);
+        assert_eq!(
+            patch_target_ref(b"\n# rustain-target-ref: refs/heads/x\n"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_patch_for_another_branch_is_refused_and_one_for_this_branch_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(&["init", "--quiet"]);
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "--quiet", "-m", "base"]);
+        let branch = run(&["symbolic-ref", "HEAD"]);
+        let patch = |target: &str| {
+            format!(
+                "{}{target}\ndiff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+two\n",
+                crate::adapters::isolation::TARGET_REF_HEADER
+            )
+        };
+        let applier = GitPatchApplier::default();
+        let wrong = applier
+            .apply(dir.path(), patch("refs/heads/elsewhere").as_bytes())
+            .await
+            .unwrap_err();
+        assert!(matches!(wrong, PatchApplyError::Conflict(_)), "{wrong}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "one\n"
+        );
+        applier
+            .apply(dir.path(), patch(&branch).as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "two\n"
+        );
     }
 }
