@@ -76,10 +76,13 @@ impl Account {
 
 type Guarded = parking_lot::Mutex<Account>; // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: check-and-update only, never held across an await. Story 23.7 AC5.
 
-/// One child's allowance. Shared by the child's own attempts only.
+/// One child's allowance. Everything the child spends is also debited from each
+/// ancestor allowance (`parent`), so a delegating child cannot hide spend in its
+/// descendants.
 pub struct ChildSpend {
     account: Guarded,
     pricing: Arc<HashMap<String, PricingConfig>>,
+    parent: Option<Arc<ChildSpend>>,
 }
 
 fn lowest(own: Option<u64>, inherited: Option<u64>) -> Option<u64> {
@@ -92,8 +95,8 @@ fn lowest(own: Option<u64>, inherited: Option<u64>) -> Option<u64> {
 impl ChildSpend {
     /// A child's allowance: the policy's, never more than what its immediate
     /// parent has left (a nested child cannot outspend its parent's remainder).
-    pub fn new(policy: &ChildBudgetPolicy, parent: Option<&ChildSpend>) -> Arc<Self> {
-        let (parent_tokens, parent_cost) = parent.map_or((None, None), |parent| {
+    pub fn new(policy: &ChildBudgetPolicy, parent: Option<Arc<ChildSpend>>) -> Arc<Self> {
+        let (parent_tokens, parent_cost) = parent.as_ref().map_or((None, None), |parent| {
             let account = parent.account.lock();
             (account.tokens_left(), account.cost_left())
         });
@@ -104,7 +107,58 @@ impl ChildSpend {
                 ..Account::default()
             }),
             pricing: policy.pricing.clone(),
+            parent,
         })
+    }
+
+    /// This allowance and every ancestor's, nearest first.
+    fn chain(self: &Arc<Self>) -> Vec<Arc<ChildSpend>> {
+        let mut chain = vec![self.clone()];
+        while let Some(parent) = chain.last().and_then(|node| node.parent.clone()) {
+            chain.push(parent);
+        }
+        chain
+    }
+
+    /// Reserve on THIS allowance only, or refuse with nothing reserved.
+    fn try_reserve(&self, tokens: u64, cost: u64) -> Result<(), BudgetStop> {
+        let mut account = self.account.lock();
+        if let Some(limit) = account.token_limit
+            && account
+                .used_tokens
+                .saturating_add(account.reserved_tokens)
+                .checked_add(tokens)
+                .is_none_or(|total| total > limit)
+        {
+            return Err(BudgetStop {
+                dimension: "token",
+                limit,
+            });
+        }
+        if let Some(limit) = account.cost_limit
+            && account
+                .used_cost
+                .saturating_add(account.reserved_cost)
+                .checked_add(cost)
+                .is_none_or(|total| total > limit)
+        {
+            return Err(BudgetStop {
+                dimension: "cost",
+                limit,
+            });
+        }
+        account.reserved_tokens = account.reserved_tokens.saturating_add(tokens);
+        account.reserved_cost = account.reserved_cost.saturating_add(cost);
+        Ok(())
+    }
+
+    /// Replace a reservation on THIS allowance with what was charged.
+    fn settle_here(&self, reserved: (u64, u64), charged: (u64, u64)) {
+        let mut account = self.account.lock();
+        account.reserved_tokens = account.reserved_tokens.saturating_sub(reserved.0);
+        account.reserved_cost = account.reserved_cost.saturating_sub(reserved.1);
+        account.used_tokens = account.used_tokens.saturating_add(charged.0);
+        account.used_cost = account.used_cost.saturating_add(charged.1);
     }
 
     /// Reserve the worst case of ONE operation on the serving route
@@ -118,46 +172,34 @@ impl ChildSpend {
         input_ceiling: u64,
         max_output: u64,
     ) -> Result<Reservation, BudgetStop> {
-        let mut account = self.account.lock();
         let tokens = input_ceiling.saturating_add(max_output);
-        if let Some(limit) = account.token_limit
-            && account
-                .used_tokens
-                .saturating_add(account.reserved_tokens)
-                .checked_add(tokens)
-                .is_none_or(|total| total > limit)
-        {
-            return Err(BudgetStop {
-                dimension: "token",
-                limit,
-            });
-        }
         let mut price = None;
         let mut cost = 0;
-        if let Some(limit) = account.cost_limit {
+        if let Some(limit) = self.account.lock().cost_limit {
             let unpriced = BudgetStop {
                 dimension: "cost (the serving route has no usable price)",
                 limit,
             };
             let rate = lookup(&self.pricing, provider_id, model).ok_or(unpriced)?;
             cost = worst_case_micros(rate, input_ceiling, max_output).ok_or(unpriced)?;
-            if account
-                .used_cost
-                .saturating_add(account.reserved_cost)
-                .checked_add(cost)
-                .is_none_or(|total| total > limit)
-            {
-                return Err(BudgetStop {
-                    dimension: "cost",
-                    limit,
-                });
-            }
             price = Some(rate.clone());
         }
-        account.reserved_tokens = account.reserved_tokens.saturating_add(tokens);
-        account.reserved_cost = account.reserved_cost.saturating_add(cost);
+        // The same worst case is reserved on every allowance up the chain; one
+        // that cannot cover it refuses the request and releases the others.
+        let mut held: Vec<Arc<ChildSpend>> = Vec::new();
+        for node in self.chain() {
+            match node.try_reserve(tokens, cost) {
+                Ok(()) => held.push(node),
+                Err(stop) => {
+                    for done in held {
+                        done.settle_here((tokens, cost), (0, 0));
+                    }
+                    return Err(stop);
+                }
+            }
+        }
         Ok(Reservation {
-            spend: Some(self.clone()),
+            chain: held,
             tokens,
             cost,
             price,
@@ -208,7 +250,7 @@ fn worst_case_micros(rate: &PricingConfig, input: u64, output: u64) -> Option<u6
 /// [`Reservation::settle`], or, when dropped unsettled, as unknown usage.
 #[must_use = "an unsettled reservation is charged in full when dropped"]
 pub struct Reservation {
-    spend: Option<Arc<ChildSpend>>,
+    chain: Vec<Arc<ChildSpend>>,
     tokens: u64,
     cost: u64,
     price: Option<PricingConfig>,
@@ -218,9 +260,9 @@ impl Reservation {
     /// Replace the reservation with what the operation measured (`Some`), or
     /// charge the whole reservation when its usage is not established (`None`).
     pub fn settle(&mut self, measured: Option<&TokenUsage>) {
-        let Some(spend) = self.spend.take() else {
+        if self.chain.is_empty() {
             return;
-        };
+        }
         let (tokens, cost) = match measured {
             Some(usage) => {
                 let tokens = [
@@ -245,11 +287,9 @@ impl Reservation {
             }
             None => (self.tokens, self.cost),
         };
-        let mut account = spend.account.lock();
-        account.reserved_tokens = account.reserved_tokens.saturating_sub(self.tokens);
-        account.reserved_cost = account.reserved_cost.saturating_sub(self.cost);
-        account.used_tokens = account.used_tokens.saturating_add(tokens);
-        account.used_cost = account.used_cost.saturating_add(cost);
+        for node in std::mem::take(&mut self.chain) {
+            node.settle_here((self.tokens, self.cost), (tokens, cost));
+        }
     }
 }
 
@@ -355,6 +395,39 @@ mod tests {
     }
 
     #[test]
+    fn a_descendants_spend_is_debited_from_every_ancestor() {
+        let policy = policy(Some(100), None);
+        let parent = ChildSpend::new(&policy, None);
+        let child = ChildSpend::new(&policy, Some(parent.clone()));
+        child
+            .reserve("p", "m", 50, 0)
+            .expect("fits")
+            .settle(Some(&usage(50, 0)));
+        assert_eq!(
+            parent.remaining().0,
+            Some(50),
+            "the parent paid for its child"
+        );
+        // A second child is capped by what the parent has left, and a reservation
+        // the parent cannot cover is refused without leaving a hold behind.
+        let sibling = ChildSpend::new(&policy, Some(parent.clone()));
+        assert_eq!(sibling.remaining().0, Some(50));
+        let direct = parent
+            .reserve("p", "m", 40, 0)
+            .expect("the parent still fits 40");
+        assert!(
+            sibling.reserve("p", "m", 20, 0).is_err(),
+            "parent holds 40 of 50"
+        );
+        assert_eq!(
+            sibling.remaining().0,
+            Some(50),
+            "a refused request holds nothing"
+        );
+        drop(direct);
+    }
+
+    #[test]
     fn a_nested_child_gets_no_more_than_its_parents_remainder() {
         let policy = policy(Some(100), None);
         let parent = ChildSpend::new(&policy, None);
@@ -362,7 +435,7 @@ mod tests {
             .reserve("p", "m", 60, 0)
             .expect("fits")
             .settle(Some(&usage(60, 0)));
-        let child = ChildSpend::new(&policy, Some(&parent));
+        let child = ChildSpend::new(&policy, Some(parent.clone()));
         assert_eq!(child.remaining().0, Some(40));
     }
 }

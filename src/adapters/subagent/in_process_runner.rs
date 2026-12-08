@@ -275,16 +275,18 @@ impl SubagentRunner for InProcessSubagentRunner {
             )));
         }
         let child_deadline = remaining.map(|remaining| admitted_at + remaining);
+        // A coordinator spends nothing itself (it never calls a provider), so it
+        // holds no allowance for its children to share: each leaf has its own.
         let child_spend = match &self.child_budget {
-            Some(policy) => {
+            Some(policy) if !matches!(spec.delegation, DelegationProfile::Coordinator { .. }) => {
                 let spends = self.child_spends.lock().await;
                 let parent_spend = parent.and_then(|handle| spends.get(&handle.agent_id));
                 Some(crate::infrastructure::subagent::ChildSpend::new(
                     policy,
-                    parent_spend.map(Arc::as_ref),
+                    parent_spend.cloned(),
                 ))
             }
-            None => None,
+            _ => None,
         };
         let base_workspace = parent
             .map(|handle| handle.effective_workspace.as_path())

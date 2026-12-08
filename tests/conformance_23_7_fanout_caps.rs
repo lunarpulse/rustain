@@ -91,6 +91,9 @@ use rustain::infrastructure::supervisor::Supervisor;
 /// Hard cap on every wait; nothing here synchronises on a fixed sleep.
 const LIMIT: Duration = Duration::from_secs(30);
 
+/// How long a capacity-return retry loop keeps trying before it gives up.
+const RETRY_WINDOW: Duration = Duration::from_secs(120);
+
 const KEY: &str = "KEY-FG-237-CANARY";
 const FG_MODEL: &str = "fg-frontier";
 
@@ -1079,6 +1082,10 @@ struct World {
     isolation_starts: Arc<AtomicUsize>,
     stop_gate: Arc<StopGate>,
     ledger: Arc<RecordingLedger>,
+    /// The supervisor's clock. Its spawn-rate window (16 per second per
+    /// coordinator) would otherwise never expire on a frozen clock, so a retry
+    /// loop under load could exhaust it: every retry round moves the clock on.
+    clock: Arc<MockClock>,
     _events: mpsc::UnboundedReceiver<AppEvent>,
     _registration: RegisterHandle,
     _tmp: tempfile::TempDir,
@@ -1272,6 +1279,7 @@ impl World {
             .await
             .expect("register the task capability");
 
+        let clock = Arc::new(MockClock::at_wall_ms(0));
         let (supervisor_bus, supervisor_events) = EventBus::new(16);
         std::mem::forget(supervisor_events);
         let executor = ForkJoinExecutor::new(
@@ -1288,7 +1296,7 @@ impl World {
                 FORK_JOIN_SPAWN_CAP,
                 authority_ledger,
                 root,
-                Arc::new(MockClock::at_wall_ms(0)),
+                clock.clone(),
                 Arc::new(supervisor_bus),
             )
             .with_nodes(Arc::new(NodeTree::new())),
@@ -1304,6 +1312,7 @@ impl World {
             isolation_starts,
             stop_gate,
             ledger,
+            clock,
             _events: events,
             _registration: registration,
             _tmp: tmp,
@@ -1390,7 +1399,12 @@ impl World {
     /// Re-runs a one-child turn until its child is admitted and answers:
     /// capacity must come back, though not necessarily within the same tick.
     async fn turn_until_answered(&self, label: &str, session: &str) {
-        for attempt in 0..400 {
+        // Bounded by time, not by a round count: a loaded host stretches a round.
+        let give_up = tokio::time::Instant::now() + RETRY_WINDOW;
+        for attempt in 0.. {
+            if tokio::time::Instant::now() >= give_up {
+                break;
+            }
             let case = format!("{label}{attempt}");
             let tag = format!("{label}T{attempt}");
             self.turn(&case, &[tag.as_str()], session).await;
@@ -1431,17 +1445,33 @@ impl World {
         .expect("the wave must finish, not stall")
     }
 
+    /// Starts a new retry round: the spawn-rate window of the previous one has
+    /// expired (a retry loop is not a spawn storm).
+    fn next_round(&self) {
+        self.clock.advance(Duration::from_secs(2));
+    }
+
     /// Re-runs a wave of `count` leaves until none is refused.
     async fn wave_until_admitted(&self, label: &str, count: usize) {
-        for attempt in 0..400 {
+        // Bounded by time, not by a round count: a loaded host stretches a round.
+        let give_up = tokio::time::Instant::now() + RETRY_WINDOW;
+        for attempt in 0.. {
+            if tokio::time::Instant::now() >= give_up {
+                break;
+            }
+            self.next_round();
             let before = self.tap.decisions().len();
             let spokes = (0..count)
                 .map(|i| spoke(&format!("{label}{attempt}x{i}")))
                 .collect();
-            let _ = self.wave(spokes, count, CancellationToken::new()).await;
+            let outcome = self.wave(spokes, count, CancellationToken::new()).await;
             let fresh = self.tap.decisions()[before..].to_vec();
             if refused_of(&fresh).is_empty() {
-                assert_eq!(admitted_of(&fresh).len(), count, "{label}: {fresh:?}");
+                assert_eq!(
+                    admitted_of(&fresh).len(),
+                    count,
+                    "{label}: {fresh:?} {outcome:?}"
+                );
                 return;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1453,7 +1483,13 @@ impl World {
     /// are admitted together and every one is held at the provider at once
     /// (observed at the listener and in the live count), then opens the gate.
     async fn occupy_all_slots(&self, label: &str, count: usize) {
-        for attempt in 0..400 {
+        // Bounded by time, not by a round count: a loaded host stretches a round.
+        let give_up = tokio::time::Instant::now() + RETRY_WINDOW;
+        for attempt in 0.. {
+            if tokio::time::Instant::now() >= give_up {
+                break;
+            }
+            self.next_round();
             let before = self.tap.decisions().len();
             let prefix = format!("{label}{attempt}x");
             let spokes: Vec<SpokeSpec> =
@@ -1615,7 +1651,7 @@ async fn direct_global_cap_admits_exactly_the_cap_refuses_one_over_and_capacity_
     assert_eq!(
         results.iter().filter(|r| r.contains("ANSWER-")).count(),
         2,
-        "the admitted siblings progressed to their answers"
+        "the admitted siblings progressed to their answers: {results:?}"
     );
     assert_eq!(world.fg.child_tags().len(), 2);
 

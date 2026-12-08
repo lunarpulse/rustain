@@ -706,6 +706,14 @@ impl World {
     /// One real wave; the per-spoke terminal results in dispatch order, or the
     /// wave-level error text.
     async fn run(&self, spokes: Vec<SpokeSpec>) -> Result<Vec<SpokeResult>, String> {
+        self.run_cancellable(spokes, CancellationToken::new()).await
+    }
+
+    async fn run_cancellable(
+        &self,
+        spokes: Vec<SpokeSpec>,
+        cancel: CancellationToken,
+    ) -> Result<Vec<SpokeResult>, String> {
         let concurrency = spokes.len().max(1);
         let wave = self.executor.run_wave(
             ForkJoinRequest {
@@ -715,7 +723,7 @@ impl World {
                 concurrency,
                 session_id: None,
             },
-            CancellationToken::new(),
+            cancel,
             None,
         );
         let handle = tokio::time::timeout(WAVE, wave)
@@ -1683,6 +1691,61 @@ async fn ac3_an_empty_diff_is_released_explicitly() {
     assert_eq!(snap(world.source()), before);
 }
 
+/// AC4: a CANCELLED attempt (here with a change in flight) settles once: when its
+/// processes have stopped no checkout, branch or unreleased marker of it remains,
+/// and the source is untouched. (The change is discarded, never offered: the
+/// attempt did not complete.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ac4_a_cancelled_worktree_attempt_leaves_no_checkout_branch_or_marker() {
+    let Some(abi) = landlock("ac4_cancelled_attempt") else {
+        return;
+    };
+    let fixture = Fixture::repo();
+    let (arrive, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+    let script = vec![
+        Step::Tools(vec![bash("echo partial > partial.txt")]),
+        Step::Meet(arrive.clone(), release),
+    ];
+    let world = World::start(fixture, abi, vec![(marker("held"), script)]).await;
+    let before = snap(world.source());
+    let cancel = CancellationToken::new();
+    let (results, ()) = tokio::join!(
+        world.run_cancellable(vec![spoke("held")], cancel.clone()),
+        async {
+            tokio::time::timeout(LIMIT, arrive.wait())
+                .await
+                .expect("the child reaches its held request");
+            assert_eq!(checkouts(world.managed()).len(), 1, "one live checkout");
+            cancel.cancel();
+        }
+    );
+    let results = results.expect("the cancelled wave reports");
+    assert!(
+        matches!(results[0], SpokeResult::Cancelled),
+        "cancelled: {results:?}"
+    );
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    while !checkouts(world.managed()).is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        checkouts(world.managed()).is_empty(),
+        "no checkout remains: {:?}",
+        checkouts(world.managed())
+    );
+    for run in runs(world.managed()) {
+        assert!(
+            !git(&run.join("repo.git"), &["branch", "--list"]).contains("rustain/"),
+            "its branch was deleted"
+        );
+        assert!(
+            !git(&run.join("repo.git"), &["worktree", "list"]).contains("rustain"),
+            "its registration was removed"
+        );
+    }
+    assert_eq!(snap(world.source()), before, "the source never changed");
+}
+
 // ─────────────────────────── AC3: discard / conflict / apply ───────────────────────────
 
 /// AC3: through the real review store, a rejected patch never applies, a
@@ -1755,11 +1818,18 @@ async fn ac3_discard_conflict_and_approved_apply_through_the_review_store() {
 
     // Approved apply once the conflict is resolved by the parent.
     write_file(world.source(), "a.txt", "one\n");
+    // A concurrent user edit outside the patch.
+    write_file(world.source(), "user-notes.txt", "mine\n");
     world
         .apply(&approved)
         .await
         .expect("the approved patch applies");
     assert_eq!(read(world.source(), "a.txt").as_deref(), Some("two\n"));
+    assert_eq!(
+        read(world.source(), "user-notes.txt").as_deref(),
+        Some("mine\n"),
+        "an edit outside the patch survives the apply"
+    );
     assert_eq!(
         read(world.source(), "b.txt").as_deref(),
         Some("bee\n"),
@@ -1843,6 +1913,10 @@ async fn ac1_a_nested_child_starts_from_its_parents_pinned_baseline_not_the_move
     };
     let (results, moved_oid) = tokio::join!(world.run(vec![coord]), moved);
     let results = results.expect("the nested wave ran");
+    assert!(
+        !world.provider.first_seen(&marker("coord")),
+        "a pure coordinator made no provider request, so it ran no tool and wrote nothing"
+    );
     assert!(
         !results.iter().any(outcome_is_failed),
         "nested run completed: {results:?}"
