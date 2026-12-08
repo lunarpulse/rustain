@@ -9,14 +9,22 @@
 //!
 //! - **Opt-in.** An empty allow-list disables the broker: nothing is offered,
 //!   every reply passes through as ordinary text.
-//! - **Addressed.** A challenge binds one pending request to one
-//!   `(channel, sender)` recipient and a fresh random code. A reply resolves
-//!   it only from that identity; another allow-listed user, another channel
-//!   with the same ID text, or a code minted for a different request resolves
-//!   nothing.
+//! - **Addressed and handled.** A challenge binds one pending request to one
+//!   `(channel, sender)` recipient, a never-reused numeric handle and a fresh
+//!   random code unique among live challenges. A reply `approve|deny HANDLE
+//!   CODE` resolves it only when handle, code and sender all match; another
+//!   allow-listed user, another channel with the same ID text, or a code minted
+//!   for a different request resolves nothing.
 //! - **Single use and replay-safe.** A matching attempt consumes the
-//!   challenge before the runtime is touched; a second reply finds nothing.
-//!   Challenges expire, and a request resolved elsewhere first is `Stale`.
+//!   challenge before the runtime is touched. A decision-shaped message that
+//!   is not exactly well formed but contains a live code of that sender
+//!   consumes the challenge too, so a live code is never forwarded as a turn.
+//!   Challenges expire (indexed expiry), retire when the runtime resolves or
+//!   cancels their request, and a request resolved elsewhere first is `Stale`.
+//! - **Bounded.** Outstanding challenges are capped globally and per recipient.
+//! - **Informed.** The prompt carries the tool, its risk and a bounded,
+//!   sanitized target/change summary built from the pending input; an offer
+//!   with no usable summary is refused.
 //! - **Bounded outcomes.** A channel can only allow once or reject. It cannot
 //!   mint `Always*` grants, cannot answer sender-consent cards, and by default
 //!   cannot answer `Elevated` requests.
@@ -27,7 +35,7 @@
 //! [`ChannelChallenge::prompt`] and hand each admitted inbound message to
 //! [`ChannelApprovalBroker::handle_reply`] before treating it as a turn.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -35,14 +43,20 @@ use rand_core::RngCore;
 
 use crate::domain::models::tool_call::RequestId;
 use crate::domain::models::{ApprovalOutcome, ChannelKind, PermissionResolution, ToolRisk};
-use crate::domain::services::approval_runtime::{ApprovalRuntime, ReviewScope};
+use crate::domain::services::approval_presentation;
+use crate::domain::services::approval_runtime::{
+    ApprovalRuntime, ApprovalRuntimeEvent, ReviewScope,
+};
 
 /// Characters a code is drawn from: no `0/O`, `1/I/L` look-alikes.
 const CODE_ALPHABET: &[u8; 31] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const CODE_LEN: usize = 8;
 const MAX_RECORDS: usize = 256;
+const SUMMARY_MAX_CHARS: usize = 160;
 const DEFAULT_TTL: Duration = Duration::from_secs(600);
 const DEFAULT_MAX_FAILURES: u32 = 5;
+const DEFAULT_MAX_OUTSTANDING: usize = 64;
+const DEFAULT_MAX_PER_RECIPIENT: usize = 4;
 
 /// An authenticated channel sender, as the adapter's allow-list sees it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -77,6 +91,8 @@ pub struct ChannelApprovalPolicy {
     allow_elevated: bool,
     ttl: Duration,
     max_failures: u32,
+    max_outstanding: usize,
+    max_per_recipient: usize,
 }
 
 impl ChannelApprovalPolicy {
@@ -87,6 +103,8 @@ impl ChannelApprovalPolicy {
             allow_elevated: false,
             ttl: DEFAULT_TTL,
             max_failures: DEFAULT_MAX_FAILURES,
+            max_outstanding: DEFAULT_MAX_OUTSTANDING,
+            max_per_recipient: DEFAULT_MAX_PER_RECIPIENT,
         }
     }
 
@@ -125,6 +143,13 @@ impl ChannelApprovalPolicy {
         self
     }
 
+    /// Caps on live challenges: in total and per recipient.
+    pub fn with_caps(mut self, total: usize, per_recipient: usize) -> Self {
+        self.max_outstanding = total;
+        self.max_per_recipient = per_recipient;
+        self
+    }
+
     fn is_enabled(&self) -> bool {
         !self.allow.is_empty()
     }
@@ -144,10 +169,15 @@ pub enum OfferError {
     NotPending,
     /// The request's risk is beyond what the policy lets a channel decide.
     RiskNotChannelApprovable,
+    /// The pending input yields no target/change summary: a channel decision
+    /// would be blind, so none is offered.
+    NoSummary,
+    /// The global or per-recipient cap on live challenges is reached.
+    TooManyOutstanding,
 }
 
-/// The message to deliver to the addressed recipient. The tool input is never
-/// included: the channel sees the tool name and risk only.
+/// The message to deliver to the addressed recipient. It carries a bounded,
+/// sanitized summary of the target/change, never the raw input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChannelChallenge {
     pub request: RequestId,
@@ -173,7 +203,8 @@ pub struct ChannelDecisionRecord {
 pub enum IgnoreReason {
     NotAllowListed,
     LockedOut,
-    /// Starts like a decision but is not exactly `approve|deny CODE`.
+    /// Decision-shaped but not exactly `approve|deny HANDLE CODE`. If it
+    /// carried a live code of this sender, that challenge was retired.
     Malformed,
     /// Unknown, already used, addressed to someone else, or for another channel.
     NoMatchingChallenge,
@@ -194,6 +225,7 @@ pub enum ReplyOutcome {
 }
 
 struct Challenge {
+    request: RequestId,
     code: [u8; CODE_LEN],
     recipient: ChannelIdentity,
     expires: Instant,
@@ -201,9 +233,39 @@ struct Challenge {
 
 #[derive(Default)]
 struct State {
-    challenges: HashMap<RequestId, Challenge>,
+    next_handle: u64,
+    /// Live challenges by handle (never reused).
+    challenges: HashMap<u64, Challenge>,
+    by_request: HashMap<RequestId, u64>,
+    /// Expiry index: `(expires, handle)` ascending.
+    expiry: BTreeSet<(Instant, u64)>,
     failures: HashMap<ChannelIdentity, u32>,
     records: Vec<ChannelDecisionRecord>,
+}
+
+impl State {
+    fn remove(&mut self, handle: u64) -> Option<Challenge> {
+        let challenge = self.challenges.remove(&handle)?;
+        self.by_request.remove(&challenge.request);
+        self.expiry.remove(&(challenge.expires, handle));
+        Some(challenge)
+    }
+
+    fn retire_request(&mut self, request: &RequestId) {
+        if let Some(handle) = self.by_request.get(request).copied() {
+            self.remove(handle);
+        }
+    }
+
+    /// Drop every challenge expired at `now`; touches only the expired prefix.
+    fn prune_expired(&mut self, now: Instant) {
+        while let Some(&(expires, handle)) = self.expiry.first() {
+            if expires > now {
+                break;
+            }
+            self.remove(handle);
+        }
+    }
 }
 
 /// See the module docs.
@@ -226,8 +288,55 @@ impl ChannelApprovalBroker {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Live challenges right now (after no implicit pruning).
+    pub fn outstanding(&self) -> usize {
+        self.state().challenges.len()
+    }
+
+    /// Retire every challenge whose request the runtime no longer holds, and
+    /// every expired one.
+    pub async fn sweep(&self, now: Instant) {
+        let requests: Vec<RequestId> = {
+            let mut state = self.state();
+            state.prune_expired(now);
+            state.by_request.keys().cloned().collect()
+        };
+        for request in requests {
+            if self
+                .runtime
+                .pending_review(&request, ReviewScope::AllTools)
+                .await
+                .is_none()
+            {
+                self.state().retire_request(&request);
+            }
+        }
+    }
+
+    /// Retire challenges as the runtime resolves or cancels their requests.
+    /// Run it for the broker's lifetime; it ends when the runtime is dropped.
+    /// A lagged receiver falls back to a full [`Self::sweep`].
+    pub fn spawn_retirement(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let broker = Arc::clone(self);
+        let mut events = broker.runtime.subscribe();
+        tokio::spawn(async move {
+            use tokio::sync::broadcast::error::RecvError;
+            loop {
+                match events.recv().await {
+                    Ok(
+                        ApprovalRuntimeEvent::Resolved { id, .. }
+                        | ApprovalRuntimeEvent::Cancelled { id, .. },
+                    ) => broker.state().retire_request(&id),
+                    Ok(_) => {}
+                    Err(RecvError::Lagged(_)) => broker.sweep(Instant::now()).await,
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        })
+    }
+
     /// Address pending request `id` to `recipient`. A second offer for the
-    /// same request replaces the first: the old code stops working.
+    /// same request replaces the first: the old handle and code stop working.
     pub async fn offer(
         &self,
         id: &RequestId,
@@ -253,24 +362,48 @@ impl ChannelApprovalBroker {
         if !approvable {
             return Err(OfferError::RiskNotChannelApprovable);
         }
-        let code = mint_code();
+        let summary = bounded_summary(&review.tool, &review.input).ok_or(OfferError::NoSummary)?;
+        self.sweep(now).await;
+        let mut state = self.state();
+        state.retire_request(id);
+        let per_recipient = state
+            .challenges
+            .values()
+            .filter(|c| c.recipient == *recipient)
+            .count();
+        if state.challenges.len() >= self.policy.max_outstanding
+            || per_recipient >= self.policy.max_per_recipient
+        {
+            return Err(OfferError::TooManyOutstanding);
+        }
+        let code = loop {
+            let candidate = mint_code();
+            // A live code is never reissued, to anyone.
+            if !state.challenges.values().any(|c| c.code == candidate) {
+                break candidate;
+            }
+        };
+        state.next_handle += 1;
+        let handle = state.next_handle;
+        let expires = now + self.policy.ttl;
+        state.challenges.insert(
+            handle,
+            Challenge {
+                request: id.clone(),
+                code,
+                recipient: recipient.clone(),
+                expires,
+            },
+        );
+        state.by_request.insert(id.clone(), handle);
+        state.expiry.insert((expires, handle));
         let prompt = format!(
-            "Rustain needs approval: tool `{}` ({}). Reply `approve {code}` or `deny {code}` \
-             within {} min. The tool input is not shown here.",
+            "Rustain needs approval: tool `{}` ({}) — {summary}. Reply `approve {handle} {code}` \
+             or `deny {handle} {code}` within {} min.",
             display_tool(&review.tool),
             format!("{:?}", review.risk).to_lowercase(),
             self.policy.ttl.as_secs().div_ceil(60),
             code = std::str::from_utf8(&code).unwrap_or_default(),
-        );
-        let mut state = self.state();
-        prune_expired(&mut state, now);
-        state.challenges.insert(
-            id.clone(),
-            Challenge {
-                code,
-                recipient: recipient.clone(),
-                expires: now + self.policy.ttl,
-            },
         );
         Ok(ChannelChallenge {
             request: id.clone(),
@@ -289,16 +422,39 @@ impl ChannelApprovalBroker {
         if !self.policy.is_enabled() {
             return ReplyOutcome::Passthrough;
         }
-        let Some((approved, code)) = parse_decision(text) else {
-            return if looks_like_decision(text) {
+        let parsed = parse_decision(text);
+        if !self.policy.permits(from) {
+            return if parsed.is_some() || looks_like_decision(text) {
+                ReplyOutcome::Ignored(IgnoreReason::NotAllowListed)
+            } else {
+                ReplyOutcome::Passthrough
+            };
+        }
+        let Some((approved, handle, code)) = parsed else {
+            // Not exactly a decision. A live code of this sender inside it is
+            // spent so it can never travel on as an ordinary turn.
+            let mut state = self.state();
+            state.prune_expired(now);
+            let upper = text.to_ascii_uppercase();
+            let leaked: Vec<u64> = state
+                .challenges
+                .iter()
+                .filter(|(_, c)| {
+                    c.recipient == *from
+                        && std::str::from_utf8(&c.code).is_ok_and(|code| upper.contains(code))
+                })
+                .map(|(handle, _)| *handle)
+                .collect();
+            let consumed = !leaked.is_empty();
+            for handle in leaked {
+                state.remove(handle);
+            }
+            return if consumed || looks_like_decision(text) {
                 ReplyOutcome::Ignored(IgnoreReason::Malformed)
             } else {
                 ReplyOutcome::Passthrough
             };
         };
-        if !self.policy.permits(from) {
-            return ReplyOutcome::Ignored(IgnoreReason::NotAllowListed);
-        }
         let request = {
             let mut state = self.state();
             if state.failures.get(from).copied().unwrap_or(0) >= self.policy.max_failures {
@@ -306,20 +462,19 @@ impl ChannelApprovalBroker {
             }
             let matched = state
                 .challenges
-                .iter()
-                .find(|(_, c)| c.recipient == *from && ct_eq(&c.code, &code))
-                .map(|(id, _)| id.clone());
-            let Some(id) = matched else {
+                .get(&handle)
+                .is_some_and(|c| c.recipient == *from && ct_eq(&c.code, &code));
+            if !matched {
                 *state.failures.entry(from.clone()).or_default() += 1;
                 return ReplyOutcome::Ignored(IgnoreReason::NoMatchingChallenge);
-            };
+            }
             // Consume before the runtime is touched: a replay finds nothing.
-            let challenge = state.challenges.remove(&id);
+            let challenge = state.remove(handle).expect("matched above");
             state.failures.remove(from);
-            if challenge.is_some_and(|c| c.expires <= now) {
+            if challenge.expires <= now {
                 return ReplyOutcome::Ignored(IgnoreReason::Expired);
             }
-            id
+            challenge.request
         };
         let Some(review) = self
             .runtime
@@ -372,10 +527,6 @@ impl ChannelApprovalBroker {
     }
 }
 
-fn prune_expired(state: &mut State, now: Instant) {
-    state.challenges.retain(|_, c| c.expires > now);
-}
-
 fn mint_code() -> [u8; CODE_LEN] {
     let mut code = [0u8; CODE_LEN];
     let mut filled = 0;
@@ -408,9 +559,11 @@ fn verb(token: &str) -> Option<bool> {
     }
 }
 
+/// Starts with a decision verb and carries a handle-or-code-shaped token.
 fn looks_like_decision(text: &str) -> bool {
     let mut tokens = text.split_whitespace();
-    tokens.next().and_then(verb).is_some() && tokens.next().is_some_and(code_shaped)
+    tokens.next().and_then(verb).is_some()
+        && tokens.any(|t| code_shaped(t) || t.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn code_shaped(token: &str) -> bool {
@@ -420,19 +573,25 @@ fn code_shaped(token: &str) -> bool {
             .all(|b| CODE_ALPHABET.contains(&b.to_ascii_uppercase()))
 }
 
-/// Exactly `approve|deny CODE`, nothing else.
-fn parse_decision(text: &str) -> Option<(bool, [u8; CODE_LEN])> {
+/// Exactly `approve|deny HANDLE CODE`, nothing else.
+fn parse_decision(text: &str) -> Option<(bool, u64, [u8; CODE_LEN])> {
     let mut tokens = text.split_whitespace();
     let approved = verb(tokens.next()?)?;
+    let handle_token = tokens.next()?;
     let token = tokens.next()?;
-    if tokens.next().is_some() || !code_shaped(token) {
+    if tokens.next().is_some()
+        || !code_shaped(token)
+        || handle_token.len() > 18
+        || !handle_token.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
+    let handle = handle_token.parse().ok()?;
     let mut code = [0u8; CODE_LEN];
     for (slot, b) in code.iter_mut().zip(token.bytes()) {
         *slot = b.to_ascii_uppercase();
     }
-    Some((approved, code))
+    Some((approved, handle, code))
 }
 
 /// A tool name safe to put in a chat message: no markup, no control text.
@@ -441,6 +600,31 @@ fn display_tool(tool: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.' | ':'))
         .take(64)
         .collect()
+}
+
+/// One line naming the target/change, sanitized by the shared approval
+/// presentation, stripped of chat markup and mentions, and cut to
+/// [`SUMMARY_MAX_CHARS`]. `None` when there is nothing to show.
+fn bounded_summary(tool: &str, input: &serde_json::Value) -> Option<String> {
+    let raw = approval_presentation::summary(tool, input, true);
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '`' => '\'',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .filter(|c| !matches!(c, '<' | '>' | '&' | '@'))
+        .collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut out: String = cleaned.chars().take(SUMMARY_MAX_CHARS).collect();
+    if cleaned.chars().count() > SUMMARY_MAX_CHARS {
+        out.push('…');
+    }
+    Some(format!("`{out}`"))
 }
 
 #[cfg(test)]
@@ -511,7 +695,7 @@ mod tests {
                     conversation_id: "c".into(),
                 },
                 tool.into(),
-                serde_json::json!({"secret": "never-in-prompt"}),
+                serde_json::json!({"file_path": "/w/a.rs", "content": "never-in-prompt"}),
                 risk,
                 None,
                 None,
@@ -522,8 +706,9 @@ mod tests {
 
     /// What the human on the other end of the loopback does: read the prompt, pull the code.
     fn code_in(prompt: &str) -> String {
-        let at = prompt.find("approve ").unwrap() + "approve ".len();
-        prompt[at..at + CODE_LEN].to_owned()
+        let at = prompt.find("`approve ").unwrap() + "`approve ".len();
+        let tail = &prompt[at..];
+        tail[..tail.find('`').unwrap()].to_owned()
     }
 
     fn now() -> Instant {
@@ -542,7 +727,8 @@ mod tests {
         let challenge = broker.offer(&id, &alice(), now()).await.unwrap();
         channel.notify(&challenge.prompt).await.unwrap();
         let prompt = channel.sent.lock().unwrap()[0].clone();
-        assert!(prompt.contains("`Write`") && !prompt.contains("never-in-prompt"));
+        assert!(prompt.contains("`Write`") && prompt.contains("/w/a.rs"));
+        assert!(!prompt.contains("never-in-prompt"));
 
         let reply = format!("Approve {}", code_in(&prompt).to_lowercase());
         let out = broker.handle_reply(&alice(), &reply, now()).await;
@@ -683,7 +869,7 @@ mod tests {
         );
         assert_eq!(
             broker
-                .handle_reply(&alice(), "approve AAAAAAAA", now())
+                .handle_reply(&alice(), "approve 999 AAAAAAAA", now())
                 .await,
             ReplyOutcome::Passthrough
         );
@@ -733,7 +919,7 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(
                 broker
-                    .handle_reply(&alice(), "approve AAAAAAAA", now())
+                    .handle_reply(&alice(), "approve 999 AAAAAAAA", now())
                     .await,
                 ReplyOutcome::Ignored(IgnoreReason::NoMatchingChallenge)
             );
@@ -747,26 +933,195 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ordinary_text_passes_through_and_decision_lookalikes_never_reach_the_model() {
+    async fn ordinary_text_passes_through() {
         let (rt, broker) = mk(two_allowed());
         let (id, _rx) = pend(&rt, "Write", ToolRisk::Standard).await;
-        let c = broker.offer(&id, &alice(), now()).await.unwrap();
-        let code = code_in(&c.prompt);
+        broker.offer(&id, &alice(), now()).await.unwrap();
         for text in ["hello", "approve", "please approve this", "deny it"] {
             assert_eq!(
                 broker.handle_reply(&alice(), text, now()).await,
                 ReplyOutcome::Passthrough
             );
         }
-        // An `always`-style extension is malformed, never an Always grant.
-        for text in [format!("approve {code} always"), format!("approve {code}!")] {
-            let out = broker.handle_reply(&alice(), &text, now()).await;
-            assert!(matches!(
-                out,
-                ReplyOutcome::Ignored(IgnoreReason::Malformed) | ReplyOutcome::Passthrough
-            ));
-        }
         assert!(still_pending(&rt, &id).await);
+    }
+
+    #[tokio::test]
+    async fn malformed_reply_with_a_live_code_is_consumed_never_forwarded() {
+        for decorate in [
+            "approve {h} {c} always",
+            "approve {h} {c}!",
+            "please approve {c} thanks",
+            "approve{c}",
+            "{c}",
+            "approve {c}",
+        ] {
+            let (rt, broker) = mk(two_allowed());
+            let (id, _rx) = pend(&rt, "Write", ToolRisk::Standard).await;
+            let c = broker.offer(&id, &alice(), now()).await.unwrap();
+            let both = code_in(&c.prompt);
+            let (h, code) = both.split_once(' ').unwrap();
+            let text = decorate.replace("{h}", h).replace("{c}", code);
+            assert_eq!(
+                broker.handle_reply(&alice(), &text, now()).await,
+                ReplyOutcome::Ignored(IgnoreReason::Malformed),
+                "{text}"
+            );
+            // The code is spent: the exact form no longer works either.
+            assert_eq!(broker.outstanding(), 0);
+            assert!(matches!(
+                broker
+                    .handle_reply(&alice(), &format!("approve {both}"), now())
+                    .await,
+                ReplyOutcome::Ignored(IgnoreReason::NoMatchingChallenge)
+            ));
+            assert!(still_pending(&rt, &id).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn another_senders_live_code_in_text_is_not_consumed() {
+        let (rt, broker) = mk(two_allowed());
+        let (id, _rx) = pend(&rt, "Write", ToolRisk::Standard).await;
+        let c = broker.offer(&id, &alice(), now()).await.unwrap();
+        let code = code_in(&c.prompt);
+        assert_eq!(
+            broker
+                .handle_reply(&bob(), &format!("lol {code}"), now())
+                .await,
+            ReplyOutcome::Passthrough
+        );
+        assert_eq!(broker.outstanding(), 1);
+    }
+
+    #[tokio::test]
+    async fn prompt_carries_a_bounded_safe_summary_and_blind_offers_are_refused() {
+        let (rt, broker) = mk(two_allowed());
+        let nasty = format!("/w/`x`<@U1>&{}", "a".repeat(500));
+        let (id, _rx) = rt
+            .request(
+                ApprovalSource::ForegroundTurn {
+                    conversation_id: "c".into(),
+                },
+                "Write".into(),
+                serde_json::json!({"file_path": nasty}),
+                ToolRisk::Standard,
+                None,
+                None,
+            )
+            .await;
+        let c = broker.offer(&id.unwrap(), &alice(), now()).await.unwrap();
+        assert!(c.prompt.chars().count() < 400, "{}", c.prompt);
+        assert!(!c.prompt.contains(['<', '>', '&', '@']));
+        assert_eq!(c.prompt.matches('`').count(), 8); // tool, summary, two replies
+        let (blind, _rx2) = rt
+            .request(
+                ApprovalSource::ForegroundTurn {
+                    conversation_id: "c".into(),
+                },
+                "Write".into(),
+                serde_json::json!({"file_path": "  "}),
+                ToolRisk::Standard,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(
+            broker
+                .offer(&blind.unwrap(), &alice(), now())
+                .await
+                .unwrap_err(),
+            OfferError::NoSummary
+        );
+    }
+
+    #[tokio::test]
+    async fn outstanding_challenges_are_capped_globally_and_per_recipient() {
+        let (rt, broker) = mk(two_allowed().with_caps(3, 2));
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            ids.push(pend(&rt, "Write", ToolRisk::Standard).await.0);
+        }
+        broker.offer(&ids[0], &alice(), now()).await.unwrap();
+        broker.offer(&ids[1], &alice(), now()).await.unwrap();
+        assert_eq!(
+            broker.offer(&ids[2], &alice(), now()).await.unwrap_err(),
+            OfferError::TooManyOutstanding
+        );
+        broker.offer(&ids[2], &bob(), now()).await.unwrap();
+        assert_eq!(
+            broker.offer(&ids[3], &bob(), now()).await.unwrap_err(),
+            OfferError::TooManyOutstanding
+        );
+        // Re-offering a held request replaces rather than adds.
+        broker.offer(&ids[0], &alice(), now()).await.unwrap();
+        assert_eq!(broker.outstanding(), 3);
+    }
+
+    #[tokio::test]
+    async fn challenges_retire_when_the_runtime_resolves_or_cancels() {
+        let (rt, broker) = mk(two_allowed());
+        let broker = Arc::new(broker);
+        let _task = broker.spawn_retirement();
+        let (a, _ra) = pend(&rt, "Write", ToolRisk::Standard).await;
+        let (b, _rb) = pend(&rt, "Edit", ToolRisk::Standard).await;
+        broker.offer(&a, &alice(), now()).await.unwrap();
+        broker.offer(&b, &alice(), now()).await.unwrap();
+        rt.resolve(&a, ApprovalOutcome::Once, PermissionResolution::Operator)
+            .await;
+        rt.cancel_all(crate::domain::services::approval_runtime::CancelReason::SourceAborted)
+            .await;
+        for _ in 0..50 {
+            if broker.outstanding() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(broker.outstanding(), 0);
+    }
+
+    #[tokio::test]
+    async fn expired_challenges_are_pruned_so_they_stop_counting_against_caps() {
+        let t0 = now();
+        let (rt, broker) = mk(two_allowed()
+            .with_ttl(Duration::from_secs(60))
+            .with_caps(1, 1));
+        let (a, _ra) = pend(&rt, "Write", ToolRisk::Standard).await;
+        let (b, _rb) = pend(&rt, "Edit", ToolRisk::Standard).await;
+        broker.offer(&a, &alice(), t0).await.unwrap();
+        assert_eq!(
+            broker.offer(&b, &alice(), t0).await.unwrap_err(),
+            OfferError::TooManyOutstanding
+        );
+        broker
+            .offer(&b, &alice(), t0 + Duration::from_secs(61))
+            .await
+            .unwrap();
+        assert_eq!(broker.outstanding(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_code_with_the_wrong_handle_resolves_nothing() {
+        let (rt, broker) = mk(two_allowed());
+        let (a, _ra) = pend(&rt, "Write", ToolRisk::Standard).await;
+        let (b, _rb) = pend(&rt, "Edit", ToolRisk::Standard).await;
+        let ca = broker.offer(&a, &alice(), now()).await.unwrap();
+        let cb = broker.offer(&b, &alice(), now()).await.unwrap();
+        let (_, code_a) = code_in(&ca.prompt)
+            .split_once(' ')
+            .map(|(h, c)| (h.to_owned(), c.to_owned()))
+            .unwrap();
+        let (hb, _) = code_in(&cb.prompt)
+            .split_once(' ')
+            .map(|(h, c)| (h.to_owned(), c.to_owned()))
+            .unwrap();
+        assert_eq!(
+            broker
+                .handle_reply(&alice(), &format!("approve {hb} {code_a}"), now())
+                .await,
+            ReplyOutcome::Ignored(IgnoreReason::NoMatchingChallenge)
+        );
+        assert!(still_pending(&rt, &a).await && still_pending(&rt, &b).await);
     }
 
     #[tokio::test]
