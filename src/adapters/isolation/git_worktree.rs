@@ -1441,7 +1441,18 @@ fn reap_dead_runs(root: &Path) -> ReapReport {
         // entry whose intent names exactly this run and directory is ever a
         // "live run" or removable; anything else is ambiguous on every pass.
         let identified = intent_identifies(&path, &suffix);
-        match try_lock_exclusive(&lock) {
+        // A lock held only by a process being spawned elsewhere in this process
+        // (the fork-to-exec window shares the descriptor) clears in microseconds;
+        // a live run holds it for good, so a short bounded retry never frees one.
+        let mut locked = try_lock_exclusive(&lock);
+        for _ in 0..5 {
+            if !matches!(locked, Ok(false)) || !identified {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            locked = try_lock_exclusive(&lock);
+        }
+        match locked {
             Ok(false) if identified => report.preserved_live += 1,
             Ok(true) if identified => {
                 // Only a state directory that is verifiably absent or empty
