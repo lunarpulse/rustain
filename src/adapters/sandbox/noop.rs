@@ -32,6 +32,11 @@ impl SandboxManager for NoOpSandbox {
     }
 
     async fn apply(&self, _cmd: &mut Command, _policy: &SandboxPolicy) -> Result<(), SandboxError> {
+        // Story 23.11: an unconfined child must not start beside stored MCP
+        // grants it could read (installed by startup only when unexcluded).
+        if let Some(reason) = crate::adapters::child_env::grant_guard_refusal() {
+            return Err(SandboxError::RulesetBuildFailed(reason.to_owned()));
+        }
         Ok(())
     }
 }

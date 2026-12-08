@@ -10,6 +10,8 @@ pub mod git_head;
 pub mod key_resolver;
 pub mod live_providers;
 pub mod logging;
+#[cfg(feature = "mcp-oauth")]
+pub mod mcp_oauth;
 pub mod model_discovery;
 pub mod orchestrator;
 pub mod paths;

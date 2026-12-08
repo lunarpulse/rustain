@@ -80,6 +80,52 @@ for a stdio server when both peers support it and the session can track durable
 tasks. A remote task result over HTTP is refused; ordinary HTTP tool results
 continue to work.
 
+### OAuth for loopback servers (opt-in `mcp-oauth` cargo feature)
+
+Not in `default` and not in any release build. With `--features mcp-oauth`
+rustain can authorize and reuse a grant for an **operator-approved,
+numeric-loopback** Streamable HTTP server (Story 23.11, ADR-23-11-01, D-77).
+Public-network resource, issuer and browser endpoints are not supported and no
+setting enables them. Everything fails closed: a refusal never falls back to a
+static, anonymous or other credential.
+
+- **Approval.** The operator writes `<data dir>/mcp-oauth/approvals.toml`
+  (0600, inside the private subtree, version 1) with one `[[server]]` entry per
+  server id: `profile`, the absolute `config_object` (the profile file that
+  defines `[tools.config.mcp.<id>]`), its `entry_digest` (print it with
+  `rustain mcp-oauth digest <id>`), and the exact `https://127.0.0.1:<port>/…`
+  URLs for `resource`, `prm_url`, `issuer`, `issuer_metadata_url`,
+  `authorization_endpoint` and `token_endpoint`, plus the pre-registered public
+  `client_id`, `scopes`, a distinct `redirect_path` (`/callback/…`), `iss_mode`
+  (`advertised` or `absent`), the pinned `trust_anchor` PEM, an optional
+  `handoff` program and `refresh = true` only for an issuer with independently
+  evidenced refresh rotation and replay detection. DNS names (including
+  `localhost`), non-loopback hosts, userinfo, queries, dot segments and plain
+  `http` are refused.
+- **Authority first.** Before any credential is read or any request is sent the
+  effective definition must be the approved one: a profile entry of that id from
+  that profile and config object whose raw entry digests to the approved value.
+  A workspace or ACP-forwarded definition of an approved id or destination is
+  refused, not given the static token.
+- **Credential order** for an approved server: per-server static bearer, shared
+  static bearer, then the stored grant. Remove a static token deliberately to use
+  the grant.
+- **Sign-in** is `rustain mcp-oauth login <id>`, an interactive foreground
+  terminal action only; never at startup, on a 401, headless, in ACP or the
+  daemon. The authorization URL reaches the operator-trusted `handoff` program on
+  its stdin with an empty environment; without one sign-in is refused.
+  `rustain mcp-oauth status [id]` and `probe <id> [--call tool]` show state and
+  exercise the credential.
+- **Storage** is `<data dir>/mcp-oauth/{grants,staging,lease}`, separate from
+  sessions and provider credentials, 0700/0600, denied to tool and stdio
+  children through the sandbox deny set. Storage and use are refused unless the
+  sandbox is enforced and the subtree cannot be read through any writable root.
+- **Responses that echo the bearer** (a tool result or a `tools/list`) are
+  rejected whole before anything is cached, shown or sent to a model.
+
+Qualification against an independent resource/authorization-server pair has not
+been established; the shipped witnesses use a same-author loopback fixture.
+
 ## Configuration Layers
 
 MCP servers are configured in two places (workspace wins on name collision):

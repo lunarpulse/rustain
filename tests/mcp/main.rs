@@ -37,6 +37,12 @@ mod conformance_23_1_mcp_sandbox;
 #[path = "../conformance_23_10_mcp_protocol.rs"]
 mod conformance_23_10_mcp_protocol;
 
+#[path = "../conformance_23_11_mcp_oauth.rs"]
+mod conformance_23_11_mcp_oauth;
+
+#[path = "../conformance_23_11_default_guard.rs"]
+mod conformance_23_11_default_guard;
+
 #[path = "../conformance_mcp_status_panel.rs"]
 mod conformance_mcp_status_panel;
 

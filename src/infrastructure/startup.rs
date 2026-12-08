@@ -950,6 +950,52 @@ pub async fn run() -> Result<()> {
             }
         }
     }
+    // Story 23.11: in every build, an unconfined child must not start beside
+    // stored MCP grants it could read.
+    if let Ok(root) = paths::mcp_oauth_root() {
+        let excluded = crate::infrastructure::sandbox::subtree_facts(
+            &app_config,
+            &paths::workspace_dir()?,
+            &crate::infrastructure::sandbox::SandboxProbe::detect(),
+            &root,
+        )
+        .is_some_and(|(enforced, denied, _)| enforced && denied);
+        if !excluded {
+            crate::adapters::child_env::install_grant_guard(root);
+        }
+    }
+    // Story 23.11 (`mcp-oauth`): install the loopback-only OAuth host before any
+    // MCP client is built, and run the explicit `rustain mcp-oauth` actions.
+    #[cfg(feature = "mcp-oauth")]
+    {
+        let active = {
+            use crate::domain::ports::ProfileResolver;
+            profile_resolver_arc.resolve_active()
+        };
+        let profile_name = active
+            .as_ref()
+            .map_or_else(|| effective_name.clone(), |profile| profile.name.clone());
+        crate::infrastructure::mcp_oauth::install(
+            &app_config,
+            &profile_name,
+            &paths::workspace_dir()?,
+            active
+                .as_ref()
+                .map(|profile| profile.mcp_servers.iter().map(|s| s.id.clone()).collect())
+                .unwrap_or_default(),
+        );
+        if let Some(Command::McpOauth { action }) = &cli.command {
+            let servers = active
+                .map(|profile| profile.mcp_servers)
+                .unwrap_or_default();
+            return crate::infrastructure::mcp_oauth::run(action, &servers, &profile_name)
+                .await
+                .map_err(|error| {
+                    eprintln!("rustain: mcp-oauth: {error}");
+                    SubcommandExit(SubcommandExit::GENERIC).into()
+                });
+        }
+    }
     if let Some(Command::Doctor {
         terminal,
         adapters,

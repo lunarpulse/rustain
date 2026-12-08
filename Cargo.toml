@@ -449,6 +449,14 @@ web-fetch = ["dep:mime", "dep:reqwest"]
 # (AC6). Adds zero crates — see the dependency comment.
 mcp = ["dep:rmcp", "dep:reqwest13", "dep:rustls"]
 test-fake-mcp = ["mcp", "rmcp/server", "rmcp/transport-streamable-http-server", "dep:axum"]
+# Story 23.11 (ADR-23-11-01, D-77): fail-closed, loopback-only OAuth for MCP
+# Streamable HTTP servers. Not in `default` and not in the release set; no new
+# crate. The sign-in command, credential store and credential selection exist
+# only with this feature.
+mcp-oauth = ["mcp"]
+# Hermetic TLS loopback authorization-server and resource-server pair used by the
+# 23.11 witnesses only (dev fixture, never shipped).
+test-mcp-oauth = ["mcp-oauth", "dep:tokio-rustls", "dep:rustls-pemfile"]
 # DF-17-4a-6: composite_toolset_adapter remains MCP-gated across its lifecycle surface.
 a2a = [
     "mcp",

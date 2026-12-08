@@ -16,6 +16,14 @@ pub(crate) fn data_dir_path() -> Result<PathBuf> {
         .join(".rustain"))
 }
 
+/// The reserved credential namespace of MCP OAuth (`<data dir>/mcp-oauth`).
+/// Reserved in every build: the sandbox denies it to tool children whether or
+/// not this binary can create grants, so a grant left by an opt-in build stays
+/// unreadable to a default build's children.
+pub(crate) fn mcp_oauth_root() -> Result<PathBuf> {
+    Ok(data_dir_path()?.join("mcp-oauth"))
+}
+
 /// Resolve the `~/.rustain/` data directory, creating it if it doesn't exist.
 pub fn data_dir() -> Result<PathBuf> {
     let dir = data_dir_path()?;

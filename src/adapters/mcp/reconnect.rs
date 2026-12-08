@@ -57,6 +57,13 @@ pub fn spawn_reconnect_task(client: Arc<McpClientAdapter>) -> tokio::task::JoinH
                 _ = ct.cancelled() => return,
             }
 
+            // Story 23.11: an OAuth refusal or a managed credential's auth failure
+            // ends the attempt; only a newly requested operation selects again.
+            if client.oauth_terminal() {
+                tracing::warn!(server = %client.server_id(), "MCP reconnect stopped: authorization needs attention");
+                return;
+            }
+
             match client.connect().await {
                 Ok(()) => {
                     tracing::info!(

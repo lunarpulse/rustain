@@ -314,6 +314,29 @@ jobs:
         if: failure()
         run: python3 .github/scripts/annotate-test-failures.py test-output.log
 
+  # Story 23.11 (D-77): the loopback-only MCP OAuth slice is compile-time off in
+  # `default` and the release set. This lane executes its witnesses (hermetic
+  # numeric-loopback TLS fixture; no external traffic) and the `mcp-oauth` lib tests.
+  mcp-oauth:
+    name: MCP OAuth Feature (default-off, loopback-only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: rui314/setup-mold@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Test the MCP OAuth witnesses and lib
+        run: |
+          set -o pipefail
+          cargo test --features test-mcp-oauth --lib --test mcp --no-fail-fast 2>&1 | tee test-output.log
+      - name: Annotate test failures
+        if: failure()
+        run: python3 .github/scripts/annotate-test-failures.py test-output.log
+
   session-visit:
     name: Session Visit Feature (default-off)
     runs-on: ubuntu-latest
