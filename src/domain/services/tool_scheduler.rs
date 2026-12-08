@@ -72,6 +72,8 @@ pub struct ToolScheduler {
     approval_runtime: Arc<ApprovalRuntime>,
     plan_file: RwLock<Option<PathBuf>>,
     progress_tx: RwLock<Option<mpsc::UnboundedSender<ToolProgressEvent>>>,
+    /// Cleared for a run that must not write session state (`ask --dry-run`).
+    publish_results: std::sync::atomic::AtomicBool,
     #[cfg(any(test, feature = "test-instrumentation"))]
     approval_resume_change: RwLock<Option<ApprovalResumeChange>>,
 }
@@ -100,6 +102,7 @@ impl ToolScheduler {
             approval_runtime,
             plan_file: RwLock::new(None),
             progress_tx: RwLock::new(None),
+            publish_results: std::sync::atomic::AtomicBool::new(true),
             #[cfg(any(test, feature = "test-instrumentation"))]
             approval_resume_change: RwLock::new(None),
         })
@@ -126,6 +129,13 @@ impl ToolScheduler {
 
     /// Set the progress channel sender for tool progress events.
     /// Story 16.9 — called at startup when `tool_progress.live_tail` is enabled.
+    /// Stop handing results to the tools adapter's session store (a run that writes no
+    /// session state). Oversized results then stay as the tool produced them.
+    pub fn withhold_result_publication(&self) {
+        self.publish_results
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub async fn set_progress_tx(&self, tx: Option<mpsc::UnboundedSender<ToolProgressEvent>>) {
         *self.progress_tx.write().await = tx;
     }
@@ -614,6 +624,32 @@ impl ToolScheduler {
             );
         }
         let duration_ms = (chrono::Utc::now().timestamp_millis() - started_ms).max(0) as u64;
+
+        // The only door to every observer: an oversized result is committed to the session's
+        // store here, before the terminal transition is emitted (Epic 23 R5).
+        let exec = if self
+            .publish_results
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.tools
+                .publish_result(&req, &invocation, provenance, &cancel, exec)
+                .await
+        } else {
+            exec
+        };
+        // Cancellation during the commit retires the provisional issuance (the service has
+        // already withdrawn it) and ends the call as cancelled, with no reference.
+        if cancel.is_cancelled() && matches!(exec, Err(crate::domain::errors::ToolError::Cancelled))
+        {
+            return self.terminal(
+                &conversation_id,
+                ToolCall::Cancelled {
+                    id,
+                    request: req,
+                    reason: "cancelled-during-publication".into(),
+                },
+            );
+        }
 
         // Phase 5: Terminal
         match exec {

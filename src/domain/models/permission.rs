@@ -37,6 +37,8 @@ pub fn risk_for_builtin(tool_name: &str) -> ToolRisk {
     match tool_name {
         "Read" | "Glob" | "Grep" | "activate_skill" | "exit_plan_mode" | "propose_plan"
         | "remember" | "remember_fact" => ToolRisk::Safe,
+        // Serves only this session's own stored output; the store derives the principal.
+        super::tool_output::READ_TOOL_NAME => ToolRisk::Safe,
         // Raising has no recipient I/O. Safe never authorizes sending; the
         // operator's explicit proposal decision remains the only send boundary.
         "propose_team_message" => ToolRisk::Safe,

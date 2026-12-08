@@ -60,7 +60,7 @@ fn same_mount(a: &std::fs::File, b: &std::fs::File) -> std::io::Result<bool> {
 }
 
 #[cfg(unix)]
-fn validate_object(
+pub(super) fn validate_object(
     file: &std::fs::File,
     root: &std::fs::File,
     directory: bool,

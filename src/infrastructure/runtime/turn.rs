@@ -584,6 +584,19 @@ fn checkpoint_refused(error: &crate::domain::errors::StorageError) -> bool {
     )
 }
 
+/// Retires the turn's not-yet-adopted tool-output references when the turn ends.
+struct RetireProvisional {
+    storage: Arc<dyn StoragePort>,
+    conversation_id: String,
+}
+
+impl Drop for RetireProvisional {
+    fn drop(&mut self) {
+        self.storage
+            .retire_provisional_tool_outputs(&self.conversation_id);
+    }
+}
+
 /// Execute a turn with no local trace recording. Delegates to
 /// [`run_turn_recorded`], so every existing caller keeps this signature.
 pub async fn run_turn(
@@ -724,6 +737,12 @@ pub async fn run_turn_recorded(
     // from storage. Without this, the first tool call in a new conversation
     // fails checkpoint creation — snapshots get the sentinel CheckpointId(0)
     // and are never revertible.
+    // Provisional tool-output references live only as long as this turn, whichever way it
+    // ends (completion, failure, cancellation, abort).
+    let _retire = RetireProvisional {
+        storage: Arc::clone(&storage),
+        conversation_id: conversation_id.clone(),
+    };
     let pre_turn_save = storage.save_conversation(&conversation_snapshot);
     let saved = if let Some(execution) = &mut ask_execution {
         if execution.stopped_before_work() {
@@ -744,7 +763,11 @@ pub async fn run_turn_recorded(
             "Pre-turn conversation save failed — checkpoint creation may fail: {}",
             e
         );
+        // An intended durable session that could not be persisted: its tool output is
+        // withheld, never inlined as if the invocation were nonpersisting.
+        storage.note_persistence_refused(&conversation_id);
     }
+    storage.begin_tool_output_turn(&conversation_id).await;
     let mut iteration = 0;
     // One monotonically advancing cursor per turn: a switch stays selected for
     // every later operation of this turn and is never carried to another turn.
@@ -770,6 +793,16 @@ pub async fn run_turn_recorded(
     // driver of a destructive action"* was false.
     let mut context_tainted =
         context_tainted || turn_origin.provenance() == ProvenanceTag::SelfOriginated;
+    // Rows replayed to the provider may carry references whose producers were tainted; the
+    // receipts in the trusted store, not the row text, say so (Epic 23 R5).
+    if !context_tainted && storage.tool_output_threshold().is_some() {
+        context_tainted = crate::domain::services::tool_output_offload::history_taints_context(
+            storage.as_ref(),
+            &conversation_id,
+            &messages,
+        )
+        .await;
+    }
     // Local steering belongs only to the outermost turn of a scoped producer task.
     let steering = super::tui_turn_lifecycle::STEERING
         .try_with(Clone::clone)
@@ -1657,17 +1690,31 @@ pub async fn run_turn_recorded(
                             if terminal.iter().any(|call| {
                                 matches!(
                                     call,
-                                    ToolCall::Success {
-                                        request,
-                                        result,
-                                        ..
-                                    } if (request.tool_name.starts_with("a2a__")
-                                        || (cfg!(feature = "web-fetch")
-                                            && request.tool_name == "WebFetch"))
-                                        && !result.is_error
+                                    ToolCall::Success { request, result, .. }
+                                        if crate::domain::models::tool_output::result_taints_context(
+                                            &request.tool_name,
+                                            result.is_error,
+                                        )
                                 )
                             }) {
                                 context_tainted = true;
+                            }
+                            // Reading back a stored result carries the producer's taint into
+                            // this turn, whichever turn (or process) produced it.
+                            for call in &terminal {
+                                if let ToolCall::Success {
+                                    request, result, ..
+                                } = call
+                                    && request.tool_name
+                                        == crate::domain::models::tool_output::READ_TOOL_NAME
+                                    && !result.is_error
+                                    && let Some(reference) =
+                                        request.input.get("reference").and_then(|v| v.as_str())
+                                    && storage.tool_output_taint(&conversation_id, reference).await
+                                        != Some(false)
+                                {
+                                    context_tainted = true;
+                                }
                             }
                             // Paths a Write in THIS batch has already
                             // snapshotted. Snapshots are first-write-wins per

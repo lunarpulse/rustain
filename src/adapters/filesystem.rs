@@ -17,6 +17,7 @@ use crate::domain::ports::{StoragePort, WorkspaceRegistrarPort};
 mod legacy_validation;
 mod scratch;
 mod session_authority;
+mod tool_output;
 mod txn;
 
 pub(crate) use legacy_validation::validate_legacy_staging;
@@ -134,6 +135,19 @@ enum WriteStage {
 /// Sequence for temporary-file names no two writers share.
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// The per-session stored-output bound. Only a `test-instrumentation` build honours
+/// `RUSTAIN_TEST_OFFLOAD_QUOTA_BYTES`, so a witness can reach the bound without 1 GiB of data.
+fn default_tool_output_quota() -> u64 {
+    #[cfg(feature = "test-instrumentation")]
+    if let Some(n) =
+        crate::infrastructure::utils::env_var_trimmed("RUSTAIN_TEST_OFFLOAD_QUOTA_BYTES")
+            .and_then(|v| v.parse().ok())
+    {
+        return n;
+    }
+    crate::domain::models::tool_output::OFFLOAD_SESSION_MAX_BYTES
+}
+
 /// Filesystem-backed storage for conversations.
 ///
 /// Stores each conversation as `{sessions_dir}/{id}.meta.json` (flat) or
@@ -163,6 +177,22 @@ pub struct FileSystemStorage {
     /// Older checkpoints are pruned opportunistically in `create_checkpoint`.
     /// `None` = unlimited (test use only). Default: 100.
     snapshot_retention_count: Option<usize>,
+    /// Byte limit above which a text tool result is offloaded; `None` = inline always.
+    tool_output_threshold: Option<usize>,
+    /// References issued by this process whose producing call the accepted history does not
+    /// show yet (the turn is still running). Dropped once history shows them, when the session
+    /// is deleted or cut past them, or when a save of the session is refused.
+    tool_output_pending: Arc<parking_lot::Mutex<std::collections::HashSet<(String, String)>>>,
+    /// Sessions whose initial persistence was refused: output must be withheld, not inlined.
+    persist_refused: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
+    /// The session epoch each live turn was authorized against.
+    tool_output_base: Arc<parking_lot::Mutex<std::collections::HashMap<String, String>>>,
+    /// Upper bound on one session's stored output bytes.
+    tool_output_quota: u64,
+    /// Bodies whose every chunk this process has verified (identity: session, handle, inode,
+    /// length, mtime).
+    tool_output_verified:
+        Arc<parking_lot::Mutex<std::collections::HashSet<(String, String, u64, u64, i64)>>>,
 }
 
 impl fmt::Debug for FileSystemStorage {
@@ -195,6 +225,12 @@ impl FileSystemStorage {
             workspace_registrar: None,
             last_noted: Arc::new(AtomicU64::new(0)),
             snapshot_retention_count: Some(100),
+            tool_output_threshold: None,
+            tool_output_pending: Arc::default(),
+            persist_refused: Arc::default(),
+            tool_output_base: Arc::default(),
+            tool_output_quota: default_tool_output_quota(),
+            tool_output_verified: Arc::default(),
         }
     }
 
@@ -211,6 +247,12 @@ impl FileSystemStorage {
             workspace_registrar: None,
             last_noted: Arc::new(AtomicU64::new(0)),
             snapshot_retention_count: Some(100),
+            tool_output_threshold: None,
+            tool_output_pending: Arc::default(),
+            persist_refused: Arc::default(),
+            tool_output_base: Arc::default(),
+            tool_output_quota: default_tool_output_quota(),
+            tool_output_verified: Arc::default(),
         }
     }
 
@@ -248,6 +290,27 @@ impl FileSystemStorage {
         );
         self.file_worker = Some((Arc::new(tokio::sync::Mutex::new(worker)), root));
         self
+    }
+
+    /// The sessions directory this store persists into.
+    pub(crate) fn sessions_dir(&self) -> &Path {
+        &self.sessions_dir
+    }
+
+    /// Enable tool-output offload above `threshold` bytes (Epic 23 R5).
+    ///
+    /// ⛔ Unverified: the caller owns the proof that `sessions_dir` is the protected external session
+    /// bucket (D-44): production enables this only through
+    /// `ResolvedSandbox::bind_workspace_storage`, after the address and sandbox binding were
+    /// verified. An unprotected directory must never be enabled.
+    pub fn with_tool_output_offload_unverified(mut self, threshold: usize) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            threshold >= crate::domain::models::tool_output::OFFLOAD_THRESHOLD_MIN_BYTES,
+            "the tool-output limit must be at least {} bytes",
+            crate::domain::models::tool_output::OFFLOAD_THRESHOLD_MIN_BYTES
+        );
+        self.tool_output_threshold = Some(threshold);
+        Ok(self)
     }
 
     /// Override the snapshot retention count (for tests or CLI override).
@@ -655,7 +718,23 @@ impl FileSystemStorage {
         conv: &Conversation,
         clean_exit: bool,
     ) -> Result<(), StorageError> {
-        self.save_captured(conv, clean_exit, Intent::Save).await
+        let saved = self.save_captured(conv, clean_exit, Intent::Save).await;
+        match &saved {
+            // A save that did not take (stale or failed) leaves the references this turn
+            // issued outside any accepted view.
+            Err(error) => {
+                if matches!(error, StorageError::Stale(_)) {
+                    // The history this turn built on was refused: what it issued is unreachable.
+                    let gone = self.pending_tool_output_handles(&conv.id);
+                    self.reclaim_tool_outputs(&conv.id, &gone).await;
+                }
+                self.forget_pending_tool_outputs(&conv.id);
+            }
+            Ok(()) => {
+                self.persist_refused.lock().remove(&conv.id);
+            }
+        }
+        saved
     }
 
     /// Load a conversation and return its `clean_exit` flag for crash detection.
@@ -2262,6 +2341,59 @@ impl StoragePort for FileSystemStorage {
             }
             Err(e) => tracing::warn!("session scratch sweep failed: {e}"),
         }
+    }
+
+    fn tool_output_threshold(&self) -> Option<usize> {
+        self.tool_output_threshold
+    }
+
+    async fn offload_tool_output(
+        &self,
+        conversation_id: &str,
+        request: crate::domain::models::tool_output::OffloadRequest<'_>,
+    ) -> Result<Option<crate::domain::models::tool_output::OffloadHandle>, StorageError> {
+        self.offload_body(conversation_id, request).await
+    }
+
+    async fn read_offloaded_tool_output(
+        &self,
+        conversation_id: &str,
+        reference: &str,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Result<
+        crate::domain::models::tool_output::OffloadPage,
+        crate::domain::models::tool_output::OffloadReadError,
+    > {
+        self.read_offloaded_page(conversation_id, reference, offset, max_bytes)
+            .await
+    }
+
+    async fn withdraw_tool_output(&self, conversation_id: &str, reference: &str) {
+        self.withdraw_offloaded(conversation_id, reference).await;
+    }
+
+    async fn settle_tool_outputs(&self, conversation_id: &str) {
+        self.settle_unadopted(conversation_id).await;
+    }
+
+    async fn begin_tool_output_turn(&self, conversation_id: &str) {
+        self.capture_turn_base(conversation_id).await;
+    }
+
+    fn retire_provisional_tool_outputs(&self, conversation_id: &str) {
+        self.forget_pending_tool_outputs(conversation_id);
+        self.tool_output_base.lock().remove(conversation_id);
+    }
+
+    fn note_persistence_refused(&self, conversation_id: &str) {
+        self.persist_refused
+            .lock()
+            .insert(conversation_id.to_owned());
+    }
+
+    async fn tool_output_taint(&self, conversation_id: &str, reference: &str) -> Option<bool> {
+        self.offloaded_taint(conversation_id, reference).await
     }
 }
 

@@ -122,6 +122,35 @@ prove nobody can still write them:
 - Not removed: leftovers inside `snapshots/` and the authority directory, and
   anything on a platform without `flock` (Windows).
 
+## Oversized tool output
+
+This is a candidate feature, off in the default build (cargo feature `tool-output-offload`) until
+its publication ordering with hook settlement lands.
+
+A text tool result larger than 64 KiB is not kept in the conversation. The model gets a
+marked excerpt (at most the first 1 KiB, cut on a character boundary, with the original
+byte length) and an opaque reference such as `tout1-…`; the full output is kept in the
+session store, beside the session and outside the workspace, so a resumed session shows the
+same excerpt and reference. The model reads the rest with the `ReadToolOutput` tool, one
+bounded page at a time (`reference`, `offset`, `length`; every page names the next offset,
+whether the original was an error and whether it is tainted).
+
+- A result at or below the limit and `task` and team-proposal results stay inline. A result
+  with images is judged by its text; the images stay attached to the excerpt.
+- A result whose text looks like it contains a credential is withheld whole (the call fails);
+  it is never excerpted or stored.
+- Offload is on only where the sandbox enforces the session-store boundary and denies tool
+  commands any read of it (Linux with the sandbox active). Elsewhere, and in `ask --dry-run`, oversized results stay in the
+  conversation as before and `ReadToolOutput` is not offered.
+- Only the session that produced a reference can read it, and only while the call is part of
+  its accepted history. Another session, a fork, a
+  pasted path, a guessed or damaged reference all get the same "not available" error with no
+  content. Rewinding the session past the call revokes the reference and removes the stored
+  body; deleting the session removes all of its stored outputs.
+- If the output cannot be stored, the call fails ("withheld") and neither the body nor a
+  reference reaches the model, the transcript or the screen.
+- Limit: no user setting yet; the limit is fixed at 64 KiB.
+
 ## Temporary TUI displays
 
 Cancelled local replies and standalone plan cards remain visible in their

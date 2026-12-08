@@ -1157,6 +1157,8 @@ async fn run_ask_core_with_interrupt(
     // Dry-run takes no session write path: the producer's pre-save and first-tool checkpoint
     // go to a store that discards them, and the loaded conversation carries no capture state.
     let turn_storage: Arc<dyn StoragePort> = if opts.dry_run {
+        // The tools adapter keeps its own store: no result may be written there either.
+        tool_scheduler.withhold_result_publication();
         conversation.persist = Default::default();
         Arc::new(crate::adapters::noop::NoOpStorage)
     } else {
@@ -1315,6 +1317,9 @@ async fn run_ask_core_with_interrupt(
                     drop(call_usage_rx);
                     if let Some(task) = turn_task.take() {
                         let _ = task.await;
+                    }
+                    if !opts.dry_run {
+                        storage.settle_tool_outputs(&conversation.id).await;
                     }
                     return ExitCode::FAILURE;
                 }
@@ -1694,6 +1699,9 @@ async fn run_ask_core_with_interrupt(
         .await;
     }
     if ask_stop.is_some() {
+        if !opts.dry_run {
+            storage.settle_tool_outputs(&conversation.id).await;
+        }
         return ExitCode::FAILURE;
     }
 
@@ -1730,6 +1738,10 @@ async fn run_ask_core_with_interrupt(
         }
     }
 
+    // The save decision is made: whatever accepted history does not carry is deleted.
+    if !opts.dry_run {
+        storage.settle_tool_outputs(&conversation.id).await;
+    }
     let dc = approval.rejected_count();
     if dc > 0 && !opts.final_message_only {
         let _ = writeln!(err, "{} tool call(s) auto-denied", dc);

@@ -739,7 +739,9 @@ impl FileSystemStorage {
             }
             Cut::Message(index) => index + 1,
         };
-        conv.messages.truncate(keep.min(conv.messages.len()));
+        let keep = keep.min(conv.messages.len());
+        let discarded = crate::domain::models::tool_output::discarded_handles(&conv.messages, keep);
+        conv.messages.truncate(keep);
         conv.updated_at = crate::domain::models::session_meta::now_unix();
         if matches!(cut, Cut::Message(_)) {
             let surviving: std::collections::HashSet<String> =
@@ -800,6 +802,9 @@ impl FileSystemStorage {
             persisted.messages.len(),
         );
         let (publish, effects) = layout_effects(id, directory, &meta, extra)?;
+        // A cut needs no marker: a read is authorized against the accepted view, which this
+        // commit changes atomically, so a discarded call stops authorizing the moment the cut
+        // is visible. The bodies are reclaimed after it (a crash only leaves unreadable bytes).
         let committed = self
             .commit(
                 held,
@@ -814,6 +819,11 @@ impl FileSystemStorage {
                 },
             )
             .await?;
+        self.reclaim_tool_outputs(id, &discarded).await;
+        // The accepted base changed: nothing provisional carries over it, here or in any
+        // other process.
+        self.bump_cut_generation(id).await;
+        self.forget_pending_tool_outputs(id);
         Self::settle(held, stamp.as_ref(), &committed);
         let installed = Self::installed(conv, held, &committed);
         Ok((installed, committed))

@@ -5,6 +5,9 @@ use async_trait::async_trait;
 
 use crate::domain::errors::StorageError;
 use crate::domain::models::checkpoint::{CheckpointId, CheckpointMeta, RevertedFile};
+use crate::domain::models::tool_output::{
+    OffloadHandle, OffloadPage, OffloadReadError, OffloadRequest,
+};
 use crate::domain::models::transaction::{RewindTxn, RewindTxnPhase};
 use crate::domain::models::{Conversation, ConversationSummary, SessionMeta};
 
@@ -489,4 +492,67 @@ pub trait StoragePort: Send + Sync {
     ///
     /// Default: no-op (a store without scratch files).
     async fn sweep_session_scratch(&self) {}
+
+    // ── Tool-output offload (Epic 23 R5, ADR-23-3-01) ────────────────────────────
+    //
+    // Only a store that keeps oversized originals under trusted session protection
+    // (D-44) enables these; every other store leaves results inline.
+
+    /// The byte limit above which this store keeps a text result, or `None` when it does
+    /// not offload. Default: `None`.
+    fn tool_output_threshold(&self) -> Option<usize> {
+        None
+    }
+
+    /// Durably keep `request.body` for `conversation_id` and return its issued reference.
+    /// The reference exists only after the body and its receipt are both committed; any
+    /// failure leaves no usable reference. `Ok(None)`: this session cannot hold one (not
+    /// persisted, or the store does not offload), so the caller keeps the result inline.
+    /// Default: `Ok(None)`.
+    async fn offload_tool_output(
+        &self,
+        _conversation_id: &str,
+        _request: OffloadRequest<'_>,
+    ) -> Result<Option<OffloadHandle>, StorageError> {
+        Ok(None)
+    }
+
+    /// A live turn of `conversation_id` starts on the accepted base it was authorized against:
+    /// output it issues later is refused if the session was deleted or recreated since.
+    /// Default: no-op.
+    async fn begin_tool_output_turn(&self, _conversation_id: &str) {}
+
+    /// The turn is over and its history decision made: delete the stored output of this session
+    /// that accepted history does not carry. Default: no-op.
+    async fn settle_tool_outputs(&self, _conversation_id: &str) {}
+
+    /// Retire a reference issued by a call that was cancelled while committing. Default: no-op.
+    async fn withdraw_tool_output(&self, _conversation_id: &str, _reference: &str) {}
+
+    /// The live turn of `conversation_id` ended (completed, failed or cancelled): references it
+    /// issued that accepted history does not show stop authorizing reads. Default: no-op.
+    fn retire_provisional_tool_outputs(&self, _conversation_id: &str) {}
+
+    /// The initial persistence of an intended durable session was refused: output of this
+    /// session must be withheld, not inlined, until a save succeeds. Default: no-op.
+    fn note_persistence_refused(&self, _conversation_id: &str) {}
+
+    /// One bounded page of an issued reference, authorized against the *calling* session's
+    /// current view on every call. Default: nothing is readable.
+    async fn read_offloaded_tool_output(
+        &self,
+        _conversation_id: &str,
+        _reference: &str,
+        _offset: u64,
+        _max_bytes: usize,
+    ) -> Result<OffloadPage, OffloadReadError> {
+        Err(OffloadReadError::Denied)
+    }
+
+    /// The authenticated classification of the call that produced `reference`: `Some(true)`
+    /// when it raised the context taint, `Some(false)` when verified ordinary, `None` when
+    /// it cannot be established (callers treat that as tainted). Default: `None`.
+    async fn tool_output_taint(&self, _conversation_id: &str, _reference: &str) -> Option<bool> {
+        None
+    }
 }

@@ -61,6 +61,7 @@ pub(crate) mod slash_command;
 pub mod streaming_collect;
 pub mod summary_labeler;
 pub mod swap_tier;
+pub mod tool_output_offload;
 pub mod tool_scheduler;
 pub mod topic;
 pub use plan_runtime::{PlanRuntime, PlanRuntimeState, TaskTurnOutcome, format_task_prompt};

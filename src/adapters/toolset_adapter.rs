@@ -161,6 +161,9 @@ struct StreamLinesContext {
     threshold_ms: u64,
     spawn_instant: std::time::Instant,
     emit_enabled: bool,
+    /// Progress is count-only: no line text reaches an observer before the whole result is
+    /// cleared at publication (Epic 23 R5: the tail is a publication point before it).
+    bounded_tail: bool,
 }
 
 async fn stream_lines(
@@ -231,7 +234,9 @@ async fn stream_lines(
                                     }
                                 }
                             };
-                            if should_emit_tail {
+                            // Count-only while offload is on: a line's text is not shown until
+                            // the whole result has been cleared at publication.
+                            if should_emit_tail && !ctx.bounded_tail {
                                 if let Some(ref tx) = ctx.progress_tx {
                                     let ring_guard = ctx.ring.lock().await;
                                     let tail_text: String =
@@ -941,6 +946,7 @@ impl ToolSetAdapter {
             threshold_ms,
             spawn_instant,
             emit_enabled,
+            bounded_tail: self.storage.tool_output_threshold().is_some(),
         };
         let mut stdout_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(stream_lines(
             child_stdout.map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
@@ -2051,6 +2057,9 @@ impl ToolSetPort for ToolSetAdapter {
         if self.lsp_diagnostics.is_some() {
             tools.push(crate::adapters::lsp_diagnostics::tool_definition());
         }
+        if self.storage.tool_output_threshold().is_some() {
+            tools.push(crate::domain::models::tool_output::read_tool_definition());
+        }
         if !self.expose_activate_skill {
             tools.retain(|tool| tool.name != "activate_skill");
         }
@@ -2147,6 +2156,52 @@ impl ToolSetPort for ToolSetAdapter {
                 self.execute(tool_name, input, cancel).await
             }
         }
+    }
+
+    /// The read-back tool needs the calling session, which only the invocation carries (never
+    /// the adapter's shared execution context).
+    async fn execute_invocation(
+        &self,
+        tool_name: &str,
+        tool_use_id: &str,
+        input: serde_json::Value,
+        cancel: CancellationToken,
+        progress_tx: Option<tokio::sync::mpsc::UnboundedSender<ToolProgressEvent>>,
+        invocation: &crate::domain::models::ToolInvocation<'_>,
+    ) -> Result<ToolResult, ToolError> {
+        if tool_name == crate::domain::models::tool_output::READ_TOOL_NAME {
+            if self.storage.tool_output_threshold().is_none() {
+                return Err(ToolError::NotFound(tool_name.to_string()));
+            }
+            return crate::domain::services::tool_output_offload::read(
+                self.storage.as_ref(),
+                invocation.conversation_id,
+                tool_use_id,
+                &input,
+            )
+            .await;
+        }
+        self.execute_with_id(tool_name, tool_use_id, input, cancel, progress_tx)
+            .await
+    }
+
+    async fn publish_result(
+        &self,
+        request: &crate::domain::models::ToolCallRequest,
+        invocation: &crate::domain::models::ToolInvocation<'_>,
+        provenance: crate::domain::models::ProvenanceTag,
+        cancel: &CancellationToken,
+        result: Result<ToolResult, ToolError>,
+    ) -> Result<ToolResult, ToolError> {
+        crate::domain::services::tool_output_offload::publish(
+            self.storage.as_ref(),
+            invocation.conversation_id,
+            request,
+            provenance,
+            cancel,
+            result,
+        )
+        .await
     }
 
     /// Set the active checkpoint context for file snapshotting (Story 4-3b, AC2).

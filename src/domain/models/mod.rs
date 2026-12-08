@@ -105,6 +105,7 @@ pub mod team_send;
 pub mod ticket_addressee;
 pub mod tool_call;
 pub mod tool_descriptor;
+pub mod tool_output;
 pub mod tool_policy;
 mod tools;
 pub mod trace_context;
