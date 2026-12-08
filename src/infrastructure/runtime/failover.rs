@@ -96,6 +96,9 @@ pub fn estimated_request_tokens(messages: &[Message], options: &CompletionOption
             + message.context_prefix.as_ref().map_or(0, String::len)
             + message.reasoning_content.as_ref().map_or(0, String::len);
         images += message.images.len();
+        for item in &message.provider_replay {
+            chars += serde_json::to_string(item).map_or(usize::MAX / 8, |text| text.len());
+        }
         for result in &message.tool_results {
             chars += result.content.len();
             images += result.images.len();
@@ -107,7 +110,9 @@ pub fn estimated_request_tokens(messages: &[Message], options: &CompletionOption
     for tool in &options.tools {
         chars += tool.name.len() + tool.description.len() + tool.input_schema.to_string().len();
     }
-    chars.div_ceil(4) + images * IMAGE_TOKENS
+    // Fail closed on estimation error: one token per three bytes (not four), and
+    // provider replay items — which ride the request — count by serialized size.
+    chars.div_ceil(3) + images * IMAGE_TOKENS
 }
 
 /// Resolve `targets` to pinned providers. Fails — before any request — on a
@@ -1017,6 +1022,22 @@ mod tests {
             plan.next(0, &transient, true, &small, &options(false)),
             Next::Stop(StopCause::NoReplay(SwitchReason::ConnectFailure))
         );
+    }
+
+    #[test]
+    fn the_estimate_counts_replay_items_and_errs_high() {
+        let mut with_replay = message(10);
+        with_replay.provider_replay = vec![crate::domain::models::ProviderReplayItem {
+            provider: "p".into(),
+            model: "m".into(),
+            payload: Arc::new(serde_json::json!({ "blob": "x".repeat(3_000) })),
+            scope: None,
+        }];
+        let plain = estimated_request_tokens(&[message(10)], &options(false));
+        let replayed = estimated_request_tokens(&[with_replay], &options(false));
+        assert!(replayed >= plain + 1_000, "{plain} vs {replayed}");
+        // Three bytes per token, not four.
+        assert!(estimated_request_tokens(&[message(300)], &options(false)) >= 100);
     }
 
     #[test]
