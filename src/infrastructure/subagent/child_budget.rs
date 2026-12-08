@@ -74,9 +74,11 @@ impl Account {
     }
 }
 
+type Guarded = parking_lot::Mutex<Account>; // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: check-and-update only, never held across an await. Story 23.7 AC5.
+
 /// One child's allowance. Shared by the child's own attempts only.
 pub struct ChildSpend {
-    account: parking_lot::Mutex<Account>,
+    account: Guarded,
     pricing: Arc<HashMap<String, PricingConfig>>,
 }
 
@@ -96,7 +98,7 @@ impl ChildSpend {
             (account.tokens_left(), account.cost_left())
         });
         Arc::new(Self {
-            account: parking_lot::Mutex::new(Account {
+            account: Guarded::new(Account {
                 token_limit: lowest(policy.tokens, parent_tokens),
                 cost_limit: lowest(policy.cost_micros, parent_cost),
                 ..Account::default()
