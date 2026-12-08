@@ -244,13 +244,13 @@ impl Host {
 
     /// Write the trusted registration for `.rs` files and load the service.
     fn register(&self, settings: &[(&str, String)], read_paths: &[PathBuf]) -> LspDiagnostics {
-        self.register_with(settings, read_paths, false)
+        self.register_with(settings, read_paths, false, None)
     }
 
     /// A rust-analyzer-style registration: the typed `rust-project` setup with a sysroot.
     fn mode_project(&self, mode: &str) -> LspDiagnostics {
         let settings = [("MODE", mode.to_owned()), ("PROJECT", "1".to_owned())];
-        self.register_with(&settings, &[], true)
+        self.register_with(&settings, &[], true, None)
     }
 
     fn register_with(
@@ -258,8 +258,21 @@ impl Host {
         settings: &[(&str, String)],
         read_paths: &[PathBuf],
         project: bool,
+        command_name: Option<&str>,
     ) -> LspDiagnostics {
         use std::os::unix::fs::PermissionsExt as _;
+        let script = self.server_script();
+        // The configured program may be a symlink with another name (as `rust-analyzer` is a
+        // rustup proxy in practice); validation resolves it.
+        let command = match command_name {
+            Some(name) => {
+                let link = self.bin.join(name);
+                let _ = std::fs::remove_file(&link);
+                std::os::unix::fs::symlink(&script, &link).unwrap();
+                link
+            }
+            None => script,
+        };
         // The scripted server takes `KEY=value` arguments: a registration has no environment.
         let args: Vec<String> = settings
             .iter()
@@ -280,7 +293,7 @@ impl Host {
         let text = format!(
             "[[server]]\nlanguage_id = \"rust\"\nextensions = [\"rs\"]\ncommand = \"{}\"\n\
              args = [{}]\nread_paths = [{}]\n{setup}",
-            self.server_script().display(),
+            command.display(),
             args.join(", "),
             reads.join(", ")
         );
@@ -288,6 +301,11 @@ impl Host {
         std::fs::write(&path, text).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         Arc::into_inner(LspDiagnostics::load(&self.config, &self.workspace).unwrap()).unwrap()
+    }
+
+    /// A registration whose program is named `name` (a symlink to the scripted server).
+    fn mode_named(&self, name: &str, settings: &[(&str, String)]) -> LspDiagnostics {
+        self.register_with(settings, &[], false, Some(name))
     }
 
     fn mode(&self, mode: &str, extra: &[(&str, String)]) -> LspDiagnostics {
@@ -549,6 +567,138 @@ async fn a_replacement_during_the_check_cannot_yield_a_result() {
         !message.contains("nothing was submitted") && !message.contains("No language server"),
         "a post-submission discard must not claim nothing was submitted: {message}"
     );
+}
+
+#[tokio::test]
+async fn an_unconfigured_rust_analyzer_is_refused_not_reported_clean() {
+    let Some(bash) = require_bash("an_unconfigured_rust_analyzer") else {
+        return;
+    };
+    let host = Host::new(bash);
+    let marker = host.marker();
+    let cp = host.open("conv").await;
+    host.edit("conv", cp, "a.rs", b"fn main( {").await;
+    // By its configured name (the rustup proxy case) and with no `initialization`.
+    let service = host.mode_named(
+        "rust-analyzer",
+        &[("LAUNCH_MARKER", marker.display().to_string())],
+    );
+    let outcome = host.check(&service, &Unconfined, "conv", "a.rs").await;
+    let error = outcome.expect_err("never a clean result for an unconfigured rust-analyzer");
+    assert!(error.message().contains("no project setup"), "{}", error.message());
+    assert!(!marker.exists(), "refused before any launch");
+    // A differently named server with the same behaviour is not affected.
+    let other = host.mode_named("other-server", &[]);
+    assert!(host.check(&other, &Unconfined, "conv", "a.rs").await.is_ok());
+}
+
+#[tokio::test]
+async fn an_executable_replaced_after_validation_is_not_exec_ed() {
+    let Some(bash) = require_bash("an_executable_replaced_after_validation") else {
+        return;
+    };
+    let host = Host::new(bash);
+    let marker = host.marker();
+    let _service = host.mode("normal", &[("LAUNCH_MARKER", marker.display().to_string())]);
+    let guard = registry::TrustGuard {
+        workspace: host.workspace.clone(),
+        protected: vec![host.workspace.clone(), host.config.clone()],
+        writable: Vec::new(),
+    };
+    let registry = registry::Registry::load(&host.config.join(REGISTRY_FILE), &guard).unwrap();
+    let registration = registry.for_extension("rs").unwrap().clone();
+    let run = |registration: registry::Registration| async move {
+        launch::run_check(
+            &Unconfined,
+            &registration,
+            "rs",
+            "let x = 1;",
+            Instant::now() + Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await
+    };
+    // The validated program runs...
+    assert!(run(registration.clone()).await.is_ok());
+    std::fs::remove_file(&marker).unwrap();
+    // ...but the same inode with different content (an in-place edit) does not, nor does a
+    // tampered recorded digest.
+    let script = host.bin.join("server.sh");
+    let mut content = std::fs::read(&script).unwrap();
+    content.extend_from_slice(b"\n# tampered\n");
+    std::fs::write(&script, content).unwrap();
+    assert_eq!(
+        run(registration.clone()).await.unwrap_err(),
+        DiagnosticsError::ServerUnavailable
+    );
+    let mut forged = registration;
+    forged.command.digest = Some([0; 32]);
+    assert_eq!(
+        run(forged).await.unwrap_err(),
+        DiagnosticsError::ServerUnavailable
+    );
+    assert!(!marker.exists(), "no tampered executable ran");
+}
+
+#[tokio::test]
+async fn a_call_made_after_its_deadline_launches_nothing() {
+    let Some(bash) = require_bash("a_call_made_after_its_deadline") else {
+        return;
+    };
+    let host = Host::new(bash);
+    let marker = host.marker();
+    let service = host
+        .mode("normal", &[("LAUNCH_MARKER", marker.display().to_string())])
+        .with_deadline(Duration::ZERO);
+    let cp = host.open("conv").await;
+    host.edit("conv", cp, "a.rs", b"let x = 1;").await;
+    let outcome = host.check(&service, &Unconfined, "conv", "a.rs").await;
+    assert_eq!(outcome, Err(DiagnosticsError::Timeout));
+    assert!(!marker.exists());
+}
+
+#[tokio::test]
+async fn a_later_pending_or_noop_mutation_refuses_instead_of_reusing_an_earlier_proof() {
+    let Some(bash) = require_bash("a_later_pending_or_noop_mutation") else {
+        return;
+    };
+    let host = Host::new(bash);
+    let marker = host.marker();
+    let service = host.mode("normal", &[("LAUNCH_MARKER", marker.display().to_string())]);
+    let cp = host.open("conv").await;
+    host.edit("conv", cp, "a.rs", b"let x = 1;").await;
+    assert!(host.check(&service, &Unconfined, "conv", "a.rs").await.is_ok());
+    std::fs::remove_file(&marker).unwrap();
+    // A later mutation is staged but never acknowledged (a write whose outcome is unknown):
+    // the earlier proof no longer authorizes anything, even though the bytes still match it.
+    let path = AuthorizedSnapshotPath::new(Path::new("a.rs")).unwrap();
+    host.storage
+        .snapshot_authorized_file("conv", cp, &path, Some(b"let x = 1;"))
+        .await
+        .unwrap();
+    let outcome = host.check(&service, &Unconfined, "conv", "a.rs").await;
+    assert_eq!(outcome, Err(DiagnosticsError::Ineligible));
+    assert!(!marker.exists());
+    // A failed (never-applied) mutation in a later checkpoint shadows it the same way.
+    let later = {
+        let conversation = host.storage.load_conversation("conv").await.unwrap().unwrap();
+        let mut grown = conversation;
+        grown.messages.push(ChatMessage {
+            id: "u9".into(),
+            role: MessageRole::User,
+            content: "more".into(),
+            ..Default::default()
+        });
+        host.storage.save_conversation(&grown).await.unwrap();
+        host.storage.create_checkpoint("conv").await.unwrap()
+    };
+    host.storage
+        .snapshot_authorized_file("conv", later, &path, Some(b"let x = 1;"))
+        .await
+        .unwrap();
+    let outcome = host.check(&service, &Unconfined, "conv", "a.rs").await;
+    assert_eq!(outcome, Err(DiagnosticsError::Ineligible));
+    assert!(!marker.exists());
 }
 
 #[tokio::test]
@@ -1022,11 +1172,13 @@ fn registrations_and_errors_never_print_the_command_or_environment() {
             path: PathBuf::from("/opt/secret-server"),
             dev: 1,
             ino: 2,
+            digest: None,
         },
         args: vec!["--token=ARG-SENTINEL".into()],
         read_paths: Vec::new(),
         initialization: None,
         sysroot: None,
+        needs_project_setup: false,
     };
     let debug = format!("{registration:?}");
     for leaked in ["secret-server", "ARG-SENTINEL"] {

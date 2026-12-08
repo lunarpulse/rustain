@@ -70,16 +70,24 @@ fn file_uri(path: &Path) -> String {
     uri
 }
 
-/// Run the one check. `deadline` bounds startup, the exchange and nothing else
-/// is retried.
-pub(super) async fn run_check(
-    sandbox: &dyn SandboxManager,
+/// Everything built before the child exists.
+struct Prepared {
+    private: tempfile::TempDir,
+    cwd: std::path::PathBuf,
+    profile: DocumentOnlyProfile,
+    setup: Setup,
+    document_uri: String,
+}
+
+/// The blocking part of startup: the private directory, the document file, grant identities and
+/// the executable pin. Run on the blocking pool under the call's deadline; the directory is owned
+/// by the result, so a result dropped after expiry cleans itself up.
+fn prepare(
     registration: &Registration,
     extension: &str,
     text: &str,
     deadline: Instant,
-    cancel: &CancellationToken,
-) -> Result<Vec<Finding>, DiagnosticsError> {
+) -> Result<Prepared, DiagnosticsError> {
     let rust_project = registration.initialization == Some(Initialization::RustProject);
     let private_error = DiagnosticsError::Failed("a private working directory could not be made");
     let mut builder = tempfile::Builder::new();
@@ -149,13 +157,50 @@ pub(super) async fn run_check(
     }
     let profile = DocumentOnlyProfile { read_paths };
 
-    // The object that was validated must still be what the path names at the moment of exec.
-    let still_validated = std::fs::metadata(&registration.command.path).is_ok_and(|meta| {
-        meta.dev() == registration.command.dev && meta.ino() == registration.command.ino
-    });
-    if !still_validated {
+    // The program is exec'd by path, so its identity and content are pinned instead: the
+    // object at the path must still be the validated one, with the recorded SHA-256, now.
+    let pinned = registration.command.digest;
+    let verified = super::registry::executable_digest(&registration.command).ok();
+    if pinned.is_none() || verified != pinned {
         return Err(DiagnosticsError::ServerUnavailable);
     }
+    Ok(Prepared {
+        private,
+        cwd,
+        profile,
+        setup,
+        document_uri,
+    })
+}
+
+/// Run the one check. `deadline` bounds startup, the exchange and nothing else
+/// is retried.
+pub(super) async fn run_check(
+    sandbox: &dyn SandboxManager,
+    registration: &Registration,
+    extension: &str,
+    text: &str,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<Vec<Finding>, DiagnosticsError> {
+    let prepared = {
+        let (registration, extension, text) =
+            (registration.clone(), extension.to_owned(), text.to_owned());
+        tokio::time::timeout_at(
+            deadline,
+            tokio::task::spawn_blocking(move || prepare(&registration, &extension, &text, deadline)),
+        )
+        .await
+        .map_err(|_| DiagnosticsError::Timeout)?
+        .map_err(|_| DiagnosticsError::Failed("startup preparation failed"))??
+    };
+    let Prepared {
+        private,
+        cwd,
+        profile,
+        setup,
+        document_uri,
+    } = prepared;
 
     let mut command = Command::new(&registration.command.path);
     command
