@@ -90,6 +90,24 @@ pub trait SandboxManager: Send + Sync {
         cmd: &mut tokio::process::Command,
         policy: &SandboxPolicy,
     ) -> Result<(), crate::adapters::sandbox::SandboxError>;
+
+    /// Confine `cmd` to the strict one-document profile (Story 23.12) before
+    /// `spawn()`: read-only access to `profile.read_paths` only, no writes, no
+    /// network and no sockets, signals and ptrace confined to its own tree. A
+    /// restriction that is not fully enforced fails the spawn.
+    ///
+    /// The default is `Unsupported`: a backend that cannot prove this profile
+    /// runs nothing. `NoOpSandbox` therefore never launches a document child.
+    async fn apply_document_only(
+        &self,
+        _cmd: &mut tokio::process::Command,
+        _profile: &crate::domain::models::sandbox::DocumentOnlyProfile,
+    ) -> Result<(), crate::adapters::sandbox::SandboxError> {
+        Err(crate::adapters::sandbox::SandboxError::Unsupported {
+            adapter: self.kind(),
+            reason: "this sandbox cannot confine a one-document child".into(),
+        })
+    }
 }
 
 #[cfg(test)]

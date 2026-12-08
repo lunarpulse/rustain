@@ -28,3 +28,5 @@ mod conformance_23_8_acp_trace;
 mod conformance_acp_zed;
 
 mod failover_23_6;
+#[cfg(all(target_os = "linux", feature = "lsp-diagnostics"))]
+mod lsp_diagnostics_not_offered;

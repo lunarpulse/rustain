@@ -32,6 +32,21 @@ impl AuthorizedSnapshotPath {
     }
 }
 
+/// The checkpoint store's answer to [`StoragePort::finalized_file_revision`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileRevisionProof {
+    /// The file's newest surviving mutation is finalized and changed it.
+    Finalized {
+        checkpoint: CheckpointId,
+        /// Lowercase hex SHA-256 of the post-image the mutation recorded.
+        post_sha256: String,
+        /// The identity token of the file object that mutation produced.
+        object_token: String,
+    },
+    /// No proof; the reason is deliberately not distinguished.
+    NoProof,
+}
+
 /// A rewind applied by a store: the installed conversation and the file reversions.
 pub struct Rewound {
     pub conversation: Conversation,
@@ -288,16 +303,35 @@ pub trait StoragePort: Send + Sync {
 
     /// Clear the pending acknowledgement and record the authorized post-operation state;
     /// `None` means absent. Call only after the operation's outcome is definite.
+    ///
+    /// `object_token` is the identity of the file object the committing worker wrote, read
+    /// from the worker's own descriptor, and is persisted in this same step as the post-image
+    /// hash (Story 23.12). Without one the revision has no diagnostics proof.
     async fn finalize_authorized_snapshot(
         &self,
         _conversation_id: &str,
         _checkpoint: CheckpointId,
         _path: &AuthorizedSnapshotPath,
         _post: Option<&[u8]>,
+        _object_token: Option<&str>,
     ) -> Result<(), StorageError> {
         Err(StorageError::NotSupported(
             "finalize_authorized_snapshot".into(),
         ))
+    }
+
+    /// What the checkpoint store proves about `path` in `conversation_id` (Story 23.12): the
+    /// newest surviving checkpoint mutation of this file that is finalized, definite and
+    /// changed it, and the SHA-256 of its post-image. Everything else — a pending, unresolved
+    /// or in-flight-rewind mutation, a deletion, a no-op, a checkpoint no longer in the log, a
+    /// store without authorized snapshots, no mutation at all — is [`FileRevisionProof::NoProof`].
+    /// The store looks only at this conversation; it never reveals another one.
+    async fn finalized_file_revision(
+        &self,
+        _conversation_id: &str,
+        _path: &AuthorizedSnapshotPath,
+    ) -> Result<FileRevisionProof, StorageError> {
+        Ok(FileRevisionProof::NoProof)
     }
 
     /// Revert all file snapshots associated with messages *after* `target_message_index`.

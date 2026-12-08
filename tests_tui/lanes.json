@@ -44,6 +44,7 @@
     "test_story_21_7_mission_control.py": "core",
     "test_story_21_8_thread_inspector.py": "core",
     "test_story_23_1_workspace_worker.py": "native_nightly",
+    "test_story_23_12_lsp_diagnostics_tui.py": "core",
     "test_story_23_14_local_steering_native.py": "native_nightly",
     "test_story_23_6_provider_failover_tui.py": "core",
     "test_story_23_7_fanout_worktree_tui.py": "core",

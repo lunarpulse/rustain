@@ -95,6 +95,8 @@ pub struct ToolSetAdapter {
     file_worker_required: bool,
     #[cfg(all(target_os = "linux", feature = "sandbox"))]
     read_authority: Option<Arc<dyn crate::domain::ports::SecurityPort>>,
+    #[cfg(all(target_os = "linux", feature = "lsp-diagnostics"))]
+    lsp_diagnostics: Option<Arc<crate::adapters::lsp_diagnostics::LspDiagnostics>>,
     write_locks: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
     storage: Arc<dyn StoragePort>,
     /// Active checkpoint context for the current tool-executing turn.
@@ -336,6 +338,8 @@ impl ToolSetAdapter {
             file_worker_required,
             #[cfg(all(target_os = "linux", feature = "sandbox"))]
             read_authority,
+            #[cfg(all(target_os = "linux", feature = "lsp-diagnostics"))]
+            lsp_diagnostics: None,
             workspace_path,
             write_locks: Arc::new(Mutex::new(HashMap::new())),
             storage,
@@ -584,11 +588,16 @@ impl ToolSetAdapter {
             }
         }
         let to_write = post.clone();
-        let (guard, ()) = worker_call(guard, move |worker| match to_write {
-            Some(bytes) => worker.commit(ticket, &bytes),
-            None => worker.delete(ticket),
+        // The committing worker reports the identity (device, inode) of the file it wrote,
+        // read from its own descriptor; it is persisted together with the post-image hash.
+        let (guard, identity) = worker_call(guard, move |worker| match to_write {
+            Some(bytes) => worker.commit(ticket, &bytes).map(Some),
+            None => worker.delete(ticket).map(|()| None),
         })
         .await?;
+        let object_token = identity
+            .filter(|_| cfg!(feature = "lsp-diagnostics"))
+            .map(|(dev, ino)| format!("{dev}:{ino}"));
         if let Some(ctx) = &ctx {
             self.storage
                 .finalize_authorized_snapshot(
@@ -596,6 +605,7 @@ impl ToolSetAdapter {
                     ctx.checkpoint,
                     &snapshot_path,
                     post.as_deref().map(Vec::as_slice),
+                    object_token.as_deref(),
                 )
                 .await
                 .map_err(|e| {
@@ -743,6 +753,16 @@ impl ToolSetAdapter {
             is_error: false,
             images: Vec::new(),
         })
+    }
+
+    /// Offer the Diagnostics tool (Story 23.12). Only the foreground host's composition
+    /// calls this, after finding the user's trusted registration.
+    #[cfg(all(target_os = "linux", feature = "lsp-diagnostics"))]
+    pub fn set_lsp_diagnostics(
+        &mut self,
+        service: Arc<crate::adapters::lsp_diagnostics::LspDiagnostics>,
+    ) {
+        self.lsp_diagnostics = Some(service);
     }
 
     pub fn hide_activate_skill_tool(&mut self) {
@@ -2027,6 +2047,10 @@ impl ToolSetPort for ToolSetAdapter {
             #[cfg(feature = "meta-search")]
             crate::adapters::tool_exposure::meta_search::build_search_tools_tool_definition(),
         ];
+        #[cfg(all(target_os = "linux", feature = "lsp-diagnostics"))]
+        if self.lsp_diagnostics.is_some() {
+            tools.push(crate::adapters::lsp_diagnostics::tool_definition());
+        }
         if !self.expose_activate_skill {
             tools.retain(|tool| tool.name != "activate_skill");
         }
@@ -2087,6 +2111,8 @@ impl ToolSetPort for ToolSetAdapter {
             "propose_plan" => self.execute_propose_plan(&input).await,
             "remember" => self.execute_remember(&input).await,
             "remember_fact" => self.execute_remember_fact(&input).await,
+            #[cfg(all(target_os = "linux", feature = "lsp-diagnostics"))]
+            "Diagnostics" => self.execute_diagnostics(&input, "", cancel).await,
             #[cfg(feature = "meta-search")]
             "search_skills" => self.execute_search_skills(&input, "", cancel).await,
             #[cfg(feature = "meta-search")]
@@ -2135,6 +2161,90 @@ impl ToolSetPort for ToolSetAdapter {
             checkpoint,
             activation_depth,
         });
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "lsp-diagnostics"))]
+#[async_trait]
+impl crate::adapters::lsp_diagnostics::DocumentReader for ToolSetAdapter {
+    async fn read(
+        &self,
+        relative: &std::path::Path,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Vec<u8>>, ToolError> {
+        if self.file_worker.is_none() {
+            return Err(ToolError::ExecutionFailed(
+                "Enforced workspace file authority is unavailable".into(),
+            ));
+        }
+        self.worker_read(relative.to_path_buf(), cancel, None).await
+    }
+
+    async fn object_token(&self, relative: &std::path::Path) -> Result<String, ToolError> {
+        let manager = self.sandbox.load_full();
+        let binding = manager.workspace_binding().ok_or_else(|| {
+            ToolError::ExecutionFailed("Enforced workspace file authority is unavailable".into())
+        })?;
+        binding
+            .object_token(relative)
+            .map_err(|error| ToolError::ExecutionFailed(format!("object identity: {error}")))
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "lsp-diagnostics"))]
+impl ToolSetAdapter {
+    /// Story 23.12 — diagnostics for one finalized file revision. Conversation and
+    /// workspace authority come from this host, never from the input; the document is
+    /// read through the enforced workspace worker; every failure is one fixed-text error.
+    async fn execute_diagnostics(
+        &self,
+        input: &serde_json::Value,
+        tool_use_id: &str,
+        cancel: CancellationToken,
+    ) -> Result<ToolResult, ToolError> {
+        use crate::adapters::lsp_diagnostics::{self as lsp, CheckDeps, CheckRequest};
+        let service = self
+            .lsp_diagnostics
+            .as_ref()
+            .ok_or_else(|| ToolError::NotFound(lsp::TOOL_NAME.to_string()))?;
+        let requested = lsp::requested_path(input)?;
+        // Without the enforced workspace authority there is no authorized read and no
+        // confinement proof: nothing is looked up and nothing is launched.
+        if self.file_worker.is_none() {
+            return Err(lsp::DiagnosticsError::ConfinementUnavailable.into_tool_error());
+        }
+        let relative = self
+            .worker_relative_path(requested)
+            .map_err(|_| lsp::DiagnosticsError::Ineligible.into_tool_error())?;
+        let Some(context) = self.current_context.lock().await.clone() else {
+            return Err(lsp::DiagnosticsError::Ineligible.into_tool_error());
+        };
+        let sandbox = self.sandbox.load_full();
+        let writable_roots = match &*self.sandbox_policy.read().await {
+            SandboxPolicy::WorkspaceWrite { writable_roots, .. } => writable_roots.clone(),
+            SandboxPolicy::Permissive | SandboxPolicy::ReadOnly { .. } => Vec::new(),
+        };
+        let deps = CheckDeps {
+            storage: &*self.storage,
+            reader: self,
+            sandbox: &**sandbox,
+            writable_roots: &writable_roots,
+            cancel: &cancel,
+        };
+        let request = CheckRequest {
+            conversation_id: &context.conversation_id,
+            relative: &relative,
+        };
+        let content = service
+            .check(&request, &deps)
+            .await
+            .map_err(lsp::DiagnosticsError::into_tool_error)?;
+        Ok(ToolResult {
+            tool_use_id: tool_use_id.to_string(),
+            content,
+            is_error: false,
+            images: Vec::new(),
+        })
     }
 }
 
@@ -4257,5 +4367,107 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(10), wait_group_gone(leader))
             .await
             .expect("the probe returns");
+    }
+
+    // ── Story 23.12 — Diagnostics tool dispatch ───────────────────────────
+
+    #[cfg(all(target_os = "linux", feature = "lsp-diagnostics"))]
+    fn diagnostics_service(
+        tmp: &std::path::Path,
+    ) -> Arc<crate::adapters::lsp_diagnostics::LspDiagnostics> {
+        let config = tmp.join("cfg");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            config.join(crate::adapters::lsp_diagnostics::REGISTRY_FILE),
+            "",
+        )
+        .unwrap();
+        crate::adapters::lsp_diagnostics::LspDiagnostics::load(&config, tmp)
+            .expect("a registration file exists")
+    }
+
+    #[cfg(all(target_os = "linux", feature = "lsp-diagnostics"))]
+    #[tokio::test]
+    async fn diagnostics_is_offered_only_when_a_registration_wires_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut adapter = make_adapter(tmp.path());
+        assert!(
+            adapter
+                .available_tools()
+                .iter()
+                .all(|tool| tool.name != "Diagnostics")
+        );
+        let unwired = adapter
+            .execute(
+                "Diagnostics",
+                serde_json::json!({ "file_path": "a.rs" }),
+                test_cancel(),
+            )
+            .await;
+        assert!(
+            matches!(unwired, Err(ToolError::NotFound(_))),
+            "{unwired:?}"
+        );
+
+        adapter.set_lsp_diagnostics(diagnostics_service(tmp.path()));
+        let tool = adapter
+            .available_tools()
+            .into_iter()
+            .find(|tool| tool.name == "Diagnostics")
+            .expect("a wired host offers the tool");
+        assert!(
+            !tool.parallel_safe,
+            "a process-launching tool is not parallel-safe"
+        );
+        assert_eq!(tool.input_schema["additionalProperties"], false);
+        assert_eq!(
+            tool.input_schema["required"],
+            serde_json::json!(["file_path"])
+        );
+    }
+
+    #[cfg(all(target_os = "linux", feature = "lsp-diagnostics"))]
+    #[tokio::test]
+    async fn diagnostics_refuses_extra_parameters_and_an_unenforced_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut adapter = make_adapter(tmp.path());
+        adapter.set_lsp_diagnostics(diagnostics_service(tmp.path()));
+        for input in [
+            serde_json::json!({ "file_path": "a.rs", "command": "sh" }),
+            serde_json::json!({ "file_path": "a.rs", "env": { "A": "b" } }),
+            serde_json::json!({ "file_path": "a.rs", "text": "fn main() {}" }),
+            serde_json::json!({ "file_path": ["a.rs", "b.rs"] }),
+            serde_json::json!({}),
+        ] {
+            let outcome = adapter.execute("Diagnostics", input, test_cancel()).await;
+            assert!(
+                matches!(outcome, Err(ToolError::InvalidInput(_))),
+                "{outcome:?}"
+            );
+        }
+        // A well-formed request on a host with no enforced workspace authority and a no-op
+        // sandbox: confinement is unavailable, and that is an error, not a clean result.
+        let outcome = adapter
+            .execute(
+                "Diagnostics",
+                serde_json::json!({ "file_path": "a.rs" }),
+                test_cancel(),
+            )
+            .await;
+        match outcome {
+            Err(ToolError::ExecutionFailed(message)) => {
+                assert!(message.contains("so none was started"), "{message}");
+                assert!(message.contains("Nothing was checked"), "{message}");
+            }
+            other => panic!("expected a confinement error, got {other:?}"),
+        }
+    }
+
+    /// The tool launches a process: it keeps the fail-safe `Elevated` approval posture,
+    /// never the `Safe` posture of a read.
+    #[test]
+    fn diagnostics_keeps_the_elevated_approval_posture() {
+        use crate::domain::models::{ToolRisk, risk_for_builtin};
+        assert_eq!(risk_for_builtin("Diagnostics"), ToolRisk::Elevated);
     }
 }

@@ -28,6 +28,8 @@ pub mod iroh;
 pub mod isolation;
 pub mod ledger;
 pub mod long_term_memory;
+#[cfg(all(target_os = "linux", feature = "lsp-diagnostics"))]
+pub mod lsp_diagnostics;
 pub mod memory_context;
 pub mod merge_back;
 pub mod model_catalog_cache;
