@@ -139,9 +139,9 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// `RUSTAIN_TEST_OFFLOAD_QUOTA_BYTES`, so a witness can reach the bound without 1 GiB of data.
 fn default_tool_output_quota() -> u64 {
     #[cfg(feature = "test-instrumentation")]
-    if let Some(n) = std::env::var("RUSTAIN_TEST_OFFLOAD_QUOTA_BYTES")
-        .ok()
-        .and_then(|v| v.parse().ok())
+    if let Some(n) =
+        crate::infrastructure::utils::env_var_trimmed("RUSTAIN_TEST_OFFLOAD_QUOTA_BYTES")
+            .and_then(|v| v.parse().ok())
     {
         return n;
     }

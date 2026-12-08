@@ -1627,6 +1627,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "tool-output-offload")]
     #[tokio::test]
     async fn a_legacy_turns_empty_row_keeps_its_wire_id_and_its_reference() {
         let dir = TempDir::new().unwrap();
