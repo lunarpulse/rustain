@@ -1070,13 +1070,9 @@ async fn a_failure_after_any_received_fragment_never_reaches_b() {
 }
 
 #[tokio::test]
-async fn a_content_refusal_is_a_native_end_turn_and_b_is_untouched() {
-    // FINDING (route to the product owner): the Anthropic adapter maps every unknown
-    // stop_reason, `refusal` included, to EndTurn (src/adapters/anthropic/stream.rs,
-    // `other => StopReason::EndTurn`). The refusal therefore completes as an ordinary
-    // successful answer: exit 0, `stop_reason` end_turn, span outcome `ok`. It is
-    // indistinguishable from success at this door. What this witness proves is the
-    // part that matters for failover: B receives zero requests.
+async fn a_content_refusal_is_a_distinct_failure_and_b_is_untouched() {
+    // The Anthropic `refusal` stop_reason is a distinct terminal (an Error plus a
+    // cancelled terminal): never success, and never failed over as a provider fault.
     let a = Server::start(vec![Step::Sse(sse_text(
         "I will not do that.",
         15,
@@ -1089,17 +1085,10 @@ async fn a_content_refusal_is_a_native_end_turn_and_b_is_untouched() {
         &[alpha_bravo(&a.base(), &b.base()), vec![route_ab()]].concat(),
     ));
     let ran = world.ask(&["--record-local-traces"], &[]).await;
-    ran.assert_exit(0);
-    let doc = ran.doc();
-    assert_eq!(doc["stop_reason"], "end_turn", "{doc}");
-    assert_eq!(doc["response"], "I will not do that.", "{doc}");
-    assert_eq!(doc["model"], M_A, "{doc}");
+    ran.assert_failed();
     assert_eq!(a.posts().len(), 1);
     assert_eq!(b.total(), 0);
     assert!(ran.lines_starting("Provider switch").is_empty());
-    let spans = world.spans(doc["session_id"].as_str().unwrap());
-    assert_eq!(spans.len(), 1, "{spans:?}");
-    assert_eq!(spans[0]["outcome"], "ok", "{spans:?}");
 }
 
 #[tokio::test]

@@ -1107,11 +1107,12 @@ async fn run_ask_core_with_interrupt(
     let model_used = options.model.clone();
     // Story 23.6: the operator-owned route keyed by this turn's provider and
     // model, resolved before any request; `Single` when none applies.
-    let route = crate::infrastructure::runtime::failover::TurnRoute::resolve(
+    let route = crate::infrastructure::runtime::failover::TurnRoute::resolve_capped(
         &app_config.failover,
         provider.as_ref(),
         &options.model,
         !options.tools.is_empty(),
+        opts.limits.max_cost_usd.is_some() || app_config.budget.daily_limit_usd.is_some(),
     );
 
     // The front door's interrupt cancels the turn and its direct Bash child.

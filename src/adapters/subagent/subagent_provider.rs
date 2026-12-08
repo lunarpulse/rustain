@@ -282,28 +282,22 @@ impl SubagentProvider {
         resolved_model: &str,
         session_id: &str,
     ) -> Result<Option<crate::domain::models::failover::ChildRoute>, String> {
-        use crate::domain::models::ModelTarget;
         let route = self.failover.read(|failover, spend_capped| {
             if failover.is_empty() {
                 return None;
             }
-            let role = failover.role_target(role_name);
-            let selected = match (explicit_model, role) {
-                (Some(explicit), _) => {
-                    ModelTarget::new(self.model_router.active_delegate_id(), explicit)
-                }
-                (None, Some(role)) => role.clone(),
-                (None, None) => {
-                    ModelTarget::new(self.model_router.active_delegate_id(), resolved_model)
-                }
-            };
+            let (selected, mapped) = failover.select_target(
+                role_name,
+                explicit_model,
+                &self.model_router.active_delegate_id(),
+                resolved_model,
+            );
             let mut targets = failover.chain_for(&selected);
             let authorized = targets.len();
             if spend_capped {
                 // Fail closed: no enforceable settlement for a capped operation.
                 targets.truncate(1);
             }
-            let mapped = explicit_model.is_none() && role.is_some();
             if authorized < 2 && !mapped {
                 return None;
             }
