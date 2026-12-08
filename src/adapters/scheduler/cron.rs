@@ -3642,6 +3642,7 @@ prompt = "nope"
 
         fn c2b_budget_cron_row(timestamp_ms: i64, cents: u32) -> UsageLedgerEntry {
             UsageLedgerEntry {
+                child: None,
                 timestamp_ms,
                 session_id: "C2bBudgetCron-ledger".into(),
                 conversation_id: "C2bBudgetCron-ledger".into(),

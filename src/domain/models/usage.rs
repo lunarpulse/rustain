@@ -136,6 +136,21 @@ pub struct UsageLedgerEntry {
     /// `None` preserves the legacy/unmarked format and does not imply observed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<UsageProvenance>,
+    /// Story 23.7 (AC6): which delegated child and which of its provider
+    /// operations this row settles. `None` for the session's own calls and for
+    /// rows written before attribution existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child: Option<ChildAttribution>,
+}
+
+/// The child attempt and operation a ledger row belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChildAttribution {
+    /// The child attempt's agent id (a retry is a new attempt).
+    pub child_id: String,
+    /// 1-based ordinal of this admitted provider operation within the child.
+    pub operation: u32,
 }
 
 /// Whether the ledger row's counters were established by the serving transport.

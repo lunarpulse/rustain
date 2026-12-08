@@ -949,6 +949,7 @@ pub async fn run_turn_recorded(
         let mut unsettled = UnsettledReceipt::new(
             Arc::clone(&ledger),
             UsageLedgerEntry {
+                child: None,
                 timestamp_ms: 0,
                 session_id: session_id.clone(),
                 conversation_id: conversation_id.clone(),
@@ -3613,6 +3614,7 @@ mod unsettled_receipt_tests {
 
     fn template() -> UsageLedgerEntry {
         UsageLedgerEntry {
+            child: None,
             timestamp_ms: 0,
             session_id: "s".into(),
             conversation_id: "c".into(),

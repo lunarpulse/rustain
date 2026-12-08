@@ -17,6 +17,7 @@ use rustain::domain::services::cost_calculator::{cost_breakdown, cumulative_cost
 
 fn entry(session: &str, ts: i64, model: &str, tin: u32, tout: u32) -> UsageLedgerEntry {
     UsageLedgerEntry {
+        child: None,
         timestamp_ms: ts,
         session_id: session.to_string(),
         conversation_id: "conv-test".to_string(),

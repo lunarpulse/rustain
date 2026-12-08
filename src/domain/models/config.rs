@@ -165,6 +165,20 @@ pub struct SubagentsConfig {
     /// Story 23.7: which workspace backend isolated children use.
     #[serde(default)]
     pub isolation: SubagentIsolation,
+    /// Story 23.7 (AC5): the most tokens one child may spend across all its
+    /// provider operations (prompt + completion, reserved before each request).
+    /// Unset keeps children unmetered.
+    #[serde(default)]
+    pub child_token_limit: Option<u64>,
+    /// Story 23.7 (AC5): the most one child may spend, in micro-dollars
+    /// (USD millionths) at the serving route's configured price. A route
+    /// without a usable price is refused while this is set. Unset: unmetered.
+    #[serde(default)]
+    pub child_cost_limit_micros: Option<u64>,
+    /// Story 23.7 (AC5): wall-clock allowance of one child in seconds, from
+    /// admission; it also stops a blocked stream or tool. Unset: no deadline.
+    #[serde(default)]
+    pub child_time_limit_secs: Option<u64>,
 }
 
 impl Default for SubagentsConfig {
@@ -172,6 +186,9 @@ impl Default for SubagentsConfig {
         Self {
             auto_approve: AutoApprovePolicy::default(),
             isolation: SubagentIsolation::default(),
+            child_token_limit: None,
+            child_cost_limit_micros: None,
+            child_time_limit_secs: None,
         }
     }
 }

@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::domain::models::pricing::PricingConfig;
-use crate::domain::models::usage::UsageLedgerEntry;
+use crate::domain::models::usage::{TokenUsage, UsageLedgerEntry};
 
 /// Per-model aggregate (counts + summed cost).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -98,9 +98,14 @@ pub fn cost_for_entry(
     entry: &UsageLedgerEntry,
     pricing: &HashMap<String, PricingConfig>,
 ) -> Option<f64> {
-    let p = entry_pricing(pricing, entry)?;
-    let u = &entry.usage;
+    Some(cost_for_pricing(
+        entry_pricing(pricing, entry)?,
+        &entry.usage,
+    ))
+}
 
+/// The USD cost of `u` at the rates `p`.
+pub fn cost_for_pricing(p: &PricingConfig, u: &TokenUsage) -> f64 {
     let input_rate = p.input_per_million / 1_000_000.0;
     let output_rate = p.output_per_million / 1_000_000.0;
     let cache_creation_rate = p
@@ -117,13 +122,11 @@ pub fn cost_for_entry(
     // the reasoning share at its own rate (the output rate unless overridden).
     let output = u.tokens_out as f64;
     let reasoning = u.reasoning_tokens.unwrap_or(0).min(u.tokens_out) as f64;
-    let cost = u.tokens_in as f64 * input_rate
+    u.tokens_in as f64 * input_rate
         + (output - reasoning) * output_rate
         + reasoning * reasoning_rate
         + u.cache_creation_tokens.unwrap_or(0) as f64 * cache_creation_rate
-        + u.cache_read_tokens.unwrap_or(0) as f64 * cache_read_rate;
-
-    Some(cost)
+        + u.cache_read_tokens.unwrap_or(0) as f64 * cache_read_rate
 }
 
 /// Cost for a simple `(model, tokens_in, tokens_out)` pair.
@@ -252,6 +255,7 @@ pub(crate) mod test_support {
     /// The ledger row for one call (the mapping of `infrastructure/runtime/turn.rs`).
     pub(crate) fn ledger_row(usage: &UsageInfo, model: &str) -> UsageLedgerEntry {
         UsageLedgerEntry {
+            child: None,
             timestamp_ms: 0,
             session_id: "s".into(),
             conversation_id: "c".into(),
@@ -312,6 +316,7 @@ mod tests {
 
     fn entry(model: &str, tokens_in: u32, tokens_out: u32) -> UsageLedgerEntry {
         UsageLedgerEntry {
+            child: None,
             timestamp_ms: 0,
             session_id: "s".into(),
             conversation_id: "c".into(),
