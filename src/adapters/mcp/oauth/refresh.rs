@@ -33,6 +33,7 @@ pub(crate) async fn access_token(
     approval: &Approval,
     revision: &str,
     client: &reqwest13::Client,
+    recheck: &(dyn Fn() -> Result<(), Refusal> + Sync),
 ) -> Result<Secret, Refusal> {
     let key = approval.grant_key();
     // A fresh grant needs no lock (but only under the current authority).
@@ -76,6 +77,18 @@ pub(crate) async fn access_token(
     store.cas(&lease, Some(current.generation), pending)?;
     let pending_generation = current.generation + 1;
 
+    // Revalidate the protected authority under the lease, immediately before
+    // the spent token could leave. A change restores the row untouched.
+    if let Err(refusal) = recheck() {
+        let mut restored = Grant::new(&key, GrantStatus::Active);
+        restored.access_token = current.access_token.clone();
+        restored.expires_at = current.expires_at;
+        restored.refresh_token = Some(spent);
+        restored.scope = current.scope.clone();
+        restored.authority = revision.to_owned();
+        let _ = store.cas(&lease, Some(pending_generation), restored);
+        return Err(refusal);
+    }
     let resource = approval.resource.as_str();
     let outcome = wire::token_request(
         client,
@@ -168,6 +181,23 @@ pub(crate) fn refresh_scope(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_or_space_only_scope_is_refused_not_unrestricted() {
+        let approved = vec!["read".to_owned()];
+        for empty in ["", " ", "   "] {
+            assert_eq!(
+                refresh_scope("read", Some(empty), &approved),
+                None,
+                "{empty:?}"
+            );
+            assert_eq!(
+                wire::scope_within(Some(empty), &approved),
+                None,
+                "{empty:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_refresh_never_widens_the_stored_scope() {

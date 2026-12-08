@@ -331,13 +331,13 @@ pub(crate) async fn login(
     store: &Store,
     approval: &Approval,
     revision: &str,
+    anchor: &[reqwest13::Certificate],
     handoff: &dyn Handoff,
     cancel: CancellationToken,
     deadline: Duration,
     recheck: &(dyn Fn() -> Result<(), Refusal> + Sync),
 ) -> Result<(), Refusal> {
-    let anchor = approval.anchor()?;
-    let client = net::anchored_client(&anchor)?;
+    let client = net::anchored_client(anchor)?;
     discover(&client, approval).await?;
 
     let key = approval.grant_key();

@@ -166,13 +166,6 @@ impl Approval {
         )
     }
 
-    /// The pinned trust anchor, read from a trusted, non-writable file.
-    pub(crate) fn anchor(&self) -> Result<Vec<reqwest13::Certificate>, Refusal> {
-        let pem = fsx::read_trusted_file(&self.trust_anchor, MAX_ANCHOR_BYTES)
-            .map_err(|_| Refusal::TrustAnchor)?;
-        super::net::parse_anchor(&pem)
-    }
-
     pub(crate) fn scope_string(&self) -> String {
         self.scopes.join(" ")
     }
@@ -180,11 +173,8 @@ impl Approval {
     /// The protected authority revision: a digest over **every** security-relevant
     /// approval field, including the trust anchor's bytes. A grant and every
     /// in-flight attempt is bound to it; any change fences both.
-    pub(crate) fn revision(&self, roots: &[PathBuf]) -> Result<String, Refusal> {
-        fsx::outside_roots(&self.trust_anchor, roots).map_err(|_| Refusal::TrustAnchor)?;
-        let anchor = fsx::read_trusted_file(&self.trust_anchor, MAX_ANCHOR_BYTES)
-            .map_err(|_| Refusal::TrustAnchor)?;
-        let anchor_digest = sha256_hex(&[&anchor]);
+    pub(crate) fn revision(&self, anchor: &[u8]) -> String {
+        let anchor_digest = sha256_hex(&[anchor]);
         let config_object = self.config_object.to_string_lossy();
         let trust_anchor = self.trust_anchor.to_string_lossy();
         let handoff = self
@@ -195,7 +185,7 @@ impl Approval {
         let scopes = self.scopes.join(" ");
         let mode = format!("{:?}", self.iss_mode);
         let refresh = if self.refresh { "1" } else { "0" };
-        Ok(sha256_hex(&[
+        sha256_hex(&[
             b"rustain-mcp-oauth-authority-v2",
             self.id.as_bytes(),
             self.profile.as_bytes(),
@@ -215,7 +205,16 @@ impl Approval {
             anchor_digest.as_bytes(),
             handoff.as_bytes(),
             refresh.as_bytes(),
-        ]))
+        ])
+    }
+
+    /// The trust-anchor bytes, read once from a trusted file outside every
+    /// tool-writable root. The same bytes are hashed into the revision and
+    /// parsed for TLS, so what was authorized is what is trusted.
+    pub(crate) fn anchor_bytes(&self, roots: &[PathBuf]) -> Result<Vec<u8>, Refusal> {
+        fsx::outside_roots(&self.trust_anchor, roots).map_err(|_| Refusal::TrustAnchor)?;
+        fsx::read_trusted_file(&self.trust_anchor, MAX_ANCHOR_BYTES)
+            .map_err(|_| Refusal::TrustAnchor)
     }
 }
 
@@ -254,6 +253,11 @@ impl Approvals {
             }
         }
         Ok(Self { entries })
+    }
+
+    /// Every protected approval id.
+    pub(crate) fn ids(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|entry| entry.id.as_str())
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -326,6 +330,14 @@ pub(crate) struct Verified {
     /// The protected authority revision at verification time.
     pub(crate) revision: String,
     pub(crate) roots: Vec<PathBuf>,
+    /// The anchor bytes the revision was computed over.
+    pub(crate) anchor_pem: Vec<u8>,
+}
+
+impl Verified {
+    pub(crate) fn anchor(&self) -> Result<Vec<reqwest13::Certificate>, Refusal> {
+        super::net::parse_anchor(&self.anchor_pem)
+    }
 }
 
 /// Prove that the effective definition of `spec` is the one the operator
@@ -383,10 +395,12 @@ pub(crate) fn verify(
     if raw_url != Some(approval.resource.as_str()) {
         return Err(Refusal::Authority);
     }
+    let anchor_pem = approval.anchor_bytes(&effective.roots)?;
     Ok(Some(Verified {
-        revision: approval.revision(&effective.roots)?,
+        revision: approval.revision(&anchor_pem),
         approval: approval.clone(),
         roots: effective.roots.clone(),
+        anchor_pem,
     }))
 }
 

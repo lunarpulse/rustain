@@ -10,10 +10,21 @@ use std::process::Command;
 
 struct Env {
     base: tempfile::TempDir,
+    data: std::path::PathBuf,
 }
 
 impl Env {
     fn new(with_grants: bool) -> Self {
+        Self::build(with_grants, false)
+    }
+
+    /// The data directory (so the credential subtree) lies inside the workspace,
+    /// i.e. under a Landlock writable root that cannot be carved around it.
+    fn in_workspace() -> Self {
+        Self::build(true, true)
+    }
+
+    fn build(with_grants: bool, data_in_workspace: bool) -> Self {
         let base = tempfile::tempdir_in(env!("HOME")).unwrap();
         let home = base.path().join("home");
         let profiles = home.join("config/profiles");
@@ -23,11 +34,16 @@ impl Env {
         }
         let leak = workspace.join("leak");
         let control = workspace.join("control");
-        let grant = home.join("data/mcp-oauth/grants/00000000000000000000000000000000.json");
+        let data = if data_in_workspace {
+            workspace.join("data")
+        } else {
+            home.join("data")
+        };
+        let grant = data.join("mcp-oauth/grants/00000000000000000000000000000000.json");
         if with_grants {
             std::fs::create_dir_all(grant.parent().unwrap()).unwrap();
             std::fs::set_permissions(
-                home.join("data/mcp-oauth"),
+                data.join("mcp-oauth"),
                 std::fs::Permissions::from_mode(0o700),
             )
             .unwrap();
@@ -48,7 +64,7 @@ impl Env {
             ),
         )
         .unwrap();
-        Self { base }
+        Self { base, data }
     }
 
     fn doctor(&self, sandbox: &str) {
@@ -58,7 +74,7 @@ impl Env {
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", &home)
             .env("RUSTAIN_CONFIG_DIR", home.join("config"))
-            .env("RUSTAIN_DATA_DIR", home.join("data"))
+            .env("RUSTAIN_DATA_DIR", &self.data)
             .env("RUSTAIN_LOG_PATH", home.join("test.log"))
             .current_dir(self.base.path().join("workspace"))
             .args(["--sandbox-adapter", sandbox, "doctor"])
@@ -105,4 +121,17 @@ fn a_sandboxed_stdio_child_runs_but_cannot_read_the_reserved_subtree() {
             .is_empty(),
         "the reserved subtree is readable by a default-build child"
     );
+}
+
+#[test]
+fn a_landlock_child_is_refused_when_the_subtree_sits_under_a_writable_root() {
+    // Landlock grants are a union: the subtree cannot be carved out of the
+    // workspace root, so the launch itself is refused (default build).
+    let env = Env::in_workspace();
+    env.doctor("landlock");
+    assert!(
+        !env.ws("control").exists(),
+        "a confined child launched beside readable grants"
+    );
+    assert!(!ran(&env.ws("leak")));
 }

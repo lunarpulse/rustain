@@ -1427,3 +1427,82 @@ async fn binary_a_normalized_static_variable_collision_reaches_no_destination() 
     env.pair
         .obs(|o| assert!(o.resource_authorizations.is_empty()));
 }
+
+#[tokio::test]
+async fn the_authority_is_revalidated_under_the_lease_before_the_send() {
+    let env = Env::new(true, "absent").await;
+    env.pair.knobs(|k| k.reported_ttl = Some(1));
+    env.login(&env.host()).await.expect("sign-in");
+    env.pair.knobs(|k| {
+        k.reported_ttl = Some(3600);
+        k.refresh_delay_ms = 800;
+        k.unavailable_next_refresh = true;
+    });
+    let approvals = env.root.join("approvals.toml");
+    let text = std::fs::read_to_string(&approvals).unwrap();
+    let (first, second) = (env.adapter(env.host()), env.adapter(env.host()));
+    let change = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        std::fs::write(
+            &approvals,
+            text.replace("refresh = true", "refresh = false"),
+        )
+        .unwrap();
+    };
+    let (a, b, ()) = tokio::join!(
+        first.connect(),
+        async {
+            // Verified under the old revision, then waits on the first caller's lease.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            second.connect().await
+        },
+        change
+    );
+    assert!(a.is_err() && b.is_err());
+    assert!(
+        b.unwrap_err().to_string().contains("approved"),
+        "second must fail on authority"
+    );
+    env.pair
+        .obs(|o| assert_eq!(o.refresh_requests, 1, "the second send never left"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn binary_an_unapproved_sibling_is_compared_with_every_protected_approval_id() {
+    use tokio::io::AsyncReadExt;
+    let env = Env::new(true, "absent").await;
+    let sibling = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = sibling.local_addr().unwrap().port();
+    let seen = Arc::new(std::sync::Mutex::new(String::new()));
+    let sink = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = sibling.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            sink.lock()
+                .unwrap()
+                .push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    });
+    // The approved id is NOT in the active profile; only the sibling is.
+    let profile = profile_text(&env.pair.resource_url)
+        .replace(&format!("mcp.{SERVER}]"), "mcp.Protected]")
+        .replace(
+            &env.pair.resource_url,
+            &format!("http://127.0.0.1:{port}/mcp"),
+        );
+    std::fs::write(&env.profile, profile).unwrap();
+    let out = env
+        .rustain("landlock")
+        .env("RUSTAIN_MCP_HTTP_AUTH_TOKEN_PROTECTED", "static-secret")
+        .args(["probe", "Protected"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{}", text(&out));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "the sibling was contacted: {}",
+        seen.lock().unwrap()
+    );
+}

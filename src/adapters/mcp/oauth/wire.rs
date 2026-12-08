@@ -181,10 +181,13 @@ pub(crate) async fn token_request(
 pub(crate) fn scope_within(granted: Option<&str>, approved: &[String]) -> Option<String> {
     match granted {
         None => Some(approved.join(" ")),
-        Some(scope) => scope
-            .split(' ')
-            .filter(|s| !s.is_empty())
-            .all(|s| approved.iter().any(|a| a == s))
-            .then(|| scope.to_owned()),
+        // An empty or space-only scope is not a grant of anything narrower: it is
+        // refused so no consumer can read it as "unrestricted".
+        Some(scope) => (scope.split(' ').any(|s| !s.is_empty())
+            && scope
+                .split(' ')
+                .filter(|s| !s.is_empty())
+                .all(|s| approved.iter().any(|a| a == s)))
+        .then(|| scope.to_owned()),
     }
 }

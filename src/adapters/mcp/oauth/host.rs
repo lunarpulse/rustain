@@ -109,11 +109,17 @@ impl OauthHost {
         if approvals.is_empty() {
             return false;
         }
-        self.effective_ids.iter().any(|other| {
-            other != id
-                && token_variable(other).as_deref() == Some(variable.as_str())
-                && (approvals.by_id(id).is_some() || approvals.by_id(other).is_some())
-        })
+        // The candidates are the effective servers **and** every protected
+        // approval id, so a sibling absent from the active set is still compared.
+        self.effective_ids
+            .iter()
+            .map(String::as_str)
+            .chain(approvals.ids())
+            .any(|other| {
+                other != id
+                    && token_variable(other).as_deref() == Some(variable.as_str())
+                    && (approvals.by_id(id).is_some() || approvals.by_id(other).is_some())
+            })
     }
 
     fn verified(&self, spec: &McpServerSpec, url: &str) -> Result<Option<Verified>, Refusal> {
@@ -151,7 +157,7 @@ impl OauthHost {
             return Ok(Prepared::Unmanaged);
         };
         let approval = &verified.approval;
-        let client = net::anchored_client(&approval.anchor()?)?;
+        let client = net::anchored_client(&verified.anchor()?)?;
         if static_token.is_some() && self.static_collides(&spec.id) {
             return Err(Refusal::Collision);
         }
@@ -167,7 +173,16 @@ impl OauthHost {
         }
         let proof = self.exclusion.as_ref().map_err(|refusal| *refusal)?;
         let store = Store::open(&self.root, proof, false)?.ok_or(Refusal::SignInRequired)?;
-        let bearer = refresh::access_token(&store, approval, &verified.revision, &client).await?;
+        let recheck = || -> Result<(), Refusal> {
+            let again = self.verified(spec, url)?.ok_or(Refusal::Authority)?;
+            if again.revision == verified.revision {
+                Ok(())
+            } else {
+                Err(Refusal::Authority)
+            }
+        };
+        let bearer =
+            refresh::access_token(&store, approval, &verified.revision, &client, &recheck).await?;
         Ok(Prepared::Managed(Credential {
             kind: CredentialKind::Stored,
             bearer,
@@ -226,6 +241,7 @@ impl OauthHost {
             &store,
             &verified.approval,
             &verified.revision,
+            &verified.anchor()?,
             handoff,
             cancel,
             deadline,

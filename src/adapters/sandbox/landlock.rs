@@ -370,6 +370,13 @@ impl SandboxManager for LandlockSandbox {
     }
 
     async fn apply(&self, cmd: &mut Command, policy: &SandboxPolicy) -> Result<(), SandboxError> {
+        // Story 23.11: Landlock grants are a union, so a credential subtree under
+        // a writable root cannot be carved out. When startup could not prove the
+        // subtree excluded (the guard is installed only then) and grants exist,
+        // refuse the launch rather than run a child able to read them.
+        if let Some(reason) = crate::adapters::child_env::grant_guard_refusal() {
+            return Err(SandboxError::RulesetBuildFailed(reason.to_owned()));
+        }
         // Built in the parent: the child only restricts itself.
         let mut ruleset = Some(self.build_ruleset(policy)?);
         let inject = self.inject_not_enforced;
