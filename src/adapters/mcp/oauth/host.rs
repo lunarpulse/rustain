@@ -196,9 +196,10 @@ impl OauthHost {
         if self.exclusion.is_ok() {
             return Ok(());
         }
-        match std::fs::symlink_metadata(self.root.join("grants")) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            _ => Err(Refusal::Exclusion),
+        if crate::adapters::child_env::grants_present(&self.root) {
+            Err(Refusal::Exclusion)
+        } else {
+            Ok(())
         }
     }
 
@@ -270,6 +271,9 @@ impl OauthHost {
             Ok(None) => OauthStatus::SignInRequired,
             Ok(Some(grant)) if grant.authority != verified.revision => {
                 OauthStatus::Unproved(Refusal::Authority)
+            }
+            Ok(Some(grant)) if grant.scope.trim().is_empty() => {
+                OauthStatus::ReauthorizationRequired
             }
             Ok(Some(grant)) => match grant.status {
                 GrantStatus::Active if grant.expires_at > refresh::now() + 15 => {

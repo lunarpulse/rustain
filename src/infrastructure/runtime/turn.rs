@@ -766,6 +766,11 @@ pub async fn run_turn_recorded(
         // An intended durable session that could not be persisted: its tool output is
         // withheld, never inlined as if the invocation were nonpersisting.
         storage.note_persistence_refused(&conversation_id);
+    } else {
+        // Every surface (ask, TUI, ACP, daemon) saves a finished turn's history before the
+        // next turn's snapshot is saved here: what accepted history does not carry from an
+        // earlier interrupted or refused turn is deleted now.
+        storage.settle_tool_outputs(&conversation_id).await;
     }
     storage.begin_tool_output_turn(&conversation_id).await;
     let mut iteration = 0;

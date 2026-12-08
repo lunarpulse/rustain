@@ -518,7 +518,9 @@ impl AttachServer {
             if config.budget.daily_limit_usd.is_some_and(f64::is_finite) {
                 let refusal = match rt.usage_ledger.read_since(
                     crate::infrastructure::clock_util::today_start_unix_ms(),
-                    crate::domain::ports::LedgerReadMode::Lenient,
+                    // A corrupt row must not disappear under a money cap (Story 23.6 AC7):
+                // a strict read fails, and the existing unreadable-ledger refusal applies.
+                crate::domain::ports::LedgerReadMode::Strict { end_unix_ms: i64::MAX },
                 ).await {
                     Ok(entries) => crate::domain::services::budget_gate::daily_budget_stop(&entries, &config)
                         .map(|stop| if stop.unpriced_rows > 0 || stop.unverified_rows > 0 {

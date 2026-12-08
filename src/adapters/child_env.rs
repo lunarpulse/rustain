@@ -64,11 +64,19 @@ pub fn install_grant_guard(root: std::path::PathBuf) {
 }
 
 /// Whether stored grant records exist under `root`.
+///
+/// Absent or an empty, readable directory: no grants. Anything populated,
+/// unreadable or not a plain directory counts as present (never as empty).
 pub fn grants_present(root: &std::path::Path) -> bool {
-    !matches!(
-        std::fs::symlink_metadata(root.join("grants")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound
-    )
+    let grants = root.join("grants");
+    match std::fs::symlink_metadata(&grants) {
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        Ok(meta) if meta.is_dir() => match std::fs::read_dir(&grants) {
+            Ok(mut entries) => entries.next().is_some(),
+            Err(_) => true,
+        },
+        Ok(_) => true,
+    }
 }
 
 /// A fixed refusal text when a child about to be launched could read stored
@@ -89,6 +97,11 @@ mod grant_guard_tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(!grants_present(dir.path()));
         std::fs::create_dir(dir.path().join("grants")).unwrap();
+        assert!(
+            !grants_present(dir.path()),
+            "an empty readable directory holds no grant"
+        );
+        std::fs::write(dir.path().join("grants/x.json"), "{}").unwrap();
         assert!(grants_present(dir.path()));
         let other = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink("/nonexistent", other.path().join("grants")).unwrap();

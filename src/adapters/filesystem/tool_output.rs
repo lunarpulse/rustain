@@ -1719,4 +1719,113 @@ mod tests {
         );
         store.retire_provisional_tool_outputs("s1");
     }
+
+    #[tokio::test]
+    async fn a_crash_between_body_and_receipt_leaves_nothing_readable_after_reload() {
+        let dir = TempDir::new().unwrap();
+        let writer = store(&dir);
+        session(&writer, "s1", &[]).await;
+        fault::arm(
+            &dir.path().join("sessions"),
+            "tool_output_before_receipt",
+            Action::Fail,
+        );
+        assert!(
+            writer
+                .offload_tool_output("s1", request(&body(2000), "Read", false))
+                .await
+                .is_err()
+        );
+        // A new process loads the session: the orphan body is no reference, and settling
+        // the turn (which accepted history never carried) removes it.
+        let reloaded = store(&dir);
+        let orphan = names(&objects(&dir, "s1"));
+        assert_eq!(orphan.len(), 1, "{orphan:?}");
+        let handle = OffloadHandle::parse(orphan[0].trim_end_matches(".body")).unwrap();
+        assert_eq!(
+            reloaded
+                .read_offloaded_tool_output("s1", handle.as_str(), 0, 10)
+                .await,
+            Err(OffloadReadError::Denied)
+        );
+        reloaded.settle_tool_outputs("s1").await;
+        assert!(names(&objects(&dir, "s1")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_receipt_of_another_format_version_reads_nothing() {
+        let dir = TempDir::new().unwrap();
+        let writer = store(&dir);
+        session(&writer, "s1", &[]).await;
+        let handle = issue(&writer, "s1", &body(2000), "Read").await;
+        adopt(&writer, "s1", &[&handle]).await;
+        let receipt = objects(&dir, "s1").join(format!("{}.receipt", handle.as_str()));
+        let json = std::fs::read_to_string(&receipt).unwrap();
+        assert!(json.contains("\"version\":1"));
+        let restarted = store(&dir);
+        assert!(
+            restarted
+                .read_offloaded_tool_output("s1", handle.as_str(), 0, 10)
+                .await
+                .is_ok()
+        );
+        std::fs::write(&receipt, json.replace("\"version\":1", "\"version\":2")).unwrap();
+        assert_eq!(
+            store(&dir)
+                .read_offloaded_tool_output("s1", handle.as_str(), 0, 10)
+                .await,
+            Err(OffloadReadError::Denied),
+            "an unknown receipt format fails closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retained_session_keeps_its_reference_when_its_fork_is_cut() {
+        let dir = TempDir::new().unwrap();
+        let writer = store(&dir);
+        session(&writer, "s1", &[]).await;
+        let handle = issue(&writer, "s1", &body(2000), "Read").await;
+        adopt(&writer, "s1", &[&handle]).await;
+        let conv = writer.load_conversation("s1").await.unwrap().unwrap();
+        let fork = writer.fork_conversation(&conv, 1).await.unwrap();
+        writer.truncate_conversation(&fork, 0).await.unwrap();
+        // After a resume (new process) the retained original still reads; the fork never could.
+        let resumed = store(&dir);
+        assert!(
+            resumed
+                .read_offloaded_tool_output("s1", handle.as_str(), 0, 10)
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            resumed
+                .read_offloaded_tool_output(&fork, handle.as_str(), 0, 10)
+                .await,
+            Err(OffloadReadError::Denied)
+        );
+    }
+
+    #[tokio::test]
+    async fn settling_removes_only_what_accepted_history_does_not_carry() {
+        let dir = TempDir::new().unwrap();
+        let store = store(&dir);
+        session(&store, "s1", &[]).await;
+        let kept = issue(&store, "s1", &body(2000), "Read").await;
+        let dropped = issue(&store, "s1", &body(2000), "Read").await;
+        adopt(&store, "s1", &[&kept]).await;
+        store.retire_provisional_tool_outputs("s1");
+        store.settle_tool_outputs("s1").await;
+        let have = |h: &OffloadHandle| {
+            objects(&dir, "s1")
+                .join(format!("{}.receipt", h.as_str()))
+                .exists()
+        };
+        assert!(have(&kept) && !have(&dropped));
+        assert!(
+            store
+                .read_offloaded_tool_output("s1", kept.as_str(), 0, 10)
+                .await
+                .is_ok()
+        );
+    }
 }

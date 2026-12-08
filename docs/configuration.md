@@ -549,3 +549,10 @@ continuation. One notice names the old and new provider/model (stderr for `ask`)
 and the skill catalog are bounded by the smallest window on the route. A role applies to
 `task` delegations by the resolved definition's name: an explicit model on the definition wins,
 then the role mapping, then the tier default. Role mapping is read when the session starts.
+
+Under a money limit (`--max-cost` or `[budget] daily_limit_usd`) a failover alternative's context
+window must be listed by its provider or set as `context_window` on its `[provider.<id>]`
+entry; an adapter's built-in default for an unlisted model is not accepted (the switch is
+refused). Set `context_window` explicitly to use a second model on one server under a cap.
+Without a limit the default is accepted. A corrupt usage-ledger row under a daily limit stops
+daemon/cron paid dispatch with an "unreadable ledger" notice instead of being skipped.

@@ -253,6 +253,14 @@ impl LspDiagnostics {
         })
         .await?;
 
+        // rust-analyzer with no project setup answers "no diagnostics" for a document that
+        // belongs to no project: a clean result could never be established, so none is given.
+        if registration.needs_project_setup {
+            return Err(DiagnosticsError::Failed(
+                "the registered rust-analyzer has no project setup (`initialization = \"rust-project\"`), \
+                 so a clean check could not be established",
+            ));
+        }
         let findings = launch::run_check(
             deps.sandbox,
             &registration,

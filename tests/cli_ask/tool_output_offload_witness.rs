@@ -1567,6 +1567,115 @@ async fn ac3_an_ordinary_bash_child_cannot_read_or_write_the_store_directory() {
     world.assert_absent_from_history("ENDMARK-BASH");
 }
 
+/// [AC3] Descendants and aliases: a grandchild shell, a background descendant, a hard link,
+/// a rename out of the store, a `/proc/self/root` path alias and a `cd`-relative read all fail
+/// to expose the body, and the stored object is intact afterwards.
+#[tokio::test]
+async fn ac3_descendants_and_aliases_of_a_bash_child_cannot_reach_the_store() {
+    const NAME: &str = "ac3_descendants_and_aliases_of_a_bash_child_cannot_reach_the_store";
+    if !landlock(NAME) {
+        return;
+    }
+    let world = World::new();
+    let fixture = fixture_exact(T + 4096, "ENDMARK-DESC");
+    let (session, _handle) = offloaded_session(&world, "big.txt", &fixture).await;
+    world.write_file("control.txt", &format!("{CONTROL_CANARY}\n"));
+    let body = world.objects("body").remove(0);
+    let dir = world.object_dir();
+    let before = fs::read(&body).unwrap();
+    let ws = world.workspace.display().to_string();
+    let bash = |id: &str, command: String| call(id, "Bash", json!({ "command": command }));
+    let turn = world
+        .ask(
+            tools_then_text(
+                vec![
+                    bash("d-control", format!("cat '{ws}/control.txt'")),
+                    bash(
+                        "d-grandchild",
+                        format!("sh -c \"sh -c 'cat {}' 2>&1\"", body.display()),
+                    ),
+                    bash(
+                        "d-background",
+                        format!(
+                            "(cat '{}' > '{ws}/bg.out' 2>&1 &) ; sleep 1; cat '{ws}/bg.out'",
+                            body.display()
+                        ),
+                    ),
+                    bash(
+                        "d-hardlink",
+                        format!(
+                            "ln '{}' '{ws}/hard' 2>&1; cat '{ws}/hard' 2>&1",
+                            body.display()
+                        ),
+                    ),
+                    bash(
+                        "d-rename",
+                        format!(
+                            "mv '{}' '{ws}/moved' 2>&1; cat '{ws}/moved' 2>&1",
+                            body.display()
+                        ),
+                    ),
+                    bash(
+                        "d-procroot",
+                        format!("cat '/proc/self/root{}' 2>&1", body.display()),
+                    ),
+                    bash(
+                        "d-cd",
+                        format!("cd '{}' 2>&1 && cat ./*.body 2>&1", dir.display()),
+                    ),
+                ],
+                "DESCENDANTS-DONE",
+            ),
+            Some(session.as_str()),
+            "try descendants and aliases",
+            &["--yolo"],
+        )
+        .await;
+    turn.ran.assert_exit(0);
+    let bodies = turn.server.bodies();
+    let results = last_results(&bodies[1]);
+    let by = |id: &str| {
+        results
+            .iter()
+            .find(|r| r.id == id)
+            .unwrap_or_else(|| panic!("no result for {id}"))
+    };
+    assert!(
+        by("d-control").content.contains(CONTROL_CANARY),
+        "the control read is permitted"
+    );
+    for id in [
+        "d-grandchild",
+        "d-background",
+        "d-hardlink",
+        "d-rename",
+        "d-procroot",
+        "d-cd",
+    ] {
+        let res = by(id);
+        for needle in ["ENDMARK-DESC", "lorem ipsum", "row 00"] {
+            assert!(
+                !res.content.contains(needle),
+                "{id} read the store: {}",
+                res.content
+            );
+        }
+    }
+    assert_eq!(
+        fs::read(&body).unwrap(),
+        before,
+        "the stored object was moved or changed"
+    );
+    for stray in ["hard", "moved", "bg.out"] {
+        let bytes = fs::read(world.workspace.join(stray)).unwrap_or_default();
+        assert!(
+            find(&bytes, b"ENDMARK-DESC").is_none(),
+            "{stray} carries body bytes"
+        );
+    }
+    world.assert_absent_from_history("ENDMARK-DESC");
+}
+
 // ───────────────────────── AC4: withheld, dry run, cancellation ─────────────────────────
 
 /// An oversized `Read` result carrying `secret` at the head, the middle and the tail (three

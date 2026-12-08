@@ -644,6 +644,22 @@ pub fn resolve_sandbox(
     })
 }
 
+/// Whether `other` is, by filesystem object identity (device and inode, so a
+/// bind mount or an alternative spelling counts), the credential subtree `root`
+/// or one of its ancestors, or sits inside `root` through such an alias.
+pub(crate) fn shares_object(root: &Path, other: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    let root_chain: Vec<(u64, u64)> = root.ancestors().filter_map(id).collect();
+    if id(other).is_some_and(|object| root_chain.contains(&object)) {
+        return true;
+    }
+    match id(root) {
+        Some(object) => other.ancestors().filter_map(id).any(|o| o == object),
+        None => false,
+    }
+}
+
 /// What the sandbox the sessions use says about `root` (a credential subtree):
 /// `(enforced, denied, writable roots)`. `denied` means the subtree is in the
 /// deny set and not readable through any writable root. `None` when the
@@ -667,12 +683,9 @@ pub fn subtree_facts(
                 && !unprotected
                     .iter()
                     .any(|path| path.starts_with(&root) || root.starts_with(path))
-                && !resolved
-                    .session
-                    .scope
-                    .writable_roots
-                    .iter()
-                    .any(|w| w.starts_with(&root) || root.starts_with(w)),
+                && !resolved.session.scope.writable_roots.iter().any(|w| {
+                    w.starts_with(&root) || root.starts_with(w) || shares_object(&root, w)
+                }),
         ),
         _ => (false, false),
     };
@@ -1004,14 +1017,34 @@ pub(crate) async fn apply_permission_mode(
 }
 
 #[cfg(test)]
-#[test]
-fn the_mcp_oauth_subtree_is_in_the_credential_deny_set_in_every_build() {
-    let root = crate::infrastructure::paths::mcp_oauth_root().unwrap();
-    assert!(HostPaths::detect().credential_files.contains(&root));
-}
-
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mcp_oauth_subtree_is_in_the_credential_deny_set_in_every_build() {
+        let root = crate::infrastructure::paths::mcp_oauth_root().unwrap();
+        assert!(HostPaths::detect().credential_files.contains(&root));
+    }
+
+    #[test]
+    fn object_identity_catches_an_alias_that_the_names_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let root = data.join("mcp-oauth");
+        std::fs::create_dir_all(&root).unwrap();
+        // Same object spelled differently (a stand-in for a bind mount).
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&data, &alias).unwrap();
+        assert!(!alias.starts_with(&root) && !root.starts_with(&alias));
+        assert!(shares_object(&root, &alias), "alias of an ancestor");
+        assert!(
+            shares_object(&root, &alias.join("mcp-oauth")),
+            "alias of the subtree"
+        );
+        let unrelated = dir.path().join("other");
+        std::fs::create_dir(&unrelated).unwrap();
+        assert!(!shares_object(&root, &unrelated));
+    }
 
     /// Unconditional: with the sandbox off, no policy denies the store, so it is never enabled.
     #[cfg(feature = "tool-output-offload")]

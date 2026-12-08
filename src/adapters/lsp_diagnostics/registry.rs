@@ -76,6 +76,9 @@ pub(super) struct TrustedObject {
     pub path: PathBuf,
     pub dev: u64,
     pub ino: u64,
+    /// SHA-256 of an executable's content at validation, re-verified immediately before
+    /// exec (the program is exec'd by path, so identity and content are pinned instead).
+    pub digest: Option<[u8; 32]>,
 }
 
 /// One validated registration.
@@ -88,6 +91,10 @@ pub(super) struct Registration {
     pub initialization: Option<Initialization>,
     /// Present exactly when `initialization` is `RustProject`; also a read grant.
     pub sysroot: Option<TrustedObject>,
+    /// rust-analyzer (by the configured or resolved program name) registered without a
+    /// project setup: it answers "no diagnostics" for a document that belongs to no project,
+    /// so a clean result could never be established and the check is refused.
+    pub needs_project_setup: bool,
 }
 
 /// The program and arguments are operator configuration; keep them out of any
@@ -235,6 +242,7 @@ fn open_trusted_object(
         path: canonical.to_path_buf(),
         dev: meta.dev(),
         ino: meta.ino(),
+        digest: None,
     };
     Ok((object, meta))
 }
@@ -360,7 +368,15 @@ fn validate_entry(entry: &ServerEntry, guard: &TrustGuard) -> Result<Registratio
     {
         return Err(RegistryError::Invalid);
     }
-    let command = validate_object(&entry.command, guard, true)?;
+    let mut command = validate_object(&entry.command, guard, true)?;
+    command.digest = Some(executable_digest(&command)?);
+    let names_rust_analyzer = |path: &Path| {
+        path.file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|name| name.to_ascii_lowercase().contains("rust-analyzer"))
+    };
+    let needs_project_setup = entry.initialization.is_none()
+        && (names_rust_analyzer(&entry.command) || names_rust_analyzer(&command.path));
     let mut read_paths = Vec::with_capacity(entry.read_paths.len());
     for path in &entry.read_paths {
         read_paths.push(validate_object(path, guard, false)?);
@@ -391,7 +407,39 @@ fn validate_entry(entry: &ServerEntry, guard: &TrustGuard) -> Result<Registratio
         read_paths,
         initialization: entry.initialization,
         sysroot,
+        needs_project_setup,
     })
+}
+
+/// SHA-256 of the executable, read through the parent-descriptor walk and checked against the
+/// recorded device and inode. Used at validation and again immediately before exec.
+pub(super) fn executable_digest(object: &TrustedObject) -> Result<[u8; 32], RegistryError> {
+    use sha2::{Digest as _, Sha256};
+    let (parent, leaf) = walk_to_parent(&object.path)?;
+    let mut file = std::fs::File::from(
+        open_at(
+            parent.as_raw_fd(),
+            &leaf,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+        .map_err(|_| RegistryError::Untrusted)?,
+    );
+    let meta = file.metadata().map_err(|_| RegistryError::Untrusted)?;
+    if !meta.is_file() || meta.dev() != object.dev || meta.ino() != object.ino {
+        return Err(RegistryError::Untrusted);
+    }
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|_| RegistryError::Untrusted)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finalize().into())
 }
 
 #[cfg(test)]

@@ -686,7 +686,11 @@ fn pin_failover_tariffs(
     trusted_profile: Option<&Value>,
     failover: &crate::domain::models::FailoverConfig,
 ) -> Result<(), DomainError> {
-    if failover.is_empty() {
+    // Money-capped (a daily limit) or routed: every tariff comes from operator-owned
+    // layers, so a workspace `pricing` entry cannot underprice a model the route
+    // does not name in the daily replay. Without a cap or a route nothing changes.
+    let capped = config.budget.daily_limit_usd.is_some();
+    if failover.is_empty() && !capped {
         return Ok(());
     }
     let view = match trusted_profile {
@@ -695,6 +699,13 @@ fn pin_failover_tariffs(
     };
     let trusted_rates: std::collections::HashMap<String, crate::domain::models::PricingConfig> =
         view.extract_inner("pricing").map_err(extraction_error)?;
+    if capped && config.pricing != trusted_rates {
+        tracing::warn!(
+            "Ignored `pricing` entries from a layer that is not operator-owned: a daily \
+             limit prices every receipt from operator-owned tariffs only"
+        );
+        config.pricing = trusted_rates.clone();
+    }
     let named = failover
         .roles
         .values()
@@ -2066,6 +2077,23 @@ mod failover_trust_tests {
         // The same table without the profile (a workspace-supplied one) is dropped.
         let without = trusted_failover(&trusted, None, &effective.provider).unwrap();
         assert!(without.is_empty());
+    }
+
+    #[test]
+    fn a_daily_limit_prices_only_from_operator_owned_tariffs() {
+        let mut config = AppConfig::default();
+        let mut cheap = config.pricing.get("claude-sonnet-4-6").unwrap().clone();
+        cheap.input_per_million = 0.0;
+        config.pricing.insert("claude-sonnet-4-6".into(), cheap);
+        let trusted = figment("");
+        let failover = crate::domain::models::FailoverConfig::default();
+        // No cap, no route: the merged map is untouched.
+        pin_failover_tariffs(&mut config, &trusted, None, &failover).unwrap();
+        assert_eq!(config.pricing["claude-sonnet-4-6"].input_per_million, 0.0);
+        // A daily limit: the operator-owned tariff replaces the workspace one.
+        config.budget.daily_limit_usd = Some(1.0);
+        pin_failover_tariffs(&mut config, &trusted, None, &failover).unwrap();
+        assert!(config.pricing["claude-sonnet-4-6"].input_per_million > 0.0);
     }
 
     #[test]

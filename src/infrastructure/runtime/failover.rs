@@ -127,6 +127,19 @@ pub fn plan_targets(
     targets: &[ModelTarget],
     tools_needed: bool,
 ) -> Result<Vec<PlannedTarget>, String> {
+    plan_targets_with(provider, targets, tools_needed, false)
+}
+
+/// [`plan_targets`]; with `require_listed` (a money-capped run) an alternative's
+/// window must come from its own catalogue or configuration: an adapter's
+/// variant default for an unlisted model is not evidence and leaves the window
+/// unknown, so a switch to it is refused.
+pub fn plan_targets_with(
+    provider: &dyn StreamingProvider,
+    targets: &[ModelTarget],
+    tools_needed: bool,
+    require_listed: bool,
+) -> Result<Vec<PlannedTarget>, String> {
     let mut planned = Vec::with_capacity(targets.len());
     for (index, target) in targets.iter().enumerate() {
         let Some(delegate) = provider.delegate(Some(&target.provider)) else {
@@ -158,7 +171,13 @@ pub fn plan_targets(
                 "{target} is not proven to support the tool use this turn needs"
             ));
         }
-        let context_window = model_window(delegate.as_ref(), &target.model);
+        let context_window = if require_listed && index > 0 {
+            descriptor
+                .map(|descriptor| descriptor.context_window)
+                .filter(|window| *window > 0)
+        } else {
+            model_window(delegate.as_ref(), &target.model)
+        };
         planned.push(PlannedTarget {
             target: target.clone(),
             provider: delegate,
@@ -227,6 +246,17 @@ impl TurnRoute {
         model: &str,
         tools_needed: bool,
     ) -> Self {
+        Self::resolve_capped(config, provider, model, tools_needed, false)
+    }
+
+    /// [`TurnRoute::resolve`] for a run under a money cap (see [`plan_targets_with`]).
+    pub fn resolve_capped(
+        config: &FailoverConfig,
+        provider: &dyn StreamingProvider,
+        model: &str,
+        tools_needed: bool,
+        capped: bool,
+    ) -> Self {
         if config.routes.is_empty() {
             return Self::Single;
         }
@@ -238,7 +268,7 @@ impl TurnRoute {
         if chain.len() < 2 {
             return Self::Single;
         }
-        match plan_targets(provider, &chain, tools_needed) {
+        match plan_targets_with(provider, &chain, tools_needed, capped) {
             Ok(targets) => Self::Failover(FailoverPlan { targets }),
             Err(reason) => Self::Refused(format!(
                 "{}: {reason}.",
@@ -835,6 +865,7 @@ mod tests {
         models: Vec<(String, u32, bool)>,
         delegates: Vec<Arc<dyn StreamingProvider>>,
         stale: bool,
+        default_window: Option<u32>,
     }
 
     #[async_trait]
@@ -861,6 +892,9 @@ mod tests {
                     .find(|delegate| delegate.provider_id() == id)
                     .cloned(),
             }
+        }
+        fn default_context_window(&self, _model: &str) -> Option<u32> {
+            self.default_window
         }
         fn list_models(&self) -> Vec<ModelDescriptor> {
             self.models
@@ -899,6 +933,7 @@ mod tests {
                 .collect(),
             delegates: Vec::new(),
             stale,
+            default_window: None,
         })
     }
 
@@ -908,6 +943,7 @@ mod tests {
             models: Vec::new(),
             delegates: entries,
             stale: false,
+            default_window: None,
         }
     }
 
@@ -1015,6 +1051,29 @@ mod tests {
             TurnRoute::resolve(&alt, &stale, "big", false),
             TurnRoute::Refused(_)
         ));
+    }
+
+    #[test]
+    fn an_unlisted_model_window_is_refused_only_under_a_money_cap() {
+        let b: Arc<dyn StreamingProvider> = Arc::new(Catalogue {
+            id: "b".into(),
+            models: vec![("other".into(), 500, true)],
+            delegates: Vec::new(),
+            stale: false,
+            default_window: Some(8_000),
+        });
+        let router = router(vec![entry("a", &[("big", 1000, true)], false), b]);
+        let alt = config(vec![ModelTarget::new("b", "unlisted")]);
+        let window = |capped| match TurnRoute::resolve_capped(&alt, &router, "big", false, capped) {
+            TurnRoute::Failover(plan) => plan.targets()[1].context_window,
+            _ => panic!("route applies"),
+        };
+        assert_eq!(window(false), Some(8_000), "accepted without a cap");
+        assert_eq!(
+            window(true),
+            None,
+            "unproven under a cap: the switch is refused"
+        );
     }
 
     #[test]
@@ -1137,6 +1196,7 @@ mod turn_tests {
         requests: AtomicUsize,
         models: Mutex<Vec<String>>,
         saw_no_resend: std::sync::atomic::AtomicBool,
+        cancel_on_open: Option<CancellationToken>,
     }
 
     impl Script {
@@ -1147,6 +1207,18 @@ mod turn_tests {
                 requests: AtomicUsize::new(0),
                 models: Mutex::new(Vec::new()),
                 saw_no_resend: std::sync::atomic::AtomicBool::new(false),
+                cancel_on_open: None,
+            })
+        }
+        /// A script whose every open cancels `token` (the operator interrupts mid-attempt).
+        fn cancelling(id: &'static str, opens: Vec<Open>, token: CancellationToken) -> Arc<Self> {
+            Arc::new(Self {
+                id,
+                opens: Mutex::new(opens.into()),
+                requests: AtomicUsize::new(0),
+                models: Mutex::new(Vec::new()),
+                saw_no_resend: std::sync::atomic::AtomicBool::new(false),
+                cancel_on_open: Some(token),
             })
         }
         fn count(&self) -> usize {
@@ -1162,6 +1234,9 @@ mod turn_tests {
             options: CompletionOptions,
         ) -> Result<BoxStream<'static, StreamChunk>, ProviderError> {
             self.requests.fetch_add(1, Ordering::SeqCst);
+            if let Some(token) = &self.cancel_on_open {
+                token.cancel();
+            }
             self.saw_no_resend.store(
                 crate::adapters::provider::ambiguous_resend_forbidden(),
                 Ordering::SeqCst,
@@ -1318,6 +1393,23 @@ mod turn_tests {
         tool_set: Arc<dyn crate::domain::ports::ToolSetPort>,
         failing_ledger: bool,
     ) -> (Vec<String>, Vec<(String, String, Option<UsageProvenance>)>) {
+        run_full(
+            route,
+            tools,
+            tool_set,
+            failing_ledger,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    async fn run_full(
+        route: TurnRoute,
+        tools: Vec<ToolDefinition>,
+        tool_set: Arc<dyn crate::domain::ports::ToolSetPort>,
+        failing_ledger: bool,
+        cancel: CancellationToken,
+    ) -> (Vec<String>, Vec<(String, String, Option<UsageProvenance>)>) {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let security: Arc<dyn crate::domain::ports::SecurityPort> = Arc::new(Yolo);
         let approval = crate::domain::services::approval_runtime::ApprovalRuntime::new(
@@ -1357,7 +1449,7 @@ mod turn_tests {
                 crate::domain::models::Conversation::default(),
                 None,
                 None,
-                CancellationToken::new(),
+                cancel,
                 rows.clone(),
                 ResolvedModel {
                     model: "big".into(),
@@ -1603,6 +1695,77 @@ mod turn_tests {
             .await;
         redirect.assert_async().await;
         untouched.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_a_failover_attempt_starts_no_next_attempt_and_leaks_nowhere() {
+        let token = CancellationToken::new();
+        let a = Script::cancelling("a", vec![Err(connect)], token.clone());
+        let b = Script::new("b", vec![answer()]);
+        let (events, _) = run_full(
+            plan(&[("a", "big", a.clone()), ("b", "x", b.clone())]),
+            Vec::new(),
+            Arc::new(crate::adapters::noop::NoOpToolSet),
+            false,
+            token,
+        )
+        .await;
+        assert_eq!((a.count(), b.count()), (1, 0), "{events:?}");
+        assert!(events.iter().all(|e| e != "text"));
+        // The next turn is independent: a fresh token and a fresh plan run to the end.
+        let c = Script::new("c", vec![answer()]);
+        let (next, _) = simple(plan(&[("c", "big", c.clone())])).await;
+        assert_eq!(c.count(), 1);
+        assert!(next.iter().any(|e| e == "text"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_turns_keep_their_own_routes_and_cursors() {
+        let a1 = Script::new("a1", vec![Err(connect)]);
+        let b1 = Script::new("b1", vec![answer()]);
+        let a2 = Script::new("a2", vec![answer()]);
+        let b2 = Script::new("b2", vec![answer()]);
+        let (first, second) = tokio::join!(
+            simple(plan(&[("a1", "big", a1.clone()), ("b1", "x", b1.clone())])),
+            simple(plan(&[("a2", "big", a2.clone()), ("b2", "x", b2.clone())])),
+        );
+        // The failover in turn 1 never touches turn 2's candidates or notices.
+        assert_eq!((a1.count(), b1.count()), (1, 1));
+        assert_eq!((a2.count(), b2.count()), (1, 0));
+        assert!(first.0.iter().any(|e| e.contains("Provider switch")));
+        assert!(second.0.iter().all(|e| !e.contains("Provider switch")));
+    }
+
+    #[tokio::test]
+    async fn replay_payloads_never_reach_events_or_exports() {
+        let item = crate::domain::models::ProviderReplayItem {
+            provider: "a".into(),
+            model: "big".into(),
+            payload: Arc::new(serde_json::json!({"blob": "SECRET-REPLAY"})),
+            scope: Some("scope-a".into()),
+        };
+        let a = Script::new(
+            "a",
+            vec![Ok(vec![
+                StreamChunk::ProviderReplay { item },
+                StreamChunk::Text {
+                    content: "hi".into(),
+                    parent_tool_use_id: None,
+                },
+                StreamChunk::TurnComplete {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ])],
+        );
+        let (events, rows) = simple(plan(&[("a", "big", a.clone())])).await;
+        assert!(
+            events.iter().all(|e| !e.contains("SECRET-REPLAY")),
+            "{events:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|r| !format!("{r:?}").contains("SECRET-REPLAY"))
+        );
     }
 
     #[tokio::test]

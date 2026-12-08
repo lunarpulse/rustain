@@ -39,7 +39,9 @@ pub(crate) async fn access_token(
     // A fresh grant needs no lock (but only under the current authority).
     match store.read(&key)? {
         None => return Err(Refusal::SignInRequired),
-        Some(grant) if fresh(&grant) && grant.authority == revision => {
+        Some(grant)
+            if fresh(&grant) && grant.authority == revision && !grant.scope.trim().is_empty() =>
+        {
             return Ok(Secret::new(grant.access_token.clone()));
         }
         // A pending row may be another live caller's refresh in flight: only the
@@ -56,7 +58,14 @@ pub(crate) async fn access_token(
     if current.authority != revision {
         return Err(Refusal::Authority);
     }
+    // A row with no granted scope never authorizes anything.
+    if current.scope.trim().is_empty() {
+        return Err(Refusal::ReauthorizationRequired);
+    }
     if fresh(&current) {
+        // A waiter that adopts another caller's rotation revalidates the
+        // authority revision first: it may have changed while it waited.
+        recheck()?;
         return Ok(Secret::new(current.access_token.clone()));
     }
     if current.status != GrantStatus::Active {

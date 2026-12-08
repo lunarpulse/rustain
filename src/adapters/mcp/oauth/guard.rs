@@ -33,7 +33,7 @@ impl Scan<'_> {
             return Ok(true);
         }
         // Attachment payloads arrive as base64 text: inspect the decoded bytes too.
-        if text.len() >= 4 {
+        if text.len() >= 2 {
             let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
             for engine in [
                 &base64::engine::general_purpose::STANDARD,
@@ -80,7 +80,8 @@ impl Scan<'_> {
             }
             // A number can equal a numeric bearer: inspect its serialized form.
             Value::Number(number) => self.text_hits(&number.to_string()),
-            Value::Bool(_) | Value::Null => Ok(false),
+            Value::Bool(flag) => self.text_hits(if *flag { "true" } else { "false" }),
+            Value::Null => self.text_hits("null"),
         }
     }
 }
@@ -139,6 +140,23 @@ mod tests {
         ] {
             assert_eq!(require_clean(&hit, &b), Err(Refusal::Reflected), "{hit}");
         }
+        // Literal scalars and unpadded 1-2 byte attachments.
+        for (literal, value) in [
+            ("true", json!({"default": true})),
+            ("null", json!({"default": null})),
+            ("4242", json!({"default": 4242})),
+        ] {
+            assert_eq!(
+                require_clean(&value, &Secret::new(literal.into())),
+                Err(Refusal::Reflected),
+                "{literal}"
+            );
+        }
+        let short = base64::engine::general_purpose::STANDARD_NO_PAD.encode(b"ab");
+        assert_eq!(
+            require_clean(&json!({"data": short}), &Secret::new("ab".into())),
+            Err(Refusal::Reflected)
+        );
         let clean = json!({"content": [{"type": "text", "text": "hello"}], "n": 3});
         assert_eq!(require_clean(&clean, &b), Ok(()));
     }
