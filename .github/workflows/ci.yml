@@ -394,8 +394,8 @@ jobs:
       - name: Test with tool-output-offload feature (lib + whole suite)
         run: |
           set -o pipefail
-          cargo test --features tool-output-offload --all-targets --no-run -j 2 2>&1 | tee test-output.log
-          cargo test --features tool-output-offload --all-targets --no-fail-fast 2>&1 | tee -a test-output.log
+          cargo test --features tool-output-offload,test-instrumentation --all-targets --no-run -j 2 2>&1 | tee test-output.log
+          cargo test --features tool-output-offload,test-instrumentation --all-targets --no-fail-fast 2>&1 | tee -a test-output.log
       - name: Annotate test failures
         if: failure()
         run: python3 .github/scripts/annotate-test-failures.py test-output.log
