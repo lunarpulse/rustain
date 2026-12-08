@@ -556,3 +556,16 @@ entry; an adapter's built-in default for an unlisted model is not accepted (the 
 refused). Set `context_window` explicitly to use a second model on one server under a cap.
 Without a limit the default is accepted. A corrupt usage-ledger row under a daily limit stops
 daemon/cron paid dispatch with an "unreadable ledger" notice instead of being skipped.
+
+## Oversized tool output (`[tool_output]`)
+
+```toml
+[tool_output]
+offload_threshold_bytes = 65536   # default; the minimum is 256
+```
+
+Only builds with the `tool-output-offload` feature, on a Linux host whose sandbox protects the
+session store, offload oversized tool results; every other build ignores the table. A result of
+more than `offload_threshold_bytes` bytes is kept under the session and the model receives a
+bounded excerpt plus a reference for the `ReadToolOutput` tool; exactly that many bytes stay
+inline. A value below 256 stops startup. See [sessions.md](sessions.md#oversized-tool-output).

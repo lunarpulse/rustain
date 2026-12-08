@@ -70,6 +70,7 @@ pub const KNOWN_TOP_LEVEL_FIELDS: &[&str] = &[
     "markdown",
     "onboarding",
     "failover",
+    "tool_output",
 ];
 
 /// Top-level keys whose settings were retired: old files and `-c` overrides that still carry

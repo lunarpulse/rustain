@@ -419,6 +419,16 @@ jobs:
           set -o pipefail
           cargo test --features tool-output-offload,test-instrumentation --all-targets --no-run -j 2 2>&1 | tee test-output.log
           cargo test --features tool-output-offload,test-instrumentation --all-targets --no-fail-fast 2>&1 | tee -a test-output.log
+      # The TUI leg of the same story runs here, against a binary built with the feature
+      # (the core TUI lane's default binary skips it loudly; see tests_tui/skip-allowlist.json).
+      - name: TUI offload witness (feature binary)
+        run: |
+          cargo build --features tool-output-offload -j 2
+          pip install -e "./tests_tui[dev]"
+          pytest tests_tui/test_story_23_3_offload_tui.py -v --timeout=180
+        env:
+          RUSTAIN_REQUIRE_LANDLOCK: "1"
+          RUSTAIN_TUI_BINARY: ${{ github.workspace }}/target/debug/rustain
       - name: Annotate test failures
         if: failure()
         run: python3 .github/scripts/annotate-test-failures.py test-output.log

@@ -921,6 +921,20 @@ pub struct AppConfig {
     /// or an active profile can neither add nor rebind a route.
     #[serde(default)]
     pub failover: crate::domain::models::failover::FailoverConfig,
+    /// Story 23.3 — oversized tool-output offload. Consulted only by builds with the
+    /// `tool-output-offload` feature, on a host whose sandbox protects the session store.
+    #[serde(default)]
+    pub tool_output: ToolOutputConfig,
+}
+
+/// `[tool_output]`: when a tool result is large enough to be kept out of the conversation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolOutputConfig {
+    /// A result of more than this many bytes is offloaded; exactly this many stays inline.
+    /// Unset: 64 KiB. Values below 256 are refused when the session store is bound.
+    #[serde(default)]
+    pub offload_threshold_bytes: Option<usize>,
 }
 
 impl AppConfig {
@@ -1119,6 +1133,7 @@ impl Default for AppConfig {
             fanout_spawn_gate_threshold: Self::default_fanout_spawn_gate_threshold(),
             daemon: DaemonConfig::default(),
             failover: crate::domain::models::failover::FailoverConfig::default(),
+            tool_output: ToolOutputConfig::default(),
         }
     }
 }

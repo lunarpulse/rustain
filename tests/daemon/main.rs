@@ -45,3 +45,5 @@ mod completion_notices_24_1;
 
 #[path = "../conformance_23_6_daemon_failover.rs"]
 mod conformance_23_6_daemon_failover;
+
+mod tool_output_offload_daemon;
