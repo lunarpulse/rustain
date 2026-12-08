@@ -109,6 +109,24 @@ impl FailoverConfig {
         self.roles.get(role)
     }
 
+    /// The precedence matrix of AC4: an explicit model on the resolved definition
+    /// wins (on the active provider), then the role mapping for the definition's
+    /// own name, then the tier/default model on the active provider. The flag is
+    /// true when the role mapping decided.
+    pub fn select_target(
+        &self,
+        definition: &str,
+        explicit_model: Option<&str>,
+        active_provider: &str,
+        tier_model: &str,
+    ) -> (ModelTarget, bool) {
+        match (explicit_model, self.role_target(definition)) {
+            (Some(explicit), _) => (ModelTarget::new(active_provider, explicit), false),
+            (None, Some(role)) => (role.clone(), true),
+            (None, None) => (ModelTarget::new(active_provider, tier_model), false),
+        }
+    }
+
     /// `primary` followed by the alternatives of the route keyed by it; just
     /// `primary` when it has no route of its own (an explicit model stays pinned).
     pub fn chain_for(&self, primary: &ModelTarget) -> Vec<ModelTarget> {
@@ -407,6 +425,28 @@ mod tests {
             Some(&ModelTarget::new("cheap", "small-1"))
         );
         assert_eq!(config.role_target("worker"), None);
+    }
+
+    #[test]
+    fn role_precedence_matrix_tier_below_role_below_explicit() {
+        let mut config = FailoverConfig::default();
+        config
+            .roles
+            .insert("search".into(), ModelTarget::new("cheap", "small"));
+        let select = |definition, explicit| config.select_target(definition, explicit, "main", "tier-model");
+        // tier/default only
+        assert_eq!(select("worker", None), (ModelTarget::new("main", "tier-model"), false));
+        // an unmapped definition ignores the other role's mapping
+        assert_eq!(select("other", None).0, ModelTarget::new("main", "tier-model"));
+        // role beats tier
+        assert_eq!(select("search", None), (ModelTarget::new("cheap", "small"), true));
+        // explicit beats role (and stays on the active provider)
+        assert_eq!(
+            select("search", Some("pinned")),
+            (ModelTarget::new("main", "pinned"), false)
+        );
+        // explicit beats tier
+        assert_eq!(select("worker", Some("pinned")).0, ModelTarget::new("main", "pinned"));
     }
 
     #[test]

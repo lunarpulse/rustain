@@ -28,6 +28,9 @@ pub struct StreamTransformer {
     output_tokens: Option<u32>,
     /// Stop reason extracted from message_delta (used at message_stop).
     pending_stop_reason: Option<StopReason>,
+    /// The provider ended the message with `stop_reason: "refusal"` (Story 23.6):
+    /// a distinct terminal, never an answer and never a provider fault.
+    refused: bool,
     claude_code: bool,
 }
 
@@ -44,6 +47,7 @@ impl StreamTransformer {
             input_usage: None,
             output_tokens: None,
             pending_stop_reason: None,
+            refused: false,
             claude_code: false,
         }
     }
@@ -163,6 +167,10 @@ impl StreamTransformer {
                         "end_turn" => StopReason::EndTurn,
                         "tool_use" => StopReason::ToolUse,
                         "max_tokens" => StopReason::MaxTokens,
+                        "refusal" => {
+                            self.refused = true;
+                            StopReason::Cancelled
+                        }
                         other => {
                             tracing::warn!("Unknown stop_reason: {}", other);
                             StopReason::EndTurn
@@ -177,6 +185,15 @@ impl StreamTransformer {
                     .pending_stop_reason
                     .take()
                     .unwrap_or(StopReason::EndTurn);
+                if self.refused {
+                    return vec![
+                        StreamChunk::Error {
+                            content: "The provider declined this request (refusal); it is not an answer."
+                                .to_owned(),
+                        },
+                        StreamChunk::TurnComplete { stop_reason },
+                    ];
+                }
                 vec![StreamChunk::TurnComplete { stop_reason }]
             }
 
@@ -282,6 +299,23 @@ mod tests {
             }
             _ => panic!("Expected Usage chunk"),
         }
+    }
+
+    #[test]
+    fn a_refusal_is_a_distinct_terminal_never_an_answer() {
+        let mut t = StreamTransformer::new();
+        let _ = t.transform(&frame(
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":1}}"#,
+        ));
+        let stop = t.transform(&frame("message_stop", r#"{"type":"message_stop"}"#));
+        assert!(matches!(stop[0], StreamChunk::Error { .. }), "{stop:?}");
+        assert!(matches!(
+            stop[1],
+            StreamChunk::TurnComplete {
+                stop_reason: StopReason::Cancelled
+            }
+        ));
     }
 
     #[test]

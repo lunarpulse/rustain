@@ -26,9 +26,9 @@ impl FileUsageLedger {
     ) -> Result<Vec<UsageLedgerEntry>, StorageError> {
         let contents = match tokio::fs::read_to_string(path).await {
             Ok(s) => s,
-            Err(e)
-                if e.kind() == std::io::ErrorKind::NotFound && mode == LedgerReadMode::Lenient =>
-            {
+            // An absent file is no usage in either mode; only a PRESENT unreadable or
+            // corrupt row is an error under a strict read.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Vec::new());
             }
             Err(e) => return Err(StorageError::IoError(e.to_string())),
