@@ -112,7 +112,7 @@ pub(crate) fn retry_last_turn(
     };
     let retry_text = conversation.messages[pos].content.clone();
     // Remove the failed assistant response after the last user message.
-    conversation.messages.truncate(pos);
+    conversation.truncate_messages(pos);
     let delay_duration = std::time::Duration::from_millis(delay);
     let tx = domain_tx.clone();
     let retry_conv_id = conversation.id.clone();

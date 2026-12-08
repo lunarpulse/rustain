@@ -66,7 +66,7 @@ pub async fn handle_open_usage_panel(
     let cache_total = cache_read_today + cache_creation_today + total_in;
     let cache_savings_usd = cost_calculator::cache_savings(&entries_today, &config.pricing);
 
-    let durable_turns = conversation.durable_turns();
+    let durable_turns = conversation.durable_turn_refs();
     let task_count = durable_turns
         .iter()
         .filter(|t| t.role == MessageRole::Assistant)

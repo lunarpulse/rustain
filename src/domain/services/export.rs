@@ -44,7 +44,8 @@ pub fn render_conversation_markdown(
     out.push_str(&format!("**Exported:** {}\n", iso8601(exported_at)));
     out.push_str("\n---\n\n");
 
-    for msg in &conv.messages {
+    // Display-only rows (a cancelled turn kept for the Stage) never leave the tab.
+    for msg in conv.messages.iter().filter(|m| !m.is_ephemeral_display()) {
         let role = match msg.role {
             MessageRole::User => "User",
             MessageRole::Assistant => "Assistant",

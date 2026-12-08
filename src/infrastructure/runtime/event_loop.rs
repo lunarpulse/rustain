@@ -3050,6 +3050,7 @@ pub async fn run(
                                                     state.tab_render_states.remove(&tab_id);
                                                 }
                                                 conversation.messages.clear();
+                                                conversation.turns.clear();
                                                 conversation.title = String::new();
                                                 conversation.id = generate_conversation_id();
                                                 conversation.session_id = Some(generate_conversation_id());
@@ -4870,7 +4871,7 @@ pub async fn run(
                                             .map(|m| m.content.clone());
                                         if let (Some(text), Some(mut fallback_agent)) = (last_user_text, agent_snap) {
                                             if let Some(pos) = conversation.messages.iter().rposition(|m| m.role == MessageRole::User) {
-                                                conversation.messages.truncate(pos);
+                                                conversation.truncate_messages(pos);
                                                 dq::retire_message_targets(&mut state, &conversation.id, pos);
                                             }
                                             fallback_agent.model = None;

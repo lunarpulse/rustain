@@ -486,3 +486,54 @@ pub fn conversation_file(dir: &std::path::Path) -> Option<std::path::PathBuf> {
     }
     None
 }
+
+#[tokio::test]
+async fn export_never_carries_the_cancelled_display() {
+    let (tab, _sender) = cut(Cut::Unfinished).await;
+    let meta = rustain::domain::models::SessionMeta::from_conversation(&tab.conversation);
+    let bytes = rustain::domain::services::export::render_conversation_markdown(
+        &tab.conversation,
+        &meta,
+        0,
+    );
+    assert!(bytes.contains(REQUEST));
+    for secret in [A, B, X, "beta_tool", "I2-INPUT", "[aborted]", R1, "CANARY"] {
+        assert!(!bytes.contains(secret), "{secret} leaked into the export");
+    }
+}
+
+#[tokio::test]
+async fn removing_the_display_row_never_promotes_its_turn() {
+    // Retry-style truncation at the last user row, and mirror rebuild after it.
+    let (mut tab, _sender) = cut(Cut::Thinking).await;
+    let partial_id = tab.conversation.turns[0].id.0.clone();
+    tab.submit("RETRY-REQUEST");
+    tab.conversation.truncate_messages(1);
+    assert!(
+        tab.conversation.turns.is_empty(),
+        "row and turn leave together"
+    );
+    tab.conversation.rebuild_messages_mirror();
+    assert!(tab.conversation.messages.iter().all(|m| m.id != partial_id));
+    assert_eq!(tab.conversation.durable_turn_count(), 0);
+    let dir = tempfile::tempdir().unwrap();
+    let storage = store(dir.path());
+    storage.save_conversation(&tab.conversation).await.unwrap();
+    let on_disk = disk(dir.path());
+    for secret in [A, B, C, "CANARY", "[aborted]"] {
+        assert!(!on_disk.contains(secret));
+    }
+    let reloaded = storage
+        .load_conversation("cancelled")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(reloaded.turns.is_empty());
+    assert!(reloaded.messages.iter().all(|m| m.id != partial_id));
+    // Identity reset (delete-all): the production reset clears turns with rows.
+    let (mut tab, _sender) = cut(Cut::Prose).await;
+    tab.conversation.messages.clear();
+    tab.conversation.turns.clear();
+    tab.conversation.rebuild_messages_mirror();
+    assert!(tab.conversation.messages.is_empty() && tab.conversation.turns.is_empty());
+}

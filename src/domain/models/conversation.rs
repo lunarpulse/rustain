@@ -310,26 +310,51 @@ impl Conversation {
     /// durable consumer of `turns` (save, provider history, windowing, counts,
     /// title triggers) reads this view.
     pub fn durable_turns(&self) -> std::borrow::Cow<'_, [Turn]> {
-        let ephemeral: Vec<&str> = self
-            .messages
-            .iter()
-            .filter(|m| m.is_ephemeral_display())
-            .map(|m| m.id.as_str())
-            .collect();
-        if !self
-            .turns
-            .iter()
-            .any(|t| ephemeral.contains(&t.id.0.as_str()))
+        let ephemeral = self.ephemeral_ids();
+        if ephemeral.is_empty()
+            || !self
+                .turns
+                .iter()
+                .any(|t| ephemeral.contains(t.id.0.as_str()))
         {
             return std::borrow::Cow::Borrowed(&self.turns);
         }
         std::borrow::Cow::Owned(
             self.turns
                 .iter()
-                .filter(|t| !ephemeral.contains(&t.id.0.as_str()))
+                .filter(|t| !ephemeral.contains(t.id.0.as_str()))
                 .cloned()
                 .collect(),
         )
+    }
+
+    fn ephemeral_ids(&self) -> std::collections::HashSet<&str> {
+        self.messages
+            .iter()
+            .filter(|m| m.is_ephemeral_display())
+            .map(|m| m.id.as_str())
+            .collect()
+    }
+
+    /// The durable turns as borrowed references: no copy on read-only paths.
+    pub fn durable_turn_refs(&self) -> Vec<&Turn> {
+        let ephemeral = self.ephemeral_ids();
+        self.turns
+            .iter()
+            .filter(|t| !ephemeral.contains(t.id.0.as_str()))
+            .collect()
+    }
+
+    /// Truncate the message rows to `len` together with the typed turns of the
+    /// rows removed: a removed display row must never leave its turn behind to
+    /// be mistaken for durable history.
+    pub fn truncate_messages(&mut self, len: usize) {
+        if len >= self.messages.len() {
+            return;
+        }
+        let removed: std::collections::HashSet<String> =
+            self.messages.drain(len..).map(|m| m.id).collect();
+        self.turns.retain(|t| !removed.contains(&t.id.0));
     }
 
     /// Number of durable turns (see [`Self::durable_turns`]), without copying.
