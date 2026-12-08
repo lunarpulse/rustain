@@ -188,7 +188,9 @@ pub(super) async fn run_check(
             (registration.clone(), extension.to_owned(), text.to_owned());
         tokio::time::timeout_at(
             deadline,
-            tokio::task::spawn_blocking(move || prepare(&registration, &extension, &text, deadline)),
+            tokio::task::spawn_blocking(move || {
+                prepare(&registration, &extension, &text, deadline)
+            }),
         )
         .await
         .map_err(|_| DiagnosticsError::Timeout)?

@@ -433,20 +433,33 @@ mod tests {
         config
             .roles
             .insert("search".into(), ModelTarget::new("cheap", "small"));
-        let select = |definition, explicit| config.select_target(definition, explicit, "main", "tier-model");
+        let select =
+            |definition, explicit| config.select_target(definition, explicit, "main", "tier-model");
         // tier/default only
-        assert_eq!(select("worker", None), (ModelTarget::new("main", "tier-model"), false));
+        assert_eq!(
+            select("worker", None),
+            (ModelTarget::new("main", "tier-model"), false)
+        );
         // an unmapped definition ignores the other role's mapping
-        assert_eq!(select("other", None).0, ModelTarget::new("main", "tier-model"));
+        assert_eq!(
+            select("other", None).0,
+            ModelTarget::new("main", "tier-model")
+        );
         // role beats tier
-        assert_eq!(select("search", None), (ModelTarget::new("cheap", "small"), true));
+        assert_eq!(
+            select("search", None),
+            (ModelTarget::new("cheap", "small"), true)
+        );
         // explicit beats role (and stays on the active provider)
         assert_eq!(
             select("search", Some("pinned")),
             (ModelTarget::new("main", "pinned"), false)
         );
         // explicit beats tier
-        assert_eq!(select("worker", Some("pinned")).0, ModelTarget::new("main", "pinned"));
+        assert_eq!(
+            select("worker", Some("pinned")).0,
+            ModelTarget::new("main", "pinned")
+        );
     }
 
     #[test]

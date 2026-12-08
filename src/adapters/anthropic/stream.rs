@@ -188,8 +188,9 @@ impl StreamTransformer {
                 if self.refused {
                     return vec![
                         StreamChunk::Error {
-                            content: "The provider declined this request (refusal); it is not an answer."
-                                .to_owned(),
+                            content:
+                                "The provider declined this request (refusal); it is not an answer."
+                                    .to_owned(),
                         },
                         StreamChunk::TurnComplete { stop_reason },
                     ];

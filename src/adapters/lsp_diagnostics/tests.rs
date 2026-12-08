@@ -585,11 +585,19 @@ async fn an_unconfigured_rust_analyzer_is_refused_not_reported_clean() {
     );
     let outcome = host.check(&service, &Unconfined, "conv", "a.rs").await;
     let error = outcome.expect_err("never a clean result for an unconfigured rust-analyzer");
-    assert!(error.message().contains("no project setup"), "{}", error.message());
+    assert!(
+        error.message().contains("no project setup"),
+        "{}",
+        error.message()
+    );
     assert!(!marker.exists(), "refused before any launch");
     // A differently named server with the same behaviour is not affected.
     let other = host.mode_named("other-server", &[]);
-    assert!(host.check(&other, &Unconfined, "conv", "a.rs").await.is_ok());
+    assert!(
+        host.check(&other, &Unconfined, "conv", "a.rs")
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -667,7 +675,11 @@ async fn a_later_pending_or_noop_mutation_refuses_instead_of_reusing_an_earlier_
     let service = host.mode("normal", &[("LAUNCH_MARKER", marker.display().to_string())]);
     let cp = host.open("conv").await;
     host.edit("conv", cp, "a.rs", b"let x = 1;").await;
-    assert!(host.check(&service, &Unconfined, "conv", "a.rs").await.is_ok());
+    assert!(
+        host.check(&service, &Unconfined, "conv", "a.rs")
+            .await
+            .is_ok()
+    );
     std::fs::remove_file(&marker).unwrap();
     // A later mutation is staged but never acknowledged (a write whose outcome is unknown):
     // the earlier proof no longer authorizes anything, even though the bytes still match it.
@@ -681,7 +693,12 @@ async fn a_later_pending_or_noop_mutation_refuses_instead_of_reusing_an_earlier_
     assert!(!marker.exists());
     // A failed (never-applied) mutation in a later checkpoint shadows it the same way.
     let later = {
-        let conversation = host.storage.load_conversation("conv").await.unwrap().unwrap();
+        let conversation = host
+            .storage
+            .load_conversation("conv")
+            .await
+            .unwrap()
+            .unwrap();
         let mut grown = conversation;
         grown.messages.push(ChatMessage {
             id: "u9".into(),

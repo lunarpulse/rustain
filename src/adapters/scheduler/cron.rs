@@ -635,7 +635,9 @@ async fn run_job(task: CronJobTask) {
                 crate::infrastructure::clock_util::today_start_unix_ms(),
                 // A corrupt row must not disappear under a money cap (Story 23.6 AC7):
                 // a strict read fails, and the existing unreadable-ledger refusal applies.
-                crate::domain::ports::LedgerReadMode::Strict { end_unix_ms: i64::MAX },
+                crate::domain::ports::LedgerReadMode::Strict {
+                    end_unix_ms: i64::MAX,
+                },
             )
             .await
         {

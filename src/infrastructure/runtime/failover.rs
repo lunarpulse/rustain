@@ -1013,7 +1013,11 @@ mod tests {
             _ => panic!("route applies"),
         };
         assert_eq!(window(false), Some(8_000), "accepted without a cap");
-        assert_eq!(window(true), None, "unproven under a cap: the switch is refused");
+        assert_eq!(
+            window(true),
+            None,
+            "unproven under a cap: the switch is refused"
+        );
     }
 
     #[test]
@@ -1333,7 +1337,14 @@ mod turn_tests {
         tool_set: Arc<dyn crate::domain::ports::ToolSetPort>,
         failing_ledger: bool,
     ) -> (Vec<String>, Vec<(String, String, Option<UsageProvenance>)>) {
-        run_full(route, tools, tool_set, failing_ledger, CancellationToken::new()).await
+        run_full(
+            route,
+            tools,
+            tool_set,
+            failing_ledger,
+            CancellationToken::new(),
+        )
+        .await
     }
 
     async fn run_full(
@@ -1691,8 +1702,14 @@ mod turn_tests {
             ])],
         );
         let (events, rows) = simple(plan(&[("a", "big", a.clone())])).await;
-        assert!(events.iter().all(|e| !e.contains("SECRET-REPLAY")), "{events:?}");
-        assert!(rows.iter().all(|r| !format!("{r:?}").contains("SECRET-REPLAY")));
+        assert!(
+            events.iter().all(|e| !e.contains("SECRET-REPLAY")),
+            "{events:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|r| !format!("{r:?}").contains("SECRET-REPLAY"))
+        );
     }
 
     #[tokio::test]
