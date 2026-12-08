@@ -1002,7 +1002,7 @@ fn fold_thinking(run: &[ReplayPart<'_>], folded: &mut String) {
 enum Replay<'a> {
     /// Same provider, model and account: native parts with valid signatures.
     Same(Vec<ReplayPart<'a>>),
-    /// Another Gemini model of the same account: unsigned, thinking demoted.
+    /// Another Gemini model of the same account: unsigned, thinking dropped.
     OtherModel(Vec<ReplayPart<'a>>),
 }
 
@@ -1029,19 +1029,6 @@ fn select_replay<'a>(message: &'a Message, model: &str, scope: &str) -> Option<R
         }
     }
     other
-}
-
-/// omp `renderDemotedThinking` for a Gemini target (`gemini.ts:533-536`).
-///
-/// Pinned policy (Story 22.0b AC4): thinking that no signed replay item of this
-/// model and account can carry (another model, a foreign or unscoped item, an
-/// edited message) is demoted to this fenced text, never dropped and never sent
-/// bare. It is the only adapter that does so; Chat echoes it only for the
-/// DeepSeek family, and Anthropic, Responses and Ollama never send plain
-/// thinking. Pins: `reasoning_content_is_demoted_to_a_thinking_fence` and
-/// `story22_0b_foreign_thinking_stays_a_fenced_block_on_both_history_paths`.
-fn demoted_thinking(text: &str) -> Cow<'static, str> {
-    Cow::Owned(format!("```thinking\n{text}\n```"))
 }
 
 /// Assistant parts in block order (G:261-329).
@@ -1094,11 +1081,10 @@ fn model_parts<'a>(
         order,
     };
     let Some(replay) = select_replay(message, &options.model, scope) else {
-        if let Some(reasoning) = message.reasoning_content.as_deref()
-            && !reasoning.trim().is_empty()
-        {
-            turn.text(demoted_thinking(reasoning), None);
-        }
+        // Story 22.0b: with no replay item of this model and account, plain
+        // thinking (`reasoning_content`) has no provenance and is dropped, never
+        // sent as text. Native replay of matching provenance is the only way
+        // thinking reaches Gemini.
         turn.text(Cow::Borrowed(message.content.as_str()), None);
         for call in calls {
             let args = &message.tool_uses[call.slot].input;
@@ -1117,10 +1103,8 @@ fn model_parts<'a>(
     for part in parts {
         match part {
             ReplayPart::Thinking { text, signature } => {
+                // Another model's thinking is dropped, not demoted to text.
                 if !same {
-                    if !text.trim().is_empty() {
-                        turn.text(demoted_thinking(text), None);
-                    }
                     continue;
                 }
                 let signature = signed(signature);
@@ -1694,7 +1678,7 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_content_is_demoted_to_a_thinking_fence() {
+    fn reasoning_content_without_replay_is_dropped_not_sent_as_text() {
         let mut turn = assistant("ok", &[]);
         turn.reasoning_content = Some("plan".into());
         let mut blank = assistant("done", &[]);
@@ -1702,41 +1686,34 @@ mod tests {
         assert_eq!(
             wire(&[turn, blank], PRO31),
             concat!(
-                r#"[{"role":"model","parts":[{"text":"```thinking\nplan\n```"},{"text":"ok"}]},"#,
+                r#"[{"role":"model","parts":[{"text":"ok"}]},"#,
                 r#"{"role":"model","parts":[{"text":"done"}]}]"#
             )
         );
     }
 
-    /// Story 22.0b AC4 and AC5: with no signed replay for this model and
-    /// account, Gemini keeps demoting each response's thinking to a fenced text
-    /// block ahead of its answer, on the marked-span path and the fallback path
-    /// alike. The fence is the policy; plain thinking is never bare text.
+    /// Story 22.0b AC4/AC5 (reversed by the security pass): with no signed
+    /// replay for this model and account, foreign or unscoped thinking is
+    /// dropped on the marked-span and fallback paths alike, never sent as text.
     #[test]
-    fn story22_0b_foreign_thinking_stays_a_fenced_block_on_both_history_paths() {
+    fn story22_0b_foreign_thinking_is_dropped_on_both_history_paths() {
         use crate::domain::services::thinking_fixture::{
             self, ANSWER_1, ANSWER_2, THINK_1, THINK_2,
         };
-        let fence = |text: &str| format!(r#"{{"text":"```thinking\n{text}\n```"}}"#);
         let marked = wire(&thinking_fixture::marked(), PRO31);
-        let first = format!(r#"{},{{"text":"{ANSWER_1}"}}"#, fence(THINK_1));
-        let second = format!(r#"{},{{"text":"{ANSWER_2}"}}"#, fence(THINK_2));
-        assert!(marked.contains(&first), "{marked}");
-        assert!(marked.contains(&second), "{marked}");
         let fallback = wire(&thinking_fixture::fallback(), PRO31);
-        let joined = format!(
-            r#"{},{{"text":"{ANSWER_1}{ANSWER_2}"}}"#,
-            fence(&format!("{THINK_1}{THINK_2}"))
-        );
-        assert!(fallback.contains(&joined), "{fallback}");
-        // Never as bare text: every occurrence sits inside a fence.
         for body in [&marked, &fallback] {
-            assert_eq!(
-                body.matches(THINK_1).count(),
-                body.matches(&format!("thinking\\n{THINK_1}")).count(),
-                "{body}"
-            );
+            assert!(!body.contains(THINK_1) && !body.contains(THINK_2), "{body}");
+            assert!(!body.contains("thinking"), "{body}");
         }
+        assert!(
+            marked.contains(ANSWER_1) && marked.contains(ANSWER_2),
+            "{marked}"
+        );
+        assert!(
+            fallback.contains(&format!("{ANSWER_1}{ANSWER_2}")),
+            "{fallback}"
+        );
     }
 
     fn replay_item(provider: &str, model: &str, call_a_signature: &str) -> ProviderReplayItem {
@@ -1774,9 +1751,7 @@ mod tests {
         assert!(wire(&unreasoned_turn(PRO31, Some(SCOPE)), PRO31).contains("U0lH"));
         assert_eq!(
             wire(&unreasoned_turn(OTHER, Some(SCOPE)), PRO31),
-            format!(
-                r#"[{{"role":"model","parts":[{{"text":"```thinking\nT\n```"}},{{"text":"V"}},{UNSIGNED}{RESULTS}"#
-            )
+            format!(r#"[{{"role":"model","parts":[{{"text":"V"}},{UNSIGNED}{RESULTS}"#)
         );
         for scope in [Some("fedcba9876543210"), None] {
             assert_eq!(
@@ -1859,9 +1834,7 @@ mod tests {
         let body = wire(&messages, PRO31);
         assert_eq!(
             body,
-            format!(
-                r#"[{{"role":"model","parts":[{{"text":"```thinking\nT\n```"}},{{"text":"V edited"}},{UNSIGNED}{RESULTS}"#
-            )
+            format!(r#"[{{"role":"model","parts":[{{"text":"V edited"}},{UNSIGNED}{RESULTS}"#)
         );
         assert!(!body.contains("U0lH"));
 
@@ -1934,7 +1907,7 @@ mod tests {
     }
 
     #[test]
-    fn other_model_item_is_rebuilt_unsigned_with_demoted_thinking() {
+    fn other_model_item_is_rebuilt_unsigned_without_thinking() {
         let messages = replayed_turn(
             replay_item(
                 super::super::PROVIDER_KIND,
@@ -1946,9 +1919,7 @@ mod tests {
         let body = wire(&messages, PRO31);
         assert_eq!(
             body,
-            format!(
-                r#"[{{"role":"model","parts":[{{"text":"```thinking\nT\n```"}},{{"text":"V"}},{UNSIGNED}{RESULTS}"#
-            )
+            format!(r#"[{{"role":"model","parts":[{{"text":"V"}},{UNSIGNED}{RESULTS}"#)
         );
         assert!(!body.contains("U0lH"));
     }
@@ -1959,9 +1930,7 @@ mod tests {
         let body = wire(&messages, PRO31);
         assert_eq!(
             body,
-            format!(
-                r#"[{{"role":"model","parts":[{{"text":"```thinking\nT\n```"}},{{"text":"V"}},{UNSIGNED}{RESULTS}"#
-            )
+            format!(r#"[{{"role":"model","parts":[{{"text":"V"}},{UNSIGNED}{RESULTS}"#)
         );
         assert!(!body.contains("U0lH") && !body.contains("gemini_parts"));
     }

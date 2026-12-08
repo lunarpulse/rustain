@@ -498,6 +498,39 @@ impl Turn {
         text
     }
 
+    /// The answer-only reading of a stored row text `content` of this turn
+    /// (Story 22.0b): the text itself when it already is the answer, the
+    /// prose when it is the pre-22.0b reasoning-then-prose fold, and otherwise
+    /// (a hand-edited legacy row) the text with each thinking run removed once.
+    /// One projection for every consumer of a row's `content` (prompt,
+    /// compaction, export, estimates), so a legacy file read before any
+    /// mirror rebuild never leaks its thinking.
+    pub fn answer_of<'a>(&self, content: &'a str) -> std::borrow::Cow<'a, str> {
+        let runs = || {
+            self.parts.iter().filter_map(|part| match part {
+                TurnPart::Reasoning { text, .. } if !text.is_empty() => Some(text.as_str()),
+                _ => None,
+            })
+        };
+        if runs().next().is_none() {
+            return std::borrow::Cow::Borrowed(content);
+        }
+        let prose = self.prose_text();
+        if content == prose {
+            return std::borrow::Cow::Borrowed(content);
+        }
+        if content == self.legacy_display_text() {
+            return std::borrow::Cow::Owned(prose);
+        }
+        let mut out = content.to_owned();
+        for run in runs() {
+            if let Some(at) = out.find(run) {
+                out.replace_range(at..at + run.len(), "");
+            }
+        }
+        std::borrow::Cow::Owned(out)
+    }
+
     /// The mirror's pre-22.0b fold: prose and reasoning in part order. Only
     /// legacy session files carry it as `content`; it is recognised, never
     /// written.

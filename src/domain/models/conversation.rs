@@ -411,6 +411,21 @@ impl Conversation {
         }
     }
 
+    /// The answer-only reading of an assistant message's stored `content`
+    /// (see [`Turn::answer_of`]); other rows, and rows without a turn, read as
+    /// they are. Use it wherever stored `content` becomes prompt, summary,
+    /// export or estimate text, since a legacy file loaded before any mirror
+    /// rebuild still stores the old thinking fold.
+    pub fn answer_content<'a>(&self, message: &'a ChatMessage) -> std::borrow::Cow<'a, str> {
+        if message.role != MessageRole::Assistant {
+            return std::borrow::Cow::Borrowed(&message.content);
+        }
+        match self.turns.iter().find(|turn| turn.id.0 == message.id) {
+            Some(turn) => turn.answer_of(&message.content),
+            None => std::borrow::Cow::Borrowed(&message.content),
+        }
+    }
+
     /// The first 500 characters of [`Self::answer_text`] (`…` appended when cut):
     /// what the title prompt shows the model as the assistant's reply.
     pub fn excerpt(&self, message: &ChatMessage) -> String {

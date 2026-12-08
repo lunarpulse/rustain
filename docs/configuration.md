@@ -472,9 +472,13 @@ deliberate:
   Their requests send the answer only, and the first time the session is
   rebuilt the stored text becomes the answer alone (the thinking stays in its
   turn). Plain thinking is echoed back to a model only where its Chat dialect
-  requires it: DeepSeek models, with tools, on every earlier assistant turn.
-  Gemini sends thinking it cannot replay as a fenced `thinking` text block
-  (unchanged); Anthropic, Responses and Ollama never send plain thinking.
+  requires it: DeepSeek models, with tools, on every earlier assistant turn
+  that a DeepSeek-family model produced (a turn with no recorded producer, or
+  another model's turn, is never echoed). Gemini receives thinking only as its
+  own signed replay for the same model and account; any other thinking is
+  dropped, not sent as text. Anthropic, Responses and Ollama never send plain
+  thinking. Compaction and `/export` read the answer only, including for
+  sessions saved before this change.
 
 This describes local sessions only; it does not describe attached sessions.
 

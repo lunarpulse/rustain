@@ -767,6 +767,24 @@ mod thinking_goldens {
     }
 
     #[test]
+    fn a_foreign_or_unrecorded_producer_is_never_echoed() {
+        for model in ["claude-sonnet-4.6", "gpt-6.1-sol", ""] {
+            for messages in [
+                thinking_fixture::marked_by(model),
+                thinking_fixture::fallback_by(model),
+            ] {
+                let text = body(&messages, true).to_string();
+                assert!(
+                    !text.contains("reasoning_content")
+                        && !text.contains(THINK_1)
+                        && !text.contains(THINK_2),
+                    "{model:?}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_echo_needs_tools_in_play() {
         // A plain exchange (no tools offered, none in history): nothing to echo.
         let mut answer = message(MessageRole::Assistant, "hi");
