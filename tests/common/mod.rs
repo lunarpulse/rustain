@@ -13,6 +13,8 @@ pub mod eval_report_writer;
 pub mod eval_types;
 #[cfg(feature = "test-fake-mcp")]
 pub mod fake_mcp_http_server;
+#[cfg(feature = "test-mcp-oauth")]
+pub mod oauth_pair;
 pub mod process;
 #[cfg(unix)]
 #[allow(dead_code)]

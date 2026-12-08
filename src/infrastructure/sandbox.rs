@@ -68,9 +68,16 @@ impl HostPaths {
         }
         // The store and the temporary file it is written through before the
         // rename (review L2).
-        let credential_files = crate::infrastructure::paths::data_dir_path()
+        #[allow(unused_mut)]
+        let mut credential_files = crate::infrastructure::paths::data_dir_path()
             .map(|dir| vec![dir.join("auth.json"), dir.join("auth.json.tmp")])
             .unwrap_or_default();
+        // Story 23.11: the MCP OAuth subtree (grants, staging, leases) is denied
+        // to tool and stdio children as a whole, including files created later.
+        #[cfg(feature = "mcp-oauth")]
+        if let Ok(root) = crate::infrastructure::mcp_oauth::oauth_root() {
+            credential_files.push(root);
+        }
         Self {
             home,
             temp_dirs,

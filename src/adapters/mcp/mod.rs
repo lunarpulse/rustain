@@ -8,6 +8,8 @@ pub mod http;
 pub mod lazy_connect;
 pub mod lifecycle;
 pub mod mcp_provider;
+#[cfg(feature = "mcp-oauth")]
+pub mod oauth;
 pub mod profile_config;
 pub mod reconnect;
 pub mod task_driver;
@@ -26,15 +28,23 @@ mod arch_guards {
     use std::path::PathBuf;
 
     fn mcp_adapter_sources() -> Vec<(PathBuf, String)> {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/adapters/mcp");
-        std::fs::read_dir(&dir)
-            .expect("mcp adapter dir")
-            .map(|entry| {
+        fn walk(dir: &std::path::Path, out: &mut Vec<(PathBuf, String)>) {
+            for entry in std::fs::read_dir(dir).expect("mcp adapter dir") {
                 let path = entry.expect("dir entry").path();
-                let source = std::fs::read_to_string(&path).expect("readable source");
-                (path, source)
-            })
-            .collect()
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    let source = std::fs::read_to_string(&path).expect("readable source");
+                    out.push((path, source));
+                }
+            }
+        }
+        let mut sources = Vec::new();
+        walk(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/adapters/mcp"),
+            &mut sources,
+        );
+        sources
     }
 
     /// Production code only: everything before the `#[cfg(test)]` module,

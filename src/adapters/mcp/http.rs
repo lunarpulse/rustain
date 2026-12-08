@@ -138,15 +138,24 @@ pub fn transport_config(spec: &McpServerSpec, url: &str) -> StreamableHttpClient
 
 /// Construct the transport. Requires a live Tokio runtime: `WorkerTransport::spawn`
 /// calls `tokio::spawn` immediately.
+///
+/// `client` is the anchored OAuth client (23.11, `mcp-oauth`) for an approved
+/// numeric-loopback destination; `None` builds the ordinary client.
 pub(crate) fn build_transport(
     config: StreamableHttpClientTransportConfig,
+    client: Option<reqwest13::Client>,
 ) -> Result<HttpTransport, McpError> {
-    crate::adapters::tls_provider::install_ring_crypto_provider();
-    let client = reqwest13::Client::builder()
-        .pool_max_idle_per_host(0)
-        .redirect(reqwest13::redirect::Policy::none())
-        .build()
-        .map_err(|_| McpError::Internal("failed to construct MCP HTTP client".into()))?;
+    let client = match client {
+        Some(client) => client,
+        None => {
+            crate::adapters::tls_provider::install_ring_crypto_provider();
+            reqwest13::Client::builder()
+                .pool_max_idle_per_host(0)
+                .redirect(reqwest13::redirect::Policy::none())
+                .build()
+                .map_err(|_| McpError::Internal("failed to construct MCP HTTP client".into()))?
+        }
+    };
     Ok(StreamableHttpClientTransport::with_client(client, config))
 }
 
@@ -313,7 +322,7 @@ mod tests {
     #[tokio::test]
     async fn sdk_http_transport_builds_after_installing_tls_provider() {
         let config = StreamableHttpClientTransportConfig::with_uri("https://example.com/mcp");
-        let _transport = build_transport(config).expect("HTTP client should build");
+        let _transport = build_transport(config, None).expect("HTTP client should build");
     }
 
     #[test]

@@ -312,6 +312,12 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Authorize and use an approved loopback MCP server (OAuth; loopback-only)
+    #[cfg(feature = "mcp-oauth")]
+    McpOauth {
+        #[command(subcommand)]
+        action: McpOauthAction,
+    },
     /// Import conversation history from another tool
     Migrate {
         /// Source tool identifier (only "claude-code" supported in v1)
@@ -500,6 +506,38 @@ pub enum AuthLoginMethod {
     Oauth,
     ApiKey,
     Device,
+}
+
+/// `rustain mcp-oauth` actions (Story 23.11; explicit foreground actions only).
+#[cfg(feature = "mcp-oauth")]
+#[derive(Subcommand, Debug, Clone)]
+pub enum McpOauthAction {
+    /// Authorize an operator-approved server (interactive terminal only)
+    Login {
+        /// Server id from the active profile
+        server: String,
+    },
+    /// Show per-server authorization status (no network request)
+    Status {
+        /// Limit to one server id
+        server: Option<String>,
+    },
+    /// Print the digest of a server's profile entry for the operator's approval
+    Digest {
+        /// Server id from the active profile
+        server: String,
+    },
+    /// Connect with the selected credential and optionally call one tool
+    Probe {
+        /// Server id from the active profile
+        server: String,
+        /// A tool to call after connecting
+        #[arg(long)]
+        call: Option<String>,
+        /// JSON object of tool arguments
+        #[arg(long)]
+        arguments: Option<String>,
+    },
 }
 
 /// Auth subcommand actions: login, status, list, logout, accounts, use.

@@ -337,6 +337,21 @@ pub struct McpClientAdapter {
         Arc<dyn crate::domain::ports::SandboxManager>,
         crate::domain::models::SandboxPolicy,
     )>,
+    /// Story 23.11 (`mcp-oauth`): credential selection and sign-in authority for
+    /// an approved numeric-loopback HTTP destination. `None`: legacy behaviour.
+    #[cfg(feature = "mcp-oauth")]
+    oauth: Option<Arc<super::oauth::OauthHost>>,
+    /// The exact bearer each connection generation sent (static or OAuth), so a
+    /// response is checked against the credential of *that* request.
+    #[cfg(feature = "mcp-oauth")]
+    request_bearers: std::sync::Mutex<Vec<(u64, Arc<super::oauth::Secret>)>>, // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: 23.11, synchronous lookup, never held across an await
+    /// The last connection attempt carried an approved (managed) credential.
+    #[cfg(feature = "mcp-oauth")]
+    oauth_managed: AtomicBool,
+    /// A refusal or an auth failure of a managed credential ended the attempt:
+    /// the automatic reconnect loop must not select a credential again.
+    #[cfg(feature = "mcp-oauth")]
+    oauth_terminal: AtomicBool,
 }
 
 impl McpClientAdapter {
@@ -375,6 +390,14 @@ impl McpClientAdapter {
             running_generation: AtomicU64::new(0),
             http_local,
             sandbox: None,
+            #[cfg(feature = "mcp-oauth")]
+            oauth: super::oauth::installed_host(),
+            #[cfg(feature = "mcp-oauth")]
+            request_bearers: std::sync::Mutex::new(Vec::new()), // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: 23.11
+            #[cfg(feature = "mcp-oauth")]
+            oauth_managed: AtomicBool::new(false),
+            #[cfg(feature = "mcp-oauth")]
+            oauth_terminal: AtomicBool::new(false),
         }
     }
 
@@ -389,6 +412,104 @@ impl McpClientAdapter {
     ) -> Self {
         self.sandbox = Some((manager, policy));
         self
+    }
+
+    /// Story 23.11 — bind the OAuth host (`mcp-oauth`).
+    #[cfg(feature = "mcp-oauth")]
+    pub fn with_oauth(mut self, host: Arc<super::oauth::OauthHost>) -> Self {
+        self.oauth = Some(host);
+        self
+    }
+
+    #[cfg(feature = "mcp-oauth")]
+    fn remember_bearer(&self, generation: u64, bearer: Option<super::oauth::Secret>) {
+        let mut bearers = self
+            .request_bearers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        bearers.retain(|(existing, _)| *existing != generation);
+        if let Some(bearer) = bearer {
+            bearers.push((generation, Arc::new(bearer)));
+        }
+        let excess = bearers.len().saturating_sub(4);
+        bearers.drain(..excess);
+    }
+
+    /// Reject the whole response when it echoes the bearer its request carried
+    /// (before any cache, projection, log, model dispatch or persistence).
+    #[cfg(feature = "mcp-oauth")]
+    fn reject_reflection<T: serde::Serialize>(
+        &self,
+        generation: u64,
+        response: &T,
+    ) -> Result<(), super::oauth::Refusal> {
+        let bearer = self
+            .request_bearers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(existing, _)| *existing == generation)
+            .map(|(_, bearer)| Arc::clone(bearer));
+        match bearer {
+            Some(bearer) => super::oauth::guard::require_clean_response(response, &bearer),
+            None => Ok(()),
+        }
+    }
+
+    /// Choose the credential of a new HTTP connection. Returns the anchored
+    /// client an approved destination must use.
+    #[cfg(feature = "mcp-oauth")]
+    async fn select_oauth_credential(
+        &self,
+        url: &str,
+        config: &mut rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig,
+        local: bool,
+        generation: u64,
+    ) -> Result<Option<reqwest13::Client>, McpError> {
+        use super::oauth::{Prepared, Refusal, Secret};
+        let legacy_static = config.auth_header.take();
+        let Some(host) = &self.oauth else {
+            self.remember_bearer(generation, legacy_static.clone().map(Secret::new));
+            config.auth_header = legacy_static;
+            return Ok(None);
+        };
+        let prepared = tokio::time::timeout(
+            Duration::from_secs(10),
+            host.prepare(&self.spec, url, legacy_static.clone()),
+        )
+        .await
+        .unwrap_or(Err(Refusal::Timeout));
+        match prepared {
+            Ok(Prepared::Unmanaged) => {
+                self.oauth_managed.store(false, Ordering::SeqCst);
+                self.remember_bearer(generation, legacy_static.clone().map(Secret::new));
+                config.auth_header = legacy_static;
+                Ok(None)
+            }
+            Ok(Prepared::Managed(credential)) => {
+                self.oauth_managed.store(true, Ordering::SeqCst);
+                config.auth_header = Some(credential.bearer.expose().to_owned());
+                self.remember_bearer(generation, Some(credential.bearer));
+                Ok(Some(credential.client))
+            }
+            Err(refusal) => {
+                let error = match refusal {
+                    Refusal::SignInRequired
+                    | Refusal::ReauthorizationRequired
+                    | Refusal::Busy
+                    | Refusal::Unavailable => McpError::Http {
+                        kind: HttpFailureKind::AuthRequired,
+                        local,
+                        detail: refusal.to_string(),
+                    },
+                    other => McpError::InvalidConfig(other.to_string()),
+                };
+                self.record_failure_class(FailureClass::from_error(&error));
+                self.oauth_terminal.store(true, Ordering::SeqCst);
+                self.handle_connection_failure(&error.to_string());
+                Err(error)
+            }
+        }
     }
 
     fn attempts(&self) -> MutexGuard<'_, Vec<(u64, Arc<ChildHandle>)>> {
@@ -562,6 +683,36 @@ impl McpClientAdapter {
 
     fn record_failure_class(&self, class: FailureClass) {
         self.last_failure_class.store(class as u8, Ordering::SeqCst);
+        #[cfg(feature = "mcp-oauth")]
+        if class == FailureClass::Auth && self.oauth_managed.load(Ordering::SeqCst) {
+            self.oauth_terminal.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Story 23.11: whether the last attempt carried an approved credential.
+    fn oauth_managed(&self) -> bool {
+        #[cfg(feature = "mcp-oauth")]
+        {
+            self.oauth_managed.load(Ordering::SeqCst)
+        }
+        #[cfg(not(feature = "mcp-oauth"))]
+        {
+            false
+        }
+    }
+
+    /// Story 23.11: whether the automatic reconnect loop must stop because the
+    /// last attempt was ended by an OAuth refusal or a managed-credential auth
+    /// failure (no silent re-selection; only a newly requested operation selects).
+    pub(crate) fn oauth_terminal(&self) -> bool {
+        #[cfg(feature = "mcp-oauth")]
+        {
+            self.oauth_terminal.load(Ordering::SeqCst)
+        }
+        #[cfg(not(feature = "mcp-oauth"))]
+        {
+            false
+        }
     }
 
     /// 9.9 AC9 (D2, warn-and-allow, ratified at SCP approval): a plaintext
@@ -746,6 +897,18 @@ impl McpClientAdapter {
         // Spawn once, before the handshake timeout; Auto uses the same transport
         // for discovery and any legacy fallback.
         // Each connection, including HTTP, has an independent generation.
+        // Story 23.11: a stdio child must not start while stored OAuth grants
+        // exist and children cannot be proved unable to read them.
+        #[cfg(feature = "mcp-oauth")]
+        if self.spec.transport == McpTransport::Stdio
+            && let Some(host) = &self.oauth
+            && let Err(refusal) = host.guard_child_spawn()
+        {
+            let reason = refusal.to_string();
+            self.record_failure_class(FailureClass::Config);
+            self.handle_connection_failure(&reason);
+            return Err(McpError::SpawnFailed(reason));
+        }
         let stdio_transport = match self.spec.transport {
             McpTransport::Stdio => {
                 // P-14, and 9.9 A2: command validation is STDIO-SPECIFIC. An
@@ -853,11 +1016,19 @@ impl McpClientAdapter {
                     self.emit_plaintext_notice_once(url).await;
                 }
                 let exposed = url.expose_url();
-                Some((local, http::transport_config(&self.spec, exposed)))
+                #[cfg_attr(not(feature = "mcp-oauth"), allow(unused_mut))]
+                let mut config = http::transport_config(&self.spec, exposed);
+                #[cfg(feature = "mcp-oauth")]
+                let oauth_client = self
+                    .select_oauth_credential(exposed, &mut config, local, attempt_generation)
+                    .await?;
+                #[cfg(not(feature = "mcp-oauth"))]
+                let oauth_client: Option<reqwest13::Client> = None;
+                Some((local, config, oauth_client))
             }
             _ => None,
         };
-        let http_local = http_prepared.as_ref().map(|(local, _)| *local);
+        let http_local = http_prepared.as_ref().map(|(local, _, _)| *local);
 
         if ct.is_cancelled() {
             return Err(McpError::Cancelled);
@@ -892,7 +1063,7 @@ impl McpClientAdapter {
                             // Guaranteed by `validate_transport_fields` above; answered
                             // rather than unwrapped so a future caller that skips the
                             // gate degrades instead of panicking.
-                            let Some((local, config)) = http_prepared else {
+                            let Some((local, config, oauth_client)) = http_prepared else {
                                 return Err(McpError::InvalidConfig(format!(
                                     "MCP server '{}': transport = \"http\" requires a `url`",
                                     self.spec.id
@@ -900,7 +1071,7 @@ impl McpClientAdapter {
                             };
                             serve_client_with_lifecycle_and_ct(
                                 service,
-                                http::build_transport(config)?,
+                                http::build_transport(config, oauth_client)?,
                                 lifecycle(),
                                 ct.clone(),
                             )
@@ -956,6 +1127,17 @@ impl McpClientAdapter {
                         }
                     };
 
+                    #[cfg(feature = "mcp-oauth")]
+                    if let Err(refusal) = self.reject_reflection(attempt_generation, &tools) {
+                        let error = McpError::Http {
+                            kind: HttpFailureKind::ServerError,
+                            local: http_local.unwrap_or(false),
+                            detail: refusal.to_string(),
+                        };
+                        self.record_failure_class(FailureClass::from_error(&error));
+                        return Err(error);
+                    }
+
                     let mut running_guard = self.running.lock().await;
                     if ct.is_cancelled() {
                         return Err(McpError::Cancelled);
@@ -981,6 +1163,8 @@ impl McpClientAdapter {
         match result {
             Ok(Ok(())) => {
                 self.reconnect_attempts.store(0, Ordering::SeqCst);
+                #[cfg(feature = "mcp-oauth")]
+                self.oauth_terminal.store(false, Ordering::SeqCst);
                 Ok(())
             }
             // P-7: Degraded is a partial success — don't overwrite with ConnectionFailed
@@ -1180,6 +1364,8 @@ impl McpClientAdapter {
         let peer = running.peer().clone();
         let tasks_advertised = running.service().tasks_capable;
         let owner_cancel = running.service().owner_cancel.clone();
+        #[cfg(feature = "mcp-oauth")]
+        let request_generation = self.running_generation.load(Ordering::SeqCst);
         if self.http_local.is_some()
             && !self
                 .cached_tools
@@ -1241,6 +1427,10 @@ impl McpClientAdapter {
             },
             _ = cancel.cancelled() => return Err(McpError::Cancelled),
         };
+        #[cfg(feature = "mcp-oauth")]
+        if let Err(refusal) = self.reject_reflection(request_generation, &result) {
+            return Err(McpError::CallToolFailed(refusal.to_string()));
+        }
 
         let seq = MCP_TOOL_ID_SEQ.fetch_add(1, Ordering::SeqCst);
         let tool_use_id = format!("mcp-{}-{}", chrono::Utc::now().timestamp_millis(), seq);
@@ -1337,6 +1527,9 @@ impl McpClientAdapter {
                             && adapter.expired_generation.load(Ordering::SeqCst)
                                 == expired_generation
                             && !adapter.is_stopping()
+                            // Story 23.11: no automatic re-selection of a managed
+                            // credential; the next requested call reconnects.
+                            && !adapter.oauth_managed()
                         {
                             if let Err(error) = adapter.connect_locked().await {
                                 tracing::warn!(server = %adapter.server_id(), %error, "MCP HTTP rediscovery failed");
@@ -1466,6 +1659,14 @@ impl McpClientAdapter {
             }
             Err(e) => return Err(safe_service_error(e, true)),
         };
+        #[cfg(feature = "mcp-oauth")]
+        if let Err(refusal) = self.reject_reflection(generation, &tools) {
+            return Err(McpError::Http {
+                kind: HttpFailureKind::ServerError,
+                local: self.http_local.unwrap_or(false),
+                detail: refusal.to_string(),
+            });
+        }
 
         let running_guard = self.running.lock().await;
         if self.running_generation.load(Ordering::SeqCst) != generation || running_guard.is_none() {
