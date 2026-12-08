@@ -2197,6 +2197,10 @@ impl WaveCtx {
                                 )
                             }
                             Err(error) => {
+                                // Content-free by construction (operation, cause
+                                // label, cap numbers): the operator's only trace of
+                                // why a spoke never started.
+                                tracing::warn!(%error, "spoke launch failed");
                                 admission
                                     .refund_failed_spawn(
                                         &admission_coordinator,

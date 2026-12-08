@@ -323,8 +323,10 @@ def _write_operator_config(config_dir: Path, listener: Scripted, worktree: bool)
         "discover_models = false\n"
         "enabled = true\n"
     )
+    # The scripted children's tool calls must not wait for operator approvals.
+    text += '\n[subagents]\nauto_approve = "allow"\n'
     if worktree:
-        text += '\n[subagents]\nisolation = "worktree"\n'
+        text += 'isolation = "worktree"\n'
     (config_dir / "config.toml").write_text(text)
 
 
@@ -342,6 +344,17 @@ def _env(listener: Scripted, config_dir: Path, home: Path) -> dict[str, str]:
         "NO_PROXY": "127.0.0.1,localhost",
         "no_proxy": "127.0.0.1,localhost",
     }
+
+
+def _app_log_tail(home: Path, lines: int = 60) -> str:
+    """The tail of the app's own log (diagnosis only; never asserted on)."""
+    out = []
+    for log in sorted(home.rglob("*.log*")):
+        try:
+            out.append(f"--- {log}\n" + "\n".join(log.read_text(errors="replace").splitlines()[-lines:]))
+        except OSError:
+            continue
+    return "\n".join(out)
 
 
 def _start_tui(workspace: Path, listener: Scripted, config_dir: Path, home: Path) -> RustainTUI:
@@ -407,7 +420,7 @@ def test_worktree_fanout_gives_each_child_its_own_checkout_and_leaves_the_parent
         repo = Path(root)
         _git(repo, "init", "-q", "-b", "main")
         (repo / "README.md").write_text("seed\n")
-        (repo / ".gitignore").write_text(".rustain/\n.claude/\n.env\nrustain.log\n")
+        (repo / ".gitignore").write_text(".rustain/\n.claude/\n.env\nrustain.log*\n")
         _git(repo, "add", "-A")
         _git(repo, "commit", "-q", "-m", "seed")
         baseline_head = _git(repo, "rev-parse", "HEAD").strip()
@@ -415,12 +428,19 @@ def test_worktree_fanout_gives_each_child_its_own_checkout_and_leaves_the_parent
 
         with _start_tui(repo, listener, operator_config_dir, scratch_home) as tui:
             (repo / ".env").unlink(missing_ok=True)
+            # Children's Write calls would otherwise wait for an operator approval.
+            tui.set_permission_mode("yolo")
             tui.send_message(f"/fanout nested 1 2 {CHILD_MARK}-WT write your own file")
 
             # Both children asked, wrote through the real Write tool, and finished.
             assert _wait_for(lambda: len(listener.of("child")) >= 4, timeout=90), (
                 "both children should make two requests each (write, then finish):\n"
                 + tui.get_screen_text()
+                + "\nCHILD REQUESTS:\n"
+                + repr(listener.of("child"))[:4000]
+                + "\nAPP LOG:\n"
+                + _app_log_tail(scratch_home)
+                + _app_log_tail(repo)
             )
             first = [r for r in listener.of("child") if not r["tool_results"]]
             second = [r for r in listener.of("child") if r["tool_results"]]
@@ -484,7 +504,10 @@ def test_worktree_fanout_gives_each_child_its_own_checkout_and_leaves_the_parent
                     lambda s, a=artifact_id: a[:8] in s or a in s,
                     f"the /artifact show frame for {artifact_id}", timeout=30,
                 )
-                assert "CHECKOUT-" not in screen, "the drill-down must not render the patch body"
+                # The drill-down IS the review surface (Story 18.3a): it shows the
+                # change itself so the operator can approve it, so the artifact's
+                # own content is expected on screen.
+                assert "CHECKOUT-" in screen, "the drill-down shows the reviewable change"
                 tui.send(ESC)
             assert not (repo / "WT-1.txt").exists() and not (repo / "WT-2.txt").exists()
             assert _git(repo, "status", "--porcelain") == ""
@@ -516,12 +539,31 @@ def test_fanout_fills_the_live_child_cap_and_a_model_task_one_over_is_refused(
 
         # The 9th attempt: a model-issued `task` while all 8 are live.
         tui.send_message(f"{NINTH_TRIGGER} please")
+        # The foreground's own `task` call is an ordinary approval: open the queue, allow.
+        tui.wait_until(lambda s: "Needs you (" in s, "the task approval chip", timeout=30)
+        time.sleep(1.0)
+        tui.send("\x18q")
+        time.sleep(1.0)
+        tui.send("\r")
+        time.sleep(1.0)
+        tui.approve_permission()
         assert _wait_for(
             lambda: any(
                 r["tool_results"] for r in listener.of("foreground")
             ),
             timeout=60,
-        ), "the foreground never saw its task result:\n" + tui.get_screen_text()
+        ), (
+            "the foreground never saw its task result:\n"
+            + tui.get_screen_text()
+            + "\nROWS: "
+            + repr([(r["kind"], bool(r["tool_results"])) for r in listener.rows])
+            + "\nAPP LOG:\n"
+            + "\n".join(
+                line[:300]
+                for line in _app_log_tail(workspace, 4000).splitlines()
+                if ("subagent" in line or "orchestrator" in line or "WARN" in line)
+            )
+        )
         result = next(
             r["tool_results"] for r in listener.of("foreground") if r["tool_results"]
         )
