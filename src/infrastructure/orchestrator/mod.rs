@@ -2402,12 +2402,6 @@ impl WaveCtx {
                         artifact_by_spoke.insert(spokes[idx].id.clone(), artifact);
                         ctx.supervisor.artifact_created(&spokes[idx].id).await;
                     }
-                    store.insert(NodeResult::ingest(
-                        agent_id.clone(),
-                        label.clone(),
-                        result.clone(),
-                        body,
-                    ));
                     outcomes[idx] = Some((agent_id.clone(), result.clone()));
                     spec_by_agent.insert(agent_id.clone(), spokes[idx].clone());
                     if let Some(diff) = isolation_diff {
@@ -2549,6 +2543,18 @@ impl WaveCtx {
                         }
                         delta_store.insert(agent_id.clone(), diff);
                     }
+                    // The result store is first-write-wins, so it is written once the
+                    // spoke's FINAL verdict is known: a change that could not be stored
+                    // or applied for review never reaches dependents as a success.
+                    let published = outcomes[idx]
+                        .as_ref()
+                        .map_or_else(|| result.clone(), |(_, settled)| settled.clone());
+                    store.insert(NodeResult::ingest(
+                        agent_id.clone(),
+                        label.clone(),
+                        published,
+                        body,
+                    ));
                     ctx.emit(AppEvent::SpokeCompleted { agent_id, label });
                 }
                 while join_set.join_next().await.is_some() {}
