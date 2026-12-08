@@ -501,7 +501,7 @@ def test_worktree_fanout_gives_each_child_its_own_checkout_and_leaves_the_parent
             for artifact_id in by_file.values():
                 tui.send_message(f"/artifact show {artifact_id}")
                 screen = tui.wait_until(
-                    lambda s, a=artifact_id: a[:8] in s or a in s,
+                    lambda s, a=artifact_id: "CHECKOUT-" in s and (a[:8] in s or a in s),
                     f"the /artifact show frame for {artifact_id}", timeout=30,
                 )
                 # The drill-down IS the review surface (Story 18.3a): it shows the
