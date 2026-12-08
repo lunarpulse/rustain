@@ -2277,6 +2277,12 @@ fn render_with_search_impl(
                         width,
                         theme,
                     });
+                    h += reasoning::historical_height(
+                        tab_render_state.reasoning,
+                        &reasoning::historical_bodies(msg),
+                        width,
+                        theme,
+                    );
                     for tc in &msg.tool_calls {
                         // A3: the block's START, before its height is added —
                         // `block_boundaries` keeps pushing the end (unchanged,
@@ -2677,7 +2683,33 @@ fn render_with_search_impl(
                                 lines.push(line);
                             }
                         }
-                        let mut tool_line_offset = line_offset + text_height;
+                        // A display-only row with no typed order shows its stored
+                        // thinking as its own labelled group, after the prose.
+                        let historical = reasoning::historical_bodies(msg);
+                        let mut group_sink = LinkSink::new(osc8);
+                        let group_lines = reasoning::historical_lines(
+                            tab_render_state.reasoning,
+                            &historical,
+                            width,
+                            theme,
+                            &mut group_sink,
+                            0,
+                        );
+                        place_runs(
+                            &mut placed_runs,
+                            group_sink.runs,
+                            line_offset + text_height,
+                            visible_start,
+                            visible_end,
+                        );
+                        let group_height = group_lines.len();
+                        for (j, line) in group_lines.into_iter().enumerate() {
+                            let abs_line = line_offset + text_height + j;
+                            if abs_line >= visible_start && abs_line < visible_end {
+                                lines.push(line);
+                            }
+                        }
+                        let mut tool_line_offset = line_offset + text_height + group_height;
                         for tc in &msg.tool_calls {
                             let tb_lines = tool_block::render_tool_block_lines_attached(
                                 tc,

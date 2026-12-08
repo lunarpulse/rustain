@@ -1745,4 +1745,142 @@ mod open_tests {
         assert!(logs_contain("Chat answer carried no stream event"));
         assert!(!logs_contain(TOKEN));
     }
+
+    /// 22-0a AC5: within one choice/delta Chat emits `Thinking` before `Text`,
+    /// whatever the JSON member order; across deltas arrival order holds.
+    /// Entered through `stream_completion` over a loopback SSE server.
+    mod ac5_sibling_order {
+        use super::*;
+        use futures::StreamExt as _;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        /// Serve `frames` as one SSE answer, stream it through the production
+        /// adapter, and return the public chunks plus the request the server saw.
+        async fn stream(frames: &[&str]) -> (Vec<StreamChunk>, serde_json::Value) {
+            let server = MockServer::start().await;
+            let body: String = frames
+                .iter()
+                .map(|f| format!("data: {f}\n\n"))
+                .chain(std::iter::once("data: [DONE]\n\n".to_string()))
+                .collect();
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(body),
+                )
+                .mount(&server)
+                .await;
+            let adapter = OpenAiAdapter::new(
+                OpenAiCompatibleVariant::OpenAI,
+                ChatCredential::Fixed(SecretString::new(TOKEN.into())),
+                "m".to_string(),
+                StaticChatProfile::new(&format!("{}/v1", server.uri())),
+            )
+            .unwrap();
+            let chunks = adapter
+                .stream_completion(
+                    vec![crate::adapters::responses::transport::test_support::user(
+                        "hi",
+                    )],
+                    crate::adapters::responses::transport::test_support::options("m"),
+                )
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await;
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1, "the production request was observed");
+            let request: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+            (chunks, request)
+        }
+
+        /// `T:body`, `X:body`, `U:name:input`, `END:stop` per public chunk.
+        fn shape(chunks: &[StreamChunk]) -> Vec<String> {
+            chunks
+                .iter()
+                .map(|c| match c {
+                    StreamChunk::Thinking { content, .. } => format!("T:{content}"),
+                    StreamChunk::Text { content, .. } => format!("X:{content}"),
+                    StreamChunk::ToolUse { id, name, input } => {
+                        format!("U:{id}:{name}:{input}")
+                    }
+                    StreamChunk::TurnComplete { stop_reason } => format!("END:{stop_reason:?}"),
+                    other => panic!("unexpected chunk {other:?}"),
+                })
+                .collect()
+        }
+
+        const STOP: &str = r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#;
+
+        #[tokio::test]
+        async fn simultaneous_siblings_emit_thinking_first_in_either_json_order() {
+            for delta in [
+                r#"{"content":"ANSWER","reasoning_content":"THOUGHT"}"#,
+                r#"{"reasoning_content":"THOUGHT","content":"ANSWER"}"#,
+            ] {
+                let frame = format!(r#"{{"choices":[{{"index":0,"delta":{delta}}}]}}"#);
+                let (chunks, _) = stream(&[&frame, STOP]).await;
+                assert_eq!(
+                    shape(&chunks),
+                    ["T:THOUGHT", "X:ANSWER", "END:EndTurn"],
+                    "{delta}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn empty_or_omitted_siblings_emit_nothing() {
+            let frames = [
+                r#"{"choices":[{"index":0,"delta":{"content":"","reasoning_content":"R"}}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"content":"X1","reasoning_content":""}}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"content":"X2"}}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"reasoning_content":"R2"}}]}"#,
+                STOP,
+            ];
+            let (chunks, _) = stream(&frames).await;
+            assert_eq!(
+                shape(&chunks),
+                ["T:R", "X:X1", "X:X2", "T:R2", "END:EndTurn"]
+            );
+        }
+
+        #[tokio::test]
+        async fn text_in_an_earlier_delta_precedes_thinking_in_a_later_one() {
+            let frames = [
+                r#"{"choices":[{"index":0,"delta":{"content":"EARLY"}}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"reasoning_content":"LATE"}}]}"#,
+                STOP,
+            ];
+            let (chunks, _) = stream(&frames).await;
+            assert_eq!(shape(&chunks), ["X:EARLY", "T:LATE", "END:EndTurn"]);
+        }
+
+        #[tokio::test]
+        async fn mixed_tool_fragments_keep_index_order_and_finish_semantics() {
+            let frames = [
+                r#"{"choices":[{"index":0,"delta":{"content":"ANSWER","reasoning_content":"THOUGHT","tool_calls":[{"index":1,"id":"c1","function":{"name":"second","arguments":"{\"b\":"}}]}}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"name":"first","arguments":"{\"a\":1}"}}]}}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"2}"}}]}}]}"#,
+                r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            ];
+            let (chunks, request) = stream(&frames).await;
+            assert_eq!(
+                shape(&chunks),
+                [
+                    "T:THOUGHT",
+                    "X:ANSWER",
+                    r#"U:c0:first:{"a":1}"#,
+                    r#"U:c1:second:{"b":2}"#,
+                    "END:ToolUse",
+                ]
+            );
+            // The loopback server saw the real production request, unchanged by
+            // the ordering rule: a streaming chat completion for the model.
+            assert_eq!(request["model"], "m");
+            assert_eq!(request["stream"], true);
+        }
+    }
 }

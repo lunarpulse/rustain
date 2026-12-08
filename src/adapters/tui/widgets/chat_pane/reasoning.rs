@@ -218,6 +218,97 @@ pub(super) fn lines(
     out
 }
 
+/// Label of the display-only group of a cancelled row that has no typed order
+/// (only the adapter's display buffers survived): its thinking is shown here,
+/// never appended to the prose and never recorded as a timeline.
+pub(super) const HISTORICAL_LABEL: &str = "Thinking · historical order unavailable";
+
+/// The non-empty stored `Thinking` blocks of a display-only row, in block
+/// order. A durable row never has a historical group.
+pub(super) fn historical_bodies(msg: &crate::domain::models::ChatMessage) -> Vec<&str> {
+    if !msg.is_ephemeral_display() {
+        return Vec::new();
+    }
+    msg.content_blocks
+        .iter()
+        .filter_map(|block| match block {
+            crate::domain::models::ContentBlockType::Thinking(text) if !text.is_empty() => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Rows of the display-only historical group: nothing without a body, one row
+/// folded, the label plus every body expanded.
+pub(super) fn historical_height(
+    display: ReasoningDisplay,
+    bodies: &[&str],
+    content_width: usize,
+    theme: &Theme,
+) -> usize {
+    if bodies.is_empty() {
+        return 0;
+    }
+    match display {
+        ReasoningDisplay::Folded => 1,
+        ReasoningDisplay::Expanded => {
+            1 + bodies
+                .iter()
+                .map(|body| {
+                    markdown::compute_height(
+                        body,
+                        content_width,
+                        theme,
+                        &stage_options(RenderOptions::completed(), false),
+                    )
+                })
+                .sum::<usize>()
+        }
+    }
+}
+
+/// The rows [`historical_height`] counts.
+pub(super) fn historical_lines(
+    display: ReasoningDisplay,
+    bodies: &[&str],
+    content_width: usize,
+    theme: &Theme,
+    sink: &mut LinkSink,
+    first_line: usize,
+) -> Vec<Line<'static>> {
+    if bodies.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![row(theme, content_width, HISTORICAL_LABEL, &[])];
+    if display == ReasoningDisplay::Expanded {
+        for body in bodies {
+            let rendered = markdown::render(
+                body,
+                content_width,
+                theme,
+                &sink.options(RenderOptions::completed()),
+            );
+            for line in sink.take(rendered, first_line + out.len()) {
+                let spans = line
+                    .spans
+                    .into_iter()
+                    .map(|span| {
+                        let style = span
+                            .style
+                            .fg(theme.colors.fg_secondary)
+                            .add_modifier(Modifier::ITALIC);
+                        Span::styled(span.content.to_string(), style)
+                    })
+                    .collect::<Vec<_>>();
+                out.push(Line::from(spans));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

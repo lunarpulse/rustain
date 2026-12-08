@@ -128,10 +128,15 @@ pub(crate) struct Mapper {
     saw_finish: bool,
     usage: Option<UsageInfo>,
     accounting_usage: Option<UsageInfo>,
-    /// Visible text stays held while it is whitespace-only and nothing meaningful arrived.
+    /// Leading whitespace-only text stays held while nothing meaningful arrived.
     holding_text: bool,
-    held_text: String,
-    /// Leading whitespace-only thinking is held likewise until non-blank thinking arrives.
+    /// The held prelude in source order: leading whitespace Text and the
+    /// thoughts that followed it. Thoughts before any held whitespace are
+    /// forwarded live and never enter it.
+    prelude: Vec<StreamChunk>,
+    /// Within the current thought run, leading whitespace-only thinking is held
+    /// until non-blank thinking arrives. A run ends at the next visible text or
+    /// call; a blank-only run contributes no public Thinking.
     thinking_started: bool,
     held_thinking: String,
 }
@@ -161,7 +166,7 @@ impl Mapper {
             usage: None,
             accounting_usage: None,
             holding_text: true,
-            held_text: String::new(),
+            prelude: Vec::new(),
             thinking_started: false,
             held_thinking: String::new(),
         }
@@ -235,16 +240,14 @@ impl Mapper {
     /// End of this attempt's body (EOF or `[DONE]`).
     pub(crate) fn finish(&mut self) -> Finish {
         let mut out = Vec::new();
-        if self.buffering && !self.text_buffer.is_empty() {
-            let buffered = consume_planning_buffer(&self.text_buffer, &self.tool_names, true);
-            let signature = self.buffered_signature.take();
-            if let Buffered::Plain(text) | Buffered::Leak(text) = buffered {
-                self.emit_text(&text, signature.as_deref(), &mut out);
-            }
-        }
-        self.buffering = false;
-        self.text_buffer.clear();
-        self.buffered_signature = None;
+        self.resolve_pending(&mut out);
+        // Nothing meaningful released the prelude: forward its thoughts (the
+        // whitespace Text stays unsent), in source order.
+        out.extend(
+            self.prelude
+                .drain(..)
+                .filter(|chunk| matches!(chunk, StreamChunk::Thinking { .. })),
+        );
         self.block_open = false;
 
         let has_calls = self.parts.iter().any(|p| matches!(p, Part::Call { .. }));
@@ -329,7 +332,11 @@ impl Mapper {
                 }
             }
             Some(_) if signature.is_some() && !truthy(call) => {
-                if let Some((_, slot)) = self.block_mut() {
+                // Pending Flash text owns a signature-only frame until it is
+                // classified; otherwise it belongs to the open block.
+                if self.buffering {
+                    retain_signature(&mut self.buffered_signature, signature);
+                } else if let Some((_, slot)) = self.block_mut() {
                     retain_signature(slot, signature);
                 }
             }
@@ -365,11 +372,35 @@ impl Mapper {
         }
     }
 
-    fn call(&mut self, call: &Value, signature: Option<&str>, out: &mut Vec<StreamChunk>) {
-        self.block_open = false;
+    /// Final-classifies the pending Flash text (the run a thought, call, EOF or
+    /// `[DONE]` closes) with the same Plain/Leak policy as the end of the stream
+    /// and emits what survives; fully filtered text drops its signature with it.
+    fn resolve_pending(&mut self, out: &mut Vec<StreamChunk>) {
+        if !self.buffering {
+            return;
+        }
+        let buffered = std::mem::take(&mut self.text_buffer);
+        let signature = self.buffered_signature.take();
         self.buffering = false;
-        self.text_buffer.clear();
-        self.buffered_signature = None;
+        if buffered.is_empty() {
+            return;
+        }
+        if let Buffered::Plain(text) | Buffered::Leak(text) =
+            consume_planning_buffer(&buffered, &self.tool_names, true)
+        {
+            self.emit_text(&text, signature.as_deref(), out);
+        }
+    }
+
+    fn end_thinking_run(&mut self) {
+        self.thinking_started = false;
+        self.held_thinking.clear();
+    }
+
+    fn call(&mut self, call: &Value, signature: Option<&str>, out: &mut Vec<StreamChunk>) {
+        self.resolve_pending(out);
+        self.end_thinking_run();
+        self.block_open = false;
 
         let name = call["name"].as_str().unwrap_or("");
         let provided = non_empty_str(&call["id"]).filter(|provided| {
@@ -393,7 +424,7 @@ impl Mapper {
             id: id.clone(),
         });
         if self.holding_text {
-            self.release_held_text(out);
+            self.release_prelude(out);
         }
         out.push(StreamChunk::ToolUse {
             id,
@@ -406,6 +437,7 @@ impl Mapper {
         if delta.is_empty() {
             return;
         }
+        self.end_thinking_run();
         self.open_block(false);
         if let Some((text, slot)) = self.block_mut() {
             text.push_str(delta);
@@ -413,10 +445,16 @@ impl Mapper {
         }
         if self.holding_text {
             if is_blank(delta) {
-                self.held_text.push_str(delta);
+                match self.prelude.last_mut() {
+                    Some(StreamChunk::Text { content, .. }) => content.push_str(delta),
+                    _ => self.prelude.push(StreamChunk::Text {
+                        content: delta.to_owned(),
+                        parent_tool_use_id: None,
+                    }),
+                }
                 return;
             }
-            self.release_held_text(out);
+            self.release_prelude(out);
         }
         out.push(StreamChunk::Text {
             content: delta.to_owned(),
@@ -425,37 +463,39 @@ impl Mapper {
     }
 
     fn emit_thinking(&mut self, delta: &str, signature: Option<&str>, out: &mut Vec<StreamChunk>) {
+        // A thought closes the visible run before it: surviving prose first.
+        self.resolve_pending(out);
         self.open_block(true);
         if let Some((text, slot)) = self.block_mut() {
             text.push_str(delta);
             retain_signature(slot, signature);
         }
-        if self.thinking_started {
-            out.push(StreamChunk::Thinking {
-                content: delta.to_owned(),
-                parent_tool_use_id: None,
-            });
+        let content = if self.thinking_started {
+            delta.to_owned()
         } else if is_blank(delta) {
             self.held_thinking.push_str(delta);
+            return;
         } else {
             self.thinking_started = true;
             let mut content = std::mem::take(&mut self.held_thinking);
             content.push_str(delta);
-            out.push(StreamChunk::Thinking {
-                content,
-                parent_tool_use_id: None,
-            });
+            content
+        };
+        // Behind held whitespace Text the thought waits in source order.
+        let chunk = StreamChunk::Thinking {
+            content,
+            parent_tool_use_id: None,
+        };
+        if self.holding_text && !self.prelude.is_empty() {
+            self.prelude.push(chunk);
+        } else {
+            out.push(chunk);
         }
     }
 
-    fn release_held_text(&mut self, out: &mut Vec<StreamChunk>) {
+    fn release_prelude(&mut self, out: &mut Vec<StreamChunk>) {
         self.holding_text = false;
-        if !self.held_text.is_empty() {
-            out.push(StreamChunk::Text {
-                content: std::mem::take(&mut self.held_text),
-                parent_tool_use_id: None,
-            });
-        }
+        out.append(&mut self.prelude);
     }
 
     /// Keeps the open block when its kind matches, else opens a new one.

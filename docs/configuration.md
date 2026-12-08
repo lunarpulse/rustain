@@ -446,6 +446,27 @@ config is kept; a value that is not a string at all (for example `reasoning =
 `/config reload` applies a change to every conversation without a restart. An
 attached session always shows its thinking expanded.
 
+Where the order was retained, a saved, reopened or forked local conversation
+shows the same thinking rows in the same places as it did live. A fork keeps
+the typed turns of the messages up to the fork point. Two limits are
+deliberate:
+
+- A session saved before the thinking rows existed shows only what it
+  stored. A turn stored as prose then thinking paints that way (the order it
+  was saved in), and a session with no stored turns (an older, messages-only
+  file) shows its answer and tool calls but no thinking rows: thinking that was
+  stored beside the answer stays beside it. Nothing is reordered or rewritten
+  on load.
+- A turn you cancel keeps what was visible (prose, thinking and tool calls in
+  order, with unfinished tools marked `[aborted]`) in the tab you cancelled it
+  in, and nowhere else: it is not saved, not sent to the model on the next
+  request, not counted for context windowing, compaction or the session title,
+  and not a fork or rewind target. If only the display buffers survived the
+  cancel, its thinking shows as a separate `◇ Thinking · historical order
+  unavailable` row (folded by default) and is never added to the answer text.
+
+This describes local sessions only; it does not describe attached sessions.
+
 ### Decisions that need an answer
 
 A few prompts are decisions, not notices, so they never expire: the startup

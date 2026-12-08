@@ -296,6 +296,85 @@ impl Conversation {
         migrate_unbacked_rows(self);
     }
 
+    /// Whether `turn` is the typed body of a current-tab display-only row: its
+    /// `EphemeralDisplay` row id is the turn id. The row is the lifetime
+    /// authority; such a turn is painted by the Stage and nothing else.
+    pub fn is_ephemeral_turn(&self, turn: &Turn) -> bool {
+        self.messages
+            .iter()
+            .any(|m| m.is_ephemeral_display() && m.id == turn.id.0)
+    }
+
+    /// The turns that exist beyond this tab's lifetime: every turn except the
+    /// typed bodies of display-only rows. Borrowed when there are none. Every
+    /// durable consumer of `turns` (save, provider history, windowing, counts,
+    /// title triggers) reads this view.
+    pub fn durable_turns(&self) -> std::borrow::Cow<'_, [Turn]> {
+        let ephemeral = self.ephemeral_ids();
+        if ephemeral.is_empty()
+            || !self
+                .turns
+                .iter()
+                .any(|t| ephemeral.contains(t.id.0.as_str()))
+        {
+            return std::borrow::Cow::Borrowed(&self.turns);
+        }
+        std::borrow::Cow::Owned(
+            self.turns
+                .iter()
+                .filter(|t| !ephemeral.contains(t.id.0.as_str()))
+                .cloned()
+                .collect(),
+        )
+    }
+
+    fn ephemeral_ids(&self) -> std::collections::HashSet<&str> {
+        self.messages
+            .iter()
+            .filter(|m| m.is_ephemeral_display())
+            .map(|m| m.id.as_str())
+            .collect()
+    }
+
+    /// The durable turns as borrowed references: no copy on read-only paths.
+    pub fn durable_turn_refs(&self) -> Vec<&Turn> {
+        let ephemeral = self.ephemeral_ids();
+        self.turns
+            .iter()
+            .filter(|t| !ephemeral.contains(t.id.0.as_str()))
+            .collect()
+    }
+
+    /// Truncate the message rows to `len` together with the typed turns of the
+    /// rows removed: a removed display row must never leave its turn behind to
+    /// be mistaken for durable history.
+    pub fn truncate_messages(&mut self, len: usize) {
+        if len >= self.messages.len() {
+            return;
+        }
+        let removed: std::collections::HashSet<String> =
+            self.messages.drain(len..).map(|m| m.id).collect();
+        self.turns.retain(|t| !removed.contains(&t.id.0));
+    }
+
+    /// Number of durable turns (see [`Self::durable_turns`]), without copying.
+    pub fn durable_turn_count(&self) -> usize {
+        let mut ephemeral = self
+            .messages
+            .iter()
+            .filter(|m| m.is_ephemeral_display())
+            .map(|m| m.id.as_str())
+            .peekable();
+        if ephemeral.peek().is_none() {
+            return self.turns.len();
+        }
+        let ephemeral: Vec<&str> = ephemeral.collect();
+        self.turns
+            .iter()
+            .filter(|turn| !ephemeral.contains(&turn.id.0.as_str()))
+            .count()
+    }
+
     /// Translate a live mirror index to its durable transcript index.
     pub fn durable_message_index(&self, live_index: usize) -> Option<usize> {
         let message = self.messages.get(live_index)?;
@@ -390,6 +469,14 @@ impl Conversation {
                 )
             })
             .collect();
+        // The typed body of a display-only row is never projected through the
+        // mirror: its row already exists and the mirror would add a durable one.
+        let ephemeral_ids: std::collections::HashSet<String> = self
+            .messages
+            .iter()
+            .filter(|m| m.is_ephemeral_display())
+            .map(|m| m.id.clone())
+            .collect();
         let old_sources: std::collections::HashSet<String> = self
             .messages
             .iter()
@@ -416,7 +503,7 @@ impl Conversation {
             if old_sources.contains(&turn.id.0) {
                 turn.history_source = HistorySource::PeerDisplay;
             }
-            if turn.role != MessageRole::Assistant {
+            if turn.role != MessageRole::Assistant || ephemeral_ids.contains(&turn.id.0) {
                 continue;
             }
 
@@ -735,7 +822,7 @@ impl PersistedConversation {
                 .filter(|m| !m.is_ephemeral_display())
                 .cloned()
                 .collect(),
-            turns: conv.turns.clone(),
+            turns: conv.durable_turns().into_owned(),
             created_at: conv.created_at,
             session_id: conv.session_id.clone(),
             fork_source: conv.fork_source.clone(),
@@ -770,11 +857,11 @@ impl PersistedConversation {
         };
         // Discard marked rows before either migration, including externally
         // supplied persisted data, and clear only hosts known to be temporary.
-        let ephemeral_ids: std::collections::HashSet<&str> = conv
+        let ephemeral_ids: std::collections::HashSet<String> = conv
             .messages
             .iter()
             .filter(|m| m.is_ephemeral_display())
-            .map(|m| m.id.as_str())
+            .map(|m| m.id.clone())
             .collect();
         for plan in conv.plans.values_mut() {
             if plan
@@ -786,6 +873,10 @@ impl PersistedConversation {
             }
         }
         conv.messages.retain(|m| !m.is_ephemeral_display());
+        // The typed body of a marked row goes with it, even in externally
+        // supplied data.
+        conv.turns
+            .retain(|turn| !ephemeral_ids.contains(&turn.id.0));
 
         // Story 20.1d4a T2: an assistant row appended by a messages-only
         // persister (`ask`, the daemon, ACP, a peer row) after a migrated load

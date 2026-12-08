@@ -1,0 +1,37 @@
+{
+  "scene": "story-22-0a-local-timeline",
+  "personas": {
+    "scene-timeline": {
+      "turns": [
+        {
+          "expect": "timeline please",
+          "content": [
+            {"type": "thinking", "thinking": "TL22-ALPHA-THOUGHT first plan"},
+            {"type": "tool_use", "name": "Bash", "input": {"command": "echo tl22-one"}}
+          ],
+          "stop_reason": "tool_use",
+          "usage": {"input_tokens": 11, "output_tokens": 9}
+        },
+        {
+          "expect": "tl22-one",
+          "content": [
+            {"type": "thinking", "thinking": "TL22-BRAVO-THOUGHT second plan"},
+            {"type": "text", "text": "TL22-X-PROSE"},
+            {"type": "tool_use", "name": "Bash", "input": {"command": "echo tl22-two"}}
+          ],
+          "stop_reason": "tool_use",
+          "usage": {"input_tokens": 12, "output_tokens": 9}
+        },
+        {
+          "expect": "tl22-two",
+          "content": [
+            {"type": "thinking", "thinking": "TL22-CHARLIE-THOUGHT third plan"},
+            {"type": "text", "text": "TL22-Y-PROSE"}
+          ],
+          "stop_reason": "end_turn",
+          "usage": {"input_tokens": 13, "output_tokens": 9}
+        }
+      ]
+    }
+  }
+}

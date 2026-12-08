@@ -231,23 +231,26 @@ impl OpenAiStreamTransformer {
         for choice in &event.choices {
             let delta = &choice.delta;
 
+            // DeepSeek v4 reasoning/thinking content. A delta carrying both
+            // siblings emits Thinking first, whatever the JSON member order:
+            // rustain's simultaneous-sibling convention, not vendor chronology.
+            // Across deltas arrival order is kept.
+            if let Some(reasoning) = &delta.reasoning_content {
+                if !reasoning.is_empty() {
+                    self.output = true;
+                    chunks.push(StreamChunk::Thinking {
+                        content: reasoning.clone(),
+                        parent_tool_use_id: None,
+                    });
+                }
+            }
+
             // Text content
             if let Some(text) = &delta.content {
                 if !text.is_empty() {
                     self.output = true;
                     chunks.push(StreamChunk::Text {
                         content: text.clone(),
-                        parent_tool_use_id: None,
-                    });
-                }
-            }
-
-            // DeepSeek v4 reasoning/thinking content
-            if let Some(reasoning) = &delta.reasoning_content {
-                if !reasoning.is_empty() {
-                    self.output = true;
-                    chunks.push(StreamChunk::Thinking {
-                        content: reasoning.clone(),
                         parent_tool_use_id: None,
                     });
                 }

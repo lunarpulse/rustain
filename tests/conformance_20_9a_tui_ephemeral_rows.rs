@@ -227,7 +227,13 @@ async fn ingress_fences_enqueued_old_chunks_and_preserves_other_owners() {
     assert!(pending_model.is_none());
     assert!(reducer.open_turn.is_none() && reducer.committed_turn.is_none());
     assert!(reducer.pending_usage.is_none() && reducer.pending_invocations.is_empty());
-    assert_eq!(serde_json::to_value(&conversation.turns).unwrap(), prior);
+    // The typed partial stays beside its row for the Stage (22.0a); the durable
+    // turns are what they were.
+    assert_eq!(conversation.turns.len(), 2);
+    assert_eq!(
+        serde_json::to_value(&*conversation.durable_turns()).unwrap(),
+        prior
+    );
     let partial = conversation
         .messages
         .iter()
@@ -430,7 +436,7 @@ async fn new_tab_background_rejects_all_old_chunk_kinds_before_side_effects() {
     let background = tabs.find_by_conversation(&old_owner).unwrap();
     assert!(background.reducer.open_turn.is_none() && background.reducer.committed_turn.is_none());
     assert!(background.reducer.pending_usage.is_none() && background.conversation.usage.is_none());
-    assert!(background.conversation.turns.is_empty());
+    assert!(background.conversation.durable_turns().is_empty());
     assert_eq!(
         background
             .conversation
@@ -493,7 +499,8 @@ fn interruption_handles_empty_reasoning_and_unfinished_tool_turns_idempotently()
         assert!(reducer.open_turn.is_none() && reducer.committed_turn.is_none());
         assert!(reducer.pending_invocations.is_empty());
         assert!(model.is_none());
-        assert!(conversation.turns.is_empty());
+        assert!(conversation.durable_turns().is_empty());
+        assert_eq!(conversation.turns.len(), usize::from(kind != 0));
         assert_eq!(conversation.messages.len(), usize::from(kind != 0));
         if kind != 0 {
             assert!(conversation.messages[0].is_ephemeral_display());

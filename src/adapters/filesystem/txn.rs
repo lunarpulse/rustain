@@ -888,10 +888,21 @@ impl FileSystemStorage {
             } else {
                 format!("Fork of {}", source.title)
             };
+            // The typed turns of the inclusive prefix, intact and in source order: a
+            // turn belongs to the fork exactly when a retained row carries its id.
+            let retained: std::collections::HashSet<&str> =
+                truncated.iter().map(|m| m.id.as_str()).collect();
+            let forked_turns: Vec<_> = source
+                .turns
+                .iter()
+                .filter(|turn| retained.contains(turn.id.0.as_str()))
+                .cloned()
+                .collect();
             let forked = Conversation {
                 id: new_id.clone(),
                 title: forked_title,
                 messages: truncated,
+                turns: forked_turns,
                 created_at: now,
                 updated_at: now,
                 session_id: Some(generate_conversation_id()),

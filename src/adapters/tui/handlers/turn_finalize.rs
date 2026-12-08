@@ -2,15 +2,76 @@
 //!
 //! Runtime retires the owning producer before calling this seam. The reducer
 //! receives its terminal exactly once, but its output is a current-tab display,
-//! not a durable turn. Daemon, ACP and ask retain their own terminal policies.
+//! not a durable turn: the typed turn stays in `Conversation::turns` beside a
+//! display-only row whose id is the turn id, and neither is ever saved, replayed
+//! to a provider or counted (`Conversation::durable_turns`). Daemon, ACP and ask
+//! retain their own terminal policies.
 
 use crate::domain::clock::Clock;
 use crate::domain::models::conversation::generate_message_id;
 use crate::domain::models::{
-    ChatMessage, ContentBlockType, Conversation, StopReason, StreamChunk, StreamingState,
-    ToolResultInfo,
+    ChatMessage, ContentBlockType, Conversation, InvocationStatus, StopReason, StreamChunk,
+    StreamingState, ToolOutput, ToolResultInfo, Turn, TurnPart, WriteDiffState,
 };
 use crate::domain::services::reducer::{ReducerState, reduce};
+
+/// The typed display of a cancelled turn: replay and response ownership are
+/// gone, every unfinished invocation is `Cancelled` with one display-only
+/// `[aborted]` result, and completed results stay. `None` when nothing visible
+/// remains (replay-only or empty).
+fn typed_partial(mut turn: Turn, clock: &dyn Clock) -> Option<(Turn, ChatMessage)> {
+    turn.parts
+        .retain(|part| !matches!(part, TurnPart::ProviderReplay { .. }));
+    turn.responses.clear();
+    let visible = turn.parts.iter().any(|part| match part {
+        TurnPart::Prose { text, .. } | TurnPart::Reasoning { text, .. } => !text.is_empty(),
+        TurnPart::ToolInvocation { .. } => true,
+        TurnPart::ToolResult { .. } | TurnPart::ProviderReplay { .. } => false,
+    });
+    if !visible {
+        return None;
+    }
+    let now = clock.wall_now_ms();
+    let unfinished: Vec<_> = turn
+        .parts
+        .iter_mut()
+        .filter_map(|part| match part {
+            TurnPart::ToolInvocation {
+                id,
+                status: status @ (InvocationStatus::Running | InvocationStatus::Pending),
+                ended_at,
+                ..
+            } => {
+                *status = InvocationStatus::Cancelled;
+                *ended_at = Some(now);
+                Some(*id)
+            }
+            _ => None,
+        })
+        .collect();
+    for refs in unfinished {
+        turn.push_part(|id| TurnPart::ToolResult {
+            id,
+            refs,
+            output: ToolOutput {
+                content: "[aborted]".into(),
+                is_error: true,
+                diff: WriteDiffState::NotAWrite,
+                images: Vec::new(),
+            },
+        });
+    }
+    // The real turn-to-row projection, on a scratch conversation: the row keeps
+    // the turn's id and canonical invocation ids, so the Stage joins them.
+    let mut display = Conversation::default();
+    display.turns.push(turn);
+    display.rebuild_messages_mirror();
+    let mut row = display.messages.pop()?;
+    row.stop_reason = Some(StopReason::Cancelled);
+    row.created_at = now / 1000;
+    row.content_blocks.push(ContentBlockType::EphemeralDisplay);
+    Some((display.turns.pop()?, row))
+}
 
 /// Close and drain the reducer synchronously, retaining already-visible parts.
 /// An idle close must not call reduce: its terminal arm constructs an empty turn.
@@ -20,7 +81,7 @@ pub fn finalize_streaming_turn(
     reducer: &mut ReducerState,
     clock: &dyn Clock,
 ) {
-    let mut partial = if reducer.open_turn.is_some() {
+    if reducer.open_turn.is_some() {
         reduce(
             reducer,
             StreamChunk::TurnComplete {
@@ -28,28 +89,14 @@ pub fn finalize_streaming_turn(
             },
             clock,
         );
-        // Reuse the real turn-to-row projection so flushed prose, reasoning,
-        // tool results and provider call identities are not lost at interruption.
-        let mut display = Conversation::default();
-        let mut reasoning = Vec::new();
-        if let Some(mut turn) = reducer.committed_turn.take() {
-            // The legacy mirror concatenates reasoning into prose. Keep the
-            // operator's thinking presentation distinct in an unbacked display,
-            // moving it out before that compatibility projection runs.
-            for part in &mut turn.parts {
-                if let crate::domain::models::TurnPart::Reasoning { text, .. } = part {
-                    if !text.is_empty() {
-                        reasoning.push(ContentBlockType::Thinking(std::mem::take(text)));
-                    }
-                }
-            }
-            display.turns.push(turn);
+        if let Some((turn, row)) = reducer
+            .committed_turn
+            .take()
+            .and_then(|turn| typed_partial(turn, clock))
+        {
+            conversation.turns.push(turn);
+            conversation.messages.push(row);
         }
-        display.rebuild_messages_mirror();
-        display.messages.pop().map(|mut row| {
-            row.content_blocks.extend(reasoning);
-            row
-        })
     } else if streaming.is_streaming
         && (!streaming.current_text_buffer.is_empty()
             || !streaming.active_tool_calls.is_empty()
@@ -59,14 +106,15 @@ pub fn finalize_streaming_turn(
                 .iter()
                 .any(|block| matches!(block, ContentBlockType::Thinking(_))))
     {
-        // Preserve adapter-only visible state too (e.g. an early local render).
+        // Adapter-only visible state (e.g. an early local render): no typed
+        // order exists, so the Stage shows its thinking under a separate label.
         let mut blocks = std::mem::take(&mut streaming.current_blocks);
         if !streaming.thinking_buffer.is_empty() {
             blocks.push(ContentBlockType::Thinking(std::mem::take(
                 &mut streaming.thinking_buffer,
             )));
         }
-        Some(ChatMessage {
+        let mut message = ChatMessage {
             content: std::mem::take(&mut streaming.current_text_buffer),
             content_blocks: blocks,
             tool_calls: streaming
@@ -75,12 +123,7 @@ pub fn finalize_streaming_turn(
                 .map(|(_, call)| call)
                 .collect(),
             ..Default::default()
-        })
-    } else {
-        None
-    };
-
-    if let Some(message) = &mut partial {
+        };
         // Opaque replay and response ownership never outlive the cancelled
         // reducer turn, even in the temporary display.
         message.content_blocks.retain(|block| {
@@ -107,16 +150,14 @@ pub fn finalize_streaming_turn(
                     call.result = Some(ToolResultInfo {
                         content: "[aborted]".into(),
                         is_error: true,
-                        diff: crate::domain::models::WriteDiffState::NotAWrite,
+                        diff: WriteDiffState::NotAWrite,
                         images: Vec::new(),
                     });
                     call.completed_at_ms = Some(clock.wall_now_ms().max(0) as u64);
                     call.status = Some("Cancelled".into());
                 }
             }
-            conversation
-                .messages
-                .push(partial.take().expect("visible partial"));
+            conversation.messages.push(message);
         }
     }
     if let Some(usage) = reducer.pending_usage.take() {
@@ -299,13 +340,24 @@ mod tests {
         let live = reducer.liveness();
         assert!(live.active_tool_name.is_none() && live.progress.is_none() && live.tail.is_none());
         assert_eq!(conversation.usage.as_ref().unwrap().input_tokens, 17);
-        assert!(conversation.turns.is_empty());
-        let row = &conversation.messages[0];
-        assert!(row.content.contains("before tools") && row.content.contains("after tools"));
+        // The typed partial stays beside its row, joined by id, never durable.
+        assert_eq!(conversation.turns.len(), 1);
+        assert!(conversation.is_ephemeral_turn(&conversation.turns[0]));
+        assert!(conversation.durable_turns().is_empty());
+        assert!(conversation.turns[0].responses.is_empty());
         assert!(
-            row.content_blocks
-                .contains(&ContentBlockType::Thinking("visible reasoning".into()))
+            !conversation.turns[0]
+                .parts
+                .iter()
+                .any(|part| matches!(part, TurnPart::ProviderReplay { .. }))
         );
+        assert!(conversation.turns[0].parts.iter().any(|part| matches!(
+            part,
+            TurnPart::Reasoning { text, .. } if text == "visible reasoning"
+        )));
+        let row = &conversation.messages[0];
+        assert_eq!(row.id, conversation.turns[0].id.0);
+        assert!(row.content.contains("before tools") && row.content.contains("after tools"));
         assert_eq!(
             row.tool_calls[0].result.as_ref().unwrap().content,
             "visible result"
@@ -322,6 +374,7 @@ mod tests {
         let id = row.id.clone();
         finalize_streaming_turn(&mut streaming, &mut conversation, &mut reducer, &clock);
         assert_eq!(conversation.messages.len(), 1);
+        assert_eq!(conversation.turns.len(), 1);
         assert_eq!(conversation.messages[0].id, id);
         reduce(
             &mut reducer,
@@ -369,7 +422,7 @@ mod tests {
             let mut streaming = StreamingState::default();
             finalize_streaming_turn(&mut streaming, &mut conversation, &mut reducer, &clock);
             assert_eq!(conversation.messages.len(), usize::from(mode == 1));
-            assert!(conversation.turns.is_empty());
+            assert_eq!(conversation.turns.len(), usize::from(mode == 1));
             assert!(reducer.open_turn.is_none() && reducer.committed_turn.is_none());
         }
     }

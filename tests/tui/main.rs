@@ -202,5 +202,8 @@ mod conformance_21_13_block_viewer;
 #[path = "../conformance_21_9_stage_polish.rs"]
 mod conformance_21_9_stage_polish;
 
+#[path = "../conformance_22_0a_local_thinking_timeline.rs"]
+mod conformance_22_0a_local_thinking_timeline;
+
 #[path = "../conformance_visit_async_open.rs"]
 mod conformance_visit_async_open;

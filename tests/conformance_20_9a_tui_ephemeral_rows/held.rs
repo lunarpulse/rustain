@@ -219,7 +219,7 @@ async fn submitted_tab_producers_are_cancelled_by_owner_and_quit_closes_both() {
         assert!(tabs.active_tab().reducer.pending_usage.is_none());
         assert!(tabs.active_tab().reducer.liveness().active_tool_name.is_none());
         assert!(!streaming.is_streaming && model.is_none());
-        assert_eq!(serde_json::to_value(&conversation.turns).unwrap(), prior);
+        assert_eq!(serde_json::to_value(&*conversation.durable_turns()).unwrap(), prior);
         if quit {
             streams[1].closed().await;
             assert!(!lifecycle.is_live(&ids[1]));
@@ -323,6 +323,8 @@ async fn assert_durable_projection(source: &Conversation) {
                     >= 2
             );
             let mut control = conversation.clone();
+            // The display-free control has neither the rows nor their typed bodies.
+            control.turns = conversation.durable_turns().into_owned();
             control.messages.retain(|row| !row.is_ephemeral_display());
             control
                 .plans
