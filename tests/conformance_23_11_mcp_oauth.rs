@@ -1506,3 +1506,103 @@ async fn binary_an_unapproved_sibling_is_compared_with_every_protected_approval_
         seen.lock().unwrap()
     );
 }
+
+#[tokio::test]
+async fn ac4_a_newer_rotation_saved_during_a_refused_attempt_survives_and_is_usable() {
+    let env = Env::new(true, "absent").await;
+    env.pair.knobs(|k| k.reported_ttl = Some(1));
+    env.login(&env.host()).await.expect("first grant (stale)");
+    let record = env.grant_files().remove(0);
+    let stale = std::fs::read(&record).unwrap();
+    // A second sign-in rotates the row to a fresh, valid grant; keep its bytes.
+    env.pair.knobs(|k| k.reported_ttl = Some(3600));
+    env.login(&env.host()).await.expect("second grant (fresh)");
+    let mut newer: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    newer["generation"] = serde_json::json!(50);
+    let newer = serde_json::to_vec(&newer).unwrap();
+    // Back to the stale row; the issuer will definitively refuse its refresh.
+    std::fs::write(&record, &stale).unwrap();
+    env.pair.knobs(|k| {
+        k.refresh_delay_ms = 800;
+        k.refuse_next_refresh = true;
+    });
+    let attempt = env.adapter(env.host());
+    let write_newer = async {
+        // A non-cooperating writer saves the newer rotation mid-attempt.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        std::fs::write(&record, &newer).unwrap();
+    };
+    let (result, ()) = tokio::join!(attempt.connect(), write_newer);
+    assert!(
+        result.is_err(),
+        "the refused unchanged grant cannot authorize"
+    );
+    let after: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    assert_eq!(
+        after["generation"], 50,
+        "the newer rotation was not replaced"
+    );
+    assert_eq!(after["status"], "active");
+    env.adapter(env.host())
+        .connect()
+        .await
+        .expect("the newer rotation remains usable");
+}
+
+#[tokio::test]
+async fn a_row_without_a_granted_scope_requires_reauthorization() {
+    let env = Env::new(true, "absent").await;
+    env.login(&env.host()).await.expect("sign-in");
+    let record = env.grant_files().remove(0);
+    let mut row: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    row["scope"] = serde_json::json!("  ");
+    std::fs::write(&record, serde_json::to_vec(&row).unwrap()).unwrap();
+    assert_eq!(
+        env.status(&env.host()),
+        Some(OauthStatus::ReauthorizationRequired)
+    );
+    let before = env.pair.obs(|o| o.resource_authorizations.len());
+    let error = env.adapter(env.host()).connect().await.unwrap_err();
+    assert!(error.to_string().contains("mcp-oauth login"), "{error}");
+    assert_eq!(env.pair.obs(|o| o.resource_authorizations.len()), before);
+}
+
+#[tokio::test]
+async fn a_refresh_waiter_revalidates_the_authority_before_adopting_a_fresh_bearer() {
+    let env = Env::new(true, "absent").await;
+    env.pair.knobs(|k| k.reported_ttl = Some(1));
+    env.login(&env.host()).await.expect("sign-in");
+    env.pair.knobs(|k| {
+        k.reported_ttl = Some(3600);
+        k.refresh_delay_ms = 800;
+    });
+    let approvals = env.root.join("approvals.toml");
+    let text = std::fs::read_to_string(&approvals).unwrap();
+    let (first, second) = (env.adapter(env.host()), env.adapter(env.host()));
+    let change = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        std::fs::write(
+            &approvals,
+            text.replace("refresh = true", "refresh = false"),
+        )
+        .unwrap();
+    };
+    let (a, b, ()) = tokio::join!(
+        first.connect(),
+        async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            second.connect().await
+        },
+        change
+    );
+    assert!(
+        a.is_ok(),
+        "the refresher itself completed under the old revision: {a:?}"
+    );
+    let error = b.unwrap_err();
+    assert!(error.to_string().contains("approved"), "{error}");
+    env.pair.obs(|o| assert_eq!(o.refresh_requests, 1));
+}

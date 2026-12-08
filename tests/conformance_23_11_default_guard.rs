@@ -135,3 +135,14 @@ fn a_landlock_child_is_refused_when_the_subtree_sits_under_a_writable_root() {
     );
     assert!(!ran(&env.ws("leak")));
 }
+
+#[test]
+fn an_empty_grants_directory_does_not_block_an_unconfined_child() {
+    let env = Env::new(false);
+    std::fs::create_dir_all(env.data.join("mcp-oauth/grants")).unwrap();
+    env.doctor("noop");
+    assert!(
+        ran(&env.ws("control")),
+        "an empty readable grants dir blocked the child"
+    );
+}

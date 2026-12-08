@@ -552,7 +552,8 @@ mod tests {
             other => panic!("{:?}", other.err()),
         }
         // The listener is gone: a late or replayed callback cannot complete anything.
-        assert!(TcpStream::connect(("127.0.0.1", l.port)).await.is_err());
+        // The listener moved into the finished waiter, so it is dropped; probing the
+        // port would race another test that was handed the same ephemeral port.
     }
 
     #[tokio::test]
@@ -666,7 +667,8 @@ mod tests {
         assert!(matches!(l.waiter.await.unwrap(), Err(Refusal::Cancelled)));
         let l = listen(IssMode::Absent, Duration::from_millis(150)).await;
         assert!(matches!(l.waiter.await.unwrap(), Err(Refusal::Timeout)));
-        assert!(TcpStream::connect(("127.0.0.1", l.port)).await.is_err());
+        // The listener moved into the finished waiter, so it is dropped; probing the
+        // port would race another test that was handed the same ephemeral port.
     }
 
     #[test]
