@@ -659,7 +659,15 @@ impl World {
              kind = \"anthropic\"\nmodel_id = {MODEL:?}\napi_key_env = {KEY_ENV:?}\n\
              auth_header = \"x-api-key\"\ndiscover_models = false\nbase_url = {base:?}\n"
         );
-        fs::write(self.root.path().join("config/config.toml"), toml).unwrap();
+        // A test's own settings (`config/extra.toml`) follow the provider table.
+        let extra = fs::read_to_string(self.root.path().join("config/extra.toml"))
+            .map(|text| format!("\n{text}"))
+            .unwrap_or_default();
+        fs::write(
+            self.root.path().join("config/config.toml"),
+            format!("{toml}{extra}"),
+        )
+        .unwrap();
     }
 
     fn write_file(&self, name: &str, text: &str) {
@@ -1565,6 +1573,59 @@ async fn ac3_an_ordinary_bash_child_cannot_read_or_write_the_store_directory() {
         "the workspace copy carries body bytes"
     );
     world.assert_absent_from_history("ENDMARK-BASH");
+}
+
+/// [AC1] `[tool_output] offload_threshold_bytes` moves the boundary: with 1000 configured,
+/// a 1000-byte result stays inline and a 1001-byte one is offloaded, whereas the 64 KiB
+/// default would have left both inline.
+#[tokio::test]
+async fn ac1_a_configured_threshold_takes_effect_at_t_and_t_plus_one() {
+    const NAME: &str = "ac1_a_configured_threshold_takes_effect_at_t_and_t_plus_one";
+    if !landlock(NAME) {
+        return;
+    }
+    const CONFIGURED: usize = 1000;
+    let world = World::new();
+    fs::write(
+        world.root.path().join("config/extra.toml"),
+        format!("[tool_output]\noffload_threshold_bytes = {CONFIGURED}\n"),
+    )
+    .unwrap();
+    let exact = fixture_exact(CONFIGURED, "ENDMARK-CFG-EXACT");
+    let plus = fixture_exact(CONFIGURED + 1, "ENDMARK-CFG-PLUS");
+    world.write_file("exact.txt", &exact.file);
+    world.write_file("plus.txt", &plus.file);
+    let turn = world
+        .ask(
+            tools_then_text(
+                vec![
+                    call("t-exact", "Read", world.read_input("exact.txt")),
+                    call("t-plus1", "Read", world.read_input("plus.txt")),
+                ],
+                "CFG-DONE",
+            ),
+            None,
+            "read two files",
+            &["--yolo"],
+        )
+        .await;
+    turn.ran.assert_exit(0);
+    let bodies = turn.server.bodies();
+    assert_eq!(bodies.len(), 2, "{}", turn.ran.all());
+    let results = last_results(&bodies[1]);
+    assert_eq!(
+        results[0].content, exact.read,
+        "exactly T bytes stay inline"
+    );
+    assert!(handles_in(&results[0].content).is_empty());
+    assert_eq!(
+        handles_in(&results[1].content).len(),
+        1,
+        "{}",
+        results[1].content
+    );
+    assert!(results[1].content.starts_with("[output truncated"));
+    assert_eq!(world.objects("body").len(), 1);
 }
 
 /// [AC3] Descendants and aliases: a grandchild shell, a background descendant, a hard link,

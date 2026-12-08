@@ -161,6 +161,8 @@ pub struct ResolvedSandbox {
     pub manager: Arc<dyn SandboxManager>,
     pub policy: SandboxPolicy,
     pub session: SandboxSession,
+    /// `[tool_output] offload_threshold_bytes`; `None` keeps the default.
+    pub tool_output_threshold: Option<usize>,
 }
 
 impl std::fmt::Debug for ResolvedSandbox {
@@ -180,6 +182,7 @@ impl ResolvedSandbox {
             manager: Arc::new(NoOpSandbox),
             policy: SandboxPolicy::Permissive,
             session: SandboxSession::off(),
+            tool_output_threshold: None,
         }
     }
 
@@ -267,7 +270,8 @@ impl ResolvedSandbox {
             return Ok(storage);
         }
         storage.with_tool_output_offload_unverified(
-            crate::domain::models::tool_output::OFFLOAD_THRESHOLD_DEFAULT_BYTES,
+            self.tool_output_threshold
+                .unwrap_or(crate::domain::models::tool_output::OFFLOAD_THRESHOLD_DEFAULT_BYTES),
         )
     }
 
@@ -434,6 +438,7 @@ impl ResolvedSandbox {
                 scope,
                 ..self.session.clone()
             },
+            tool_output_threshold: self.tool_output_threshold,
         })
     }
 }
@@ -560,6 +565,7 @@ pub fn resolve_sandbox(
         "noop" => {
             return Ok(ResolvedSandbox {
                 session: session(SandboxScope::off(), SandboxStatus::Off),
+                tool_output_threshold: app_config.tool_output.offload_threshold_bytes,
                 ..ResolvedSandbox::off()
             });
         }
@@ -641,6 +647,7 @@ pub fn resolve_sandbox(
         manager,
         policy,
         session: session(scope, status),
+        tool_output_threshold: app_config.tool_output.offload_threshold_bytes,
     })
 }
 
