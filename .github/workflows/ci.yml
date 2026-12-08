@@ -428,6 +428,7 @@ jobs:
           pytest tests_tui/test_story_23_3_offload_tui.py -v --timeout=180
         env:
           RUSTAIN_REQUIRE_LANDLOCK: "1"
+          RUSTAIN_TUI_OFFLOAD: "1"
           RUSTAIN_TUI_BINARY: ${{ github.workspace }}/target/debug/rustain
       - name: Annotate test failures
         if: failure()
