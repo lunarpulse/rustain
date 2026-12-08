@@ -541,13 +541,15 @@ impl ApprovalRuntime {
             .map(|record| record.request.source.clone())
     }
 
-    /// Resolve a pending approval with an outcome.
+    /// Resolve a pending approval with an outcome. Returns `true` when this
+    /// call consumed the pending record (first resolver wins), `false` when
+    /// the request was already resolved, cancelled or never existed.
     pub async fn resolve(
         &self,
         id: &RequestId,
         outcome: ApprovalOutcome,
         resolver: PermissionResolution,
-    ) {
+    ) -> bool {
         let record = self.pending.write().await.remove(id);
         if let Some(record) = record {
             // `[a]` on the sender-consent card is persisted by the consent
@@ -639,7 +641,9 @@ impl ApprovalRuntime {
                 id: id.clone(),
                 outcome,
             });
+            return true;
         }
+        false
     }
 
     /// Cancel all pending approvals matching the given source.

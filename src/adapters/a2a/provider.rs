@@ -54,6 +54,7 @@ impl A2aProvider {
         let send_authorization = match resolution {
             Some(PermissionResolution::Operator) => SendAuthorization::HumanDecided,
             Some(PermissionResolution::Policy) => SendAuthorization::Automatic,
+            Some(PermissionResolution::Channel) => SendAuthorization::Unknown,
             None => SendAuthorization::Unknown,
         };
         // Until the composition root injects the delegation runtime, delegation

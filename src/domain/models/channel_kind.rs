@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 /// `Default` is [`ChannelKind::Terminal`] so legacy session files (no `origin`
 /// field) and every pre-existing `ChatMessage` construction site read as the
 /// terminal channel — the only origin that existed before Epic 12's daemon.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ChannelKind {
     /// The interactive terminal — the local TUI or an attached client (Story

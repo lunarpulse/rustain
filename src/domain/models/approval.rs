@@ -39,6 +39,10 @@ pub enum PermissionResolution {
     /// A trusted resolver surface answered; not proof of human presence or that
     /// the input was read.
     Operator,
+    /// An allow-listed channel user answered a challenge addressed to them
+    /// (Story 24.2). Never proof of human presence at the terminal, so it is
+    /// never reported as a human-decided send.
+    Channel,
     /// Runtime policy resolved the gate without an operator answer.
     Policy,
 }
