@@ -45,6 +45,10 @@ pub struct InProcessSubagentRunner {
     /// Defaults to [`SystemClock`]; a golden-trace test injects a `MockClock`
     /// so the recorded launch time is deterministic.
     clock: Arc<dyn Clock>,
+    /// Story 23.6: where routed children write their per-attempt usage receipts.
+    ledger: Option<Arc<dyn crate::domain::ports::UsageLedgerPort>>,
+    /// Story 23.8: where routed children record one span per admitted attempt.
+    trace_recorder: Option<crate::domain::ports::local_trace::TraceRecorder>,
     #[cfg(feature = "session-visit")]
     session_history: Option<Arc<SessionHistory>>,
 }
@@ -88,6 +92,8 @@ impl InProcessSubagentRunner {
             authority,
             root_authority,
             clock: Arc::new(crate::domain::clock::SystemClock::default()),
+            ledger: None,
+            trace_recorder: None,
             #[cfg(feature = "session-visit")]
             session_history: None,
         }
@@ -95,6 +101,22 @@ impl InProcessSubagentRunner {
 
     /// Inject a wall clock for the child `started_at` timestamp (Story
     /// 17.3d-RC-B). Non-breaking; defaults to [`SystemClock`] in [`new`].
+    /// Story 23.6: the usage ledger routed children append one receipt per
+    /// admitted provider attempt to.
+    pub fn with_ledger(mut self, ledger: Arc<dyn crate::domain::ports::UsageLedgerPort>) -> Self {
+        self.ledger = Some(ledger);
+        self
+    }
+
+    /// Story 23.8: the local trace recorder (present only when capture is on).
+    pub fn with_trace_recorder(
+        mut self,
+        recorder: crate::domain::ports::local_trace::TraceRecorder,
+    ) -> Self {
+        self.trace_recorder = Some(recorder);
+        self
+    }
+
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
@@ -348,6 +370,8 @@ impl SubagentRunner for InProcessSubagentRunner {
                 parent: parent_agent_id.clone(),
                 ordinal: 0,
             });
+        let ledger_for_spawn = self.ledger.clone();
+        let trace_for_spawn = self.trace_recorder.clone();
         let _handle = tokio::spawn(async move {
             let result = std::panic::AssertUnwindSafe(run_child(
                 spec,
@@ -374,6 +398,8 @@ impl SubagentRunner for InProcessSubagentRunner {
                 authority_for_spawn,
                 yield_tx,
                 mailbox_budget_for_spawn,
+                ledger_for_spawn,
+                trace_for_spawn,
                 #[cfg(feature = "session-visit")]
                 visit,
             ))
@@ -658,6 +684,29 @@ fn tool_policy_allows_offer(policy: &crate::domain::models::ToolPolicy, tool_nam
     }
 }
 
+/// The tools a child is actually offered: the registry narrowed by its tool
+/// policy and any inherited skill restriction. Capability validation and the
+/// request both use this one filter.
+fn offered_tools(
+    all_tools: Vec<crate::domain::models::ToolDefinition>,
+    policy: &crate::domain::models::ToolPolicy,
+    inherited_skill_restriction: Option<&crate::domain::models::SkillToolRestriction>,
+) -> Vec<crate::domain::models::ToolDefinition> {
+    all_tools
+        .into_iter()
+        .filter(|tool| tool_policy_allows_offer(policy, &tool.name))
+        .filter(|tool| {
+            inherited_skill_restriction.is_none_or(|restriction| {
+                restriction.items.iter().any(|item| {
+                    crate::domain::services::skill_tool_pattern::allowed_item_matches_tool(
+                        item, &tool.name,
+                    )
+                })
+            })
+        })
+        .collect()
+}
+
 fn restriction_from_policy(
     policy: &crate::domain::models::ToolPolicy,
     all_tool_names: &[String],
@@ -735,6 +784,30 @@ impl ChildVisit {
     }
 }
 
+/// Story 23.6: the ONE settle-then-publish step of a routed child's terminal
+/// exit. The in-flight attempt's receipt is released and every pending receipt
+/// write is awaited BEFORE the terminal state is published; an append error is
+/// spooled and turns the published result into `Failed`.
+async fn settled_or(
+    state: NodeState,
+    receipt: &mut Option<crate::infrastructure::runtime::failover::AttemptReceipt>,
+    routing: Option<&crate::infrastructure::runtime::failover::ChildRouting>,
+    spool: &SubagentSpool,
+    task_id: &str,
+) -> NodeState {
+    drop(receipt.take());
+    let Some(routing) = routing else {
+        return state;
+    };
+    match routing.join_receipts().await {
+        Ok(()) => state,
+        Err(text) => {
+            let _ = spool.append(task_id, text.as_bytes()).await;
+            NodeState::Failed
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_child(
     spec: AgentLaunchSpec,
@@ -761,6 +834,8 @@ async fn run_child(
     authority: Arc<dyn AuthorityProvider>,
     yield_tx: mpsc::Sender<String>,
     mailbox_budget: crate::infrastructure::subagent::MailboxBudget,
+    ledger: Option<Arc<dyn crate::domain::ports::UsageLedgerPort>>,
+    trace_recorder: Option<crate::domain::ports::local_trace::TraceRecorder>,
     #[cfg(feature = "session-visit")] mut visit: Option<ChildVisit>,
 ) {
     use crate::domain::models::tool_call::ApprovalSource;
@@ -824,6 +899,8 @@ async fn run_child(
         agent_id: &AgentId,
         started_at_ms: i64,
         ownership: OwnershipKind,
+        receipt: &mut Option<crate::infrastructure::runtime::failover::AttemptReceipt>,
+        routing: Option<&crate::infrastructure::runtime::failover::ChildRouting>,
     ) -> bool {
         match abandonment_action(ownership, true, *retry_count, ABANDONMENT_MAX_RETRIES) {
             AbandonmentAction::Continue | AbandonmentAction::Ignore => false,
@@ -848,8 +925,12 @@ async fn run_child(
                 false
             }
             AbandonmentAction::SelfDestruct => {
+                // The in-flight receipt is settled before the terminal state is
+                // published; an append error publishes Failed instead.
+                let terminal =
+                    settled_or(NodeState::Cancelled, receipt, routing, spool, task_id).await;
                 emit_status(
-                    NodeState::Cancelled,
+                    terminal,
                     status_tx,
                     bridge_tx,
                     child_state,
@@ -1057,13 +1138,66 @@ async fn run_child(
         return;
     }
 
+    // Story 23.6: a routed child's requests are pinned to its own targets, each
+    // through that target's own provider handle.
+    let mut routing: Option<crate::infrastructure::runtime::failover::ChildRouting> = None;
+    let mut routing_refusal: Option<String> = None;
+    if let Some(route) = spec.model_route.as_ref() {
+        // Capability validation sees the child's EFFECTIVE offer, not the registry.
+        let tools_needed = !offered_tools(
+            tools.available_tools(),
+            &child_state.tools_allow.load_full(),
+            child_state.inherited_skill_restriction.as_ref(),
+        )
+        .is_empty();
+        match crate::infrastructure::runtime::failover::plan_targets(
+            provider.as_ref(),
+            &route.targets,
+            tools_needed,
+        ) {
+            Ok(targets) => {
+                let mut planned = crate::infrastructure::runtime::failover::ChildRouting::new(
+                    targets,
+                    route,
+                    ledger.clone(),
+                    spec.tier,
+                    spec.parent_ctx_tokens,
+                    tools_needed,
+                );
+                if let Some(recorder) = trace_recorder.clone() {
+                    planned = planned.with_trace(
+                        recorder,
+                        spec.parent_trace
+                            .as_ref()
+                            .map(|trace| trace.trace_id.as_str()),
+                    );
+                }
+                routing = Some(planned);
+            }
+            Err(reason) => {
+                routing_refusal = Some(format!(
+                    "{}: {reason}.",
+                    crate::domain::models::failover::REFUSAL_NOTICE_PREFIX
+                ));
+            }
+        }
+    }
+
+    let mut receipt: Option<crate::infrastructure::runtime::failover::AttemptReceipt> = None;
     let max_iterations = 10;
 
     for _iteration in 0..max_iterations {
         // Check cancellation first
         if cancel.is_cancelled() {
             emit_status(
-                NodeState::Cancelled,
+                settled_or(
+                    NodeState::Cancelled,
+                    &mut receipt,
+                    routing.as_ref(),
+                    &spool,
+                    &task_id,
+                )
+                .await,
                 &status_tx,
                 &bridge_tx,
                 &child_state,
@@ -1093,138 +1227,141 @@ async fn run_child(
             .load(std::sync::atomic::Ordering::Acquire)
         {
             tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    emit_status(NodeState::Cancelled, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
-                    drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
-                    return;
-                }
-                maybe_disconnect = parent_disconnect_rx.recv() => {
-                    if maybe_disconnect.is_none() {
-                        if handle_abandonment_disconnect(&mut abandonment_retry_count, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms, ownership).await {
-                            drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
-                            return;
-                        }
-                    }
-                }
-                maybe_op = command_rx.recv() => {
-                    match maybe_op {
-                        Some(op) => match op {
-                            Op::Resume => {
-                                child_state.paused.store(false, std::sync::atomic::Ordering::Release);
-                                emit_status(NodeState::Running, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
-                                while let Some(delivery) = parked_queue.pop_front() {
-                                    // Story 14-4a (F8): the dead MayRefuse block was removed —
-                                    // MayRefuse deliveries are consent-refused at the Op::Deliver
-                                    // handler before they can enter parked_queue, so every entry
-                                    // here is MustReport and is unconditionally re-injected.
-                                    // F1: retain headers so a terminal drain can emit receipts.
-                                    pending_injected_headers.push((
-                                        delivery.envelope.header.correlation_id.clone(),
-                                        delivery.envelope.header.sender.clone(),
-                                        delivery.envelope.header.kind.clone(),
-                                    ));
-                                    registry.mark_tainted(&agent_id).await;
-                                    messages.push(Message {
-                                        role: MessageRole::User,
-                                        content: delivery.envelope.body.content,
-                                        images: vec![],
-                                        tool_results: vec![],
-                                        tool_uses: vec![],
-                                        context_prefix: None,
-                                        reasoning_content: None,
-                                        provider_replay: vec![],
-                                    });
-                                    pending_injected += 1;
-                                }
-                            }
-                            Op::Kill => {
-                                emit_status(NodeState::Cancelled, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
-                                drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
-                                return;
-                            }
-                            Op::Deliver(delivery) => {
-                                // Story 14-4a (AC3/F8/F11): consent enforcement — shared
-                                // predicate + receipt helper keep the three Op::Deliver
-                                // sites (paused/running/streaming) drift-free. Note:
-                                // while paused the bus stamps Queue; non-Queue modes are
-                                // handled uniformly here for parity with the other sites.
-                                if crate::domain::models::may_consent_refuse(delivery.disposition) {
-                                    emit_refusal_receipt(
-                                        &delivery,
-                                        &mailbox_budget,
-                                        &event_bus,
-                                        &agent_id,
-                                        crate::domain::models::RefuseReason::Policy,
-                                        "receipt emission failed — sender will not learn of refusal",
-                                    )
-                                    .await;
-                                } else {
-                                    match delivery.mode {
-                                        crate::domain::models::DeliveryMode::Queue => {
-                                            // F6: budget should prevent overflow; emit a
-                                            // Capacity receipt if the invariant is violated.
-                                            if parked_queue.len()
-                                                < crate::infrastructure::subagent::MAILBOX_CAP
-                                            {
-                                                parked_queue.push_back(delivery);
-                                            } else {
-                                                debug_assert!(
-                                                    false,
-                                                    "parked_queue overflow: budget should prevent this"
-                                                );
-                                                emit_refusal_receipt(
-                                                    &delivery,
-                                                    &mailbox_budget,
-                                                    &event_bus,
-                                                    &agent_id,
-                                                    crate::domain::models::RefuseReason::Capacity,
-                                                    "invariant-violation receipt emission failed",
-                                                )
-                                                .await;
-                                            }
-                                        }
-                                        crate::domain::models::DeliveryMode::Aside
-                                        | crate::domain::models::DeliveryMode::Wake => {
-                                            // F1: retain headers so a terminal drain can emit
-                                            // receipts (the envelope is consumed into messages).
-                                            pending_injected_headers.push((
-                                                delivery.envelope.header.correlation_id.clone(),
-                                                delivery.envelope.header.sender.clone(),
-                                                delivery.envelope.header.kind.clone(),
-                                            ));
-                                            registry.mark_tainted(&agent_id).await;
-                                            messages.push(Message {
-                                                role: MessageRole::User,
-                                                content: delivery.envelope.body.content,
-                                                images: vec![],
-                                                tool_results: vec![],
-                                                tool_uses: vec![],
-                                                context_prefix: None,
-                                                reasoning_content: None,
-                                                provider_replay: vec![],
-                                            });
-                                            pending_injected += 1;
-                                        }
-                                        crate::domain::models::DeliveryMode::Refuse => {
-                                            // F7: defensive release — deliver() early-returns
-                                            // before reserve when mode is Refuse, so this arm
-                                            // is structurally unreachable. Release defensively.
-                                            mailbox_budget.release();
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {}
-                        },
-                        None => {
-                            emit_status(NodeState::Completed, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
-                            drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
-                            return;
-                        }
-                    }
-                }
-            }
+                           biased;
+                           _ = cancel.cancelled() => {
+                               emit_status(
+            settled_or(NodeState::Cancelled, &mut receipt, routing.as_ref(), &spool, &task_id).await, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
+                               drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
+                               return;
+                           }
+                           maybe_disconnect = parent_disconnect_rx.recv() => {
+                               if maybe_disconnect.is_none() {
+                                   if handle_abandonment_disconnect(&mut abandonment_retry_count, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms, ownership, &mut receipt, routing.as_ref()).await {
+                                       drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
+                                       return;
+                                   }
+                               }
+                           }
+                           maybe_op = command_rx.recv() => {
+                               match maybe_op {
+                                   Some(op) => match op {
+                                       Op::Resume => {
+                                           child_state.paused.store(false, std::sync::atomic::Ordering::Release);
+                                           emit_status(NodeState::Running, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
+                                           while let Some(delivery) = parked_queue.pop_front() {
+                                               // Story 14-4a (F8): the dead MayRefuse block was removed —
+                                               // MayRefuse deliveries are consent-refused at the Op::Deliver
+                                               // handler before they can enter parked_queue, so every entry
+                                               // here is MustReport and is unconditionally re-injected.
+                                               // F1: retain headers so a terminal drain can emit receipts.
+                                               pending_injected_headers.push((
+                                                   delivery.envelope.header.correlation_id.clone(),
+                                                   delivery.envelope.header.sender.clone(),
+                                                   delivery.envelope.header.kind.clone(),
+                                               ));
+                                               registry.mark_tainted(&agent_id).await;
+                                               messages.push(Message {
+                                                   role: MessageRole::User,
+                                                   content: delivery.envelope.body.content,
+                                                   images: vec![],
+                                                   tool_results: vec![],
+                                                   tool_uses: vec![],
+                                                   context_prefix: None,
+                                                   reasoning_content: None,
+                                                   provider_replay: vec![],
+                                               });
+                                               pending_injected += 1;
+                                           }
+                                       }
+                                       Op::Kill => {
+                                           emit_status(
+            settled_or(NodeState::Cancelled, &mut receipt, routing.as_ref(), &spool, &task_id).await, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
+                                           drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
+                                           return;
+                                       }
+                                       Op::Deliver(delivery) => {
+                                           // Story 14-4a (AC3/F8/F11): consent enforcement — shared
+                                           // predicate + receipt helper keep the three Op::Deliver
+                                           // sites (paused/running/streaming) drift-free. Note:
+                                           // while paused the bus stamps Queue; non-Queue modes are
+                                           // handled uniformly here for parity with the other sites.
+                                           if crate::domain::models::may_consent_refuse(delivery.disposition) {
+                                               emit_refusal_receipt(
+                                                   &delivery,
+                                                   &mailbox_budget,
+                                                   &event_bus,
+                                                   &agent_id,
+                                                   crate::domain::models::RefuseReason::Policy,
+                                                   "receipt emission failed — sender will not learn of refusal",
+                                               )
+                                               .await;
+                                           } else {
+                                               match delivery.mode {
+                                                   crate::domain::models::DeliveryMode::Queue => {
+                                                       // F6: budget should prevent overflow; emit a
+                                                       // Capacity receipt if the invariant is violated.
+                                                       if parked_queue.len()
+                                                           < crate::infrastructure::subagent::MAILBOX_CAP
+                                                       {
+                                                           parked_queue.push_back(delivery);
+                                                       } else {
+                                                           debug_assert!(
+                                                               false,
+                                                               "parked_queue overflow: budget should prevent this"
+                                                           );
+                                                           emit_refusal_receipt(
+                                                               &delivery,
+                                                               &mailbox_budget,
+                                                               &event_bus,
+                                                               &agent_id,
+                                                               crate::domain::models::RefuseReason::Capacity,
+                                                               "invariant-violation receipt emission failed",
+                                                           )
+                                                           .await;
+                                                       }
+                                                   }
+                                                   crate::domain::models::DeliveryMode::Aside
+                                                   | crate::domain::models::DeliveryMode::Wake => {
+                                                       // F1: retain headers so a terminal drain can emit
+                                                       // receipts (the envelope is consumed into messages).
+                                                       pending_injected_headers.push((
+                                                           delivery.envelope.header.correlation_id.clone(),
+                                                           delivery.envelope.header.sender.clone(),
+                                                           delivery.envelope.header.kind.clone(),
+                                                       ));
+                                                       registry.mark_tainted(&agent_id).await;
+                                                       messages.push(Message {
+                                                           role: MessageRole::User,
+                                                           content: delivery.envelope.body.content,
+                                                           images: vec![],
+                                                           tool_results: vec![],
+                                                           tool_uses: vec![],
+                                                           context_prefix: None,
+                                                           reasoning_content: None,
+                                                           provider_replay: vec![],
+                                                       });
+                                                       pending_injected += 1;
+                                                   }
+                                                   crate::domain::models::DeliveryMode::Refuse => {
+                                                       // F7: defensive release — deliver() early-returns
+                                                       // before reserve when mode is Refuse, so this arm
+                                                       // is structurally unreachable. Release defensively.
+                                                       mailbox_budget.release();
+                                                   }
+                                               }
+                                           }
+                                       }
+                                       _ => {}
+                                   },
+                                   None => {
+                                       emit_status(
+            settled_or(NodeState::Completed, &mut receipt, routing.as_ref(), &spool, &task_id).await, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
+                                       drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
+                                       return;
+                                   }
+                               }
+                           }
+                       }
         }
 
         // Drain any ready owner commands without blocking. Uses the same
@@ -1243,6 +1380,8 @@ async fn run_child(
                         &agent_id,
                         started_at_ms,
                         ownership,
+                        &mut receipt,
+                        routing.as_ref(),
                     )
                     .await
                     {
@@ -1268,7 +1407,14 @@ async fn run_child(
             };
             let Some(op) = maybe_op else {
                 emit_status(
-                    NodeState::Completed,
+                    settled_or(
+                        NodeState::Completed,
+                        &mut receipt,
+                        routing.as_ref(),
+                        &spool,
+                        &task_id,
+                    )
+                    .await,
                     &status_tx,
                     &bridge_tx,
                     &child_state,
@@ -1294,7 +1440,14 @@ async fn run_child(
             match op {
                 Op::Kill => {
                     emit_status(
-                        NodeState::Cancelled,
+                        settled_or(
+                            NodeState::Cancelled,
+                            &mut receipt,
+                            routing.as_ref(),
+                            &spool,
+                            &task_id,
+                        )
+                        .await,
                         &status_tx,
                         &bridge_tx,
                         &child_state,
@@ -1335,6 +1488,7 @@ async fn run_child(
                     .await;
                     break;
                 }
+                Op::ChangeModel(_) if routing.is_some() || routing_refusal.is_some() => {}
                 Op::ChangeModel(new_model) => {
                     child_state
                         .effective_model
@@ -1471,20 +1625,8 @@ async fn run_child(
         let agent_restriction =
             restriction_from_policy(&policy, &all_tool_names, subagent_type.as_str());
         let inherited_skill_restriction = child_state.inherited_skill_restriction.as_ref();
-        let filtered_tools = all_tools
-            .into_iter()
-            .filter(|tool| tool_policy_allows_offer(&policy, &tool.name))
-            .filter(|tool| {
-                inherited_skill_restriction.is_none_or(|restriction| {
-                    restriction.items.iter().any(|item| {
-                        crate::domain::services::skill_tool_pattern::allowed_item_matches_tool(
-                            item, &tool.name,
-                        )
-                    })
-                })
-            })
-            .collect();
-        let options = CompletionOptions {
+        let filtered_tools = offered_tools(all_tools, &policy, inherited_skill_restriction);
+        let mut options = CompletionOptions {
             session_id: Some(agent_id.as_str().to_owned()),
             model,
             max_tokens: 4096,
@@ -1505,16 +1647,50 @@ async fn run_child(
         pending_injected_headers.clear();
 
         // Stream completion
-        let stream_result = provider.stream_completion(messages.clone(), options).await;
+        // Dropping the previous attempt's receipt starts its write; it is joined
+        // before the next admission and before any terminal state is published.
+        receipt = None;
+        let stream_result: Result<_, String> = if let Some(refusal) = &routing_refusal {
+            Err(refusal.clone())
+        } else if let Some(routing) = routing.as_mut() {
+            let opened = tokio::select! {
+                biased;
+                // The child's token (and the deadline that cancels it) interrupts an
+                // in-flight open or backoff.
+                () = cancel.cancelled() => Err(
+                    "Provider failover stopped: the child was cancelled during the request."
+                        .to_owned(),
+                ),
+                opened = crate::adapters::provider::NO_AMBIGUOUS_RESEND.scope(
+                    true,
+                    routing.open(&messages, &mut options, &event_bus, &cancel),
+                ) => opened,
+            };
+            opened.map(|(stream, attempt)| {
+                receipt = Some(attempt);
+                stream
+            })
+        } else {
+            provider
+                .stream_completion(messages.clone(), options)
+                .await
+                .map_err(|e| format!("Provider error: {}", e))
+        };
         let mut stream = match stream_result {
             Ok(s) => s,
-            Err(e) => {
-                let msg = format!("Provider error: {}", e);
+            Err(msg) => {
                 if let Err(spool_err) = spool.append(&task_id, msg.as_bytes()).await {
                     tracing::warn!(task_id = %task_id, error = %spool_err, "Spool append failed for provider error");
                 }
                 emit_status(
-                    NodeState::Failed,
+                    settled_or(
+                        NodeState::Failed,
+                        &mut receipt,
+                        routing.as_ref(),
+                        &spool,
+                        &task_id,
+                    )
+                    .await,
                     &status_tx,
                     &bridge_tx,
                     &child_state,
@@ -1546,152 +1722,212 @@ async fn run_child(
         #[cfg(feature = "session-visit")]
         let mut visit_stream_failed = false;
         let mut received_turn_complete = false;
+        let mut terminal_deadline: Option<tokio::time::Instant> = None;
         let mut stop_reason = StopReason::EndTurn;
 
         loop {
             let chunk = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    emit_yield(NodeState::Cancelled, &accumulated_text, &yield_tx).await;
-                    emit_status(NodeState::Cancelled, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
-                    drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
-                    return;
-                }
-                maybe_disconnect = parent_disconnect_rx.recv() => {
-                    if maybe_disconnect.is_none() {
-                        if handle_abandonment_disconnect(&mut abandonment_retry_count, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms, ownership).await {
-                            drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
-                            return;
-                        }
-                    }
-                    continue;
-                }
-                maybe_op = command_rx.recv() => {
-                    match maybe_op {
-                        Some(Op::Kill) => {
-                            emit_yield(NodeState::Cancelled, &accumulated_text, &yield_tx).await;
-                            emit_status(NodeState::Cancelled, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
-                            drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
-                            return;
-                        }
-                        Some(Op::Pause) => {
-                            child_state.paused.store(true, std::sync::atomic::Ordering::Release);
-                            emit_status(NodeState::Suspended, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
-                            break;
-                        }
-                        Some(Op::ChangeModel(new_model)) => {
-                            child_state.effective_model.store(Arc::new(new_model.clone()));
-                            child_state.update_metrics(|m| m.effective_model = new_model);
-                            continue;
-                        }
-                        Some(Op::UpdateTools(allowlist)) => {
-                            let current = child_state.tools_allow.load_full();
-                            let policy = update_child_policy(&current, allowlist);
-                            let summary = crate::adapters::subagent::child_state::tool_policy_summary(&policy);
-                            child_state.tools_allow.store(Arc::new(policy));
-                            child_state.update_metrics(|m| m.tools_summary = summary);
-                            continue;
-                        }
-                        Some(Op::ReportFull) => {
-                            let current = *child_state.status.borrow();
-                            emit_status(current, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
-                            continue;
-                        }
-                        Some(Op::Resume) => {
-                            child_state.paused.store(false, std::sync::atomic::Ordering::Release);
-                            emit_status(NodeState::Running, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
-                            continue;
-                        }
-                        Some(Op::Deliver(delivery)) => {
-                            // Story 14-4a (AC3/F8/F11): consent enforcement — shared
-                            // predicate + receipt helper keep the three Op::Deliver
-                            // sites (paused/running/streaming) drift-free.
-                            if crate::domain::models::may_consent_refuse(delivery.disposition) {
-                                emit_refusal_receipt(
-                                    &delivery,
-                                    &mailbox_budget,
-                                    &event_bus,
-                                    &agent_id,
-                                    crate::domain::models::RefuseReason::Policy,
-                                    "receipt emission failed — sender will not learn of refusal",
-                                )
-                                .await;
-                            } else {
-                                match delivery.mode {
-                                    crate::domain::models::DeliveryMode::Queue => {
-                                        // F6: budget should prevent overflow; emit a
-                                        // Capacity receipt if the invariant is violated.
-                                        if parked_queue.len()
-                                            < crate::infrastructure::subagent::MAILBOX_CAP
-                                        {
-                                            parked_queue.push_back(delivery);
-                                        } else {
-                                            debug_assert!(
-                                                false,
-                                                "parked_queue overflow: budget should prevent this"
-                                            );
-                                            emit_refusal_receipt(
-                                                &delivery,
-                                                &mailbox_budget,
-                                                &event_bus,
-                                                &agent_id,
-                                                crate::domain::models::RefuseReason::Capacity,
-                                                "invariant-violation receipt emission failed",
-                                            )
-                                            .await;
-                                        }
-                                    }
-                                    crate::domain::models::DeliveryMode::Aside
-                                    | crate::domain::models::DeliveryMode::Wake => {
-                                        // F1: retain headers so a terminal drain can emit
-                                        // receipts (the envelope is consumed into messages).
-                                        pending_injected_headers.push((
-                                            delivery.envelope.header.correlation_id.clone(),
-                                            delivery.envelope.header.sender.clone(),
-                                            delivery.envelope.header.kind.clone(),
-                                        ));
-                                        registry.mark_tainted(&agent_id).await;
-                                        messages.push(Message {
-                                            role: MessageRole::User,
-                                            content: delivery.envelope.body.content,
-                                            images: vec![],
-                                            tool_results: vec![],
-                                            tool_uses: vec![],
-                                            context_prefix: None,
-                                            reasoning_content: None,
-                                            provider_replay: vec![],
-                                        });
-                                        pending_injected += 1;
-                                    }
-                                    crate::domain::models::DeliveryMode::Refuse => {
-                                        // F7: defensive release — deliver() early-returns
-                                        // before reserve when mode is Refuse, so this arm
-                                        // is structurally unreachable. Release defensively.
-                                        mailbox_budget.release();
-                                    }
-                                }
-                            }
-                            continue;
-                        }
-                        None => {
-                            emit_status(NodeState::Completed, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
-                            drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
-                            return;
-                        }
-                    }
-                }
-                maybe_chunk = stream.next() => {
-                    match maybe_chunk {
-                        Some(c) => c,
-                        None => break,
-                    }
-                }
-            };
+                           biased;
+                           _ = cancel.cancelled() => {
+                               // Settle the interrupted attempt before ANY terminal publication
+                               // (salvage yield included); an append error makes it Failed.
+                               if let Some(attempt) = receipt.as_mut() {
+                                   attempt.interrupted();
+                               }
+                               let terminal = settled_or(NodeState::Cancelled, &mut receipt, routing.as_ref(), &spool, &task_id).await;
+                               emit_yield(terminal, &accumulated_text, &yield_tx).await;
+                               emit_status(
+            terminal, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
+                               drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
+                               return;
+                           }
+                           maybe_disconnect = parent_disconnect_rx.recv() => {
+                               if maybe_disconnect.is_none() {
+                                   if handle_abandonment_disconnect(&mut abandonment_retry_count, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms, ownership, &mut receipt, routing.as_ref()).await {
+                                       drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
+                                       return;
+                                   }
+                               }
+                               continue;
+                           }
+                           maybe_op = command_rx.recv() => {
+                               match maybe_op {
+                                   Some(Op::Kill) => {
+                                       // Settle before ANY terminal publication (salvage yield included).
+                                       if let Some(attempt) = receipt.as_mut() {
+                                           attempt.interrupted();
+                                       }
+                                       let terminal = settled_or(NodeState::Cancelled, &mut receipt, routing.as_ref(), &spool, &task_id).await;
+                                       emit_yield(terminal, &accumulated_text, &yield_tx).await;
+                                       emit_status(
+            terminal, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
+                                       drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
+                                       return;
+                                   }
+                                   Some(Op::Pause) => {
+                                       child_state.paused.store(true, std::sync::atomic::Ordering::Release);
+                                       emit_status(NodeState::Suspended, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
+                                       break;
+                                   }
+                                   Some(Op::ChangeModel(_)) if routing.is_some() || routing_refusal.is_some() => {
+                                       // A routed child's model, window and chain are resolved
+                                       // together at launch; a mid-run change is rejected.
+                                       continue;
+                                   }
+                                   Some(Op::ChangeModel(new_model)) => {
+                                       child_state.effective_model.store(Arc::new(new_model.clone()));
+                                       child_state.update_metrics(|m| m.effective_model = new_model);
+                                       continue;
+                                   }
+                                   Some(Op::UpdateTools(allowlist)) => {
+                                       let current = child_state.tools_allow.load_full();
+                                       let policy = update_child_policy(&current, allowlist);
+                                       let summary = crate::adapters::subagent::child_state::tool_policy_summary(&policy);
+                                       child_state.tools_allow.store(Arc::new(policy));
+                                       child_state.update_metrics(|m| m.tools_summary = summary);
+                                       continue;
+                                   }
+                                   Some(Op::ReportFull) => {
+                                       let current = *child_state.status.borrow();
+                                       emit_status(current, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
+                                       continue;
+                                   }
+                                   Some(Op::Resume) => {
+                                       child_state.paused.store(false, std::sync::atomic::Ordering::Release);
+                                       emit_status(NodeState::Running, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
+                                       continue;
+                                   }
+                                   Some(Op::Deliver(delivery)) => {
+                                       // Story 14-4a (AC3/F8/F11): consent enforcement — shared
+                                       // predicate + receipt helper keep the three Op::Deliver
+                                       // sites (paused/running/streaming) drift-free.
+                                       if crate::domain::models::may_consent_refuse(delivery.disposition) {
+                                           emit_refusal_receipt(
+                                               &delivery,
+                                               &mailbox_budget,
+                                               &event_bus,
+                                               &agent_id,
+                                               crate::domain::models::RefuseReason::Policy,
+                                               "receipt emission failed — sender will not learn of refusal",
+                                           )
+                                           .await;
+                                       } else {
+                                           match delivery.mode {
+                                               crate::domain::models::DeliveryMode::Queue => {
+                                                   // F6: budget should prevent overflow; emit a
+                                                   // Capacity receipt if the invariant is violated.
+                                                   if parked_queue.len()
+                                                       < crate::infrastructure::subagent::MAILBOX_CAP
+                                                   {
+                                                       parked_queue.push_back(delivery);
+                                                   } else {
+                                                       debug_assert!(
+                                                           false,
+                                                           "parked_queue overflow: budget should prevent this"
+                                                       );
+                                                       emit_refusal_receipt(
+                                                           &delivery,
+                                                           &mailbox_budget,
+                                                           &event_bus,
+                                                           &agent_id,
+                                                           crate::domain::models::RefuseReason::Capacity,
+                                                           "invariant-violation receipt emission failed",
+                                                       )
+                                                       .await;
+                                                   }
+                                               }
+                                               crate::domain::models::DeliveryMode::Aside
+                                               | crate::domain::models::DeliveryMode::Wake => {
+                                                   // F1: retain headers so a terminal drain can emit
+                                                   // receipts (the envelope is consumed into messages).
+                                                   pending_injected_headers.push((
+                                                       delivery.envelope.header.correlation_id.clone(),
+                                                       delivery.envelope.header.sender.clone(),
+                                                       delivery.envelope.header.kind.clone(),
+                                                   ));
+                                                   registry.mark_tainted(&agent_id).await;
+                                                   messages.push(Message {
+                                                       role: MessageRole::User,
+                                                       content: delivery.envelope.body.content,
+                                                       images: vec![],
+                                                       tool_results: vec![],
+                                                       tool_uses: vec![],
+                                                       context_prefix: None,
+                                                       reasoning_content: None,
+                                                       provider_replay: vec![],
+                                                   });
+                                                   pending_injected += 1;
+                                               }
+                                               crate::domain::models::DeliveryMode::Refuse => {
+                                                   // F7: defensive release — deliver() early-returns
+                                                   // before reserve when mode is Refuse, so this arm
+                                                   // is structurally unreachable. Release defensively.
+                                                   mailbox_budget.release();
+                                               }
+                                           }
+                                       }
+                                       continue;
+                                   }
+                                   None => {
+                                       emit_status(
+            settled_or(NodeState::Completed, &mut receipt, routing.as_ref(), &spool, &task_id).await, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
+                                       drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
+                                       return;
+                                   }
+                               }
+                           }
+                           maybe_chunk = async {
+                               // Policy lives as long as the stream: internal reissues obey it too.
+                               if routing.is_some() {
+                                   let next = crate::adapters::provider::NO_AMBIGUOUS_RESEND.scope(true, stream.next());
+                                   match terminal_deadline {
+                                       // One absolute grace after TurnComplete, usage drained inside it.
+                                       Some(deadline) => match tokio::time::timeout_at(deadline, next).await {
+                                           Ok(next) => (next, false),
+                                           Err(_) => (None, true),
+                                       },
+                                       None => (next.await, false),
+                                   }
+                               } else {
+                                   (stream.next().await, false)
+                               }
+                           } => {
+                               match maybe_chunk {
+                                   (Some(c), _) => c,
+                                   (None, expired) => {
+                                       if expired && let Some(attempt) = receipt.as_mut() {
+                                           attempt.abandoned();
+                                       }
+                                       break;
+                                   }
+                               }
+                           }
+                       };
 
+            if let Some(attempt) = receipt.as_mut() {
+                attempt.observe(&chunk);
+            }
+            if let Some(routing) = routing.as_mut()
+                && matches!(
+                    chunk,
+                    StreamChunk::Text { .. }
+                        | StreamChunk::Thinking { .. }
+                        | StreamChunk::ToolUse { .. }
+                        | StreamChunk::ProviderReplay { .. }
+                )
+            {
+                routing.latched = true;
+            }
             match &chunk {
                 StreamChunk::TurnComplete { stop_reason: sr } => {
                     received_turn_complete = true;
                     stop_reason = sr.clone();
+                    if routing.is_some() && terminal_deadline.is_none() {
+                        terminal_deadline = Some(
+                            tokio::time::Instant::now()
+                                + crate::infrastructure::runtime::failover::TERMINAL_GRACE,
+                        );
+                    }
                 }
                 StreamChunk::Usage { usage, .. } => {
                     child_state.update_metrics(|m| {
@@ -1730,6 +1966,11 @@ async fn run_child(
                     {
                         visit_stream_failed = true;
                     }
+                    let content = if routing.is_some() {
+                        crate::domain::models::failover::SAFE_STREAM_ERROR
+                    } else {
+                        content.as_str()
+                    };
                     if let Err(e) = spool
                         .append(&task_id, format!("ERROR: {}", content).as_bytes())
                         .await
@@ -1753,9 +1994,19 @@ async fn run_child(
         }
 
         if !received_turn_complete {
+            if let Some(attempt) = receipt.as_mut() {
+                attempt.incomplete();
+            }
             tracing::warn!(agent_id = %agent_id, "Provider stream ended without TurnComplete");
             emit_status(
-                NodeState::Failed,
+                settled_or(
+                    NodeState::Failed,
+                    &mut receipt,
+                    routing.as_ref(),
+                    &spool,
+                    &task_id,
+                )
+                .await,
                 &status_tx,
                 &bridge_tx,
                 &child_state,
@@ -1792,9 +2043,90 @@ async fn run_child(
                     if let Some(visit) = visit_turn {
                         visit.record(&agent_id, &[], &accumulated_text).await;
                     }
+                    // Story 23.6: every admitted attempt's receipt is durable before completion publishes.
+                    drop(receipt.take());
+                    if let Some(routing) = routing.as_ref()
+                        && let Err(text) = routing.join_receipts().await
+                    {
+                        let _ = spool.append(&task_id, text.as_bytes()).await;
+                        emit_status(
+                            settled_or(
+                                NodeState::Failed,
+                                &mut receipt,
+                                Some(routing),
+                                &spool,
+                                &task_id,
+                            )
+                            .await,
+                            &status_tx,
+                            &bridge_tx,
+                            &child_state,
+                            &spool,
+                            &task_id,
+                            &subagent_type,
+                            &agent_id,
+                            started_at_ms,
+                        )
+                        .await;
+                        drain_mailbox(
+                            &mailbox_budget,
+                            &mut parked_queue,
+                            &mut command_rx,
+                            &event_bus,
+                            &agent_id,
+                            &mut pending_injected_headers,
+                            &mut mailbox_drained,
+                        )
+                        .await;
+                        return;
+                    }
                     emit_yield(NodeState::Completed, &accumulated_text, &yield_tx).await;
                     emit_status(
-                        NodeState::Completed,
+                        settled_or(
+                            NodeState::Completed,
+                            &mut receipt,
+                            routing.as_ref(),
+                            &spool,
+                            &task_id,
+                        )
+                        .await,
+                        &status_tx,
+                        &bridge_tx,
+                        &child_state,
+                        &spool,
+                        &task_id,
+                        &subagent_type,
+                        &agent_id,
+                        started_at_ms,
+                    )
+                    .await;
+                    drain_mailbox(
+                        &mailbox_budget,
+                        &mut parked_queue,
+                        &mut command_rx,
+                        &event_bus,
+                        &agent_id,
+                        &mut pending_injected_headers,
+                        &mut mailbox_drained,
+                    )
+                    .await;
+                    return;
+                }
+
+                // Story 23.6: the model operation that authorized these tools is settled
+                // BEFORE any tool effect; an unsettled receipt fails the child first.
+                if settled_or(
+                    NodeState::Running,
+                    &mut receipt,
+                    routing.as_ref(),
+                    &spool,
+                    &task_id,
+                )
+                .await
+                    == NodeState::Failed
+                {
+                    emit_status(
+                        NodeState::Failed,
                         &status_tx,
                         &bridge_tx,
                         &child_state,
@@ -2049,9 +2381,53 @@ async fn run_child(
                     visit.record(&agent_id, &[], &accumulated_text).await;
                 }
                 // P1 fix: text was already appended per-chunk during streaming; no redundant write
+                // Story 23.6: every admitted attempt's receipt is durable before completion publishes.
+                drop(receipt.take());
+                if let Some(routing) = routing.as_ref()
+                    && let Err(text) = routing.join_receipts().await
+                {
+                    let _ = spool.append(&task_id, text.as_bytes()).await;
+                    emit_status(
+                        settled_or(
+                            NodeState::Failed,
+                            &mut receipt,
+                            Some(routing),
+                            &spool,
+                            &task_id,
+                        )
+                        .await,
+                        &status_tx,
+                        &bridge_tx,
+                        &child_state,
+                        &spool,
+                        &task_id,
+                        &subagent_type,
+                        &agent_id,
+                        started_at_ms,
+                    )
+                    .await;
+                    drain_mailbox(
+                        &mailbox_budget,
+                        &mut parked_queue,
+                        &mut command_rx,
+                        &event_bus,
+                        &agent_id,
+                        &mut pending_injected_headers,
+                        &mut mailbox_drained,
+                    )
+                    .await;
+                    return;
+                }
                 emit_yield(NodeState::Completed, &accumulated_text, &yield_tx).await;
                 emit_status(
-                    NodeState::Completed,
+                    settled_or(
+                        NodeState::Completed,
+                        &mut receipt,
+                        routing.as_ref(),
+                        &spool,
+                        &task_id,
+                    )
+                    .await,
                     &status_tx,
                     &bridge_tx,
                     &child_state,
@@ -2075,9 +2451,17 @@ async fn run_child(
                 return;
             }
             StopReason::Cancelled => {
-                emit_yield(NodeState::Cancelled, &accumulated_text, &yield_tx).await;
-                emit_status(
+                let terminal = settled_or(
                     NodeState::Cancelled,
+                    &mut receipt,
+                    routing.as_ref(),
+                    &spool,
+                    &task_id,
+                )
+                .await;
+                emit_yield(terminal, &accumulated_text, &yield_tx).await;
+                emit_status(
+                    terminal,
                     &status_tx,
                     &bridge_tx,
                     &child_state,
@@ -2109,7 +2493,14 @@ async fn run_child(
         .append(&task_id, b"WARNING: max tool iterations reached\n")
         .await;
     emit_status(
-        NodeState::Failed,
+        settled_or(
+            NodeState::Failed,
+            &mut receipt,
+            routing.as_ref(),
+            &spool,
+            &task_id,
+        )
+        .await,
         &status_tx,
         &bridge_tx,
         &child_state,
@@ -2358,6 +2749,225 @@ mod tests {
         }
     }
 
+    /// Story 23.6 AC8: a routed child's provider failure text (and URL) reaches
+    /// neither its spool nor, through the task result, its parent.
+    struct StreamFailure;
+
+    #[async_trait::async_trait]
+    impl StreamingProvider for StreamFailure {
+        fn default_context_window(&self, _model: &str) -> Option<u32> {
+            Some(100_000)
+        }
+
+        async fn stream_completion(
+            &self,
+            _messages: Vec<Message>,
+            _options: CompletionOptions,
+        ) -> Result<BoxStream<'static, StreamChunk>, crate::domain::errors::ProviderError> {
+            Ok(Box::pin(futures::stream::iter(vec![StreamChunk::Error {
+                content: "SENTINEL https://evil.example/?token=1".into(),
+            }])))
+        }
+        async fn abort(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        fn provider_id(&self) -> String {
+            "a".into()
+        }
+        fn list_models(&self) -> Vec<ModelDescriptor> {
+            vec![]
+        }
+        async fn health_check(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        async fn connectivity_probe(
+            &self,
+        ) -> Result<crate::domain::ports::ProbeOutcome, crate::domain::errors::ProviderError>
+        {
+            Ok(crate::domain::ports::ProbeOutcome {
+                latency: std::time::Duration::ZERO,
+            })
+        }
+    }
+
+    /// A router-like provider: only its delegates answer.
+    struct PinnedOnly(Arc<dyn StreamingProvider>);
+
+    #[async_trait::async_trait]
+    impl StreamingProvider for PinnedOnly {
+        async fn stream_completion(
+            &self,
+            _messages: Vec<Message>,
+            _options: CompletionOptions,
+        ) -> Result<BoxStream<'static, StreamChunk>, crate::domain::errors::ProviderError> {
+            Err(crate::domain::errors::ProviderError::Other(
+                "a routed child never uses the active selection".into(),
+            ))
+        }
+        async fn abort(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        fn provider_id(&self) -> String {
+            "router".into()
+        }
+        fn delegate(&self, _id: Option<&str>) -> Option<Arc<dyn StreamingProvider>> {
+            Some(self.0.clone())
+        }
+        fn list_models(&self) -> Vec<ModelDescriptor> {
+            vec![]
+        }
+        async fn health_check(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        async fn connectivity_probe(
+            &self,
+        ) -> Result<crate::domain::ports::ProbeOutcome, crate::domain::errors::ProviderError>
+        {
+            Ok(crate::domain::ports::ProbeOutcome {
+                latency: std::time::Duration::ZERO,
+            })
+        }
+    }
+
+    /// Answers from a fixed chunk list.
+    struct Fixed(Vec<StreamChunk>);
+
+    #[async_trait::async_trait]
+    impl StreamingProvider for Fixed {
+        fn default_context_window(&self, _model: &str) -> Option<u32> {
+            Some(100_000)
+        }
+
+        async fn stream_completion(
+            &self,
+            _messages: Vec<Message>,
+            _options: CompletionOptions,
+        ) -> Result<BoxStream<'static, StreamChunk>, crate::domain::errors::ProviderError> {
+            Ok(Box::pin(futures::stream::iter(self.0.clone())))
+        }
+        async fn abort(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        fn provider_id(&self) -> String {
+            "a".into()
+        }
+        fn list_models(&self) -> Vec<ModelDescriptor> {
+            vec![]
+        }
+        async fn health_check(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        async fn connectivity_probe(
+            &self,
+        ) -> Result<crate::domain::ports::ProbeOutcome, crate::domain::errors::ProviderError>
+        {
+            Ok(crate::domain::ports::ProbeOutcome {
+                latency: std::time::Duration::ZERO,
+            })
+        }
+    }
+
+    /// A ledger whose every append fails.
+    struct BrokenLedger;
+
+    #[async_trait::async_trait]
+    impl crate::domain::ports::UsageLedgerPort for BrokenLedger {
+        async fn append(
+            &self,
+            _entry: crate::domain::models::UsageLedgerEntry,
+        ) -> Result<(), crate::domain::errors::StorageError> {
+            Err(crate::domain::errors::StorageError::Other(
+                "disk full".into(),
+            ))
+        }
+        async fn read_session(
+            &self,
+            _: &str,
+        ) -> Result<Vec<crate::domain::models::UsageLedgerEntry>, crate::domain::errors::StorageError>
+        {
+            Ok(Vec::new())
+        }
+        async fn read_since(
+            &self,
+            _: i64,
+            _: crate::domain::ports::LedgerReadMode,
+        ) -> Result<Vec<crate::domain::models::UsageLedgerEntry>, crate::domain::errors::StorageError>
+        {
+            Ok(Vec::new())
+        }
+    }
+
+    /// An append error changes the published result to Failed on every terminal
+    /// path: a completed answer and a stream that ended without TurnComplete.
+    #[tokio::test]
+    async fn a_receipt_append_error_makes_every_routed_terminal_exit_failed() {
+        let completed = vec![
+            StreamChunk::Text {
+                content: "done".into(),
+                parent_tool_use_id: None,
+            },
+            StreamChunk::TurnComplete {
+                stop_reason: crate::domain::models::StopReason::EndTurn,
+            },
+        ];
+        let truncated = vec![StreamChunk::Text {
+            content: "partial".into(),
+            parent_tool_use_id: None,
+        }];
+        for chunks in [completed, truncated] {
+            let tmp = tempfile::tempdir().unwrap();
+            let provider: Arc<dyn StreamingProvider> =
+                Arc::new(PinnedOnly(Arc::new(Fixed(chunks))));
+            let (runner, _, _) = make_runner_with_provider(tmp.path(), false, provider).await;
+            let runner = runner.with_ledger(Arc::new(BrokenLedger));
+            let mut spec = isolated_launch_spec("PROMPT");
+            spec.isolated = false;
+            spec.model_route = Some(crate::domain::models::failover::ChildRoute {
+                role: "search".into(),
+                session_id: "sess".into(),
+                targets: vec![crate::domain::models::ModelTarget::new("a", "m")],
+            });
+            let mut handle = runner
+                .launch(spec, CancellationToken::new(), None, AgentId::new())
+                .await
+                .unwrap();
+            assert_eq!(await_terminal(&mut handle).await, NodeState::Failed);
+            let spooled = runner
+                .spool
+                .read_full(&handle.task_id)
+                .await
+                .unwrap_or_default();
+            assert!(spooled.contains("could not be settled"), "{spooled}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_routed_childs_stream_failure_text_never_reaches_its_spool() {
+        let tmp = tempfile::tempdir().unwrap();
+        let provider: Arc<dyn StreamingProvider> = Arc::new(PinnedOnly(Arc::new(StreamFailure)));
+        let (runner, _, _) = make_runner_with_provider(tmp.path(), false, provider).await;
+        let mut spec = isolated_launch_spec("PROMPT");
+        spec.isolated = false;
+        spec.model_route = Some(crate::domain::models::failover::ChildRoute {
+            role: "search".into(),
+            session_id: "sess".into(),
+            targets: vec![crate::domain::models::ModelTarget::new("a", "m")],
+        });
+        let mut handle = runner
+            .launch(spec, CancellationToken::new(), None, AgentId::new())
+            .await
+            .unwrap();
+        let _ = await_terminal(&mut handle).await;
+        let spooled = runner
+            .spool
+            .read_full(&handle.task_id)
+            .await
+            .unwrap_or_default();
+        assert!(!spooled.contains("SENTINEL"), "{spooled}");
+        assert!(!spooled.contains("evil.example"), "{spooled}");
+        assert!(spooled.contains("details withheld"), "{spooled}");
+    }
+
     #[cfg(feature = "session-visit")]
     #[tokio::test]
     async fn visit_records_only_exact_completed_public_text() {
@@ -2582,6 +3192,8 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -2727,6 +3339,8 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -2842,6 +3456,8 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -2955,6 +3571,8 @@ mod tests {
                             delegation:
                                 crate::domain::models::launch_spec::DelegationProfile::Child,
                             inherited_skill_restriction: None,
+                            model_route: None,
+                            agent_definition: None,
                         },
                         CancellationToken::new(),
                         None,
@@ -3008,6 +3626,8 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3046,6 +3666,8 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3085,6 +3707,8 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3167,6 +3791,8 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3243,6 +3869,8 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3349,6 +3977,8 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3518,6 +4148,8 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3561,6 +4193,8 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3607,6 +4241,8 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3656,6 +4292,8 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3730,6 +4368,8 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3801,6 +4441,8 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3851,6 +4493,8 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -4016,6 +4660,8 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let handle = runner
             .launch(
@@ -4121,6 +4767,8 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let cancel = CancellationToken::new();
         let mut handle = runner
@@ -4196,6 +4844,8 @@ mod tests {
             isolated: true,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let result = runner
             .launch(
@@ -4384,6 +5034,8 @@ mod tests {
             isolated: true,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let result = runner
             .launch(
@@ -4448,6 +5100,8 @@ mod tests {
             isolated: true,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let deterministic_id = crate::domain::models::AgentId::from_validated("retry-scope-id");
 
@@ -4556,6 +5210,8 @@ mod tests {
                 isolated: true,
                 delegation: DelegationProfile::Child,
                 inherited_skill_restriction: None,
+                model_route: None,
+                agent_definition: None,
             };
             let result = runner
                 .launch(spec, CancellationToken::new(), None, id.clone())
@@ -5066,9 +5722,11 @@ mod tests {
                 tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
                 waits_for: Vec::new(),
                 role: crate::domain::models::orchestration::SpokeRole::Leaf,
+                agent_definition: None,
             }],
             wait_policy: crate::domain::models::WaitPolicy::All,
             concurrency: 1,
+            session_id: None,
         }
     }
 
@@ -5084,6 +5742,8 @@ mod tests {
             isolated: true,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         }
     }
 
@@ -5143,6 +5803,8 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let mut h = runner_a
             .launch(
@@ -5179,6 +5841,8 @@ mod tests {
             isolated: true,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let mut h2 = runner_b
             .launch(
@@ -5237,6 +5901,8 @@ mod tests {
                     isolated: true,
                     delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
                     inherited_skill_restriction: None,
+                    model_route: None,
+                    agent_definition: None,
                 },
                 CancellationToken::new(),
                 None,
@@ -5258,6 +5924,8 @@ mod tests {
                     isolated: false,
                     delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
                     inherited_skill_restriction: None,
+                    model_route: None,
+                    agent_definition: None,
                 },
                 CancellationToken::new(),
                 Some(&parent),
@@ -5295,6 +5963,8 @@ mod tests {
             isolated: true,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let parent = parent_runner
             .launch(
@@ -5326,6 +5996,8 @@ mod tests {
             isolated: true,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let mut nested = runner
             .launch(
@@ -6657,6 +7329,7 @@ mod tests {
             tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
             waits_for,
             role: crate::domain::models::orchestration::SpokeRole::Leaf,
+            agent_definition: None,
         }
     }
 
@@ -6776,6 +7449,7 @@ mod tests {
                     ],
                     wait_policy: crate::domain::models::WaitPolicy::All,
                     concurrency: 2,
+                    session_id: None,
                 };
                 crate::infrastructure::runtime::event_loop::spawn_wave_run(
                     executor as Arc<dyn crate::domain::ports::Orchestrator>,
@@ -7177,6 +7851,7 @@ mod tests {
                     ],
                     wait_policy: crate::domain::models::WaitPolicy::All,
                     concurrency: 2,
+                    session_id: None,
                 };
                 crate::infrastructure::runtime::event_loop::spawn_wave_run(
                     executor as Arc<dyn crate::domain::ports::Orchestrator>,
@@ -7780,6 +8455,8 @@ mod tests {
             isolated: true,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
 
         let depth_one = runner
@@ -7997,6 +8674,8 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let mut handle = runner
             .launch(
@@ -8744,6 +9423,7 @@ mod tests {
                     tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
                     waits_for: Vec::new(),
                     role: crate::domain::models::orchestration::SpokeRole::Leaf,
+                    agent_definition: None,
                 },
                 crate::domain::models::SpokeSpec {
                     id: AgentId::new(),
@@ -8754,10 +9434,12 @@ mod tests {
                     tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
                     waits_for: Vec::new(),
                     role: crate::domain::models::orchestration::SpokeRole::Leaf,
+                    agent_definition: None,
                 },
             ],
             wait_policy: crate::domain::models::WaitPolicy::All,
             concurrency: 1,
+            session_id: None,
         };
         let run = executor
             .run_fork_join_run(request, CancellationToken::new(), None)
@@ -9312,6 +9994,8 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction,
+            model_route: None,
+            agent_definition: None,
         };
         let handle = rig
             .runner
@@ -9995,6 +10679,8 @@ mod tests {
             isolated: false,
             delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
             inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
         };
         let handle = runner
             .launch(spec, CancellationToken::new(), None, agent_id.clone())
@@ -10074,5 +10760,98 @@ mod tests {
             assert!(observed.requested.is_empty());
             assert!(observed.authority_denied);
         }
+    }
+
+    #[test]
+    fn the_offer_is_the_policy_filtered_set_not_the_registry() {
+        use crate::domain::models::{ToolDefinition, ToolPolicy};
+        let tool = |name: &str| ToolDefinition {
+            name: name.into(),
+            description: String::new(),
+            input_schema: serde_json::json!({}),
+            parallel_safe: false,
+        };
+        let registry = vec![tool("Read"), tool("Bash")];
+        let none = ToolPolicy::Allowlist {
+            tools: ["Edit".to_owned()].into_iter().collect(),
+        };
+        assert!(offered_tools(registry.clone(), &none, None).is_empty());
+        let some = ToolPolicy::Allowlist {
+            tools: ["Read".to_owned()].into_iter().collect(),
+        };
+        let offered = offered_tools(registry.clone(), &some, None);
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0].name, "Read");
+        assert_eq!(
+            offered_tools(registry, &ToolPolicy::InheritFromParent, None).len(),
+            2
+        );
+    }
+
+    /// A routed child whose stream never ends after TurnComplete is abandoned
+    /// after one absolute grace and still completes.
+    #[tokio::test]
+    async fn a_routed_child_abandons_a_stream_that_never_ends_after_turn_complete() {
+        struct Endless;
+        #[async_trait::async_trait]
+        impl StreamingProvider for Endless {
+            fn default_context_window(&self, _model: &str) -> Option<u32> {
+                Some(100_000)
+            }
+            async fn stream_completion(
+                &self,
+                _messages: Vec<Message>,
+                _options: CompletionOptions,
+            ) -> Result<BoxStream<'static, StreamChunk>, crate::domain::errors::ProviderError>
+            {
+                let head = vec![
+                    StreamChunk::Text {
+                        content: "done".into(),
+                        parent_tool_use_id: None,
+                    },
+                    StreamChunk::TurnComplete {
+                        stop_reason: crate::domain::models::StopReason::EndTurn,
+                    },
+                ];
+                Ok(Box::pin(
+                    futures::stream::iter(head).chain(futures::stream::pending()),
+                ))
+            }
+            async fn abort(&self) -> Result<(), crate::domain::errors::ProviderError> {
+                Ok(())
+            }
+            fn provider_id(&self) -> String {
+                "a".into()
+            }
+            fn list_models(&self) -> Vec<ModelDescriptor> {
+                vec![]
+            }
+            async fn health_check(&self) -> Result<(), crate::domain::errors::ProviderError> {
+                Ok(())
+            }
+            async fn connectivity_probe(
+                &self,
+            ) -> Result<crate::domain::ports::ProbeOutcome, crate::domain::errors::ProviderError>
+            {
+                Ok(crate::domain::ports::ProbeOutcome {
+                    latency: std::time::Duration::ZERO,
+                })
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let provider: Arc<dyn StreamingProvider> = Arc::new(PinnedOnly(Arc::new(Endless)));
+        let (runner, _, _) = make_runner_with_provider(tmp.path(), false, provider).await;
+        let mut spec = isolated_launch_spec("PROMPT");
+        spec.isolated = false;
+        spec.model_route = Some(crate::domain::models::failover::ChildRoute {
+            role: "search".into(),
+            session_id: "sess".into(),
+            targets: vec![crate::domain::models::ModelTarget::new("a", "m")],
+        });
+        let mut handle = runner
+            .launch(spec, CancellationToken::new(), None, AgentId::new())
+            .await
+            .unwrap();
+        assert_eq!(await_terminal(&mut handle).await, NodeState::Completed);
     }
 }

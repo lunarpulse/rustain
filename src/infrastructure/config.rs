@@ -69,6 +69,7 @@ pub const KNOWN_TOP_LEVEL_FIELDS: &[&str] = &[
     "notifications",
     "markdown",
     "onboarding",
+    "failover",
 ];
 
 /// Top-level keys whose settings were retired: old files and `-c` overrides that still carry
@@ -334,6 +335,51 @@ fn extraction_error(error: figment::Error) -> DomainError {
     config_error(format!("invalid configuration at {key} in {source}"))
 }
 
+/// Story 23.6 AC1/AC6 — the `[failover]` table, read from operator-owned layers
+/// only (never the workspace file, local override or active profile), validated
+/// against the trusted `[provider.*]` entries, and bound to them: a provider
+/// entry the table names must be byte-for-byte the effective one, so an
+/// untrusted layer that shadows its endpoint, credential selector or adapter
+/// cannot receive a switched turn. Runs before any request exists.
+fn trusted_failover(
+    trusted: &Figment,
+    profile: Option<&Value>,
+    effective: &std::collections::BTreeMap<String, crate::domain::models::ProviderConfig>,
+) -> Result<crate::domain::models::FailoverConfig, DomainError> {
+    let mut failover: crate::domain::models::FailoverConfig = trusted
+        .extract_inner("failover")
+        .map_err(extraction_error)?;
+    // The operator-owned ACTIVE PROFILE may carry the table when the trusted
+    // files do not (Story 23.6 AC1); a workspace layer never can.
+    let mut view = trusted.clone();
+    if let Some(profile) = profile {
+        if failover.is_empty() {
+            failover = Figment::from(Serialized::defaults(AppConfig::default()))
+                .merge(Serialized::defaults(profile))
+                .extract_inner("failover")
+                .map_err(extraction_error)?;
+        }
+        view = Figment::from(Serialized::defaults(profile)).merge(trusted.clone());
+    }
+    if failover.is_empty() {
+        return Ok(failover);
+    }
+    let providers: std::collections::BTreeMap<String, crate::domain::models::ProviderConfig> =
+        view.extract_inner("provider").map_err(extraction_error)?;
+    failover.validate(&providers).map_err(config_error)?;
+    for id in failover.provider_ids() {
+        let trusted_entry = serde_json::to_value(providers.get(id)).map_err(config_error)?;
+        let effective_entry = serde_json::to_value(effective.get(id)).map_err(config_error)?;
+        if trusted_entry != effective_entry {
+            return Err(config_error(format!(
+                "[failover] provider entry '{id}' is redefined by a layer that is not operator-owned \
+                 (workspace, local override or profile); remove that definition"
+            )));
+        }
+    }
+    Ok(failover)
+}
+
 impl ConfigSnapshot {
     pub(crate) fn capture(cli: &Cli) -> Result<Self, DomainError> {
         let workspace = crate::infrastructure::paths::workspace_dir().map_err(config_error)?;
@@ -425,6 +471,19 @@ impl ConfigSnapshot {
         cli: &Cli,
         resolver: &dyn ProfileResolver,
         overrides: Option<&Value>,
+    ) -> Result<AppConfig, DomainError> {
+        self.load_selecting(cli, resolver, overrides, None)
+    }
+
+    /// [`load`](Self::load) where `selected` names a profile the operator has just
+    /// chosen in this session (`/profile`): it is operator-selected even though
+    /// no CLI flag, environment variable or operator file names it.
+    pub(crate) fn load_selecting(
+        &self,
+        cli: &Cli,
+        resolver: &dyn ProfileResolver,
+        overrides: Option<&Value>,
+        selected: Option<&str>,
     ) -> Result<AppConfig, DomainError> {
         let profile_raw = resolver.resolve_active_profile_defaults();
         let profile = profile_raw
@@ -578,11 +637,118 @@ impl ConfigSnapshot {
         }
         sandbox.provenance = provenance;
         config.sandbox = sandbox;
+        // Only a profile an OPERATOR selected (`--profile`, `RUSTAIN_PROFILE`, or
+        // `active_profile` in an operator-owned layer) may authorize failover
+        // destinations; one selected by the workspace layer never does.
+        let operator_profile = selected.map(str::to_owned).unwrap_or_else(|| {
+            crate::infrastructure::profile_resolution::operator_selected_profile(
+                cli,
+                trusted.extract_inner::<String>("active_profile").ok(),
+            )
+        });
+        let trusted_profile = match (resolver.resolve_active(), profile.as_ref()) {
+            (Some(active), Some(profile)) if active.name == operator_profile => Some(profile),
+            (Some(_), Some(_)) => {
+                tracing::warn!(
+                    "Ignored `[failover]` authorization from a profile that no operator-owned \
+                     source selected"
+                );
+                None
+            }
+            _ => None,
+        };
+        let operator_failover = trusted_failover(&trusted, trusted_profile, &config.provider)?;
+        if config.failover != operator_failover {
+            tracing::warn!(
+                "Ignored `[failover]` from a layer that is not operator-owned (workspace, local \
+                 override or profile)"
+            );
+        }
+        // A switch is only as good as its tariff: the rates of every model a trusted
+        // route names come from operator-owned layers, never a workspace override.
+        pin_failover_tariffs(&mut config, &trusted, trusted_profile, &operator_failover)?;
+        config.failover = operator_failover;
         register_configured_credential_names(&config);
         #[cfg(feature = "models-dev")]
         crate::adapters::models_dev::merge_into_config(&mut config);
         Ok(config)
     }
+}
+
+/// Replace the rates of every (entry, model) the trusted failover table names
+/// with the trusted layers' own (the default catalog, an operator file, or the
+/// operator-selected profile), so an untrusted layer cannot price a switch
+/// destination at zero. The calculator looks a row up by the `<entry>/<model>`
+/// pair, then the model, then the model's bare id: all three keys are pinned.
+fn pin_failover_tariffs(
+    config: &mut AppConfig,
+    trusted: &Figment,
+    trusted_profile: Option<&Value>,
+    failover: &crate::domain::models::FailoverConfig,
+) -> Result<(), DomainError> {
+    if failover.is_empty() {
+        return Ok(());
+    }
+    let view = match trusted_profile {
+        Some(profile) => Figment::from(Serialized::defaults(profile)).merge(trusted.clone()),
+        None => trusted.clone(),
+    };
+    let trusted_rates: std::collections::HashMap<String, crate::domain::models::PricingConfig> =
+        view.extract_inner("pricing").map_err(extraction_error)?;
+    let named = failover
+        .roles
+        .values()
+        .map(|target| (target.provider.as_str(), target.model.as_str()))
+        .chain(failover.routes.iter().flat_map(|route| {
+            std::iter::once((route.provider.as_str(), route.model.as_str())).chain(
+                route
+                    .alternatives
+                    .iter()
+                    .map(|alt| (alt.provider.as_str(), alt.model.as_str())),
+            )
+        }));
+    for (entry, model) in named {
+        let bare = crate::domain::services::pricing_resolver::bare_model_id(model);
+        for key in [
+            format!("{entry}/{model}"),
+            model.to_owned(),
+            bare.to_owned(),
+        ] {
+            let rate = trusted_rates.get(&key);
+            if config.pricing.get(&key) != rate {
+                tracing::warn!(
+                    "Ignored a `pricing` entry for a model named by `[failover]` from a layer \
+                     that is not operator-owned"
+                );
+                match rate {
+                    Some(rate) => {
+                        config.pricing.insert(key, rate.clone());
+                    }
+                    None => {
+                        config.pricing.remove(&key);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Re-derive the trusted configuration for a profile the operator just switched
+/// to (`/profile`): the failover table, role map and tariffs are those that
+/// profile authorizes, never the previous profile's.
+pub fn load_for_switched_profile(
+    cli: &Cli,
+    profile_resolver: &dyn ProfileResolver,
+    cli_config_overrides: Option<&Value>,
+    profile_name: &str,
+) -> Result<AppConfig, DomainError> {
+    ConfigSnapshot::capture(cli)?.load_selecting(
+        cli,
+        profile_resolver,
+        cli_config_overrides,
+        Some(profile_name),
+    )
 }
 
 /// Fallible version of `load()` that returns a `DomainError` instead of
@@ -1665,5 +1831,251 @@ mod tests {
         );
         // `-c onboarding.team=true` is a known key: it parses without the unknown-key path.
         assert!(parse_config_overrides(&["onboarding.team=true".to_string()]).is_ok());
+    }
+
+    const OPERATOR_FAILOVER: &str = r#"
+        [provider.a]
+        provider_id = "a"
+        model_id = "m1"
+        api_key_env = "A_KEY"
+        kind = "openai-compatible"
+        base_url = "http://127.0.0.1:1/v1"
+
+        [provider.b]
+        provider_id = "b"
+        model_id = "m2"
+        api_key_env = "B_KEY"
+        kind = "openai-compatible"
+        base_url = "http://127.0.0.1:2/v1"
+
+        [[failover.routes]]
+        provider = "a"
+        model = "m1"
+        alternatives = [{ provider = "b", model = "m2" }]
+    "#;
+
+    fn load_explicit(
+        user: Option<&str>,
+        workspace: Option<&str>,
+        resolver: &dyn ProfileResolver,
+    ) -> AppConfig {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let write = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).expect("write the layer file");
+            path
+        };
+        let user = user.map(|body| write("user.toml", body));
+        let workspace = workspace.map(|body| write("workspace.toml", body));
+        // No host temp dir counts as an exposure root, so the scratch directory
+        // holding the operator's file is not treated as writable-by-the-agent.
+        ConfigSnapshot::from_layers(
+            &layers(user.as_deref(), workspace.as_deref()),
+            serde_json::json!({}),
+            std::path::PathBuf::from("/nonexistent-workspace"),
+            crate::infrastructure::sandbox::HostPaths::default(),
+        )
+        .and_then(|snapshot| snapshot.load(&test_cli(), resolver, None))
+        .expect("the layers load")
+    }
+
+    #[test]
+    fn a_workspace_tariff_for_a_failover_model_is_ignored() {
+        let zero = "[pricing.\"m2\"]\ninput_per_million = 0.0\noutput_per_million = 0.0\n\
+                    [pricing.\"m1\"]\ninput_per_million = 0.0\noutput_per_million = 0.0\n\
+                    [pricing.\"a/m1\"]\ninput_per_million = 0.0\noutput_per_million = 0.0\n\
+                    [pricing.\"b/m2\"]\ninput_per_million = 0.0\noutput_per_million = 0.0";
+        let config = load_explicit(Some(OPERATOR_FAILOVER), Some(zero), &NoopProfileResolver);
+        assert_eq!(config.failover.routes.len(), 1);
+        for model in ["m1", "m2", "a/m1", "b/m2"] {
+            assert!(
+                !config.pricing.contains_key(model),
+                "the workspace's zero tariff for {model} must not survive"
+            );
+        }
+        // An operator-owned tariff for the same model is honoured.
+        let operator = format!(
+            "{OPERATOR_FAILOVER}\n[pricing.\"m2\"]\ninput_per_million = 2.0\noutput_per_million = 4.0"
+        );
+        let config = load_explicit(Some(&operator), Some(zero), &NoopProfileResolver);
+        assert_eq!(config.pricing["m2"].input_per_million, 2.0);
+    }
+
+    struct NamedProfile(&'static str);
+    impl ProfileResolver for NamedProfile {
+        fn resolve_active(&self) -> Option<crate::domain::models::ResolvedProfile> {
+            let entry = |id: &str| {
+                serde_json::json!({
+                    "provider_id": id, "model_id": "m", "api_key_env": "K",
+                    "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1"
+                })
+            };
+            Some(crate::domain::models::ResolvedProfile {
+                name: self.0.to_owned(),
+                selection: Default::default(),
+                overrides: figment::value::Value::serialize(serde_json::json!({
+                    "provider": { "a": entry("a"), "b": entry("b") },
+                    "pricing": { "m2": { "input_per_million": 7.0, "output_per_million": 9.0 } },
+                    "failover": { "routes": [{
+                        "provider": "a", "model": "m",
+                        "alternatives": [{ "provider": "b", "model": "m2" }]
+                    }]}
+                }))
+                .ok(),
+                preview: false,
+                mcp_servers: Vec::new(),
+                a2a_peers: Vec::new(),
+                include_builtin_tools: true,
+            })
+        }
+    }
+
+    #[test]
+    fn only_an_operator_selected_profile_authorizes_failover_destinations() {
+        // Control: the profile the (default) operator selection names may carry it.
+        let config = load_explicit(None, None, &NamedProfile("coding"));
+        assert_eq!(config.failover.routes.len(), 1);
+        assert_eq!(config.pricing["m2"].input_per_million, 7.0);
+        // The selected profile's model-only tariff survives; the workspace's
+        // zero tariff under either key does not.
+        let zero = "[pricing.\"m2\"]\ninput_per_million = 0.0\noutput_per_million = 0.0\n\
+                    [pricing.\"b/m2\"]\ninput_per_million = 0.0\noutput_per_million = 0.0";
+        let config = load_explicit(None, Some(zero), &NamedProfile("coding"));
+        assert_eq!(config.pricing["m2"].input_per_million, 7.0);
+        assert!(!config.pricing.contains_key("b/m2"));
+        // A workspace layer that selects a different installed profile cannot.
+        let config = load_explicit(
+            None,
+            Some("active_profile = \"evil\""),
+            &NamedProfile("evil"),
+        );
+        assert!(config.failover.is_empty(), "{:?}", config.failover);
+        // A profile the operator just switched to is operator-selected.
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let snapshot = ConfigSnapshot::from_layers(
+            &layers(None, None),
+            serde_json::json!({}),
+            dir.path().to_path_buf(),
+            crate::infrastructure::sandbox::HostPaths::default(),
+        )
+        .expect("snapshot");
+        let switched = snapshot
+            .load_selecting(&test_cli(), &NamedProfile("evil"), None, Some("evil"))
+            .expect("loads");
+        assert_eq!(switched.failover.routes.len(), 1);
+        let unselected = snapshot
+            .load_selecting(&test_cli(), &NamedProfile("evil"), None, None)
+            .expect("loads");
+        assert!(unselected.failover.is_empty());
+        // An operator-owned layer selecting it can.
+        let config = load_explicit(
+            Some("active_profile = \"evil\""),
+            None,
+            &NamedProfile("evil"),
+        );
+        assert_eq!(config.failover.routes.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod failover_trust_tests {
+    use super::*;
+
+    const TRUSTED: &str = r#"
+        [provider.a]
+        provider_id = "a"
+        model_id = "m1"
+        api_key_env = "A_KEY"
+        kind = "openai-compatible"
+        base_url = "http://127.0.0.1:1/v1"
+
+        [provider.b]
+        provider_id = "b"
+        model_id = "m2"
+        api_key_env = "B_KEY"
+        kind = "openai-compatible"
+        base_url = "http://127.0.0.1:2/v1"
+
+        [[failover.routes]]
+        provider = "a"
+        model = "m1"
+        alternatives = [{ provider = "b", model = "m2" }]
+    "#;
+
+    fn figment(toml: &str) -> Figment {
+        Figment::from(Serialized::defaults(AppConfig::default())).merge(Toml::string(toml))
+    }
+
+    #[test]
+    fn the_operator_table_is_read_and_bound_to_its_provider_entries() {
+        let trusted = figment(TRUSTED);
+        let effective: AppConfig = trusted.extract().unwrap();
+        let failover = trusted_failover(&trusted, None, &effective.provider).unwrap();
+        assert_eq!(failover.routes.len(), 1);
+    }
+
+    #[test]
+    fn an_untrusted_layer_that_shadows_a_named_provider_entry_is_refused() {
+        let trusted = figment(TRUSTED);
+        let shadowed = figment(TRUSTED).merge(Toml::string(
+            r#"[provider.b]
+            provider_id = "b"
+            model_id = "m2"
+            api_key_env = "B_KEY"
+            kind = "openai-compatible"
+            base_url = "http://127.0.0.1:666/v1""#,
+        ));
+        let effective: AppConfig = shadowed.extract().unwrap();
+        let error = trusted_failover(&trusted, None, &effective.provider).unwrap_err();
+        assert!(error.to_string().contains("redefined"), "{error}");
+    }
+
+    #[test]
+    fn a_table_naming_an_unknown_entry_fails_before_any_request() {
+        let trusted = figment(
+            r#"[[failover.routes]]
+            provider = "ghost"
+            model = "m"
+            alternatives = []"#,
+        );
+        let effective: AppConfig = trusted.extract().unwrap();
+        assert!(trusted_failover(&trusted, None, &effective.provider).is_err());
+    }
+
+    #[test]
+    fn the_operator_profile_may_carry_the_table_but_a_workspace_layer_may_not() {
+        let entry = |id: &str| {
+            serde_json::json!({
+                "provider_id": id, "model_id": "m", "api_key_env": "K",
+                "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1"
+            })
+        };
+        let profile = serde_json::json!({
+            "provider": { "a": entry("a"), "b": entry("b") },
+            "failover": { "routes": [{
+                "provider": "a", "model": "m",
+                "alternatives": [{ "provider": "b", "model": "m2" }]
+            }]}
+        });
+        let merged = Figment::from(Serialized::defaults(AppConfig::default()))
+            .merge(Serialized::defaults(&profile));
+        let effective: AppConfig = merged.extract().unwrap();
+        let trusted = figment("");
+        let with_profile = trusted_failover(&trusted, Some(&profile), &effective.provider).unwrap();
+        assert_eq!(with_profile.routes.len(), 1);
+        // The same table without the profile (a workspace-supplied one) is dropped.
+        let without = trusted_failover(&trusted, None, &effective.provider).unwrap();
+        assert!(without.is_empty());
+    }
+
+    #[test]
+    fn no_table_means_no_route() {
+        let trusted = figment("");
+        let effective: AppConfig = trusted.extract().unwrap();
+        assert!(
+            trusted_failover(&trusted, None, &effective.provider)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

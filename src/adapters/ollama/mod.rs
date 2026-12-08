@@ -40,7 +40,17 @@ impl OllamaAdapter {
     /// * `model` — Model identifier (e.g., `llama3.3:70b`)
     /// * `base_url` — Ollama API base URL (defaults to `http://localhost:11434`)
     pub fn new(model: String, base_url: Option<String>) -> Result<Self, ProviderError> {
+        if let Some(base) = &base_url
+            && crate::infrastructure::utils::credential_bearing_url(base)
+        {
+            return Err(ProviderError::Other(
+                "the Ollama endpoint must be a plain origin URL without credentials, query or fragment"
+                    .into(),
+            ));
+        }
+        // A redirect would carry the request to another origin: follow none.
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| ProviderError::ConnectionFailed(e.to_string()))?;
 
@@ -134,8 +144,16 @@ impl StreamingProvider for OllamaAdapter {
             ));
         }
 
-        let request_body =
-            OllamaChatRequest::from((messages.as_slice(), &options, self.model.as_str()));
+        let request_body = OllamaChatRequest::from((
+            messages.as_slice(),
+            &options,
+            // A routed call names its own model; an empty one keeps the entry default.
+            if options.model.is_empty() {
+                self.model.as_str()
+            } else {
+                options.model.as_str()
+            },
+        ));
         let url = format!("{}/api/chat", self.base_url);
 
         tracing::debug!(
@@ -167,10 +185,10 @@ impl StreamingProvider for OllamaAdapter {
                         .text()
                         .await
                         .unwrap_or_else(|_| "unknown".to_string());
-                    Err(ProviderError::ConnectionFailed(format!(
-                        "Server error {}: {}",
-                        status_code, body
-                    )))
+                    Err(ProviderError::ServerError {
+                        status: status_code,
+                        detail: body,
+                    })
                 }
                 _ => {
                     let body = response

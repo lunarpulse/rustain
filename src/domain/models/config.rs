@@ -881,6 +881,12 @@ pub struct AppConfig {
     /// executor's static `FORK_JOIN_SPAWN_CAP` still hard-bounds all requests.
     #[serde(default = "AppConfig::default_fanout_spawn_gate_threshold")]
     pub fanout_spawn_gate_threshold: usize,
+    /// Story 23.6 — ordered provider/model alternatives and per-role models.
+    /// Operator-owned: `ConfigSnapshot::load` replaces whatever the merged layers
+    /// carried with the table read from trusted layers only, so a workspace file
+    /// or an active profile can neither add nor rebind a route.
+    #[serde(default)]
+    pub failover: crate::domain::models::failover::FailoverConfig,
 }
 
 impl AppConfig {
@@ -1078,6 +1084,7 @@ impl Default for AppConfig {
             subagents: SubagentsConfig::default(),
             fanout_spawn_gate_threshold: Self::default_fanout_spawn_gate_threshold(),
             daemon: DaemonConfig::default(),
+            failover: crate::domain::models::failover::FailoverConfig::default(),
         }
     }
 }

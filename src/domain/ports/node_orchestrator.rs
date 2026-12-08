@@ -50,6 +50,9 @@ pub struct ForkJoinRequest {
     /// Concurrency bound (semaphore permits). Capped to `spokes.len()` and the
     /// static spawn cap; externalized as config (AC4).
     pub concurrency: usize,
+    /// Story 23.6: the conversation/session owning this wave. Routed spokes carry
+    /// it into their receipts, spans and notices; `None` for unowned waves.
+    pub session_id: Option<String>,
 }
 
 /// Fork-join orchestration port. The executor impl drives children through the

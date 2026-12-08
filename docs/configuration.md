@@ -510,3 +510,42 @@ model_id = "gpt-5.5"
 api_key_env = "OPENAI_API_KEY"
 enabled = false
 ```
+
+## Provider failover and model per role (`[failover]`)
+
+Opt-in and operator-owned: the table is read only from your user config, `--config-file`,
+environment and `-c` overrides. A workspace file, local override or active profile cannot add
+or change it (the table is ignored with a warning), and a `[provider.<id>]` entry it names
+must not be redefined by those layers (config load fails). Every provider and model named
+must be an enabled `[provider.<id>]` entry; duplicates, self pairs, empty names, unknown keys
+and more than 8 alternatives are refused at load, before any request.
+
+A route is keyed by its primary pair and lists the only candidates that may receive the same
+turn, in order. Two examples:
+
+```toml
+# provider to provider
+[[failover.routes]]
+provider = "primary"
+model = "large-1"
+alternatives = [{ provider = "backup", model = "large-1" }]
+
+# model to model on one provider, plus a cheaper model for the `search` agent definition
+[[failover.routes]]
+provider = "primary"
+model = "large-1"
+alternatives = [{ provider = "primary", model = "medium-1" }]
+
+[failover.roles]
+search = { provider = "cheap", model = "small-1" }
+```
+
+A switch happens only after a settled, uncommitted attempt fails with a typed temporary rate
+limit (with a retry hint), a 500/502/503/504, or a connection that was never established, and
+only before the turn has delivered any output or run any tool. Authentication, quota, policy,
+bad-request, unknown, ambiguous-timeout and cancelled outcomes stop the turn. Each admitted
+attempt is accounted separately; under a money limit an attempt with unknown usage stops
+continuation. One notice names the old and new provider/model (stderr for `ask`). Assembly
+and the skill catalog are bounded by the smallest window on the route. A role applies to
+`task` delegations by the resolved definition's name: an explicit model on the definition wins,
+then the role mapping, then the tier default. Role mapping is read when the session starts.

@@ -25,6 +25,9 @@ mod conformance_17_2a_domain_purity;
 #[path = "../conformance_17_2a_successor.rs"]
 mod conformance_17_2a_successor;
 
+#[path = "../conformance_23_6_child_role_routing.rs"]
+mod conformance_23_6_child_role_routing;
+
 #[path = "../conformance_agent_message_bus.rs"]
 mod conformance_agent_message_bus;
 

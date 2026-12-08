@@ -76,8 +76,20 @@ pub(super) fn launch_wave_request(
     state: &mut TuiState,
     app_state: &AppState,
     conversation_id: crate::domain::models::tab::ConversationId,
-    request: crate::domain::ports::ForkJoinRequest,
+    mut request: crate::domain::ports::ForkJoinRequest,
 ) {
+    // The in-flight marker is set synchronously at launch, so two launches (two
+    // tabs) can never overlap: the second is refused, not interleaved.
+    if state.active_wave_id.is_some() {
+        let _ = app_state.event_bus.emit_domain(AppEvent::SystemNotice {
+            conversation_id: Some(conversation_id),
+            level: crate::domain::models::NoticeLevel::Warning,
+            message: "A fan-out wave is already running; wait for it or cancel it first."
+                .to_string(),
+        });
+        state.needs_redraw = true;
+        return;
+    }
     let Some(orchestrator) = app_state.orchestrator.clone() else {
         let _ = app_state.event_bus.emit_domain(AppEvent::SystemNotice {
             conversation_id: Some(conversation_id),
@@ -88,6 +100,7 @@ pub(super) fn launch_wave_request(
         return;
     };
 
+    request.session_id = Some(conversation_id.as_str().to_owned());
     let event_bus = app_state.event_bus.clone();
     let wave_cancel = tokio_util::sync::CancellationToken::new();
     state.wave_cancel = Some(wave_cancel.clone());
@@ -4304,7 +4317,7 @@ pub async fn run(
                                                 *coordinators = effective_n.min(cap.max(1));
                                             }
                                         }
-                                        match crate::adapters::tui::fanout_spec::to_request(&pending.spec, effective_model(&state, config)) {
+                                        match crate::adapters::tui::fanout_spec::to_request(&pending.spec, state.selected_model.as_deref().unwrap_or("")) {
                                             Ok(request) => {
                                                 launch_wave_request(
                                                     &mut state,
@@ -5369,6 +5382,10 @@ pub async fn run(
                                             guard.find(&agent_name).cloned()
                                         };
                                         if let Some(agent_def) = agent_def_opt {
+                                            plan_runtime.set_route_hook({
+                                                let provider = Arc::clone(&subagent_provider);
+                                                Arc::new(move |def: &crate::domain::models::agent::AgentDef, spec: &mut crate::domain::models::AgentLaunchSpec, session: &str| provider.route_spec(def, spec, session))
+                                            });
                                             let result = plan_runtime.clone().delegate_task(
                                                 &conversation_id,
                                                 &plan_id,
@@ -6292,6 +6309,15 @@ pub async fn run(
                             tracing::info!(cleared_count, "Session adapter overrides cleared on profile switch");
                         }
                         handlers::profile_switch::complete(&mut state);
+                        handlers::profile_switch::refresh_trusted_policy(
+                            &app_state.app_config,
+                            &app_state.cli_snapshot,
+                            app_state.cli_config_overrides.as_ref(),
+                            app_state.compose_snapshot.config_dir.join("profiles"),
+                            &profile_name,
+                        );
+                        config_arc = app_state.app_config.load_full();
+                        config = &config_arc;
                         hydrate_visit_deadlines!();
                         notifications::success(&mut state, NoticeSource::Profile, format!("Profile switched to '{profile_name}' — {summary}"));
                         state.needs_redraw = true;
@@ -6777,6 +6803,9 @@ pub async fn run(
         &mut streaming,
         &mut state.pending_resolved_model,
     );
+    if !super::tui_turn_lifecycle::await_outstanding_receipts().await {
+        tracing::error!("Usage receipts of interrupted calls were not all settled at quit");
+    }
 
     // Await any in-flight save before shutdown persist
     if let Some(prev) = _pending_save.take() {

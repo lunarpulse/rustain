@@ -17,6 +17,7 @@ pub mod event_bus;
 pub mod event_loop;
 mod event_loop_context;
 pub mod event_loop_render;
+pub mod failover;
 pub mod history_bridge;
 pub mod launchpad_facts;
 pub mod mission_bridge;

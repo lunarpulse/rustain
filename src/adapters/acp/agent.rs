@@ -888,6 +888,20 @@ impl RustainAcpAgent {
             temperature: None,
             tools: tools_offered,
         };
+        // Story 23.6: the operator-owned route keyed by this turn's provider and
+        // model, resolved before any request.
+        let route = crate::infrastructure::runtime::failover::TurnRoute::resolve(
+            &self.app_config.failover,
+            provider.as_ref(),
+            &options.model,
+            !options.tools.is_empty(),
+        );
+        // No daily-limit enforcement on this surface: never admit a replacement.
+        let route = if self.app_config.budget.daily_limit_usd.is_some() {
+            route.pinned()
+        } else {
+            route
+        };
 
         // Already-canceled turns never reach the provider, so they must not
         // carry the recorder either.
@@ -942,6 +956,7 @@ impl RustainAcpAgent {
                 Some(skill_activator),
                 None,
                 recording,
+                route,
             ),
         ));
         drop(tools);
@@ -1139,9 +1154,29 @@ impl RustainAcpAgent {
                         AppEvent::SystemNotice { level, message, .. } => {
                             if level == crate::domain::models::NoticeLevel::Error {
                                 let rendered = format!("Error: {message}");
+                                // A failover refusal/stop/accounting notice is not answer content.
+                                let content = acp::ContentChunk::new(acp::ContentBlock::from(
+                                    rendered.clone(),
+                                ));
+                                let update = if crate::domain::models::failover::is_failover_notice(&message) {
+                                    acp::SessionUpdate::AgentThoughtChunk(content)
+                                } else {
+                                    acp::SessionUpdate::AgentMessageChunk(content)
+                                };
+                                self.send_session_update(session_id.clone(), update).await?;
+                                assistant_notices.push(crate::domain::models::ContentBlockType::AcpNotice {
+                                    text: rendered,
+                                    after_text_bytes: assistant_text.len(),
+                                });
+                                assistant_stop_reason = DomainStopReason::Cancelled;
+                                stop_reason = Some(acp::StopReason::Refusal);
+                            } else if crate::domain::models::failover::is_failover_notice(&message) {
+                                // Story 23.6 AC8: the same client-facing channel as every
+                                // other notice; recorded as a notice, never as answer text.
+                                let rendered = format!("Notice: {message}");
                                 self.send_session_update(
                                     session_id.clone(),
-                                    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                                    acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(
                                         acp::ContentBlock::from(rendered.clone()),
                                     )),
                                 ).await?;
@@ -1149,8 +1184,6 @@ impl RustainAcpAgent {
                                     text: rendered,
                                     after_text_bytes: assistant_text.len(),
                                 });
-                                assistant_stop_reason = DomainStopReason::Cancelled;
-                                stop_reason = Some(acp::StopReason::Refusal);
                             }
                         }
                         _ => {}

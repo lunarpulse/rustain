@@ -173,6 +173,24 @@ pub fn discovery_fingerprint(
 #[cfg(any(test, feature = "test-instrumentation"))]
 pub static PROVIDER_CTOR_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+/// Story 23.6 AC6: an endpoint the operator set explicitly (or, for Anthropic,
+/// the env-derived base) must be a plain origin URL. An omitted base is the
+/// adapter's own per-kind default and is not judged here.
+fn reject_unsafe_endpoint(provider_id: &str, cfg: &ProviderConfig) -> Result<(), ProviderError> {
+    let kind = cfg.kind.as_deref().unwrap_or(provider_id);
+    if (cfg.base_url.is_some() || kind == "anthropic")
+        && crate::infrastructure::utils::credential_bearing_url(&discovery_base_url(
+            provider_id,
+            cfg,
+        ))
+    {
+        return Err(ProviderError::Other(format!(
+            "provider '{provider_id}': the endpoint must be a plain origin URL without credentials, query or fragment"
+        )));
+    }
+    Ok(())
+}
+
 /// Build a provider adapter from a `ProviderConfig` entry.
 ///
 /// Matches on `provider_id` to decide which concrete adapter to construct.
@@ -184,6 +202,9 @@ pub fn build_provider_for_config(
     #[cfg(any(test, feature = "test-instrumentation"))]
     PROVIDER_CTOR_COUNT.fetch_add(1, Ordering::Relaxed);
     let kind = cfg.kind.as_deref().unwrap_or(provider_id);
+    // Story 23.6 AC6: the RESOLVED endpoint is checked before any client exists;
+    // a credential-bearing URL is never a destination and is never echoed.
+    reject_unsafe_endpoint(provider_id, cfg)?;
     let adapter: Result<Arc<dyn StreamingProvider>, ProviderError> = match kind {
         "anthropic" => build_anthropic_from_config(cfg, None),
         "openai-codex" => build_codex_from_config(cfg),
@@ -251,6 +272,7 @@ pub fn build_provider_for_config_with_key(
     key: &str,
 ) -> Result<Arc<dyn StreamingProvider>, ProviderError> {
     let kind = cfg.kind.as_deref().unwrap_or(provider_id);
+    reject_unsafe_endpoint(provider_id, cfg)?;
     let auth = (!matches!(
         kind,
         "openai-codex" | "xai" | "xai-oauth" | "google-gemini-cli" | "github-copilot"

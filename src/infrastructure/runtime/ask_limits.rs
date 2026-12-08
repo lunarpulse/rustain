@@ -2,7 +2,7 @@
 
 mod money;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::{Future, pending, poll_fn};
 use std::num::NonZeroU64;
 use std::pin::pin;
@@ -73,6 +73,9 @@ pub struct AskExecution {
     daily_limit_usd: Option<Usd>,
     last_snapshot: Option<DailySnapshot>,
     pricing: HashMap<String, PricingConfig>,
+    /// Model id → every configured failover entry that serves it (Story 23.6):
+    /// a model id served by two entries has no model-only tariff.
+    serving: HashMap<String, BTreeSet<String>>,
     stop_tx: Option<oneshot::Sender<AskStop>>,
 }
 
@@ -131,6 +134,11 @@ impl AskExecution {
             } else {
                 HashMap::new()
             },
+            serving: if max_cost_usd.is_some() || daily_limit_usd.is_some() {
+                serving_entries(config)
+            } else {
+                HashMap::new()
+            },
             stop_tx: Some(stop_tx),
         })
     }
@@ -141,6 +149,15 @@ impl AskExecution {
 
     pub(super) fn money_configured(&self) -> bool {
         self.daily_limit_usd.is_some() || self.max_cost_usd.is_some()
+    }
+
+    /// Whether a money limit is configured and `(provider entry, model)` has no
+    /// unambiguous tariff (none at all, or its model id is shared with another
+    /// configured entry without a tariff of its own): a capped admission to it is
+    /// refused before any request rather than priced at a guess or stopped after
+    /// the spend.
+    pub(super) fn tariff_refused(&self, provider: &str, model: &str) -> bool {
+        self.money_configured() && tariff(&self.pricing, &self.serving, provider, model).is_err()
     }
 
     // A denied call never reaches this point. The driver caps the total number
@@ -229,11 +246,14 @@ impl AskExecution {
         }
         let accounting = if self.daily_limit_usd.is_some() {
             match current_budget_day() {
+                // A replacement admission re-reads the snapshot: spend settled by the
+                // previous attempt must count before the next one starts (Story 23.6).
                 Ok(day)
-                    if self
-                        .last_snapshot
-                        .as_ref()
-                        .is_some_and(|snapshot| snapshot.day == day) =>
+                    if self.admitted == 0
+                        && self
+                            .last_snapshot
+                            .as_ref()
+                            .is_some_and(|snapshot| snapshot.day == day) =>
                 {
                     Ok(())
                 }
@@ -273,10 +293,15 @@ impl AskExecution {
         entry: &UsageLedgerEntry,
     ) -> Result<(), &'static str> {
         if self.max_cost_usd.is_some() {
-            Self::add_strict_cost(&self.pricing, entry, &mut self.invocation_usd)?;
+            Self::add_strict_cost(
+                &self.pricing,
+                &self.serving,
+                entry,
+                &mut self.invocation_usd,
+            )?;
         } else if self.daily_limit_usd.is_some() {
             let mut cost = Usd::ZERO;
-            Self::add_strict_cost(&self.pricing, entry, &mut cost)?;
+            Self::add_strict_cost(&self.pricing, &self.serving, entry, &mut cost)?;
         }
         Ok(())
     }
@@ -342,7 +367,7 @@ impl AskExecution {
                 .and_then(|entries| {
                     let mut sum = Usd::ZERO;
                     for entry in &entries {
-                        Self::add_strict_cost(&self.pricing, entry, &mut sum)?;
+                        Self::add_strict_cost(&self.pricing, &self.serving, entry, &mut sum)?;
                     }
                     Ok(sum)
                 });
@@ -358,6 +383,7 @@ impl AskExecution {
 
     fn add_strict_cost(
         pricing: &HashMap<String, PricingConfig>,
+        serving: &HashMap<String, BTreeSet<String>>,
         entry: &UsageLedgerEntry,
         sum: &mut Usd,
     ) -> Result<(), &'static str> {
@@ -370,8 +396,7 @@ impl AskExecution {
             .tokens_out
             .checked_sub(reasoning)
             .ok_or("recorded reasoning usage exceeds total output usage")?;
-        let price = pricing_resolver::lookup_pricing(pricing, &entry.model)
-            .ok_or("no price is available for recorded usage")?;
+        let price = tariff(pricing, serving, &entry.provider_id, &entry.model)?;
         let decimal =
             |rate| Decimal::from_f64(rate).ok_or("usage prices must be finite and nonnegative");
         let input_rate = decimal(price.input_per_million)?;
@@ -395,6 +420,51 @@ impl AskExecution {
         sum.add_tokens(cache_read_rate, usage.cache_read_tokens.unwrap_or(0))?;
         sum.check_range()
     }
+}
+
+const AMBIGUOUS_TARIFF: &str = "the same model id is served by more than one provider entry and no tariff is configured for this entry";
+
+/// Every configured failover entry serving each model id.
+fn serving_entries(config: &AppConfig) -> HashMap<String, BTreeSet<String>> {
+    let mut serving: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut add = |provider: &str, model: &str| {
+        serving
+            .entry(model.to_owned())
+            .or_default()
+            .insert(provider.to_owned());
+    };
+    for target in config.failover.roles.values() {
+        add(&target.provider, &target.model);
+    }
+    for route in &config.failover.routes {
+        add(&route.provider, &route.model);
+        for alternative in &route.alternatives {
+            add(&alternative.provider, &alternative.model);
+        }
+    }
+    serving
+}
+
+/// The tariff of one `(provider entry, model)` pair: the pair's own
+/// `[pricing."<entry>/<model>"]` when present; else the model-only tariff, but
+/// only when no other configured entry serves that model id.
+fn tariff<'a>(
+    pricing: &'a HashMap<String, PricingConfig>,
+    serving: &HashMap<String, BTreeSet<String>>,
+    provider: &str,
+    model: &str,
+) -> Result<&'a PricingConfig, &'static str> {
+    if let Some(price) = pricing.get(&format!("{provider}/{model}")) {
+        return Ok(price);
+    }
+    if serving
+        .get(model)
+        .is_some_and(|entries| entries.iter().any(|entry| entry != provider))
+    {
+        return Err(AMBIGUOUS_TARIFF);
+    }
+    pricing_resolver::lookup_pricing(pricing, model)
+        .ok_or("no price is available for recorded usage")
 }
 
 fn current_budget_day() -> Result<BudgetDay, &'static str> {
@@ -619,6 +689,48 @@ mod tests {
             .unwrap()
             .output_per_million = -1.0;
         assert!(execution.price_settled_call(&entry).is_err());
+    }
+
+    #[test]
+    fn a_model_id_shared_by_two_entries_is_priced_by_pair_or_refused() {
+        use crate::domain::models::failover::{FailoverConfig, FailoverRouteConfig, ModelTarget};
+        let (tx, _) = oneshot::channel();
+        let mut table = pricing("shared", 1.0, 1.0, 0.0, None);
+        let own = table["shared"].clone();
+        let mut dear = own.clone();
+        dear.input_per_million = 10.0;
+        table.insert("alpha/shared".into(), own);
+        let config = AppConfig {
+            pricing: table,
+            failover: FailoverConfig {
+                roles: Default::default(),
+                routes: vec![FailoverRouteConfig {
+                    provider: "alpha".into(),
+                    model: "shared".into(),
+                    alternatives: vec![ModelTarget::new("bravo", "shared")],
+                }],
+            },
+            ..AppConfig::default()
+        };
+        let mut execution = AskExecution::new(None, None, Some(1.0), &config, tx).unwrap();
+        assert!(!execution.tariff_refused("alpha", "shared"));
+        assert!(execution.tariff_refused("bravo", "shared"));
+        assert!(
+            execution.tariff_refused("alpha", "unpriced-model"),
+            "an unpriced candidate is refused before admission"
+        );
+        let mut entry = ledger_row(
+            &UsageInfo::from_inclusive_counts(0, 0, None, None, None),
+            "shared",
+        );
+        entry.provenance = Some(UsageProvenance::Observed);
+        entry.provider_id = "alpha".into();
+        assert_eq!(execution.price_settled_call(&entry), Ok(()));
+        entry.provider_id = "bravo".into();
+        assert!(execution.price_settled_call(&entry).is_err());
+        execution.pricing.insert("bravo/shared".into(), dear);
+        assert!(!execution.tariff_refused("bravo", "shared"));
+        assert_eq!(execution.price_settled_call(&entry), Ok(()));
     }
 
     fn observed_row(timestamp_ms: i64, input: u32, output: u32) -> UsageLedgerEntry {

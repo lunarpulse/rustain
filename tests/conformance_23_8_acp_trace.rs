@@ -18,7 +18,7 @@
 mod store_report;
 use store_report::store_report;
 #[path = "common/data_root_parent.rs"]
-mod data_root_parent;
+pub(crate) mod data_root_parent;
 
 use std::{
     collections::BTreeSet,

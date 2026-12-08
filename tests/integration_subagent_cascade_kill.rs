@@ -240,6 +240,8 @@ async fn status_bridge_registry_list_reflects_child_status() {
         isolated: false,
         delegation: rustain::domain::models::launch_spec::DelegationProfile::Child,
         inherited_skill_restriction: None,
+        model_route: None,
+        agent_definition: None,
     };
 
     let cancel = CancellationToken::new();

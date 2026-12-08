@@ -123,7 +123,11 @@ impl Rejected {
             usage_limit(body) || (matches!(status, 402 | 429) && opaque_status_body(body));
         Self {
             error,
-            retryable: (matches!(status, 408 | 429) || status >= 500) && !limited,
+            // A routed or limited call resends a 429 only on typed temporary
+            // evidence; an opaque or descriptive 429 is terminal.
+            retryable: (matches!(status, 408 | 429) || status >= 500)
+                && !limited
+                && !(status == 429 && super::http_retry::resend_forbidden_after(429, body)),
             hint_ms: retry_after(headers, crate::infrastructure::utils::auth_now_ms()),
             possibly_billed: status != 429
                 && !retry::admission_rejection(headers, body)
@@ -137,7 +141,9 @@ impl Rejected {
         Self {
             retryable: matches!(
                 error,
-                ProviderError::Offline(_) | ProviderError::ConnectionFailed(_)
+                ProviderError::Offline(_)
+                    | ProviderError::ConnectFailed(_)
+                    | ProviderError::ConnectionFailed(_)
             ),
             error,
             hint_ms: None,
@@ -550,6 +556,9 @@ impl State {
                         self.provider_retry(rejected.retryable, rejected.hint_ms)
                     }
                 };
+                // A routed or limited call never resends after delivery may have happened.
+                let delay = delay
+                    .filter(|_| !(ending.possibly_billed() && super::ambiguous_resend_forbidden()));
                 let Some(delay) = delay else {
                     let mut flushed = std::mem::take(&mut self.buffered);
                     self.pending.extend(flushed.drain(..));

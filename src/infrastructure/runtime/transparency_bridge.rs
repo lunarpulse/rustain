@@ -316,7 +316,7 @@ pub(crate) fn fanout_command(
                     .to_string(),
         });
         state.needs_redraw = true;
-    } else if state.wave_state.is_some() {
+    } else if state.wave_state.is_some() || state.active_wave_id.is_some() {
         let _ = app_state.event_bus.emit_domain(AppEvent::SystemNotice {
             conversation_id: Some(conversation_id.to_owned()),
             level: NoticeLevel::Info,
@@ -326,7 +326,8 @@ pub(crate) fn fanout_command(
     } else {
         match crate::adapters::tui::fanout_spec::parse_fanout(cmd_arg) {
             Ok(spec) => {
-                let effective_model = state.selected_model.as_deref().unwrap_or(&config.model);
+                // An empty model leaves the spokes unpinned, exactly as the event loop does.
+                let effective_model = state.selected_model.as_deref().unwrap_or("");
                 match crate::adapters::tui::fanout_spec::to_request(&spec, effective_model) {
                     Ok(request) => {
                         let requested = request.spokes.len();

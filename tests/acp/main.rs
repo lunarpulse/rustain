@@ -26,3 +26,5 @@ mod conformance_23_8_acp_trace;
 
 #[path = "../conformance_acp_zed.rs"]
 mod conformance_acp_zed;
+
+mod failover_23_6;

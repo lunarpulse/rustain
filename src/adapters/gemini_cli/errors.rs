@@ -77,11 +77,13 @@ pub(super) fn http_error(
         Some(message) => redact(message, request),
         None => redact(body, request),
     });
-    let text = format!("Cloud Code Assist API error ({status}): {message}");
     if status >= 500 {
-        ProviderError::ConnectionFailed(text)
+        ProviderError::ServerError {
+            status,
+            detail: format!("Cloud Code Assist API error ({status}): {message}"),
+        }
     } else {
-        ProviderError::Other(text)
+        ProviderError::Other(format!("Cloud Code Assist API error ({status}): {message}"))
     }
 }
 
@@ -142,8 +144,9 @@ mod tests {
             }
         ));
         match map(503, r#"{"error":{"message":"overloaded"}}"#) {
-            ProviderError::ConnectionFailed(text) => {
-                assert_eq!(text, "Cloud Code Assist API error (503): overloaded");
+            ProviderError::ServerError { status, detail } => {
+                assert_eq!(status, 503);
+                assert_eq!(detail, "Cloud Code Assist API error (503): overloaded");
             }
             other => panic!("{other:?}"),
         }
@@ -195,7 +198,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         match map(500, "echo BEARER-CANARY") {
-            ProviderError::ConnectionFailed(text) => assert!(!text.contains("BEARER-CANARY")),
+            ProviderError::ServerError { detail, .. } => assert!(!detail.contains("BEARER-CANARY")),
             other => panic!("{other:?}"),
         }
     }

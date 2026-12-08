@@ -502,10 +502,10 @@ data: {\"type\":\"message_stop\"}\n\
 
         match result {
             Ok(_) => panic!("Expected error"),
-            Err(ProviderError::RateLimited { retry_after_ms }) => {
+            Err(ProviderError::TemporaryThrottle { retry_after_ms }) => {
                 assert_eq!(retry_after_ms, Some(30_000));
             }
-            Err(other) => panic!("Expected RateLimited, got {:?}", other),
+            Err(other) => panic!("Expected TemporaryThrottle, got {:?}", other),
         }
         mock.assert_async().await;
     }
@@ -557,10 +557,10 @@ data: {\"type\":\"message_stop\"}\n\
 
         match result {
             Ok(_) => panic!("Expected error"),
-            Err(ProviderError::ConnectionFailed(msg)) => {
-                assert!(msg.contains("500"));
+            Err(ProviderError::ServerError { status, .. }) => {
+                assert_eq!(status, 500);
             }
-            Err(other) => panic!("Expected ConnectionFailed, got {:?}", other),
+            Err(other) => panic!("Expected ServerError, got {:?}", other),
         }
         mock.assert_async().await;
     }

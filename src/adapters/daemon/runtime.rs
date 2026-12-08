@@ -661,6 +661,8 @@ impl DaemonTurnRuntime {
         let storage = self.storage.clone();
         let conversation = conversation.capture();
         let usage_ledger = self.usage_ledger.clone();
+        let failover = config.failover.clone();
+        let limited_daily = config.budget.daily_limit_usd.is_some();
 
         tokio::spawn(async move {
             // Admit cron work on the producer's first poll, even without MCP:
@@ -680,6 +682,16 @@ impl DaemonTurnRuntime {
                 return;
             }
             options.tools = tools.available_tools();
+            // Story 23.6: the operator-owned route keyed by this turn's provider and
+            // model, resolved before any request.
+            let route = crate::infrastructure::runtime::failover::TurnRoute::resolve(
+                &failover,
+                provider.as_ref(),
+                &options.model,
+                !options.tools.is_empty(),
+            );
+            // No daily-limit enforcement here: never admit a replacement under a limit.
+            let route = if limited_daily { route.pinned() } else { route };
             turn::run_turn_recorded(
                 provider,
                 messages,
@@ -717,6 +729,7 @@ impl DaemonTurnRuntime {
                 // the server granted from a direct trusted-local `UserMessage` on
                 // an explicitly enabled daemon; every other path is `None`.
                 recording,
+                route,
             )
             .await
         })

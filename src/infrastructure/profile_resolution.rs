@@ -24,6 +24,20 @@ pub fn effective_profile_name(cli: &Cli, bootstrap_config: &AppConfig) -> String
         .unwrap_or_else(|| bootstrap_config.active_profile.clone())
 }
 
+/// The profile name an OPERATOR selected: `--profile`, then `RUSTAIN_PROFILE`,
+/// then `active_profile` as read from operator-owned layers only
+/// (`trusted_active`, `None` when no such layer sets it). Unlike
+/// [`effective_profile_name`], a workspace file's `active_profile` never counts,
+/// so a workspace cannot choose which installed profile authorizes failover.
+pub fn operator_selected_profile(cli: &Cli, trusted_active: Option<String>) -> String {
+    cli.profile
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| env_var_trimmed("RUSTAIN_PROFILE"))
+        .or(trusted_active)
+        .unwrap_or_else(|| AppConfig::default().active_profile)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

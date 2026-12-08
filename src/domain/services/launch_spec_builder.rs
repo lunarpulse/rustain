@@ -7,6 +7,23 @@ use crate::domain::services::plan_runtime::{format_sub_task_prompt, format_task_
 
 pub struct LaunchSpecBuilder;
 
+/// Story 23.6: resolves the model route of a fork/join spoke at launch, by the
+/// same rules the `task` tool uses (explicit model > role mapping by definition
+/// name > tier/default), against the operator's CURRENT trusted failover
+/// snapshot. An empty `effective_model` on `spec` marks the spoke unpinned; on
+/// return it is non-empty unless the model could not be determined (the caller
+/// then refuses the launch). A pinned spoke keeps its model and only gains a
+/// route when its exact (provider, model) pair has an authorized chain.
+#[async_trait::async_trait]
+pub trait SpokeRouter: Send + Sync {
+    /// Resolve `spec`'s model and route in place. `Err` is a body-free refusal
+    /// (for example a route whose provider entries changed after startup); the
+    /// spoke is then not launched. `session_id` is the session owning the wave
+    /// (empty when the wave has none).
+    async fn route_spoke(&self, spec: &mut AgentLaunchSpec, session_id: &str)
+    -> Result<(), String>;
+}
+
 impl LaunchSpecBuilder {
     /// Build a launch spec for a plan task delegated to `agent_def`.
     /// Default model fallback chain:
@@ -91,6 +108,79 @@ impl LaunchSpecBuilder {
     }
 }
 
+/// The tools offered by BOTH `a` and `b`: a named definition's denials and
+/// allowances narrow whatever policy a spec already carries, never widen it.
+pub fn narrow_tool_policy(a: &ToolPolicy, b: &ToolPolicy) -> ToolPolicy {
+    use std::collections::BTreeSet;
+    let apply = |set: &BTreeSet<String>, policy: &ToolPolicy| -> BTreeSet<String> {
+        match policy {
+            ToolPolicy::InheritFromParent => set.clone(),
+            ToolPolicy::Allowlist { tools } => set.intersection(tools).cloned().collect(),
+            ToolPolicy::Denylist { tools } => set.difference(tools).cloned().collect(),
+            ToolPolicy::ResolvedAgainstParent { effective, .. } => {
+                set.intersection(effective).cloned().collect()
+            }
+        }
+    };
+    match (a, b) {
+        (ToolPolicy::InheritFromParent, other) | (other, ToolPolicy::InheritFromParent) => {
+            other.clone()
+        }
+        (
+            ToolPolicy::ResolvedAgainstParent {
+                effective,
+                parent,
+                child,
+            },
+            ToolPolicy::ResolvedAgainstParent {
+                effective: other_effective,
+                parent: other_parent,
+                child: other_child,
+            },
+        ) => ToolPolicy::ResolvedAgainstParent {
+            effective: effective.intersection(other_effective).cloned().collect(),
+            parent: parent.intersection(other_parent).cloned().collect(),
+            child: Box::new(narrow_tool_policy(child, other_child)),
+        },
+        (
+            ToolPolicy::ResolvedAgainstParent {
+                effective,
+                parent,
+                child,
+            },
+            other,
+        )
+        | (
+            other,
+            ToolPolicy::ResolvedAgainstParent {
+                effective,
+                parent,
+                child,
+            },
+        ) => ToolPolicy::ResolvedAgainstParent {
+            effective: apply(effective, other),
+            parent: parent.clone(),
+            child: Box::new(narrow_tool_policy(child, other)),
+        },
+        (ToolPolicy::Allowlist { tools: x }, ToolPolicy::Allowlist { tools: y }) => {
+            ToolPolicy::Allowlist {
+                tools: x.intersection(y).cloned().collect(),
+            }
+        }
+        (ToolPolicy::Denylist { tools: x }, ToolPolicy::Denylist { tools: y }) => {
+            ToolPolicy::Denylist {
+                tools: x.union(y).cloned().collect(),
+            }
+        }
+        (ToolPolicy::Allowlist { tools: allowed }, ToolPolicy::Denylist { tools: denied })
+        | (ToolPolicy::Denylist { tools: denied }, ToolPolicy::Allowlist { tools: allowed }) => {
+            ToolPolicy::Allowlist {
+                tools: allowed.difference(denied).cloned().collect(),
+            }
+        }
+    }
+}
+
 /// The one place a child's spec is assembled: its own tool policy resolved
 /// against the parent agent's declared items, and the parent's skill
 /// restriction carried as a second, inherited axis (never merged into the
@@ -130,6 +220,8 @@ fn child_spec(
             .skill
             .clone()
             .map(crate::domain::models::SkillToolRestriction::into_inherited),
+        model_route: None,
+        agent_definition: None,
     }
 }
 
@@ -309,5 +401,55 @@ mod tests {
             !plain_spec.isolated,
             "a default agent def must produce a non-isolated launch spec"
         );
+    }
+}
+
+#[cfg(test)]
+mod narrow_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn set(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_definitions_denial_narrows_an_inheriting_or_allowing_spec() {
+        let deny_bash = ToolPolicy::Denylist {
+            tools: set(&["Bash"]),
+        };
+        assert_eq!(
+            narrow_tool_policy(&ToolPolicy::InheritFromParent, &deny_bash),
+            deny_bash
+        );
+        let allow = ToolPolicy::Allowlist {
+            tools: set(&["Bash", "Read"]),
+        };
+        assert_eq!(
+            narrow_tool_policy(&allow, &deny_bash),
+            ToolPolicy::Allowlist {
+                tools: set(&["Read"])
+            }
+        );
+        let other_deny = ToolPolicy::Denylist {
+            tools: set(&["Write"]),
+        };
+        assert_eq!(
+            narrow_tool_policy(&other_deny, &deny_bash),
+            ToolPolicy::Denylist {
+                tools: set(&["Bash", "Write"])
+            }
+        );
+        let resolved = ToolPolicy::ResolvedAgainstParent {
+            effective: set(&["Bash", "Read"]),
+            parent: set(&["Bash", "Read"]),
+            child: Box::new(ToolPolicy::InheritFromParent),
+        };
+        match narrow_tool_policy(&resolved, &deny_bash) {
+            ToolPolicy::ResolvedAgainstParent { effective, .. } => {
+                assert_eq!(effective, set(&["Read"]));
+            }
+            other => panic!("a resolved policy stays resolved: {other:?}"),
+        }
     }
 }

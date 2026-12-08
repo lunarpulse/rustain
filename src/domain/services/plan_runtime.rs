@@ -26,7 +26,17 @@ type TaskSummary = (
     Option<TaskResult>,
 );
 
+/// Story 23.6 AC4: resolves a delegated plan task's model route (explicit
+/// definition model > role mapping > default) at the launch boundary.
+pub type RouteHook = Arc<
+    dyn Fn(&AgentDef, &mut crate::domain::models::AgentLaunchSpec, &str) -> Result<(), String>
+        + Send
+        + Sync,
+>;
+
 pub struct PlanRuntime {
+    /// Latest route hook; the guard is held only to clone the `Arc`, never across an await.
+    route_hook: RwLock<Option<RouteHook>>, // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: held only to clone the hook Arc, never across .await
     plans: RwLock<HashMap<String, PlanRuntimeState>>,
     /// Source of unique local-dispatch identities.
     dispatch_seq: std::sync::atomic::AtomicU64,
@@ -83,6 +93,8 @@ pub enum TaskTurnOutcome {
 pub enum DelegateTaskError {
     #[error("subagent runner failed: {0}")]
     LaunchFailed(#[from] crate::domain::models::SubagentError),
+    #[error("{0}")]
+    RouteRefused(String),
     #[error("plan {plan_id} is being cancelled; no further task is launched")]
     PlanCancelling { plan_id: String },
     #[error("plan {plan_id} or task {task_number} not found at delegate_task call site")]
@@ -92,9 +104,32 @@ pub enum DelegateTaskError {
 impl PlanRuntime {
     pub fn new() -> Arc<Self> {
         Arc::new(PlanRuntime {
+            route_hook: RwLock::new(None),
             plans: RwLock::new(HashMap::new()),
             dispatch_seq: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// Install the route resolver. The latest hook wins, so a delegation after
+    /// the subagent provider was recomposed resolves against the live one and
+    /// never a first provider's stale policy.
+    pub fn set_route_hook(&self, hook: RouteHook) {
+        *self.route_hook.write().unwrap() = Some(hook);
+    }
+
+    /// Resolve the delegated spec's route before any plan state changes; a
+    /// refusal leaves the task Pending.
+    fn apply_route(
+        &self,
+        agent_def: &AgentDef,
+        spec: &mut crate::domain::models::AgentLaunchSpec,
+        session: &str,
+    ) -> Result<(), DelegateTaskError> {
+        let hook = self.route_hook.read().unwrap().clone();
+        match hook {
+            Some(hook) => hook(agent_def, spec, session).map_err(DelegateTaskError::RouteRefused),
+            None => Ok(()),
+        }
     }
 
     pub fn start(
@@ -1398,7 +1433,7 @@ impl PlanRuntime {
                     task_number,
                 });
             }
-            let spec = LaunchSpecBuilder::from_sub_task(
+            let mut spec = LaunchSpecBuilder::from_sub_task(
                 &plan.tasks[idx],
                 &plan.tasks[idx].sub_tasks[sub_idx],
                 agent_def,
@@ -1407,6 +1442,7 @@ impl PlanRuntime {
                 None,
                 &restrictions,
             );
+            self.apply_route(agent_def, &mut spec, conversation_id.as_str())?;
             plan.tasks[idx].sub_tasks[sub_idx].delegated_to = Some(DelegationInfo {
                 agent_name: agent_name.clone(),
                 agent_id: None,
@@ -1424,7 +1460,7 @@ impl PlanRuntime {
                     task_number,
                 });
             }
-            let spec = LaunchSpecBuilder::from_plan_task(
+            let mut spec = LaunchSpecBuilder::from_plan_task(
                 &plan.tasks[idx],
                 agent_def,
                 default_model,
@@ -1432,6 +1468,7 @@ impl PlanRuntime {
                 None,
                 &restrictions,
             );
+            self.apply_route(agent_def, &mut spec, conversation_id.as_str())?;
             plan.tasks[idx].delegated_to = Some(DelegationInfo {
                 agent_name: agent_name.clone(),
                 agent_id: None,
@@ -1442,6 +1479,7 @@ impl PlanRuntime {
             plan.tasks[idx].started_at_ms = Some(now_ms);
             (spec, false)
         };
+        // (the route hook already ran, before the task was marked Running)
 
         {
             let mut plans = self.plans.write().unwrap();

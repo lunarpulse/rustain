@@ -33,6 +33,9 @@ mod d24_session_store;
 #[path = "cli_ask/d24b_scratch_sweep.rs"]
 mod d24b_scratch_sweep;
 
+#[path = "cli_ask/failover_23_6.rs"]
+mod failover_23_6;
+
 fn default_config() -> rustain::domain::models::AppConfig {
     rustain::domain::models::AppConfig::default()
 }

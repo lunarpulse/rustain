@@ -43,6 +43,9 @@ struct SteeringInner {
     slot: parking_lot::Mutex<SteeringSlot>,
     /// The first `run_turn` in the scoped task owns the mailbox; a nested turn never steals it.
     claimed: std::sync::atomic::AtomicBool,
+    /// The model that answers once a failover switched this turn; `None` while the
+    /// resolved model is still the one in use (Story 23.6).
+    answering: parking_lot::Mutex<Option<String>>,
 }
 
 /// One pending steering slot owned by exactly one live producer.
@@ -63,6 +66,7 @@ impl SteeringMailbox {
                     closed: false,
                 }),
                 claimed: std::sync::atomic::AtomicBool::new(false),
+                answering: parking_lot::Mutex::new(None),
             }),
         }
     }
@@ -107,6 +111,16 @@ impl SteeringMailbox {
                 .inner
                 .claimed
                 .swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// Record the model a failover switched this turn to, so the turn that is
+    /// persisted names the model that answered, not the one that failed.
+    pub(super) fn set_answering_model(&self, model: &str) {
+        *self.inner.answering.lock() = Some(model.to_owned());
+    }
+
+    fn answering_model(&self) -> Option<String> {
+        self.inner.answering.lock().clone()
     }
 
     /// Consume the pending text for the provider request about to be admitted.
@@ -510,7 +524,10 @@ impl TuiTurnLifecycle {
                     self.producers.remove(&conversation_id).map(|producer| {
                         producer.steering.close();
                         self.settled_failed = producer.failed;
-                        producer.model
+                        producer
+                            .steering
+                            .answering_model()
+                            .unwrap_or(producer.model)
                     })
                 } else {
                     None
@@ -607,18 +624,49 @@ impl Drop for TuiTurnLifecycle {
     fn drop(&mut self) {
         #[cfg(feature = "session-visit")]
         let history = self.visit_history.as_deref();
+        let mut aborted = false;
         for (_root, producer) in self.producers.drain() {
             producer.steering.close();
             producer.cancel.cancel();
             if let Some(task) = producer.task_abort {
                 task.abort();
+                aborted = true;
             }
             #[cfg(feature = "session-visit")]
             if let Some(history) = history {
                 history.discard_offers(&_root);
             }
         }
+        // An aborted producer's admitted call settles its receipt from a detached
+        // task: shutdown waits for it (bounded) so the row is not lost to exit.
+        if aborted
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+            && runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            let settled =
+                tokio::task::block_in_place(|| runtime.block_on(await_outstanding_receipts()));
+            if !settled {
+                tracing::error!(
+                    "Usage receipts of interrupted calls were not all settled at shutdown"
+                );
+            }
+        }
     }
+}
+
+/// Wait, bounded, for the usage receipts of calls that were interrupted or
+/// aborted (a TUI interrupt or quit retires the producer task) to be appended.
+/// Quit and shutdown paths call this before the process exits; the first yield
+/// and short pause let an aborted producer's own drop start its settlement.
+pub async fn await_outstanding_receipts() -> bool {
+    tokio::task::yield_now().await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let settled = super::turn::await_receipt_settlements(std::time::Duration::from_secs(3)).await;
+    if !settled {
+        // Loud, not silent: the caller reports it at quit (usage rows may be missing).
+        tracing::error!("Usage receipts of interrupted calls were not all settled before quit");
+    }
+    settled
 }
 
 #[cfg(all(test, feature = "session-visit"))]

@@ -24,16 +24,26 @@ use crate::infrastructure::key_resolver::Resolved;
 fn legacy_error(status: u16, headers: &HeaderMap, body: &str) -> ProviderError {
     match status {
         401 => ProviderError::AuthenticationFailed,
-        429 => ProviderError::RateLimited {
-            retry_after_ms: headers
+        429 => {
+            let hint = headers
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse::<u64>().ok())
-                .map(|s| s * 1000),
-        },
-        code if code >= 500 => {
-            ProviderError::ConnectionFailed(format!("Server error {}: {}", code, body))
+                .map(|s| s.saturating_mul(1000));
+            if crate::adapters::provider::temporary_throttle_evidence(body) {
+                ProviderError::TemporaryThrottle {
+                    retry_after_ms: hint,
+                }
+            } else {
+                ProviderError::RateLimited {
+                    retry_after_ms: hint,
+                }
+            }
         }
+        code if code >= 500 => ProviderError::ServerError {
+            status: code,
+            detail: body.to_owned(),
+        },
         code => {
             let status = reqwest::StatusCode::from_u16(code)
                 .map(|s| s.to_string())

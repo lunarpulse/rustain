@@ -48,6 +48,18 @@ pub trait StreamingProvider: Send + Sync {
     /// Provider identifier (e.g., "anthropic", "openai", "ollama").
     fn provider_id(&self) -> String;
 
+    /// A routing provider's concrete delegate: the one registered under
+    /// `provider_id`, or the currently active one for `None`. Only the router
+    /// answers; a plain provider has no delegates. Story 23.6: a switched
+    /// request is pinned to its destination's own handle (and so its own
+    /// credential and origin) instead of being sent through the active selection.
+    fn delegate(
+        &self,
+        _provider_id: Option<&str>,
+    ) -> Option<std::sync::Arc<dyn StreamingProvider>> {
+        None
+    }
+
     /// Return the metadata of all models available through this provider.
     fn list_models(&self) -> Vec<ModelDescriptor>;
 

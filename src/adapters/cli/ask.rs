@@ -1105,6 +1105,14 @@ async fn run_ask_core_with_interrupt(
         tools: tool_defs,
     };
     let model_used = options.model.clone();
+    // Story 23.6: the operator-owned route keyed by this turn's provider and
+    // model, resolved before any request; `Single` when none applies.
+    let route = crate::infrastructure::runtime::failover::TurnRoute::resolve(
+        &app_config.failover,
+        provider.as_ref(),
+        &options.model,
+        !options.tools.is_empty(),
+    );
 
     // The front door's interrupt cancels the turn and its direct Bash child.
     let turn_cancel = interrupt.child_token();
@@ -1215,6 +1223,7 @@ async fn run_ask_core_with_interrupt(
             None,
             execution,
             recording,
+            route,
         ),
     ));
     let mut turn_task = Some(turn_task);
@@ -1243,6 +1252,9 @@ async fn run_ask_core_with_interrupt(
     let mut spans = Vec::new();
     // Story 13.1c: accumulate the last proposed plan (last-wins, AC6).
     let mut proposed_plan: Option<Plan> = None;
+    // The model of the latest settled provider call: after a failover, the answering
+    // attempt rather than the primary (Story 23.6 M13).
+    let mut answering_model: Option<String> = None;
     let mut renderer = AskRenderer::new(output_format, limited, out);
     let mut pending_boundary: Option<CallBoundary> = None;
     let mut producer_failed = false;
@@ -1325,6 +1337,7 @@ async fn run_ask_core_with_interrupt(
                     continue;
                 }
                 Some(boundary) = call_usage_rx.recv() => {
+                    answering_model = Some(boundary.model.clone());
                     pending_boundary = Some(boundary);
                     continue;
                 }
@@ -1506,6 +1519,10 @@ async fn run_ask_core_with_interrupt(
                     }
                     turn_error = Some(parsed);
                     break;
+                } else if crate::domain::models::failover::is_failover_notice(message) {
+                    // Story 23.6 AC8: one body-free notice on the diagnostics channel,
+                    // never on answer stdout, before any replacement answer content.
+                    let _ = writeln!(err, "{message}");
                 }
             }
             // Story 13.1c (AC6): capture the last proposed plan (last-wins).
@@ -1650,7 +1667,10 @@ async fn run_ask_core_with_interrupt(
         turn_stop_reason,
         limit_reason,
         turn_usage: usage_total,
-        model: model_used,
+        model: open_call_model
+            .clone()
+            .or(answering_model)
+            .unwrap_or(model_used),
         session_id: conversation.id.clone(),
         deny_count: approval.rejected_count() as u32,
         dry_run: opts.dry_run,

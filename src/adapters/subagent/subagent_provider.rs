@@ -14,6 +14,101 @@ use crate::domain::models::worker_report::{VisitAttemptLink, frame_visit};
 #[cfg(feature = "session-visit")]
 use crate::infrastructure::subagent::session_history::SessionHistory;
 
+/// What determines where a provider entry sends a request and with which
+/// credential. Edits to anything else (discovery TTL, model filter, window
+/// hints) never change the destination, so they must not refuse a child.
+fn destination_key(entry: &crate::domain::models::ProviderConfig) -> serde_json::Value {
+    serde_json::json!({
+        "provider_id": entry.provider_id,
+        "model_id": entry.model_id,
+        "api_key_env": entry.api_key_env,
+        "auth_header": entry.auth_header,
+        "enabled": entry.enabled,
+        "kind": entry.kind,
+        "base_url": entry.base_url,
+    })
+}
+
+/// The destination key of every configured provider entry, by id.
+fn destination_table(
+    providers: &std::collections::BTreeMap<String, crate::domain::models::ProviderConfig>,
+) -> serde_json::Value {
+    serde_json::Value::Object(
+        providers
+            .iter()
+            .map(|(id, entry)| (id.clone(), destination_key(entry)))
+            .collect(),
+    )
+}
+
+/// Where child launches read the trusted failover policy and the daily-cap flag.
+/// A spend limit being configured means child attempts cannot be settled against
+/// it before the next admission, so a routed child never gets alternatives.
+enum FailoverSource {
+    Fixed {
+        config: crate::domain::models::FailoverConfig,
+        spend_capped: bool,
+    },
+    Live {
+        config: Arc<arc_swap::ArcSwap<crate::domain::models::AppConfig>>,
+        /// The provider-entry table the router was built from (startup).
+        built: Option<serde_json::Value>,
+    },
+}
+
+impl FailoverSource {
+    /// Runs `f` on the snapshot current at this call. Synchronous, so the
+    /// snapshot guard is never held across an `.await`.
+    fn read<R>(&self, f: impl FnOnce(&crate::domain::models::FailoverConfig, bool) -> R) -> R {
+        match self {
+            Self::Fixed {
+                config,
+                spend_capped,
+            } => f(config, *spend_capped),
+            Self::Live { config, .. } => {
+                let current = config.load();
+                f(&current.failover, current.budget.daily_limit_usd.is_some())
+            }
+        }
+    }
+
+    /// The operator's current default model, when a live configuration exists.
+    fn default_model(&self) -> Option<String> {
+        match self {
+            Self::Fixed { .. } => None,
+            Self::Live { config, .. } => {
+                let model = config.load().model.clone();
+                (!model.is_empty()).then_some(model)
+            }
+        }
+    }
+
+    /// Whether every provider entry `targets` names is, now, exactly the entry
+    /// the router dispatches from. A fixed source has no reload to diverge from.
+    fn entries_match_dispatch(&self, targets: &[crate::domain::models::ModelTarget]) -> bool {
+        match self {
+            Self::Fixed { .. } => true,
+            Self::Live { config, built } => {
+                let Some(built) = built.as_ref().and_then(serde_json::Value::as_object) else {
+                    return false;
+                };
+                let current = config.load();
+                targets.iter().all(|target| {
+                    match (
+                        built.get(&target.provider),
+                        current.provider.get(&target.provider),
+                    ) {
+                        (Some(built), Some(now)) => &destination_key(now) == built,
+                        // Not a configured entry on either side (a built-in).
+                        (None, None) => true,
+                        _ => false,
+                    }
+                })
+            }
+        }
+    }
+}
+
 pub struct SubagentProvider {
     runner: Arc<dyn crate::domain::ports::SubagentRunner>,
     registry: Arc<crate::infrastructure::subagent::NodeTree>,
@@ -27,6 +122,8 @@ pub struct SubagentProvider {
     /// Story 10.7 — optional usage ledger for per-call TokenUsage recording (AC-10-7-12).
     ledger: Arc<tokio::sync::RwLock<Option<Arc<dyn crate::domain::ports::UsageLedgerPort>>>>,
     authority: Arc<tokio::sync::RwLock<Option<(Arc<dyn AuthorityProvider>, CapabilityToken)>>>,
+    /// Story 23.6: operator-owned role map, routes and the spend-cap flag.
+    failover: FailoverSource,
     #[cfg(feature = "session-visit")]
     session_history: Option<Arc<SessionHistory>>,
 }
@@ -100,8 +197,125 @@ impl SubagentProvider {
             completed_tasks: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             ledger: Arc::new(tokio::sync::RwLock::new(None)),
             authority: Arc::new(tokio::sync::RwLock::new(None)),
+            failover: FailoverSource::Fixed {
+                config: crate::domain::models::FailoverConfig::default(),
+                spend_capped: false,
+            },
             #[cfg(feature = "session-visit")]
             session_history: None,
+        }
+    }
+
+    /// Story 23.6: the operator-owned role map and routes, fixed for the
+    /// provider's life (embedders and tests without a reloadable config).
+    pub fn with_failover(
+        mut self,
+        failover: crate::domain::models::FailoverConfig,
+        spend_capped: bool,
+    ) -> Self {
+        self.failover = FailoverSource::Fixed {
+            config: failover,
+            spend_capped,
+        };
+        self
+    }
+
+    /// Story 23.6: follow the live trusted configuration. The role map, routes
+    /// and the daily-cap flag are read from the current snapshot at every new
+    /// launch, so a reload applies to children launched afterwards only.
+    pub fn with_live_failover(
+        mut self,
+        config: Arc<arc_swap::ArcSwap<crate::domain::models::AppConfig>>,
+    ) -> Self {
+        let built = Some(destination_table(&config.load().provider));
+        self.failover = FailoverSource::Live { config, built };
+        self
+    }
+
+    /// Apply the same explicit-model > role > default selection to a spec built
+    /// elsewhere (plan task delegation). The definition's own model is explicit.
+    pub fn route_spec(
+        &self,
+        agent_def: &crate::domain::models::agent::AgentDef,
+        spec: &mut AgentLaunchSpec,
+        session_id: &str,
+    ) -> Result<(), String> {
+        if let Some(route) = self.child_route(agent_def, &spec.effective_model, session_id)? {
+            spec.effective_model.clone_from(&route.targets[0].model);
+            spec.model_route = Some(route);
+        }
+        Ok(())
+    }
+
+    /// Story 23.6 AC4: the targets a child's requests are pinned to. An explicit
+    /// model on the resolved definition wins, then the role mapping for the
+    /// resolved definition's own name, then the tier/default model; a route keyed
+    /// by the selected pair adds its alternatives, and a pair without one stays
+    /// pinned. `None` keeps the legacy dispatch.
+    fn child_route(
+        &self,
+        agent_def: &crate::domain::models::agent::AgentDef,
+        resolved_model: &str,
+        session_id: &str,
+    ) -> Result<Option<crate::domain::models::failover::ChildRoute>, String> {
+        self.route_for(
+            &agent_def.name,
+            agent_def.model.as_deref(),
+            resolved_model,
+            session_id,
+        )
+    }
+
+    /// The routing rule shared by `task`, plan delegation and fork/join spokes,
+    /// read against the CURRENT trusted failover snapshot at every call: a launch
+    /// started after a config reload follows the reloaded policy, while children
+    /// already running keep the route they were given at their own launch.
+    fn route_for(
+        &self,
+        role_name: &str,
+        explicit_model: Option<&str>,
+        resolved_model: &str,
+        session_id: &str,
+    ) -> Result<Option<crate::domain::models::failover::ChildRoute>, String> {
+        use crate::domain::models::ModelTarget;
+        let route = self.failover.read(|failover, spend_capped| {
+            if failover.is_empty() {
+                return None;
+            }
+            let role = failover.role_target(role_name);
+            let selected = match (explicit_model, role) {
+                (Some(explicit), _) => {
+                    ModelTarget::new(self.model_router.active_delegate_id(), explicit)
+                }
+                (None, Some(role)) => role.clone(),
+                (None, None) => {
+                    ModelTarget::new(self.model_router.active_delegate_id(), resolved_model)
+                }
+            };
+            let mut targets = failover.chain_for(&selected);
+            let authorized = targets.len();
+            if spend_capped {
+                // Fail closed: no enforceable settlement for a capped operation.
+                targets.truncate(1);
+            }
+            let mapped = explicit_model.is_none() && role.is_some();
+            if authorized < 2 && !mapped {
+                return None;
+            }
+            Some(crate::domain::models::failover::ChildRoute {
+                role: role_name.to_owned(),
+                session_id: session_id.to_owned(),
+                targets,
+            })
+        });
+        // A reload publishes a new config but never rebuilds the router: a route
+        // is honoured only against the provider entries that dispatch it.
+        match route {
+            Some(route) if !self.failover.entries_match_dispatch(&route.targets) => Err(format!(
+                "{}: the provider entries of this route changed after startup (config reload); restart to apply them.",
+                crate::domain::models::failover::REFUSAL_NOTICE_PREFIX
+            )),
+            other => Ok(other),
         }
     }
 
@@ -390,11 +604,33 @@ impl SubagentProvider {
         // 3. Resolve model via tier router (Story 7.1c)
         let (effective_model, tier) = resolve_model(self.model_router.as_ref(), tier_hint).await;
 
+        let model_route = match self.child_route(&agent_def, &effective_model, &conversation_id) {
+            Ok(route) => route,
+            Err(refusal) => {
+                return Ok(ToolResult {
+                    tool_use_id: String::new(),
+                    content: refusal,
+                    is_error: true,
+                    images: Vec::new(),
+                });
+            }
+        };
+        let (budget_provider, budget_model) = match &model_route {
+            Some(route) => (
+                route.targets[0].provider.clone(),
+                route.targets[0].model.clone(),
+            ),
+            None => (
+                self.model_router.active_delegate_id(),
+                effective_model.clone(),
+            ),
+        };
+
         // 4. Budget guard (P3 fix: uses per-invocation context, not shared state)
         if parent_ctx_tokens > 0 {
             let context_window = self
                 .model_router
-                .get_model(&self.model_router.active_delegate_id(), &effective_model)
+                .get_model(&budget_provider, &budget_model)
                 .map(|m| m.context_window)
                 .unwrap_or(200_000);
             let parent_remaining = context_window.saturating_sub(parent_ctx_tokens);
@@ -510,7 +746,7 @@ impl SubagentProvider {
         } else {
             prompt.to_string()
         };
-        let spec = LaunchSpecBuilder::from_task_tool(
+        let mut spec = LaunchSpecBuilder::from_task_tool(
             &inherited_prompt,
             &agent_def,
             &effective_model,
@@ -519,6 +755,11 @@ impl SubagentProvider {
             parent_trace,
             &parent,
         );
+        let routed = model_route.is_some();
+        if let Some(route) = model_route {
+            spec.effective_model.clone_from(&route.targets[0].model);
+            spec.model_route = Some(route);
+        }
 
         // 7. Launch
         let attempt = AgentId::new();
@@ -663,8 +904,9 @@ impl SubagentProvider {
         // Record per-call TokenUsage to ledger (P3 fix: uses conversation_id from input)
         {
             let ledger_guard = self.ledger.read().await;
+            // A routed child writes one real receipt per admitted attempt itself.
             if let Some(ref ledger) = *ledger_guard {
-                if !conversation_id.is_empty() {
+                if !conversation_id.is_empty() && !routed {
                     let tokens_in = prompt.len() as u32 / 4;
                     let tokens_out = content.len() as u32 / 4;
                     let entry = crate::domain::models::usage::UsageLedgerEntry {
@@ -911,6 +1153,68 @@ async fn resolve_model(
     (default_model, target_tier)
 }
 
+/// Story 23.6: fork/join spokes follow the `task` tool's selection rule. An
+/// explicit model (the spoke's own, or the resolved definition's) wins, then the
+/// role mapping for the definition's own name, then the tier default. A pinned
+/// spoke only gains a route when its exact (provider, model) pair has an
+/// authorized chain; an unknown definition resolves like the default worker, so
+/// no role entry can capture a label or a name that is not a real definition.
+#[async_trait]
+impl crate::domain::services::launch_spec_builder::SpokeRouter for SubagentProvider {
+    async fn route_spoke(
+        &self,
+        spec: &mut AgentLaunchSpec,
+        session_id: &str,
+    ) -> Result<(), String> {
+        let definition = match spec.agent_definition.as_deref() {
+            Some(name) => self.agent_registry.read().await.find(name).cloned(),
+            None => None,
+        }
+        .unwrap_or_else(crate::domain::models::agent::AgentDef::default_worker);
+        // The definition's own allowances and denials narrow the spec's policy.
+        spec.tools_allow = crate::domain::services::launch_spec_builder::narrow_tool_policy(
+            &spec.tools_allow,
+            &definition.tool_policy(),
+        );
+        let pinned = !spec.effective_model.is_empty();
+        let explicit = if pinned {
+            Some(spec.effective_model.clone())
+        } else {
+            definition.model.clone()
+        };
+        let fallback = match &explicit {
+            Some(model) => model.clone(),
+            // An unpinned spoke without a model of its own runs on the operator's
+            // default model (what a pinned `/fanout` leaf used to carry), else the
+            // tier default.
+            None => match self.failover.default_model() {
+                Some(model) => model,
+                None => {
+                    let hint = match spec.tier {
+                        crate::domain::models::ModelTier::Flagship => "flagship",
+                        crate::domain::models::ModelTier::CheapAgentic => "cheap",
+                    };
+                    resolve_model(self.model_router.as_ref(), Some(hint))
+                        .await
+                        .0
+                }
+            },
+        };
+        match self.route_for(&definition.name, explicit.as_deref(), &fallback, session_id) {
+            Ok(Some(route)) => {
+                spec.effective_model.clone_from(&route.targets[0].model);
+                spec.model_route = Some(route);
+                Ok(())
+            }
+            Ok(None) => {
+                spec.effective_model = fallback;
+                Ok(())
+            }
+            Err(refusal) => Err(refusal),
+        }
+    }
+}
+
 /// Map SubagentError variants to an actionable ToolResult.
 fn map_subagent_error(e: crate::domain::models::SubagentError) -> ToolResult {
     let content = match e {
@@ -1043,6 +1347,61 @@ mod tests {
     #[test]
     fn parse_byte_range_end_before_start() {
         assert!(parse_byte_range("100-50").is_err());
+    }
+
+    #[test]
+    fn live_failover_source_reads_the_current_snapshot_at_each_call() {
+        let mut config = crate::domain::models::AppConfig::default();
+        let swap = Arc::new(arc_swap::ArcSwap::from_pointee(config.clone()));
+        let source = FailoverSource::Live {
+            config: swap.clone(),
+            built: Some(destination_table(&swap.load().provider)),
+        };
+        assert!(source.read(|failover, capped| failover.is_empty() && !capped));
+
+        config.failover.roles.insert(
+            "search".into(),
+            crate::domain::models::ModelTarget::new("cheap", "m1"),
+        );
+        config.budget.daily_limit_usd = Some(5.0);
+        swap.store(Arc::new(config));
+        assert!(
+            source.read(|failover, capped| { failover.role_target("search").is_some() && capped })
+        );
+    }
+
+    #[test]
+    fn a_route_is_refused_once_its_provider_entry_changed_after_startup() {
+        use crate::domain::models::{ModelTarget, ProviderConfig};
+        let entry: ProviderConfig = serde_json::from_value(serde_json::json!({
+            "provider_id": "cheap", "model_id": "m1", "api_key_env": "K"
+        }))
+        .expect("a minimal provider entry");
+        let mut config = crate::domain::models::AppConfig::default();
+        config.provider.insert("cheap".into(), entry);
+        let swap = Arc::new(arc_swap::ArcSwap::from_pointee(config.clone()));
+        let source = FailoverSource::Live {
+            config: swap.clone(),
+            built: Some(destination_table(&config.provider)),
+        };
+        let targets = [ModelTarget::new("cheap", "m1")];
+        assert!(source.entries_match_dispatch(&targets));
+        // A built-in (configured on neither side) is not a reloadable entry.
+        assert!(source.entries_match_dispatch(&[ModelTarget::new("builtin", "m")]));
+
+        // An unrelated edit (discovery TTL) does not change the destination.
+        let mut ttl = config.clone();
+        ttl.provider
+            .get_mut("cheap")
+            .expect("entry")
+            .cache_ttl_seconds = 1;
+        swap.store(Arc::new(ttl));
+        assert!(source.entries_match_dispatch(&targets));
+
+        let mut reloaded = config;
+        reloaded.provider.get_mut("cheap").expect("entry").model_id = "m2".into();
+        swap.store(Arc::new(reloaded));
+        assert!(!source.entries_match_dispatch(&targets));
     }
 }
 

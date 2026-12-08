@@ -39,7 +39,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 #[path = "common/data_root_parent.rs"]
-mod data_root_parent;
+pub(crate) mod data_root_parent;
 #[path = "common/store_report.rs"]
 mod store_report;
 

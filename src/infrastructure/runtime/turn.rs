@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::domain::events::AppEvent;
 use crate::domain::models::checkpoint::CheckpointId;
+use crate::domain::models::failover::{render_stop, render_switch};
 use crate::domain::models::local_trace::{OperationOutcome, ProviderSpan};
 use crate::domain::models::{
     CompletionOptions, EscalationReason, Message, MessageRole, NotCapturedReason, NoticeLevel,
@@ -24,6 +25,23 @@ use crate::domain::services::model_router::ResolvedModel;
 use crate::domain::services::tool_scheduler::{ToolExecutionBound, ToolScheduler};
 
 use super::ask_limits::{AskExecution, Interruption, deadline_elapsed, interruptible};
+use super::failover::{Next, TERMINAL_GRACE, TurnRoute, estimated_request_tokens};
+
+/// Request-local material assembled for one replacement destination of a
+/// routed turn, from the same canonical turn but for ITS context window.
+pub(super) struct DestinationRequest {
+    pub(super) messages: Vec<Message>,
+    pub(super) system_prompt: String,
+    /// The output reservation that fits the destination's window with the
+    /// fitted request.
+    pub(super) max_tokens: u32,
+}
+
+tokio::task_local! {
+    /// Scoped around exactly one local producer task by its driver: the
+    /// material of each target after the primary, by plan index minus one.
+    pub(super) static DESTINATIONS: Vec<Option<DestinationRequest>>;
+}
 
 /// Execute a turn: stream completion, execute tools, loop until EndTurn.
 ///
@@ -59,14 +77,6 @@ fn checked_add_attempt_usage(a: &UsageInfo, b: &UsageInfo) -> Option<UsageInfo> 
     })
 }
 
-fn omitted_retry_spend(usage: &UsageInfo) -> bool {
-    usage.input_tokens != 0
-        || usage.output_tokens != 0
-        || usage.cache_creation_input_tokens.unwrap_or(0) != 0
-        || usage.cache_read_input_tokens.unwrap_or(0) != 0
-        || usage.reasoning_tokens.unwrap_or(0) != 0
-}
-
 enum AttemptProof {
     Unproved,
     Display,
@@ -93,6 +103,13 @@ fn same_usage_amount(a: &UsageInfo, b: &UsageInfo) -> bool {
 struct SpanGuard<'a> {
     target: Option<(&'a TraceRecorder, &'a str)>,
     state: SpanState,
+    /// The owning trace of the whole turn: minted by its first operation and
+    /// reused by every later one (a replacement attempt, a continuation), so a
+    /// switch yields distinct span ids under one trace.
+    trace: Option<[u8; 16]>,
+    /// The span id minted for the running operation, kept after it freezes so a
+    /// child launched by its tool calls can name it as parent.
+    span_id: Option<[u8; 8]>,
 }
 
 enum SpanState {
@@ -112,7 +129,15 @@ impl<'a> SpanGuard<'a> {
         Self {
             target: recording.map(|recorder| (recorder, session_id)),
             state: SpanState::Idle,
+            trace: None,
+            span_id: None,
         }
+    }
+
+    /// Join the turn's owning trace, if an earlier operation already minted it.
+    fn with_trace(mut self, trace: Option<[u8; 16]>) -> Self {
+        self.trace = trace;
+        self
     }
 
     /// Start the span. Called once, immediately before `stream_completion`.
@@ -122,9 +147,9 @@ impl<'a> SpanGuard<'a> {
         if self.target.is_none() || !matches!(self.state, SpanState::Idle) {
             return;
         }
-        let mut trace_id = [0u8; 16];
+        let mut trace_id = self.trace.unwrap_or([0u8; 16]);
         let mut span_id = [0u8; 8];
-        let ids = (OsRng.try_fill_bytes(&mut trace_id).is_ok()
+        let ids = ((self.trace.is_some() || OsRng.try_fill_bytes(&mut trace_id).is_ok())
             && OsRng.try_fill_bytes(&mut span_id).is_ok())
         .then_some((trace_id, span_id));
         // The wall-clock start and the monotonic start are taken together,
@@ -132,6 +157,13 @@ impl<'a> SpanGuard<'a> {
         let start_unix_nano = unix_nanos_now();
         let started = span_now();
         self.begin(ids, start_unix_nano, started);
+        if let SpanState::Running {
+            trace_id, span_id, ..
+        } = &self.state
+        {
+            self.trace = Some(*trace_id);
+            self.span_id = Some(*span_id);
+        }
     }
 
     fn begin(
@@ -216,6 +248,185 @@ impl Drop for SpanGuard<'_> {
         self.freeze(OperationOutcome::Aborted);
         self.record();
     }
+}
+
+/// Owns the receipt of one admitted provider operation until its own settlement
+/// takes it. If the turn task is dropped or aborted after admission (a TUI
+/// interrupt or retirement aborts the producer task), the drop appends an
+/// unproved, zero-usage row from a detached task, so the admitted operation
+/// never leaves the ledger without a row.
+struct UnsettledReceipt {
+    ledger: Arc<dyn UsageLedgerPort>,
+    entry: Option<UsageLedgerEntry>,
+    /// Set once the operation is admitted; a drop before admission writes nothing.
+    armed: bool,
+    /// Counted from construction (before the provider call can be aborted) until
+    /// the settlement ends: shutdown never sees zero while a receipt is owed.
+    pending: Option<PendingReceipt>,
+}
+
+impl UnsettledReceipt {
+    fn new(ledger: Arc<dyn UsageLedgerPort>, entry: UsageLedgerEntry) -> Self {
+        Self {
+            ledger,
+            entry: Some(entry),
+            armed: false,
+            pending: Some(PendingReceipt::new()),
+        }
+    }
+
+    /// The row template, handed to the settlement that now owns the append.
+    fn take(&mut self) -> UsageLedgerEntry {
+        self.armed = false;
+        self.entry
+            .take()
+            .expect("the receipt template is taken once, by the settlement")
+    }
+}
+
+impl Drop for UnsettledReceipt {
+    fn drop(&mut self) {
+        let pending = self.pending.take();
+        if !self.armed {
+            return;
+        }
+        let Some(mut entry) = self.entry.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!("Usage receipt of an abandoned provider call could not be settled");
+            return;
+        };
+        entry.timestamp_ms = chrono::Utc::now().timestamp_millis();
+        let ledger = Arc::clone(&self.ledger);
+        let pending = pending.unwrap_or_else(PendingReceipt::new);
+        drop(runtime.spawn(async move {
+            let _pending = pending;
+            if let Err(e) = ledger.append(entry).await {
+                tracing::error!("Usage ledger append failed for an abandoned call: {e}");
+            }
+        }));
+    }
+}
+
+/// Append `entry` from a task the caller cannot abort: once started, the write
+/// completes even if the turn task is dropped while awaiting it.
+async fn append_owned(
+    ledger: &Arc<dyn UsageLedgerPort>,
+    entry: UsageLedgerEntry,
+) -> Result<(), crate::domain::errors::StorageError> {
+    let ledger = Arc::clone(ledger);
+    let pending = PendingReceipt::new();
+    tokio::spawn(async move {
+        let _pending = pending;
+        let result = ledger.append(entry).await;
+        if let Err(e) = &result {
+            tracing::error!("Usage ledger append failed: {e}");
+        }
+        result
+    })
+    .await
+    .map_err(|e| crate::domain::errors::StorageError::IoError(format!("usage receipt task: {e}")))?
+}
+
+static PENDING_RECEIPTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static RECEIPTS_IDLE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// One receipt append that outlives the turn task that started it (a detached
+/// settlement, or an append whose awaiting turn was aborted). Counted from the
+/// moment it is created until its task ends.
+struct PendingReceipt;
+
+impl PendingReceipt {
+    fn new() -> Self {
+        PENDING_RECEIPTS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for PendingReceipt {
+    fn drop(&mut self) {
+        if PENDING_RECEIPTS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+            RECEIPTS_IDLE.notify_waiters();
+        }
+    }
+}
+
+/// Wait, at most `limit`, until every outstanding receipt append has finished.
+/// Quit and shutdown call this so an interrupted foreground call's row is not
+/// lost to process exit. Returns whether all of them finished.
+pub(super) async fn await_receipt_settlements(limit: std::time::Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let notified = RECEIPTS_IDLE.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if PENDING_RECEIPTS.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return true;
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            return PENDING_RECEIPTS.load(std::sync::atomic::Ordering::Acquire) == 0;
+        }
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Fit a request to ITS window from the same canonical turn, BEFORE decorations
+/// (`extra` tokens) are attached: keep the wanted output reservation when the
+/// request fits with it; otherwise reserve at most a quarter of the window for
+/// output and drop the oldest whole prompt-led exchanges (tool pairs are never
+/// split, the latest user prompt is never dropped) until the rest fits. Returns
+/// the messages, the output reservation and whether history was dropped. If
+/// nothing fits, the largest cut is returned and the caller refuses.
+pub(super) fn fit_destination(
+    mut messages: Vec<Message>,
+    probe: &CompletionOptions,
+    window: u32,
+    wanted: u32,
+    extra: usize,
+) -> (Vec<Message>, u32, bool) {
+    let window = window as usize;
+    if estimated_request_tokens(&messages, probe) + extra + wanted as usize <= window {
+        return (messages, wanted, false);
+    }
+    let reserve = wanted.min(window as u32 / 4);
+    let budget = window.saturating_sub(reserve as usize + extra);
+    if estimated_request_tokens(&messages, probe) <= budget {
+        return (messages, reserve, false);
+    }
+    let starts_exchange = |m: &Message| m.role == MessageRole::User && m.tool_results.is_empty();
+    let mut trimmed = false;
+    if let Some(last) = messages.iter().rposition(starts_exchange) {
+        let mut chosen = None;
+        for index in (1..=last).filter(|&i| starts_exchange(&messages[i])) {
+            chosen = Some(index);
+            if estimated_request_tokens(&messages[index..], probe) <= budget {
+                break;
+            }
+        }
+        if let Some(index) = chosen {
+            // Required context carried on the first dropped user message (plan
+            // reminder, carryover) moves to the first surviving one.
+            let carried = messages[..index]
+                .iter()
+                .find(|m| m.role == MessageRole::User)
+                .and_then(|m| m.context_prefix.clone());
+            messages.drain(..index);
+            if let (Some(prefix), Some(first)) = (carried, messages.first_mut())
+                && first.role == MessageRole::User
+            {
+                first.context_prefix = Some(match first.context_prefix.take() {
+                    Some(own) => format!("{prefix}\n\n{own}"),
+                    None => prefix,
+                });
+            }
+            trimmed = true;
+        }
+    }
+    (messages, reserve, trimmed)
 }
 
 fn unix_nanos_now() -> Option<u64> {
@@ -425,6 +636,7 @@ pub async fn run_turn(
         skill_activator,
         ask_execution,
         None,
+        TurnRoute::Single,
     )
     .await
 }
@@ -472,12 +684,41 @@ pub async fn run_turn_recorded(
     skill_activator: Option<Arc<crate::adapters::skill_activation::SkillActivator>>,
     mut ask_execution: Option<AskExecution>,
     recording: Option<TraceRecorder>,
+    failover: TurnRoute,
 ) {
     if options.session_id.as_deref() != Some(conversation_id.as_str()) {
         options.session_id = Some(conversation_id.clone());
     }
     #[cfg(any(test, feature = "test-instrumentation"))]
     RUN_TURN_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let plan = match failover {
+        TurnRoute::Single => None,
+        TurnRoute::Failover(plan) => Some(plan),
+        TurnRoute::Refused(message) => {
+            // Nothing was sent anywhere: the route could not be honoured.
+            send_failover_notice(&event_tx, &conversation_id, NoticeLevel::Error, message);
+            return;
+        }
+    };
+    // A capped turn whose route has an entry/model pair with no unambiguous
+    // tariff cannot enforce the money limit at that admission: refuse it whole,
+    // before any request, with a body-free notice.
+    if let (Some(plan), Some(execution)) = (&plan, &ask_execution)
+        && plan.targets().iter().any(|planned| {
+            execution.tariff_refused(&planned.target.provider, &planned.target.model)
+        })
+    {
+        send_failover_notice(
+            &event_tx,
+            &conversation_id,
+            NoticeLevel::Error,
+            format!(
+                "{}: a candidate has no unambiguous tariff (no price, or its model id is shared with another provider entry), so the spend limit cannot be enforced.",
+                crate::domain::models::failover::REFUSAL_NOTICE_PREFIX
+            ),
+        );
+        return;
+    }
     // Persist the conversation before the first API call so that
     // `create_checkpoint` (called when the API returns tool_use) can load it
     // from storage. Without this, the first tool call in a new conversation
@@ -505,6 +746,19 @@ pub async fn run_turn_recorded(
         );
     }
     let mut iteration = 0;
+    // One monotonically advancing cursor per turn: a switch stays selected for
+    // every later operation of this turn and is never carried to another turn.
+    let mut cursor = 0usize;
+    // Irreversible: set when this turn has delivered any model fragment (and so
+    // issued any tool effect). A switch never follows it; it is not reset when a
+    // tool result starts the next iteration.
+    let mut latched = false;
+    // A switch's replacement attempt joins the failed attempt's owning trace.
+    let mut carried_trace: Option<[u8; 16]> = None;
+    // The next loop pass re-admits after a switch instead of starting a new
+    // tool iteration.
+    let mut switching = false;
+    let mut pending_switch_notice: Option<String> = None;
     // Once remote content enters this turn's context, every later destructive
     // dispatch is self-originated even when the turn itself began interactively.
     //
@@ -536,7 +790,10 @@ pub async fn run_turn_recorded(
             });
             return;
         }
-        iteration += 1;
+        let after_switch = std::mem::take(&mut switching);
+        if !after_switch {
+            iteration += 1;
+        }
         if iteration > MAX_TOOL_ITERATIONS {
             if let Some(execution) = &mut ask_execution {
                 if execution.stopped_before_work() || turn_cancel.is_cancelled() {
@@ -569,6 +826,53 @@ pub async fn run_turn_recorded(
                 return;
             }
         }
+        // Queued steering joins this request alone; it is taken BEFORE the fit
+        // check so the check measures what will actually be sent.
+        let mut steer_text: Option<String> = None;
+        if let Some(mailbox) = steering.as_ref()
+            && !turn_cancel.is_cancelled()
+            && messages
+                .last()
+                .is_some_and(|m| m.role == MessageRole::User && !m.tool_results.is_empty())
+        {
+            steer_text = mailbox.take();
+        }
+        // A continuation to the current destination (after a tool result was
+        // appended) passes ITS fit check again before it is admitted.
+        if !after_switch
+            && iteration > 1
+            && let Some(plan) = &plan
+            && let Some(window) = plan.targets()[cursor].context_window
+        {
+            let (fitted, reserve, _) = fit_destination(
+                std::mem::take(&mut messages),
+                &options,
+                window,
+                options.max_tokens,
+                steer_text
+                    .as_ref()
+                    .map_or(0, |text| text.len().div_ceil(4) + 1),
+            );
+            messages = fitted;
+            options.max_tokens = reserve;
+            let steering_tokens = steer_text
+                .as_ref()
+                .map_or(0, |text| text.len().div_ceil(4) + 1);
+            if estimated_request_tokens(&messages, &options) + steering_tokens + reserve as usize
+                > window as usize
+            {
+                send_failover_notice(
+                    &event_tx,
+                    &conversation_id,
+                    NoticeLevel::Error,
+                    format!(
+                        "{}: the request no longer fits the context window of the current model.",
+                        crate::domain::models::failover::REFUSAL_NOTICE_PREFIX
+                    ),
+                );
+                return;
+            }
+        }
         // Steering is taken only at provider-call admission and joins this request
         // alone (after any tool results); canonical history never holds it, so it
         // is never replayed or resent.
@@ -592,137 +896,218 @@ pub async fn run_turn_recorded(
         // other callers the old amount omits retries; only known zero fits.
         // Err means incomplete, unrepresentable, or omitted spend.
         let mut prior_attempt_usage: Result<Option<UsageInfo>, ()> = Ok(None);
-        let mut span = SpanGuard::new(recording.as_ref(), &session_id);
+        let mut span = SpanGuard::new(recording.as_ref(), &session_id)
+            .with_trace(if plan.is_some() { carried_trace } else { None });
+        // A routed turn's terminal chunk is released only after the operation's
+        // receipt settled: a failed append never follows a published success.
+        let mut held_terminal: Option<StreamChunk> = None;
+        // One absolute deadline for the stream's tail after its TurnComplete.
+        let mut drain_deadline: Option<tokio::time::Instant> = None;
+        let mut drain_expired = false;
+        // Model text, reasoning, a tool call or a replay item delivered by this
+        // attempt: the irreversible no-replay bit of the whole turn is set from it.
+        let mut fragment_seen = false;
+        // This attempt's own provider handle: the pinned candidate under a route,
+        // otherwise the router exactly as before. Never the active selection.
+        let dispatch: Arc<dyn StreamingProvider> = match &plan {
+            Some(plan) => Arc::clone(&plan.targets()[cursor].provider),
+            None => Arc::clone(&provider),
+        };
+        let mut unsettled = UnsettledReceipt::new(
+            Arc::clone(&ledger),
+            UsageLedgerEntry {
+                timestamp_ms: 0,
+                session_id: session_id.clone(),
+                conversation_id: conversation_id.clone(),
+                provider_id: dispatch.provider_id(),
+                model: options.model.clone(),
+                tier: resolved.tier,
+                step_kind,
+                escalation_reason: resolved.escalation_reason,
+                usage: TokenUsage {
+                    tokens_in: 0,
+                    tokens_out: 0,
+                    parent_ctx: parent_ctx_tokens,
+                    cache_creation_tokens: None,
+                    cache_read_tokens: None,
+                    reasoning_tokens: None,
+                },
+                provenance: Some(UsageProvenance::Unknown),
+            },
+        );
         let mut call_messages = messages.clone();
         let call_options = options.clone();
-        let provider_call = async {
-            if let Some(execution) = &mut ask_execution {
-                execution.mark_admitted();
-            }
-            // Steering rides the trailing tool-result user message so the
-            // continuation stays in the same provider turn; any other tail leaves
-            // it pending for a later admission.
-            if let Some(mailbox) = steering.as_ref()
-                && !turn_cancel.is_cancelled()
-                && call_messages
-                    .last()
-                    .is_some_and(|m| m.role == MessageRole::User && !m.tool_results.is_empty())
-                && let Some(text) = mailbox.take()
-                && let Some(tail) = call_messages.last_mut()
-            {
-                if tail.content.is_empty() {
-                    tail.content = text;
-                } else {
-                    tail.content.push_str("\n\n");
-                    tail.content.push_str(&text);
+        let provider_call = crate::adapters::provider::NO_AMBIGUOUS_RESEND.scope(
+            plan.is_some() || limited,
+            async {
+                if let Some(execution) = &mut ask_execution {
+                    execution.mark_admitted();
                 }
-                mailbox.sent();
-            }
-            admitted = true;
-            span.start();
-            let stream = provider
-                .stream_completion(call_messages, call_options)
-                .await?;
-            futures::pin_mut!(stream);
-            loop {
-                // A continuously ready stream need not yield to the outer
-                // select; keep checking at the per-chunk boundary, too.
-                if limited {
-                    let cause = if turn_cancel.is_cancelled() {
-                        Some(Interruption::Cancelled)
-                    } else if deadline_elapsed(deadline) {
-                        Some(Interruption::Deadline)
+                // Steering rides the trailing tool-result user message so the
+                // continuation stays in the same provider turn; any other tail leaves
+                // it pending for a later admission.
+                if let Some(mailbox) = steering.as_ref()
+                    && !turn_cancel.is_cancelled()
+                    && call_messages
+                        .last()
+                        .is_some_and(|m| m.role == MessageRole::User && !m.tool_results.is_empty())
+                    && let Some(text) = steer_text.take()
+                    && let Some(tail) = call_messages.last_mut()
+                {
+                    if tail.content.is_empty() {
+                        tail.content = text;
                     } else {
-                        None
-                    };
-                    if cause.is_some() {
-                        boundary = cause;
-                        return Ok(false);
+                        tail.content.push_str("\n\n");
+                        tail.content.push_str(&text);
                     }
+                    mailbox.sent();
                 }
-                let Some(chunk) = stream.next().await else {
-                    return Ok::<_, crate::domain::errors::ProviderError>(true);
-                };
-                match &chunk {
-                    StreamChunk::TurnComplete { stop_reason: sr } => {
-                        received_turn_complete = true;
-                        stop_reason = sr.clone();
-                    }
-                    StreamChunk::ToolUse { id, name, input } => {
-                        tool_calls.push(ToolCallInfo {
-                            id: id.clone(),
-                            name: name.clone(),
-                            input: input.clone(),
-                            result: None,
-                            started_at_ms: Some(now_ms()),
-                            completed_at_ms: None,
-                            status: None,
-                            provider_id: None,
-                        });
-                    }
-                    StreamChunk::Text { content, .. } => {
-                        accumulated_text.push_str(content);
-                    }
-                    StreamChunk::Thinking { content, .. } => {
-                        accumulated_thinking.push_str(content);
-                    }
-                    StreamChunk::ProviderReplay { item } => {
-                        accumulated_replay.push(item.clone());
-                    }
-                    StreamChunk::Usage { usage, .. } => {
-                        if usage.counters_observed {
-                            attempt_proof = AttemptProof::Display;
-                        } else if matches!(attempt_proof, AttemptProof::Display)
-                            && let Some(previous) = display_usage.take()
-                        {
-                            attempt_proof = AttemptProof::Snapshot(previous);
+                admitted = true;
+                unsettled.armed = true;
+                if let Some(message) = pending_switch_notice.take() {
+                    send_failover_notice(
+                        &event_tx,
+                        &conversation_id,
+                        NoticeLevel::Advisory,
+                        message,
+                    );
+                }
+                span.start();
+                let stream = dispatch
+                    .stream_completion(call_messages, call_options)
+                    .await?;
+                futures::pin_mut!(stream);
+                loop {
+                    // A continuously ready stream need not yield to the outer
+                    // select; keep checking at the per-chunk boundary, too.
+                    if limited {
+                        let cause = if turn_cancel.is_cancelled() {
+                            Some(Interruption::Cancelled)
+                        } else if deadline_elapsed(deadline) {
+                            Some(Interruption::Deadline)
+                        } else {
+                            None
+                        };
+                        if cause.is_some() {
+                            boundary = cause;
+                            return Ok(false);
                         }
-                        display_usage = Some(usage.clone());
                     }
-                    StreamChunk::AccountingUsage { usage } => {
-                        if usage.counters_observed {
-                            attempt_proof = AttemptProof::Snapshot(usage.clone());
+                    let next = if plan.is_some() && received_turn_complete {
+                        let drain_by = *drain_deadline
+                            .get_or_insert_with(|| tokio::time::Instant::now() + TERMINAL_GRACE);
+                        match tokio::time::timeout_at(drain_by, stream.next()).await {
+                            Ok(next) => next,
+                            Err(_) => {
+                                drain_expired = true;
+                                return Ok::<_, crate::domain::errors::ProviderError>(true);
+                            }
                         }
-                        continue; // Internal transport accounting is never an AppEvent.
-                    }
-                    StreamChunk::AccountingRetry { usage } => {
-                        attempt_proof = AttemptProof::Unproved;
-                        if limited {
-                            display_usage = None;
+                    } else {
+                        stream.next().await
+                    };
+                    let Some(chunk) = next else {
+                        return Ok::<_, crate::domain::errors::ProviderError>(true);
+                    };
+                    // A routed turn never forwards raw provider failure text.
+                    let chunk = match chunk {
+                        StreamChunk::Error { .. } if plan.is_some() => StreamChunk::Error {
+                            content: crate::domain::models::failover::SAFE_STREAM_ERROR.to_owned(),
+                        },
+                        other => other,
+                    };
+                    match &chunk {
+                        StreamChunk::TurnComplete { stop_reason: sr } => {
+                            received_turn_complete = true;
+                            stop_reason = sr.clone();
                         }
-                        let total = std::mem::replace(&mut prior_attempt_usage, Ok(None));
-                        prior_attempt_usage = total.and_then(|total| {
-                            let previous =
-                                usage.as_ref().filter(|u| u.counters_observed).ok_or(())?;
+                        StreamChunk::ToolUse { id, name, input } => {
+                            fragment_seen = true;
+                            tool_calls.push(ToolCallInfo {
+                                id: id.clone(),
+                                name: name.clone(),
+                                input: input.clone(),
+                                result: None,
+                                started_at_ms: Some(now_ms()),
+                                completed_at_ms: None,
+                                status: None,
+                                provider_id: None,
+                            });
+                        }
+                        StreamChunk::Text { content, .. } => {
+                            fragment_seen = true;
+                            accumulated_text.push_str(content);
+                        }
+                        StreamChunk::Thinking { content, .. } => {
+                            fragment_seen = true;
+                            accumulated_thinking.push_str(content);
+                        }
+                        StreamChunk::ProviderReplay { item } => {
+                            fragment_seen = true;
+                            accumulated_replay.push(item.clone());
+                        }
+                        StreamChunk::Usage { usage, .. } => {
+                            if usage.counters_observed {
+                                attempt_proof = AttemptProof::Display;
+                            } else if matches!(attempt_proof, AttemptProof::Display)
+                                && let Some(previous) = display_usage.take()
+                            {
+                                attempt_proof = AttemptProof::Snapshot(previous);
+                            }
+                            display_usage = Some(usage.clone());
+                        }
+                        StreamChunk::AccountingUsage { usage } => {
+                            if usage.counters_observed {
+                                attempt_proof = AttemptProof::Snapshot(usage.clone());
+                            }
+                            continue; // Internal transport accounting is never an AppEvent.
+                        }
+                        StreamChunk::AccountingRetry { usage } => {
+                            attempt_proof = AttemptProof::Unproved;
                             if limited {
+                                display_usage = None;
+                            }
+                            let total = std::mem::replace(&mut prior_attempt_usage, Ok(None));
+                            prior_attempt_usage = total.and_then(|total| {
+                                let previous =
+                                    usage.as_ref().filter(|u| u.counters_observed).ok_or(())?;
                                 match total {
                                     Some(total) => checked_add_attempt_usage(&total, previous)
                                         .map(Some)
                                         .ok_or(()),
                                     None => Ok(Some(previous.clone())),
                                 }
-                            } else if omitted_retry_spend(previous) {
-                                Err(())
-                            } else {
-                                Ok(None)
-                            }
-                        });
+                            });
+                            continue;
+                        }
+                        StreamChunk::Error { .. } => forwarded_error = true,
+                        _ => {}
+                    }
+                    if plan.is_some() && matches!(chunk, StreamChunk::TurnComplete { .. }) {
+                        held_terminal = Some(chunk);
                         continue;
                     }
-                    StreamChunk::Error { .. } => forwarded_error = true,
-                    _ => {}
+                    let _ = event_tx.send(AppEvent::ProviderChunk {
+                        conversation_id: conversation_id.clone(),
+                        chunk,
+                    });
                 }
-                let _ = event_tx.send(AppEvent::ProviderChunk {
-                    conversation_id: conversation_id.clone(),
-                    chunk,
-                });
-            }
-        };
+            },
+        );
         let call = if limited {
             interruptible(deadline, Some(&turn_cancel), provider_call).await
         } else {
             Ok(provider_call.await)
         };
+        latched |= fragment_seen;
+        if drain_expired {
+            // The tail was cut off: an earlier snapshot is not the call's final
+            // usage, so nothing is proved and a capped run stops conservatively.
+            attempt_proof = AttemptProof::Unproved;
+        }
+        if plan.is_some() && span.trace.is_some() {
+            carried_trace = span.trace;
+        }
         // The operation has resolved or been interrupted: measure it now,
         // before any ledger or tool work.
         if span.is_running() {
@@ -778,53 +1163,66 @@ pub async fn run_turn_recorded(
         } else {
             // Keep the old amount. An internal snapshot can prove it but
             // cannot substitute a different amount on this path.
-            let observed = prior_attempt_usage.is_ok()
-                && match &attempt_proof {
-                    AttemptProof::Unproved => false,
-                    AttemptProof::Display => true,
-                    AttemptProof::Snapshot(proof) => display_usage
-                        .as_ref()
-                        .is_some_and(|display| same_usage_amount(display, proof)),
-                };
-            (display_usage.as_ref().map(amount), observed)
+            let proved = match &prior_attempt_usage {
+                Ok(None) => true,
+                // Routed only: abandoned attempts are summed below (Story 23.6 M12).
+                Ok(Some(_)) => plan.is_some(),
+                Err(()) => false,
+            } && match &attempt_proof {
+                AttemptProof::Unproved => false,
+                AttemptProof::Display => true,
+                AttemptProof::Snapshot(proof) => display_usage
+                    .as_ref()
+                    .is_some_and(|display| same_usage_amount(display, proof)),
+            };
+            // A routed call's proved abandoned attempts are part of its spend:
+            // summed, never dropped or priced twice. Any other call keeps its
+            // display amount, and is Unknown once an earlier attempt was abandoned.
+            match (&prior_attempt_usage, display_usage.as_ref()) {
+                (Ok(Some(prior)), Some(current)) if plan.is_some() => {
+                    let sum = checked_add_attempt_usage(prior, current);
+                    (sum.as_ref().map(amount), proved && sum.is_some())
+                }
+                _ => (display_usage.as_ref().map(amount), proved),
+            }
         };
+        // A connection that was never established proves nothing was sent: zero,
+        // Observed (Story 23.6 g). A timeout, 5xx or any other failure stays unknown.
+        let observed = observed
+            || matches!(
+                &call,
+                Ok(Err(crate::domain::errors::ProviderError::ConnectFailed(_)))
+            );
+        let mut ledger_entry = unsettled.take();
         let mut accounting = Ok(());
         if !interrupted
             || !limited
+            || plan.is_some()
             || usage.is_some()
             || ask_execution
                 .as_ref()
                 .is_some_and(AskExecution::money_configured)
         {
-            let ledger_entry = UsageLedgerEntry {
-                timestamp_ms: chrono::Utc::now().timestamp_millis(),
-                session_id: session_id.clone(),
-                conversation_id: conversation_id.clone(),
-                provider_id: provider.provider_id(),
-                model: options.model.clone(),
-                tier: resolved.tier,
-                step_kind,
-                escalation_reason: resolved.escalation_reason,
-                usage: usage.unwrap_or(TokenUsage {
-                    tokens_in: 0,
-                    tokens_out: 0,
-                    parent_ctx: parent_ctx_tokens,
-                    cache_creation_tokens: None,
-                    cache_read_tokens: None,
-                    reasoning_tokens: None,
-                }),
-                provenance: Some(if observed {
-                    UsageProvenance::Observed
-                } else {
-                    UsageProvenance::Unknown
-                }),
-            };
+            ledger_entry.timestamp_ms = chrono::Utc::now().timestamp_millis();
+            ledger_entry.usage = usage.unwrap_or(TokenUsage {
+                tokens_in: 0,
+                tokens_out: 0,
+                parent_ctx: parent_ctx_tokens,
+                cache_creation_tokens: None,
+                cache_read_tokens: None,
+                reasoning_tokens: None,
+            });
+            ledger_entry.provenance = Some(if observed {
+                UsageProvenance::Observed
+            } else {
+                UsageProvenance::Unknown
+            });
             if let Some(execution) = &mut ask_execution {
                 accounting = execution.price_settled_call(&ledger_entry);
             }
             // Don't race the append against cancellation: once started, its
             // outcome must be known, and nothing else may be admitted first.
-            if let Err(e) = ledger.append(ledger_entry).await {
+            if let Err(e) = append_owned(&ledger, ledger_entry).await {
                 if open_failed {
                     tracing::warn!("Usage ledger append failed on error path: {e}");
                 } else {
@@ -832,6 +1230,19 @@ pub async fn run_turn_recorded(
                 }
                 accounting = Err("could not append the provider call's usage receipt");
             }
+        }
+        // A tool-producing response whose usage could not be proved (its tail was
+        // cut off) is not continued under a possible limit: no tool is dispatched
+        // and no further paid call is admitted.
+        if drain_expired
+            && plan.is_some()
+            && stop_reason == StopReason::ToolUse
+            && accounting.is_ok()
+            && ask_execution
+                .as_ref()
+                .is_none_or(AskExecution::money_configured)
+        {
+            accounting = Err("the usage of this call could not be proved");
         }
         let mut stop_after_settlement = false;
         if let Some(execution) = &mut ask_execution {
@@ -849,6 +1260,23 @@ pub async fn run_turn_recorded(
         }
         // Accounting has settled: append the span before any early return.
         span.record();
+        let tool_parent_trace = match (plan.is_some(), span.trace, span.span_id) {
+            (true, Some(trace), Some(span_id)) => {
+                crate::domain::models::TraceContext::new(hex(&trace), hex(&span_id), 1)
+                    .ok()
+                    .or_else(|| parent_trace.clone())
+            }
+            _ => parent_trace.clone(),
+        };
+        if let Some(terminal) = held_terminal.take()
+            && accounting.is_ok()
+        {
+            let released = AppEvent::ProviderChunk {
+                conversation_id: conversation_id.clone(),
+                chunk: terminal,
+            };
+            let _ = event_tx.send(released);
+        }
         if stop_after_settlement {
             return;
         }
@@ -882,6 +1310,24 @@ pub async fn run_turn_recorded(
                     return;
                 }
 
+                if plan.is_some() && accounting.is_err() && stop_reason != StopReason::ToolUse {
+                    // A routed answer is not reported as a success when its receipt failed.
+                    let _ = event_tx.send(AppEvent::SystemNotice { // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.6 AC7 — the turn producer's own channel carries its single body-free stop notice
+                        conversation_id: Some(conversation_id.clone()),
+                        level: NoticeLevel::Error,
+                        message: "Provider failover stopped: the usage receipt of this answer could not be settled.".to_owned(),
+                    });
+                    return;
+                }
+                if stop_reason == StopReason::ToolUse && plan.is_some() && accounting.is_err() {
+                    // A routed turn never dispatches tools on an unsettled operation.
+                    let _ = event_tx.send(AppEvent::SystemNotice { // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.6 AC7 — the turn producer's own channel carries its single body-free stop notice
+                        conversation_id: Some(conversation_id.clone()),
+                        level: NoticeLevel::Error,
+                        message: "Provider failover stopped: this attempt's usage receipt could not be settled, so its tool calls were not run.".to_owned(),
+                    });
+                    return;
+                }
                 if stop_reason == StopReason::ToolUse {
                     // Held while the scheduler owns an executing Bash call.
                     let bash_active = std::sync::atomic::AtomicUsize::new(0);
@@ -998,7 +1444,7 @@ pub async fn run_turn_recorded(
                         // through a slot the adapter shares between turns.
                         let task_context = crate::domain::models::TaskCallContext {
                             parent_ctx_tokens,
-                            parent_trace: parent_trace.clone(),
+                            parent_trace: tool_parent_trace.clone(),
                         };
 
                         let indexed: Vec<(usize, ToolCallInfo)> =
@@ -1403,6 +1849,81 @@ pub async fn run_turn_recorded(
                 }
             }
             Ok(Err(e)) => {
+                if let Some(plan) = &plan {
+                    // The attempt is settled (ledger row, span, limits). Only now may
+                    // the next permitted candidate be considered; the loop top
+                    // rechecks cancellation and every limit before it is admitted.
+                    // A replacement is admitted only after this attempt's receipt
+                    // settled; a failed append stops the turn on every surface.
+                    // The replacement's own assembly (history trimmed to its window, its
+                    // skill catalog cap) replaces the request-local material; it is the
+                    // same canonical turn, and nothing was delivered yet (`latched`).
+                    let rebuilt: Option<(Vec<Message>, String, u32)> =
+                        if steering.is_some() && accounting.is_ok() {
+                            DESTINATIONS
+                                .try_with(|all| {
+                                    all.get(cursor).and_then(Option::as_ref).map(|request| {
+                                        (
+                                            request.messages.clone(),
+                                            request.system_prompt.clone(),
+                                            request.max_tokens,
+                                        )
+                                    })
+                                })
+                                .ok()
+                                .flatten()
+                        } else {
+                            None
+                        };
+                    let next = if accounting.is_err() {
+                        Next::Stop(crate::domain::models::failover::StopCause::Refused(
+                            "this attempt's usage receipt could not be settled",
+                        ))
+                    } else if let Some((alternate, prompt, max_tokens)) = &rebuilt {
+                        let mut probe = options.clone();
+                        probe.system_prompt.clone_from(prompt);
+                        probe.max_tokens = *max_tokens;
+                        plan.next(cursor, &e, latched, alternate, &probe)
+                    } else {
+                        plan.next(cursor, &e, latched, &messages, &options)
+                    };
+                    match next {
+                        Next::Switch(reason) => {
+                            let from = &plan.targets()[cursor].target;
+                            let to = &plan.targets()[cursor + 1].target;
+                            // Emitted once the replacement is actually admitted.
+                            pending_switch_notice = Some(render_switch(None, from, to, reason));
+                            cursor += 1;
+                            options.model = plan.targets()[cursor].target.model.clone();
+                            if let Some((alternate, prompt, max_tokens)) = rebuilt {
+                                messages = alternate;
+                                options.system_prompt = prompt;
+                                options.max_tokens = max_tokens;
+                            }
+                            // The turn that is persisted names the model that answers.
+                            if let Some(mailbox) = steering.as_ref() {
+                                mailbox.set_answering_model(&options.model);
+                            }
+                            switching = true;
+                            continue;
+                        }
+                        Next::Stop(cause) => {
+                            let message = render_stop(
+                                None,
+                                &plan.targets()[cursor].target,
+                                cursor + 1,
+                                &cause,
+                            );
+                            send_failover_notice(
+                                &event_tx,
+                                &conversation_id,
+                                NoticeLevel::Error,
+                                message,
+                            );
+                            return;
+                        }
+                    }
+                }
                 let _ = event_tx.send(AppEvent::SystemNotice {
                     conversation_id: Some(conversation_id.clone()),
                     level: NoticeLevel::Error,
@@ -1457,6 +1978,13 @@ mod worker_report_boundary_tests {
 #[inline]
 fn span_now() -> std::time::Instant {
     std::time::Instant::now()
+}
+
+/// The single body-free failover notice the turn producer emits on its own
+/// channel (23.6 AC8): refusal, switch and stop notices all pass through here.
+#[rustfmt::skip]
+fn send_failover_notice(event_tx: &mpsc::UnboundedSender<AppEvent>, conversation_id: &str, level: NoticeLevel, message: String) {
+    let _ = event_tx.send(AppEvent::SystemNotice { conversation_id: Some(conversation_id.to_string()), level, message }); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.6 AC8 — the turn producer's own channel carries its single body-free failover notice
 }
 
 #[cfg(test)]
@@ -1709,6 +2237,23 @@ mod local_trace_tests {
         assert_ne!(spans[0].1.span_id(), spans[1].1.span_id());
     }
 
+    #[test]
+    fn a_replacement_attempt_joins_the_owning_trace_with_its_own_span() {
+        let (recorder, handle) = recorder();
+        let mut carried = None;
+        for _ in 0..2 {
+            let mut guard = SpanGuard::new(Some(&handle), "sess").with_trace(carried.take());
+            guard.start();
+            carried = guard.trace;
+            guard.freeze(OperationOutcome::Ok);
+            guard.record();
+        }
+        let spans = recorder.spans();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].1.trace_id(), spans[1].1.trace_id());
+        assert_ne!(spans[0].1.span_id(), spans[1].1.span_id());
+    }
+
     // ── classification ────────────────────────────────────────────────
 
     #[test]
@@ -1858,6 +2403,8 @@ mod local_trace_tests {
     enum Open {
         Stream(Vec<StreamChunk>),
         Pending(Vec<StreamChunk>),
+        /// Chunks, then one more chunk after a delay (a usage frame in the stream's tail).
+        Late(Vec<StreamChunk>, Duration, StreamChunk),
         Fail,
     }
 
@@ -1883,6 +2430,17 @@ mod local_trace_tests {
                         .map(tick)
                         .chain(futures::stream::pending()),
                 )),
+                Open::Late(chunks, delay, late) => {
+                    let (delay, late) = (*delay, late.clone());
+                    Ok(Box::pin(
+                        futures::stream::iter(chunks.clone()).map(tick).chain(
+                            futures::stream::once(async move {
+                                tokio::time::sleep(delay).await;
+                                late
+                            }),
+                        ),
+                    ))
+                }
             }
         }
 
@@ -1982,6 +2540,15 @@ mod local_trace_tests {
         recorder: &Arc<Recorder>,
         recording: bool,
     ) -> (impl Future<Output = ()>, mpsc::UnboundedReceiver<AppEvent>) {
+        turn_routed(wiring, recorder, recording, TurnRoute::Single)
+    }
+
+    fn turn_routed(
+        wiring: Wiring,
+        recorder: &Arc<Recorder>,
+        recording: bool,
+        route: TurnRoute,
+    ) -> (impl Future<Output = ()>, mpsc::UnboundedReceiver<AppEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let Wiring {
             provider,
@@ -2046,6 +2613,7 @@ mod local_trace_tests {
             None,
             ask,
             recording.then_some(handle),
+            route,
         );
         (fut, rx)
     }
@@ -2174,6 +2742,10 @@ mod local_trace_tests {
             std::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx).is_pending()))
                 .await;
         assert!(pending, "the ledger write is held open");
+        // The append runs in its own task: let it enter the held write.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
         assert_eq!(
             *held(&recorder.log),
             vec!["ledger"],
@@ -2206,6 +2778,187 @@ mod local_trace_tests {
             }
         }
         out
+    }
+
+    /// A routed turn whose first usage snapshot precedes the terminal and whose
+    /// final usage frame arrives `delay` after it; returns the settled rows.
+    async fn rows_with_late_usage(delay: Duration) -> Vec<Row> {
+        use crate::domain::models::ModelTarget;
+        use crate::infrastructure::runtime::failover::{FailoverPlan, PlannedTarget};
+        let recorder = Arc::new(Recorder::default());
+        let provider: Arc<dyn StreamingProvider> = Arc::new(Scripted(Open::Late(
+            vec![usage_chunk(5, 1), text(), terminal(StopReason::EndTurn)],
+            delay,
+            usage_chunk(7, 3),
+        )));
+        let plan = FailoverPlan::new(vec![PlannedTarget {
+            target: ModelTarget::new("scripted", "test"),
+            provider: Arc::clone(&provider),
+            context_window: Some(100_000),
+        }]);
+        let (fut, _rx) = turn_routed(
+            Wiring {
+                provider,
+                security: Arc::new(crate::adapters::noop::NoOpSecurity),
+                tools: Arc::new(crate::adapters::noop::NoOpToolSet),
+                gate: Gate::Open,
+                ask: None,
+                cancel: CancellationToken::new(),
+            },
+            &recorder,
+            false,
+            TurnRoute::Failover(plan),
+        );
+        tokio::time::timeout(Duration::from_secs(5), fut)
+            .await
+            .expect("the turn settles");
+        held(&recorder.rows).clone()
+    }
+
+    #[tokio::test]
+    async fn a_usage_frame_inside_the_drain_deadline_is_the_calls_final_proved_usage() {
+        assert_eq!(
+            rows_with_late_usage(Duration::from_millis(5)).await,
+            vec![(7, 3, Some(UsageProvenance::Observed))]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_usage_frame_after_the_drain_deadline_leaves_the_call_unproved() {
+        let rows = rows_with_late_usage(Duration::from_secs(30)).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].2,
+            Some(UsageProvenance::Unknown),
+            "an earlier snapshot is never priced as final"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tool_response_with_unproved_usage_dispatches_no_tool() {
+        use crate::domain::models::ModelTarget;
+        use crate::infrastructure::runtime::failover::{FailoverPlan, PlannedTarget};
+        let recorder = Arc::new(Recorder::default());
+        let provider: Arc<dyn StreamingProvider> = Arc::new(Scripted(Open::Late(
+            vec![
+                StreamChunk::ToolUse {
+                    id: "t1".into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({}),
+                },
+                terminal(StopReason::ToolUse),
+            ],
+            Duration::from_secs(30),
+            usage_chunk(7, 3),
+        )));
+        let plan = FailoverPlan::new(vec![PlannedTarget {
+            target: ModelTarget::new("scripted", "test"),
+            provider: Arc::clone(&provider),
+            context_window: Some(100_000),
+        }]);
+        let (fut, mut rx) = turn_routed(
+            Wiring {
+                provider,
+                security: Arc::new(crate::adapters::noop::NoOpSecurity),
+                tools: Arc::new(crate::adapters::noop::NoOpToolSet),
+                gate: Gate::Open,
+                ask: None,
+                cancel: CancellationToken::new(),
+            },
+            &recorder,
+            false,
+            TurnRoute::Failover(plan),
+        );
+        tokio::time::timeout(Duration::from_secs(5), fut)
+            .await
+            .expect("the turn stops");
+        let mut stopped = false;
+        let mut tool_ran = false;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AppEvent::SystemNotice { message, .. } => {
+                    stopped |= crate::domain::models::failover::is_failover_notice(&message);
+                }
+                AppEvent::ProviderChunk {
+                    chunk: StreamChunk::ToolResult { .. },
+                    ..
+                } => tool_ran = true,
+                _ => {}
+            }
+        }
+        assert!(stopped, "a body-free stop notice is shown");
+        assert!(!tool_ran, "no tool is dispatched on unproved usage");
+        assert_eq!(
+            held(&recorder.rows).len(),
+            1,
+            "one unproved row, no second call"
+        );
+    }
+
+    #[test]
+    fn trimming_carries_the_dropped_first_user_prefix_to_the_survivor() {
+        let message = |role: MessageRole, content: String, prefix: Option<&str>| Message {
+            role,
+            content,
+            images: vec![],
+            tool_results: vec![],
+            tool_uses: vec![],
+            context_prefix: prefix.map(str::to_owned),
+            reasoning_content: None,
+            provider_replay: vec![],
+        };
+        let history = vec![
+            message(MessageRole::User, "first".into(), Some("PLAN")),
+            message(MessageRole::Assistant, "x".repeat(48_000), None),
+            message(MessageRole::User, "latest".into(), Some("CTX")),
+        ];
+        let probe = CompletionOptions {
+            session_id: None,
+            model: String::new(),
+            max_tokens: 0,
+            system_prompt: String::new(),
+            temperature: None,
+            tools: Vec::<ToolDefinition>::new(),
+        };
+        let (fitted, _, trimmed) = fit_destination(history, &probe, 8192, 8192, 0);
+        assert!(trimmed);
+        assert_eq!(fitted.len(), 1);
+        assert_eq!(fitted[0].context_prefix.as_deref(), Some("PLAN\n\nCTX"));
+    }
+
+    #[tokio::test]
+    async fn a_routed_turn_settles_and_releases_its_terminal_without_waiting_for_eof() {
+        use crate::domain::models::ModelTarget;
+        use crate::infrastructure::runtime::failover::{FailoverPlan, PlannedTarget};
+        let recorder = Arc::new(Recorder::default());
+        // The stream never ends after its TurnComplete (an HTTP body waiting for EOF).
+        let provider: Arc<dyn StreamingProvider> = Arc::new(Scripted(Open::Pending(vec![
+            text(),
+            terminal(StopReason::EndTurn),
+        ])));
+        let plan = FailoverPlan::new(vec![PlannedTarget {
+            target: ModelTarget::new("scripted", "test"),
+            provider: Arc::clone(&provider),
+            context_window: Some(100_000),
+        }]);
+        let (fut, mut rx) = turn_routed(
+            Wiring {
+                provider,
+                security: Arc::new(crate::adapters::noop::NoOpSecurity),
+                tools: Arc::new(crate::adapters::noop::NoOpToolSet),
+                gate: Gate::Open,
+                ask: None,
+                cancel: CancellationToken::new(),
+            },
+            &recorder,
+            true,
+            TurnRoute::Failover(plan),
+        );
+        tokio::time::timeout(Duration::from_secs(5), fut)
+            .await
+            .expect("the turn settles without waiting for stream EOF");
+        assert_eq!(*held(&recorder.log), vec!["ledger", "span"]);
+        assert_eq!(labels(&mut rx), vec!["text", "done:EndTurn"]);
     }
 
     async fn poll_once(fut: &mut std::pin::Pin<Box<impl Future<Output = ()>>>) -> bool {
@@ -2312,6 +3065,10 @@ mod local_trace_tests {
         );
         let mut fut = Box::pin(fut);
         assert!(poll_once(&mut fut).await, "the ledger write is held open");
+        // The append runs in its own task: let it enter the held write.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
         assert_eq!(
             *held(&recorder.log),
             vec!["ledger"],
@@ -2598,8 +3355,11 @@ mod local_trace_tests {
     #[tokio::test]
     async fn a_retry_stays_inside_one_span_and_a_tool_continuation_starts_another() {
         let observed = Some(UsageProvenance::Observed);
-        // An `ask` limit settles the abandoned attempt exactly (10 + 20 in);
-        // the unlimited path keeps its old amount and cannot prove it.
+        let unknown = Some(UsageProvenance::Unknown);
+        // A limited call settles the abandoned attempt exactly (10 + 20 in): proved
+        // usage of an abandoned attempt is summed, never dropped (Story 23.6 M12).
+        // The summing is for limited and routed calls only: an unlimited, unrouted
+        // call keeps its display amount and is Unknown after an abandoned attempt.
         let cases = [
             (
                 Some(Limits {
@@ -2608,10 +3368,7 @@ mod local_trace_tests {
                 }),
                 [(30, 3, observed), (5, 1, observed)],
             ),
-            (
-                None,
-                [(20, 2, Some(UsageProvenance::Unknown)), (5, 1, observed)],
-            ),
+            (None, [(20, 2, unknown), (5, 1, observed)]),
         ];
         for (index, (limits, rows)) in cases.into_iter().enumerate() {
             let recorded = run(
@@ -2772,5 +3529,92 @@ mod local_trace_tests {
         assert_eq!(recorded.spans[0].1.outcome(), OperationOutcome::Ok);
         assert!(plain.spans.is_empty());
         assert_eq!(plain.observable(), recorded.observable());
+    }
+}
+
+#[cfg(test)]
+mod unsettled_receipt_tests {
+    use std::sync::Mutex; // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: test fixture, never held across .await
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::domain::errors::StorageError;
+    use crate::domain::models::router::ModelTier;
+    use crate::domain::ports::LedgerReadMode;
+
+    #[derive(Default)]
+    struct Rows(Mutex<Vec<UsageLedgerEntry>>); // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: test fixture, never held across .await
+
+    #[async_trait]
+    impl UsageLedgerPort for Rows {
+        async fn append(&self, entry: UsageLedgerEntry) -> Result<(), StorageError> {
+            self.0.lock().unwrap().push(entry);
+            Ok(())
+        }
+        async fn read_session(&self, _: &str) -> Result<Vec<UsageLedgerEntry>, StorageError> {
+            Ok(vec![])
+        }
+        async fn read_since(
+            &self,
+            _: i64,
+            _: LedgerReadMode,
+        ) -> Result<Vec<UsageLedgerEntry>, StorageError> {
+            Ok(vec![])
+        }
+    }
+
+    fn template() -> UsageLedgerEntry {
+        UsageLedgerEntry {
+            timestamp_ms: 0,
+            session_id: "s".into(),
+            conversation_id: "c".into(),
+            provider_id: "p".into(),
+            model: "m".into(),
+            tier: ModelTier::Flagship,
+            step_kind: None,
+            escalation_reason: EscalationReason::None,
+            usage: TokenUsage {
+                tokens_in: 0,
+                tokens_out: 0,
+                parent_ctx: 0,
+                cache_creation_tokens: None,
+                cache_read_tokens: None,
+                reasoning_tokens: None,
+            },
+            provenance: Some(UsageProvenance::Unknown),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_admitted_call_still_gets_an_unknown_row() {
+        let rows = Arc::new(Rows::default());
+        let ledger: Arc<dyn UsageLedgerPort> = rows.clone();
+        let mut guard = UnsettledReceipt::new(Arc::clone(&ledger), template());
+        guard.armed = true;
+        drop(guard);
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        let written = rows.0.lock().unwrap();
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].provenance, Some(UsageProvenance::Unknown));
+        assert!(written[0].timestamp_ms > 0);
+    }
+
+    #[tokio::test]
+    async fn a_settled_or_unadmitted_call_writes_no_second_row() {
+        let rows = Arc::new(Rows::default());
+        let ledger: Arc<dyn UsageLedgerPort> = rows.clone();
+        drop(UnsettledReceipt::new(Arc::clone(&ledger), template()));
+        let mut guard = UnsettledReceipt::new(Arc::clone(&ledger), template());
+        guard.armed = true;
+        let entry = guard.take();
+        append_owned(&ledger, entry).await.unwrap();
+        drop(guard);
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(rows.0.lock().unwrap().len(), 1);
     }
 }

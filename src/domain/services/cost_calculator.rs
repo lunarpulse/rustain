@@ -40,13 +40,65 @@ pub struct CostBreakdown {
     pub missing_pricing_models: Vec<String>,
 }
 
+/// Every configured failover entry serving each model id (Story 23.6): a model
+/// id served by two entries has no model-only tariff.
+pub fn serving_entries(
+    failover: &crate::domain::models::FailoverConfig,
+) -> HashMap<String, std::collections::BTreeSet<String>> {
+    let mut serving: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
+    let mut add = |provider: &str, model: &str| {
+        serving
+            .entry(model.to_owned())
+            .or_default()
+            .insert(provider.to_owned());
+    };
+    for target in failover.roles.values() {
+        add(&target.provider, &target.model);
+    }
+    for route in &failover.routes {
+        add(&route.provider, &route.model);
+        for alternative in &route.alternatives {
+            add(&alternative.provider, &alternative.model);
+        }
+    }
+    serving
+}
+
+/// Whether a row has no tariff of its own pair and its model id is also served
+/// by another configured entry: the model-only tariff cannot be trusted for it.
+pub fn fallback_is_ambiguous(
+    pricing: &HashMap<String, PricingConfig>,
+    serving: &HashMap<String, std::collections::BTreeSet<String>>,
+    entry: &UsageLedgerEntry,
+) -> bool {
+    !pricing.contains_key(&format!("{}/{}", entry.provider_id, entry.model))
+        && serving.get(&entry.model).is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|provider| provider != &entry.provider_id)
+        })
+}
+
+/// The tariff of one ledger row: the `(provider entry, model)` pair's own
+/// `[pricing."<entry>/<model>"]` first (Story 23.6), else the model's.
+pub(crate) fn entry_pricing<'a>(
+    pricing: &'a HashMap<String, PricingConfig>,
+    entry: &UsageLedgerEntry,
+) -> Option<&'a PricingConfig> {
+    pricing
+        .get(&format!("{}/{}", entry.provider_id, entry.model))
+        .or_else(|| {
+            crate::domain::services::pricing_resolver::lookup_pricing(pricing, &entry.model)
+        })
+}
+
 /// Compute cost in USD for a single ledger entry, or `None` if the model
 /// has no pricing entry (AC6 graceful degradation).
 pub fn cost_for_entry(
     entry: &UsageLedgerEntry,
     pricing: &HashMap<String, PricingConfig>,
 ) -> Option<f64> {
-    let p = crate::domain::services::pricing_resolver::lookup_pricing(pricing, &entry.model)?;
+    let p = entry_pricing(pricing, entry)?;
     let u = &entry.usage;
 
     let input_rate = p.input_per_million / 1_000_000.0;
@@ -150,9 +202,7 @@ pub fn cache_savings(
 ) -> f64 {
     let mut saved: f64 = 0.0;
     for entry in entries {
-        let Some(p) =
-            crate::domain::services::pricing_resolver::lookup_pricing(pricing, &entry.model)
-        else {
+        let Some(p) = entry_pricing(pricing, entry) else {
             continue;
         };
         let cache_read = entry.usage.cache_read_tokens.unwrap_or(0) as f64;
