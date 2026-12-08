@@ -22,11 +22,13 @@ use crate::domain::models::failover::{
 use crate::domain::models::local_trace::{OperationOutcome, ProviderSpan};
 use crate::domain::models::provider::ModelCapability;
 use crate::domain::models::{
-    CompletionOptions, EscalationReason, FailoverConfig, Message, ModelTarget, ModelTier,
-    NoticeLevel, StreamChunk, TokenUsage, UsageInfo, UsageLedgerEntry, UsageProvenance,
+    ChildAttribution, CompletionOptions, EscalationReason, FailoverConfig, Message, ModelTarget,
+    ModelTier, NoticeLevel, StreamChunk, TokenUsage, UsageInfo, UsageLedgerEntry, UsageProvenance,
 };
 use crate::domain::ports::local_trace::{TraceRecorder, warn_recording_failed_once};
 use crate::domain::ports::{StreamingProvider, UsageLedgerPort};
+
+use crate::infrastructure::subagent::{ChildSpend, Reservation};
 
 use super::event_bus::EventBus;
 
@@ -352,6 +354,11 @@ pub struct ChildRouting {
     /// Local trace capture: the recorder and the owning trace every admitted
     /// attempt's span joins (Story 23.8 AC2).
     trace: Option<(TraceRecorder, String)>,
+    /// Story 23.7 (AC5/AC6): the child attempt these operations belong to, its
+    /// allowance (when one is configured) and the admitted-operation counter.
+    child: Option<String>,
+    budget: Option<Arc<ChildSpend>>,
+    operations: u32,
 }
 
 impl ChildRouting {
@@ -369,6 +376,9 @@ impl ChildRouting {
             plan: FailoverPlan { targets },
             cursor: 0,
             latched: false,
+            child: None,
+            budget: None,
+            operations: 0,
             subject: format!("subagent '{}'", route.role),
             session_id: route.session_id.clone(),
             ledger,
@@ -376,6 +386,16 @@ impl ChildRouting {
             parent_ctx,
             pending: Arc::default(),
         }
+    }
+
+    /// Attribute every admitted operation's receipt to this child attempt and,
+    /// when an allowance is configured, reserve each operation against it
+    /// before the request is sent.
+    pub fn with_child(mut self, child: &str, budget: Option<Arc<ChildSpend>>) -> Self {
+        self.child = Some(child.to_owned());
+        self.subject = format!("{} attempt {child}", self.subject);
+        self.budget = budget;
+        self
     }
 
     /// Record one span per admitted attempt into the parent turn's trace
@@ -455,10 +475,30 @@ impl ChildRouting {
                     &StopCause::Refused("its tool use was not validated for this request"),
                 ));
             }
+            // The reservation covers the worst case of THIS request on the route
+            // that will serve it; a request that does not fit is never sent.
+            let reservation = match &self.budget {
+                Some(budget) => match budget.reserve(
+                    &planned.provider.provider_id(),
+                    &options.model,
+                    (estimated_request_tokens(messages, options) as u64).saturating_mul(3),
+                    u64::from(options.max_tokens),
+                ) {
+                    Ok(reservation) => Some(reservation),
+                    Err(stop) => {
+                        return Err(
+                            self.stop(events, &StopCause::Allowance(stop.dimension, stop.limit))
+                        );
+                    }
+                },
+                None => None,
+            };
             if let Some(text) = switch_notice.take() {
                 self.notify(events, NoticeLevel::Advisory, text);
             }
+            self.operations = self.operations.saturating_add(1);
             let mut receipt = self.receipt(planned, &options.model);
+            receipt.reservation = reservation;
             match planned
                 .provider
                 .stream_completion(messages.to_vec(), options.clone())
@@ -520,6 +560,11 @@ impl ChildRouting {
             prior: None,
             unproved: false,
             pending: self.pending.clone(),
+            reservation: None,
+            child: self.child.as_ref().map(|child_id| ChildAttribution {
+                child_id: child_id.clone(),
+                operation: self.operations,
+            }),
             span: self.trace.as_ref().and_then(|(recorder, trace_id)| {
                 AttemptSpan::start(recorder.clone(), trace_id.clone(), &self.session_id)
             }),
@@ -630,6 +675,9 @@ pub struct AttemptReceipt {
     /// An abandoned internal retry spent usage this receipt cannot attribute.
     unproved: bool,
     pending: Arc<parking_lot::Mutex<Vec<tokio::task::JoinHandle<Result<(), String>>>>>,
+    /// Story 23.7: the operation's reserved worst case; settled with the row.
+    reservation: Option<Reservation>,
+    child: Option<ChildAttribution>,
     span: Option<AttemptSpan>,
 }
 
@@ -732,6 +780,7 @@ impl AttemptReceipt {
             } else {
                 UsageProvenance::Unknown
             }),
+            child: self.child.clone(),
         }
     }
 
@@ -745,13 +794,20 @@ impl AttemptReceipt {
             span.freeze(OperationOutcome::Aborted);
             span
         });
+        let entry = self.entry();
+        // The allowance is settled with the row: measured counters when proved,
+        // else the whole reservation (unknown usage is never free).
+        if let Some(mut reservation) = self.reservation.take() {
+            let measured =
+                (entry.provenance == Some(UsageProvenance::Observed)).then_some(&entry.usage);
+            reservation.settle(measured);
+        }
         let Some(ledger) = self.ledger.take() else {
             if let Some(span) = span {
                 span.record();
             }
             return None;
         };
-        let entry = self.entry();
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             if let Some(span) = span {
                 span.record();
@@ -1792,6 +1848,8 @@ mod turn_tests {
             prior: None,
             unproved: false,
             pending: Arc::default(),
+            reservation: None,
+            child: None,
             span: AttemptSpan::start(recorder.clone(), trace_id.to_owned(), "sess"),
         }
     }

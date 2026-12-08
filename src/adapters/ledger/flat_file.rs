@@ -197,6 +197,7 @@ mod tests {
         let ledger = FileUsageLedger::new();
 
         let entry1 = UsageLedgerEntry {
+            child: None,
             timestamp_ms: 1_747_238_400_000,
             session_id: "sess-abc".to_string(),
             conversation_id: "conv-1".to_string(),
@@ -217,6 +218,7 @@ mod tests {
         };
 
         let entry2 = UsageLedgerEntry {
+            child: None,
             timestamp_ms: 1_747_238_400_001,
             session_id: "sess-abc".to_string(),
             conversation_id: "conv-1".to_string(),
@@ -284,6 +286,7 @@ mod tests {
 
     fn make_entry(session: &str, ts_ms: i64, model: &str) -> UsageLedgerEntry {
         UsageLedgerEntry {
+            child: None,
             timestamp_ms: ts_ms,
             session_id: session.to_string(),
             conversation_id: "conv-1".to_string(),

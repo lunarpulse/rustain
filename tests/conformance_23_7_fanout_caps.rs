@@ -59,11 +59,13 @@ use rustain::adapters::subagent::{InProcessSubagentRunner, SubagentProvider};
 use rustain::domain::clock::{Clock, MockClock, SystemClock};
 use rustain::domain::errors::{PermissionError, ToolError};
 use rustain::domain::events::AppEvent;
+use rustain::domain::models::UsageLedgerEntry;
 use rustain::domain::models::capability_registry::{RegisterHandle, RegisteredCapability};
 use rustain::domain::models::orchestration::{
     FORK_JOIN_SPAWN_CAP, ForkJoinOutcome, MAX_NESTED_BREADTH, OrchestrationError, SpokeResult,
     SpokeRole, SpokeSpec, WaitPolicy,
 };
+use rustain::domain::models::pricing::PricingConfig;
 use rustain::domain::models::{
     AgentId, AgentLaunchSpec, CapabilityId, CapabilityToken, CompletionOptions, Conversation,
     EscalationReason, FileOperation, IsolationError, IsolationHandle, Message, MessageRole,
@@ -83,7 +85,7 @@ use rustain::infrastructure::orchestrator::ForkJoinExecutor;
 use rustain::infrastructure::provider_factory::build_provider_for_config_with_key;
 use rustain::infrastructure::runtime::event_bus::EventBus;
 use rustain::infrastructure::runtime::turn::run_turn;
-use rustain::infrastructure::subagent::{NodeTree, SubagentSpool};
+use rustain::infrastructure::subagent::{ChildBudgetPolicy, NodeTree, SubagentSpool};
 use rustain::infrastructure::supervisor::Supervisor;
 
 /// Hard cap on every wait; nothing here synchronises on a fixed sleep.
@@ -202,21 +204,42 @@ fn frame(events: &[Value]) -> String {
         .collect()
 }
 
-fn usage_event() -> Value {
-    json!({"choices": [], "usage": {"prompt_tokens": 11, "completion_tokens": 7}})
+/// Prompt and completion counters of an ordinary scripted reply.
+const USUAL_USAGE: (u32, u32) = (11, 7);
+/// A tag containing `BIG` reports these counters instead.
+const BIG_USAGE: (u32, u32) = (1_000, 500);
+
+fn usage_event(usage: Option<(u32, u32)>) -> Vec<Value> {
+    usage
+        .map(|(prompt, completion)| {
+            json!({"choices": [], "usage": {"prompt_tokens": prompt, "completion_tokens": completion}})
+        })
+        .into_iter()
+        .collect()
+}
+
+fn frame_with_usage(mut events: Vec<Value>, usage: Option<(u32, u32)>) -> String {
+    events.extend(usage_event(usage));
+    frame(&events)
 }
 
 impl Reply {
     fn text(text: &str, hold: Option<&Arc<Gate>>) -> Self {
+        Self::text_with(text, hold, Some(USUAL_USAGE))
+    }
+
+    fn text_with(text: &str, hold: Option<&Arc<Gate>>, usage: Option<(u32, u32)>) -> Self {
         match hold {
             None => Self {
                 status: 200,
                 head: format!(
                     "{}data: [DONE]\n\n",
-                    frame(&[
-                        json!({"choices": [{"index": 0, "delta": {"content": text}, "finish_reason": "stop"}]}),
-                        usage_event(),
-                    ])
+                    frame_with_usage(
+                        vec![
+                            json!({"choices": [{"index": 0, "delta": {"content": text}, "finish_reason": "stop"}]})
+                        ],
+                        usage,
+                    )
                 ),
                 tail: String::new(),
                 hold: None,
@@ -228,10 +251,12 @@ impl Reply {
                 ]),
                 tail: format!(
                     "{}data: [DONE]\n\n",
-                    frame(&[
-                        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
-                        usage_event(),
-                    ])
+                    frame_with_usage(
+                        vec![
+                            json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+                        ],
+                        usage,
+                    )
                 ),
                 hold: Some(gate.clone()),
             },
@@ -239,6 +264,10 @@ impl Reply {
     }
 
     fn tools(calls: &[(String, String, String)]) -> Self {
+        Self::tools_with(calls, Some(USUAL_USAGE))
+    }
+
+    fn tools_with(calls: &[(String, String, String)], usage: Option<(u32, u32)>) -> Self {
         let calls: Vec<Value> = calls
             .iter()
             .enumerate()
@@ -250,7 +279,7 @@ impl Reply {
         let event = json!({"choices": [{"index": 0, "delta": {"tool_calls": calls}, "finish_reason": "tool_calls"}]});
         Self {
             status: 200,
-            head: format!("{}data: [DONE]\n\n", frame(&[event, usage_event()])),
+            head: format!("{}data: [DONE]\n\n", frame_with_usage(vec![event], usage)),
             tail: String::new(),
             hold: None,
         }
@@ -491,7 +520,28 @@ fn script(gate: Arc<Gate>) -> Handler {
             }
         } else {
             match request.tag_after("CHILDMARK-") {
-                Some(tag) => Reply::text(&format!("ANSWER-{tag}"), Some(&gate)),
+                // A `TOOL`/`UNK` child runs one tool round first; `UNK` reports no
+                // usage for that operation (its counters are not established).
+                Some(tag)
+                    if (tag.contains("TOOL") || tag.contains("UNK"))
+                        && !request.has_tool_result() =>
+                {
+                    let call = (
+                        format!("read-{tag}"),
+                        "Read".to_owned(),
+                        json!({}).to_string(),
+                    );
+                    Reply::tools_with(&[call], (!tag.contains("UNK")).then_some(USUAL_USAGE))
+                }
+                Some(tag) => Reply::text_with(
+                    &format!("ANSWER-{tag}"),
+                    Some(&gate),
+                    Some(if tag.contains("BIG") {
+                        BIG_USAGE
+                    } else {
+                        USUAL_USAGE
+                    }),
+                ),
                 None => Reply::unscripted(),
             }
         }
@@ -889,6 +939,36 @@ fn failed_launches_of(decisions: &[Decision]) -> usize {
         .count()
 }
 
+/// The session usage ledger as the runner sees it: every appended row, in order.
+#[derive(Default)]
+struct RecordingLedger {
+    rows: parking_lot::Mutex<Vec<UsageLedgerEntry>>,
+}
+
+#[async_trait]
+impl rustain::domain::ports::UsageLedgerPort for RecordingLedger {
+    async fn append(
+        &self,
+        entry: UsageLedgerEntry,
+    ) -> Result<(), rustain::domain::errors::StorageError> {
+        self.rows.lock().push(entry);
+        Ok(())
+    }
+    async fn read_session(
+        &self,
+        _session_id: &str,
+    ) -> Result<Vec<UsageLedgerEntry>, rustain::domain::errors::StorageError> {
+        Ok(self.rows.lock().clone())
+    }
+    async fn read_since(
+        &self,
+        _since_unix_ms: i64,
+        _mode: rustain::domain::ports::LedgerReadMode,
+    ) -> Result<Vec<UsageLedgerEntry>, rustain::domain::errors::StorageError> {
+        Ok(self.rows.lock().clone())
+    }
+}
+
 // ───────────────────────── the world ─────────────────────────
 
 #[derive(Clone, Copy)]
@@ -911,6 +991,29 @@ struct Cfg {
     isolation: Isolation,
     /// Every launch waits here until this many launches are in flight.
     launch_barrier: Option<usize>,
+    /// Story 23.7 (AC5/AC6): the per-child allowance, when configured.
+    limits: Option<Limits>,
+}
+
+/// The configured per-child allowance of a metered world.
+#[derive(Clone, Copy)]
+struct Limits {
+    tokens: Option<u64>,
+    cost_micros: Option<u64>,
+    /// Whether the price table names the served models (1 and 2 USD/Mtok).
+    priced: bool,
+    time_ms: Option<u64>,
+}
+
+impl Limits {
+    fn tokens(limit: u64) -> Self {
+        Self {
+            tokens: Some(limit),
+            cost_micros: None,
+            priced: true,
+            time_ms: None,
+        }
+    }
 }
 
 impl Cfg {
@@ -921,7 +1024,13 @@ impl Cfg {
             leaf_slots: FORK_JOIN_SPAWN_CAP,
             isolation: Isolation::Off,
             launch_barrier: None,
+            limits: None,
         }
+    }
+
+    fn metered(mut self, limits: Limits) -> Self {
+        self.limits = Some(limits);
+        self
     }
 
     fn raced(mut self, launches: usize) -> Self {
@@ -969,6 +1078,7 @@ struct World {
     router: Arc<ProviderRouter>,
     isolation_starts: Arc<AtomicUsize>,
     stop_gate: Arc<StopGate>,
+    ledger: Arc<RecordingLedger>,
     _events: mpsc::UnboundedReceiver<AppEvent>,
     _registration: RegisterHandle,
     _tmp: tempfile::TempDir,
@@ -1028,6 +1138,7 @@ impl World {
 
         let isolation_starts = Arc::new(AtomicUsize::new(0));
         let stop_gate = StopGate::new();
+        let ledger = Arc::new(RecordingLedger::default());
         let mut runner = InProcessSubagentRunner::new(
             router.clone() as Arc<dyn StreamingProvider>,
             storage,
@@ -1042,7 +1153,36 @@ impl World {
             authority.clone(),
             root.clone(),
         )
-        .with_fan_out_caps(cfg.global, cfg.per_parent);
+        .with_fan_out_caps(cfg.global, cfg.per_parent)
+        .with_ledger(ledger.clone());
+        if let Some(limits) = cfg.limits {
+            let pricing = if limits.priced {
+                [FG_MODEL, "fg-mini", "fg-spoke"]
+                    .into_iter()
+                    .map(|model| {
+                        (
+                            model.to_owned(),
+                            PricingConfig {
+                                input_per_million: 1.0,
+                                output_per_million: 2.0,
+                                cache_creation_per_million: None,
+                                cache_read_per_million: None,
+                                reasoning_per_million: None,
+                            },
+                        )
+                    })
+                    .collect()
+            } else {
+                std::collections::HashMap::new()
+            };
+            if let Some(policy) = ChildBudgetPolicy::new(limits.tokens, limits.cost_micros, pricing)
+            {
+                runner = runner.with_child_budget(policy);
+            }
+            if let Some(ms) = limits.time_ms {
+                runner = runner.with_child_time_limit(Duration::from_millis(ms));
+            }
+        }
         if matches!(
             cfg.isolation,
             Isolation::CountingFailClosed | Isolation::HoldStop
@@ -1077,7 +1217,7 @@ impl World {
             }),
         });
 
-        let subagent = Arc::new(SubagentProvider::new(
+        let mut subagent = SubagentProvider::new(
             tap.clone() as Arc<dyn SubagentRunner>,
             node_tree,
             Arc::new(tokio::sync::RwLock::new(AgentRegistry::from_agents(
@@ -1085,7 +1225,11 @@ impl World {
             ))),
             info,
             spool,
-        ));
+        );
+        if cfg.limits.is_some() {
+            subagent = subagent.with_child_accounting();
+        }
+        let subagent = Arc::new(subagent);
         subagent
             .set_authority(authority.clone(), root.clone())
             .await;
@@ -1159,6 +1303,7 @@ impl World {
             router,
             isolation_starts,
             stop_gate,
+            ledger,
             _events: events,
             _registration: registration,
             _tmp: tmp,
@@ -2094,4 +2239,234 @@ async fn refused_launches_allocate_no_workspace_and_failed_launches_return_capac
     );
     assert_eq!(world.fg.child_requests().len(), 0);
     assert_eq!(failed_spokes(&outcome), 3);
+}
+
+// ───────────────────── AC5/AC6: per-child allowance and accounting ─────────────────────
+//
+// A child spends from its own configured allowance. Every provider request is
+// reserved first (input ceiling + the request's 4096-token output maximum on the
+// route that serves it) and settled with the row the operation writes, so the
+// scenarios below are pinned by the unambiguous orders of magnitude: a 6 000
+// token allowance covers ONE reservation (~4.2k) but never two while the first is
+// still charged in full, and covers any number once usage settles back to the
+// measured 18 tokens.
+
+/// What the foreground's `task` call told the model, for the single delegation.
+fn only_task_result(world: &World, case: &str) -> String {
+    let results = world.task_results(case);
+    assert_eq!(results.len(), 1, "one delegation: {results:?}");
+    results[0].clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ac5_ac6_observed_usage_settles_each_operation_and_a_tool_round_fits() {
+    let world = World::new(Cfg::caps(8, 8).metered(Limits::tokens(6_000))).await;
+    world.gate.open();
+    world.turn("ok", &["TOOLA"], "session-one").await;
+
+    let result = only_task_result(&world, "ok");
+    assert!(
+        result.contains("ANSWER-TOOLA"),
+        "the child answered: {result}"
+    );
+    assert_eq!(
+        world.fg.child_requests().len(),
+        2,
+        "two dispatched operations: the tool round and the answer"
+    );
+    let rows = world.ledger.rows.lock().clone();
+    assert_eq!(
+        rows.len(),
+        2,
+        "one ledger row per dispatched operation: {rows:?}"
+    );
+    let child = rows[0].child.as_ref().expect("the row names its child");
+    assert_eq!(
+        rows.iter()
+            .map(|row| row
+                .child
+                .as_ref()
+                .map(|c| (c.child_id.clone(), c.operation)))
+            .collect::<Vec<_>>(),
+        vec![
+            Some((child.child_id.clone(), 1)),
+            Some((child.child_id.clone(), 2))
+        ],
+        "operations of one child attempt, numbered in order"
+    );
+    for row in &rows {
+        assert_eq!(row.provider_id, "fg");
+        assert_eq!(
+            row.provenance,
+            Some(rustain::domain::models::UsageProvenance::Observed)
+        );
+        assert_eq!((row.usage.tokens_in, row.usage.tokens_out), USUAL_USAGE);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ac5_ac6_unknown_usage_is_charged_in_full_and_the_next_request_is_never_sent() {
+    let world = World::new(Cfg::caps(8, 8).metered(Limits::tokens(6_000))).await;
+    world.gate.open();
+    world.turn("unk", &["UNKA"], "session-one").await;
+
+    assert_eq!(
+        world.fg.child_requests().len(),
+        1,
+        "the second operation made no wire request: unknown usage freed no budget"
+    );
+    let result = only_task_result(&world, "unk");
+    assert!(
+        result.contains("token allowance of 6000") && result.contains("not sent"),
+        "the stop names the limiting dimension and that nothing was sent: {result}"
+    );
+    assert!(
+        result.contains("attempt "),
+        "the stop identifies the child attempt: {result}"
+    );
+    let rows = world.ledger.rows.lock().clone();
+    assert_eq!(
+        rows.len(),
+        1,
+        "only the dispatched operation has a row: {rows:?}"
+    );
+    assert_eq!(
+        rows[0].provenance,
+        Some(rustain::domain::models::UsageProvenance::Unknown),
+        "missing usage is recorded as unknown, never as zero measured"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ac5_a_request_that_cannot_fit_the_allowance_is_never_sent() {
+    let world = World::new(Cfg::caps(8, 8).metered(Limits::tokens(1_000))).await;
+    world.gate.open();
+    world.turn("tiny", &["A"], "session-one").await;
+
+    assert_eq!(
+        world.fg.child_requests().len(),
+        0,
+        "no billable request started"
+    );
+    let result = only_task_result(&world, "tiny");
+    assert!(
+        result.contains("token allowance of 1000"),
+        "limiting dimension named: {result}"
+    );
+    assert!(
+        world.ledger.rows.lock().is_empty(),
+        "a refused pre-dispatch operation writes no observed row"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ac5_cost_allowance_needs_a_price_for_the_serving_route_and_a_fitting_reservation() {
+    // Unpriced route: no price means no budget, never a free call.
+    let unpriced = Limits {
+        tokens: None,
+        cost_micros: Some(1_000_000),
+        priced: false,
+        time_ms: None,
+    };
+    let world = World::new(Cfg::caps(8, 8).metered(unpriced)).await;
+    world.gate.open();
+    world.turn("np", &["A"], "session-one").await;
+    assert_eq!(world.fg.child_requests().len(), 0);
+    assert!(
+        only_task_result(&world, "np").contains("cost"),
+        "dimension named"
+    );
+
+    // Priced at 1 and 2 USD per million: one request reserves ~4096*2 + ~input
+    // micro-dollars (~8.3k), so 5 000 refuses and 20 000 serves and settles.
+    let too_small = Limits {
+        cost_micros: Some(5_000),
+        priced: true,
+        ..unpriced
+    };
+    let world = World::new(Cfg::caps(8, 8).metered(too_small)).await;
+    world.gate.open();
+    world.turn("small", &["A"], "session-one").await;
+    assert_eq!(world.fg.child_requests().len(), 0);
+    assert!(only_task_result(&world, "small").contains("cost allowance of 5000"));
+
+    let fits = Limits {
+        cost_micros: Some(20_000),
+        priced: true,
+        ..unpriced
+    };
+    let world = World::new(Cfg::caps(8, 8).metered(fits)).await;
+    world.gate.open();
+    world.turn("fit", &["A"], "session-one").await;
+    assert!(only_task_result(&world, "fit").contains("ANSWER-A"));
+    assert_eq!(world.ledger.rows.lock().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ac6_two_children_with_distinct_usage_get_one_attributed_row_each() {
+    let world = World::new(Cfg::caps(8, 8).metered(Limits::tokens(50_000))).await;
+    world.gate.open();
+    world.turn("two", &["SMALL", "BIGONE"], "session-one").await;
+
+    let requests = world.fg.child_requests().len();
+    let rows = world.ledger.rows.lock().clone();
+    assert_eq!(requests, 2, "one operation per child");
+    assert_eq!(
+        rows.len(),
+        requests,
+        "once per dispatched operation: {rows:?}"
+    );
+    let mut by_usage: Vec<(String, (u32, u32))> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.child.as_ref().expect("attributed").child_id.clone(),
+                (row.usage.tokens_in, row.usage.tokens_out),
+            )
+        })
+        .collect();
+    by_usage.sort_by_key(|(_, usage)| *usage);
+    assert_eq!(
+        by_usage.iter().map(|(_, usage)| *usage).collect::<Vec<_>>(),
+        vec![USUAL_USAGE, BIG_USAGE],
+        "each child's own counters"
+    );
+    assert_ne!(by_usage[0].0, by_usage[1].0, "distinct child attempts");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ac6_an_interrupted_operation_is_recorded_unknown_and_the_deadline_stops_the_child() {
+    // The reply is held open (the gate stays closed): only the child's deadline
+    // can end it, and the interrupted operation's usage was never established.
+    let limits = Limits {
+        time_ms: Some(300),
+        ..Limits::tokens(50_000)
+    };
+    let world = World::new(Cfg::caps(8, 8).metered(limits)).await;
+    world.turn("held", &["A"], "session-one").await;
+
+    let rows = world.ledger.rows.lock().clone();
+    assert_eq!(
+        rows.len(),
+        1,
+        "the interrupted operation settled once: {rows:?}"
+    );
+    assert_eq!(
+        rows[0].provenance,
+        Some(rustain::domain::models::UsageProvenance::Unknown),
+        "interrupted usage is unknown, not zero and not the full reply"
+    );
+    assert!(rows[0].child.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ac5_ac6_without_a_configured_allowance_children_run_exactly_as_before() {
+    let world = World::new(Cfg::caps(8, 8)).await;
+    world.gate.open();
+    world.turn("plain", &["A"], "session-one").await;
+    assert!(only_task_result(&world, "plain").contains("ANSWER-A"));
+    assert!(
+        world.ledger.rows.lock().is_empty(),
+        "unconfigured: no child row, no route pinned"
+    );
 }

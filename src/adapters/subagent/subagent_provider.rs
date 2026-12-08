@@ -128,6 +128,10 @@ pub struct SubagentProvider {
     /// no durable review artifact for an isolated change, so such a launch is
     /// refused before it starts.
     isolated_direct_refused: bool,
+    /// Story 23.7 (AC5/AC6): a per-child allowance is configured, so EVERY
+    /// child is pinned to its serving route (even without a failover table) and
+    /// its operations are reserved, settled and written to the usage ledger.
+    child_accounting: bool,
     #[cfg(feature = "session-visit")]
     session_history: Option<Arc<SessionHistory>>,
 }
@@ -206,6 +210,7 @@ impl SubagentProvider {
                 spend_capped: false,
             },
             isolated_direct_refused: false,
+            child_accounting: false,
             #[cfg(feature = "session-visit")]
             session_history: None,
         }
@@ -283,7 +288,7 @@ impl SubagentProvider {
         session_id: &str,
     ) -> Result<Option<crate::domain::models::failover::ChildRoute>, String> {
         let route = self.failover.read(|failover, spend_capped| {
-            if failover.is_empty() {
+            if failover.is_empty() && !self.child_accounting {
                 return None;
             }
             let (selected, mapped) = failover.select_target(
@@ -298,7 +303,7 @@ impl SubagentProvider {
                 // Fail closed: no enforceable settlement for a capped operation.
                 targets.truncate(1);
             }
-            if authorized < 2 && !mapped {
+            if authorized < 2 && !mapped && !self.child_accounting {
                 return None;
             }
             Some(crate::domain::models::failover::ChildRoute {
@@ -316,6 +321,13 @@ impl SubagentProvider {
             )),
             other => Ok(other),
         }
+    }
+
+    /// Story 23.7: route every child so its provider operations are accounted
+    /// against the configured per-child allowance.
+    pub fn with_child_accounting(mut self) -> Self {
+        self.child_accounting = true;
+        self
     }
 
     /// Refuse isolated direct tasks (worktree backend: no durable review here).
@@ -958,6 +970,7 @@ impl SubagentProvider {
                     let tokens_in = prompt.len() as u32 / 4;
                     let tokens_out = content.len() as u32 / 4;
                     let entry = crate::domain::models::usage::UsageLedgerEntry {
+                        child: None,
                         timestamp_ms: chrono::Utc::now().timestamp_millis(),
                         session_id: conversation_id.clone(),
                         conversation_id: conversation_id.clone(),

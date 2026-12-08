@@ -353,6 +353,7 @@ mod tests {
         ]
         .into_iter()
         .map(|(i, o, c, r)| UsageLedgerEntry {
+            child: None,
             timestamp_ms: 1,
             session_id: "s".into(),
             conversation_id: "c".into(),

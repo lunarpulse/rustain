@@ -2718,6 +2718,21 @@ pub async fn run() -> Result<()> {
             )
             .with_isolation(workspace_path.clone(), isolation_provider, tools_factory)
             .with_ledger(usage_ledger.clone());
+            // Story 23.7 (AC5): per-child allowances apply only when configured.
+            let child_budget = crate::infrastructure::subagent::ChildBudgetPolicy::new(
+                app_config.subagents.child_token_limit,
+                app_config.subagents.child_cost_limit_micros,
+                app_config.pricing.clone(),
+            );
+            let child_accounting = child_budget.is_some();
+            let runner = match child_budget {
+                Some(policy) => runner.with_child_budget(policy),
+                None => runner,
+            };
+            let runner = match app_config.subagents.child_time_limit_secs {
+                Some(secs) => runner.with_child_time_limit(std::time::Duration::from_secs(secs)),
+                None => runner,
+            };
             // Story 23.8: child attempts record spans through the same (stateless)
             // recorder the foreground turn uses, only when capture is on.
             let runner = if record_local_traces {
@@ -2843,6 +2858,11 @@ pub async fn run() -> Result<()> {
                 spool.clone(),
             )
             .with_live_failover(app_config_swap.clone());
+            let subagent_provider = if child_accounting {
+                subagent_provider.with_child_accounting()
+            } else {
+                subagent_provider
+            };
             let subagent_provider = if worktree_selected {
                 subagent_provider.refusing_isolated_direct_tasks()
             } else {

@@ -1920,6 +1920,7 @@ mod c2b_budget_channel {
 
     fn c2b_budget_channel_row(timestamp_ms: i64, tokens_in: u32) -> UsageLedgerEntry {
         UsageLedgerEntry {
+            child: None,
             timestamp_ms,
             session_id: "C2bBudgetChannel-session".into(),
             conversation_id: "C2bBudgetChannel-conversation".into(),

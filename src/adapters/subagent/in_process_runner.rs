@@ -60,6 +60,15 @@ pub struct InProcessSubagentRunner {
     /// outlives its immediate parent's allowance.
     child_deadlines:
         Arc<tokio::sync::Mutex<std::collections::HashMap<AgentId, tokio::time::Instant>>>,
+    /// Story 23.7 (AC5): the per-child token/cost allowance, when configured.
+    child_budget: Option<crate::infrastructure::subagent::ChildBudgetPolicy>,
+    /// Allowances of live children, so a nested child gets no more than its
+    /// immediate parent's remainder.
+    child_spends: Arc<
+        tokio::sync::Mutex<
+            std::collections::HashMap<AgentId, Arc<crate::infrastructure::subagent::ChildSpend>>,
+        >,
+    >,
     /// Story 23.7 (AC3): a worktree child waits here for its caller to confirm
     /// the captured change is durably stored (or discarded) before its checkout
     /// is released.
@@ -118,6 +127,8 @@ impl InProcessSubagentRunner {
             ),
             child_time_limit: None,
             child_deadlines: Arc::default(),
+            child_budget: None,
+            child_spends: Arc::default(),
             capture_acks: Arc::default(),
             capture_ack_bound: CAPTURE_ACK_BOUND,
             #[cfg(feature = "session-visit")]
@@ -145,6 +156,18 @@ impl InProcessSubagentRunner {
     /// A nested child gets no more than its parent's remainder.
     pub fn with_child_time_limit(mut self, limit: std::time::Duration) -> Self {
         self.child_time_limit = Some(limit);
+        self
+    }
+
+    /// Story 23.7 (AC5): give every child a token/cost allowance, reserved
+    /// before each provider request. A nested child gets no more than its
+    /// parent's remainder. Children that cannot be metered (no serving route
+    /// pinned) are refused rather than run unmetered.
+    pub fn with_child_budget(
+        mut self,
+        policy: crate::infrastructure::subagent::ChildBudgetPolicy,
+    ) -> Self {
+        self.child_budget = Some(policy);
         self
     }
 
@@ -252,6 +275,17 @@ impl SubagentRunner for InProcessSubagentRunner {
             )));
         }
         let child_deadline = remaining.map(|remaining| admitted_at + remaining);
+        let child_spend = match &self.child_budget {
+            Some(policy) => {
+                let spends = self.child_spends.lock().await;
+                let parent_spend = parent.and_then(|handle| spends.get(&handle.agent_id));
+                Some(crate::infrastructure::subagent::ChildSpend::new(
+                    policy,
+                    parent_spend.map(Arc::as_ref),
+                ))
+            }
+            None => None,
+        };
         let base_workspace = parent
             .map(|handle| handle.effective_workspace.as_path())
             .unwrap_or(self.workspace_path.as_path());
@@ -484,6 +518,7 @@ impl SubagentRunner for InProcessSubagentRunner {
         let registry_for_spawn = self.registry.clone();
         let deadlines_for_spawn = self.child_deadlines.clone();
         let deadline_key = agent_id.clone();
+        let spends_for_spawn = self.child_spends.clone();
         let notice_agent = agent_id.clone();
         let acks_for_spawn = self.capture_acks.clone();
         let ack_bound = self.capture_ack_bound;
@@ -492,6 +527,12 @@ impl SubagentRunner for InProcessSubagentRunner {
                 .lock()
                 .await
                 .insert(agent_id.clone(), deadline);
+        }
+        if let Some(spend) = &child_spend {
+            self.child_spends
+                .lock()
+                .await
+                .insert(agent_id.clone(), spend.clone());
         }
         #[cfg(feature = "session-visit")]
         let visit = self
@@ -538,6 +579,7 @@ impl SubagentRunner for InProcessSubagentRunner {
                 mailbox_budget_for_spawn,
                 ledger_for_spawn,
                 trace_for_spawn,
+                child_spend,
                 #[cfg(feature = "session-visit")]
                 visit,
             ))
@@ -687,6 +729,7 @@ impl SubagentRunner for InProcessSubagentRunner {
                 }
             }
             deadlines_for_spawn.lock().await.remove(&deadline_key);
+            spends_for_spawn.lock().await.remove(&deadline_key);
         });
 
         // 7. Register with registry
@@ -1114,6 +1157,7 @@ async fn run_child(
     mailbox_budget: crate::infrastructure::subagent::MailboxBudget,
     ledger: Option<Arc<dyn crate::domain::ports::UsageLedgerPort>>,
     trace_recorder: Option<crate::domain::ports::local_trace::TraceRecorder>,
+    child_spend: Option<Arc<crate::infrastructure::subagent::ChildSpend>>,
     #[cfg(feature = "session-visit")] mut visit: Option<ChildVisit>,
 ) {
     use crate::domain::models::tool_call::ApprovalSource;
@@ -1441,7 +1485,8 @@ async fn run_child(
                     spec.tier,
                     spec.parent_ctx_tokens,
                     tools_needed,
-                );
+                )
+                .with_child(agent_id.as_str(), child_spend.clone());
                 if let Some(recorder) = trace_recorder.clone() {
                     planned = planned.with_trace(
                         recorder,
@@ -1459,6 +1504,13 @@ async fn run_child(
                 ));
             }
         }
+    } else if child_spend.is_some() {
+        // An allowance is configured but no serving route is pinned: the request
+        // could not be reserved against its actual route, so it is not sent.
+        routing_refusal = Some(format!(
+            "{}: this child has no pinned serving route, so its allowance cannot be enforced.",
+            crate::domain::models::failover::REFUSAL_NOTICE_PREFIX
+        ));
     }
 
     let mut receipt: Option<crate::infrastructure::runtime::failover::AttemptReceipt> = None;

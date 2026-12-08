@@ -287,6 +287,9 @@ pub enum StopCause {
     NoReplay(SwitchReason),
     /// The next candidate cannot safely receive this request.
     Refused(&'static str),
+    /// Story 23.7: the child's own allowance (dimension, configured limit)
+    /// cannot cover this request, so nothing was sent.
+    Allowance(&'static str, u64),
 }
 
 /// What to do with one settled failed open.
@@ -347,6 +350,10 @@ pub fn render_stop(
         StopCause::Refused(label) => {
             format!("the next candidate after {at} cannot receive this request: {label}")
         }
+        StopCause::Allowance(dimension, limit) => format!(
+            "the {dimension} allowance of {limit} cannot cover the next request to {at}; it was \
+             not sent"
+        ),
     };
     format!("{STOP_NOTICE_PREFIX}{who}: {why}.")
 }

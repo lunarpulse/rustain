@@ -1,0 +1,368 @@
+//! Story 23.7 (AC5): a child's token and cost allowance, settled per operation.
+//!
+//! The operator configures one finite allowance per delegated child
+//! (`[subagents].child_token_limit`, `child_cost_limit_micros`). Before every
+//! provider request a child *reserves* a bounded worst case for the route that
+//! will actually serve it (input ceiling plus the request's output maximum,
+//! priced at the route's highest applicable rate); the request is only sent
+//! when the reservation fits. At equality the last fitting operation is
+//! allowed; the next one that does not fit sends nothing.
+//!
+//! The reservation is settled against what the operation measured. An
+//! operation whose usage was not established (an abandoned stream, a missing
+//! counter, a failed open, a dropped attempt) is charged its whole reservation:
+//! unknown usage never frees budget. Nothing here claims the remote service
+//! refunded anything.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::domain::models::pricing::PricingConfig;
+use crate::domain::models::usage::TokenUsage;
+
+/// The operator's per-child allowance and the price table that converts tokens
+/// to cost. Built once at startup; unset dimensions stay unlimited.
+#[derive(Clone)]
+pub struct ChildBudgetPolicy {
+    tokens: Option<u64>,
+    cost_micros: Option<u64>,
+    pricing: Arc<HashMap<String, PricingConfig>>,
+}
+
+impl ChildBudgetPolicy {
+    /// `None` when no dimension is configured: nothing is enforced.
+    pub fn new(
+        tokens: Option<u64>,
+        cost_micros: Option<u64>,
+        pricing: HashMap<String, PricingConfig>,
+    ) -> Option<Self> {
+        (tokens.is_some() || cost_micros.is_some()).then(|| Self {
+            tokens,
+            cost_micros,
+            pricing: Arc::new(pricing),
+        })
+    }
+}
+
+/// Which allowance refused an operation, and its configured value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BudgetStop {
+    pub dimension: &'static str,
+    pub limit: u64,
+}
+
+#[derive(Default)]
+struct Account {
+    token_limit: Option<u64>,
+    cost_limit: Option<u64>,
+    used_tokens: u64,
+    used_cost: u64,
+    reserved_tokens: u64,
+    reserved_cost: u64,
+}
+
+impl Account {
+    fn tokens_left(&self) -> Option<u64> {
+        self.token_limit.map(|limit| {
+            limit.saturating_sub(self.used_tokens.saturating_add(self.reserved_tokens))
+        })
+    }
+
+    fn cost_left(&self) -> Option<u64> {
+        self.cost_limit
+            .map(|limit| limit.saturating_sub(self.used_cost.saturating_add(self.reserved_cost)))
+    }
+}
+
+type Guarded = parking_lot::Mutex<Account>; // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: check-and-update only, never held across an await. Story 23.7 AC5.
+
+/// One child's allowance. Shared by the child's own attempts only.
+pub struct ChildSpend {
+    account: Guarded,
+    pricing: Arc<HashMap<String, PricingConfig>>,
+}
+
+fn lowest(own: Option<u64>, inherited: Option<u64>) -> Option<u64> {
+    match (own, inherited) {
+        (Some(own), Some(inherited)) => Some(own.min(inherited)),
+        (own, inherited) => own.or(inherited),
+    }
+}
+
+impl ChildSpend {
+    /// A child's allowance: the policy's, never more than what its immediate
+    /// parent has left (a nested child cannot outspend its parent's remainder).
+    pub fn new(policy: &ChildBudgetPolicy, parent: Option<&ChildSpend>) -> Arc<Self> {
+        let (parent_tokens, parent_cost) = parent.map_or((None, None), |parent| {
+            let account = parent.account.lock();
+            (account.tokens_left(), account.cost_left())
+        });
+        Arc::new(Self {
+            account: Guarded::new(Account {
+                token_limit: lowest(policy.tokens, parent_tokens),
+                cost_limit: lowest(policy.cost_micros, parent_cost),
+                ..Account::default()
+            }),
+            pricing: policy.pricing.clone(),
+        })
+    }
+
+    /// Reserve the worst case of ONE operation on the serving route
+    /// (`provider_id`, `model`): at most `input_ceiling` prompt tokens and
+    /// `max_output` completion tokens. Refuses, with nothing reserved, when
+    /// either allowance cannot cover it or a priced allowance has no price.
+    pub fn reserve(
+        self: &Arc<Self>,
+        provider_id: &str,
+        model: &str,
+        input_ceiling: u64,
+        max_output: u64,
+    ) -> Result<Reservation, BudgetStop> {
+        let mut account = self.account.lock();
+        let tokens = input_ceiling.saturating_add(max_output);
+        if let Some(limit) = account.token_limit
+            && account
+                .used_tokens
+                .saturating_add(account.reserved_tokens)
+                .checked_add(tokens)
+                .is_none_or(|total| total > limit)
+        {
+            return Err(BudgetStop {
+                dimension: "token",
+                limit,
+            });
+        }
+        let mut price = None;
+        let mut cost = 0;
+        if let Some(limit) = account.cost_limit {
+            let unpriced = BudgetStop {
+                dimension: "cost (the serving route has no usable price)",
+                limit,
+            };
+            let rate = lookup(&self.pricing, provider_id, model).ok_or(unpriced)?;
+            cost = worst_case_micros(rate, input_ceiling, max_output).ok_or(unpriced)?;
+            if account
+                .used_cost
+                .saturating_add(account.reserved_cost)
+                .checked_add(cost)
+                .is_none_or(|total| total > limit)
+            {
+                return Err(BudgetStop {
+                    dimension: "cost",
+                    limit,
+                });
+            }
+            price = Some(rate.clone());
+        }
+        account.reserved_tokens = account.reserved_tokens.saturating_add(tokens);
+        account.reserved_cost = account.reserved_cost.saturating_add(cost);
+        Ok(Reservation {
+            spend: Some(self.clone()),
+            tokens,
+            cost,
+            price,
+        })
+    }
+
+    /// What is left of each allowance (tests and diagnostics).
+    pub fn remaining(&self) -> (Option<u64>, Option<u64>) {
+        let account = self.account.lock();
+        (account.tokens_left(), account.cost_left())
+    }
+}
+
+fn lookup<'a>(
+    pricing: &'a HashMap<String, PricingConfig>,
+    provider_id: &str,
+    model: &str,
+) -> Option<&'a PricingConfig> {
+    pricing
+        .get(&format!("{provider_id}/{model}"))
+        .or_else(|| crate::domain::services::pricing_resolver::lookup_pricing(pricing, model))
+}
+
+/// Micro-dollars (USD per million tokens × tokens is exactly micro-USD) at the
+/// route's highest applicable input-side and output-side rates. `None` for a
+/// rate that is not a finite non-negative number.
+fn worst_case_micros(rate: &PricingConfig, input: u64, output: u64) -> Option<u64> {
+    let input_rate = rate
+        .input_per_million
+        .max(
+            rate.cache_creation_per_million
+                .unwrap_or(rate.input_per_million * 1.25),
+        )
+        .max(
+            rate.cache_read_per_million
+                .unwrap_or(rate.input_per_million * 0.10),
+        );
+    let output_rate = rate.output_per_million.max(
+        rate.reasoning_per_million
+            .unwrap_or(rate.output_per_million),
+    );
+    let micros = input as f64 * input_rate + output as f64 * output_rate;
+    (micros.is_finite() && micros >= 0.0 && input_rate >= 0.0 && output_rate >= 0.0)
+        .then(|| micros.ceil() as u64)
+}
+
+/// One operation's reserved worst case. Settled exactly once: by
+/// [`Reservation::settle`], or, when dropped unsettled, as unknown usage.
+#[must_use = "an unsettled reservation is charged in full when dropped"]
+pub struct Reservation {
+    spend: Option<Arc<ChildSpend>>,
+    tokens: u64,
+    cost: u64,
+    price: Option<PricingConfig>,
+}
+
+impl Reservation {
+    /// Replace the reservation with what the operation measured (`Some`), or
+    /// charge the whole reservation when its usage is not established (`None`).
+    pub fn settle(&mut self, measured: Option<&TokenUsage>) {
+        let Some(spend) = self.spend.take() else {
+            return;
+        };
+        let (tokens, cost) = match measured {
+            Some(usage) => {
+                let tokens = [
+                    Some(usage.tokens_in),
+                    Some(usage.tokens_out),
+                    usage.cache_creation_tokens,
+                    usage.cache_read_tokens,
+                ]
+                .into_iter()
+                .flatten()
+                .fold(0u64, |total, count| total.saturating_add(u64::from(count)));
+                let cost = self.price.as_ref().map_or(self.cost, |price| {
+                    let usd =
+                        crate::domain::services::cost_calculator::cost_for_pricing(price, usage);
+                    if usd.is_finite() && usd >= 0.0 {
+                        (usd * 1_000_000.0).ceil() as u64
+                    } else {
+                        self.cost
+                    }
+                });
+                (tokens, cost)
+            }
+            None => (self.tokens, self.cost),
+        };
+        let mut account = spend.account.lock();
+        account.reserved_tokens = account.reserved_tokens.saturating_sub(self.tokens);
+        account.reserved_cost = account.reserved_cost.saturating_sub(self.cost);
+        account.used_tokens = account.used_tokens.saturating_add(tokens);
+        account.used_cost = account.used_cost.saturating_add(cost);
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.settle(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn price(input: f64, output: f64) -> PricingConfig {
+        PricingConfig {
+            input_per_million: input,
+            output_per_million: output,
+            cache_creation_per_million: None,
+            cache_read_per_million: None,
+            reasoning_per_million: None,
+        }
+    }
+
+    fn policy(tokens: Option<u64>, cost: Option<u64>) -> ChildBudgetPolicy {
+        let table = HashMap::from([("m".to_string(), price(1.0, 2.0))]);
+        ChildBudgetPolicy::new(tokens, cost, table).expect("a dimension is configured")
+    }
+
+    fn usage(tokens_in: u32, tokens_out: u32) -> TokenUsage {
+        TokenUsage {
+            tokens_in,
+            tokens_out,
+            parent_ctx: 0,
+            cache_creation_tokens: None,
+            cache_read_tokens: None,
+            reasoning_tokens: None,
+        }
+    }
+
+    #[test]
+    fn an_unconfigured_policy_enforces_nothing() {
+        assert!(ChildBudgetPolicy::new(None, None, HashMap::new()).is_none());
+    }
+
+    #[test]
+    fn the_last_fitting_operation_is_allowed_and_the_next_is_refused() {
+        let spend = ChildSpend::new(&policy(Some(100), None), None);
+        let mut first = spend.reserve("p", "m", 40, 10).expect("50 of 100 fits");
+        first.settle(Some(&usage(40, 10)));
+        let mut last = spend.reserve("p", "m", 40, 10).expect("exactly 100 fits");
+        assert_eq!(
+            spend.reserve("p", "m", 1, 0).err(),
+            Some(BudgetStop {
+                dimension: "token",
+                limit: 100
+            }),
+            "one token over the allowance reserves nothing"
+        );
+        last.settle(Some(&usage(10, 0)));
+        assert_eq!(
+            spend.remaining().0,
+            Some(40),
+            "settled to what was measured"
+        );
+    }
+
+    #[test]
+    fn unknown_usage_is_charged_the_whole_reservation_and_so_is_a_drop() {
+        let spend = ChildSpend::new(&policy(Some(100), None), None);
+        let mut unknown = spend.reserve("p", "m", 30, 10).expect("fits");
+        unknown.settle(None);
+        drop(spend.reserve("p", "m", 30, 10).expect("fits"));
+        assert_eq!(
+            spend.remaining().0,
+            Some(20),
+            "two unsettled operations, 80 charged"
+        );
+        assert!(spend.reserve("p", "m", 30, 0).is_err());
+    }
+
+    #[test]
+    fn a_priced_allowance_is_checked_on_the_route_that_serves_the_request() {
+        let spend = ChildSpend::new(&policy(None, Some(100)), None);
+        // 40 in * 1 + 10 out * 2 = 60 micro-dollars.
+        let mut ok = spend.reserve("p", "m", 40, 10).expect("60 of 100 fits");
+        assert_eq!(
+            spend
+                .reserve("p", "m", 40, 10)
+                .err()
+                .map(|stop| stop.dimension),
+            Some("cost")
+        );
+        ok.settle(Some(&usage(10, 0)));
+        assert_eq!(spend.remaining().1, Some(90));
+        assert_eq!(
+            spend
+                .reserve("p", "unpriced", 1, 1)
+                .err()
+                .map(|stop| stop.limit),
+            Some(100),
+            "no price means no budget, never a free call"
+        );
+    }
+
+    #[test]
+    fn a_nested_child_gets_no_more_than_its_parents_remainder() {
+        let policy = policy(Some(100), None);
+        let parent = ChildSpend::new(&policy, None);
+        parent
+            .reserve("p", "m", 60, 0)
+            .expect("fits")
+            .settle(Some(&usage(60, 0)));
+        let child = ChildSpend::new(&policy, Some(&parent));
+        assert_eq!(child.remaining().0, Some(40));
+    }
+}
