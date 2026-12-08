@@ -31,6 +31,8 @@ import json
 import os
 import platform
 import re
+import shutil
+import subprocess
 import stat
 import sys
 import tempfile
@@ -366,7 +368,7 @@ def run_exchange(tmp_path):
     """``run(steps, **world)`` -> (provider, tui screen, workspace, world); everything is torn down after."""
     cleanups = []
 
-    def run(steps, timeout=150, **world_args):
+    def run(steps, timeout=150, tui_args=None, data=None, **world_args):
         provider = Provider(steps)
         world = World(provider, **world_args)
         cleanups.extend([provider.stop, world.close])
@@ -375,8 +377,10 @@ def run_exchange(tmp_path):
         workspace = tmp_path / "workspace"
         workspace.mkdir(exist_ok=True)
         world.env["HOME"] = str(home)
+        if data is not None:
+            world.env["RUSTAIN_DATA_DIR"] = str(data)
         with RustainTUI(fresh=True, build=False, workspace=workspace, allowed_tools=[],
-                        env_overrides=world.env, timeout=60) as tui:
+                        env_overrides=world.env, timeout=60, extra_args=tui_args) as tui:
             tui.send_message("diagnostics witness")
             deadline = time.monotonic() + timeout
             screen = ""
@@ -483,6 +487,56 @@ def test_a_credential_in_any_server_field_never_reaches_the_model_or_the_screen(
         everything += log.read_text(errors="replace")
     for canary in SECRETS:
         assert canary not in everything, f"credential canary {canary} escaped"
+
+
+def test_a_credential_canary_is_absent_from_the_trace_its_export_and_a_resumed_session(
+        run_exchange):
+    """The tool result is neither recorded in the local trace nor leaked into the artifacts a
+    resumed session or an export carries: scan every file the run left behind."""
+    data = Path(tempfile.mkdtemp(prefix=".rustain_lsp_data_", dir=Path.home()))
+    out = Path(tempfile.mkdtemp(prefix=".rustain_lsp_out_", dir=Path.home()))
+    try:
+        provider, screen, workspace, world = run_exchange(
+            [write("a.rs", BAD_SRC), diagnostics("a.rs")], mode="secret", tui_args=["--record-local-traces"],
+            data=data)
+        _require_offered(provider)
+        assert FOUND_MARK in _results(provider)[1]
+        traces = sorted((data / "traces").glob("*.jsonl"))
+        assert traces, f"--record-local-traces recorded nothing under {data}"
+        session_id = traces[0].stem
+        binary = os.environ["RUSTAIN_TUI_BINARY"]
+        exported = out / "export.jsonl"
+        env = {"PATH": os.environ["PATH"], "HOME": world.env["HOME"], "RUSTAIN_DATA_DIR": str(data),
+               "RUSTAIN_CONFIG_DIR": world.env["RUSTAIN_CONFIG_DIR"]}
+        done = subprocess.run([binary, "export", "--session-id", session_id, "--file", str(exported)],
+                              env=env, capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, (done.stdout, done.stderr)
+        # Resume the same session and let it replay.
+        with RustainTUI(fresh=False, build=False, workspace=workspace, allowed_tools=[],
+                        env_overrides=world.env, timeout=60) as tui:
+            deadline = time.monotonic() + 60
+            replayed = ""
+            while time.monotonic() < deadline:
+                replayed = tui.get_screen_text()
+                if "diagnostics witness" in replayed:
+                    break
+                time.sleep(0.5)
+            else:
+                pytest.fail(f"the session did not replay:\n{replayed}")
+        artifacts = {"trace": traces[0].read_text(errors="replace"),
+                     "export": exported.read_text(errors="replace"), "replay": replayed + screen}
+        for path in data.rglob("*"):
+            if path.is_file() and "traces" not in path.parts:
+                artifacts[str(path.relative_to(data))] = path.read_text(errors="replace")
+        for name, text in artifacts.items():
+            for canary in SECRETS:
+                assert canary not in text, f"credential canary {canary} escaped into {name}"
+        for name in ("trace", "export"):
+            for content in (FOUND_MARK, "a.rs", "Diagnostics", BAD_SRC.strip()):
+                assert content not in artifacts[name], f"tool content {content!r} reached the {name}"
+    finally:
+        shutil.rmtree(data, ignore_errors=True)
+        shutil.rmtree(out, ignore_errors=True)
 
 
 def test_an_environment_canary_never_reaches_the_server(run_exchange):
