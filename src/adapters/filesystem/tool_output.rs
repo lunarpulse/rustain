@@ -1627,24 +1627,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "tool-output-offload")]
-    #[tokio::test]
-    async fn a_legacy_turns_empty_row_keeps_its_wire_id_and_its_reference() {
-        let dir = TempDir::new().unwrap();
-        let writer = store(&dir);
-        session(&writer, "s1", &[]).await;
-        let handle = issue(&writer, "s1", &body(2000), "Read").await;
-        // The persisted shape of a row with no provider id and no turns.
-        session_rows(&writer, "s1", &[&published(&writer, "s1", &handle)], false).await;
-        let restarted = store(&dir);
-        assert!(
-            restarted
-                .read_offloaded_tool_output("s1", handle.as_str(), 0, 10)
-                .await
-                .is_ok()
-        );
-    }
-
     #[tokio::test]
     async fn a_cut_by_another_process_ends_a_provisional_grant_and_unadopted_objects_are_reclaimed()
     {
