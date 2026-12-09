@@ -70,6 +70,7 @@ pub mod topic;
 pub use plan_runtime::{PlanRuntime, PlanRuntimeState, TaskTurnOutcome, format_task_prompt};
 pub mod turn_grouping;
 pub mod turn_queue;
+pub mod turn_reasoning;
 pub mod turn_reply;
 
 pub mod recipient_thread_bounds;

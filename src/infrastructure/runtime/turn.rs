@@ -1948,6 +1948,9 @@ pub async fn run_turn_recorded(
                             pending_switch_notice = Some(render_switch(None, from, to, reason));
                             cursor += 1;
                             options.model = plan.targets()[cursor].target.model.clone();
+                            // The effort was resolved for the primary model; a replacement
+                            // model gets its own provider default, never another's tier.
+                            options.reasoning = crate::domain::models::Reasoning::ModelDefault;
                             if let Some((alternate, prompt, max_tokens)) = rebuilt {
                                 messages = alternate;
                                 options.system_prompt = prompt;
@@ -2630,6 +2633,10 @@ mod local_trace_tests {
                 provider_replay: vec![],
             }],
             CompletionOptions {
+                // Story 22.1a K6: the turn's snapshot, carried by every request.
+                reasoning: crate::domain::models::Reasoning::Effort(
+                    crate::domain::models::Effort::High,
+                ),
                 session_id: None,
                 model: "test".into(),
                 max_tokens: 10,
@@ -2966,6 +2973,7 @@ mod local_trace_tests {
             message(MessageRole::User, "latest".into(), Some("CTX")),
         ];
         let probe = CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: String::new(),
             max_tokens: 0,
@@ -3159,6 +3167,7 @@ mod local_trace_tests {
     struct Sequence {
         scripts: Mutex<std::collections::VecDeque<Open>>,
         message_counts: Mutex<Vec<usize>>,
+        reasonings: Mutex<Vec<crate::domain::models::Reasoning>>,
     }
 
     impl Sequence {
@@ -3166,6 +3175,7 @@ mod local_trace_tests {
             Self {
                 scripts: Mutex::new(scripts.into()),
                 message_counts: Mutex::new(Vec::new()),
+                reasonings: Mutex::new(Vec::new()),
             }
         }
     }
@@ -3178,6 +3188,7 @@ mod local_trace_tests {
             options: CompletionOptions,
         ) -> Result<futures::stream::BoxStream<'static, StreamChunk>, ProviderError> {
             held(&self.message_counts).push(messages.len());
+            held(&self.reasonings).push(options.reasoning);
             let next = held(&self.scripts).pop_front();
             match next {
                 Some(open) => Scripted(open).stream_completion(messages, options).await,
@@ -3288,6 +3299,7 @@ mod local_trace_tests {
         spans: Vec<(String, ProviderSpan)>,
         log: Vec<&'static str>,
         stop: Option<AskLimitReason>,
+        reasonings: Vec<crate::domain::models::Reasoning>,
     }
 
     impl Run {
@@ -3375,7 +3387,9 @@ mod local_trace_tests {
         let rows = held(&recorder.rows).clone();
         let log = held(&recorder.log).clone();
         let message_counts = held(&provider.message_counts).clone();
+        let reasonings = held(&provider.reasonings).clone();
         Run {
+            reasonings,
             frames,
             rows,
             message_counts,
@@ -3403,6 +3417,23 @@ mod local_trace_tests {
                 terminal(StopReason::EndTurn),
             ]),
         ]
+    }
+
+    #[tokio::test]
+    async fn story22_1a_k6_every_request_of_a_tool_loop_carries_the_turns_effort() {
+        let run = run(
+            retry_then_tool_continuation(),
+            None,
+            Interrupt::Never,
+            false,
+        )
+        .await;
+        use crate::domain::models::{Effort, Reasoning};
+        assert_eq!(
+            run.reasonings,
+            [Reasoning::Effort(Effort::High); 2],
+            "a tool continuation is a second request of the same turn"
+        );
     }
 
     #[tokio::test]

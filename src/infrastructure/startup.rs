@@ -1569,9 +1569,15 @@ pub async fn run() -> Result<()> {
         final_message_only,
         output_format,
         dry_run,
+        effort,
         limits,
     }) = cli.command.clone()
     {
+        // Story 22.1a AC8: the flag overrides config for this run only.
+        let mut app_config = app_config;
+        if let Some(effort) = effort {
+            app_config.effort = effort;
+        }
         let selection = profile_resolver_arc
             .resolve_active()
             .map(|profile| profile.selection)

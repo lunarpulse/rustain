@@ -389,6 +389,7 @@ fn column(id: &str) -> ProviderColumn {
         model_id: format!("{id}-{n}"), display_name: format!("{id} {n}"), provider_id: id.into(),
         context_window: 1000, capabilities: HashSet::new(), pricing_tier: None, stale: false,
         wire_model_id: None,
+        reasoning: None,
     };
     ProviderColumn {
         provider_id: id.into(), display_name: id.into(), healthy: true, locked_hint: None,

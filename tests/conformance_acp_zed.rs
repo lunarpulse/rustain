@@ -131,6 +131,7 @@ fn model(id: &str, name: &str) -> rustain::domain::models::provider::ModelDescri
         pricing_tier: None,
         stale: false,
         wire_model_id: None,
+        reasoning: None,
     }
 }
 

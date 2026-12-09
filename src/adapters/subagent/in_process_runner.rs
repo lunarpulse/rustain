@@ -1959,6 +1959,7 @@ async fn run_child(
         let inherited_skill_restriction = child_state.inherited_skill_restriction.as_ref();
         let filtered_tools = offered_tools(all_tools, &policy, inherited_skill_restriction);
         let mut options = CompletionOptions {
+            reasoning: Default::default(),
             session_id: Some(agent_id.as_str().to_owned()),
             model,
             max_tokens: 4096,

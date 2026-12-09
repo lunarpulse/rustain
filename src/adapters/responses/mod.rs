@@ -24,6 +24,8 @@
 //! OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 //! SOFTWARE.
 
+use crate::domain::models::Reasoning;
+
 pub mod events;
 pub mod repair;
 pub mod request;
@@ -61,6 +63,11 @@ pub trait WireProfile {
     /// `Generic`: the model reasons, so `include` requests encrypted reasoning.
     fn reasoning(&self) -> bool {
         false
+    }
+    /// `Generic`: the effort this request asks for (Story 22.1a); `ModelDefault`
+    /// sends no `reasoning` object. Codex never sends one.
+    fn reasoning_effort(&self) -> Reasoning {
+        Reasoning::ModelDefault
     }
     /// `Generic`: the model accepts image input; otherwise images become a placeholder.
     fn vision(&self) -> bool {

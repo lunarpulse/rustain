@@ -265,6 +265,7 @@ fn user(content: &str) -> Message {
 
 fn options() -> CompletionOptions {
     CompletionOptions {
+        reasoning: Default::default(),
         session_id: None,
         model: DEFAULT_MODEL.into(),
         max_tokens: 1024,

@@ -17,6 +17,7 @@ fn model(id: &str, provider: &str, ctx: u32) -> ModelDescriptor {
         pricing_tier: None,
         stale: false,
         wire_model_id: None,
+        reasoning: None,
     }
 }
 
@@ -171,6 +172,7 @@ fn keyword_search_accepts_unicode() {
             pricing_tier: None,
             stale: false,
             wire_model_id: None,
+            reasoning: None,
         }],
     }];
     ms.search_active = true;

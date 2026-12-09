@@ -553,6 +553,7 @@ async fn drive_write_turn(
             provider_replay: vec![],
         }],
         CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: "test".into(),
             max_tokens: 100,

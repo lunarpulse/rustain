@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::profile::{ChatCompat, ChatImages};
+use crate::domain::models::Reasoning;
+
+use super::profile::{ChatCompat, ChatImages, ChatReasoning};
 use crate::domain::models::{CompletionOptions, Message, MessageRole, ToolDefinition};
 
 /// omp `NON_VISION_IMAGE_PLACEHOLDER`, sent once per message in place of its images.
@@ -31,6 +33,18 @@ pub struct OpenAiRequest {
     pub stream_options: Option<StreamOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_completion_tokens: Option<u32>,
+    /// OpenAI dialect (Story 22.1a): the tier, or `none` for `Off`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<&'static str>,
+    /// OpenRouter dialect: `{"effort": "<tier>"}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningEffortBody>,
+}
+
+/// OpenRouter's `reasoning` request object.
+#[derive(Debug, Serialize)]
+pub struct ReasoningEffortBody {
+    pub effort: &'static str,
 }
 
 /// `stream_options` payload — currently only `include_usage` is defined by the
@@ -303,12 +317,22 @@ impl OpenAiRequest {
 
         let tools: Vec<OpenAiToolDef> = options.tools.iter().map(OpenAiToolDef::from).collect();
 
+        // The wire word of the effort, if the dialect carries one. `ModelDefault`
+        // sends nothing; an effort tier replaces `temperature`.
+        let effort = match (compat.reasoning, options.reasoning) {
+            (ChatReasoning::None, _) | (_, Reasoning::ModelDefault) => None,
+            (_, Reasoning::Off) => Some("none"),
+            (_, Reasoning::Effort(effort)) => Some(effort.as_str()),
+        };
+        let drops_temperature =
+            matches!(options.reasoning, Reasoning::Effort(_)) && effort.is_some();
+
         OpenAiRequest {
             model: options.model.clone(),
             messages: openai_messages,
             stream: true,
             store: compat.store_false.then_some(false),
-            temperature: options.temperature,
+            temperature: options.temperature.filter(|_| !drops_temperature),
             tools,
             // Always ask for usage stats when streaming. Providers that don't
             // support `stream_options` ignore the key (no error); supported
@@ -318,6 +342,10 @@ impl OpenAiRequest {
                 include_usage: true,
             }),
             max_completion_tokens: compat.max_completion_tokens,
+            reasoning_effort: effort.filter(|_| compat.reasoning == ChatReasoning::OpenAi),
+            reasoning: effort
+                .filter(|_| compat.reasoning == ChatReasoning::OpenRouter)
+                .map(|effort| ReasoningEffortBody { effort }),
         }
     }
 }
@@ -473,6 +501,10 @@ pub struct ModelsListItem {
     /// Input modalities (OpenRouter).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub architecture: Option<ModelsArchitecture>,
+    /// OpenRouter's reasoning metadata (`supported_efforts`, `default_effort`,
+    /// `mandatory`); kept raw so an unexpected shape never fails the roster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<serde_json::Value>,
 }
 
 /// OpenRouter's `architecture` object: the modern `input_modalities` list, or
@@ -524,6 +556,7 @@ mod tests {
             },
         ];
         let options = CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: "model".into(),
             max_tokens: 64,
@@ -557,6 +590,7 @@ mod tests {
 
     fn options() -> CompletionOptions {
         CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: "anthropic/claude-sonnet-4.6".into(),
             max_tokens: 8_192,
@@ -600,6 +634,7 @@ mod tests {
                 max_completion_tokens: None,
                 images: ChatImages::Legacy,
                 anthropic_cache_control: false,
+                reasoning: ChatReasoning::None,
                 echo_reasoning_content: false,
             }
         );
@@ -692,6 +727,7 @@ mod thinking_goldens {
 
     fn options() -> CompletionOptions {
         CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: "deepseek-v4-pro".into(),
             max_tokens: 1024,
@@ -794,5 +830,97 @@ mod thinking_goldens {
             !text.contains("reasoning_content") && !text.contains(THINK_1),
             "{text}"
         );
+    }
+}
+
+#[cfg(test)]
+mod story22_1a_chat_wire {
+    use super::*;
+    use crate::domain::models::Effort;
+
+    fn user() -> Message {
+        Message {
+            role: MessageRole::User,
+            content: "hi".into(),
+            images: vec![],
+            tool_results: vec![],
+            tool_uses: vec![],
+            context_prefix: None,
+            reasoning_content: None,
+            provider_replay: vec![],
+        }
+    }
+
+    fn body(reasoning: Reasoning, dialect: ChatReasoning, temperature: Option<f32>) -> Value {
+        let options = CompletionOptions {
+            reasoning,
+            session_id: None,
+            model: "m".into(),
+            max_tokens: 1024,
+            system_prompt: String::new(),
+            temperature,
+            tools: vec![],
+        };
+        let compat = ChatCompat {
+            reasoning: dialect,
+            ..ChatCompat::default()
+        };
+        serde_json::to_value(OpenAiRequest::new(&[user()], &options, &compat)).unwrap()
+    }
+
+    #[test]
+    fn k4_default_is_byte_identical_whatever_the_dialect() {
+        let plain = serde_json::to_string(&body(
+            Reasoning::ModelDefault,
+            ChatReasoning::None,
+            Some(0.3),
+        ))
+        .unwrap();
+        for dialect in [ChatReasoning::OpenAi, ChatReasoning::OpenRouter] {
+            let got = body(Reasoning::ModelDefault, dialect, Some(0.3));
+            assert_eq!(serde_json::to_string(&got).unwrap(), plain, "{dialect:?}");
+            assert_eq!(got["temperature"], 0.3_f32);
+        }
+    }
+
+    #[test]
+    fn k4_openai_enum_off_none_and_a_tier_without_temperature() {
+        let off = body(Reasoning::Off, ChatReasoning::OpenAi, Some(0.3));
+        assert_eq!(off["reasoning_effort"], "none");
+        // `none` accepts sampling, so it stays.
+        assert_eq!(off["temperature"], 0.3_f32);
+        let high = body(
+            Reasoning::Effort(Effort::High),
+            ChatReasoning::OpenAi,
+            Some(0.3),
+        );
+        assert_eq!(high["reasoning_effort"], "high");
+        assert!(high.get("temperature").is_none(), "{high}");
+        assert!(high.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn k4_openrouter_sends_the_object_and_never_the_enum() {
+        let high = body(
+            Reasoning::Effort(Effort::Xhigh),
+            ChatReasoning::OpenRouter,
+            Some(0.3),
+        );
+        assert_eq!(high["reasoning"], json!({"effort": "xhigh"}));
+        assert!(high.get("reasoning_effort").is_none());
+        assert!(high.get("temperature").is_none());
+        let off = body(Reasoning::Off, ChatReasoning::OpenRouter, None);
+        assert_eq!(off["reasoning"], json!({"effort": "none"}));
+    }
+
+    #[test]
+    fn k4_an_endpoint_without_a_dialect_sends_nothing_and_keeps_temperature() {
+        let got = body(
+            Reasoning::Effort(Effort::High),
+            ChatReasoning::None,
+            Some(0.3),
+        );
+        assert!(got.get("reasoning_effort").is_none() && got.get("reasoning").is_none());
+        assert_eq!(got["temperature"], 0.3_f32);
     }
 }

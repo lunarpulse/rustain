@@ -393,6 +393,7 @@ async fn k09_served_traits_reach_both_transports_also_through_a_routing_suffix()
         pricing_tier: None,
         stale: false,
         wire_model_id: None,
+        reasoning: None,
     };
     let models = [GPT.to_owned(), format!("{GPT}:nitro")];
     for model in &models {

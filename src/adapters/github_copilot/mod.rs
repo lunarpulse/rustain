@@ -39,6 +39,7 @@ pub mod plan;
 pub mod policy;
 pub mod routing;
 
+use crate::domain::models::Reasoning;
 use std::{
     collections::HashMap,
     num::NonZeroUsize,
@@ -281,6 +282,7 @@ struct CopilotWire {
     vision: bool,
     max_output_tokens: Option<u32>,
     temperature: Option<f32>,
+    effort: Reasoning,
     warm: bool,
     /// Message-derived headers, fixed for the logical request.
     route_headers: HeaderMap,
@@ -315,6 +317,9 @@ impl WireProfile for CopilotWire {
     }
     fn temperature(&self) -> Option<f32> {
         self.temperature
+    }
+    fn reasoning_effort(&self) -> Reasoning {
+        self.effort
     }
     /// Every bundled reasoning Responses row supports the developer role.
     fn system_role(&self) -> SystemRole {
@@ -515,6 +520,7 @@ impl CopilotAdapter {
             vision: has(ModelCapability::Vision),
             max_output_tokens: (options.max_tokens > 0).then_some(options.max_tokens),
             temperature: options.temperature,
+            effort: options.reasoning,
             warm,
             route_headers,
             state: self.inner.responses.state(&resolved, &root),
@@ -622,6 +628,11 @@ impl StreamingProvider for CopilotAdapter {
         self.inner.abort.abort().await;
         self.messages.abort().await?;
         self.chat.abort().await
+    }
+    /// The Messages route (Claude) has no effort dialect until Story 22.3.
+    fn effort_gate(&self, model: &str) -> Option<crate::domain::models::reasoning::Adjustment> {
+        (catalog::route(model) == Route::Messages)
+            .then_some(crate::domain::models::reasoning::Adjustment::NotYetSupported)
     }
     fn provider_id(&self) -> String {
         PROVIDER_ID.into()
@@ -852,6 +863,25 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn story22_1a_only_the_claude_messages_route_gates_effort() {
+        use crate::adapters::responses::transport::test_support::stored_oauth;
+        use crate::domain::models::reasoning::Adjustment;
+        let (handle, _refresh, _dir) = stored_oauth(
+            PROVIDER_ID,
+            false,
+            crate::domain::models::CredentialIdentity::default(),
+        )
+        .await;
+        let adapter = CopilotAdapter::new(handle, "gpt-5".into(), None).unwrap();
+        assert_eq!(
+            adapter.effort_gate("claude-opus-5"),
+            Some(Adjustment::NotYetSupported)
+        );
+        assert_eq!(adapter.effort_gate("gpt-5"), None);
+        assert_eq!(adapter.effort_gate("gpt-4o"), None);
+    }
+
     /// An attempt set keeps the root it began with; a recovery re-derives the
     /// root from the recovered credential once, at the recovery, so a root this
     /// scope learned meanwhile is taken then and only then.
@@ -876,6 +906,7 @@ mod tests {
             cache_key: None,
             reasoning: false,
             vision: false,
+            effort: Reasoning::ModelDefault,
             max_output_tokens: None,
             temperature: None,
             warm: false,

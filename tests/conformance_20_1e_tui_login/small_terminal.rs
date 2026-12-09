@@ -58,6 +58,7 @@ fn model(id: &str, stale: bool) -> ModelDescriptor {
         pricing_tier: None,
         stale,
         wire_model_id: None,
+        reasoning: None,
     }
 }
 

@@ -311,6 +311,7 @@ fn map_row(
                     capabilities: Some(caps.clone()),
                     pricing_tier: None,
                     wire_model_id: Some(id.clone()),
+                    reasoning: None,
                 },
                 max_output,
             )
@@ -323,6 +324,7 @@ fn map_row(
             capabilities: Some(caps),
             pricing_tier: None,
             wire_model_id: None,
+            reasoning: None,
         },
         max_output,
         sibling,

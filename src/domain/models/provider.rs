@@ -8,6 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::reasoning::{ReasoningCapability, ReasoningFact};
+
 /// Capabilities a model advertises.
 ///
 /// Adapters populate this from provider metadata (API docs or config).
@@ -55,6 +57,18 @@ pub struct ModelDescriptor {
     /// long-context sibling served under its base model's id).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wire_model_id: Option<String>,
+    /// What the merged catalogue knows about this model's reasoning; `None` is
+    /// `Unknown` (no layer spoke).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningFact>,
+}
+
+impl ModelDescriptor {
+    /// The capability fact, `Unknown` when no layer spoke.
+    pub fn reasoning_capability(&self) -> ReasoningCapability {
+        self.reasoning
+            .map_or(ReasoningCapability::Unknown, |fact| fact.capability)
+    }
 }
 
 /// Lightweight descriptor for a registered provider.
@@ -84,6 +98,9 @@ pub struct ModelRecord {
     pub pricing_tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wire_model_id: Option<String>,
+    /// Sparse: `None` = this layer says nothing about reasoning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningFact>,
 }
 
 /// Live discovery bound to the cache scope of the credential its request sent.
@@ -102,6 +119,7 @@ impl From<&ModelDescriptor> for ModelRecord {
             capabilities: Some(model.capabilities.clone()),
             pricing_tier: model.pricing_tier.clone(),
             wire_model_id: model.wire_model_id.clone(),
+            reasoning: model.reasoning,
         }
     }
 }

@@ -211,6 +211,7 @@ pub(crate) fn with_image(mut message: Message) -> Message {
 }
 pub(crate) fn options(model: &str, max_tokens: u32, session: Option<&str>) -> CompletionOptions {
     CompletionOptions {
+        reasoning: Default::default(),
         model: model.into(),
         max_tokens,
         system_prompt: String::new(),

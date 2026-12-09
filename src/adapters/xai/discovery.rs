@@ -183,6 +183,7 @@ fn records(kind: &str, payload: &Value, model_filter: &[String]) -> Option<Vec<M
             capabilities: None,
             pricing_tier: None,
             wire_model_id: None,
+            reasoning: None,
         });
     Some(
         bundled

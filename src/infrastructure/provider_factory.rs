@@ -863,6 +863,9 @@ impl StreamingProvider for ConfiguredProvider {
     fn provider_id(&self) -> String {
         self.id.clone()
     }
+    fn effort_gate(&self, model: &str) -> Option<crate::domain::models::reasoning::Adjustment> {
+        self.inner.effort_gate(model)
+    }
     fn list_models(&self) -> Vec<crate::domain::models::provider::ModelDescriptor> {
         self.metadata(self.inner.list_models())
     }
@@ -1049,6 +1052,60 @@ fn build_ollama_from_config(
 
 #[cfg(all(test, feature = "openai"))]
 mod tests {
+    #[test]
+    fn story22_1a_a_configured_wrapper_forwards_the_effort_gate() {
+        use crate::domain::models::reasoning::Adjustment;
+        use crate::domain::ports::StreamingProvider;
+        struct Gated;
+        #[async_trait::async_trait]
+        impl StreamingProvider for Gated {
+            async fn stream_completion(
+                &self,
+                _: Vec<crate::domain::models::Message>,
+                _: crate::domain::models::CompletionOptions,
+            ) -> Result<
+                futures::stream::BoxStream<'static, crate::domain::models::StreamChunk>,
+                crate::domain::errors::ProviderError,
+            > {
+                unreachable!()
+            }
+            async fn abort(&self) -> Result<(), crate::domain::errors::ProviderError> {
+                Ok(())
+            }
+            fn provider_id(&self) -> String {
+                "inner".into()
+            }
+            fn effort_gate(&self, model: &str) -> Option<Adjustment> {
+                (model == "gated").then_some(Adjustment::NotSelectable)
+            }
+            fn list_models(&self) -> Vec<crate::domain::models::provider::ModelDescriptor> {
+                vec![]
+            }
+            async fn health_check(&self) -> Result<(), crate::domain::errors::ProviderError> {
+                Ok(())
+            }
+            async fn connectivity_probe(
+                &self,
+            ) -> Result<crate::domain::ports::ProbeOutcome, crate::domain::errors::ProviderError>
+            {
+                unreachable!()
+            }
+        }
+        // A renamed entry (the wrapper case) must still answer for its inner provider.
+        let cfg: crate::domain::models::ProviderConfig =
+            serde_json::from_value(serde_json::json!({
+                "provider_id": "renamed", "model_id": "m", "api_key_env": "K"
+            }))
+            .unwrap();
+        let wrapped = super::configured_provider("renamed", &cfg, std::sync::Arc::new(Gated));
+        assert_eq!(wrapped.provider_id(), "renamed");
+        assert_eq!(
+            wrapped.effort_gate("gated"),
+            Some(Adjustment::NotSelectable)
+        );
+        assert_eq!(wrapped.effort_gate("open"), None);
+    }
+
     use super::*;
 
     fn xai_config(kind: &str, base_url: Option<&str>) -> ProviderConfig {

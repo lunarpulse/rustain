@@ -1146,6 +1146,7 @@ mod tests {
 
     fn options(model: &str) -> CompletionOptions {
         CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: model.into(),
             max_tokens: 8192,

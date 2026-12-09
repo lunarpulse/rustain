@@ -22,6 +22,7 @@ use wiremock::{
 
 pub(crate) fn options(model: &str, session: &str) -> CompletionOptions {
     CompletionOptions {
+        reasoning: Default::default(),
         model: model.into(),
         max_tokens: 4096,
         system_prompt: String::new(),

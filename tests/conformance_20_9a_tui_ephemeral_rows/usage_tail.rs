@@ -68,7 +68,7 @@ async fn assert_terminal_tail_usage(ollama: bool) {
             role: MessageRole::User, content: "raw adapter control".into(), images: vec![],
             tool_results: vec![], tool_uses: vec![], context_prefix: None,
             reasoning_content: None, provider_replay: vec![],
-        }], CompletionOptions { session_id: None, model: model.into(), max_tokens: 64,
+        }], CompletionOptions { reasoning: Default::default(), session_id: None, model: model.into(), max_tokens: 64,
             system_prompt: String::new(), temperature: None, tools: vec![] }).await.unwrap();
         let mut raw_order = Vec::new();
         while let Some(chunk) = raw.next().await {

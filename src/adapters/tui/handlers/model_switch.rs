@@ -454,6 +454,7 @@ mod tests {
                 pricing_tier: None,
                 stale: false,
                 wire_model_id: None,
+                reasoning: None,
             })
         }
         fn get_model_provider(&self, _: &str, _: Option<&str>) -> Option<String> {

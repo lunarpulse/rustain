@@ -133,6 +133,7 @@ async fn k07_replay_reaches_only_the_session_store() {
         .stream_completion(
             messages,
             CompletionOptions {
+                reasoning: Default::default(),
                 model: MODEL.into(),
                 max_tokens: 1024,
                 system_prompt: String::new(),

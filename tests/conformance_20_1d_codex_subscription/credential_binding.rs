@@ -155,6 +155,7 @@ fn private_request(
             provider_replay: vec![],
         };
         let options = CompletionOptions {
+            reasoning: Default::default(),
             model: "gpt-5.6-luna".into(),
             max_tokens: 4096,
             system_prompt: String::new(),

@@ -459,6 +459,10 @@ impl StreamingProvider for AnthropicAdapter {
         Ok(())
     }
 
+    /// This provider's effort dialect arrives with Story 22.3/22.4.
+    fn effort_gate(&self, _model: &str) -> Option<crate::domain::models::reasoning::Adjustment> {
+        Some(crate::domain::models::reasoning::Adjustment::NotYetSupported)
+    }
     fn provider_id(&self) -> String {
         "anthropic".to_string()
     }
@@ -523,6 +527,7 @@ impl StreamingProvider for AnthropicAdapter {
                 .timeout(std::time::Duration::from_secs(5));
             let bytes = if let Some(profile) = &profile {
                 let options = CompletionOptions {
+                    reasoning: Default::default(),
                     session_id: None,
                     model: self.model.clone(),
                     max_tokens: 1,

@@ -85,6 +85,34 @@ mod tests {
     }
 
     #[test]
+    fn story22_1a_ask_effort_parses_every_spelling_and_refuses_the_rest() {
+        use crate::domain::models::{Effort, Reasoning};
+        for (text, want) in [
+            ("default", Reasoning::ModelDefault),
+            ("off", Reasoning::Off),
+            ("xhigh", Reasoning::Effort(Effort::Xhigh)),
+        ] {
+            let cli = Cli::try_parse_from(["rustain", "ask", "--effort", text, "hi"]).unwrap();
+            assert!(matches!(
+                cli.command,
+                Some(Command::Ask { effort: Some(got), .. }) if got == want
+            ));
+        }
+        let cli = Cli::try_parse_from(["rustain", "ask", "hi"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Ask { effort: None, .. })
+        ));
+        let error = Cli::try_parse_from(["rustain", "ask", "--effort", "turbo", "hi"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("turbo") && error.contains("minimal, low, medium"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn hyphen_session_ids_parse_without_losing_flags() {
         for args in [
             vec!["rustain", "--session", "-b123", "ask", "hello"],

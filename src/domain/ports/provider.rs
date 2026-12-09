@@ -60,6 +60,14 @@ pub trait StreamingProvider: Send + Sync {
         None
     }
 
+    /// Why this provider's request body cannot carry a reasoning effort
+    /// (Story 22.1a), or `None` when it can. The turn publishes that adjustment
+    /// instead of an effort the request would drop: `NotSelectable` for a backend
+    /// not proven to accept one, `NotYetSupported` for a dialect a later story adds.
+    fn effort_gate(&self, _model: &str) -> Option<crate::domain::models::reasoning::Adjustment> {
+        None
+    }
+
     /// Return the metadata of all models available through this provider.
     fn list_models(&self) -> Vec<ModelDescriptor>;
 

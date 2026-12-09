@@ -32,6 +32,7 @@ async fn test_noop_provider_returns_error() {
         provider_replay: vec![],
     }];
     let options = CompletionOptions {
+        reasoning: Default::default(),
         session_id: None,
         model: "test".to_string(),
         max_tokens: 100,

@@ -925,6 +925,30 @@ pub struct AppConfig {
     /// `tool-output-offload` feature, on a host whose sandbox protects the session store.
     #[serde(default)]
     pub tool_output: ToolOutputConfig,
+    /// Story 22.1a — the requested reasoning effort; `default` sends nothing.
+    /// A profile layer may override it; `ask --effort` overrides it for one run.
+    #[serde(default)]
+    pub effort: crate::domain::models::reasoning::Reasoning,
+    /// Story 22.1a — per-model reasoning overrides keyed `"<provider>/<model>"`.
+    #[serde(default)]
+    pub models: std::collections::BTreeMap<
+        String,
+        crate::domain::models::reasoning::ModelReasoningOverride,
+    >,
+    /// The same two settings as read from operator-owned layers only (never the
+    /// workspace file, local override or profile). Runtime-only; unattended hosts use it.
+    #[serde(skip)]
+    pub operator_effort: OperatorEffort,
+}
+
+/// Effort settings from operator-owned configuration layers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OperatorEffort {
+    pub effort: crate::domain::models::reasoning::Reasoning,
+    pub models: std::collections::BTreeMap<
+        String,
+        crate::domain::models::reasoning::ModelReasoningOverride,
+    >,
 }
 
 /// `[tool_output]`: when a tool result is large enough to be kept out of the conversation.
@@ -1134,6 +1158,9 @@ impl Default for AppConfig {
             daemon: DaemonConfig::default(),
             failover: crate::domain::models::failover::FailoverConfig::default(),
             tool_output: ToolOutputConfig::default(),
+            effort: Default::default(),
+            models: Default::default(),
+            operator_effort: Default::default(),
         }
     }
 }

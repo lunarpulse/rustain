@@ -402,6 +402,7 @@ fn test_router_delegates_to_active_provider() {
             .stream_completion(
                 vec![],
                 CompletionOptions {
+                    reasoning: Default::default(),
                     session_id: None,
                     model: "test".to_string(),
                     max_tokens: 1024,
@@ -426,6 +427,7 @@ fn test_router_delegates_to_active_provider() {
             .stream_completion(
                 vec![],
                 CompletionOptions {
+                    reasoning: Default::default(),
                     session_id: None,
                     model: "test".to_string(),
                     max_tokens: 1024,
@@ -488,6 +490,7 @@ fn test_router_swap_does_not_block_in_flight_stream() {
             .stream_completion(
                 vec![],
                 CompletionOptions {
+                    reasoning: Default::default(),
                     session_id: None,
                     model: "test".to_string(),
                     max_tokens: 1024,
@@ -545,6 +548,7 @@ fn test_domain_models_no_adapter_imports() {
         pricing_tier: None,
         stale: false,
         wire_model_id: None,
+        reasoning: None,
     };
     assert_eq!(desc.model_id, "test");
     assert_eq!(desc.provider_id, "test");
@@ -764,6 +768,7 @@ fn descriptor(provider_id: &str, model_id: &str) -> ModelDescriptor {
         pricing_tier: None,
         stale: false,
         wire_model_id: None,
+        reasoning: None,
     }
 }
 

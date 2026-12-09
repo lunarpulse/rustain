@@ -459,6 +459,7 @@ impl ChatProfile for CopilotProfile {
             },
             anthropic_cache_control: false,
             echo_reasoning_content: false,
+            reasoning: Default::default(),
         }
     }
 

@@ -2414,6 +2414,7 @@ async fn run_direct_turn_collect_text(workspace: &Path) -> String {
         provider_replay: vec![],
     }];
     let options = CompletionOptions {
+        reasoning: Default::default(),
         session_id: None,
         model: "test".into(),
         max_tokens: 8192,

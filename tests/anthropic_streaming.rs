@@ -358,6 +358,7 @@ data: {\"type\":\"message_stop\"}\n\
             provider_replay: vec![],
         }];
         let options = CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: "claude-sonnet-4-6".into(),
             max_tokens: 4096,
@@ -436,6 +437,7 @@ data: {\"type\":\"message_stop\"}\n\
                     provider_replay: vec![],
                 }],
                 CompletionOptions {
+                    reasoning: Default::default(),
                     session_id: None,
                     model: "claude-sonnet-4-6".into(),
                     max_tokens: 1024,
@@ -490,6 +492,7 @@ data: {\"type\":\"message_stop\"}\n\
                     provider_replay: vec![],
                 }],
                 CompletionOptions {
+                    reasoning: Default::default(),
                     session_id: None,
                     model: "claude-sonnet-4-6".into(),
                     max_tokens: 1024,
@@ -545,6 +548,7 @@ data: {\"type\":\"message_stop\"}\n\
                     provider_replay: vec![],
                 }],
                 CompletionOptions {
+                    reasoning: Default::default(),
                     session_id: None,
                     model: "claude-sonnet-4-6".into(),
                     max_tokens: 1024,
@@ -623,6 +627,7 @@ data: {\"type\":\"message_stop\"}\n\
                     provider_replay: vec![],
                 }],
                 CompletionOptions {
+                    reasoning: Default::default(),
                     session_id: None,
                     model: "claude-sonnet-4-6".into(),
                     max_tokens: 1024,
@@ -808,6 +813,7 @@ data: {\"type\":\"message_stop\"}\n\
                     provider_replay: vec![],
                 }],
                 CompletionOptions {
+                    reasoning: Default::default(),
                     session_id: None,
                     model: "claude-sonnet-4-6".into(),
                     max_tokens: 100,
@@ -1066,6 +1072,7 @@ data: {\"type\":\"message_stop\"}\n\
                 provider_replay: vec![],
             }],
             CompletionOptions {
+                reasoning: Default::default(),
                 session_id: None,
                 model: "test".into(),
                 max_tokens: 100,
@@ -1165,6 +1172,7 @@ data: {\"type\":\"message_stop\"}\n\
             .stream_completion(
                 vec![], // Empty messages
                 CompletionOptions {
+                    reasoning: Default::default(),
                     session_id: None,
                     model: "claude-sonnet-4-6".into(),
                     max_tokens: 1024,
@@ -1224,6 +1232,7 @@ data: {\"type\":\"message_stop\"}\n\
                     provider_replay: vec![],
                 }],
                 CompletionOptions {
+                    reasoning: Default::default(),
                     session_id: None,
                     model: "claude-sonnet-4-6".into(),
                     max_tokens: 100,
@@ -1295,6 +1304,7 @@ data: {\"type\":\"message_stop\"}\n\
                     provider_replay: vec![],
                 }],
                 CompletionOptions {
+                    reasoning: Default::default(),
                     session_id: None,
                     model: "claude-sonnet-4-6".into(),
                     max_tokens: 100,
@@ -1346,6 +1356,7 @@ data: {\"type\":\"message_stop\"}\n\
                     provider_replay: vec![],
                 }],
                 CompletionOptions {
+                    reasoning: Default::default(),
                     session_id: None,
                     model: "glm-4.7".into(),
                     max_tokens: 100,

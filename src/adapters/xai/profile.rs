@@ -28,6 +28,7 @@
 
 use super::{XaiKind, errors};
 use crate::adapters::responses::{Dialect, WireProfile, transport::Wire};
+use crate::domain::models::Reasoning;
 use crate::domain::{
     errors::ProviderError,
     models::{CompletionOptions, ResolvedAuth},
@@ -137,6 +138,7 @@ pub(super) struct Profile {
     vision: bool,
     max_output_tokens: Option<u32>,
     temperature: Option<f32>,
+    effort: Reasoning,
 }
 
 impl Profile {
@@ -160,6 +162,7 @@ impl Profile {
             vision,
             max_output_tokens: max_output_tokens(kind, &options.model, options.max_tokens),
             temperature: options.temperature,
+            effort: options.reasoning,
         }
     }
 }
@@ -188,6 +191,9 @@ impl WireProfile for Profile {
     }
     fn temperature(&self) -> Option<f32> {
         self.temperature
+    }
+    fn reasoning_effort(&self) -> Reasoning {
+        self.effort
     }
     fn reject_root_object_union(&self) -> bool {
         true
@@ -235,6 +241,7 @@ mod tests {
 
     fn options(session: Option<&str>, model: &str, max_tokens: u32) -> CompletionOptions {
         CompletionOptions {
+            reasoning: Default::default(),
             session_id: session.map(str::to_owned),
             model: model.into(),
             max_tokens,

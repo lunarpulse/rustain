@@ -888,6 +888,7 @@ impl LocalTurnDriver {
         let mut primary_max_tokens = 8192u32;
         if let (Some(window), Some(base)) = (primary_window, base_messages) {
             let probe = CompletionOptions {
+                reasoning: Default::default(),
                 session_id: None,
                 model: String::new(),
                 max_tokens: 0,
@@ -968,6 +969,7 @@ impl LocalTurnDriver {
                         workspace_path,
                     );
                 let probe = CompletionOptions {
+                    reasoning: Default::default(),
                     session_id: None,
                     model: String::new(),
                     max_tokens: 0,
@@ -995,7 +997,22 @@ impl LocalTurnDriver {
         // Story 7.5 AC1.5 — capture resolved model for Turn.model stamping on the
         // first subsequent TurnComplete (the reducer leaves Turn.model empty).
         state.pending_resolved_model = Some(resolved.model.clone());
+        // Story 22.1a I3: the effort is resolved once here, for the turn's effective
+        // model, and every request of the turn's tool loop carries this value.
+        let effort = crate::domain::services::turn_reasoning::resolve_turn_reasoning(
+            config,
+            provider.as_ref(),
+            &resolved.model,
+        );
+        if let Some(notice) = effort.notice() {
+            let notice_event = AppEvent::ProviderChunk {
+                conversation_id: conversation.id.clone(),
+                chunk: crate::domain::models::StreamChunk::Notice { notice },
+            };
+            let _ = domain_tx.send(notice_event); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 22-1a AC9 — the turn's effort notice rides the turn's own event channel, ahead of the producer's first chunk
+        }
         let options = CompletionOptions {
+            reasoning: effort.effective,
             session_id: Some(conversation.id.clone()),
             model: resolved.model.clone(),
             max_tokens: primary_max_tokens,
@@ -1409,6 +1426,7 @@ mod fit_tests {
 
     fn probe() -> CompletionOptions {
         CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: String::new(),
             max_tokens: 0,

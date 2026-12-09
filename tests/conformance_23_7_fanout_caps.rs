@@ -1052,6 +1052,7 @@ fn descriptor(model: &str, window: u32) -> ModelDescriptor {
         pricing_tier: None,
         stale: false,
         wire_model_id: None,
+        reasoning: None,
     }
 }
 
@@ -1331,6 +1332,7 @@ impl World {
         );
         let scheduler = ToolScheduler::new(security.clone(), tools.clone(), approval, 16);
         let options = CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: FG_MODEL.to_owned(),
             max_tokens: 1024,

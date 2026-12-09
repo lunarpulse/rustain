@@ -264,6 +264,7 @@ async fn generate_compaction_summary(
         provider_replay: vec![],
     }];
     let options = CompletionOptions {
+        reasoning: Default::default(),
         session_id: Some(format!("{conversation_id}:compaction")),
         model: model.to_string(),
         max_tokens: 2048,

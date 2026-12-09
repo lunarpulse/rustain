@@ -4426,6 +4426,14 @@ pub async fn run(
                             state.needs_redraw = true;
                         }
                     }
+                    AppEvent::ProviderChunk { conversation_id, chunk: StreamChunk::Notice { notice } } => {
+                        // Story 22.1a AC9: an adjusted effort is disclosed, never silent.
+                        notifications::notify_draft(
+                            &mut state,
+                            notifications::NoticeDraft::effort(&notice, &conversation_id),
+                        );
+                        state.needs_redraw = true;
+                    }
                     AppEvent::ProviderChunk { conversation_id, chunk } => {
                         // Only a generation-admitted local terminal carries its producer model.
                         #[cfg(feature = "session-visit")]
@@ -7538,6 +7546,7 @@ async fn generate_title(
         provider_replay: vec![],
     }];
     let options = CompletionOptions {
+        reasoning: Default::default(),
         session_id: Some(format!("{conversation_id}:title")),
         model: model.to_string(),
         max_tokens: 30,
@@ -8952,6 +8961,7 @@ mod tests {
             pricing_tier: None,
             stale: false,
             wire_model_id: None,
+            reasoning: None,
         }
     }
 

@@ -150,6 +150,7 @@ pub async fn generate_proposals(
         provider_replay: vec![],
     }];
     let options = CompletionOptions {
+        reasoning: Default::default(),
         session_id: None,
         model: model.to_string(),
         max_tokens: 1024,

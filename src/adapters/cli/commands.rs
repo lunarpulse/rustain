@@ -399,6 +399,10 @@ pub enum Command {
         /// No session state is written. Conflicts with --yolo (opposite permission posture).
         #[arg(long, conflicts_with = "yolo")]
         dry_run: bool,
+        /// Reasoning effort for this run, overriding config `effort`:
+        /// default, off, minimal, low, medium, high, xhigh or max
+        #[arg(long, value_name = "EFFORT")]
+        effort: Option<crate::domain::models::Reasoning>,
         #[command(flatten)]
         limits: AskLimits,
     },

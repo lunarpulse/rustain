@@ -84,6 +84,10 @@ pub enum StreamChunk {
     ProviderReplay {
         item: ProviderReplayItem,
     },
+    /// The turn's effort was adjusted or sent unverified (Story 22.1a).
+    Notice {
+        notice: super::reasoning::ReasoningNotice,
+    },
     // v0.5+:
     // CompactBoundary,
     // SdkUserUuid { uuid: String },

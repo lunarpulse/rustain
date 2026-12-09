@@ -734,6 +734,10 @@ impl RustainAcpAgent {
             )
         };
 
+        // The delegate this turn runs on, captured in the same step as the selected
+        // model: a mid-turn `set_session_config_option` re-points the router, but
+        // this turn's effort is resolved against, and its requests sent to, this one.
+        let pinned = provider.delegate(None);
         if let Some(expanded) = Self::dispatch_builtin_prompt(&prompt) {
             prompt = expanded;
         } else if let Some((skill_name, skill_args)) = Self::parse_skill_prompt(&prompt) {
@@ -880,7 +884,13 @@ impl RustainAcpAgent {
                 activation_set.as_ref().unwrap_or(&empty_set),
                 &cwd,
             );
+        let effort = crate::domain::services::turn_reasoning::resolve_turn_reasoning(
+            &self.app_config,
+            pinned.as_ref().unwrap_or(&provider).as_ref(),
+            &resolved.model,
+        );
         let options = CompletionOptions {
+            reasoning: effort.effective,
             session_id: Some(conversation.id.clone()),
             model: resolved.model.clone(),
             max_tokens: 8192,
@@ -902,6 +912,12 @@ impl RustainAcpAgent {
         } else {
             route
         };
+        // A route pins its own targets; without one the turn is sent to the
+        // delegate its effort was resolved against, not to whatever is active later.
+        let provider = match (&route, pinned) {
+            (crate::infrastructure::runtime::failover::TurnRoute::Single, Some(pinned)) => pinned,
+            _ => provider,
+        };
 
         // Already-canceled turns never reach the provider, so they must not
         // carry the recorder either.
@@ -910,6 +926,13 @@ impl RustainAcpAgent {
         } else {
             self.trace_recorder.clone()
         };
+        if let Some(notice) = effort.notice() {
+            let notice_event = AppEvent::ProviderChunk {
+                conversation_id: conversation.id.clone(),
+                chunk: StreamChunk::Notice { notice },
+            };
+            let _ = event_tx.send(notice_event); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 22-1a AC9 — the turn's effort notice rides the turn's own event channel, ahead of the producer's first chunk
+        }
         let mut approval_rx = approval.subscribe();
         let turn_handle = tokio::spawn(crate::adapters::stop_signal::CHILD_CLEANUP.scope(
             self.child_cleanup.clone(),
@@ -1056,6 +1079,21 @@ impl RustainAcpAgent {
                                     }
                                 }
                                 stop_reason = Some(stop_reason_to_acp(&reason));
+                            }
+                            StreamChunk::Notice { notice } => {
+                                // Story 22.1a AC9: the adjustment, as an ACP notice.
+                                let rendered = super::translate::effort_notice_text(&notice);
+                                self.send_session_update(
+                                    session_id.clone(),
+                                    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                                        acp::ContentBlock::from(rendered.clone()),
+                                    )),
+                                )
+                                .await?;
+                                assistant_notices.push(crate::domain::models::ContentBlockType::AcpNotice {
+                                    text: rendered,
+                                    after_text_bytes: assistant_text.len(),
+                                });
                             }
                             StreamChunk::Error { content } => {
                                 let error_text = if content.is_empty() {

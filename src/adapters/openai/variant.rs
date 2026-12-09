@@ -102,6 +102,7 @@ impl OpenAiCompatibleVariant {
                     pricing_tier: Some("local".to_string()),
                     stale: false,
                     wire_model_id: None,
+                    reasoning: None,
                 }]
             }
             _ => {

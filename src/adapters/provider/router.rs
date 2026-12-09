@@ -244,4 +244,18 @@ mod tests {
         router.set_active("noop").unwrap();
         assert_eq!(router.active_delegate_id(), "noop");
     }
+
+    #[test]
+    fn story22_1a_a_pinned_delegate_survives_a_later_switch() {
+        // ACP pins `delegate(None)` for the whole turn: the handle keeps naming the
+        // provider that was active when it was taken, whatever the router does next.
+        let router = ProviderRouter::new("noop".to_string());
+        router.register(Arc::new(crate::adapters::noop::NoOpProvider));
+        router.register(Arc::new(crate::adapters::noop::RecordingProvider::default()));
+        let pinned = router.delegate(None).expect("an active delegate");
+        let before = pinned.provider_id();
+        router.set_active("recording").unwrap();
+        assert_eq!(pinned.provider_id(), before);
+        assert_eq!(router.delegate(None).unwrap().provider_id(), "recording");
+    }
 }

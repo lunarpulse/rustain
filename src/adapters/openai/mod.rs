@@ -18,7 +18,7 @@ pub mod types;
 pub mod variant;
 
 pub use profile::{
-    ChatCompat, ChatImages, ChatProfile, InBandError, InBandText, StaticChatProfile,
+    ChatCompat, ChatImages, ChatProfile, ChatReasoning, InBandError, InBandText, StaticChatProfile,
 };
 pub use variant::OpenAiCompatibleVariant;
 
@@ -526,6 +526,21 @@ impl OpenAiAdapter {
         }
     }
 
+    /// The effort dialect of this variant (Story 22.1a): OpenAI's enum for OpenAI and
+    /// the custom OpenAI-compatible endpoints (Copilot included), OpenRouter's
+    /// object, nothing for the variants whose dialects arrive with 22.4.
+    fn reasoning_dialect(&self) -> ChatReasoning {
+        match &self.variant {
+            OpenAiCompatibleVariant::OpenAI | OpenAiCompatibleVariant::Custom { .. } => {
+                ChatReasoning::OpenAi
+            }
+            OpenAiCompatibleVariant::OpenRouter => ChatReasoning::OpenRouter,
+            OpenAiCompatibleVariant::Google
+            | OpenAiCompatibleVariant::DeepSeek
+            | OpenAiCompatibleVariant::Moonshot => ChatReasoning::None,
+        }
+    }
+
     /// The request of one attempt set: headers are the bearer, the profile's,
     /// then the request state's (which override).
     fn attempt(
@@ -537,6 +552,7 @@ impl OpenAiAdapter {
         let ctx = RequestContext { messages, options };
         let mut compat = self.profile.compat(resolved, &ctx);
         compat.echo_reasoning_content = self.echoes_reasoning(&options.model);
+        compat.reasoning = self.reasoning_dialect();
         let request_body = OpenAiRequest::new(messages, options, &compat);
         let base = self.profile.base_url(resolved)?;
         let url = format!("{base}/chat/completions");
@@ -687,6 +703,10 @@ impl StreamingProvider for OpenAiAdapter {
         Ok(())
     }
 
+    fn effort_gate(&self, _model: &str) -> Option<crate::domain::models::reasoning::Adjustment> {
+        (self.reasoning_dialect() == ChatReasoning::None)
+            .then_some(crate::domain::models::reasoning::Adjustment::NotYetSupported)
+    }
     fn provider_id(&self) -> String {
         self.variant.provider_id().to_string()
     }
@@ -828,6 +848,7 @@ mod tests {
             provider_replay: vec![],
         }];
         let opts = CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: "gpt-4o".to_string(),
             max_tokens: 4096,
@@ -985,6 +1006,7 @@ mod tests {
             pricing_tier: None,
             stale: false,
             wire_model_id: None,
+            reasoning: None,
         };
         let m2 = ModelDescriptor {
             model_id: "m2".to_string(),
@@ -995,6 +1017,7 @@ mod tests {
             pricing_tier: None,
             stale: false,
             wire_model_id: None,
+            reasoning: None,
         };
         let provider: &dyn StreamingProvider = &adapter;
         provider.set_discovered_models(vec![m1, m2]);
@@ -1147,6 +1170,7 @@ mod tests {
             provider_replay: vec![],
         }];
         let options = CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: "gpt-4o".to_string(),
             max_tokens: 64,
@@ -1172,6 +1196,7 @@ mod tests {
 
         fn make_options() -> CompletionOptions {
             CompletionOptions {
+                reasoning: Default::default(),
                 session_id: None,
                 model: "test-model".to_string(),
                 max_tokens: 4096,
