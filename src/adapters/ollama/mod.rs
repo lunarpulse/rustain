@@ -967,3 +967,68 @@ mod tests {
         assert!(text.ends_with("\n\nordinary prompt"));
     }
 }
+
+/// Story 22.0b AC5: the Ollama chat body for a thinking turn, on the
+/// marked-span and fallback history paths. The wire message has no thinking
+/// field, so neither path may carry it.
+#[cfg(test)]
+mod thinking_goldens {
+    use super::*;
+    use crate::domain::services::thinking_fixture::{self, ANSWER_1, ANSWER_2, THINK_1, THINK_2};
+    use serde_json::json;
+
+    fn body(messages: &[Message]) -> serde_json::Value {
+        let options = CompletionOptions {
+            session_id: None,
+            model: "model".into(),
+            max_tokens: 64,
+            system_prompt: String::new(),
+            temperature: None,
+            tools: vec![],
+        };
+        serde_json::to_value(OllamaChatRequest::from((messages, &options, "model"))).unwrap()
+    }
+
+    #[test]
+    fn marked_path_body() {
+        let body = body(&thinking_fixture::marked());
+        let text = body.to_string();
+        assert!(!text.contains(THINK_1) && !text.contains(THINK_2), "{text}");
+        let contents: Vec<_> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| (m["role"].clone(), m["content"].clone()))
+            .collect();
+        assert_eq!(
+            contents,
+            [
+                (json!("user"), json!("go")),
+                (json!("assistant"), json!(ANSWER_1)),
+                (json!("tool"), json!("result-a")),
+                (json!("assistant"), json!(ANSWER_2)),
+            ]
+        );
+    }
+
+    #[test]
+    fn fallback_path_body() {
+        let body = body(&thinking_fixture::fallback());
+        let text = body.to_string();
+        assert!(!text.contains(THINK_1) && !text.contains(THINK_2), "{text}");
+        let contents: Vec<_> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| (m["role"].clone(), m["content"].clone()))
+            .collect();
+        assert_eq!(
+            contents,
+            [
+                (json!("user"), json!("go")),
+                (json!("assistant"), json!(format!("{ANSWER_1}{ANSWER_2}"))),
+                (json!("tool"), json!("result-a")),
+            ]
+        );
+    }
+}

@@ -33,6 +33,10 @@ pub struct ChatCompat {
     /// Put an ephemeral `cache_control` on the last user/assistant text part
     /// (Anthropic-class models behind a gateway that forwards it).
     pub anthropic_cache_control: bool,
+    /// Echo the stored plain thinking back as `reasoning_content` on assistant
+    /// messages. Only the DeepSeek-family thinking mode with tools requires it
+    /// (Story 22.0b); the default sends none.
+    pub echo_reasoning_content: bool,
 }
 
 /// What a provider sent as an error inside a 2xx answer: a body without any

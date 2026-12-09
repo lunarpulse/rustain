@@ -56,12 +56,13 @@ pub fn render_conversation_markdown(
         // Text content — preserve verbatim. A body that ends inside an open
         // fence or HTML block gets its closer on its own line, or that block
         // would swallow every later heading of the document.
-        if !msg.content.is_empty() {
-            out.push_str(&msg.content);
-            if !msg.content.ends_with('\n') {
+        let content = conv.answer_content(msg);
+        if !content.is_empty() {
+            out.push_str(&content);
+            if !content.ends_with('\n') {
                 out.push('\n');
             }
-            if let Some(closer) = closer_for_open_block(&msg.content) {
+            if let Some(closer) = closer_for_open_block(&content) {
                 out.push_str(&closer);
                 out.push('\n');
             }
@@ -496,5 +497,78 @@ mod tests {
         assert!(out.contains("1. **Extract trait** — Move to separate file"));
         assert!(out.contains("2. **Update imports**"));
         assert!(out.contains("   - depends on: 1"));
+    }
+}
+
+/// Story 22.0b: a legacy session file read before any mirror rebuild stores the
+/// old reasoning-then-prose fold as `content`; export and compaction still read
+/// the answer only.
+#[cfg(test)]
+mod legacy_fold_tests {
+    use super::*;
+    use crate::domain::models::conversation::{ChatMessage, PersistedConversation};
+    use crate::domain::services::compaction::build_compaction_prompt_input;
+    use crate::domain::services::thinking_fixture::{
+        ANSWER_1, ANSWER_2, THINK_1, THINK_2, fallback_conversation,
+    };
+
+    fn freshly_loaded(edit: Option<&str>) -> Conversation {
+        let mut legacy = fallback_conversation();
+        if let Some(suffix) = edit {
+            let row = legacy
+                .messages
+                .iter_mut()
+                .find(|m| m.role == MessageRole::Assistant)
+                .unwrap();
+            row.content.push_str(suffix);
+        }
+        legacy.messages.push(ChatMessage {
+            id: "next".into(),
+            role: MessageRole::User,
+            content: "next".into(),
+            ..Default::default()
+        });
+        let json = serde_json::to_string(&PersistedConversation::from_conversation(&legacy))
+            .expect("persist");
+        let loaded: PersistedConversation = serde_json::from_str(&json).expect("load");
+        loaded.to_conversation()
+    }
+
+    #[test]
+    fn export_and_compaction_read_the_answer_before_any_rebuild() {
+        for edit in [None, Some(" (edited)")] {
+            let loaded = freshly_loaded(edit);
+            let stored = loaded
+                .messages
+                .iter()
+                .find(|m| m.role == MessageRole::Assistant)
+                .unwrap();
+            assert!(
+                stored.content.contains(THINK_1),
+                "the file still stores the fold"
+            );
+            let meta = SessionMeta {
+                version: 1,
+                title: "T".into(),
+                created_at: 0,
+                updated_at: 0,
+                message_count: 3,
+                bookmarks: vec![],
+                fork_source: None,
+                imported_from: None,
+                plan_slug: None,
+                extra: serde_json::Map::new(),
+            };
+            let exported = render_conversation_markdown(&loaded, &meta, 0);
+            let prompt = build_compaction_prompt_input(&loaded, "next", 100_000);
+            let tail = edit.unwrap_or("");
+            for text in [&exported, &prompt] {
+                assert!(
+                    text.contains(&format!("{ANSWER_1}{ANSWER_2}{tail}")),
+                    "{text}"
+                );
+                assert!(!text.contains(THINK_1) && !text.contains(THINK_2), "{text}");
+            }
+        }
     }
 }

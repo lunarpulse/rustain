@@ -92,6 +92,16 @@ pub fn build_command_context_prefix(command: &ResolvedCommandContext) -> String 
     )
 }
 
+/// Whether `model` (an id, optionally `vendor/`-prefixed) is a DeepSeek-family
+/// model: the only producers whose plain thinking a Chat endpoint wants echoed
+/// back (Story 22.0b).
+pub fn deepseek_family_model(model: &str) -> bool {
+    model
+        .rsplit('/')
+        .next()
+        .is_some_and(|id| id.to_ascii_lowercase().starts_with("deepseek"))
+}
+
 /// Build provider API messages from a conversation's chat history.
 /// Maps ChatMessage -> Message for each conversation message.
 ///
@@ -118,9 +128,8 @@ pub fn build_api_messages_for(chat_messages: &[ChatMessage], turns: &[Turn]) -> 
     // Merge results into an immediately following User message, otherwise flush
     // them before the next assistant/system message to preserve tool adjacency.
     let mut pending_tool_results: Vec<ToolResultMessage> = Vec::new();
-    let marked_turns: std::collections::HashMap<&str, &Turn> = turns
+    let turns_by_id: std::collections::HashMap<&str, &Turn> = turns
         .iter()
-        .filter(|turn| !turn.responses.is_empty())
         .map(|turn| (turn.id.0.as_str(), turn))
         .collect();
 
@@ -137,7 +146,14 @@ pub fn build_api_messages_for(chat_messages: &[ChatMessage], turns: &[Turn]) -> 
                     _ => None,
                 })
                 .collect();
-            if let Some(spans) = response_spans(cm, &replay, &marked_turns) {
+            // Story 22.0b: plain thinking rides `reasoning_content` only from a
+            // producer recorded as a DeepSeek-family model (its turn's `model`).
+            // A foreign, unrecorded or turn-less producer is omitted, so no
+            // adapter can echo another model's thinking.
+            let echoable = turns_by_id
+                .get(cm.id.as_str())
+                .is_some_and(|turn| deepseek_family_model(&turn.model));
+            if let Some(spans) = response_spans(cm, &replay, &turns_by_id) {
                 let (mut calls, mut items) = (cm.tool_calls.as_slice(), replay.as_slice());
                 for span in spans {
                     let (own_calls, rest) = calls.split_at(span.tool_calls);
@@ -147,7 +163,7 @@ pub fn build_api_messages_for(chat_messages: &[ChatMessage], turns: &[Turn]) -> 
                         &mut messages,
                         &mut pending_tool_results,
                         span.text.clone(),
-                        span.reasoning.clone(),
+                        span.reasoning.clone().filter(|_| echoable),
                         own_calls,
                         own_items,
                     );
@@ -156,14 +172,26 @@ pub fn build_api_messages_for(chat_messages: &[ChatMessage], turns: &[Turn]) -> 
             }
             // Extract thinking/reasoning content from content_blocks so
             // providers like DeepSeek v4 that require it can echo it back.
-            let reasoning_content = cm.content_blocks.iter().find_map(|b| match b {
-                ContentBlockType::Thinking(text) => Some(text.clone()),
-                _ => None,
-            });
+            let reasoning_content = cm
+                .content_blocks
+                .iter()
+                .find_map(|b| match b {
+                    ContentBlockType::Thinking(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .filter(|_| echoable);
+            // Story 22.0b: thinking is never ordinary prompt text. A legacy
+            // turn-backed row stored the old reasoning-then-prose fold as its
+            // `content`; send the answer alone. Thinking travels only in the
+            // `reasoning_content` carrier, which each adapter gates.
+            let content = match turns_by_id.get(cm.id.as_str()) {
+                Some(turn) => turn.answer_of(&cm.content).into_owned(),
+                None => cm.content.clone(),
+            };
             push_assistant(
                 &mut messages,
                 &mut pending_tool_results,
-                cm.content.clone(),
+                content,
                 reasoning_content,
                 &cm.tool_calls,
                 &replay,
@@ -254,7 +282,7 @@ fn push_assistant(
 fn response_spans<'a>(
     cm: &'a ChatMessage,
     replay: &[&ProviderReplayItem],
-    marked_turns: &std::collections::HashMap<&str, &Turn>,
+    turns_by_id: &std::collections::HashMap<&str, &Turn>,
 ) -> Option<Vec<&'a ResponseSpan>> {
     let spans: Vec<&ResponseSpan> = cm
         .content_blocks
@@ -275,8 +303,20 @@ fn response_spans<'a>(
     if spans.is_empty() || calls != Some(cm.tool_calls.len()) || items != Some(replay.len()) {
         return None;
     }
-    let written = match marked_turns.get(cm.id.as_str()) {
-        Some(turn) => turn.display_text(),
+    let written = match turns_by_id
+        .get(cm.id.as_str())
+        .filter(|turn| !turn.responses.is_empty())
+    {
+        // The row's persister wrote either the answer alone (Story 22.0b) or,
+        // in a legacy file, the old reasoning-then-prose fold.
+        Some(turn) => {
+            let prose = turn.prose_text();
+            if prose == cm.content {
+                prose
+            } else {
+                turn.legacy_display_text()
+            }
+        }
         None => spans.iter().map(|span| span.text.as_str()).collect(),
     };
     (written == cm.content).then_some(spans)
@@ -581,9 +621,29 @@ mod tests {
         }
     }
 
+    /// `rows` plus a turn of id `id` that a DeepSeek-family model produced: the
+    /// recorded producer that lets a row's thinking ride `reasoning_content`.
+    fn produced_by_deepseek(rows: Vec<ChatMessage>, id: &str) -> Conversation {
+        let mut c = conversation(rows);
+        let mut turn = Turn::new("deepseek-v4-pro".into(), 0);
+        turn.id = crate::domain::models::TurnId(id.into());
+        c.turns.push(turn);
+        c
+    }
+
+    #[test]
+    fn a_turn_less_row_never_carries_thinking_in_the_reasoning_field() {
+        let api = build_api_messages(&conversation(vec![user("go"), spanned_row(), user("next")]));
+        assert!(api.iter().all(|m| m.reasoning_content.is_none()), "{api:?}");
+        assert_eq!(api[1].content, "V");
+    }
+
     #[test]
     fn spans_rebuild_one_message_per_response_with_its_own_calls_results_and_replay() {
-        let api = build_api_messages(&conversation(vec![user("go"), spanned_row(), user("next")]));
+        let api = build_api_messages(&produced_by_deepseek(
+            vec![user("go"), spanned_row(), user("next")],
+            "row",
+        ));
         let shape: Vec<_> = api
             .iter()
             .map(|m| {
@@ -644,12 +704,10 @@ mod tests {
             }],
             ..Default::default()
         };
-        let api = build_api_messages(&conversation(vec![
-            user("go"),
-            row,
-            only_notice,
-            user("next"),
-        ]));
+        let api = build_api_messages(&produced_by_deepseek(
+            vec![user("go"), row, only_notice, user("next")],
+            "row",
+        ));
         assert_eq!(api.len(), 7);
         assert_eq!(api[1].content, "V");
         assert_eq!(api[1].reasoning_content.as_deref(), Some("T"));
@@ -731,13 +789,14 @@ mod tests {
     #[test]
     fn a_row_without_spans_or_provider_ids_rebuilds_as_before() {
         let row = ChatMessage {
+            id: "row".into(),
             role: MessageRole::Assistant,
             content: "text".into(),
             content_blocks: vec![ContentBlockType::Thinking("think".into())],
             tool_calls: vec![call("tc_1", None, Some("r")), call("tc_2", None, None)],
             ..Default::default()
         };
-        let api = build_api_messages(&conversation(vec![row, user("next")]));
+        let api = build_api_messages(&produced_by_deepseek(vec![row, user("next")], "row"));
         assert_eq!(api.len(), 2);
         assert_eq!(api[0].content, "text");
         assert_eq!(api[0].reasoning_content.as_deref(), Some("think"));
@@ -887,5 +946,153 @@ mod tests {
                 prop_assert_eq!(rest, text.as_str());
             }
         }
+    }
+}
+
+/// Story 22.0b AC1/AC2: thinking is never ordinary prompt text, on the marked
+/// span path or the fallback path, including legacy files whose stored `content`
+/// is the old reasoning-then-prose fold.
+#[cfg(test)]
+mod thinking_hygiene_tests {
+    use super::*;
+    use crate::domain::services::thinking_fixture::{
+        ANSWER_1, ANSWER_2, THINK_1, THINK_2, fallback, fallback_conversation, marked,
+        marked_conversation,
+    };
+
+    fn shape(messages: &[Message]) -> Vec<(MessageRole, &str, Option<&str>, usize, usize)> {
+        messages
+            .iter()
+            .map(|m| {
+                (
+                    m.role,
+                    m.content.as_str(),
+                    m.reasoning_content.as_deref(),
+                    m.tool_uses.len(),
+                    m.tool_results.len(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_mirror_content_of_a_rebuilt_turn_is_the_answer_alone() {
+        let conversation = marked_conversation();
+        let row = conversation
+            .messages
+            .iter()
+            .find(|m| m.role == MessageRole::Assistant)
+            .unwrap();
+        assert_eq!(row.content, format!("{ANSWER_1}{ANSWER_2}"));
+    }
+
+    #[test]
+    fn the_marked_path_sends_each_response_its_own_answer_and_thinking() {
+        assert_eq!(
+            shape(&marked()),
+            [
+                (MessageRole::User, "go", None, 0, 0),
+                (MessageRole::Assistant, ANSWER_1, Some(THINK_1), 1, 0),
+                (MessageRole::User, "", None, 0, 1),
+                (MessageRole::Assistant, ANSWER_2, Some(THINK_2), 0, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_fallback_never_sends_thinking_as_ordinary_content() {
+        let api = fallback();
+        let assistant: Vec<_> = api
+            .iter()
+            .filter(|m| m.role == MessageRole::Assistant)
+            .collect();
+        assert_eq!(assistant.len(), 1);
+        assert_eq!(assistant[0].content, format!("{ANSWER_1}{ANSWER_2}"));
+        assert!(
+            !api.iter()
+                .any(|m| m.content.contains(THINK_1) || m.content.contains(THINK_2)),
+            "thinking reached ordinary content: {api:?}"
+        );
+        // The carrier still holds it, for the adapters that gate it.
+        assert_eq!(
+            assistant[0].reasoning_content.as_deref(),
+            Some(format!("{THINK_1}{THINK_2}").as_str())
+        );
+    }
+
+    #[test]
+    fn a_legacy_fold_in_the_stored_content_still_takes_the_span_path() {
+        let mut legacy = marked_conversation();
+        let row = legacy
+            .messages
+            .iter_mut()
+            .find(|m| m.role == MessageRole::Assistant)
+            .unwrap();
+        row.content = format!("{THINK_1}{ANSWER_1}{THINK_2}{ANSWER_2}");
+        assert_eq!(shape(&build_api_messages(&legacy)), shape(&marked()));
+    }
+
+    #[test]
+    fn an_edited_row_keeps_the_text_the_user_gave_it() {
+        let mut edited = fallback_conversation();
+        let row = edited
+            .messages
+            .iter_mut()
+            .find(|m| m.role == MessageRole::Assistant)
+            .unwrap();
+        row.content = "edited by hand".into();
+        let api = build_api_messages(&edited);
+        assert!(api.iter().any(|m| m.content == "edited by hand"));
+    }
+
+    #[test]
+    fn a_hand_edited_legacy_fold_forwards_only_the_answer_part() {
+        // Fold plus an edit: the thinking runs inside the stored text.
+        let mut edited = fallback_conversation();
+        let row = edited
+            .messages
+            .iter_mut()
+            .find(|m| m.role == MessageRole::Assistant)
+            .unwrap();
+        row.content = format!("{THINK_1}{ANSWER_1}{THINK_2}{ANSWER_2} (edited)");
+        let api = build_api_messages(&edited);
+        let assistant = api
+            .iter()
+            .find(|m| m.role == MessageRole::Assistant)
+            .unwrap();
+        assert_eq!(assistant.content, format!("{ANSWER_1}{ANSWER_2} (edited)"));
+        assert!(
+            !api.iter()
+                .any(|m| m.content.contains(THINK_1) || m.content.contains(THINK_2))
+        );
+    }
+
+    #[test]
+    fn only_a_deepseek_family_producer_may_carry_thinking_in_the_reasoning_field() {
+        use crate::domain::services::thinking_fixture::{PRODUCER, fallback_by, marked_by};
+        for build in [marked_by, fallback_by] {
+            let carries = |model: &str| build(model).iter().any(|m| m.reasoning_content.is_some());
+            assert!(carries(PRODUCER));
+            assert!(carries("deepseek-ai/DeepSeek-V4"));
+            assert!(!carries("claude-sonnet-4.6"));
+            assert!(!carries(""), "an unrecorded producer is omitted");
+        }
+    }
+
+    #[test]
+    fn building_never_rewrites_the_stored_row() {
+        let conversation = fallback_conversation();
+        let before: Vec<String> = conversation
+            .messages
+            .iter()
+            .map(|m| m.content.clone())
+            .collect();
+        let _ = build_api_messages(&conversation);
+        let after: Vec<String> = conversation
+            .messages
+            .iter()
+            .map(|m| m.content.clone())
+            .collect();
+        assert_eq!(before, after);
     }
 }

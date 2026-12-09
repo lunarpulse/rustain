@@ -41,7 +41,6 @@
     "content": "here is the plan",
     "contextPrefix": null,
     "images": [],
-    "reasoningContent": "deliberating about the design",
     "role": "assistant",
     "toolResults": [],
     "toolUses": []

@@ -511,6 +511,21 @@ impl OpenAiAdapter {
             .map(|(records, _)| records)
     }
 
+    /// Whether this endpoint's Chat dialect requires the stored thinking echoed
+    /// back as `reasoning_content` (Story 22.0b): the DeepSeek variant, or a
+    /// custom endpoint serving a DeepSeek-family model. Never OpenRouter or
+    /// Copilot, which carry reasoning their own way.
+    fn echoes_reasoning(&self, model: &str) -> bool {
+        match &self.variant {
+            OpenAiCompatibleVariant::DeepSeek => true,
+            OpenAiCompatibleVariant::Custom { provider_id, .. } => {
+                provider_id.as_str() != crate::adapters::github_copilot::PROVIDER_ID
+                    && crate::domain::services::message_builder::deepseek_family_model(model)
+            }
+            _ => false,
+        }
+    }
+
     /// The request of one attempt set: headers are the bearer, the profile's,
     /// then the request state's (which override).
     fn attempt(
@@ -520,7 +535,8 @@ impl OpenAiAdapter {
         options: &CompletionOptions,
     ) -> Result<ChatAttempt, ProviderError> {
         let ctx = RequestContext { messages, options };
-        let compat = self.profile.compat(resolved, &ctx);
+        let mut compat = self.profile.compat(resolved, &ctx);
+        compat.echo_reasoning_content = self.echoes_reasoning(&options.model);
         let request_body = OpenAiRequest::new(messages, options, &compat);
         let base = self.profile.base_url(resolved)?;
         let url = format!("{base}/chat/completions");
@@ -874,6 +890,40 @@ mod tests {
             Some("http://localhost:8080/v1".to_string()),
         );
         assert!(result.is_ok());
+    }
+
+    /// Story 22.0b AC3: only the DeepSeek family on a DeepSeek or custom Chat
+    /// endpoint is sent its stored thinking back.
+    #[test]
+    fn only_the_deepseek_family_gets_its_thinking_echoed() {
+        let custom = |id: &str| OpenAiCompatibleVariant::Custom {
+            provider_id: id.to_string(),
+            display_name: id.to_string(),
+            context_window: None,
+            supports_tools: None,
+        };
+        let adapter = |variant| {
+            fixed(
+                variant,
+                "key".to_string(),
+                "m".to_string(),
+                Some("http://localhost:8080/v1".to_string()),
+            )
+            .unwrap()
+        };
+        assert!(adapter(OpenAiCompatibleVariant::DeepSeek).echoes_reasoning("deepseek-v4-pro"));
+        assert!(adapter(custom("local")).echoes_reasoning("deepseek-r1"));
+        assert!(adapter(custom("local")).echoes_reasoning("deepseek-ai/DeepSeek-V4"));
+        assert!(!adapter(custom("local")).echoes_reasoning("llama-4"));
+        assert!(!adapter(custom("github-copilot")).echoes_reasoning("deepseek-r1"));
+        for variant in [
+            OpenAiCompatibleVariant::OpenAI,
+            OpenAiCompatibleVariant::OpenRouter,
+            OpenAiCompatibleVariant::Google,
+            OpenAiCompatibleVariant::Moonshot,
+        ] {
+            assert!(!adapter(variant).echoes_reasoning("deepseek-v4-pro"));
+        }
     }
 
     #[test]

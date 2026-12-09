@@ -47,7 +47,10 @@ pub fn build_compaction_prompt_input(
         .iter()
         .filter(|m| !m.is_ephemeral_display())
     {
-        parts.push(flatten_for_compaction(msg));
+        parts.push(flatten_for_compaction(
+            msg,
+            &conversation.answer_content(msg),
+        ));
     }
 
     let mut result = parts.join("");
@@ -79,7 +82,7 @@ pub fn build_compaction_prompt_input(
 /// and its `| ` gutter), and every other non-terminal origin is labelled with
 /// its channel and gutter-prefixed, so its text can never start a line that
 /// reads as another speaker (`[System]: …`).
-fn flatten_for_compaction(msg: &ChatMessage) -> String {
+fn flatten_for_compaction(msg: &ChatMessage, content: &str) -> String {
     let channel_label = match (msg.role, msg.origin) {
         (MessageRole::User, ChannelKind::Slack) => {
             return format!("[User]: {}\n", provider_visible_content(msg));
@@ -92,13 +95,13 @@ fn flatten_for_compaction(msg: &ChatMessage) -> String {
                 MessageRole::Assistant => "[Assistant]",
                 MessageRole::System => "[System]",
             };
-            return format!("{}: {}\n\n", label, msg.content);
+            return format!("{}: {}\n\n", label, content);
         }
     };
-    let mut out = String::with_capacity(channel_label.len() + msg.content.len() + 16);
+    let mut out = String::with_capacity(channel_label.len() + content.len() + 16);
     out.push_str(channel_label);
     out.push_str(":\n");
-    push_gutter_lines(&mut out, &msg.content);
+    push_gutter_lines(&mut out, content);
     out.push('\n');
     out
 }
@@ -449,6 +452,38 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains("<conversation-summary>\nSummary\n")
+        );
+    }
+}
+
+/// Story 22.0b AC1: the compaction transcript carries each assistant row's
+/// answer, never its thinking.
+#[cfg(test)]
+mod thinking_hygiene_tests {
+    use super::*;
+    use crate::domain::models::MessageRole;
+    use crate::domain::models::conversation::ChatMessage;
+    use crate::domain::services::thinking_fixture::{
+        ANSWER_1, ANSWER_2, THINK_1, THINK_2, marked_conversation,
+    };
+
+    #[test]
+    fn the_prompt_input_carries_the_answer_and_no_thinking() {
+        let mut conversation = marked_conversation();
+        conversation.messages.push(ChatMessage {
+            id: "next".into(),
+            role: MessageRole::User,
+            content: "next".into(),
+            ..Default::default()
+        });
+        let input = build_compaction_prompt_input(&conversation, "next", 100_000);
+        assert!(
+            input.contains(&format!("[Assistant]: {ANSWER_1}{ANSWER_2}")),
+            "{input}"
+        );
+        assert!(
+            !input.contains(THINK_1) && !input.contains(THINK_2),
+            "{input}"
         );
     }
 }

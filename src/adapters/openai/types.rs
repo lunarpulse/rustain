@@ -191,6 +191,11 @@ impl OpenAiRequest {
             });
         }
 
+        // Story 22.0b: plain thinking is echoed only where the Chat dialect
+        // requires it (DeepSeek-family thinking mode with tools: every prior
+        // assistant turn). Everywhere else it never reaches the request.
+        let echo_reasoning = compat.echo_reasoning_content
+            && (!options.tools.is_empty() || messages.iter().any(|m| !m.tool_uses.is_empty()));
         for msg in messages {
             let role = match msg.role {
                 MessageRole::User => "user",
@@ -257,7 +262,7 @@ impl OpenAiRequest {
                         content,
                         tool_calls,
                         tool_call_id: None,
-                        reasoning_content: msg.reasoning_content.clone(),
+                        reasoning_content: msg.reasoning_content.clone().filter(|_| echo_reasoning),
                     });
                 }
             } else {
@@ -287,7 +292,7 @@ impl OpenAiRequest {
                     content,
                     tool_calls,
                     tool_call_id: None,
-                    reasoning_content: msg.reasoning_content.clone(),
+                    reasoning_content: msg.reasoning_content.clone().filter(|_| echo_reasoning),
                 });
             }
         }
@@ -595,6 +600,7 @@ mod tests {
                 max_completion_tokens: None,
                 images: ChatImages::Legacy,
                 anthropic_cache_control: false,
+                echo_reasoning_content: false,
             }
         );
         let mut user = message(MessageRole::User, "look");
@@ -673,5 +679,120 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(json["messages"][1]["content"], "plain");
+    }
+}
+
+/// Story 22.0b AC3/AC5: the Chat body for a thinking turn, on the marked-span
+/// and fallback history paths, with and without the DeepSeek-family echo.
+#[cfg(test)]
+mod thinking_goldens {
+    use super::*;
+    use crate::domain::services::thinking_fixture::{self, ANSWER_1, ANSWER_2, THINK_1, THINK_2};
+    use serde_json::json;
+
+    fn options() -> CompletionOptions {
+        CompletionOptions {
+            session_id: None,
+            model: "deepseek-v4-pro".into(),
+            max_tokens: 1024,
+            system_prompt: "system".into(),
+            temperature: None,
+            tools: vec![],
+        }
+    }
+
+    fn body(messages: &[Message], echo: bool) -> serde_json::Value {
+        let compat = ChatCompat {
+            echo_reasoning_content: echo,
+            ..ChatCompat::default()
+        };
+        serde_json::to_value(OpenAiRequest::new(messages, &options(), &compat)).unwrap()
+    }
+
+    fn message(role: MessageRole, content: &str) -> Message {
+        Message {
+            role,
+            content: content.into(),
+            images: vec![],
+            tool_results: vec![],
+            tool_uses: vec![],
+            context_prefix: None,
+            reasoning_content: None,
+            provider_replay: vec![],
+        }
+    }
+
+    fn call() -> serde_json::Value {
+        json!([{"id":"A","type":"function","function":{"name":"read","arguments":"{\"p\":1}"}}])
+    }
+
+    #[test]
+    fn by_default_no_path_sends_plain_thinking() {
+        for messages in [thinking_fixture::marked(), thinking_fixture::fallback()] {
+            let text = body(&messages, false).to_string();
+            assert!(
+                !text.contains(THINK_1)
+                    && !text.contains(THINK_2)
+                    && !text.contains("reasoning_content"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn deepseek_family_marked_path_echoes_each_response_its_own_thinking() {
+        assert_eq!(
+            body(&thinking_fixture::marked(), true)["messages"],
+            json!([
+                {"role":"system","content":"system"},
+                {"role":"user","content":"go"},
+                {"role":"assistant","content":ANSWER_1,"tool_calls":call(),"reasoning_content":THINK_1},
+                {"role":"tool","content":"result-a","tool_call_id":"A"},
+                {"role":"assistant","content":ANSWER_2,"reasoning_content":THINK_2}
+            ])
+        );
+    }
+
+    #[test]
+    fn deepseek_family_fallback_path_echoes_the_carrier_and_keeps_content_clean() {
+        assert_eq!(
+            body(&thinking_fixture::fallback(), true)["messages"],
+            json!([
+                {"role":"system","content":"system"},
+                {"role":"user","content":"go"},
+                {"role":"assistant","content":format!("{ANSWER_1}{ANSWER_2}"),"tool_calls":call(),"reasoning_content":format!("{THINK_1}{THINK_2}")},
+                {"role":"tool","content":"result-a","tool_call_id":"A"}
+            ])
+        );
+    }
+
+    #[test]
+    fn a_foreign_or_unrecorded_producer_is_never_echoed() {
+        for model in ["claude-sonnet-4.6", "gpt-6.1-sol", ""] {
+            for messages in [
+                thinking_fixture::marked_by(model),
+                thinking_fixture::fallback_by(model),
+            ] {
+                let text = body(&messages, true).to_string();
+                assert!(
+                    !text.contains("reasoning_content")
+                        && !text.contains(THINK_1)
+                        && !text.contains(THINK_2),
+                    "{model:?}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_echo_needs_tools_in_play() {
+        // A plain exchange (no tools offered, none in history): nothing to echo.
+        let mut answer = message(MessageRole::Assistant, "hi");
+        answer.reasoning_content = Some(THINK_1.into());
+        let text = body(&[message(MessageRole::User, "q"), answer], true).to_string();
+        assert!(
+            !text.contains("reasoning_content") && !text.contains(THINK_1),
+            "{text}"
+        );
     }
 }

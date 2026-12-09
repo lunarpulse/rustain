@@ -919,6 +919,9 @@ mod tests {
     fn active_block_rebuilds_a_marked_turn_with_reasoning_per_span() {
         use crate::domain::models::turn::ResponseMark;
         let mut last = assistant_turn(60 * MIN + 1000, "", &[("Edit", "src/parser/d.rs")]);
+        // The thinking rides `reasoning_content` only from a recorded
+        // DeepSeek-family producer (Story 22.0b).
+        last.model = "deepseek-v4-pro".into();
         last.push_part(|id| TurnPart::Reasoning {
             id,
             text: "think".into(),

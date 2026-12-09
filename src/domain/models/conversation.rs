@@ -400,19 +400,29 @@ impl Conversation {
     }
 
     /// The answer text of an assistant message: its turn's `Prose` parts only,
-    /// never the model's thinking (Story 21.9: the mirror `content` reads
-    /// reasoning-then-prose). A message without a turn keeps its own content.
+    /// never the model's thinking. Since Story 22.0b this equals the rebuilt
+    /// mirror `content`; it still reads the turn so a legacy row, whose stored
+    /// `content` is the old reasoning-then-prose fold, answers correctly. A
+    /// message without a turn keeps its own content.
     pub fn answer_text(&self, message: &ChatMessage) -> String {
         match self.turns.iter().find(|turn| turn.id.0 == message.id) {
-            Some(turn) => turn
-                .parts
-                .iter()
-                .filter_map(|part| match part {
-                    TurnPart::Prose { text, .. } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect(),
+            Some(turn) => turn.prose_text(),
             None => message.content.clone(),
+        }
+    }
+
+    /// The answer-only reading of an assistant message's stored `content`
+    /// (see [`Turn::answer_of`]); other rows, and rows without a turn, read as
+    /// they are. Use it wherever stored `content` becomes prompt, summary,
+    /// export or estimate text, since a legacy file loaded before any mirror
+    /// rebuild still stores the old thinking fold.
+    pub fn answer_content<'a>(&self, message: &'a ChatMessage) -> std::borrow::Cow<'a, str> {
+        if message.role != MessageRole::Assistant {
+            return std::borrow::Cow::Borrowed(&message.content);
+        }
+        match self.turns.iter().find(|turn| turn.id.0 == message.id) {
+            Some(turn) => turn.answer_of(&message.content),
+            None => std::borrow::Cow::Borrowed(&message.content),
         }
     }
 
@@ -437,7 +447,11 @@ impl Conversation {
     /// Path B: This deliberately reproduces the legacy concat-then-tools shape
     /// (the bug we are fixing) so that chat_pane, bookmark_list, search, export,
     /// and all other `ChatMessage` consumers keep working unchanged. Removed in
-    /// S16.4 alongside the chat_pane render flip.
+    /// S16.4 alongside the chat_pane render flip. Story 22.0b: `content` is the
+    /// turn's prose only (the answer); thinking lives in the turn's `Reasoning`
+    /// parts, never in the mirror text that prompts, compaction and channel
+    /// replies read. Legacy files that stored the old reasoning-then-prose fold
+    /// load unchanged; the next rebuild replaces the derived text.
     // TODO(S16.4): delete this method and the `messages` mirror
     pub fn rebuild_messages_mirror(&mut self) {
         // Preserve content_blocks from old messages so plan cards, tool
@@ -537,9 +551,9 @@ impl Conversation {
                     TurnPart::Prose { text, .. } => {
                         content.push_str(text);
                     }
-                    TurnPart::Reasoning { text, .. } => {
-                        content.push_str(text);
-                    }
+                    // Story 22.0b: thinking is never mirrored into `content`;
+                    // the typed `Reasoning` part (and its response span) keep it.
+                    TurnPart::Reasoning { .. } => {}
                     TurnPart::ToolResult { refs, .. } => {
                         if tool_results.insert(*refs, part).is_some() {
                             tracing::warn!(
@@ -1716,9 +1730,9 @@ mod tests {
         conversation.rebuild_messages_mirror();
         conversation.rebuild_messages_mirror();
         let row = &conversation.messages[1];
-        // Story 21.9 D2: thinking now commits before the answer it precedes, so
-        // the display fold reads reasoning-then-prose; the spans below are unchanged.
-        assert_eq!(row.content, "TVdone", "the display fold follows part order");
+        // Story 22.0b: the mirror is the answer alone; the thinking stays in the
+        // turn's `Reasoning` part and the spans below.
+        assert_eq!(row.content, "Vdone", "the mirror never folds thinking in");
         assert!(row.tool_calls.iter().all(|call| call.id.starts_with("tc_")));
         let ids: Vec<_> = row
             .tool_calls
@@ -1907,15 +1921,20 @@ mod tests {
     }
 
     /// Story 21.9 (review P1): the title prompt reads the answer, never the
-    /// thinking the mirror `content` now leads with.
+    /// thinking; since Story 22.0b the mirror `content` agrees with it.
     #[test]
     fn story21_9_answer_text_is_the_prose_parts_only() {
         let conversation = reduced_turn();
         let mut conversation = conversation;
         conversation.rebuild_messages_mirror();
         let row = &conversation.messages[1];
-        assert_eq!(row.content, "TVdone", "the mirror leads with thinking");
+        assert_eq!(row.content, "Vdone", "the mirror carries no thinking");
         assert_eq!(conversation.answer_text(row), "Vdone");
+        // A legacy row stored the old reasoning-then-prose fold: it still
+        // answers with the prose alone.
+        let mut legacy = row.clone();
+        legacy.content = "TVdone".into();
+        assert_eq!(conversation.answer_text(&legacy), "Vdone");
         // A row without a turn keeps its own content.
         let orphan = ChatMessage {
             id: "no-turn".into(),
@@ -1941,5 +1960,64 @@ mod tests {
         assert!(result.ends_with('…'));
         let exact = "A".repeat(500);
         assert_eq!(conversation.excerpt(&message(&exact)), exact);
+    }
+}
+
+/// Story 22.0b AC1: a session file written before the mirror stopped folding
+/// thinking into `content` still loads, is not rewritten by loading, and
+/// reads as the answer wherever the answer is wanted.
+#[cfg(test)]
+mod legacy_fold_tests {
+    use super::*;
+    use crate::domain::services::message_builder::build_api_messages;
+    use crate::domain::services::thinking_fixture::{
+        ANSWER_1, ANSWER_2, THINK_1, THINK_2, fallback_conversation,
+    };
+
+    #[test]
+    fn a_legacy_file_loads_unchanged_and_prompts_with_the_answer_only() {
+        let legacy = fallback_conversation();
+        let fold = format!("{THINK_1}{ANSWER_1}{THINK_2}{ANSWER_2}");
+        let json = serde_json::to_string(&PersistedConversation::from_conversation(&legacy))
+            .expect("persist");
+        let loaded: PersistedConversation = serde_json::from_str(&json).expect("legacy loads");
+        let loaded = loaded.to_conversation();
+        let row = loaded
+            .messages
+            .iter()
+            .find(|m| m.role == MessageRole::Assistant)
+            .unwrap();
+        // Loading never rewrites the stored text.
+        assert_eq!(row.content, fold);
+        // The answer is read from the typed turn, and the prompt carries it.
+        assert_eq!(loaded.answer_text(row), format!("{ANSWER_1}{ANSWER_2}"));
+        let api = build_api_messages(&loaded);
+        assert!(
+            api.iter()
+                .all(|m| !m.content.contains(THINK_1) && !m.content.contains(THINK_2)),
+            "{api:?}"
+        );
+    }
+
+    #[test]
+    fn the_next_rebuild_replaces_the_derived_text_and_keeps_the_thinking_in_the_turn() {
+        let mut conversation = fallback_conversation();
+        conversation.rebuild_messages_mirror();
+        let row = conversation
+            .messages
+            .iter()
+            .find(|m| m.role == MessageRole::Assistant)
+            .unwrap();
+        assert_eq!(row.content, format!("{ANSWER_1}{ANSWER_2}"));
+        let reasoning: Vec<&str> = conversation
+            .turns
+            .iter()
+            .flat_map(|turn| turn.parts.iter())
+            .filter_map(|part| match part {
+                TurnPart::Reasoning { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning, [THINK_1, THINK_2]);
     }
 }

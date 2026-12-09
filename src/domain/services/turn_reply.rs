@@ -34,6 +34,26 @@ impl TurnReplyFold {
 mod tests {
     use super::*;
 
+    /// Story 22.0b AC1: the cron and Telegram reply, and every channel answer
+    /// built on this fold, is the response only (D10): thinking never joins it.
+    #[test]
+    fn thinking_never_joins_the_reply() {
+        let mut fold = TurnReplyFold::default();
+        for chunk in [
+            StreamChunk::Thinking {
+                content: "secret plan".into(),
+                parent_tool_use_id: None,
+            },
+            StreamChunk::Text {
+                content: "Answer".into(),
+                parent_tool_use_id: None,
+            },
+        ] {
+            fold.push(&chunk);
+        }
+        assert_eq!(fold.as_str(), "Answer");
+    }
+
     #[test]
     fn folds_only_public_text_and_tool_uses_in_order() {
         let mut fold = TurnReplyFold::default();

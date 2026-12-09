@@ -546,8 +546,7 @@ async fn k09_invalid_signature_is_dropped_and_the_unsigned_first_call_gets_the_s
 }
 
 /// An edited assistant row fails the consistency guard: the unsigned
-/// reconstruction is sent, with demoted thinking only when the row carries
-/// reasoning content.
+/// reconstruction is sent, never with the row's thinking (Story 22.0b).
 #[tokio::test]
 #[serial]
 async fn k09_edited_turn_falls_back_to_the_unsigned_reconstruction() {
@@ -601,7 +600,7 @@ async fn k09_edited_turn_falls_back_to_the_unsigned_reconstruction() {
     assert_eq!(posts.len(), 3);
     assert_eq!(
         contents(&posts[2])[1],
-        json!({"role": "model", "parts": [{"text": "```thinking\nT\n```"}, {"text": "V edited"}]}),
+        json!({"role": "model", "parts": [{"text": "V edited"}]}),
         "{}",
         posts[2]
     );
@@ -609,13 +608,13 @@ async fn k09_edited_turn_falls_back_to_the_unsigned_reconstruction() {
 }
 
 /// Another Gemini model gets the payload's text unsigned and its thinking
-/// demoted; another provider's builder never sees the item. (Codex scoping
+/// dropped (Story 22.0b); another provider's builder never sees the item. (Codex scoping
 /// of its own items is 20-1d1b's
 /// `replay::k01_ask_tool_round_replays_before_function_call_and_after_session_resume`:
 /// the Responses builder sends only items of its `replay_provider()`.)
 #[tokio::test]
 #[serial]
-async fn k09_other_model_gets_unsigned_text_and_demoted_thinking_and_other_providers_get_nothing() {
+async fn k09_other_model_gets_unsigned_text_and_no_thinking_and_other_providers_get_nothing() {
     let world = World::start().await;
     world.script(vec![text_turn(), done("other model")]).await;
     let ws = world.workspace();
@@ -630,7 +629,7 @@ async fn k09_other_model_gets_unsigned_text_and_demoted_thinking_and_other_provi
     assert_eq!(body(&posts[1])["model"], OTHER_MODEL);
     assert_eq!(
         contents(&posts[1])[1],
-        json!({"role": "model", "parts": [{"text": "```thinking\nT\n```"}, {"text": "V"}]}),
+        json!({"role": "model", "parts": [{"text": "V"}]}),
         "{}",
         posts[1]
     );

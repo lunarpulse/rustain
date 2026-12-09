@@ -29,6 +29,8 @@ pub mod message_builder;
 pub mod meta_search;
 pub mod normalize;
 pub mod pricing_resolver;
+#[cfg(test)]
+pub(crate) mod thinking_fixture;
 pub use meta_search::compute_terse;
 pub mod delegation_decider;
 pub mod model_router;

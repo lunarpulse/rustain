@@ -4465,7 +4465,7 @@ pub async fn run(
                         }
                         if conversation_id == conversation.id {
                             if completed_model.is_some() {
-                                state.pending_resolved_model = completed_model;
+                                state.pending_resolved_model = completed_model.clone();
                             }
                             // Active tab — apply chunk via reduce() + mirror sync
                             let clock = tab_manager.active_tab().clock.clone();
@@ -4478,7 +4478,12 @@ pub async fn run(
                             );
 
                             // Drain committed turn into the conversation clone (syncs to tab_manager via save_active_tab)
-                            if let Some(committed) = committed {
+                            if let Some(mut committed) = committed {
+                                // The producing model travels with the turn (Story 22.0b):
+                                // the Chat thinking echo is gated on it.
+                                if let Some(model) = completed_model {
+                                    committed.model = model;
+                                }
                                 #[cfg(feature = "session-visit")]
                                 let committed = {
                                     let mut committed = committed;
@@ -5623,9 +5628,7 @@ pub async fn run(
                                     // Heuristic estimate of new token count (only kept messages)
                                     let summary_tokens = crate::adapters::tui::widgets::input_box::estimate_tokens(&summary) as u32;
                                     let boundary = conv.messages.iter().position(|m| m.id == first_kept_message_id.as_deref().unwrap_or_default()).unwrap_or(0);
-                                    let kept_tokens: u32 = conv.messages[boundary..].iter().map(|m| {
-                                        crate::adapters::tui::widgets::input_box::estimate_tokens(&m.content) as u32
-                                    }).sum();
+                                    let kept_tokens = kept_tokens_estimate(conv, boundary);
                                     conv.usage = Some(UsageInfo {
                                         input_tokens: summary_tokens + kept_tokens,
                                         output_tokens: 0,
@@ -7499,6 +7502,20 @@ fn title_messages(conversation: &Conversation) -> Option<(String, String)> {
     Some((user.content.clone(), conversation.excerpt(assistant)))
 }
 
+/// Heuristic token count of the messages kept after a compaction: their
+/// `content`, which is the answer alone since Story 22.0b (thinking is not
+/// prompt text, so it is not counted here either).
+fn kept_tokens_estimate(conversation: &Conversation, boundary: usize) -> u32 {
+    conversation.messages[boundary..]
+        .iter()
+        .map(|m| {
+            crate::adapters::tui::widgets::input_box::estimate_tokens(
+                &conversation.answer_content(m),
+            ) as u32
+        })
+        .sum()
+}
+
 /// Generate a concise title for a conversation using the LLM provider.
 async fn generate_title(
     provider: &dyn StreamingProvider,
@@ -7858,6 +7875,24 @@ pub fn complete_bulk_delete(state: &mut TuiState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Story 22.0b AC1: the post-compaction usage heuristic and the title
+    /// prompt read the answer, never the thinking of a rebuilt turn.
+    #[test]
+    fn story22_0b_heuristic_and_title_read_the_answer_not_the_thinking() {
+        use crate::domain::services::thinking_fixture::{
+            ANSWER_1, ANSWER_2, THINK_1, THINK_2, marked_conversation,
+        };
+        let conversation = marked_conversation();
+        let answer = format!("{ANSWER_1}{ANSWER_2}");
+        let expected = crate::adapters::tui::widgets::input_box::estimate_tokens("go") as u32
+            + crate::adapters::tui::widgets::input_box::estimate_tokens(&answer) as u32;
+        assert_eq!(kept_tokens_estimate(&conversation, 0), expected);
+        let (user, assistant) = title_messages(&conversation).unwrap();
+        assert_eq!(user, "go");
+        assert_eq!(assistant, answer);
+        assert!(!assistant.contains(THINK_1) && !assistant.contains(THINK_2));
+    }
 
     #[test]
     fn story21_4_profile_completion_preserves_base_and_higher_quit_at_both_depths() {

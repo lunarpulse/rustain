@@ -952,7 +952,8 @@ fn parse_replay(payload: &Value) -> Option<Vec<ReplayPart<'_>>> {
 
 /// The consistency guard: the item's calls and text are exactly this message's.
 /// An unedited message carries one of two forms of the text: the visible text
-/// alone (turn loop, `ask`, daemon), or the TUI history mirror's fold, where
+/// alone (turn loop, `ask`, daemon, and the TUI mirror since Story 22.0b), or
+/// the pre-22.0b TUI history mirror's fold (legacy session files), where
 /// each call-free run of parts contributes its visible text and then its
 /// thinking (`reduce` flushes prose before reasoning, and
 /// `Conversation::rebuild_messages_mirror` joins the parts). Any other text is
@@ -1001,7 +1002,7 @@ fn fold_thinking(run: &[ReplayPart<'_>], folded: &mut String) {
 enum Replay<'a> {
     /// Same provider, model and account: native parts with valid signatures.
     Same(Vec<ReplayPart<'a>>),
-    /// Another Gemini model of the same account: unsigned, thinking demoted.
+    /// Another Gemini model of the same account: unsigned, thinking dropped.
     OtherModel(Vec<ReplayPart<'a>>),
 }
 
@@ -1028,11 +1029,6 @@ fn select_replay<'a>(message: &'a Message, model: &str, scope: &str) -> Option<R
         }
     }
     other
-}
-
-/// omp `renderDemotedThinking` for a Gemini target (`gemini.ts:533-536`).
-fn demoted_thinking(text: &str) -> Cow<'static, str> {
-    Cow::Owned(format!("```thinking\n{text}\n```"))
 }
 
 /// Assistant parts in block order (G:261-329).
@@ -1085,11 +1081,10 @@ fn model_parts<'a>(
         order,
     };
     let Some(replay) = select_replay(message, &options.model, scope) else {
-        if let Some(reasoning) = message.reasoning_content.as_deref()
-            && !reasoning.trim().is_empty()
-        {
-            turn.text(demoted_thinking(reasoning), None);
-        }
+        // Story 22.0b: with no replay item of this model and account, plain
+        // thinking (`reasoning_content`) has no provenance and is dropped, never
+        // sent as text. Native replay of matching provenance is the only way
+        // thinking reaches Gemini.
         turn.text(Cow::Borrowed(message.content.as_str()), None);
         for call in calls {
             let args = &message.tool_uses[call.slot].input;
@@ -1108,10 +1103,8 @@ fn model_parts<'a>(
     for part in parts {
         match part {
             ReplayPart::Thinking { text, signature } => {
+                // Another model's thinking is dropped, not demoted to text.
                 if !same {
-                    if !text.trim().is_empty() {
-                        turn.text(demoted_thinking(text), None);
-                    }
                     continue;
                 }
                 let signature = signed(signature);
@@ -1685,7 +1678,7 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_content_is_demoted_to_a_thinking_fence() {
+    fn reasoning_content_without_replay_is_dropped_not_sent_as_text() {
         let mut turn = assistant("ok", &[]);
         turn.reasoning_content = Some("plan".into());
         let mut blank = assistant("done", &[]);
@@ -1693,9 +1686,33 @@ mod tests {
         assert_eq!(
             wire(&[turn, blank], PRO31),
             concat!(
-                r#"[{"role":"model","parts":[{"text":"```thinking\nplan\n```"},{"text":"ok"}]},"#,
+                r#"[{"role":"model","parts":[{"text":"ok"}]},"#,
                 r#"{"role":"model","parts":[{"text":"done"}]}]"#
             )
+        );
+    }
+
+    /// Story 22.0b AC4/AC5 (reversed by the security pass): with no signed
+    /// replay for this model and account, foreign or unscoped thinking is
+    /// dropped on the marked-span and fallback paths alike, never sent as text.
+    #[test]
+    fn story22_0b_foreign_thinking_is_dropped_on_both_history_paths() {
+        use crate::domain::services::thinking_fixture::{
+            self, ANSWER_1, ANSWER_2, THINK_1, THINK_2,
+        };
+        let marked = wire(&thinking_fixture::marked(), PRO31);
+        let fallback = wire(&thinking_fixture::fallback(), PRO31);
+        for body in [&marked, &fallback] {
+            assert!(!body.contains(THINK_1) && !body.contains(THINK_2), "{body}");
+            assert!(!body.contains("thinking"), "{body}");
+        }
+        assert!(
+            marked.contains(ANSWER_1) && marked.contains(ANSWER_2),
+            "{marked}"
+        );
+        assert!(
+            fallback.contains(&format!("{ANSWER_1}{ANSWER_2}")),
+            "{fallback}"
         );
     }
 
@@ -1734,9 +1751,7 @@ mod tests {
         assert!(wire(&unreasoned_turn(PRO31, Some(SCOPE)), PRO31).contains("U0lH"));
         assert_eq!(
             wire(&unreasoned_turn(OTHER, Some(SCOPE)), PRO31),
-            format!(
-                r#"[{{"role":"model","parts":[{{"text":"```thinking\nT\n```"}},{{"text":"V"}},{UNSIGNED}{RESULTS}"#
-            )
+            format!(r#"[{{"role":"model","parts":[{{"text":"V"}},{UNSIGNED}{RESULTS}"#)
         );
         for scope in [Some("fedcba9876543210"), None] {
             assert_eq!(
@@ -1819,9 +1834,7 @@ mod tests {
         let body = wire(&messages, PRO31);
         assert_eq!(
             body,
-            format!(
-                r#"[{{"role":"model","parts":[{{"text":"```thinking\nT\n```"}},{{"text":"V edited"}},{UNSIGNED}{RESULTS}"#
-            )
+            format!(r#"[{{"role":"model","parts":[{{"text":"V edited"}},{UNSIGNED}{RESULTS}"#)
         );
         assert!(!body.contains("U0lH"));
 
@@ -1894,7 +1907,7 @@ mod tests {
     }
 
     #[test]
-    fn other_model_item_is_rebuilt_unsigned_with_demoted_thinking() {
+    fn other_model_item_is_rebuilt_unsigned_without_thinking() {
         let messages = replayed_turn(
             replay_item(
                 super::super::PROVIDER_KIND,
@@ -1906,9 +1919,7 @@ mod tests {
         let body = wire(&messages, PRO31);
         assert_eq!(
             body,
-            format!(
-                r#"[{{"role":"model","parts":[{{"text":"```thinking\nT\n```"}},{{"text":"V"}},{UNSIGNED}{RESULTS}"#
-            )
+            format!(r#"[{{"role":"model","parts":[{{"text":"V"}},{UNSIGNED}{RESULTS}"#)
         );
         assert!(!body.contains("U0lH"));
     }
@@ -1919,9 +1930,7 @@ mod tests {
         let body = wire(&messages, PRO31);
         assert_eq!(
             body,
-            format!(
-                r#"[{{"role":"model","parts":[{{"text":"```thinking\nT\n```"}},{{"text":"V"}},{UNSIGNED}{RESULTS}"#
-            )
+            format!(r#"[{{"role":"model","parts":[{{"text":"V"}},{UNSIGNED}{RESULTS}"#)
         );
         assert!(!body.contains("U0lH") && !body.contains("gemini_parts"));
     }
