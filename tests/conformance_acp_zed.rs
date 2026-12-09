@@ -3033,3 +3033,189 @@ async fn acp_prompt_edit_with_non_unique_old_string_surfaces_failed_status_witho
         "a rejected (non-unique) edit must leave the file byte-identical; got:\n{after}"
     );
 }
+
+// ─────────────────────────────────────────────────────────────────────
+// Story 22.1a AC9 — the ACP agent arm that discloses an adjusted effort
+// ─────────────────────────────────────────────────────────────────────
+
+/// A provider that knows its model does not reason and records the effort each
+/// request carries.
+struct EffortProbeProvider {
+    model: String,
+    seen: Arc<std::sync::Mutex<Vec<rustain::domain::models::Reasoning>>>,
+}
+
+#[async_trait::async_trait]
+impl rustain::domain::ports::StreamingProvider for EffortProbeProvider {
+    async fn stream_completion(
+        &self,
+        _messages: Vec<rustain::domain::models::Message>,
+        options: rustain::domain::models::CompletionOptions,
+    ) -> Result<
+        futures::stream::BoxStream<'static, rustain::domain::models::StreamChunk>,
+        rustain::domain::errors::ProviderError,
+    > {
+        use futures::StreamExt;
+        use rustain::domain::models::{StopReason, StreamChunk};
+        self.seen.lock().unwrap().push(options.reasoning);
+        Ok(futures::stream::iter(vec![
+            StreamChunk::Text {
+                content: "ok".to_string(),
+                parent_tool_use_id: None,
+            },
+            StreamChunk::TurnComplete {
+                stop_reason: StopReason::EndTurn,
+            },
+        ])
+        .boxed())
+    }
+    async fn abort(&self) -> Result<(), rustain::domain::errors::ProviderError> {
+        Ok(())
+    }
+    fn provider_id(&self) -> String {
+        "effort-probe".to_string()
+    }
+    fn list_models(&self) -> Vec<rustain::domain::models::provider::ModelDescriptor> {
+        use rustain::domain::models::reasoning::{
+            CapabilitySource, ReasoningCapability, ReasoningFact,
+        };
+        let mut row = model(&self.model, "probe");
+        row.reasoning = Some(ReasoningFact::new(
+            ReasoningCapability::NonReasoning,
+            CapabilitySource::Discovered,
+        ));
+        vec![row]
+    }
+    async fn health_check(&self) -> Result<(), rustain::domain::errors::ProviderError> {
+        Ok(())
+    }
+    async fn connectivity_probe(
+        &self,
+    ) -> Result<rustain::domain::ports::ProbeOutcome, rustain::domain::errors::ProviderError> {
+        Ok(rustain::domain::ports::ProbeOutcome {
+            latency: std::time::Duration::ZERO,
+        })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn story22_1a_an_acp_prompt_with_an_adjusted_effort_sends_the_notice_to_the_client() {
+    use rustain::domain::models::{Effort, Reasoning};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+
+    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let config = rustain::domain::models::AppConfig {
+        effort: Reasoning::Effort(Effort::High),
+        ..Default::default()
+    };
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let factory = {
+        let (ws, seen, model_id) = (
+            workspace.path().to_path_buf(),
+            seen.clone(),
+            config.model.clone(),
+        );
+        probe_factory(ws, seen, model_id)
+    };
+    let (server_incoming, mut client_write) = tokio::io::duplex(8 * 1024);
+    let (mut client_read, server_outgoing) = tokio::io::duplex(8 * 1024);
+    let server = serve_acp_with_acp_core_factory_and_node_tree(
+        server_outgoing.compat_write(),
+        server_incoming.compat(),
+        config,
+        None,
+        factory,
+        NodeTree::with_now_fn(Arc::new(|| 1_700_000_000_000)),
+        workspace.path().to_path_buf(),
+        rustain::adapters::acp::run::deterministic_acp_id_source(),
+    );
+    let drive = async {
+        for request in [
+            ACP_INITIALIZE_REQ.to_string(),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"session/new",
+                "params":{"cwd": workspace.path(), "mcpServers": []}})
+            .to_string(),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"session/prompt",
+                "params":{"sessionId":"acp-1","prompt":[{"type":"text","text":"hi"}]}})
+            .to_string(),
+        ] {
+            client_write
+                .write_all(line(request).as_bytes())
+                .await
+                .expect("write request");
+        }
+        client_write.flush().await.expect("flush");
+        let mut lines = tokio::io::BufReader::new(&mut client_read).lines();
+        let mut frames = Vec::new();
+        while let Ok(Ok(Some(raw))) =
+            tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await
+        {
+            let done = serde_json::from_str::<serde_json::Value>(&raw)
+                .is_ok_and(|v| v["id"] == serde_json::json!(3));
+            frames.push(raw);
+            if done {
+                break;
+            }
+        }
+        frames
+    };
+    let frames = tokio::select! {
+        frames = drive => frames,
+        res = server => panic!("ACP server exited early: {res:?}"),
+    };
+    let transcript = frames.join("\n");
+    assert!(
+        transcript
+            .contains("Notice: Effort high requested, default used: the model does not reason."),
+        "the client must be told the effort was not used: {transcript}"
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [Reasoning::ModelDefault],
+        "the provider is sent the resolved value, not the request"
+    );
+}
+
+fn probe_factory(
+    ws: PathBuf,
+    seen: Arc<std::sync::Mutex<Vec<rustain::domain::models::Reasoning>>>,
+    model_id: String,
+) -> AcpCoreFactory {
+    use rustain::adapters::filesystem::FileSystemStorage;
+    use rustain::adapters::noop::{
+        NoOpApprovalPersistence, NoOpSecurity, NoOpToolSet, NoOpUsageLedger,
+    };
+    use rustain::domain::services::approval_runtime::ApprovalRuntime;
+    use rustain::domain::services::tool_scheduler::ToolScheduler;
+    Rc::new(move |_cwd, _mcp_servers| {
+        let provider: Arc<dyn rustain::domain::ports::StreamingProvider> =
+            Arc::new(EffortProbeProvider {
+                model: model_id.clone(),
+                seen: seen.clone(),
+            });
+        let security: Arc<dyn SecurityPort> = Arc::new(NoOpSecurity);
+        let tools: Arc<dyn ToolSetPort> = Arc::new(NoOpToolSet);
+        let approval = ApprovalRuntime::new(64, Arc::new(NoOpApprovalPersistence));
+        let tool_scheduler =
+            ToolScheduler::new(security.clone(), tools.clone(), approval.clone(), 64);
+        let storage: Arc<dyn StoragePort> = Arc::new(FileSystemStorage::with_workspace_root(
+            ws.join(".rustain").join("sessions"),
+            ws.clone(),
+        ));
+        let (event_tx, event_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let ledger: Arc<dyn UsageLedgerPort> = Arc::new(NoOpUsageLedger);
+        Ok(AcpCore::from(CliCore {
+            provider,
+            security,
+            tools,
+            tool_scheduler,
+            approval,
+            storage,
+            event_tx,
+            event_rx,
+            ledger,
+            persona: Arc::new(rustain::adapters::noop::NoOpPersona),
+        }))
+    })
+}
