@@ -273,6 +273,14 @@ pub struct ChannelApprovalBroker {
     runtime: Arc<ApprovalRuntime>,
     policy: ChannelApprovalPolicy,
     state: Mutex<State>,
+    /// Stops the retirement worker when the broker goes away.
+    stop: tokio_util::sync::CancellationToken,
+}
+
+impl Drop for ChannelApprovalBroker {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
 }
 
 impl ChannelApprovalBroker {
@@ -281,6 +289,7 @@ impl ChannelApprovalBroker {
             runtime,
             policy,
             state: Mutex::new(State::default()),
+            stop: tokio_util::sync::CancellationToken::new(),
         }
     }
 
@@ -314,15 +323,23 @@ impl ChannelApprovalBroker {
     }
 
     /// Retire challenges as the runtime resolves or cancels their requests.
-    /// Run it for the broker's lifetime; it ends when the runtime is dropped.
-    /// A lagged receiver falls back to a full [`Self::sweep`].
+    /// The task holds the broker only weakly and ends when the broker is
+    /// dropped, the runtime is dropped, or the returned handle is aborted; it
+    /// never keeps either alive. A lagged receiver falls back to a full
+    /// [`Self::sweep`].
     pub fn spawn_retirement(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
-        let broker = Arc::clone(self);
-        let mut events = broker.runtime.subscribe();
+        let weak = Arc::downgrade(self);
+        let stop = self.stop.clone();
+        let mut events = self.runtime.subscribe();
         tokio::spawn(async move {
             use tokio::sync::broadcast::error::RecvError;
             loop {
-                match events.recv().await {
+                let event = tokio::select! {
+                    () = stop.cancelled() => break,
+                    event = events.recv() => event,
+                };
+                let Some(broker) = weak.upgrade() else { break };
+                match event {
                     Ok(
                         ApprovalRuntimeEvent::Resolved { id, .. }
                         | ApprovalRuntimeEvent::Cancelled { id, .. },
@@ -365,17 +382,21 @@ impl ChannelApprovalBroker {
         let summary = bounded_summary(&review.tool, &review.input).ok_or(OfferError::NoSummary)?;
         self.sweep(now).await;
         let mut state = self.state();
-        state.retire_request(id);
-        let per_recipient = state
+        // Project the counts as if this request's old challenge (if any) were
+        // already replaced, and refuse before touching it: a refused offer
+        // leaves the old recipient's challenge alive.
+        let replaced = state.by_request.get(id).copied();
+        let others = state
             .challenges
-            .values()
-            .filter(|c| c.recipient == *recipient)
-            .count();
-        if state.challenges.len() >= self.policy.max_outstanding
-            || per_recipient >= self.policy.max_per_recipient
-        {
+            .iter()
+            .filter(|(handle, _)| Some(**handle) != replaced);
+        let (total, per_recipient) = others.fold((0usize, 0usize), |(total, mine), (_, c)| {
+            (total + 1, mine + usize::from(c.recipient == *recipient))
+        });
+        if total >= self.policy.max_outstanding || per_recipient >= self.policy.max_per_recipient {
             return Err(OfferError::TooManyOutstanding);
         }
+        state.retire_request(id);
         let code = loop {
             let candidate = mint_code();
             // A live code is never reissued, to anyone.
@@ -1078,6 +1099,50 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(broker.outstanding(), 0);
+    }
+
+    #[tokio::test]
+    async fn retirement_workers_end_with_their_broker_and_never_pin_it() {
+        let rt = ApprovalRuntime::new(64, Arc::new(NoPersist));
+        let mut tasks = Vec::new();
+        let mut weaks = Vec::new();
+        for _ in 0..20 {
+            let broker = Arc::new(ChannelApprovalBroker::new(rt.clone(), two_allowed()));
+            weaks.push(Arc::downgrade(&broker));
+            tasks.push(broker.spawn_retirement());
+        }
+        // Every broker is gone; the shared runtime lives on and emits nothing.
+        assert!(weaks.iter().all(|w| w.upgrade().is_none()));
+        for task in tasks {
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("worker ended without a runtime event")
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_offer_keeps_the_old_recipients_challenge() {
+        let (rt, broker) = mk(two_allowed().with_caps(8, 1));
+        let (a, _ra) = pend(&rt, "Write", ToolRisk::Standard).await;
+        let (b, _rb) = pend(&rt, "Edit", ToolRisk::Standard).await;
+        let held = broker.offer(&a, &alice(), now()).await.unwrap();
+        broker.offer(&b, &bob(), now()).await.unwrap();
+        // Moving `a` to Bob would exceed Bob's cap: refused, Alice keeps hers.
+        assert_eq!(
+            broker.offer(&a, &bob(), now()).await.unwrap_err(),
+            OfferError::TooManyOutstanding
+        );
+        assert!(matches!(
+            broker
+                .handle_reply(
+                    &alice(),
+                    &format!("approve {}", code_in(&held.prompt)),
+                    now()
+                )
+                .await,
+            ReplyOutcome::Decided(_)
+        ));
     }
 
     #[tokio::test]
