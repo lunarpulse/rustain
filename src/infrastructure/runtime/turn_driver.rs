@@ -999,7 +999,12 @@ impl LocalTurnDriver {
         state.pending_resolved_model = Some(resolved.model.clone());
         // Story 22.1a I3: the effort is resolved once here, for the turn's effective
         // model, and every request of the turn's tool loop carries this value.
-        let effort = crate::domain::services::turn_reasoning::resolve_turn_reasoning(
+        // Story 22.2: the conversation's own choice wins over the configured default;
+        // the chip's `>` compares this turn's request with the next one's.
+        let requested = conversation.effort.unwrap_or(config.effort);
+        state.turn_effort.insert(conversation.id.clone(), requested);
+        let effort = crate::domain::services::turn_reasoning::resolve_requested(
+            requested,
             config,
             provider.as_ref(),
             &resolved.model,

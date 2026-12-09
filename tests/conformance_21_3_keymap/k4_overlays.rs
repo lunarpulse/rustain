@@ -617,6 +617,59 @@ fn usage_panel_rows_by_value_and_every_other_key_is_inert() {
 }
 
 #[rustfmt::skip]
+const EFFORT: &[W] = &[
+    w(&[Key::Esc], "Consumed | sel=0 active=false focus=Chat"),
+    w(&[Key::Ctrl('c')], "Consumed | sel=0 active=false focus=Chat"),
+    w(&[Key::Up], "Consumed | sel=0 active=true focus=Chat"),
+    w(&[Key::Down], "Consumed | sel=2 active=true focus=Chat"),
+    w(&[Key::Enter], "SetEffort(Effort(Low)) | sel=1 active=true focus=Chat"),
+    w(&[Key::Ctrl('q')], "Quit | sel=1 active=true focus=Chat"),
+    w(&[Key::Ctrl('x')], "Consumed | sel=1 active=true focus=Chat"),
+    w(&[Key::Ctrl('p')], "Consumed | sel=1 active=true focus=Chat"),
+];
+
+/// Catches an Enter that applies the wrong level, an Up that does not wrap, or a close that loses the focus.
+#[test]
+fn effort_panel_rows_by_value_and_every_other_key_is_inert() {
+    use rustain::adapters::tui::effort::EffortPanelState;
+    use rustain::domain::models::reasoning::{Effort, Reasoning};
+    use rustain::domain::services::turn_reasoning::EffortOptions;
+    let setup = || {
+        let mut s = fresh();
+        s.focus = FocusState::Chat;
+        presentation::reducer::open(&mut s, Surface::EffortPanel);
+        s.effort_panel = EffortPanelState {
+            options: Some(EffortOptions {
+                levels: vec![
+                    Reasoning::ModelDefault,
+                    Reasoning::Effort(Effort::Low),
+                    Reasoning::Effort(Effort::High),
+                ],
+                known: true,
+                limit: None,
+            }),
+            requested: Reasoning::Effort(Effort::Low),
+            effective: Reasoning::Effort(Effort::Low),
+            selected: 1,
+            ..EffortPanelState::default()
+        };
+        s
+    };
+    let salient = |s: &TuiState| {
+        format!(
+            "sel={} active={} focus={:?}",
+            s.effort_panel.selected,
+            is_open(s, Surface::EffortPanel),
+            s.focus
+        )
+    };
+    run(&Case {
+        door: ba_door,
+        ..local(Context::EffortPanel, setup, salient, EFFORT)
+    });
+}
+
+#[rustfmt::skip]
 const CROSS: &[W] = &[
     w(&[Key::Esc], "CloseCrossSearch | q=ab sel=1 focus=Input"),
     w(&[Key::Ctrl('c')], "CloseCrossSearch | q=ab sel=1 focus=Input"),

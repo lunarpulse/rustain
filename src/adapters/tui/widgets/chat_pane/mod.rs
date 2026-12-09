@@ -3668,6 +3668,7 @@ mod parts_aware_tests {
                 compaction: None,
                 peer_row_controls: Default::default(),
                 peer_row_revision: 0,
+                effort: None,
                 persist: Default::default(),
             };
             let mut tab = TabRenderState::default();
@@ -4719,6 +4720,7 @@ mod parts_aware_tests {
             compaction: None,
             peer_row_controls: Default::default(),
             peer_row_revision: 0,
+            effort: None,
             persist: Default::default(),
         };
         let theme = Theme::dark();
@@ -4902,6 +4904,7 @@ mod parts_aware_tests {
             compaction: None,
             peer_row_controls: Default::default(),
             peer_row_revision: 0,
+            effort: None,
             persist: Default::default(),
         };
         let view_state = ViewState::default();
@@ -4951,6 +4954,7 @@ mod parts_aware_tests {
             compaction: None,
             peer_row_controls: Default::default(),
             peer_row_revision: 0,
+            effort: None,
             persist: Default::default(),
         };
         let view_state = ViewState::default();
@@ -5009,6 +5013,7 @@ mod parts_aware_tests {
             compaction: None,
             peer_row_controls: Default::default(),
             peer_row_revision: 0,
+            effort: None,
             persist: Default::default(),
         };
         let mut view_state = ViewState::default();
@@ -5294,6 +5299,7 @@ mod parts_aware_tests {
             compaction: None,
             peer_row_controls: Default::default(),
             peer_row_revision: 0,
+            effort: None,
             persist: Default::default(),
         }
     }

@@ -40,6 +40,7 @@ pub(crate) mod thread_inspector;
 pub mod wave_overlay;
 pub mod wave_strip;
 
+pub mod effort_panel;
 pub mod exceptional_spawn_gate;
 pub mod feedback_block;
 pub mod help_overlay;

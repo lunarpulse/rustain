@@ -322,6 +322,7 @@ impl Fixture {
             compaction: None,
             peer_row_controls: Default::default(),
             peer_row_revision: 0,
+            effort: None,
             persist: Default::default(),
         };
         let mut streaming = StreamingState::default();

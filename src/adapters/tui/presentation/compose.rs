@@ -11,9 +11,9 @@ use crate::adapters::tui::{
     quit_confirm,
     state::TuiState,
     widgets::{
-        autocomplete_popup, bookmark_list, command_palette, help_overlay, login_dialog,
-        mission_strip, model_selector, profile_switcher, reverse_search, toast_layer, tour_coach,
-        usage_panel, wave_overlay, which_key_bar,
+        autocomplete_popup, bookmark_list, command_palette, effort_panel, help_overlay,
+        login_dialog, mission_strip, model_selector, profile_switcher, reverse_search, toast_layer,
+        tour_coach, usage_panel, wave_overlay, which_key_bar,
     },
 };
 
@@ -276,6 +276,7 @@ pub fn compose(
             Surface::ProfileSwitcher => {
                 profile_switcher::render(frame, rect, &state.profile_switcher, theme)
             }
+            Surface::EffortPanel => effort_panel::render(frame, rect, &state.effort_panel, theme),
             Surface::UsagePanel => usage_panel::render(frame, rect, &state.usage_panel, theme),
             Surface::Login => {
                 login_dialog::render(frame, rect, &state.login, theme, shell.supports_osc8)
@@ -325,6 +326,7 @@ pub fn compose(
                 | Surface::DecisionQueue
                 | Surface::ModelSelector
                 | Surface::ProfileSwitcher
+                | Surface::EffortPanel
                 | Surface::UsagePanel
                 | Surface::Login
                 | Surface::ToolInspector(_)

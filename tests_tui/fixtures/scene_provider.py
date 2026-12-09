@@ -105,7 +105,8 @@ the product and fed back to the stub.
 
 An OpenAI-wire row carries ``"path":"/v1/chat/completions"``, ``"auth":"bearer"``
 and ``"wire":"openai"`` alongside the same ``stream``/``model``/``turn``/
-``last_user``/``tools``/``tool_results``/``desync`` fields. It carries no
+``last_user``/``tools``/``tool_results``/``desync`` fields plus ``effort`` (the reasoning
+effort string the request carried, or null). It carries no
 ``skills`` or ``tool_names`` field: that arm serves text turns and composes no
 skill blocks.
 
@@ -531,6 +532,31 @@ def _openai_turn_sse(scene: Scene, persona: str, number: int, turn: dict, model:
     )
     out += b"data: [DONE]\n\n"
     return bytes(out)
+
+
+def _is_title_call_openai(body: dict) -> bool:
+    """True for the product's title request on the OpenAI wire: no tools and the title system prompt
+    (a ``system``-role message here; the adapter sends no token cap for it)."""
+    messages = body.get("messages") or []
+    system = next(
+        (m.get("content") for m in messages if isinstance(m, dict) and m.get("role") == "system"),
+        "",
+    )
+    return (
+        not body.get("tools")
+        and isinstance(system, str)
+        and system.startswith(TITLE_SYSTEM_PREFIX)
+    )
+
+
+def _openai_effort(body: dict) -> str | None:
+    """The reasoning effort the request carried (Story 22.2): the Chat enum
+    (``reasoning_effort``) or OpenRouter's ``reasoning.effort`` object; ``None``
+    when the request carries neither. Only a short string is ever logged."""
+    value = body.get("reasoning_effort")
+    if value is None and isinstance(body.get("reasoning"), dict):
+        value = body["reasoning"].get("effort")
+    return value[:16] if isinstance(value, str) else None
 
 
 def _last_user_openai(body: dict) -> str:
@@ -1054,6 +1080,37 @@ class SceneHandler(BaseHTTPRequestHandler):
             self._respond(404, "application/json", b'{"error":"unknown request"}')
             return
 
+        if _is_title_call_openai(body):
+            # The product's one-shot title call on the OpenAI wire (Story 22.2): a utility
+            # request that must not consume a scene turn, as on the Anthropic arm.
+            self.log.write(
+                {
+                    "method": "POST",
+                    "path": self.path,
+                    "kind": "title",
+                    "persona": self.scene.resolve_persona(presented),
+                    "auth": scheme,
+                    "wire": WIRE_OPENAI,
+                    "model": str(body.get("model", "")),
+                    "effort": _openai_effort(body),
+                }
+            )
+            self._respond(
+                200,
+                "text/event-stream",
+                _openai_turn_sse(
+                    self.scene,
+                    UNKNOWN_PERSONA,
+                    0,
+                    {
+                        "content": [{"type": "text", "text": TITLE_TEXT}],
+                        "usage": {"input_tokens": 1, "output_tokens": 1},
+                    },
+                    str(body.get("model", "")),
+                ),
+            )
+            return
+
         persona = self.scene.resolve_persona(presented)
         if persona != UNKNOWN_PERSONA and self.scene.wires[persona] != WIRE_OPENAI:
             self._mismatched_wire(persona, scheme, body, WIRE_OPENAI)
@@ -1082,6 +1139,7 @@ class SceneHandler(BaseHTTPRequestHandler):
             "tools": len(body.get("tools") or []),
             "tool_results": 0,
             "desync": turn is None,
+            "effort": _openai_effort(body),
         }
         observation = _request_observation(body, haystack, self.scene.request_observations)
         if observation is not None:

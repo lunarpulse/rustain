@@ -688,6 +688,7 @@ fn fresh_frame(
             surface,
             Surface::ModelSelector
                 | Surface::ProfileSwitcher
+                | Surface::EffortPanel
                 | Surface::UsagePanel
                 | Surface::Login
                 | Surface::Search
@@ -737,6 +738,7 @@ fn prepare_payload(state: &mut TuiState, surface: Surface) {
         | Surface::DecisionQueue
         | Surface::ModelSelector
         | Surface::ProfileSwitcher
+        | Surface::EffortPanel
         | Surface::UsagePanel
         | Surface::Login
         | Surface::ToolInspector(_)
@@ -893,6 +895,10 @@ fn release_payload(state: &mut TuiState, surface: Surface, was_top: bool) {
         }
         Surface::ProfileSwitcher => {
             state.profile_switcher.clear();
+            None
+        }
+        Surface::EffortPanel => {
+            state.effort_panel.clear();
             None
         }
         Surface::UsagePanel => {

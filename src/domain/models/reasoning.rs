@@ -56,6 +56,10 @@ impl fmt::Display for Effort {
 /// The valid spellings, for error messages.
 pub const REASONING_VALUES: &str = "default, off, minimal, low, medium, high, xhigh, max";
 
+/// What a stored (config or session) value that is no effort says: fixed text, never the
+/// stored value, so a hand-edited file cannot put its own bytes into a diagnostic.
+pub const INVALID_VALUE: &str = "not a valid effort value";
+
 /// A string that is not a reasoning value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseReasoningError {
@@ -147,7 +151,8 @@ impl Serialize for Reasoning {
 impl<'de> Deserialize<'de> for Reasoning {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        text.parse().map_err(serde::de::Error::custom)
+        text.parse()
+            .map_err(|_| serde::de::Error::custom(INVALID_VALUE))
     }
 }
 
@@ -160,7 +165,8 @@ impl Serialize for Effort {
 impl<'de> Deserialize<'de> for Effort {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        text.parse().map_err(serde::de::Error::custom)
+        text.parse()
+            .map_err(|_| serde::de::Error::custom(INVALID_VALUE))
     }
 }
 

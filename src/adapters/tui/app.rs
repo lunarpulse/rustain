@@ -455,6 +455,11 @@ pub enum InputAction {
     },
     /// Open the usage/cost panel overlay (Story 7.5 AC3).
     OpenUsagePanel,
+    /// `Ctrl+X f`: cycle the conversation's effort through the model's supported levels.
+    CycleEffort,
+    /// Set the active conversation's effort from the next turn on (the panel's `Enter`,
+    /// `/effort <value>`).
+    SetEffort(crate::domain::models::reasoning::Reasoning),
     /// A rail key of the interim decision pane (Story 21.1 S2 AC9): the effect
     /// was already resolved once by the pane; the host runs it.
     Decision(crate::adapters::tui::decision_queue::DecisionEffect),
@@ -834,6 +839,7 @@ pub(crate) fn handle_leader_key(
             InputAction::Consumed
         }
         LeaderCmd::Decisions => InputAction::FocusDecisions,
+        LeaderCmd::Effort => InputAction::CycleEffort,
         // Portable multi-line send: only from the originating Input (AC12 of 21-2).
         LeaderCmd::Send if origin == Context::Input => {
             if state.input_buffer.is_empty() {
@@ -1713,6 +1719,7 @@ fn exec_overlay(
         Context::CommandPalette => exec_palette(state, cmd, host),
         Context::ModelSelector => exec_model_selector(state, cmd, key),
         Context::ProfileSwitcher => exec_profile(state, cmd),
+        Context::EffortPanel => exec_effort(state, cmd),
         Context::UsagePanel => exec_usage(state, cmd),
         Context::CrossSearch => exec_cross_search(state, cmd),
         Context::InspectorSearch => exec_inspector_search(state, cmd),
@@ -1928,6 +1935,28 @@ fn exec_cross_search(state: &mut TuiState, cmd: OverlayCmd) -> InputAction {
         }
         _ => InputAction::Consumed,
     }
+}
+
+/// The effort panel's rows (Story 22.2): choose a supported level, apply it, close.
+fn exec_effort(state: &mut TuiState, cmd: OverlayCmd) -> InputAction {
+    match cmd {
+        OverlayCmd::EffortPrev => {
+            state.effort_panel.navigate(-1);
+            state.needs_redraw = true;
+        }
+        OverlayCmd::EffortNext => {
+            state.effort_panel.navigate(1);
+            state.needs_redraw = true;
+        }
+        OverlayCmd::EffortApply => {
+            if let Some(value) = state.effort_panel.selected_value() {
+                return InputAction::SetEffort(value);
+            }
+        }
+        OverlayCmd::EffortClose => presentation::reducer::close(state, Surface::EffortPanel),
+        _ => {}
+    }
+    InputAction::Consumed
 }
 
 fn exec_profile(state: &mut TuiState, cmd: OverlayCmd) -> InputAction {
@@ -2720,6 +2749,12 @@ fn exec_palette(state: &mut TuiState, cmd: OverlayCmd, host: Host) -> InputActio
                     }
                     Some(PaletteAction::ExecuteCommand(name, _)) if name == "models" => {
                         reducer::handoff(state, Surface::CommandPalette, Surface::ModelSelector);
+                    }
+                    Some(PaletteAction::ExecuteCommand(name, args))
+                        if name == "effort"
+                            && args.as_deref().is_none_or(|args| args.trim().is_empty()) =>
+                    {
+                        reducer::handoff(state, Surface::CommandPalette, Surface::EffortPanel);
                     }
                     // These handlers validate before deciding whether to open a
                     // sheet, then hand off or close the retained palette themselves.

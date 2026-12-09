@@ -566,6 +566,39 @@ adjustment as an advisory notice.
 Changing the effort can reset provider prompt caches on Anthropic and OpenAI
 routes, so the first request after a change may cost more than the next ones.
 
+#### Changing the effort in the TUI
+
+The effort belongs to the conversation: it is saved with it, comes back when you
+resume it, and a fork starts from its parent's. A conversation that never chose
+one follows `effort` in the config.
+
+- `Ctrl+X f` cycles forward through the values the current model supports:
+  `default`, then `off` where reasoning can be switched off, then its tiers, then
+  back to `default`. A model rustain knows nothing about offers `default`, `low`,
+  `medium` and `high`, marked `?` (unverified). A model that does not reason has
+  nothing to cycle and says so.
+- `/effort` opens the effort panel: the requested and effective value for the
+  next turn, when a change applies, and the supported values to pick from.
+  `/effort <value>` sets a value directly (the values above, nothing else); a
+  value the model does not offer is adjusted as in a turn, and the notice says so.
+  `off`, `minimal`, `xhigh` and `max` are always accepted this way, and are
+  listed in the panel only where the model supports them.
+- A change applies from the next turn; one running keeps the effort it started
+  with. Each change posts one notification.
+- The status row shows the effort of the next turn: `effort D` (the provider's own
+  default, which is not off), `effort O`, `effort mi`, `L`, `M`, `H`, `XH`, `mx`.
+  A `*` means the model uses another value than asked, `?` that its support is
+  unverified, `-` (`effort -`) that the model does not reason, and `>` that a turn
+  is running at another effort and this one applies next. At 120 columns and wider
+  it spells the words out (`effort xhigh -> high*`, `effort high sent,
+  unverified`). When the row is crowded the whole chip goes, never half of it. All
+  of it is plain ASCII.
+- The model picker adds `Effort if selected: …` under the highlighted model while
+  the conversation has an effort set. Switching models changes nothing stored:
+  the next turn resolves the same request for the new model.
+- An attached session shows no effort control yet; `Ctrl+X f` and `/effort` say
+  so.
+
 ### Decisions that need an answer
 
 A few prompts are decisions, not notices, so they never expire: the startup

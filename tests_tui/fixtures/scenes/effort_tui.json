@@ -1,0 +1,52 @@
+{
+  "scene": "effort-tui",
+  "personas": {
+    "scene-ci-effort": {
+      "wire": "openai",
+      "turns": [
+        {
+          "expect": "effort one",
+          "content": [
+            {
+              "type": "text",
+              "text": "EF22-ONE-REPLY"
+            }
+          ],
+          "stop_reason": "end_turn",
+          "usage": {
+            "input_tokens": 17,
+            "output_tokens": 5
+          }
+        },
+        {
+          "expect": "effort two",
+          "content": [
+            {
+              "type": "text",
+              "text": "EF22-TWO-REPLY"
+            }
+          ],
+          "stop_reason": "end_turn",
+          "usage": {
+            "input_tokens": 17,
+            "output_tokens": 5
+          }
+        },
+        {
+          "expect": "effort three",
+          "content": [
+            {
+              "type": "text",
+              "text": "EF22-THREE-REPLY"
+            }
+          ],
+          "stop_reason": "end_turn",
+          "usage": {
+            "input_tokens": 17,
+            "output_tokens": 5
+          }
+        }
+      ]
+    }
+  }
+}

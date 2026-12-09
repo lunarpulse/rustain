@@ -444,6 +444,7 @@ pub fn route(
         | Surface::CommandPalette
         | Surface::ModelSelector
         | Surface::ProfileSwitcher
+        | Surface::EffortPanel
         | Surface::UsagePanel
         | Surface::Search
         | Surface::BookmarkList
@@ -456,6 +457,7 @@ pub fn route(
         | Surface::CommandPalette
         | Surface::ModelSelector
         | Surface::ProfileSwitcher
+        | Surface::EffortPanel
         | Surface::UsagePanel
         | Surface::Search
         | Surface::BookmarkList

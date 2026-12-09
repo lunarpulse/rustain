@@ -912,6 +912,7 @@ impl FileSystemStorage {
                     message_index,
                     checkpoint_id: CheckpointId(message_index as u64),
                 }),
+                effort: source.effort,
                 ..Default::default()
             };
             let mut unique_refs: Vec<ImageReference> = Vec::new();

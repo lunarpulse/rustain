@@ -19,6 +19,7 @@
     {"context": "Leader", "host": "local, attached", "key": "Ctrl+X, N", "pty_hex": "186e", "witness": "Notifications"},
     {"context": "Leader", "host": "local, attached", "key": "Ctrl+X, X", "pty_hex": "1878", "witness": ""},
     {"context": "Leader", "host": "local, attached", "key": "Ctrl+X, Q", "pty_hex": "1871", "witness": "No decisions waiting"},
+    {"context": "Leader", "host": "local, attached", "key": "Ctrl+X, F", "pty_hex": "1866", "witness": ""},
     {"context": "Leader", "host": "local, attached", "key": "Ctrl+X, Enter", "pty_hex": "180d", "witness": ""},
     {"context": "Leader", "host": "local, attached", "key": "Ctrl+X, Esc", "pty_hex": "181b", "witness": ""},
     {"context": "Leader", "host": "local, attached", "key": "Ctrl+X, Ctrl+C", "pty_hex": "1803", "witness": ""},

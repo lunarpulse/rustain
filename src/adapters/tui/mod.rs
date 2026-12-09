@@ -9,6 +9,7 @@ pub mod clipboard;
 pub mod color_detect;
 pub mod decision_queue;
 pub mod editor_suspend;
+pub mod effort;
 pub mod fanout_spec;
 pub mod handlers;
 pub mod hints;

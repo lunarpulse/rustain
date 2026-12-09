@@ -12,6 +12,9 @@ pub enum Surface {
     DecisionQueue,
     ModelSelector,
     ProfileSwitcher,
+    /// The `/effort` panel (Story 22.2): L2, local, one at a time; its payload is
+    /// `TuiState.effort_panel` (a snapshot of the supported levels taken at open).
+    EffortPanel,
     UsagePanel,
     Login,
     Search,
@@ -69,6 +72,7 @@ impl Surface {
             Self::DecisionQueue => "Needs you",
             Self::ModelSelector => "Select Model",
             Self::ProfileSwitcher => "Profile Switcher",
+            Self::EffortPanel => "Effort",
             Self::UsagePanel => "Usage & Cost",
             Self::Login => "Sign in",
             Self::Search => "Search",
@@ -101,6 +105,7 @@ impl Surface {
             Self::DecisionQueue => Context::DecisionQueue,
             Self::ModelSelector => Context::ModelSelector,
             Self::ProfileSwitcher => Context::ProfileSwitcher,
+            Self::EffortPanel => Context::EffortPanel,
             Self::UsagePanel => Context::UsagePanel,
             Self::Login => Context::Login,
             Self::Search => Context::SearchTyping,
@@ -129,6 +134,7 @@ impl Surface {
             Self::CommandPalette
                 | Self::ModelSelector
                 | Self::ProfileSwitcher
+                | Self::EffortPanel
                 | Self::UsagePanel
                 | Self::Search
                 | Self::BookmarkList
