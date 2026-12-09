@@ -4427,12 +4427,7 @@ pub async fn run(
                         }
                     }
                     AppEvent::ProviderChunk { conversation_id, chunk: StreamChunk::Notice { notice } } => {
-                        // Story 22.1a AC9: an adjusted effort is disclosed, never silent.
-                        notifications::notify_draft(
-                            &mut state,
-                            notifications::NoticeDraft::effort(&notice, &conversation_id),
-                        );
-                        state.needs_redraw = true;
+                        provider_chunk::show_effort_notice(&mut state, &conversation_id, &notice);
                     }
                     AppEvent::ProviderChunk { conversation_id, chunk } => {
                         // Only a generation-admitted local terminal carries its producer model.
