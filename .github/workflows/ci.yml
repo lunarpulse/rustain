@@ -128,11 +128,13 @@ jobs:
       - name: Test
         run: |
           set -o pipefail
-          cargo test --all-targets --no-fail-fast 2>&1 | tee test-output.log
+          cargo test --all-targets --no-run -j 2 2>&1 | tee test-output.log
+          cargo test --all-targets --no-fail-fast 2>&1 | tee -a test-output.log
           # Roots gated on `test-instrumentation` alone (the CLI config/session
           # targets in `cli`, the standalone approval/response-mode keystones in
           # `a2a`) compile out of the default build; run those binaries with the
           # feature on and nothing else, so the keystones execute without `a2a`.
+          cargo test --features test-instrumentation --test cli --test a2a --no-run -j 2 2>&1 | tee -a test-output.log
           cargo test --features test-instrumentation --test cli --test a2a 2>&1 | tee -a test-output.log
       - name: Annotate test failures
         if: failure()
