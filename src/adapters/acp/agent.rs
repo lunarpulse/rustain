@@ -734,6 +734,10 @@ impl RustainAcpAgent {
             )
         };
 
+        // The delegate this turn runs on, captured in the same step as the selected
+        // model: a mid-turn `set_session_config_option` re-points the router, but
+        // this turn's effort is resolved against, and its requests sent to, this one.
+        let pinned = provider.delegate(None);
         if let Some(expanded) = Self::dispatch_builtin_prompt(&prompt) {
             prompt = expanded;
         } else if let Some((skill_name, skill_args)) = Self::parse_skill_prompt(&prompt) {
@@ -882,7 +886,7 @@ impl RustainAcpAgent {
             );
         let effort = crate::domain::services::turn_reasoning::resolve_turn_reasoning(
             &self.app_config,
-            provider.as_ref(),
+            pinned.as_ref().unwrap_or(&provider).as_ref(),
             &resolved.model,
         );
         let options = CompletionOptions {
@@ -907,6 +911,12 @@ impl RustainAcpAgent {
             route.pinned()
         } else {
             route
+        };
+        // A route pins its own targets; without one the turn is sent to the
+        // delegate its effort was resolved against, not to whatever is active later.
+        let provider = match (&route, pinned) {
+            (crate::infrastructure::runtime::failover::TurnRoute::Single, Some(pinned)) => pinned,
+            _ => provider,
         };
 
         // Already-canceled turns never reach the provider, so they must not

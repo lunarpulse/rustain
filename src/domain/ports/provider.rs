@@ -64,7 +64,7 @@ pub trait StreamingProvider: Send + Sync {
     /// (Story 22.1a), or `None` when it can. The turn publishes that adjustment
     /// instead of an effort the request would drop: `NotSelectable` for a backend
     /// not proven to accept one, `NotYetSupported` for a dialect a later story adds.
-    fn effort_gate(&self) -> Option<crate::domain::models::reasoning::Adjustment> {
+    fn effort_gate(&self, _model: &str) -> Option<crate::domain::models::reasoning::Adjustment> {
         None
     }
 

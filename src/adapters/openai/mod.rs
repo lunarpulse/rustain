@@ -703,7 +703,7 @@ impl StreamingProvider for OpenAiAdapter {
         Ok(())
     }
 
-    fn effort_gate(&self) -> Option<crate::domain::models::reasoning::Adjustment> {
+    fn effort_gate(&self, _model: &str) -> Option<crate::domain::models::reasoning::Adjustment> {
         (self.reasoning_dialect() == ChatReasoning::None)
             .then_some(crate::domain::models::reasoning::Adjustment::NotYetSupported)
     }

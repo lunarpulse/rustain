@@ -671,6 +671,12 @@ impl ConfigSnapshot {
         // route names come from operator-owned layers, never a workspace override.
         pin_failover_tariffs(&mut config, &trusted, trusted_profile, &operator_failover)?;
         config.failover = operator_failover;
+        // Unattended hosts (the daemon) read effort and capability overrides from
+        // operator-owned layers only: a workspace file cannot raise their spend.
+        config.operator_effort = crate::domain::models::OperatorEffort {
+            effort: trusted.extract_inner("effort").unwrap_or_default(),
+            models: trusted.extract_inner("models").unwrap_or_default(),
+        };
         register_configured_credential_names(&config);
         #[cfg(feature = "models-dev")]
         crate::adapters::models_dev::merge_into_config(&mut config);
@@ -1949,6 +1955,30 @@ mod tests {
         );
         let config = load_explicit(Some(&operator), Some(zero), &NoopProfileResolver);
         assert_eq!(config.pricing["m2"].input_per_million, 2.0);
+    }
+
+    #[test]
+    fn story22_1a_a_workspace_effort_never_reaches_the_operator_view() {
+        use crate::domain::models::{Effort, Reasoning};
+        let workspace = "effort = \"max\"\n[models.\"p/m\"]\neffort = [\"max\"]";
+        let config = load_explicit(None, Some(workspace), &NoopProfileResolver);
+        // The interactive view honours the workspace ...
+        assert_eq!(config.effort, Reasoning::Effort(Effort::Max));
+        assert!(config.models.contains_key("p/m"));
+        // ... the unattended view does not.
+        assert_eq!(config.operator_effort.effort, Reasoning::ModelDefault);
+        assert!(config.operator_effort.models.is_empty());
+        // An operator-owned file is honoured by both; the workspace cannot override it there.
+        let config = load_explicit(
+            Some("effort = \"low\""),
+            Some(workspace),
+            &NoopProfileResolver,
+        );
+        assert_eq!(config.effort, Reasoning::Effort(Effort::Max));
+        assert_eq!(
+            config.operator_effort.effort,
+            Reasoning::Effort(Effort::Low)
+        );
     }
 
     struct NamedProfile(&'static str);

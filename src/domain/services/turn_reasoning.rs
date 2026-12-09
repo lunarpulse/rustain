@@ -17,6 +17,18 @@ pub fn resolve_turn_reasoning(
     resolve_requested(config.effort, config, provider, model)
 }
 
+/// As [`resolve_turn_reasoning`] for an unattended host: the effort and the
+/// per-model overrides come from operator-owned configuration layers only.
+pub fn resolve_operator_reasoning(
+    config: &AppConfig,
+    provider: &dyn StreamingProvider,
+    model: &str,
+) -> ResolvedReasoning {
+    let mut operator = config.clone();
+    operator.models = config.operator_effort.models.clone();
+    resolve_requested(config.operator_effort.effort, &operator, provider, model)
+}
+
 /// As [`resolve_turn_reasoning`] for an explicit `requested` value.
 pub fn resolve_requested(
     requested: Reasoning,
@@ -30,17 +42,19 @@ pub fn resolve_requested(
     // A router answers for its delegates; the override key names the real provider.
     let delegate = provider.delegate(None);
     let serving: &dyn StreamingProvider = delegate.as_deref().unwrap_or(provider);
-    if let Some(gate) = serving.effort_gate() {
+    if let Some(gate) = serving.effort_gate(model) {
         return ResolvedReasoning {
             requested,
             effective: Reasoning::ModelDefault,
             adjustment: Some(gate),
         };
     }
-    let catalogue = serving
-        .list_models()
-        .into_iter()
-        .find(|descriptor| descriptor.model_id == model)
+    // A routing suffix (`:nitro`, `:floor`, …) is no catalogue row: an id with one
+    // reads its base model's row (as the OpenRouter adapter does for its traits).
+    let models = serving.list_models();
+    let row = |id: &str| models.iter().find(|descriptor| descriptor.model_id == id);
+    let catalogue = row(model)
+        .or_else(|| model.rsplit_once(':').and_then(|(base, _)| row(base)))
         .and_then(|descriptor| descriptor.reasoning);
     let key = format!("{}/{}", serving.provider_id(), model);
     resolve_for_model(requested, catalogue, config.models.get(&key))
@@ -82,7 +96,7 @@ mod tests {
         fn provider_id(&self) -> String {
             self.id.into()
         }
-        fn effort_gate(&self) -> Option<Adjustment> {
+        fn effort_gate(&self, _model: &str) -> Option<Adjustment> {
             self.gate
         }
         fn list_models(&self) -> Vec<ModelDescriptor> {
@@ -200,5 +214,74 @@ mod tests {
             resolve_turn_reasoning(&other, &provider, "m").effective,
             Reasoning::ModelDefault
         );
+    }
+
+    #[test]
+    fn story22_1a_an_unattended_host_reads_the_operator_view_only() {
+        let provider = fake(None, Some(tiers(&[Effort::Low])));
+        let mut cfg = config(Reasoning::Effort(Effort::High));
+        cfg.models.insert(
+            "prov/m".into(),
+            ModelReasoningOverride {
+                effort: Some(vec![Effort::High]),
+                ..Default::default()
+            },
+        );
+        // Nothing operator-owned: the workspace's `high` and its override are ignored.
+        let got = resolve_operator_reasoning(&cfg, &provider, "m");
+        assert_eq!(
+            (got.requested, got.effective),
+            (Reasoning::ModelDefault, Reasoning::ModelDefault)
+        );
+        // An operator effort is resolved against the operator's overrides, not the workspace's.
+        cfg.operator_effort.effort = Reasoning::Effort(Effort::High);
+        let got = resolve_operator_reasoning(&cfg, &provider, "m");
+        assert_eq!(got.effective, Reasoning::Effort(Effort::Low));
+        assert!(got.notice().is_some(), "the clamp is disclosed");
+    }
+
+    #[test]
+    fn story22_1a_a_routing_suffix_reads_the_base_models_row() {
+        let provider = fake(None, Some(ReasoningCapability::NonReasoning));
+        let got = resolve_turn_reasoning(
+            &config(Reasoning::Effort(Effort::High)),
+            &provider,
+            "m:nitro",
+        );
+        assert_eq!(got.adjustment, Some(Adjustment::NotApplicable));
+        // An exact id wins over the suffix rule, and an unrelated id stays unknown.
+        let got =
+            resolve_turn_reasoning(&config(Reasoning::Effort(Effort::High)), &provider, "z:x");
+        assert_eq!(got.adjustment, Some(Adjustment::Unverified));
+    }
+
+    #[test]
+    fn story22_1a_off_is_not_acknowledged_on_an_aggregators_word_alone() {
+        let third = Fake {
+            fact: Some(ReasoningFact::new(
+                ReasoningCapability::NonReasoning,
+                CapabilitySource::ThirdParty,
+            )),
+            ..fake(None, None)
+        };
+        let got = resolve_turn_reasoning(&config(Reasoning::Off), &third, "m");
+        assert_eq!(got.effective, Reasoning::ModelDefault);
+        assert_eq!(got.adjustment, Some(Adjustment::NotApplicable));
+        // A vendor/discovered NonReasoning fact still satisfies `off` quietly.
+        let verified = fake(None, Some(ReasoningCapability::NonReasoning));
+        assert_eq!(
+            resolve_turn_reasoning(&config(Reasoning::Off), &verified, "m").notice(),
+            None
+        );
+        // The operator's own `reasoning = false` also does.
+        let mut cfg = config(Reasoning::Off);
+        cfg.models.insert(
+            "prov/m".into(),
+            ModelReasoningOverride {
+                reasoning: Some(false),
+                ..Default::default()
+            },
+        );
+        assert_eq!(resolve_turn_reasoning(&cfg, &third, "m").notice(), None);
     }
 }

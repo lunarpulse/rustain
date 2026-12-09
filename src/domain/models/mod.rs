@@ -164,6 +164,7 @@ pub use checkpoint::{CheckpointId, CheckpointMeta, RevertStatus, RevertedFile};
 #[allow(unused_imports)]
 pub use completion::CompletionOptions;
 pub use config::AppConfig;
+pub use config::OperatorEffort;
 #[allow(unused_imports)]
 pub use config::RuntimeConfig;
 #[allow(unused_imports)]

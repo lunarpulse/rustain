@@ -504,12 +504,16 @@ How the value is used depends on what rustain knows about the model:
   model that always reasons uses its lowest tier. A model that reasons but offers
   no tier choice is sent nothing.
 - **Non-reasoning model.** Nothing is sent: the request is the same as without
-  `effort`, and `off` needs no notice.
+  `effort`, and `off` needs no notice. The exception is a model only models.dev
+  calls non-reasoning: that is an aggregator's word, vendor-documented facts
+  outrank it, and `off` there is reported rather than treated as satisfied.
+  Set `reasoning = false` under `[models.*]` to make it your own statement.
 - **Unknown model.** The value is sent as asked and reported as unverified.
   Rustain does not guess a model's tiers from its name.
 - **ChatGPT Codex.** The subscription backend is not yet known to accept an
   effort, so none is sent and the run reports it.
-- **Anthropic, Gemini, Ollama, DeepSeek, Moonshot and Google endpoints.** Their
+- **Anthropic, Gemini, Ollama, DeepSeek, Moonshot and Google endpoints, and
+  Copilot's Claude models.** Their
   effort fields are not supported yet: nothing is sent and the run reports it.
 
 Whenever the value used differs from the one asked for, or is sent unverified,
@@ -541,8 +545,10 @@ other providers' own dialects are not covered yet (the run reports that).
 
 The effort is read once when a turn starts and every request of that turn's tool
 loop uses it; a change applies from the next turn. A failover replacement model
-gets its provider's default. The daemon applies `effort` to its turns without
-announcing an adjustment.
+gets its provider's default. The daemon reads `effort` and `[models.*]` from
+operator-owned layers only (your user config, `--config-file`, environment and
+`-c`), never from a workspace file, a local override or a profile, and reports an
+adjustment as an advisory notice.
 
 Changing the effort can reset provider prompt caches on Anthropic and OpenAI
 routes, so the first request after a change may cost more than the next ones.

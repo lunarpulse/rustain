@@ -629,6 +629,11 @@ impl StreamingProvider for CopilotAdapter {
         self.messages.abort().await?;
         self.chat.abort().await
     }
+    /// The Messages route (Claude) has no effort dialect until Story 22.3.
+    fn effort_gate(&self, model: &str) -> Option<crate::domain::models::reasoning::Adjustment> {
+        (catalog::route(model) == Route::Messages)
+            .then_some(crate::domain::models::reasoning::Adjustment::NotYetSupported)
+    }
     fn provider_id(&self) -> String {
         PROVIDER_ID.into()
     }
@@ -856,6 +861,25 @@ mod tests {
             assert!(within(stream.next()).await.is_none(), "{route:?}");
             assert_eq!(adapter.inner.abort.live(), 0, "{route:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn story22_1a_only_the_claude_messages_route_gates_effort() {
+        use crate::adapters::responses::transport::test_support::stored_oauth;
+        use crate::domain::models::reasoning::Adjustment;
+        let (handle, _refresh, _dir) = stored_oauth(
+            PROVIDER_ID,
+            false,
+            crate::domain::models::CredentialIdentity::default(),
+        )
+        .await;
+        let adapter = CopilotAdapter::new(handle, "gpt-5".into(), None).unwrap();
+        assert_eq!(
+            adapter.effort_gate("claude-opus-5"),
+            Some(Adjustment::NotYetSupported)
+        );
+        assert_eq!(adapter.effort_gate("gpt-5"), None);
+        assert_eq!(adapter.effort_gate("gpt-4o"), None);
     }
 
     /// An attempt set keeps the root it began with; a recovery re-derives the

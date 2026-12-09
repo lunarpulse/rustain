@@ -935,6 +935,20 @@ pub struct AppConfig {
         String,
         crate::domain::models::reasoning::ModelReasoningOverride,
     >,
+    /// The same two settings as read from operator-owned layers only (never the
+    /// workspace file, local override or profile). Runtime-only; unattended hosts use it.
+    #[serde(skip)]
+    pub operator_effort: OperatorEffort,
+}
+
+/// Effort settings from operator-owned configuration layers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OperatorEffort {
+    pub effort: crate::domain::models::reasoning::Reasoning,
+    pub models: std::collections::BTreeMap<
+        String,
+        crate::domain::models::reasoning::ModelReasoningOverride,
+    >,
 }
 
 /// `[tool_output]`: when a tool result is large enough to be kept out of the conversation.
@@ -1146,6 +1160,7 @@ impl Default for AppConfig {
             tool_output: ToolOutputConfig::default(),
             effort: Default::default(),
             models: Default::default(),
+            operator_effort: Default::default(),
         }
     }
 }

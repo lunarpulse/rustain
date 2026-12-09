@@ -245,7 +245,10 @@ fn reduce_model_metadata(catalog: &Catalog) -> BTreeMap<String, Vec<ModelRecord>
                 // non-reasoning model; `true` carries no tiers, so it stays silent
                 // and the tier facts of the other layers apply.
                 reasoning: (reasoning == Some(false)).then(|| {
-                    ReasoningFact::new(ReasoningCapability::NonReasoning, CapabilitySource::Bundled)
+                    ReasoningFact::new(
+                        ReasoningCapability::NonReasoning,
+                        CapabilitySource::ThirdParty,
+                    )
                 }),
             });
         }

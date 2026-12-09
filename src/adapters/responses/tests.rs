@@ -1416,3 +1416,54 @@ fn story22_1a_k5_codex_never_sends_a_reasoning_object() {
     .unwrap();
     assert!(body.get("reasoning").is_none(), "{body}");
 }
+
+#[test]
+fn story22_1a_i1_a_request_with_effort_unset_is_identical_across_catalogue_facts() {
+    use crate::domain::models::provider::{ModelCapability, ModelRecord};
+    use crate::domain::models::reasoning::{
+        CapabilitySource, Effort, EffortSet, ReasoningCapability, ReasoningFact, ReasoningSupport,
+    };
+    use crate::infrastructure::model_discovery::{CatalogLayers, LiveOutcome, merge_catalog};
+    let body = |with_facts: bool| {
+        let row = ModelRecord {
+            model_id: "grok-4.5".into(),
+            capabilities: Some([ModelCapability::ToolUse].into()),
+            reasoning: with_facts.then(|| {
+                ReasoningFact::new(
+                    ReasoningCapability::Reasoning(ReasoningSupport {
+                        efforts: EffortSet::of([Effort::Low, Effort::High]),
+                        default: None,
+                        can_disable: false,
+                    }),
+                    CapabilitySource::Bundled,
+                )
+            }),
+            ..Default::default()
+        };
+        let served = merge_catalog(
+            CatalogLayers {
+                provider_id: "xai".into(),
+                kind: "xai".into(),
+                bundled: vec![],
+                models_dev: vec![row],
+                cache: None,
+                model_filter: vec!["*".into()],
+                adapter: None,
+            },
+            LiveOutcome::NotAttempted,
+        )
+        .served;
+        // The wire flag exactly as the adapters read it from the served row.
+        let thinks = served[0].capabilities.contains(&ModelCapability::Thinking);
+        let profile = generic(thinks, true, true);
+        serde_json::to_string(&ResponsesRequest::new(
+            &[message(MessageRole::User, "question")],
+            &options(),
+            &profile,
+            None,
+        ))
+        .unwrap()
+    };
+    assert_eq!(body(false), body(true));
+    assert!(!body(true).contains("encrypted_content"));
+}

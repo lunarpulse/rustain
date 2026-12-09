@@ -243,6 +243,9 @@ pub enum CapabilitySource {
     Learned,
     Discovered,
     Bundled,
+    /// An aggregator's claim (models.dev): never trusted alone to say a model
+    /// does not reason, and outranked by the vendor's own documented facts.
+    ThirdParty,
 }
 
 /// A capability with its provenance: what one catalogue layer says.
@@ -467,6 +470,20 @@ pub fn resolve_for_model(
         Some(over) => over.apply(catalogue),
         None => catalogue,
     };
+    // `off` is never acknowledged as already satisfied on an aggregator's word
+    // alone: the user is told nothing was sent and why.
+    if requested == Reasoning::Off
+        && fact.is_some_and(|fact| {
+            fact.source == CapabilitySource::ThirdParty
+                && fact.capability == ReasoningCapability::NonReasoning
+        })
+    {
+        return ResolvedReasoning::adjusted(
+            requested,
+            Reasoning::ModelDefault,
+            Adjustment::NotApplicable,
+        );
+    }
     resolve_reasoning(
         requested,
         &fact.map_or(ReasoningCapability::Unknown, |fact| fact.capability),

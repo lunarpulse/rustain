@@ -11,7 +11,7 @@ use tokio::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::models::provider::{ModelCapability, ModelDescriptor, ModelRecord};
+use crate::domain::models::provider::{ModelDescriptor, ModelRecord};
 use crate::domain::ports::StreamingProvider;
 use crate::infrastructure::paths;
 
@@ -538,12 +538,6 @@ pub fn load_embedded_seed() -> Option<&'static CachedCatalog> {
                         kind,
                         &descriptor.model_id,
                     );
-                }
-                if matches!(
-                    descriptor.reasoning_capability(),
-                    crate::domain::models::reasoning::ReasoningCapability::Reasoning(_)
-                ) {
-                    descriptor.capabilities.insert(ModelCapability::Thinking);
                 }
             }
         }

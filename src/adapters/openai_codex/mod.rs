@@ -185,7 +185,7 @@ impl StreamingProvider for CodexAdapter {
     }
     /// The Codex request body carries no `reasoning` field: whether the backend
     /// accepts one is not yet proven live (Story 22.1a T0).
-    fn effort_gate(&self) -> Option<crate::domain::models::reasoning::Adjustment> {
+    fn effort_gate(&self, _model: &str) -> Option<crate::domain::models::reasoning::Adjustment> {
         Some(crate::domain::models::reasoning::Adjustment::NotSelectable)
     }
     fn list_models(&self) -> Vec<ModelDescriptor> {
