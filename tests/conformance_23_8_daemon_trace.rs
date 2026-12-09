@@ -662,9 +662,24 @@ async fn peer_attach(env: &Env) -> UnixStream {
         .data_dir
         .join("daemons")
         .join(format!("{}.sock", workspace_hash(&env.workspace)));
-    let mut stream = UnixStream::connect(&socket)
-        .await
-        .expect("connect to the daemon socket");
+    // The daemon binds its socket after it has started; under a loaded runner a
+    // connect can land before `listen`, so retry until the bound deadline.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut stream = loop {
+        match UnixStream::connect(&socket).await {
+            Ok(stream) => break stream,
+            Err(error)
+                if std::time::Instant::now() < deadline
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    ) =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(error) => panic!("connect to the daemon socket: {error:?}"),
+        }
+    };
     let nonce = match read_frame::<_, DaemonFrame>(&mut stream)
         .await
         .expect("read AttachChallenge")
