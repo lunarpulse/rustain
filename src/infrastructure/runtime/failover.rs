@@ -2083,4 +2083,155 @@ mod turn_tests {
             }
         }
     }
+
+    /// An answer whose serving transport established `output` completion tokens.
+    fn measured_answer(output: u32) -> Open {
+        Ok(vec![
+            StreamChunk::Text {
+                content: "hello".into(),
+                parent_tool_use_id: None,
+            },
+            StreamChunk::AccountingUsage {
+                usage: UsageInfo {
+                    input_tokens: 0,
+                    output_tokens: output,
+                    cache_creation_input_tokens: None,
+                    cache_read_input_tokens: None,
+                    reasoning_tokens: None,
+                    counters_observed: true,
+                },
+            },
+            StreamChunk::TurnComplete {
+                stop_reason: StopReason::EndTurn,
+            },
+        ])
+    }
+
+    fn priced(output_per_million: f64) -> crate::domain::models::pricing::PricingConfig {
+        crate::domain::models::pricing::PricingConfig {
+            input_per_million: 0.0,
+            output_per_million,
+            cache_creation_per_million: None,
+            cache_read_per_million: None,
+            reasoning_per_million: None,
+        }
+    }
+
+    /// AC5 (route switch): one child allowance spans a failover. The failed open
+    /// on A settles its own row at A's price (its usage is unknown, so its whole
+    /// reservation is charged, once); the replacement on B reserves at B's price
+    /// only after A's reservation was settled (no double spend), and is settled
+    /// to what B measured. A replacement route with no price is refused, never
+    /// served free.
+    #[tokio::test]
+    async fn a_childs_allowance_is_debited_once_per_operation_across_a_route_switch() {
+        use crate::infrastructure::subagent::{ChildBudgetPolicy, ChildSpend};
+        let pricing = std::collections::HashMap::from([
+            ("a/m".to_string(), priced(2.0)),
+            ("b/m".to_string(), priced(100.0)),
+        ]);
+        // max_tokens 10: A's worst case is 20 micros, B's is 1 000.
+        let policy = ChildBudgetPolicy::new(None, Some(1_100), pricing).unwrap();
+        let spend = ChildSpend::new(&policy, None);
+        let a = Script::new("a", vec![Err(connect)]);
+        let b = Script::new("b", vec![measured_answer(4)]);
+        let rows = Arc::new(Rows::default());
+        let mut routing = ChildRouting::new(
+            vec![
+                PlannedTarget {
+                    target: ModelTarget::new("a", "m"),
+                    provider: a.clone(),
+                    context_window: Some(100_000),
+                },
+                PlannedTarget {
+                    target: ModelTarget::new("b", "m"),
+                    provider: b.clone(),
+                    context_window: Some(100_000),
+                },
+            ],
+            &ChildRoute {
+                role: "r".into(),
+                session_id: "sess".into(),
+                targets: Vec::new(),
+            },
+            Some(rows.clone()),
+            ModelTier::CheapAgentic,
+            0,
+            true,
+        )
+        .with_child("kid", Some(spend.clone()));
+        let (events, _rx) = crate::infrastructure::runtime::event_bus::EventBus::new(16);
+        let mut options = CompletionOptions {
+            reasoning: Default::default(),
+            session_id: None,
+            model: "m".into(),
+            max_tokens: 10,
+            system_prompt: String::new(),
+            temperature: None,
+            tools: Vec::new(),
+        };
+        let cancel = CancellationToken::new();
+        let (mut stream, mut receipt) = routing
+            .open(&[], &mut options, &events, &cancel)
+            .await
+            .expect("the switch to B is admitted: 20 + 1000 fits 1100");
+        assert_eq!((a.count(), b.count()), (1, 1));
+        {
+            use futures::StreamExt as _;
+            while let Some(chunk) = stream.next().await {
+                receipt.observe(&chunk);
+            }
+        }
+        receipt.settle().await.unwrap();
+        routing.join_receipts().await.unwrap();
+        // A: unknown, charged its whole 20 micros once. B: 4 tokens at 100/Mtok.
+        assert_eq!(spend.remaining().1, Some(1_100 - 20 - 400));
+        let rows = rows.0.lock().await.clone();
+        assert_eq!(rows.len(), 2, "one row per admitted operation: {rows:?}");
+        assert_eq!(rows[0].0, "a");
+        assert_eq!(rows[0].2, Some(UsageProvenance::Unknown));
+        assert_eq!(rows[1].0, "b");
+        assert_eq!(rows[1].2, Some(UsageProvenance::Observed));
+
+        // The same switch with B unpriced: nothing is sent to B.
+        let pricing = std::collections::HashMap::from([("a/m".to_string(), priced(2.0))]);
+        let policy = ChildBudgetPolicy::new(None, Some(1_100), pricing).unwrap();
+        let spend = ChildSpend::new(&policy, None);
+        let a = Script::new("a", vec![Err(connect)]);
+        let b = Script::new("b", vec![answer()]);
+        let mut routing = ChildRouting::new(
+            vec![
+                PlannedTarget {
+                    target: ModelTarget::new("a", "m"),
+                    provider: a.clone(),
+                    context_window: Some(100_000),
+                },
+                PlannedTarget {
+                    target: ModelTarget::new("b", "m"),
+                    provider: b.clone(),
+                    context_window: Some(100_000),
+                },
+            ],
+            &ChildRoute {
+                role: "r".into(),
+                session_id: "sess".into(),
+                targets: Vec::new(),
+            },
+            None,
+            ModelTier::CheapAgentic,
+            0,
+            true,
+        )
+        .with_child("kid", Some(spend.clone()));
+        let Err(text) = routing.open(&[], &mut options, &events, &cancel).await else {
+            panic!("an unpriced replacement route must be refused");
+        };
+        assert!(text.contains("not sent"), "{text}");
+        assert_eq!(b.count(), 0, "no request reached the unpriced route");
+        assert_eq!(
+            spend.remaining().1,
+            Some(1_100 - 20),
+            "only A's failed open was charged"
+        );
+    }
 }
