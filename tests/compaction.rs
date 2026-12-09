@@ -25,6 +25,7 @@ fn make_conversation_with_messages() -> Conversation {
         compaction: None,
         peer_row_controls: Default::default(),
         peer_row_revision: 0,
+        effort: None,
         persist: Default::default(),
     };
 
@@ -190,6 +191,7 @@ fn test_first_kept_message_id_less_than_two_turns() {
         compaction: None,
         peer_row_controls: Default::default(),
         peer_row_revision: 0,
+        effort: None,
         persist: Default::default(),
     };
 

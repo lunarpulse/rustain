@@ -317,6 +317,7 @@ pub fn render(
                             unseen: state.notifications.unseen(),
                             decisions: state.decisions.len(),
                             tail: leader_tail,
+                            effort: state.effort_view.chip(),
                             ..Default::default()
                         },
                     );

@@ -360,6 +360,14 @@ impl CommandRegistry {
                 usage: &[],
             },
             SlashCommandDef {
+                name: "effort".to_string(),
+                description: "Open the effort panel, or set this conversation's reasoning effort: /effort [default|off|minimal|low|medium|high|xhigh|max]"
+                    .to_string(),
+                source: CommandSource::BuiltIn,
+                content: None,
+                usage: &[],
+            },
+            SlashCommandDef {
                 name: "logout".to_string(),
                 description: "Log out of one provider account".to_string(),
                 source: CommandSource::BuiltIn,

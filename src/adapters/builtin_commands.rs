@@ -85,6 +85,8 @@ pub const BUILTINS: &[BuiltinCommand] = &[
     cmd("models", true, TypedRefusal, true),
     cmd("logout", true, TypedRefusal, true),
     cmd("accounts", true, TypedRefusal, true),
+    // Story 22.2: the effort panel and its direct form; attached refuses until Story 22.5.
+    cmd("effort", true, TypedRefusal, true),
     // Story 21.2: presentation commands now registered in the catalogue.
     cmd("ml", true, Offered, false),
     cmd("quit", true, Offered, false),

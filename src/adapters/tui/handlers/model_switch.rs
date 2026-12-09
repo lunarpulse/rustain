@@ -96,6 +96,7 @@ fn initialize_selector(
         let model = state.selected_model.as_deref().unwrap_or(&app.model);
         state.model_selector.initialize(columns, &active, model);
         state.model_selector.sign_in = sign_in_map(app);
+        super::effort::fill_preview(state, info, app);
     }
     state.needs_redraw = true;
 }
@@ -109,11 +110,14 @@ pub fn on_catalog_refreshed(
     info: &dyn ProviderInfoPort,
     app: &crate::domain::models::AppConfig,
 ) {
+    // A refreshed catalogue can change what a model is known to support.
+    state.effort_view.invalidate();
     if presentation::is_open(state, Surface::ModelSelector) {
         state
             .model_selector
             .refresh_columns(crate::adapters::tui::state::model_selector_columns(info));
         state.model_selector.sign_in = sign_in_map(app);
+        super::effort::fill_preview(state, info, app);
     }
     state.needs_redraw = true;
 }

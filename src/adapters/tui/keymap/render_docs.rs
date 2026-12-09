@@ -229,8 +229,8 @@ mod tests {
         );
         assert!(unresolved_key_tokens("Press Ctrl+X, h or Ctrl+P to browse.").is_empty());
         assert_eq!(
-            unresolved_key_tokens("use Ctrl+X, f"),
-            vec!["Ctrl+X, f".to_string()]
+            unresolved_key_tokens("use Ctrl+X, g"),
+            vec!["Ctrl+X, g".to_string()]
         );
     }
 

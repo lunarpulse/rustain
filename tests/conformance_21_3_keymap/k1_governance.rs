@@ -47,7 +47,7 @@ fn decision_contexts_have_the_declared_parents_and_both_host_routes() {
     use rustain::adapters::tui::keymap::{Host, Resolved, resolve};
     assert_eq!(
         Context::ALL.len(),
-        61 + usize::from(cfg!(feature = "session-visit"))
+        62 + usize::from(cfg!(feature = "session-visit"))
     );
     assert_eq!(Context::Permission.parents(), &[Context::Decision]);
     assert_eq!(Context::Consent.parents(), &[Context::Decision]);

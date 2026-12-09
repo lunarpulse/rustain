@@ -53,6 +53,20 @@ fn every_leader_follow_up_runs_its_command_by_value() {
         );
         assert!(notices(&state).is_empty(), "{key}: no notice on a run");
     }
+    // `f` (22-2) cycles the conversation's effort: the host runs it (it needs the provider's
+    // catalogue), and the chord opens no surface, writes no focus and posts no notice itself.
+    for (width, height) in [(80, 24), (130, 30)] {
+        let mut state = TuiState::new(width, height);
+        assert_eq!(
+            leader(&mut state, Key::Char('f')),
+            InputAction::CycleEffort,
+            "f at {width}x{height}"
+        );
+        assert!(state.pending_leader.is_none());
+        assert!(state.modal_stack.is_empty(), "the cycle is no surface");
+        assert_eq!(state.focus, FocusState::Input, "origin restored first");
+        assert!(notices(&state).is_empty(), "the host posts the one notice");
+    }
     // `t` (21-7, 7-D) opens the Mission Control Tasks tab at any width (the frame at once; the
     // effect reads the active conversation's plan): it is no sidebar panel any more.
     for (width, height) in [(60, 16), (80, 24), (130, 30)] {
@@ -296,12 +310,12 @@ fn enter_sends_only_from_an_input_origin() {
 #[test]
 fn unknown_follow_up_posts_no_binding_toast() {
     // Letters, digits, Tab, arrows, function keys, Ctrl/Alt letters, and the
-    // retired local `f`/`d` each post exactly one info record; the origin focus
+    // retired local `d` (and the unbound `g`) each post exactly one info record; the origin focus
     // is restored and the composer is untouched.
     let unknown: [(Key, &str); 10] = [
         (Key::Char('j'), "j"),
         (Key::Char('5'), "5"),
-        (Key::Char('f'), "f"),
+        (Key::Char('g'), "g"),
         (Key::Char('d'), "d"),
         (Key::Tab, "Tab"),
         (Key::Left, "Left"),

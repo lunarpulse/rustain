@@ -153,8 +153,9 @@ fn k6_leader_inventory_is_complete_untimed_and_structurally_clean() {
         ("Attached", AvailCtx::attached(130, false)),
     ] {
         let items = leader_menu(&avail);
-        // `f` (Focus) and `d` (Dashboard) are retired locally; `h` is History.
-        for retained in "pmiaslretuwh?nx".chars() {
+        // `f` was Focus (retired in 21-2) and is the effort cycle since 22-2; `d` (Dashboard) is
+        // retired locally; `h` is History.
+        for retained in "pmiaslretuwh?nxf".chars() {
             let painted = retained.to_ascii_uppercase().to_string();
             assert!(
                 items.iter().any(|i| i.key == painted),
@@ -162,7 +163,10 @@ fn k6_leader_inventory_is_complete_untimed_and_structurally_clean() {
             );
         }
         assert!(items.iter().any(|i| i.key == "Enter" && i.name == "Send"));
-        assert!(!items.iter().any(|i| i.key == "F"), "{label} paints [F]");
+        assert!(
+            items.iter().any(|i| i.key == "F" && i.name == "Effort"),
+            "{label} hides [F] Effort"
+        );
         // `d` is the attached client's Detach only.
         assert_eq!(
             items.iter().any(|i| i.key == "D"),

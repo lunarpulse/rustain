@@ -1,5 +1,5 @@
 //! Overlay rows (Story 21.3 AC21, KG-2): Help, CommandPalette, ModelSelector,
-//! ProfileSwitcher, UsagePanel, CrossSearch, ReverseSearch, Autocomplete,
+//! ProfileSwitcher, EffortPanel, UsagePanel, CrossSearch, ReverseSearch, Autocomplete,
 //! NotificationLog, QuitConfirm, Decision and Login.
 //!
 //! The rows describe TODAY's hand-written arms exactly (3-B2 moves the dispatch
@@ -31,6 +31,8 @@ pub enum OverlayCmd {
     ModelBackspace, ModelSearch, ModelWarnYes, ModelWarnNo,
     // Profile switcher.
     ProfilePrev, ProfileNext, ProfileEnter, ProfileBack, ProfileYes, ProfileNo,
+    // Effort panel (Story 22.2).
+    EffortPrev, EffortNext, EffortApply, EffortClose,
     // Usage panel.
     UsageClose, UsagePrev, UsageNext,
     // Cross-search.
@@ -64,6 +66,9 @@ const fn m(keys: &'static [Key], cmd: OverlayCmd) -> Binding {
 }
 const fn f(keys: &'static [Key], cmd: OverlayCmd) -> Binding {
     bind(Context::ProfileSwitcher, keys, CommandId::Overlay(cmd), "").local()
+}
+const fn e(keys: &'static [Key], cmd: OverlayCmd) -> Binding {
+    bind(Context::EffortPanel, keys, CommandId::Overlay(cmd), "").local()
 }
 const fn u(keys: &'static [Key], cmd: OverlayCmd) -> Binding {
     bind(Context::UsagePanel, keys, CommandId::Overlay(cmd), "").local()
@@ -117,6 +122,8 @@ pub const ROWS: &[Binding] = &[
     bind(Context::ModelSelector, &[Key::Ctrl('p')], CommandId::Input(super::table_input::InputCmd::OpenPalette), "").local().does("Open the command palette above this frame"),
     bind(Context::ProfileSwitcher, &[Key::Ctrl('x')], CommandId::Global(super::table::GlobalCmd::OpenLeader), "menu").local().does("Open the menu above this frame"),
     bind(Context::ProfileSwitcher, &[Key::Ctrl('p')], CommandId::Input(super::table_input::InputCmd::OpenPalette), "").local().does("Open the command palette above this frame"),
+    bind(Context::EffortPanel, &[Key::Ctrl('x')], CommandId::Global(super::table::GlobalCmd::OpenLeader), "menu").local().does("Open the menu above this frame"),
+    bind(Context::EffortPanel, &[Key::Ctrl('p')], CommandId::Input(super::table_input::InputCmd::OpenPalette), "").local().does("Open the command palette above this frame"),
     bind(Context::UsagePanel, &[Key::Ctrl('x')], CommandId::Global(super::table::GlobalCmd::OpenLeader), "menu").local().does("Open the menu above this frame"),
     bind(Context::UsagePanel, &[Key::Ctrl('p')], CommandId::Input(super::table_input::InputCmd::OpenPalette), "").local().does("Open the command palette above this frame"),
     bind(Context::Login, &[Key::Ctrl('x')], CommandId::Global(super::table::GlobalCmd::OpenLeader), "menu").local().does("Open the menu above this frame"),
@@ -134,6 +141,7 @@ pub const ROWS: &[Binding] = &[
     // Quit preserves both migrated frames and the remaining legacy windows.
     bind(Context::ModelSelector, &[Key::Ctrl('q')], CommandId::Overlay(OverlayCmd::QuitRequest), "").local().does("Ask to quit without closing the model selector"),
     bind(Context::ProfileSwitcher, &[Key::Ctrl('q')], CommandId::Overlay(OverlayCmd::QuitRequest), "").local().does("Ask to quit without closing the profile switcher"),
+    bind(Context::EffortPanel, &[Key::Ctrl('q')], CommandId::Overlay(OverlayCmd::QuitRequest), "").local().does("Ask to quit without closing the effort panel"),
     bind(Context::UsagePanel, &[Key::Ctrl('q')], CommandId::Overlay(OverlayCmd::QuitRequest), "").local().does("Ask to quit without closing usage"),
     bind(Context::CrossSearch, &[Key::Ctrl('q')], CommandId::Overlay(OverlayCmd::QuitRequest), "").local().does("Ask to quit without closing cross-conversation search"),
     bind(Context::ReverseSearch, &[Key::Ctrl('q')], CommandId::Overlay(OverlayCmd::QuitRequest), "").local().does("Ask to quit without closing history search"),
@@ -183,6 +191,12 @@ pub const ROWS: &[Binding] = &[
     f(&[Key::Ctrl('c')], OverlayCmd::ProfileBack).does("Leave the preview, else close the switcher (back one frame)"),
     f(&[Key::Char('y')], OverlayCmd::ProfileYes).does("Switch to the previewed profile (only in the preview)"),
     f(&[Key::Char('n')], OverlayCmd::ProfileNo).does("Leave the preview (only in the preview)"),
+    // ── Effort panel (the supported levels of the next turn's model) ──
+    e(&[Key::Up], OverlayCmd::EffortPrev).does("Select the previous effort level"),
+    e(&[Key::Down], OverlayCmd::EffortNext).does("Select the next effort level"),
+    e(&[Key::Enter], OverlayCmd::EffortApply).does("Apply the selected effort to this conversation, from the next turn"),
+    e(&[Key::Esc], OverlayCmd::EffortClose).does("Close the effort panel"),
+    e(&[Key::Ctrl('c')], OverlayCmd::EffortClose).does("Close the effort panel (back one frame)"),
     // ── Usage panel ──
     u(&[Key::Esc], OverlayCmd::UsageClose).does("Close the usage panel"),
     u(&[Key::Ctrl('c')], OverlayCmd::UsageClose).does("Close the usage panel (back one frame)"),

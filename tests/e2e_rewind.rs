@@ -107,6 +107,7 @@ fn make_conversation_5_messages() -> Conversation {
         compaction: None,
         peer_row_controls: Default::default(),
         peer_row_revision: 0,
+        effort: None,
         persist: Default::default(),
     }
 }
@@ -133,6 +134,7 @@ fn make_conversation_5_messages_with_id(id: String) -> Conversation {
         compaction: None,
         peer_row_controls: Default::default(),
         peer_row_revision: 0,
+        effort: None,
         persist: Default::default(),
     }
 }
@@ -1655,6 +1657,7 @@ fn make_mixed_conversation_n(n_messages: usize) -> Conversation {
         compaction: None,
         peer_row_controls: Default::default(),
         peer_row_revision: 0,
+        effort: None,
         persist: Default::default(),
     }
 }

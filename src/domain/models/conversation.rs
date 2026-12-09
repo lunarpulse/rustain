@@ -268,6 +268,11 @@ pub struct Conversation {
     pub peer_row_controls: std::collections::BTreeMap<String, PeerRowControl>,
     #[serde(default, skip_serializing_if = "peer_row_revision_is_zero")]
     pub peer_row_revision: u64,
+    /// Story 22.2: the effort this conversation asked for (`None` = follow the
+    /// configured default). Display and selection live in the TUI; every turn
+    /// resolves it afresh for its own model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<super::reasoning::Reasoning>,
     /// Persistence fence (D-24): the base a store last accepted for this conversation and
     /// the stamp bound at each clone. Never serialized.
     #[serde(skip)]
@@ -803,6 +808,8 @@ pub struct PersistedConversation {
     pub peer_row_controls: std::collections::BTreeMap<String, PeerRowControl>,
     #[serde(default, skip_serializing_if = "peer_row_revision_is_zero")]
     pub peer_row_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<super::reasoning::Reasoning>,
 }
 
 impl PersistedConversation {
@@ -847,6 +854,7 @@ impl PersistedConversation {
             compaction: conv.compaction.clone(),
             peer_row_controls: conv.peer_row_controls.clone(),
             peer_row_revision: conv.peer_row_revision,
+            effort: conv.effort,
             clean_exit,
         }
     }
@@ -867,6 +875,7 @@ impl PersistedConversation {
             compaction: self.compaction,
             peer_row_controls: self.peer_row_controls,
             peer_row_revision: self.peer_row_revision,
+            effort: self.effort,
             persist: Default::default(),
         };
         // Discard marked rows before either migration, including externally
@@ -1467,6 +1476,44 @@ mod tests {
         assert!(conv.plans.is_empty());
     }
 
+    /// Story 22.2: the effort is stored as its config spelling; an unset one adds no key,
+    /// and a file written before the field existed loads as unset.
+    #[test]
+    fn story22_2_effort_round_trips_and_an_unset_one_leaves_the_bytes_unchanged() {
+        use crate::domain::models::reasoning::{Effort, Reasoning};
+        let mut conv = Conversation {
+            id: "c".into(),
+            ..Default::default()
+        };
+        let unset = serde_json::to_string(&PersistedConversation::from_conversation(&conv))
+            .expect("serialize");
+        assert!(!unset.contains("effort"), "{unset}");
+        let legacy: PersistedConversation = serde_json::from_str(&unset).expect("legacy file");
+        assert_eq!(legacy.to_conversation().effort, None);
+        for chosen in [
+            Reasoning::ModelDefault,
+            Reasoning::Off,
+            Reasoning::Effort(Effort::Xhigh),
+        ] {
+            conv.effort = Some(chosen);
+            let json = serde_json::to_string(&PersistedConversation::from_conversation(&conv))
+                .expect("serialize");
+            assert!(
+                json.contains(&format!("\"effort\":\"{}\"", chosen.as_str())),
+                "{json}"
+            );
+            let restored: PersistedConversation = serde_json::from_str(&json).expect("restore");
+            assert_eq!(restored.to_conversation().effort, Some(chosen));
+        }
+        // Only the enum spellings load: a hand-edited file cannot smuggle another value in.
+        assert!(
+            serde_json::from_str::<PersistedConversation>(
+                r#"{"id":"c","title":"","messages":[],"createdAt":0,"effort":"ludicrous"}"#
+            )
+            .is_err()
+        );
+    }
+
     // Story 6-1a AC4: round-trip with one plan inserted preserves the data
     #[test]
     fn test_conversation_round_trip_with_plan() {
@@ -1486,6 +1533,7 @@ mod tests {
             compaction: None,
             peer_row_controls: Default::default(),
             peer_row_revision: 0,
+            effort: None,
             persist: Default::default(),
         };
         let plan = Plan {
@@ -1546,6 +1594,7 @@ mod tests {
             compaction: None,
             peer_row_controls: Default::default(),
             peer_row_revision: 0,
+            effort: None,
             persist: Default::default(),
         };
         let persisted = PersistedConversation::from_conversation(&conversation);

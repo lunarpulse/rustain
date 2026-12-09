@@ -603,6 +603,7 @@ async fn test_e2e_crash_detection_full_cycle() {
         compaction: None,
         peer_row_controls: Default::default(),
         peer_row_revision: 0,
+        effort: None,
         persist: Default::default(),
     };
 
@@ -663,6 +664,7 @@ async fn test_e2e_recovery_n_saves_clean_exit() {
         compaction: None,
         peer_row_controls: Default::default(),
         peer_row_revision: 0,
+        effort: None,
         persist: Default::default(),
     };
 

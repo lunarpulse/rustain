@@ -204,6 +204,13 @@ pub fn render(frame: &mut Frame, area: Rect, state: &ModelSelectorState, theme: 
             if let Some(status) = discovery {
                 parts.push(ModalPart::Notice(wrapped(&status, muted, width)));
             }
+            if let Some(preview) = state.selected().and_then(|(provider, model)| {
+                state
+                    .effort_preview
+                    .get(&(provider.to_owned(), model.model_id.clone()))
+            }) {
+                parts.push(ModalPart::Notice(wrapped(preview, muted, width)));
+            }
             if state.selected().is_some_and(|(_, model)| model.stale) {
                 parts.push(ModalPart::Notice(wrapped(
                     "Credential rejected — requests will fail until you sign in again.",
@@ -521,6 +528,49 @@ mod tests {
             assert_eq!(buffer.cell((modal.right() - 1, y)).unwrap().symbol(), "│");
         }
         text
+    }
+
+    /// Story 22.2: the highlighted model's "effort if selected" line shows beside the picker's
+    /// rows, only for the model that is highlighted, and not at all when none was computed.
+    #[test]
+    fn story22_2_the_picker_shows_the_effort_for_the_highlighted_model_only() {
+        let mut state = ModelSelectorState::new();
+        state.initialize(
+            vec![catalog_column("prov", "Prov", 2)],
+            "prov",
+            "catalog-model-0",
+        );
+        let draw = |state: &ModelSelectorState| {
+            let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            term.draw(|frame| render(frame, frame.area(), state, &theme()))
+                .unwrap();
+            inner_text(&term)
+        };
+        assert!(!draw(&state).contains("Effort if selected"));
+        for (model, text) in [
+            ("catalog-model-0", "Effort if selected: high"),
+            (
+                "catalog-model-1",
+                "Effort if selected: default (high asked; the model does not reason)",
+            ),
+        ] {
+            state
+                .effort_preview
+                .insert(("prov".to_string(), model.to_string()), text.to_string());
+        }
+        let first = draw(&state);
+        let plain = first.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(plain.contains("Effort if selected: high"), "{first}");
+        assert!(!plain.contains("does not reason"), "{first}");
+        state.navigate_model(crate::adapters::tui::state::Direction::Down);
+        let second = draw(&state)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            second.contains("Effort if selected: default (high asked; the model does not reason)"),
+            "{second}"
+        );
     }
 
     #[test]

@@ -3180,6 +3180,7 @@ mod tests {
             compaction: None,
             peer_row_controls: Default::default(),
             peer_row_revision: 0,
+            effort: None,
             persist: Default::default(),
         }
     }
@@ -4772,6 +4773,7 @@ mod tests {
             compaction: None,
             peer_row_controls: Default::default(),
             peer_row_revision: 0,
+            effort: None,
             persist: Default::default(),
         };
 
@@ -4792,6 +4794,57 @@ mod tests {
         assert_eq!(forked.plans.len(), 1, "only plan-a should survive");
         assert!(forked.plans.contains_key("plan-a"));
         assert!(!forked.plans.contains_key("plan-b"));
+    }
+
+    /// Story 22.2: a conversation's effort survives save and resume, and a fork starts
+    /// from its parent's choice (a conversation that never chose one stays unset).
+    #[tokio::test]
+    async fn story22_2_effort_survives_save_resume_and_fork() {
+        use crate::domain::models::checkpoint::CheckpointId;
+        use crate::domain::models::reasoning::{Effort, Reasoning};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = FileSystemStorage::new(tmp.path().join("sessions"));
+        let message = |id: &str, role| ChatMessage {
+            id: id.to_string(),
+            role,
+            content: id.to_string(),
+            created_at: 1700000000,
+            ..Default::default()
+        };
+        for (id, effort) in [
+            ("chose", Some(Reasoning::Effort(Effort::High))),
+            ("never", None),
+        ] {
+            let source = Conversation {
+                id: id.to_string(),
+                messages: vec![
+                    message("m1", MessageRole::User),
+                    message("m2", MessageRole::Assistant),
+                ],
+                created_at: 1700000000,
+                updated_at: 1700000000,
+                effort,
+                ..Default::default()
+            };
+            storage.save_conversation(&source).await.unwrap();
+            let resumed = storage
+                .load_conversation(id)
+                .await
+                .unwrap()
+                .expect("resumed");
+            assert_eq!(resumed.effort, effort, "{id}: resume");
+            let forked_id = storage
+                .fork_at_checkpoint(id, CheckpointId(1))
+                .await
+                .unwrap();
+            let forked = storage
+                .load_conversation(&forked_id)
+                .await
+                .unwrap()
+                .expect("fork");
+            assert_eq!(forked.effort, effort, "{id}: fork");
+        }
     }
 
     #[tokio::test]
@@ -4913,6 +4966,7 @@ mod tests {
             compaction: None,
             peer_row_controls: Default::default(),
             peer_row_revision: 0,
+            effort: None,
             persist: Default::default(),
         };
 
