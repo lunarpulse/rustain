@@ -1294,10 +1294,10 @@ async fn k10_an_edited_local_reload_drops_the_signatures() {
             .find(|message| message.role == MessageRole::Assistant)
             .expect("the reloaded assistant row");
         assert_eq!(
-            assistant.content, "TV",
-            "the TUI mirror's fold of [V, T]: thinking commits before the answer (21-9 D2)"
+            assistant.content, "V",
+            "the TUI mirror is the answer alone; thinking stays in its Reasoning part (22-0b)"
         );
-        assistant.content = "VT edited".into();
+        assistant.content = "V edited".into();
     })
     .await;
     assert!(signatures(&body(&post)).is_empty(), "{post}");
@@ -1310,7 +1310,7 @@ async fn k10_an_edited_local_reload_drops_the_signatures() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|part| part["text"] == "VT edited"),
+            .any(|part| part["text"] == "V edited"),
         "{post}"
     );
 }
