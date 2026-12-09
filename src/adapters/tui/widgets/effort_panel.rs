@@ -94,6 +94,10 @@ pub fn render(frame: &mut Frame, area: Rect, state: &EffortPanelState, theme: &T
         }
     }
     lines.push(Line::from(Span::styled(
+        "Shown for the selected model; a routed or agent model resolves the same request on its own.",
+        muted,
+    )));
+    lines.push(Line::from(Span::styled(
         "Higher effort may use more time and tokens.",
         muted,
     )));

@@ -1506,11 +1506,15 @@ mod tests {
             assert_eq!(restored.to_conversation().effort, Some(chosen));
         }
         // Only the enum spellings load: a hand-edited file cannot smuggle another value in.
+        let error = serde_json::from_str::<PersistedConversation>(
+            r#"{"id":"c","title":"","messages":[],"createdAt":0,"effort":"ludicrous\u001b[31m"}"#,
+        )
+        .expect_err("not an effort")
+        .to_string();
+        assert!(error.contains("not a valid effort value"), "{error}");
         assert!(
-            serde_json::from_str::<PersistedConversation>(
-                r#"{"id":"c","title":"","messages":[],"createdAt":0,"effort":"ludicrous"}"#
-            )
-            .is_err()
+            !error.contains("ludicrous") && !error.contains('\u{1b}'),
+            "{error}"
         );
     }
 

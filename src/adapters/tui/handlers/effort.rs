@@ -95,6 +95,12 @@ pub fn refresh_view(
     let resolved = resolve(state, info, config, requested(conversation, config));
     let limit = options(state, info, config).limit;
     state.effort_view.store(facts, resolved, limit);
+    // An open panel follows the facts (a running turn, a catalogue refresh, a model switch).
+    if state.effort_panel.options.is_some()
+        && crate::adapters::tui::presentation::is_open(state, Surface::EffortPanel)
+    {
+        snapshot(state, info, config, conversation, turn_running);
+    }
 }
 
 /// Fill the model selector's "effort if selected" lines for the conversation's
@@ -157,6 +163,17 @@ pub fn preview_text(
     }
 }
 
+/// A provider- or config-controlled name as one plain display line of at most `max` cells:
+/// control characters and line breaks never reach the terminal, and a long one is clipped.
+pub fn display_line(text: &str, max: usize) -> String {
+    let clean: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    crate::adapters::tui::text_geometry::ellipsize(&clean, max, "...").into_owned()
+}
+
 /// Open `/effort`, or refresh it in place when it is already open.
 pub fn open_panel(
     state: &mut TuiState,
@@ -183,16 +200,21 @@ pub fn snapshot(
     let value = requested(conversation, config);
     let resolved = resolve(state, info, config, value);
     let options = options(state, info, config);
-    let selected = options
-        .levels
-        .iter()
-        .position(|level| *level == value)
+    // The cursor stays on the level it was on (by value) when the facts change under it.
+    let kept = state.effort_panel.selected_value();
+    let selected = [kept, Some(value)]
+        .into_iter()
+        .flatten()
+        .find_map(|wanted| options.levels.iter().position(|level| *level == wanted))
         .unwrap_or(0);
     state.effort_panel = EffortPanelState {
-        model: format!(
-            "{}/{}",
-            info.active_delegate_id(),
-            next_model(state, config)
+        model: display_line(
+            &format!(
+                "{}/{}",
+                info.active_delegate_id(),
+                next_model(state, config)
+            ),
+            60,
         ),
         requested: resolved.requested,
         effective: resolved.effective,
@@ -610,6 +632,66 @@ mod tests {
             "Effort if selected: high? (would send high, unverified)"
         );
         assert_eq!(preview("exact"), "Effort if selected: high.");
+    }
+
+    #[test]
+    fn story22_2_a_provider_controlled_model_id_is_one_clipped_plain_line() {
+        let line = display_line("evil\u{1b}[31m\nsecond\tline\u{7}", 60);
+        assert_eq!(line, "evil [31m second line");
+        let long = display_line(&"m".repeat(200), 40);
+        assert!(
+            long.chars().count() <= 40 && long.ends_with("..."),
+            "{long}"
+        );
+    }
+
+    #[test]
+    fn story22_2_an_open_panel_follows_the_facts_and_keeps_its_cursor_by_value() {
+        let info = Info {
+            provider: provider(Some(tiers(
+                &[Effort::Low, Effort::Medium, Effort::High],
+                true,
+            ))),
+        };
+        let mut state = TuiState::new(80, 24);
+        let config = config_with_model();
+        let mut conversation = Conversation {
+            id: "c".into(),
+            ..Conversation::default()
+        };
+        open_panel(&mut state, &info, &config, &conversation, false);
+        let high = state
+            .effort_panel
+            .levels()
+            .iter()
+            .position(|level| *level == HIGH)
+            .expect("high");
+        state.effort_panel.selected = high;
+        state
+            .turn_effort
+            .insert("c".into(), Reasoning::Effort(Effort::Low));
+        refresh_view(&mut state, &info, &config, &conversation, true);
+        assert_eq!(
+            state.effort_panel.running_turn,
+            Some(Reasoning::Effort(Effort::Low))
+        );
+        assert_eq!(
+            state.effort_panel.selected_value(),
+            Some(HIGH),
+            "cursor kept by value"
+        );
+        // The catalogue refresh drops `high` from the model: the cursor falls back to the request.
+        let narrow = Info {
+            provider: provider(Some(tiers(&[Effort::Low], true))),
+        };
+        conversation.effort = Some(Reasoning::Effort(Effort::Low));
+        state.effort_view.invalidate();
+        refresh_view(&mut state, &narrow, &config, &conversation, true);
+        assert_eq!(
+            state.effort_panel.selected_value(),
+            Some(Reasoning::Effort(Effort::Low))
+        );
+        assert!(!state.effort_panel.levels().contains(&HIGH));
     }
 
     #[test]
