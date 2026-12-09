@@ -18,6 +18,9 @@ struct Page {
 struct Item {
     id: String,
     display_name: Option<String>,
+    /// Read defensively: a shape this build does not know must never break discovery.
+    #[serde(default)]
+    capabilities: Option<serde_json::Value>,
 }
 
 impl AnthropicAdapter {
@@ -35,6 +38,7 @@ impl AnthropicAdapter {
         let mut auth_retried = false;
         let mut after: Option<String> = None;
         let mut models = Vec::new();
+        let mut traits = std::collections::HashMap::new();
         let filter = compile_filter_patterns(model_filter);
         for _ in 0..5 {
             let page: Page =
@@ -85,7 +89,15 @@ impl AnthropicAdapter {
                 .or_else(|| page.data.last().map(|item| item.id.clone()));
             for item in page.data {
                 if !is_noise_model_id(&item.id) && matches_any(&filter, &item.id) {
+                    let discovered = item
+                        .capabilities
+                        .as_ref()
+                        .and_then(|caps| super::thinking::discovered(&item.id, caps));
+                    if let Some((_, model_traits)) = &discovered {
+                        traits.insert(item.id.clone(), *model_traits);
+                    }
                     models.push(ModelRecord {
+                        reasoning: discovered.map(|(fact, _)| fact),
                         model_id: item.id,
                         display_name: item.display_name,
                         ..Default::default()
@@ -93,6 +105,7 @@ impl AnthropicAdapter {
                 }
             }
             if !page.has_more {
+                self.thinking_traits.store(std::sync::Arc::new(traits));
                 // Stamp the credential this request actually sent, including a
                 // fallthrough past a stale row whose refresh failed.
                 return Ok(DiscoveredModels {

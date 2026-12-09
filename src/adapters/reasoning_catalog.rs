@@ -31,10 +31,90 @@ fn openai_family(model_id: &str) -> Option<ReasoningCapability> {
     })
 }
 
+/// How an Anthropic model takes thinking on the Messages wire (Story 22.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThinkingMode {
+    /// `thinking:{type:adaptive}` with the tier in `output_config.effort`.
+    Adaptive,
+    /// `thinking:{type:enabled,budget_tokens}`; the tier picks a budget (D4).
+    Manual,
+}
+
+/// The wire traits of one Anthropic model, beside its effort capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThinkingTraits {
+    pub mode: ThinkingMode,
+    /// Adaptive models carry the tier in `output_config.effort`.
+    pub effort_param: bool,
+    /// The model rejects non-default sampling parameters whatever the thinking.
+    pub rejects_sampling: bool,
+}
+
+impl ThinkingTraits {
+    /// An id no layer knows: the current API shape (adaptive + effort).
+    pub const UNKNOWN: ThinkingTraits = ThinkingTraits {
+        mode: ThinkingMode::Adaptive,
+        effort_param: true,
+        rejects_sampling: false,
+    };
+}
+
+const ADAPTIVE_NO_XHIGH: &[Effort] = &[
+    Effort::Minimal,
+    Effort::Low,
+    Effort::Medium,
+    Effort::High,
+    Effort::Max,
+];
+const ADAPTIVE_ALL: &[Effort] = &Effort::ALL;
+
+/// Anthropic's documented thinking matrix (A1/A3/A4), exact ids and the dated
+/// snapshots of the same models only. Manual models take every tier as a
+/// budget (D4); adaptive ones take the tiers the vendor lists, `minimal`
+/// being sent as `low`.
+pub fn anthropic_row(model_id: &str) -> Option<(ThinkingTraits, ReasoningCapability)> {
+    let manual = (
+        ThinkingTraits {
+            mode: ThinkingMode::Manual,
+            effort_param: false,
+            rejects_sampling: false,
+        },
+        reasons(&Effort::ALL, None, true),
+    );
+    let adaptive = |efforts: &[Effort], rejects_sampling| {
+        (
+            ThinkingTraits {
+                mode: ThinkingMode::Adaptive,
+                effort_param: true,
+                rejects_sampling,
+            },
+            reasons(efforts, Some(Effort::High), true),
+        )
+    };
+    Some(match model_id {
+        "claude-opus-4-0"
+        | "claude-opus-4-20250514"
+        | "claude-opus-4-1"
+        | "claude-opus-4-1-20250805"
+        | "claude-opus-4-5"
+        | "claude-opus-4-5-20251101"
+        | "claude-sonnet-4-0"
+        | "claude-sonnet-4-20250514"
+        | "claude-sonnet-4-5"
+        | "claude-sonnet-4-5-20250929"
+        | "claude-haiku-4-5"
+        | "claude-haiku-4-5-20251001" => manual,
+        "claude-opus-4-6" | "claude-sonnet-4-6" => adaptive(ADAPTIVE_NO_XHIGH, false),
+        "claude-opus-4-7" => adaptive(ADAPTIVE_ALL, true),
+        _ => return None,
+    })
+}
+
 /// The documented capability of `model_id` on the provider `kind`, if any.
 pub fn bundled_reasoning(kind: &str, model_id: &str) -> Option<ReasoningFact> {
     let capability = match kind {
         "openai" => openai_family(model_id),
+        "anthropic" => anthropic_row(model_id).map(|(_, capability)| capability),
         "github-copilot" => match model_id {
             "gpt-4.1" | "gpt-4o" => Some(ReasoningCapability::NonReasoning),
             other => openai_family(other),
@@ -80,5 +160,25 @@ mod tests {
             Some(reasons(LOW_TO_HIGH, None, false))
         );
         assert_eq!(get("openai-codex", "gpt-6-sol"), None);
+    }
+
+    #[test]
+    fn story22_3_anthropic_rows_are_exact_ids_with_their_wire_mode() {
+        let row = |id| anthropic_row(id).map(|(traits, _)| traits.mode);
+        assert_eq!(row("claude-haiku-4-5"), Some(ThinkingMode::Manual));
+        assert_eq!(row("claude-sonnet-4-6"), Some(ThinkingMode::Adaptive));
+        // No family-substring rule: a longer or newer id is unknown.
+        assert_eq!(row("claude-sonnet-4-6-preview"), None);
+        assert_eq!(row("claude-opus-5"), None);
+        assert_eq!(bundled_reasoning("anthropic", "claude-opus-5"), None);
+        // Only Opus 4.7 offers xhigh among the bundled adaptive rows.
+        let tiers = |id| match anthropic_row(id).unwrap().1 {
+            ReasoningCapability::Reasoning(support) => support.efforts,
+            other => panic!("{other:?}"),
+        };
+        assert!(tiers("claude-opus-4-7").contains(Effort::Xhigh));
+        assert!(!tiers("claude-opus-4-6").contains(Effort::Xhigh));
+        assert!(anthropic_row("claude-opus-4-7").unwrap().0.rejects_sampling);
+        assert_eq!(bundled_reasoning("openai", "claude-opus-4-7"), None);
     }
 }

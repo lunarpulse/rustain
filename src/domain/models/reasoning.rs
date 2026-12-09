@@ -333,6 +333,10 @@ pub enum Adjustment {
     NotYetSupported,
     /// The capability is unknown: the request is sent as asked.
     Unverified,
+    /// The provider could not use the requested thinking for this request (no
+    /// room under the output limit, or earlier thinking of an in-flight tool
+    /// loop cannot be replayed to this model and account); it ran without.
+    ThinkingSkipped,
 }
 
 impl Adjustment {
@@ -345,6 +349,9 @@ impl Adjustment {
             Adjustment::NotApplicable => "the model does not reason",
             Adjustment::NotYetSupported => "effort is not supported for this provider yet",
             Adjustment::Unverified => "the model's effort support is not known; sent as asked",
+            Adjustment::ThinkingSkipped => {
+                "thinking could not be used for this request (no output room, or the earlier thinking of this tool loop cannot be replayed)"
+            }
         }
     }
 }

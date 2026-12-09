@@ -1,9 +1,10 @@
 //! Transforms SSE frames into domain `StreamChunk` values.
 //! Accumulates tool input JSON internally; domain only sees complete tool calls.
 
-use crate::domain::models::{StopReason, StreamChunk, UsageInfo};
+use crate::domain::models::{ProviderReplayItem, StopReason, StreamChunk, UsageInfo};
 
 use super::sse::SseFrame;
+use super::thinking;
 use super::types::{AnthropicEvent, ContentBlockInfo, DeltaType, InputUsage};
 
 /// Internal state for accumulating tool call data across multiple SSE events.
@@ -11,6 +12,61 @@ struct ToolAccumulator {
     id: String,
     name: String,
     input_json: String,
+}
+
+/// What a response's replay items are stamped with (Story 22.3): the model that
+/// produced them, the sending credential's replay scope and the prefix digest
+/// the request was bound to.
+pub struct ReplayOwner {
+    pub model: String,
+    pub scope: String,
+    pub prefix: String,
+}
+
+/// A thinking block being assembled from its deltas.
+enum PendingBlock {
+    Thinking { thinking: String, signature: String },
+    Redacted { data: String },
+}
+
+/// Thinking capture for one response.
+struct Capture {
+    owner: ReplayOwner,
+    pending: std::collections::HashMap<usize, PendingBlock>,
+    /// Finished blocks, in stream order.
+    blocks: Vec<serde_json::Value>,
+    /// A text or tool_use block has started: a later thinking block is
+    /// interleaved and cannot lead its message.
+    content_seen: bool,
+    /// False once any block cannot be replayed intact: the response then
+    /// stores none, never a partial prefix.
+    intact: bool,
+}
+
+impl Capture {
+    fn finish(&mut self, index: usize) {
+        let Some(pending) = self.pending.remove(&index) else {
+            return;
+        };
+        let block = match pending {
+            PendingBlock::Thinking {
+                thinking,
+                signature,
+            } if !signature.is_empty() => serde_json::json!({
+                "type": "thinking",
+                "thinking": thinking,
+                "signature": signature,
+            }),
+            PendingBlock::Redacted { data } if !data.is_empty() => {
+                serde_json::json!({"type": "redacted_thinking", "data": data})
+            }
+            _ => {
+                self.intact = false;
+                return;
+            }
+        };
+        self.blocks.push(block);
+    }
 }
 
 /// Converts SSE frames into domain StreamChunk values.
@@ -32,6 +88,8 @@ pub struct StreamTransformer {
     /// a distinct terminal, never an answer and never a provider fault.
     refused: bool,
     claude_code: bool,
+    /// Signed thinking, captured only when the request had thinking on.
+    capture: Option<Capture>,
 }
 
 impl Default for StreamTransformer {
@@ -49,7 +107,20 @@ impl StreamTransformer {
             pending_stop_reason: None,
             refused: false,
             claude_code: false,
+            capture: None,
         }
+    }
+
+    /// Capture this response's signed thinking as replay items for `owner`.
+    pub fn capturing(mut self, owner: ReplayOwner) -> Self {
+        self.capture = Some(Capture {
+            owner,
+            pending: std::collections::HashMap::new(),
+            blocks: Vec::new(),
+            content_seen: false,
+            intact: true,
+        });
+        self
     }
 
     pub fn with_profile(claude_code: bool) -> Self {
@@ -72,6 +143,34 @@ impl StreamTransformer {
             },
             session_id: None,
         }
+    }
+
+    /// The completed response's signed thinking, in stream order; none when any
+    /// block could not be kept intact.
+    fn replay_items(&mut self) -> Vec<StreamChunk> {
+        let Some(capture) = self.capture.take() else {
+            return vec![];
+        };
+        if !capture.intact || !capture.pending.is_empty() {
+            return vec![];
+        }
+        let ReplayOwner {
+            model,
+            scope,
+            prefix,
+        } = capture.owner;
+        capture
+            .blocks
+            .into_iter()
+            .map(|block| StreamChunk::ProviderReplay {
+                item: ProviderReplayItem {
+                    provider: thinking::PROVIDER_KIND.to_owned(),
+                    model: model.clone(),
+                    payload: std::sync::Arc::new(thinking::payload(block, &prefix)),
+                    scope: Some(scope.clone()),
+                },
+            })
+            .collect()
     }
 
     /// Transform an SSE frame into zero or more domain StreamChunks.
@@ -100,8 +199,16 @@ impl StreamTransformer {
                 index,
                 content_block,
             } => match content_block {
-                ContentBlockInfo::Text { .. } => vec![],
+                ContentBlockInfo::Text { .. } => {
+                    if let Some(capture) = &mut self.capture {
+                        capture.content_seen = true;
+                    }
+                    vec![]
+                }
                 ContentBlockInfo::ToolUse { id, name } => {
+                    if let Some(capture) = &mut self.capture {
+                        capture.content_seen = true;
+                    }
                     let name = if self.claude_code {
                         name.strip_prefix('_').unwrap_or(&name).to_owned()
                     } else {
@@ -117,7 +224,31 @@ impl StreamTransformer {
                     );
                     vec![]
                 }
-                ContentBlockInfo::Thinking { .. } => vec![],
+                ContentBlockInfo::Thinking {
+                    thinking,
+                    signature,
+                } => {
+                    if let Some(capture) = &mut self.capture {
+                        capture.intact &= !capture.content_seen;
+                        capture.pending.insert(
+                            index,
+                            PendingBlock::Thinking {
+                                thinking,
+                                signature: signature.unwrap_or_default(),
+                            },
+                        );
+                    }
+                    vec![]
+                }
+                ContentBlockInfo::RedactedThinking { data } => {
+                    if let Some(capture) = &mut self.capture {
+                        capture.intact &= !capture.content_seen;
+                        capture
+                            .pending
+                            .insert(index, PendingBlock::Redacted { data });
+                    }
+                    vec![]
+                }
             },
 
             AnthropicEvent::ContentBlockDelta { index, delta } => match delta {
@@ -131,17 +262,37 @@ impl StreamTransformer {
                     }
                     vec![]
                 }
-                DeltaType::ThinkingDelta { thinking } => vec![StreamChunk::Thinking {
-                    content: thinking,
-                    parent_tool_use_id: None,
-                }],
-                DeltaType::SignatureDelta { .. } => {
-                    // Extended thinking verification — ignored
+                DeltaType::ThinkingDelta { thinking } => {
+                    if let Some(PendingBlock::Thinking { thinking: text, .. }) = self
+                        .capture
+                        .as_mut()
+                        .and_then(|capture| capture.pending.get_mut(&index))
+                    {
+                        text.push_str(&thinking);
+                    }
+                    vec![StreamChunk::Thinking {
+                        content: thinking,
+                        parent_tool_use_id: None,
+                    }]
+                }
+                DeltaType::SignatureDelta { signature } => {
+                    // The signature is the replay state: kept verbatim for the
+                    // block, never shown.
+                    if let Some(PendingBlock::Thinking { signature: sig, .. }) = self
+                        .capture
+                        .as_mut()
+                        .and_then(|capture| capture.pending.get_mut(&index))
+                    {
+                        sig.push_str(&signature);
+                    }
                     vec![]
                 }
             },
 
             AnthropicEvent::ContentBlockStop { index } => {
+                if let Some(capture) = &mut self.capture {
+                    capture.finish(index);
+                }
                 if let Some(tool) = self.active_tools.remove(&index) {
                     let input: serde_json::Value = serde_json::from_str(&tool.input_json)
                         .unwrap_or_else(|e| {
@@ -195,7 +346,11 @@ impl StreamTransformer {
                         StreamChunk::TurnComplete { stop_reason },
                     ];
                 }
-                vec![StreamChunk::TurnComplete { stop_reason }]
+                // Released only with the completed message: a failed or
+                // truncated response stores no thinking.
+                let mut chunks = self.replay_items();
+                chunks.push(StreamChunk::TurnComplete { stop_reason });
+                chunks
             }
 
             AnthropicEvent::Ping {} => vec![],

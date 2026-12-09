@@ -512,9 +512,22 @@ How the value is used depends on what rustain knows about the model:
   Rustain does not guess a model's tiers from its name.
 - **ChatGPT Codex.** The subscription backend is not yet known to accept an
   effort, so none is sent and the run reports it.
-- **Anthropic, Gemini, Ollama, DeepSeek, Moonshot and Google endpoints, and
-  Copilot's Claude models.** Their
-  effort fields are not supported yet: nothing is sent and the run reports it.
+- **Anthropic (direct).** Adaptive models get `thinking: {type: adaptive}` and
+  `output_config: {effort}` (`minimal` is sent as `low`); manual-mode models get
+  `thinking: {type: enabled, budget_tokens}` from the tier (1024, 4096, 8192,
+  16384, 32768, 32768 for `minimal` … `max`), reduced to leave 1024 tokens of
+  the output limit for the answer; `off` sends `thinking: {type: disabled}`.
+  Sampling parameters are left out whenever thinking is on. The model's mode and
+  tiers come from the Models API (`capabilities.thinking` / `capabilities.effort`)
+  and a bundled table of exact model ids; an id neither knows is sent as adaptive
+  and reported as unverified. Changing effort can reset Anthropic's prompt cache.
+  With effort set, the signed thinking of a tool loop is stored with the turn
+  and sent back byte for byte, only to the same model, account and system
+  prompt/tool set; if it cannot be (another account or model), that request runs
+  without thinking and says so. With `effort` unset nothing changes.
+- **Gemini, Ollama, DeepSeek, Moonshot and Google endpoints, and Copilot's
+  Claude models.** Their effort fields are not supported yet: nothing is sent and
+  the run reports it.
 
 Whenever the value used differs from the one asked for, or is sent unverified,
 the turn says so: a notification in the TUI, a line on stderr for `ask`
@@ -523,7 +536,7 @@ two values and the reason, never a provider response.
 
 Where a model's tiers are known: models.dev (only `reasoning: false`, which marks
 a model as non-reasoning), OpenRouter's model list, and a bundled table of
-documented OpenAI, Copilot (non-Claude) and xAI models. Your own word wins over
+documented OpenAI, Copilot (non-Claude), xAI and Anthropic models. Your own word wins over
 all of them:
 
 ```toml
