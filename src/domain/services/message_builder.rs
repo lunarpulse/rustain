@@ -823,22 +823,25 @@ mod tests {
 
     #[test]
     fn an_edited_or_inconsistent_row_rebuilds_as_one_message_by_provider_id() {
-        for edit in [
-            |row: &mut ChatMessage| row.content = "edited".into(),
-            |row: &mut ChatMessage| row.content_blocks.pop().map(drop).unwrap_or(()),
-            |row: &mut ChatMessage| {
-                row.tool_calls.pop();
-            },
-        ] {
+        // An edited text keeps its (consistent) replay; spans whose counts no
+        // longer add up send none (Story 22.3: not trusted to belong to the calls).
+        type Edit = fn(&mut ChatMessage);
+        let edits: [(Edit, usize); 3] = [
+            (|row| row.content = "edited".into(), 3),
+            (|row| row.content_blocks.pop().map(drop).unwrap_or(()), 0),
+            (
+                |row| {
+                    row.tool_calls.pop();
+                },
+                0,
+            ),
+        ];
+        for (edit, replayed) in edits {
             let mut row = spanned_row();
             edit(&mut row);
             let api = build_api_messages(&conversation(vec![row.clone()]));
             assert_eq!(api[0].content, row.content);
-            assert_eq!(
-                api[0].provider_replay.len(),
-                3,
-                "every item rides the one row"
-            );
+            assert_eq!(api[0].provider_replay.len(), replayed);
             assert_eq!(
                 api[0].tool_uses[0].id, "A",
                 "provider ids survive the fallback"
@@ -896,7 +899,7 @@ mod tests {
         let api = build_api_messages(&conversation(vec![row]));
         assert_eq!(api[0].content, "Vdone");
         assert_eq!(api[0].tool_uses.len(), 3);
-        assert_eq!(api[0].provider_replay.len(), 3);
+        assert!(api[0].provider_replay.is_empty());
     }
 
     // ── split_context_prefix (Story 21.12, D12) ─────────────────────────────
