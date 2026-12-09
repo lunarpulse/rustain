@@ -462,6 +462,12 @@ impl ApprovalRuntime {
         }
 
         let sender_consent_request = is_sender_consent(&tool, &source);
+        // Lock order is session -> pending everywhere. A tool request keeps
+        // the session write guard from the grant check until it is inserted in
+        // `pending`, so a concurrent Always* grant plus sweep either sees this
+        // request pending or makes the check above see the grant: a request
+        // can never slip between the two and stay blocked despite the grant.
+        let mut session_guard = None;
         if !sender_consent_request {
             let mut set = self.session.write().await;
             if self.shut_down.load(Ordering::Acquire) {
@@ -482,6 +488,7 @@ impl ApprovalRuntime {
                 });
                 return (None, rx);
             }
+            session_guard = Some(set);
         }
 
         let consent_card = sender_consent_request.then(|| sender_consent_card(&tool, &input));
@@ -519,6 +526,7 @@ impl ApprovalRuntime {
             },
         );
         drop(pending);
+        drop(session_guard);
         let _ = self.events.send(ApprovalRuntimeEvent::Requested {
             id: id.clone(),
             source,
@@ -1286,6 +1294,64 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    /// A request racing an Always* grant must end up either auto-approved or
+    /// swept by that grant, never pending behind it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn request_racing_an_always_grant_is_never_left_pending() {
+        for _ in 0..100 {
+            let rt = make_runtime();
+            let src = || ApprovalSource::ForegroundTurn {
+                conversation_id: "c".into(),
+            };
+            let (first, _frx) = rt
+                .request(
+                    src(),
+                    "Write".into(),
+                    serde_json::json!({}),
+                    ToolRisk::Standard,
+                    None,
+                    None,
+                )
+                .await;
+            let first = first.unwrap();
+            let mut racers = Vec::new();
+            for _ in 0..8 {
+                let rt = rt.clone();
+                racers.push(tokio::spawn(async move {
+                    rt.request(
+                        ApprovalSource::ForegroundTurn {
+                            conversation_id: "c".into(),
+                        },
+                        "Write".into(),
+                        serde_json::json!({}),
+                        ToolRisk::Standard,
+                        None,
+                        None,
+                    )
+                    .await
+                }));
+            }
+            rt.resolve(
+                &first,
+                ApprovalOutcome::AlwaysTool {
+                    tool_name: "Write".into(),
+                },
+                crate::domain::models::PermissionResolution::Operator,
+            )
+            .await;
+            let mut keep = Vec::new();
+            for racer in racers {
+                keep.push(racer.await.unwrap());
+            }
+            assert!(
+                rt.pending_tool_requests(ReviewScope::AllTools)
+                    .await
+                    .is_empty(),
+                "a Write request stayed pending despite the Always grant"
+            );
+        }
     }
 
     /// A persisted `always_tools` entry for the consent pseudo-tool must not let
