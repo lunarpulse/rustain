@@ -4,6 +4,7 @@
 
 use crate::domain::models::reasoning::{
     CapabilitySource, Effort, EffortSet, ReasoningCapability, ReasoningFact, ReasoningSupport,
+    ThinkingMechanism,
 };
 
 const MINIMAL_TO_HIGH: &[Effort] = &[Effort::Minimal, Effort::Low, Effort::Medium, Effort::High];
@@ -15,6 +16,7 @@ fn reasons(efforts: &[Effort], default: Option<Effort>, can_disable: bool) -> Re
         efforts: EffortSet::of(efforts.iter().copied()),
         default,
         can_disable,
+        mechanism: None,
     })
 }
 
@@ -31,19 +33,10 @@ fn openai_family(model_id: &str) -> Option<ReasoningCapability> {
     })
 }
 
-/// How an Anthropic model takes thinking on the Messages wire (Story 22.3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ThinkingMode {
-    /// `thinking:{type:adaptive}` with the tier in `output_config.effort`.
-    Adaptive,
-    /// `thinking:{type:enabled,budget_tokens}`; the tier picks a budget (D4).
-    Manual,
-}
-
 /// The wire traits of one Anthropic model, beside its effort capability.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThinkingTraits {
-    pub mode: ThinkingMode,
+    pub mode: ThinkingMechanism,
     /// Adaptive models carry the tier in `output_config.effort`.
     pub effort_param: bool,
     /// The model rejects non-default sampling parameters whatever the thinking.
@@ -53,7 +46,7 @@ pub struct ThinkingTraits {
 impl ThinkingTraits {
     /// An id no layer knows: the current API shape (adaptive + effort).
     pub const UNKNOWN: ThinkingTraits = ThinkingTraits {
-        mode: ThinkingMode::Adaptive,
+        mode: ThinkingMechanism::Adaptive,
         effort_param: true,
         rejects_sampling: false,
     };
@@ -68,6 +61,21 @@ const ADAPTIVE_NO_XHIGH: &[Effort] = &[
 ];
 const ADAPTIVE_ALL: &[Effort] = &Effort::ALL;
 
+fn with_mechanism(
+    capability: ReasoningCapability,
+    mechanism: ThinkingMechanism,
+) -> ReasoningCapability {
+    match capability {
+        ReasoningCapability::Reasoning(support) => {
+            ReasoningCapability::Reasoning(ReasoningSupport {
+                mechanism: Some(mechanism),
+                ..support
+            })
+        }
+        other => other,
+    }
+}
+
 /// Anthropic's documented thinking matrix (A1/A3/A4), exact ids and the dated
 /// snapshots of the same models only. Manual models take every tier as a
 /// budget (D4); adaptive ones take the tiers the vendor lists, `minimal`
@@ -75,20 +83,23 @@ const ADAPTIVE_ALL: &[Effort] = &Effort::ALL;
 pub fn anthropic_row(model_id: &str) -> Option<(ThinkingTraits, ReasoningCapability)> {
     let manual = (
         ThinkingTraits {
-            mode: ThinkingMode::Manual,
+            mode: ThinkingMechanism::Manual,
             effort_param: false,
             rejects_sampling: false,
         },
-        reasons(&Effort::ALL, None, true),
+        with_mechanism(reasons(&Effort::ALL, None, true), ThinkingMechanism::Manual),
     );
     let adaptive = |efforts: &[Effort], rejects_sampling| {
         (
             ThinkingTraits {
-                mode: ThinkingMode::Adaptive,
+                mode: ThinkingMechanism::Adaptive,
                 effort_param: true,
                 rejects_sampling,
             },
-            reasons(efforts, Some(Effort::High), true),
+            with_mechanism(
+                reasons(efforts, Some(Effort::High), true),
+                ThinkingMechanism::Adaptive,
+            ),
         )
     };
     Some(match model_id {
@@ -165,8 +176,8 @@ mod tests {
     #[test]
     fn story22_3_anthropic_rows_are_exact_ids_with_their_wire_mode() {
         let row = |id| anthropic_row(id).map(|(traits, _)| traits.mode);
-        assert_eq!(row("claude-haiku-4-5"), Some(ThinkingMode::Manual));
-        assert_eq!(row("claude-sonnet-4-6"), Some(ThinkingMode::Adaptive));
+        assert_eq!(row("claude-haiku-4-5"), Some(ThinkingMechanism::Manual));
+        assert_eq!(row("claude-sonnet-4-6"), Some(ThinkingMechanism::Adaptive));
         // No family-substring rule: a longer or newer id is unknown.
         assert_eq!(row("claude-sonnet-4-6-preview"), None);
         assert_eq!(row("claude-opus-5"), None);

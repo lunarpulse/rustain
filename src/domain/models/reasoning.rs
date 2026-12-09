@@ -214,6 +214,16 @@ impl<'de> Deserialize<'de> for EffortSet {
     }
 }
 
+/// How a provider that has more than one takes thinking on its wire. Part of the
+/// capability fact so it is cached and published with the catalogue it came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ThinkingMechanism {
+    /// The model decides; the tier is a separate effort field.
+    Adaptive,
+    /// The caller gives a token budget.
+    Manual,
+}
+
 /// What a model is known to do with reasoning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ReasoningSupport {
@@ -224,6 +234,9 @@ pub struct ReasoningSupport {
     pub default: Option<Effort>,
     /// `false` = mandatory reasoning.
     pub can_disable: bool,
+    /// The wire mechanism, where the provider offers more than one (Anthropic).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanism: Option<ThinkingMechanism>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -311,6 +324,7 @@ impl ModelReasoningOverride {
                 efforts,
                 default: known.and_then(|support| support.default),
                 can_disable,
+                mechanism: known.and_then(|support| support.mechanism),
             }),
             CapabilitySource::Configured,
         ))
@@ -506,6 +520,7 @@ mod tests {
             efforts: EffortSet::of(efforts.iter().copied()),
             default: None,
             can_disable,
+            mechanism: None,
         })
     }
 

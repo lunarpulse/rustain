@@ -798,6 +798,7 @@ mod tests {
             efforts: efforts.iter().copied().collect(),
             default: None,
             can_disable: true,
+            mechanism: None,
         })
     }
 

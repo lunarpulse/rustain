@@ -1434,6 +1434,7 @@ fn story22_1a_i1_a_request_with_effort_unset_is_identical_across_catalogue_facts
                         efforts: EffortSet::of([Effort::Low, Effort::High]),
                         default: None,
                         can_disable: false,
+                        mechanism: None,
                     }),
                     CapabilitySource::Bundled,
                 )

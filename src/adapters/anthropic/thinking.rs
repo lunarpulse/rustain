@@ -15,11 +15,11 @@
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::adapters::reasoning_catalog::{ThinkingMode, ThinkingTraits, anthropic_row};
+use crate::adapters::reasoning_catalog::{ThinkingTraits, anthropic_row};
 use crate::domain::models::Message;
 use crate::domain::models::reasoning::{
     CapabilitySource, Effort, EffortSet, Reasoning, ReasoningCapability, ReasoningFact,
-    ReasoningSupport,
+    ReasoningSupport, ThinkingMechanism,
 };
 
 pub(super) const PROVIDER_KIND: &str = "anthropic";
@@ -92,14 +92,14 @@ pub fn plan(reasoning: Reasoning, traits: ThinkingTraits, max_tokens: u32) -> Pl
             ..Plan::default()
         },
         Reasoning::Effort(effort) => match traits.mode {
-            ThinkingMode::Adaptive => Plan {
+            ThinkingMechanism::Adaptive => Plan {
                 thinking: Some(ThinkingParam::Adaptive),
                 output_config: traits.effort_param.then(|| OutputConfig {
                     effort: wire_effort(effort),
                 }),
                 skipped: false,
             },
-            ThinkingMode::Manual => {
+            ThinkingMechanism::Manual => {
                 let wanted = BUDGETS[effort as usize];
                 let budget = wanted.min(max_tokens.saturating_sub(ANSWER_HEADROOM));
                 if budget < MIN_BUDGET {
@@ -119,36 +119,34 @@ pub fn plan(reasoning: Reasoning, traits: ThinkingTraits, max_tokens: u32) -> Pl
     }
 }
 
-/// The reasoning fact and wire traits one `/v1/models` entry's `capabilities`
-/// state (A1/A3), or `None` when it says nothing about thinking. Fields the
-/// vendor does not state fall back to the bundled exact-id row, else to the
+/// The reasoning fact one `/v1/models` entry's `capabilities` state (A1/A3), or
+/// `None` when it says nothing about thinking. The wire mechanism travels in the
+/// fact, so it is cached and published with the catalogue it came from. Fields
+/// the vendor does not state fall back to the bundled exact-id row, else to the
 /// current API shape.
-pub fn discovered(model_id: &str, capabilities: &Value) -> Option<(ReasoningFact, ThinkingTraits)> {
+pub fn discovered(model_id: &str, capabilities: &Value) -> Option<ReasoningFact> {
     let flag = |pointer: &str| capabilities.pointer(pointer)?.as_bool();
     let thinking = flag("/thinking/supported")?;
     let bundled = anthropic_row(model_id);
     let traits = bundled.map_or(ThinkingTraits::UNKNOWN, |(traits, _)| traits);
     if !thinking {
-        return Some((
-            ReasoningFact::new(
-                ReasoningCapability::NonReasoning,
-                CapabilitySource::Discovered,
-            ),
-            traits,
+        return Some(ReasoningFact::new(
+            ReasoningCapability::NonReasoning,
+            CapabilitySource::Discovered,
         ));
     }
     let adaptive = flag("/thinking/types/adaptive/supported");
     let enabled = flag("/thinking/types/enabled/supported");
-    let mode = match (adaptive, enabled) {
-        (Some(true), _) => ThinkingMode::Adaptive,
-        (_, Some(true)) => ThinkingMode::Manual,
+    let mechanism = match (adaptive, enabled) {
+        (Some(true), _) => ThinkingMechanism::Adaptive,
+        (_, Some(true)) => ThinkingMechanism::Manual,
         _ => traits.mode,
     };
     let effort = flag("/effort/supported");
-    let tiers: EffortSet = match mode {
+    let tiers: EffortSet = match mechanism {
         // A manual model takes every tier as a budget (D4).
-        ThinkingMode::Manual => Effort::ALL.into_iter().collect(),
-        ThinkingMode::Adaptive => match effort {
+        ThinkingMechanism::Manual => Effort::ALL.into_iter().collect(),
+        ThinkingMechanism::Adaptive => match effort {
             Some(true) => {
                 let listed = |tier: &str| flag(&format!("/effort/{tier}/supported")) == Some(true);
                 let mut set: EffortSet = [
@@ -180,29 +178,46 @@ pub fn discovered(model_id: &str, capabilities: &Value) -> Option<(ReasoningFact
         }
         _ => (true, None),
     };
-    let traits = ThinkingTraits {
-        mode,
-        effort_param: mode == ThinkingMode::Adaptive && effort.unwrap_or(traits.effort_param),
-        rejects_sampling: traits.rejects_sampling,
-    };
-    Some((
-        ReasoningFact::new(
-            ReasoningCapability::Reasoning(ReasoningSupport {
-                efforts: tiers,
-                default,
-                can_disable,
-            }),
-            CapabilitySource::Discovered,
-        ),
-        traits,
+    Some(ReasoningFact::new(
+        ReasoningCapability::Reasoning(ReasoningSupport {
+            efforts: tiers,
+            default,
+            can_disable,
+            mechanism: Some(mechanism),
+        }),
+        CapabilitySource::Discovered,
     ))
 }
 
-/// The scope-bound identity of what a signed block was produced under: the
-/// system prompt and the tool set (the locally knowable part of the prefix the
-/// vendor binds a signature to).
-pub fn prefix_digest(system_prompt: &str, tools: &[u8]) -> String {
-    crate::domain::models::secret::scope_digest(&[system_prompt.as_bytes(), tools])
+/// The identity of everything a signed block was produced under: the system
+/// prompt, the tool set, the effective request profile and every wire message
+/// before it, in order. The vendor binds a signature to its prefix, so a
+/// response's blocks replay only after the very same prefix; compaction or any
+/// rewriting of earlier messages changes the chain and drops them.
+#[derive(Clone)]
+pub struct PrefixChain(sha2::Sha256);
+
+impl PrefixChain {
+    pub fn new(system_prompt: &str, tools: &[u8], profile: Option<&str>) -> Self {
+        let mut chain = Self(sha2::Digest::new());
+        chain.push(system_prompt.as_bytes());
+        chain.push(tools);
+        chain.push(profile.unwrap_or("-").as_bytes());
+        chain
+    }
+
+    /// Absorb one wire message (length-framed, so boundaries cannot shift).
+    pub fn push(&mut self, bytes: &[u8]) {
+        use sha2::Digest;
+        self.0.update((bytes.len() as u64).to_le_bytes());
+        self.0.update(bytes);
+    }
+
+    /// The digest of the prefix absorbed so far.
+    pub fn digest(&self) -> String {
+        use sha2::Digest;
+        hex::encode(self.0.clone().finalize())
+    }
 }
 
 /// A captured block as stored in `ProviderReplayItem.payload`.
@@ -270,7 +285,7 @@ mod tests {
 
     const ADAPTIVE: ThinkingTraits = ThinkingTraits::UNKNOWN;
     const MANUAL: ThinkingTraits = ThinkingTraits {
-        mode: ThinkingMode::Manual,
+        mode: ThinkingMechanism::Manual,
         effort_param: false,
         rejects_sampling: false,
     };
@@ -328,7 +343,7 @@ mod tests {
         assert_eq!(plan(Reasoning::ModelDefault, MANUAL, 8192), Plan::default());
     }
 
-    fn caps(value: Value) -> Option<(ReasoningFact, ThinkingTraits)> {
+    fn caps(value: Value) -> Option<ReasoningFact> {
         discovered("claude-new-1", &value)
     }
 
@@ -347,7 +362,7 @@ mod tests {
                        "high": {"supported": true}, "max": {"supported": true}}
         }))
         .unwrap();
-        let tiers: Vec<_> = support(adaptive.0).efforts.iter().collect();
+        let tiers: Vec<_> = support(adaptive).efforts.iter().collect();
         // `minimal` rides on `low`; xhigh was not listed.
         assert_eq!(
             tiers,
@@ -359,23 +374,22 @@ mod tests {
                 Effort::Max
             ]
         );
-        assert_eq!(adaptive.0.source, CapabilitySource::Discovered);
-        assert_eq!(adaptive.1.mode, ThinkingMode::Adaptive);
-        assert!(adaptive.1.effort_param);
+        assert_eq!(adaptive.source, CapabilitySource::Discovered);
+        assert_eq!(
+            support(adaptive).mechanism,
+            Some(ThinkingMechanism::Adaptive)
+        );
 
         let manual = caps(serde_json::json!({
             "thinking": {"supported": true, "types": {"enabled": {"supported": true}}},
             "effort": {"supported": false}
         }))
         .unwrap();
-        assert_eq!(support(manual.0).efforts, Effort::ALL.into_iter().collect());
-        assert_eq!(
-            (manual.1.mode, manual.1.effort_param),
-            (ThinkingMode::Manual, false)
-        );
+        assert_eq!(support(manual).efforts, Effort::ALL.into_iter().collect());
+        assert_eq!(support(manual).mechanism, Some(ThinkingMechanism::Manual));
 
         let none = caps(serde_json::json!({"thinking": {"supported": false}})).unwrap();
-        assert_eq!(none.0.capability, ReasoningCapability::NonReasoning);
+        assert_eq!(none.capability, ReasoningCapability::NonReasoning);
         // A response that does not mention thinking says nothing.
         assert!(caps(serde_json::json!({"image_input": {"supported": true}})).is_none());
         // An adaptive model with no selectable tier is not selectable.
@@ -384,6 +398,6 @@ mod tests {
             "effort": {"supported": false}
         }))
         .unwrap();
-        assert!(support(flat.0).efforts.is_empty() && !flat.1.effort_param);
+        assert!(support(flat).efforts.is_empty());
     }
 }

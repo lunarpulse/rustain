@@ -117,6 +117,7 @@ fn tiers(efforts: &[Effort]) -> ReasoningCapability {
         efforts: EffortSet::of(efforts.iter().copied()),
         default: None,
         can_disable: true,
+        mechanism: None,
     })
 }
 

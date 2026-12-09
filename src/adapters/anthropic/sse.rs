@@ -1,6 +1,10 @@
 //! Lightweight SSE line buffer (~40 lines of core logic).
 //! Buffers raw bytes from an HTTP response and emits complete SSE frames.
 
+/// The largest single event (data plus one pending line) an honest Messages
+/// stream sends; a stream that exceeds it is cut, not buffered.
+pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
 /// A complete SSE frame parsed from the byte stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseFrame {
@@ -19,6 +23,11 @@ pub struct SseLineBuffer {
     current_data: Vec<String>,
     /// A CR ended the previous line; a following LF completes the same CRLF.
     after_cr: bool,
+    /// Pending event bytes allowed before the buffer gives up.
+    limit: usize,
+    /// Bytes of `data:` lines held for the current event.
+    data_bytes: usize,
+    overflow: bool,
 }
 
 impl Default for SseLineBuffer {
@@ -34,12 +43,32 @@ impl SseLineBuffer {
             current_event: String::new(),
             current_data: Vec::new(),
             after_cr: false,
+            limit: usize::MAX,
+            data_bytes: 0,
+            overflow: false,
         }
+    }
+
+    /// A buffer that stops (and reports [`overflowed`](Self::overflowed)) once
+    /// one pending event holds more than `limit` bytes.
+    pub fn with_limit(limit: usize) -> Self {
+        Self {
+            limit,
+            ..Self::new()
+        }
+    }
+
+    /// The event limit was exceeded; nothing further is buffered or emitted.
+    pub fn overflowed(&self) -> bool {
+        self.overflow
     }
 
     /// Feed raw bytes into the buffer. Returns any complete SSE frames.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<SseFrame> {
         let mut frames = Vec::new();
+        if self.overflow {
+            return frames;
+        }
 
         for &byte in bytes {
             let crlf = self.after_cr && byte == b'\n';
@@ -54,6 +83,12 @@ impl SseLineBuffer {
                 self.complete_line(&mut frames);
             } else {
                 self.line_buf.push(byte);
+                if self.line_buf.len() + self.data_bytes > self.limit {
+                    self.overflow = true;
+                    self.line_buf = Vec::new();
+                    self.current_data = Vec::new();
+                    return frames;
+                }
             }
         }
 
@@ -91,6 +126,7 @@ impl SseLineBuffer {
                     data: self.current_data.join("\n"),
                 });
                 self.current_data.clear();
+                self.data_bytes = 0;
             }
             // Always clear event name on blank line, even if no data was accumulated.
             // Prevents event name leaking into the next event.
@@ -98,6 +134,7 @@ impl SseLineBuffer {
         } else if let Some(value) = line.strip_prefix("event:") {
             self.current_event = value.trim_start().to_string();
         } else if let Some(value) = line.strip_prefix("data:") {
+            self.data_bytes += value.len();
             self.current_data.push(value.trim_start().to_string());
         } else if line.starts_with("id:") || line.starts_with(':') {
             // id: lines and comments are ignored per SSE spec
@@ -109,6 +146,28 @@ impl SseLineBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn story22_3_a_limited_buffer_stops_at_an_oversized_event() {
+        let mut buf = SseLineBuffer::with_limit(64);
+        assert_eq!(buf.feed(b"data: ok\n\n").len(), 1);
+        // Many small data lines add up to one oversized event.
+        let mut frames = 0;
+        for _ in 0..40 {
+            frames += buf.feed(b"data: 0123456789\n").len();
+        }
+        assert_eq!(frames, 0);
+        assert!(buf.overflowed());
+        assert!(buf.feed(b"\ndata: later\n\n").is_empty());
+        // The default buffer is not limited.
+        let mut open = SseLineBuffer::new();
+        assert_eq!(
+            open.feed(&[b"data: ".as_slice(), &[b'x'; 100_000], b"\n\n"].concat())
+                .len(),
+            1
+        );
+        assert!(!open.overflowed());
+    }
 
     #[test]
     fn test_sse_buffer_complete_event() {
