@@ -324,6 +324,7 @@ mod tests {
                 efforts: EffortSet::of(efforts.iter().copied()),
                 default: None,
                 can_disable,
+                mechanism: None,
             }),
             CapabilitySource::Bundled,
         )

@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::thinking::{self, OutputConfig, ReplayBlock, ThinkingParam};
+use crate::adapters::reasoning_catalog::ThinkingTraits;
 use crate::domain::models::{CompletionOptions, Message, MessageRole, ToolDefinition};
 
 // ─── Request Types ──────────────────────────────────────────────────────────
@@ -21,6 +23,10 @@ pub struct AnthropicRequest {
     pub tools: Option<Vec<AnthropicToolDef>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<AnthropicMetadata>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<ThinkingParam>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_config: Option<OutputConfig>,
 }
 
 #[derive(Debug, Serialize)]
@@ -76,6 +82,12 @@ pub struct AnthropicMessage {
 #[derive(Debug, Serialize)]
 #[serde(tag = "type")]
 pub enum AnthropicContent {
+    /// A signed thinking block replayed byte-for-byte (Story 22.3). It never
+    /// carries `cache_control`: no breakpoint sits on thinking.
+    #[serde(rename = "thinking")]
+    Thinking { thinking: String, signature: String },
+    #[serde(rename = "redacted_thinking")]
+    RedactedThinking { data: String },
     #[serde(rename = "text")]
     Text { text: String },
     #[serde(rename = "image")]
@@ -111,100 +123,238 @@ pub struct AnthropicMetadata {
     pub user_id: Option<String>,
 }
 
+/// What a request needs to carry thinking: the model's wire traits and the
+/// replay scope of the credential that sends it.
+pub struct ThinkingContext<'a> {
+    pub traits: ThinkingTraits,
+    pub scope: &'a str,
+    /// The effective request profile (Claude Code version), part of what a
+    /// signature is bound to; `None` for the plain request.
+    pub profile: Option<&'a str>,
+}
+
+/// A built request and what the thinking plan decided about it.
+pub struct Built {
+    pub request: AnthropicRequest,
+    /// Thinking was asked for and not sent (the caller tells the user).
+    pub skipped: bool,
+    /// Index of the first message of the in-flight tool loop.
+    pub loop_start: usize,
+    /// Present while thinking is on: the prefix digest that binds the blocks
+    /// this request's response produces.
+    pub prefix: Option<String>,
+}
+
 impl From<(&[Message], &CompletionOptions)> for AnthropicRequest {
+    /// The plain request: no thinking, no replay (health checks, gateways).
     fn from((messages, options): (&[Message], &CompletionOptions)) -> Self {
+        Self::build(messages, options, None).request
+    }
+}
+
+impl AnthropicRequest {
+    /// Build the request. With a `ThinkingContext` the resolved
+    /// `options.reasoning` is mapped onto it and signed thinking replays as
+    /// `thinking` documents; without one, no thinking member and no replay.
+    pub fn build(
+        messages: &[Message],
+        options: &CompletionOptions,
+        thinking: Option<ThinkingContext<'_>>,
+    ) -> Built {
         let system = if options.system_prompt.is_empty() {
             None
         } else {
             Some(AnthropicSystem::Text(options.system_prompt.clone()))
         };
 
-        let anthropic_messages: Vec<AnthropicMessage> = messages
-            .iter()
-            .filter_map(|msg| {
-                let role = match msg.role {
-                    MessageRole::User => "user",
-                    MessageRole::Assistant => "assistant",
-                    MessageRole::System => "user",
-                };
-
-                let mut content = Vec::new();
-
-                // Add tool results first (they're part of a user message in Anthropic's format)
-                for tr in &msg.tool_results {
-                    content.push(AnthropicContent::ToolResult {
-                        tool_use_id: tr.tool_use_id.clone(),
-                        content: tr.content.clone(),
-                        is_error: tr.is_error,
-                    });
-                }
-
-                // Add image content blocks (after tool_results, before text)
-                // Covers: FR112 (AC1, AC2)
-                for img in &msg.images {
-                    content.push(AnthropicContent::Image {
-                        source: ImageSource {
-                            source_type: "base64".to_string(),
-                            media_type: img.media_type.clone(),
-                            data: img.data.clone(),
-                        },
-                    });
-                }
-
-                // Add text content (skip empty to avoid API rejection)
-                // Prepend context_prefix if present (used for session expiry rebuild)
-                let text_content = match &msg.context_prefix {
-                    Some(prefix) if !prefix.is_empty() => {
-                        format!("{}\n\n{}", prefix, msg.content)
-                    }
-                    _ => msg.content.clone(),
-                };
-                if !text_content.is_empty() {
-                    content.push(AnthropicContent::Text {
-                        text: text_content,
-                    });
-                }
-
-                // Add tool_use blocks (assistant messages in multi-turn tool conversations)
-                for tu in &msg.tool_uses {
-                    content.push(AnthropicContent::ToolUse {
-                        id: tu.id.clone(),
-                        name: tu.name.clone(),
-                        input: tu.input.clone(),
-                    });
-                }
-
-                // Safety: skip messages with truly empty content (programming error).
-                // The Anthropic API rejects empty text blocks, so never synthesize one.
-                if content.is_empty() {
-                    tracing::warn!(
-                        "Skipping message with empty content (role={:?}) — this indicates a bug in message construction",
-                        msg.role
-                    );
-                    return None;
-                }
-
-                Some(AnthropicMessage {
-                    role: role.to_string(),
-                    content,
-                })
-            })
-            .collect();
-
         let tools: Vec<AnthropicToolDef> =
             options.tools.iter().map(AnthropicToolDef::from).collect();
 
-        AnthropicRequest {
-            model: options.model.clone(),
-            max_tokens: options.max_tokens,
-            system,
-            messages: anthropic_messages,
-            stream: true,
-            temperature: options.temperature,
-            tools: (!tools.is_empty()).then_some(tools),
-            metadata: None,
+        let mut plan = thinking
+            .as_ref()
+            .map(|t| thinking::plan(options.reasoning, t.traits, options.max_tokens))
+            .unwrap_or_default();
+        let loop_start = loop_start(messages);
+        let thinks = thinking.is_some() && plan.active();
+        // The prefix chain binds each response's blocks to everything sent
+        // before them; it is only kept while thinking is on.
+        let mut chain = thinks.then(|| {
+            // Serializing plain wire types cannot fail; an empty input would
+            // only make every replay of this request fail to match.
+            let tools = serde_json::to_vec(&tools).unwrap_or_default();
+            let profile = thinking.as_ref().and_then(|t| t.profile);
+            thinking::PrefixChain::new(&options.system_prompt, &tools, profile)
+        });
+        let mut replays: Vec<Option<Vec<ReplayBlock<'_>>>> = Vec::new();
+        let mut anthropic_messages: Vec<AnthropicMessage> = Vec::with_capacity(messages.len());
+        for msg in messages {
+            let selected = match (&thinking, &chain) {
+                (Some(t), Some(chain)) if msg.role == MessageRole::Assistant => {
+                    thinking::select(msg, &options.model, t.scope, &chain.digest())
+                }
+                _ => None,
+            };
+            let wired = wire_message(msg, selected.as_deref());
+            if let (Some(chain), Some(wired)) = (&mut chain, &wired) {
+                chain.push(&serde_json::to_vec(wired).unwrap_or_default());
+            }
+            if chain.is_some() {
+                replays.push(selected);
+            }
+            anthropic_messages.extend(wired);
+        }
+        let mut prefix = chain.map(|chain| chain.digest());
+        // Thinking on needs the in-flight tool loop's thinking back (vendor
+        // 400 otherwise). When it cannot be replayed (another account, model or
+        // prefix), run this request without thinking rather than fail it.
+        if thinks && loop_lacks_thinking(messages, loop_start, &replays) {
+            plan.skip();
+            prefix = None;
+            anthropic_messages = messages
+                .iter()
+                .filter_map(|msg| wire_message(msg, None))
+                .collect();
+        }
+
+        // Sampling is omitted whenever thinking is on or the model rejects
+        // non-default sampling.
+        let temperature = match &thinking {
+            Some(t) if plan.active() || t.traits.rejects_sampling => None,
+            _ => options.temperature,
+        };
+
+        Built {
+            request: AnthropicRequest {
+                model: options.model.clone(),
+                max_tokens: options.max_tokens,
+                system,
+                messages: anthropic_messages,
+                stream: true,
+                temperature,
+                tools: (!tools.is_empty()).then_some(tools),
+                metadata: None,
+                thinking: plan.thinking,
+                output_config: plan.output_config,
+            },
+            skipped: plan.skipped,
+            loop_start,
+            prefix,
         }
     }
+}
+
+/// One message as it goes on the wire; `replay` (signed thinking) leads it.
+fn wire_message(msg: &Message, replay: Option<&[ReplayBlock<'_>]>) -> Option<AnthropicMessage> {
+    let role = match msg.role {
+        MessageRole::User => "user",
+        MessageRole::Assistant => "assistant",
+        MessageRole::System => "user",
+    };
+
+    let mut content = Vec::new();
+
+    // Signed thinking leads the assistant message, ahead of text and tool_use.
+    if let Some(blocks) = replay {
+        content.extend(blocks.iter().map(|block| match block {
+            ReplayBlock::Thinking {
+                thinking,
+                signature,
+            } => AnthropicContent::Thinking {
+                thinking: (*thinking).to_owned(),
+                signature: (*signature).to_owned(),
+            },
+            ReplayBlock::Redacted { data } => AnthropicContent::RedactedThinking {
+                data: (*data).to_owned(),
+            },
+        }));
+    }
+
+    // Add tool results first (they're part of a user message in Anthropic's format)
+    for tr in &msg.tool_results {
+        content.push(AnthropicContent::ToolResult {
+            tool_use_id: tr.tool_use_id.clone(),
+            content: tr.content.clone(),
+            is_error: tr.is_error,
+        });
+    }
+
+    // Add image content blocks (after tool_results, before text)
+    // Covers: FR112 (AC1, AC2)
+    for img in &msg.images {
+        content.push(AnthropicContent::Image {
+            source: ImageSource {
+                source_type: "base64".to_string(),
+                media_type: img.media_type.clone(),
+                data: img.data.clone(),
+            },
+        });
+    }
+
+    // Add text content (skip empty to avoid API rejection)
+    // Prepend context_prefix if present (used for session expiry rebuild)
+    let text_content = match &msg.context_prefix {
+        Some(prefix) if !prefix.is_empty() => {
+            format!("{}\n\n{}", prefix, msg.content)
+        }
+        _ => msg.content.clone(),
+    };
+    if !text_content.is_empty() {
+        content.push(AnthropicContent::Text { text: text_content });
+    }
+
+    // Add tool_use blocks (assistant messages in multi-turn tool conversations)
+    for tu in &msg.tool_uses {
+        content.push(AnthropicContent::ToolUse {
+            id: tu.id.clone(),
+            name: tu.name.clone(),
+            input: tu.input.clone(),
+        });
+    }
+
+    // Safety: skip messages with truly empty content (programming error).
+    // The Anthropic API rejects empty text blocks, so never synthesize one.
+    if content.is_empty() {
+        tracing::warn!(
+            "Skipping message with empty content (role={:?}) — this indicates a bug in message construction",
+            msg.role
+        );
+        return None;
+    }
+
+    Some(AnthropicMessage {
+        role: role.to_string(),
+        content,
+    })
+}
+
+/// Index of the first message of the in-flight tool loop: the one after the
+/// last real prompt. A real prompt is a non-assistant message that is not a
+/// results-only continuation (a prompt may carry results the builder merged
+/// into it; a continuation has no text or images of its own).
+fn loop_start(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .rposition(|m| {
+            m.role != MessageRole::Assistant
+                && (m.tool_results.is_empty()
+                    || !m.content.trim().is_empty()
+                    || !m.images.is_empty())
+        })
+        .map_or(0, |last_prompt| last_prompt + 1)
+}
+
+/// Whether an assistant message of the in-flight tool loop used a tool and has
+/// no thinking to replay.
+fn loop_lacks_thinking(
+    messages: &[Message],
+    start: usize,
+    replays: &[Option<Vec<ReplayBlock<'_>>>],
+) -> bool {
+    messages.iter().enumerate().skip(start).any(|(index, msg)| {
+        msg.role == MessageRole::Assistant
+            && !msg.tool_uses.is_empty()
+            && replays.get(index).is_none_or(Option::is_none)
+    })
 }
 
 // ─── SSE Response Event Types ───────────────────────────────────────────────
@@ -268,7 +418,13 @@ pub enum ContentBlockInfo {
     #[serde(rename = "tool_use")]
     ToolUse { id: String, name: String },
     #[serde(rename = "thinking")]
-    Thinking { thinking: String },
+    Thinking {
+        thinking: String,
+        #[serde(default)]
+        signature: Option<String>,
+    },
+    #[serde(rename = "redacted_thinking")]
+    RedactedThinking { data: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -787,5 +943,520 @@ mod thinking_goldens {
                 {"role":"user","content":[{"type":"tool_result","tool_use_id":"A","content":"result-a"}]}
             ])
         );
+    }
+}
+
+/// Story 22.3: signed thinking, offline. Fixture streams → captured replay items
+/// → the next request's body, byte for byte; no provider is called.
+#[cfg(test)]
+mod thinking_replay {
+    use super::*;
+    use crate::adapters::anthropic::sse::SseFrame;
+    use crate::adapters::anthropic::stream::{ReplayOwner, StreamTransformer};
+    use crate::adapters::reasoning_catalog::ThinkingTraits;
+    use crate::domain::models::reasoning::{Effort, Reasoning, ThinkingMechanism};
+    use crate::domain::models::{
+        ProviderReplayItem, StreamChunk, ToolResultMessage, ToolUseMessage,
+    };
+    use serde_json::{Value, json};
+
+    const MODEL: &str = "claude-sonnet-4-6";
+    const SCOPE: &str = "scope-a";
+    const SYSTEM: &str = "You are helpful.";
+    /// Signature text with characters a lossy path would change.
+    const SIGNATURE: &str = "EqQBCgIYAhIM+/==\u{00e9} trailing ";
+    const THOUGHT: &str = "  Let me check the weather.\n\ttwo lines, trailing space ";
+
+    const ADAPTIVE: ThinkingTraits = ThinkingTraits::UNKNOWN;
+    const MANUAL: ThinkingTraits = ThinkingTraits {
+        mode: ThinkingMechanism::Manual,
+        effort_param: false,
+        rejects_sampling: false,
+    };
+
+    fn options(reasoning: Reasoning) -> CompletionOptions {
+        CompletionOptions {
+            reasoning,
+            session_id: None,
+            model: MODEL.into(),
+            max_tokens: 32_000,
+            system_prompt: SYSTEM.into(),
+            temperature: Some(0.5),
+            tools: vec![],
+        }
+    }
+
+    fn frame(data: Value) -> SseFrame {
+        SseFrame {
+            event: data["type"].as_str().unwrap().into(),
+            data: data.to_string(),
+        }
+    }
+
+    /// The fixture response of an assistant turn that thinks, then calls a tool.
+    fn response(thinking_first: bool) -> Vec<SseFrame> {
+        let mut frames = vec![frame(
+            json!({"type":"message_start","message":{"usage":{"input_tokens":3}}}),
+        )];
+        let mut index = 0;
+        let thinking = |frames: &mut Vec<SseFrame>, index: usize| {
+            frames.push(frame(json!({"type":"content_block_start","index":index,
+                "content_block":{"type":"thinking","thinking":""}})));
+            let (a, b) = THOUGHT.split_at(10);
+            for part in [a, b] {
+                frames.push(frame(json!({"type":"content_block_delta","index":index,
+                    "delta":{"type":"thinking_delta","thinking":part}})));
+            }
+            let (s1, s2) = SIGNATURE.split_at(7);
+            for part in [s1, s2] {
+                frames.push(frame(json!({"type":"content_block_delta","index":index,
+                    "delta":{"type":"signature_delta","signature":part}})));
+            }
+            frames.push(frame(json!({"type":"content_block_stop","index":index})));
+        };
+        let tool = |frames: &mut Vec<SseFrame>, index: usize| {
+            frames.push(frame(json!({"type":"content_block_start","index":index,
+                "content_block":{"type":"tool_use","id":"toolu_1","name":"weather"}})));
+            frames.push(frame(json!({"type":"content_block_delta","index":index,
+                "delta":{"type":"input_json_delta","partial_json":"{\"city\":\"Seoul\"}"}})));
+            frames.push(frame(json!({"type":"content_block_stop","index":index})));
+        };
+        if thinking_first {
+            thinking(&mut frames, index);
+            index += 1;
+            // A safety-redacted block follows, preserved verbatim too.
+            frames.push(frame(json!({"type":"content_block_start","index":index,
+                "content_block":{"type":"redacted_thinking","data":"EmwKAhgB/opaque=="}})));
+            frames.push(frame(json!({"type":"content_block_stop","index":index})));
+            index += 1;
+            tool(&mut frames, index);
+        } else {
+            tool(&mut frames, index);
+            thinking(&mut frames, index + 1);
+        }
+        frames.push(frame(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}})));
+        frames.push(frame(json!({"type":"message_stop"})));
+        frames
+    }
+
+    /// What the first request of the loop (just the user prompt) binds its response to.
+    fn owner(scope: &str) -> ReplayOwner {
+        owner_after(&loop_messages(vec![])[..1], scope)
+    }
+
+    /// What a request of exactly `sent` binds its response to.
+    fn owner_after(sent: &[Message], scope: &str) -> ReplayOwner {
+        let opts = options(Reasoning::Effort(Effort::High));
+        let built = AnthropicRequest::build(
+            sent,
+            &opts,
+            Some(ThinkingContext {
+                traits: ADAPTIVE,
+                scope,
+                profile: None,
+            }),
+        );
+        ReplayOwner {
+            model: MODEL.into(),
+            scope: scope.into(),
+            prefix: built.prefix.expect("thinking is on"),
+        }
+    }
+
+    fn replay_of(
+        frames: &[SseFrame],
+        owner: ReplayOwner,
+    ) -> (Vec<ProviderReplayItem>, Vec<StreamChunk>) {
+        let mut transformer = StreamTransformer::new().capturing(owner);
+        let chunks: Vec<StreamChunk> = frames
+            .iter()
+            .flat_map(|f| transformer.transform(f))
+            .collect();
+        let items = chunks
+            .iter()
+            .filter_map(|c| match c {
+                StreamChunk::ProviderReplay { item } => Some(item.clone()),
+                _ => None,
+            })
+            .collect();
+        (items, chunks)
+    }
+
+    /// user → assistant (tool_use + its replay) → user (tool_result).
+    fn loop_messages(items: Vec<ProviderReplayItem>) -> Vec<Message> {
+        let blank = |role| Message {
+            role,
+            content: String::new(),
+            images: vec![],
+            tool_results: vec![],
+            tool_uses: vec![],
+            context_prefix: None,
+            reasoning_content: None,
+            provider_replay: vec![],
+        };
+        vec![
+            Message {
+                content: "Weather in Seoul?".into(),
+                ..blank(MessageRole::User)
+            },
+            Message {
+                tool_uses: vec![ToolUseMessage {
+                    id: "toolu_1".into(),
+                    name: "weather".into(),
+                    input: json!({"city":"Seoul"}),
+                }],
+                provider_replay: items,
+                ..blank(MessageRole::Assistant)
+            },
+            Message {
+                tool_results: vec![ToolResultMessage {
+                    tool_use_id: "toolu_1".into(),
+                    content: "sunny".into(),
+                    is_error: false,
+                    images: vec![],
+                }],
+                ..blank(MessageRole::User)
+            },
+        ]
+    }
+
+    fn body(
+        messages: &[Message],
+        options: &CompletionOptions,
+        traits: ThinkingTraits,
+        scope: &str,
+    ) -> (Value, bool) {
+        let built = AnthropicRequest::build(
+            messages,
+            options,
+            Some(ThinkingContext {
+                traits,
+                scope,
+                profile: None,
+            }),
+        );
+        (serde_json::to_value(&built.request).unwrap(), built.skipped)
+    }
+
+    fn thinking_block() -> Value {
+        json!({"type":"thinking","thinking":THOUGHT,"signature":SIGNATURE})
+    }
+
+    #[test]
+    fn story22_3_k1_capture_keeps_blocks_in_stream_order_byte_intact() {
+        let (items, chunks) = replay_of(&response(true), owner(SCOPE));
+        assert_eq!(items.len(), 2);
+        let payload = |i: usize| items[i].payload.as_ref().clone();
+        assert_eq!(payload(0)["anthropicBlock"], thinking_block());
+        assert_eq!(
+            payload(1)["anthropicBlock"],
+            json!({"type":"redacted_thinking","data":"EmwKAhgB/opaque=="})
+        );
+        for item in &items {
+            assert_eq!(
+                (item.provider.as_str(), item.model.as_str()),
+                ("anthropic", MODEL)
+            );
+            assert_eq!(item.scope.as_deref(), Some(SCOPE));
+        }
+        // Released with the completed message, before its terminal.
+        let last = chunks.len() - 1;
+        assert!(matches!(chunks[last], StreamChunk::TurnComplete { .. }));
+        assert!(matches!(
+            chunks[last - 1],
+            StreamChunk::ProviderReplay { .. }
+        ));
+        // The readable thinking still streams; the signature never does.
+        let shown: String = chunks
+            .iter()
+            .filter_map(|c| match c {
+                StreamChunk::Thinking { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown, THOUGHT);
+        assert!(!format!("{chunks:?}").contains("EqQBCgIY"));
+    }
+
+    #[test]
+    fn story22_3_k1_a_response_that_cannot_be_kept_intact_stores_nothing() {
+        // Interleaved: thinking after a tool_use cannot lead its message.
+        assert!(replay_of(&response(false), owner(SCOPE)).0.is_empty());
+        // No terminal event (stream cut): nothing is stored.
+        let mut cut = response(true);
+        cut.truncate(cut.len() - 2);
+        assert!(replay_of(&cut, owner(SCOPE)).0.is_empty());
+        // A signature-less block is not replayable state.
+        let mut unsigned = response(true);
+        unsigned.retain(|f| !f.data.contains("signature_delta"));
+        assert!(replay_of(&unsigned, owner(SCOPE)).0.is_empty());
+        // Without a capture owner (effort unset) nothing is captured at all.
+        let mut plain = StreamTransformer::new();
+        let chunks: Vec<StreamChunk> = response(true)
+            .iter()
+            .flat_map(|f| plain.transform(f))
+            .collect();
+        assert!(
+            !chunks
+                .iter()
+                .any(|c| matches!(c, StreamChunk::ProviderReplay { .. }))
+        );
+    }
+
+    #[test]
+    fn story22_3_k2_a_tool_loop_replays_the_signed_blocks_ahead_of_tool_use_for_both_modes() {
+        let (items, _) = replay_of(&response(true), owner(SCOPE));
+        for (traits, thinking) in [
+            (ADAPTIVE, json!({"type":"adaptive"})),
+            (MANUAL, json!({"type":"enabled","budget_tokens":16384})),
+        ] {
+            let messages = loop_messages(items.clone());
+            let (body, skipped) = body(
+                &messages,
+                &options(Reasoning::Effort(Effort::High)),
+                traits,
+                SCOPE,
+            );
+            assert!(!skipped);
+            assert_eq!(body["thinking"], thinking);
+            let content = &body["messages"][1]["content"];
+            assert_eq!(content[0], thinking_block());
+            assert_eq!(
+                content[1],
+                json!({"type":"redacted_thinking","data":"EmwKAhgB/opaque=="})
+            );
+            assert_eq!(content[2]["type"], "tool_use");
+            // Bytes survive the whole serialization, not just the value tree.
+            let wire = serde_json::to_string(&body).unwrap();
+            assert!(wire.contains(&serde_json::to_string(THOUGHT).unwrap()));
+            assert!(wire.contains(&serde_json::to_string(SIGNATURE).unwrap()));
+        }
+    }
+
+    #[test]
+    fn story22_3_k2_a_changed_scope_model_or_prefix_drops_the_blocks_and_the_request_says_so() {
+        let (items, _) = replay_of(&response(true), owner(SCOPE));
+        let high = options(Reasoning::Effort(Effort::High));
+        let mut other_model = items.clone();
+        other_model
+            .iter_mut()
+            .for_each(|i| i.model = "claude-opus-4-6".into());
+        let mut unscoped = items.clone();
+        unscoped.iter_mut().for_each(|i| i.scope = None);
+        let mut changed_prompt = high.clone();
+        changed_prompt.system_prompt = "A different prompt.".into();
+        let cases: [(Vec<ProviderReplayItem>, &CompletionOptions, &str); 4] = [
+            (items.clone(), &high, "scope-b"),       // another account
+            (other_model, &high, SCOPE),             // another model of the same deployment
+            (unscoped, &high, SCOPE),                // written before scoping
+            (items.clone(), &changed_prompt, SCOPE), // prefix no longer matches
+        ];
+        for (stored, options, scope) in cases {
+            let messages = loop_messages(stored);
+            let (body, skipped) = body(&messages, options, ADAPTIVE, scope);
+            // The blocks are gone, never demoted to text, and the loop that
+            // would 400 without them runs without thinking instead.
+            let wire = body.to_string();
+            assert!(!wire.contains("signature") && !wire.contains("redacted_thinking"));
+            assert!(!wire.contains("Let me check"));
+            assert!(body.get("thinking").is_none() && body.get("output_config").is_none());
+            assert!(skipped);
+            assert_eq!(body["messages"][1]["content"].as_array().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn story22_3_k2_a_malformed_stored_block_drops_the_whole_message() {
+        let (mut items, _) = replay_of(&response(true), owner(SCOPE));
+        // The second block loses its data: replaying only the first would be a
+        // sequence the vendor never signed.
+        items[1] = ProviderReplayItem {
+            payload: std::sync::Arc::new(json!({"anthropicBlock":{"type":"redacted_thinking"},
+                "prefix": items[1].payload["prefix"]})),
+            ..items[1].clone()
+        };
+        let (body, skipped) = body(
+            &loop_messages(items),
+            &options(Reasoning::Effort(Effort::High)),
+            ADAPTIVE,
+            SCOPE,
+        );
+        assert!(skipped && !body.to_string().contains("signature"));
+    }
+
+    #[test]
+    fn story22_3_k2_thinking_never_reaches_a_request_that_does_not_think_or_a_foreign_provider() {
+        let (mut items, _) = replay_of(&response(true), owner(SCOPE));
+        // Effort unset: the plain request, no replay, whatever is stored.
+        let messages = loop_messages(items.clone());
+        let plain = serde_json::to_value(AnthropicRequest::from((
+            messages.as_slice(),
+            &options(Reasoning::ModelDefault),
+        )))
+        .unwrap();
+        assert!(!plain.to_string().contains("signature"));
+        assert!(plain.get("thinking").is_none());
+        // Off: disabled, and the stored blocks stay home.
+        let (off, skipped) = body(&messages, &options(Reasoning::Off), ADAPTIVE, SCOPE);
+        assert_eq!(off["thinking"], json!({"type":"disabled"}));
+        assert!(!skipped && !off.to_string().contains("signature"));
+        // Another provider's items are not ours: not replayed, not judged.
+        items
+            .iter_mut()
+            .for_each(|i| i.provider = "gemini-cli".into());
+        let (foreign, _) = body(
+            &loop_messages(items),
+            &options(Reasoning::Effort(Effort::High)),
+            ADAPTIVE,
+            SCOPE,
+        );
+        assert!(!foreign.to_string().contains("signature"));
+    }
+
+    #[test]
+    fn story22_3_k2_an_earlier_turn_without_thinking_does_not_block_a_thinking_request() {
+        // The tool loop is the one after the last real prompt; a tool call from
+        // before it (no stored thinking) needs none.
+        let mut history = loop_messages(vec![]);
+        history.push(loop_messages(vec![]).remove(0)); // the next real prompt
+        let (items, _) = replay_of(&response(true), owner_after(&history, SCOPE));
+        history.extend(loop_messages(items).drain(1..));
+        let (body, skipped) = body(
+            &history,
+            &options(Reasoning::Effort(Effort::High)),
+            ADAPTIVE,
+            SCOPE,
+        );
+        assert!(!skipped);
+        assert_eq!(body["thinking"], json!({"type":"adaptive"}));
+        assert_eq!(body["messages"][4]["content"][0], thinking_block());
+        assert_eq!(body["messages"][1]["content"][0]["type"], "tool_use");
+    }
+
+    #[test]
+    fn story22_3_k4_the_request_carries_the_mapping_and_unset_stays_byte_identical() {
+        let messages = loop_messages(vec![]);
+        let plain = serde_json::to_vec(&AnthropicRequest::from((
+            &messages[..1],
+            &options(Reasoning::ModelDefault),
+        )))
+        .unwrap();
+        // With a context and no effort the bytes are the plain request's.
+        let ctx = |traits| {
+            Some(ThinkingContext {
+                traits,
+                scope: SCOPE,
+                profile: None,
+            })
+        };
+        let built = AnthropicRequest::build(
+            &messages[..1],
+            &options(Reasoning::ModelDefault),
+            ctx(ADAPTIVE),
+        );
+        assert_eq!(serde_json::to_vec(&built.request).unwrap(), plain);
+        assert!(!built.skipped && built.prefix.is_none());
+        let (adaptive, _) = body(
+            &messages[..1],
+            &options(Reasoning::Effort(Effort::Minimal)),
+            ADAPTIVE,
+            SCOPE,
+        );
+        assert_eq!(adaptive["thinking"], json!({"type":"adaptive"}));
+        assert_eq!(adaptive["output_config"], json!({"effort":"low"}));
+        let (manual, _) = body(
+            &messages[..1],
+            &options(Reasoning::Effort(Effort::Low)),
+            MANUAL,
+            SCOPE,
+        );
+        assert_eq!(
+            manual["thinking"],
+            json!({"type":"enabled","budget_tokens":4096})
+        );
+        assert!(manual.get("output_config").is_none());
+    }
+
+    #[test]
+    fn story22_3_k5_sampling_is_omitted_when_thinking_is_on_or_the_model_rejects_it() {
+        let messages = loop_messages(vec![]);
+        let temp = |reasoning, traits| {
+            body(&messages[..1], &options(reasoning), traits, SCOPE)
+                .0
+                .get("temperature")
+                .cloned()
+        };
+        assert_eq!(temp(Reasoning::Effort(Effort::High), ADAPTIVE), None);
+        assert_eq!(temp(Reasoning::Effort(Effort::High), MANUAL), None);
+        // Off: not thinking, a model that takes sampling keeps it.
+        assert_eq!(temp(Reasoning::Off, ADAPTIVE), Some(json!(0.5)));
+        let rejecting = ThinkingTraits {
+            rejects_sampling: true,
+            ..ADAPTIVE
+        };
+        assert_eq!(temp(Reasoning::Off, rejecting), None);
+        // No effort at all: untouched (the plain request).
+        let plain = AnthropicRequest::from((&messages[..1], &options(Reasoning::ModelDefault)));
+        assert_eq!(plain.temperature, Some(0.5));
+    }
+
+    #[test]
+    fn story22_3_k7_no_cache_breakpoint_sits_on_thinking() {
+        let (items, _) = replay_of(&response(true), owner(SCOPE));
+        let (body, _) = body(
+            &loop_messages(items),
+            &options(Reasoning::Effort(Effort::High)),
+            ADAPTIVE,
+            SCOPE,
+        );
+        for block in body["messages"][1]["content"].as_array().unwrap() {
+            if block["type"] == "thinking" || block["type"] == "redacted_thinking" {
+                assert!(block.get("cache_control").is_none());
+            }
+        }
+        assert!(!body["messages"].to_string().contains("cache_control"));
+    }
+
+    #[test]
+    fn story22_3_k2_rewritten_history_drops_the_replay_of_everything_after_it() {
+        let mut messages = loop_messages(vec![]);
+        let (items, _) = replay_of(&response(true), owner(SCOPE));
+        messages[1].provider_replay = items;
+        let high = options(Reasoning::Effort(Effort::High));
+        let (intact, skipped) = body(&messages, &high, ADAPTIVE, SCOPE);
+        assert!(!skipped && intact["messages"][1]["content"][0] == thinking_block());
+        // Compaction rewrote the prompt that preceded the response: the blocks
+        // were signed under the old prefix and are not sent under the new one.
+        let mut compacted = messages.clone();
+        compacted[0].content = "Summary of earlier work.".into();
+        let (body, skipped) = body(&compacted, &high, ADAPTIVE, SCOPE);
+        assert!(skipped && !body.to_string().contains("signature"));
+        // So does a different effective request profile (e.g. a new Claude Code version).
+        let built = AnthropicRequest::build(
+            &messages,
+            &high,
+            Some(ThinkingContext {
+                traits: ADAPTIVE,
+                scope: SCOPE,
+                profile: Some("9.9.9"),
+            }),
+        );
+        assert!(built.skipped);
+    }
+
+    #[test]
+    fn story22_3_k2_a_prompt_that_carries_results_starts_a_new_loop_and_a_continuation_does_not() {
+        // An old unsigned tool call, then a real prompt carrying merged results.
+        let mut history = loop_messages(vec![]);
+        history[2].content = "Now the weather in Busan?".into();
+        let high = options(Reasoning::Effort(Effort::High));
+        let (first, skipped) = body(&history, &high, ADAPTIVE, SCOPE);
+        // The earlier unsigned call belongs to a finished loop: thinking stays on.
+        assert!(!skipped);
+        assert_eq!(first["thinking"], json!({"type":"adaptive"}));
+        // The same shape as a results-only continuation is the same loop.
+        history[2].content = String::new();
+        let (body, skipped) = body(&history, &high, ADAPTIVE, SCOPE);
+        assert!(skipped && body.get("thinking").is_none());
     }
 }

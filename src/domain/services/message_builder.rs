@@ -188,13 +188,21 @@ pub fn build_api_messages_for(chat_messages: &[ChatMessage], turns: &[Turn]) -> 
                 Some(turn) => turn.answer_of(&cm.content).into_owned(),
                 None => cm.content.clone(),
             };
+            // Spans whose counts disagree with the row's calls or replay items
+            // are a corrupt or rewritten row: its provider-owned state is not
+            // trusted to belong to these calls and is not sent (replay is optional).
+            let replay: &[&ProviderReplayItem] = if span_counts_disagree(cm, replay.len()) {
+                &[]
+            } else {
+                &replay
+            };
             push_assistant(
                 &mut messages,
                 &mut pending_tool_results,
                 content,
                 reasoning_content,
                 &cm.tool_calls,
-                &replay,
+                replay,
             );
         } else {
             if cm.role != MessageRole::User && !pending_tool_results.is_empty() {
@@ -279,6 +287,28 @@ fn push_assistant(
 /// wrote (the turn mirror's display fold for a turn-backed row, otherwise the
 /// spans' visible text). An edited or inconsistent row rebuilds as one
 /// message, as before Story 20.1d4a.
+/// The row has response spans, but their call or replay counts do not add up
+/// to the row's own calls and replay items.
+fn span_counts_disagree(cm: &ChatMessage, replay_len: usize) -> bool {
+    let mut spans = cm.content_blocks.iter().filter_map(|b| match b {
+        ContentBlockType::ResponseSpan(span) => Some(span),
+        _ => None,
+    });
+    let first = spans.next();
+    first.is_some() && {
+        let (calls, items) = std::iter::once(first.expect("checked")).chain(spans).fold(
+            (Some(0_usize), Some(0_usize)),
+            |(calls, items), span| {
+                (
+                    calls.and_then(|sum| sum.checked_add(span.tool_calls)),
+                    items.and_then(|sum| sum.checked_add(span.replay)),
+                )
+            },
+        );
+        calls != Some(cm.tool_calls.len()) || items != Some(replay_len)
+    }
+}
+
 fn response_spans<'a>(
     cm: &'a ChatMessage,
     replay: &[&ProviderReplayItem],
@@ -690,6 +720,36 @@ mod tests {
     }
 
     #[test]
+    fn story22_3_a_row_whose_span_counts_disagree_sends_no_provider_replay() {
+        let mut row = spanned_row();
+        let before = row
+            .content_blocks
+            .iter()
+            .filter(|b| matches!(b, ContentBlockType::ProviderReplay(_)))
+            .count();
+        // A rewritten row: one replay item gone, the spans still count three.
+        let at = row
+            .content_blocks
+            .iter()
+            .position(|b| matches!(b, ContentBlockType::ProviderReplay(_)))
+            .unwrap();
+        row.content_blocks.remove(at);
+        assert_eq!(before, 3);
+        let api = build_api_messages(&conversation(vec![user("go"), row, user("next")]));
+        assert!(api.iter().all(|m| m.provider_replay.is_empty()), "{api:?}");
+        // The honest row keeps all of it (spans_rebuild_one_message_per_response…).
+        let honest =
+            build_api_messages(&conversation(vec![user("go"), spanned_row(), user("next")]));
+        assert_eq!(
+            honest
+                .iter()
+                .map(|m| m.provider_replay.len())
+                .sum::<usize>(),
+            3
+        );
+    }
+
+    #[test]
     fn acp_notices_leave_response_spans_and_reasoning_intact() {
         let mut row = spanned_row();
         row.content_blocks.push(ContentBlockType::AcpNotice {
@@ -763,22 +823,25 @@ mod tests {
 
     #[test]
     fn an_edited_or_inconsistent_row_rebuilds_as_one_message_by_provider_id() {
-        for edit in [
-            |row: &mut ChatMessage| row.content = "edited".into(),
-            |row: &mut ChatMessage| row.content_blocks.pop().map(drop).unwrap_or(()),
-            |row: &mut ChatMessage| {
-                row.tool_calls.pop();
-            },
-        ] {
+        // An edited text keeps its (consistent) replay; spans whose counts no
+        // longer add up send none (Story 22.3: not trusted to belong to the calls).
+        type Edit = fn(&mut ChatMessage);
+        let edits: [(Edit, usize); 3] = [
+            (|row| row.content = "edited".into(), 3),
+            (|row| row.content_blocks.pop().map(drop).unwrap_or(()), 0),
+            (
+                |row| {
+                    row.tool_calls.pop();
+                },
+                0,
+            ),
+        ];
+        for (edit, replayed) in edits {
             let mut row = spanned_row();
             edit(&mut row);
             let api = build_api_messages(&conversation(vec![row.clone()]));
             assert_eq!(api[0].content, row.content);
-            assert_eq!(
-                api[0].provider_replay.len(),
-                3,
-                "every item rides the one row"
-            );
+            assert_eq!(api[0].provider_replay.len(), replayed);
             assert_eq!(
                 api[0].tool_uses[0].id, "A",
                 "provider ids survive the fallback"
@@ -836,7 +899,7 @@ mod tests {
         let api = build_api_messages(&conversation(vec![row]));
         assert_eq!(api[0].content, "Vdone");
         assert_eq!(api[0].tool_uses.len(), 3);
-        assert_eq!(api[0].provider_replay.len(), 3);
+        assert!(api[0].provider_replay.is_empty());
     }
 
     // ── split_context_prefix (Story 21.12, D12) ─────────────────────────────

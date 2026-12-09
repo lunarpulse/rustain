@@ -1,9 +1,10 @@
 //! Transforms SSE frames into domain `StreamChunk` values.
 //! Accumulates tool input JSON internally; domain only sees complete tool calls.
 
-use crate::domain::models::{StopReason, StreamChunk, UsageInfo};
+use crate::domain::models::{ProviderReplayItem, StopReason, StreamChunk, UsageInfo};
 
 use super::sse::SseFrame;
+use super::thinking;
 use super::types::{AnthropicEvent, ContentBlockInfo, DeltaType, InputUsage};
 
 /// Internal state for accumulating tool call data across multiple SSE events.
@@ -11,6 +12,206 @@ struct ToolAccumulator {
     id: String,
     name: String,
     input_json: String,
+}
+
+/// What a response's replay items are stamped with (Story 22.3): the model that
+/// produced them, the sending credential's replay scope and the prefix digest
+/// the request was bound to.
+pub struct ReplayOwner {
+    pub model: String,
+    pub scope: String,
+    pub prefix: String,
+}
+
+/// The most blocks, and the most bytes of them, one response may store. An
+/// honest response has a handful of blocks of a few KiB; past either bound the
+/// whole capture is released, never truncated (a cut signed block is invalid).
+const MAX_REPLAY_BLOCKS: usize = 32;
+const MAX_REPLAY_BYTES: usize = 512 * 1024;
+
+/// The block currently open in the stream.
+enum Open {
+    None,
+    /// A text or tool_use block.
+    Content(usize),
+    Thinking {
+        index: usize,
+        thinking: String,
+        signature: String,
+    },
+    Redacted {
+        index: usize,
+        data: String,
+    },
+}
+
+/// What a `content_block_start` opens.
+enum Start {
+    Content,
+    Thinking(String, Option<String>),
+    Redacted(String),
+}
+
+/// Thinking capture for one response: a strict state machine over the event
+/// order the vendor documents. Any deviation (a parse failure, a duplicate or
+/// out-of-order block, a delta that does not belong to the open block, a
+/// signature followed by more thinking, too many blocks or bytes) fails the
+/// capture, which then stores nothing: only an intact ordered sequence is kept.
+struct Capture {
+    owner: ReplayOwner,
+    open: Open,
+    /// Finished blocks, in stream order.
+    blocks: Vec<serde_json::Value>,
+    /// The index the next block must carry (blocks are contiguous from 0).
+    next_index: usize,
+    started: bool,
+    /// A text or tool_use block has started: a later thinking block is
+    /// interleaved and cannot lead its message.
+    content_seen: bool,
+    bytes: usize,
+    intact: bool,
+}
+
+impl Capture {
+    fn new(owner: ReplayOwner) -> Self {
+        Self {
+            owner,
+            open: Open::None,
+            blocks: Vec::new(),
+            next_index: 0,
+            started: false,
+            content_seen: false,
+            bytes: 0,
+            intact: true,
+        }
+    }
+
+    /// Give up: nothing of this response is stored, and nothing more is kept.
+    fn fail(&mut self) {
+        self.intact = false;
+        self.blocks = Vec::new();
+        self.open = Open::None;
+    }
+
+    fn spend(&mut self, bytes: usize) {
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > MAX_REPLAY_BYTES {
+            self.fail();
+        }
+    }
+
+    fn message_start(&mut self) {
+        if self.started {
+            self.fail();
+        }
+        self.started = true;
+    }
+
+    fn block_start(&mut self, index: usize, start: Start) {
+        if !self.intact {
+            return;
+        }
+        if !self.started || !matches!(self.open, Open::None) || index != self.next_index {
+            return self.fail();
+        }
+        self.next_index += 1;
+        match start {
+            Start::Content => {
+                self.content_seen = true;
+                self.open = Open::Content(index);
+            }
+            Start::Thinking(thinking, signature) => {
+                if self.content_seen || self.blocks.len() >= MAX_REPLAY_BLOCKS {
+                    return self.fail();
+                }
+                let signature = signature.unwrap_or_default();
+                self.spend(thinking.len() + signature.len());
+                self.open = Open::Thinking {
+                    index,
+                    thinking,
+                    signature,
+                };
+            }
+            Start::Redacted(data) => {
+                if self.content_seen || self.blocks.len() >= MAX_REPLAY_BLOCKS {
+                    return self.fail();
+                }
+                self.spend(data.len());
+                self.open = Open::Redacted { index, data };
+            }
+        }
+    }
+
+    /// A text or input-JSON delta: it must belong to the open content block.
+    fn content_delta(&mut self, index: usize) {
+        if self.intact && !matches!(self.open, Open::Content(open) if open == index) {
+            self.fail();
+        }
+    }
+
+    fn thinking_delta(&mut self, index: usize, delta: &str) {
+        if !self.intact {
+            return;
+        }
+        match &mut self.open {
+            // Readable thinking never follows the signature.
+            Open::Thinking {
+                index: open,
+                thinking,
+                signature,
+            } if *open == index && signature.is_empty() => {
+                thinking.push_str(delta);
+                self.spend(delta.len());
+            }
+            _ => self.fail(),
+        }
+    }
+
+    fn signature_delta(&mut self, index: usize, delta: &str) {
+        if !self.intact {
+            return;
+        }
+        match &mut self.open {
+            Open::Thinking {
+                index: open,
+                signature,
+                ..
+            } if *open == index => {
+                signature.push_str(delta);
+                self.spend(delta.len());
+            }
+            _ => self.fail(),
+        }
+    }
+
+    fn block_stop(&mut self, index: usize) {
+        if !self.intact {
+            return;
+        }
+        let block = match std::mem::replace(&mut self.open, Open::None) {
+            Open::Content(open) if open == index => return,
+            Open::Thinking {
+                index: open,
+                thinking,
+                signature,
+            } if open == index && !signature.is_empty() => serde_json::json!({
+                "type": "thinking",
+                "thinking": thinking,
+                "signature": signature,
+            }),
+            Open::Redacted { index: open, data } if open == index && !data.is_empty() => {
+                serde_json::json!({"type": "redacted_thinking", "data": data})
+            }
+            _ => return self.fail(),
+        };
+        self.blocks.push(block);
+    }
+
+    /// The blocks of a response that ended cleanly and intact.
+    fn finish(self) -> Option<(ReplayOwner, Vec<serde_json::Value>)> {
+        (self.intact && self.started && matches!(self.open, Open::None))
+            .then_some((self.owner, self.blocks))
+    }
 }
 
 /// Converts SSE frames into domain StreamChunk values.
@@ -32,6 +233,8 @@ pub struct StreamTransformer {
     /// a distinct terminal, never an answer and never a provider fault.
     refused: bool,
     claude_code: bool,
+    /// Signed thinking, captured only when the request had thinking on.
+    capture: Option<Capture>,
 }
 
 impl Default for StreamTransformer {
@@ -49,7 +252,14 @@ impl StreamTransformer {
             pending_stop_reason: None,
             refused: false,
             claude_code: false,
+            capture: None,
         }
+    }
+
+    /// Capture this response's signed thinking as replay items for `owner`.
+    pub fn capturing(mut self, owner: ReplayOwner) -> Self {
+        self.capture = Some(Capture::new(owner));
+        self
     }
 
     pub fn with_profile(claude_code: bool) -> Self {
@@ -74,6 +284,30 @@ impl StreamTransformer {
         }
     }
 
+    /// The completed response's signed thinking, in stream order; none when any
+    /// block could not be kept intact.
+    fn replay_items(&mut self) -> Vec<StreamChunk> {
+        let Some((owner, blocks)) = self.capture.take().and_then(Capture::finish) else {
+            return vec![];
+        };
+        let ReplayOwner {
+            model,
+            scope,
+            prefix,
+        } = owner;
+        blocks
+            .into_iter()
+            .map(|block| StreamChunk::ProviderReplay {
+                item: ProviderReplayItem {
+                    provider: thinking::PROVIDER_KIND.to_owned(),
+                    model: model.clone(),
+                    payload: std::sync::Arc::new(thinking::payload(block, &prefix)),
+                    scope: Some(scope.clone()),
+                },
+            })
+            .collect()
+    }
+
     /// Transform an SSE frame into zero or more domain StreamChunks.
     pub fn transform(&mut self, frame: &SseFrame) -> Vec<StreamChunk> {
         // Parse the SSE data as an Anthropic event
@@ -81,12 +315,19 @@ impl StreamTransformer {
             Ok(e) => e,
             Err(_) => {
                 tracing::warn!("Failed to parse Anthropic SSE event data");
+                // A frame that cannot be read may have held part of a block.
+                if let Some(capture) = &mut self.capture {
+                    capture.fail();
+                }
                 return vec![];
             }
         };
 
         match event {
             AnthropicEvent::MessageStart { message } => {
+                if let Some(capture) = &mut self.capture {
+                    capture.message_start();
+                }
                 if let Some(usage) = message.usage {
                     self.input_usage = Some(usage);
                     // Keep the initial display update, but the output count
@@ -100,8 +341,16 @@ impl StreamTransformer {
                 index,
                 content_block,
             } => match content_block {
-                ContentBlockInfo::Text { .. } => vec![],
+                ContentBlockInfo::Text { .. } => {
+                    if let Some(capture) = &mut self.capture {
+                        capture.block_start(index, Start::Content);
+                    }
+                    vec![]
+                }
                 ContentBlockInfo::ToolUse { id, name } => {
+                    if let Some(capture) = &mut self.capture {
+                        capture.block_start(index, Start::Content);
+                    }
                     let name = if self.claude_code {
                         name.strip_prefix('_').unwrap_or(&name).to_owned()
                     } else {
@@ -117,31 +366,65 @@ impl StreamTransformer {
                     );
                     vec![]
                 }
-                ContentBlockInfo::Thinking { .. } => vec![],
+                ContentBlockInfo::Thinking {
+                    thinking,
+                    signature,
+                } => {
+                    if let Some(capture) = &mut self.capture {
+                        capture.block_start(index, Start::Thinking(thinking, signature));
+                    }
+                    vec![]
+                }
+                ContentBlockInfo::RedactedThinking { data } => {
+                    if let Some(capture) = &mut self.capture {
+                        capture.block_start(index, Start::Redacted(data));
+                    }
+                    vec![]
+                }
             },
 
             AnthropicEvent::ContentBlockDelta { index, delta } => match delta {
-                DeltaType::TextDelta { text } => vec![StreamChunk::Text {
-                    content: text,
-                    parent_tool_use_id: None,
-                }],
+                DeltaType::TextDelta { text } => {
+                    if let Some(capture) = &mut self.capture {
+                        capture.content_delta(index);
+                    }
+                    vec![StreamChunk::Text {
+                        content: text,
+                        parent_tool_use_id: None,
+                    }]
+                }
                 DeltaType::InputJsonDelta { partial_json } => {
+                    if let Some(capture) = &mut self.capture {
+                        capture.content_delta(index);
+                    }
                     if let Some(tool) = self.active_tools.get_mut(&index) {
                         tool.input_json.push_str(&partial_json);
                     }
                     vec![]
                 }
-                DeltaType::ThinkingDelta { thinking } => vec![StreamChunk::Thinking {
-                    content: thinking,
-                    parent_tool_use_id: None,
-                }],
-                DeltaType::SignatureDelta { .. } => {
-                    // Extended thinking verification — ignored
+                DeltaType::ThinkingDelta { thinking } => {
+                    if let Some(capture) = &mut self.capture {
+                        capture.thinking_delta(index, &thinking);
+                    }
+                    vec![StreamChunk::Thinking {
+                        content: thinking,
+                        parent_tool_use_id: None,
+                    }]
+                }
+                DeltaType::SignatureDelta { signature } => {
+                    // The signature is the replay state: kept verbatim for the
+                    // block, never shown.
+                    if let Some(capture) = &mut self.capture {
+                        capture.signature_delta(index, &signature);
+                    }
                     vec![]
                 }
             },
 
             AnthropicEvent::ContentBlockStop { index } => {
+                if let Some(capture) = &mut self.capture {
+                    capture.block_stop(index);
+                }
                 if let Some(tool) = self.active_tools.remove(&index) {
                     let input: serde_json::Value = serde_json::from_str(&tool.input_json)
                         .unwrap_or_else(|e| {
@@ -195,14 +478,23 @@ impl StreamTransformer {
                         StreamChunk::TurnComplete { stop_reason },
                     ];
                 }
-                vec![StreamChunk::TurnComplete { stop_reason }]
+                // Released only with the completed message: a failed or
+                // truncated response stores no thinking.
+                let mut chunks = self.replay_items();
+                chunks.push(StreamChunk::TurnComplete { stop_reason });
+                chunks
             }
 
             AnthropicEvent::Ping {} => vec![],
 
-            AnthropicEvent::Error { error } => vec![StreamChunk::Error {
-                content: format!("{}: {}", error.error_type, error.message),
-            }],
+            AnthropicEvent::Error { error } => {
+                if let Some(capture) = &mut self.capture {
+                    capture.fail();
+                }
+                vec![StreamChunk::Error {
+                    content: format!("{}: {}", error.error_type, error.message),
+                }]
+            }
         }
     }
 }
@@ -471,5 +763,140 @@ mod tests {
         assert!(usage.counters_observed);
         let p = pricing("sonnet", 3.00, 15.00, 0.30, Some(3.75));
         assert_usd(cost_of(usage, "sonnet", &p), 0.0084954, "anthropic");
+    }
+
+    /// Story 22.3: a capture is released only for an intact ordered sequence.
+    mod capture_hardening {
+        use super::*;
+        use serde_json::{Value, json};
+
+        fn owner() -> ReplayOwner {
+            ReplayOwner {
+                model: "m".into(),
+                scope: "s".into(),
+                prefix: "p".into(),
+            }
+        }
+
+        fn run(events: &[Value]) -> Vec<StreamChunk> {
+            let mut t = StreamTransformer::new().capturing(owner());
+            events
+                .iter()
+                .flat_map(|e| t.transform(&frame("x", &e.to_string())))
+                .collect()
+        }
+
+        fn stored(chunks: &[StreamChunk]) -> usize {
+            chunks
+                .iter()
+                .filter(|c| matches!(c, StreamChunk::ProviderReplay { .. }))
+                .count()
+        }
+
+        fn start() -> Value {
+            json!({"type":"message_start","message":{}})
+        }
+        fn block(index: usize) -> Vec<Value> {
+            vec![
+                json!({"type":"content_block_start","index":index,"content_block":{"type":"thinking","thinking":""}}),
+                json!({"type":"content_block_delta","index":index,"delta":{"type":"thinking_delta","thinking":"t"}}),
+                json!({"type":"content_block_delta","index":index,"delta":{"type":"signature_delta","signature":"sig"}}),
+                json!({"type":"content_block_stop","index":index}),
+            ]
+        }
+        fn stop() -> Value {
+            json!({"type":"message_stop"})
+        }
+        fn clean(blocks: Vec<Value>) -> Vec<Value> {
+            let mut events = vec![start()];
+            events.extend(blocks);
+            events.push(stop());
+            events
+        }
+
+        #[test]
+        fn story22_3_an_intact_ordered_sequence_is_released() {
+            assert_eq!(stored(&run(&clean([block(0), block(1)].concat()))), 2);
+        }
+
+        #[test]
+        fn story22_3_a_malformed_sequence_stores_nothing() {
+            // A duplicate block start (same index twice).
+            assert_eq!(stored(&run(&clean([block(0), block(0)].concat()))), 0);
+            // A gap in the indexes.
+            assert_eq!(stored(&run(&clean([block(0), block(2)].concat()))), 0);
+            // Thinking text after the signature.
+            let mut late = block(0);
+            late.insert(
+                3,
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"late"}}),
+            );
+            assert_eq!(stored(&run(&clean(late))), 0);
+            // A delta for a block that is not open.
+            let mut stray = block(0);
+            stray.push(json!({"type":"content_block_delta","index":1,"delta":{"type":"signature_delta","signature":"x"}}));
+            assert_eq!(stored(&run(&clean(stray))), 0);
+            // A start before message_start, and a second message_start.
+            let mut no_start = clean(block(0));
+            no_start.remove(0);
+            assert_eq!(stored(&run(&no_start)), 0);
+            let mut twice = clean(block(0));
+            twice.insert(1, start());
+            assert_eq!(stored(&run(&twice)), 0);
+            // A block that is never closed.
+            let mut open = clean(block(0));
+            open.remove(open.len() - 2);
+            assert_eq!(stored(&run(&open)), 0);
+            // An error event inside the response.
+            let mut error = clean(block(0));
+            error.insert(
+                2,
+                json!({"type":"error","error":{"type":"overloaded_error","message":"x"}}),
+            );
+            assert_eq!(stored(&run(&error)), 0);
+        }
+
+        #[test]
+        fn story22_3_a_frame_that_does_not_parse_fails_the_capture() {
+            let mut t = StreamTransformer::new().capturing(owner());
+            let mut chunks = Vec::new();
+            for (i, event) in clean(block(0)).iter().enumerate() {
+                let data = if i == 2 {
+                    "{not json".to_string()
+                } else {
+                    event.to_string()
+                };
+                chunks.extend(t.transform(&frame("x", &data)));
+            }
+            assert_eq!(stored(&chunks), 0);
+        }
+
+        #[test]
+        fn story22_3_capture_is_bounded_in_blocks_and_bytes_and_releases_everything() {
+            // Too many blocks.
+            let many: Vec<Value> = (0..=MAX_REPLAY_BLOCKS).flat_map(block).collect();
+            assert_eq!(stored(&run(&clean(many))), 0);
+            // Just at the limit of blocks is kept.
+            let at: Vec<Value> = (0..MAX_REPLAY_BLOCKS).flat_map(block).collect();
+            assert_eq!(stored(&run(&clean(at))), MAX_REPLAY_BLOCKS);
+            // Many small deltas past the byte limit: nothing stored, nothing truncated.
+            let mut big = vec![
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+            ];
+            let chunk = "x".repeat(8 * 1024);
+            for _ in 0..(MAX_REPLAY_BYTES / chunk.len() + 2) {
+                big.push(json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":chunk}}));
+            }
+            big.push(json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}));
+            big.push(json!({"type":"content_block_stop","index":0}));
+            let chunks = run(&clean(big));
+            assert_eq!(stored(&chunks), 0);
+            // The readable thinking still streams to the user.
+            assert!(
+                chunks
+                    .iter()
+                    .any(|c| matches!(c, StreamChunk::Thinking { .. }))
+            );
+        }
     }
 }

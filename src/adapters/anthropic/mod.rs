@@ -33,6 +33,7 @@ mod discovery;
 mod profiled;
 pub mod sse;
 pub mod stream;
+pub mod thinking;
 pub mod types;
 
 use std::fmt;
@@ -50,7 +51,7 @@ use crate::infrastructure::key_resolver::Resolved;
 
 use self::sse::SseLineBuffer;
 use self::stream::StreamTransformer;
-use self::types::AnthropicRequest;
+use self::types::{AnthropicRequest, ThinkingContext};
 
 /// Authentication mode for Anthropic-compatible APIs.
 ///
@@ -80,6 +81,9 @@ pub struct AnthropicAdapter {
     #[allow(dead_code)] // Used by abort() method
     abort_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
     discovered_models: arc_swap::ArcSwap<Option<Vec<crate::domain::models::ModelDescriptor>>>,
+    /// The tool loop whose "thinking skipped" notice was last shown, so one
+    /// loop says it once, not once per request.
+    skip_noticed: arc_swap::ArcSwapOption<(Option<String>, usize)>,
     /// A gateway's request policy; `None` keeps the Anthropic and Claude Code rules.
     #[cfg(feature = "openai")]
     request_profile: Option<Arc<dyn crate::adapters::provider::request_profile::RequestProfile>>,
@@ -133,6 +137,7 @@ impl AnthropicAdapter {
             ),
             abort_handle: Arc::new(Mutex::new(None)),
             discovered_models: arc_swap::ArcSwap::from_pointee(None),
+            skip_noticed: arc_swap::ArcSwapOption::empty(),
             #[cfg(feature = "openai")]
             request_profile: None,
         })
@@ -247,6 +252,67 @@ impl AnthropicAdapter {
     }
 }
 
+impl AnthropicAdapter {
+    /// How `model` takes thinking: the mechanism in the published catalogue fact
+    /// (live, cached or bundled: one source, the one the catalogue was published
+    /// with), else the bundled exact-id row, else the current API shape.
+    fn thinking_traits_for(
+        &self,
+        model: &str,
+    ) -> crate::adapters::reasoning_catalog::ThinkingTraits {
+        use crate::adapters::reasoning_catalog::{ThinkingTraits, anthropic_row};
+        use crate::domain::models::reasoning::{ReasoningCapability, ThinkingMechanism};
+        let fact = |models: &[crate::domain::models::ModelDescriptor]| {
+            models
+                .iter()
+                .find(|descriptor| descriptor.model_id == model)
+                .and_then(|descriptor| descriptor.reasoning)
+        };
+        let published = match &**self.discovered_models.load() {
+            Some(models) => fact(models),
+            None => crate::adapters::model_catalog_cache::load_embedded_seed()
+                .and_then(|catalog| catalog.providers.get(thinking::PROVIDER_KIND))
+                .and_then(|entry| {
+                    entry
+                        .models
+                        .iter()
+                        .find(|m| m.descriptor.model_id == model)
+                        .and_then(|m| m.descriptor.reasoning)
+                }),
+        };
+        let base = anthropic_row(model).map_or(ThinkingTraits::UNKNOWN, |row| row.0);
+        let mode = match published.map(|fact| fact.capability) {
+            Some(ReasoningCapability::Reasoning(support)) => support.mechanism,
+            _ => None,
+        }
+        .unwrap_or(base.mode);
+        ThinkingTraits {
+            mode,
+            effort_param: mode == ThinkingMechanism::Adaptive,
+            rejects_sampling: base.rejects_sampling,
+        }
+    }
+
+    /// Whether this loop's skip notice has not been shown yet (and mark it shown).
+    fn first_skip_notice(&self, session: Option<&String>, loop_start: usize) -> bool {
+        let key = (session.cloned(), loop_start);
+        if self.skip_noticed.load().as_deref() == Some(&key) {
+            return false;
+        }
+        self.skip_noticed.store(Some(Arc::new(key)));
+        true
+    }
+
+    /// Replay scope of the grant a request sends: signed thinking is stored
+    /// under it and replays only to it, on this endpoint.
+    fn replay_scope(&self, resolved: &Resolved) -> String {
+        crate::adapters::model_catalog_cache::replay_scope(
+            &format!("{}\0{}", thinking::PROVIDER_KIND, self.base_url),
+            resolved,
+        )
+    }
+}
+
 fn account(auth: &crate::domain::models::ResolvedAuth) -> Option<&str> {
     match auth {
         crate::domain::models::ResolvedAuth::OAuth { account_id, .. } => account_id.as_deref(),
@@ -321,10 +387,29 @@ impl StreamingProvider for AnthropicAdapter {
         let (mut resolved, plan) = self.current_auth().await?;
         let mut auth_retried = false;
         let mut negotiated = false;
-        let response = loop {
+        // Thinking applies only when an effort was resolved (unset keeps the
+        // request, and the stored history, exactly as before).
+        let traits =
+            (!options.reasoning.is_default()).then(|| self.thinking_traits_for(&options.model));
+        let (response, skipped, loop_start, prefix, scope) = loop {
             let auth = &resolved.auth;
             let profile = self.profile(auth, &plan)?;
-            let mut request_body = AnthropicRequest::from((messages.as_slice(), &options));
+            let scope = if traits.is_some() {
+                self.replay_scope(&resolved)
+            } else {
+                String::new()
+            };
+            let built = AnthropicRequest::build(
+                &messages,
+                &options,
+                traits.map(|traits| ThinkingContext {
+                    traits,
+                    scope: &scope,
+                    profile: profile.as_ref().map(|p| p.version.as_str()),
+                }),
+            );
+            let (skipped, loop_start, prefix) = (built.skipped, built.loop_start, built.prefix);
+            let mut request_body = built.request;
             if let Some(profile) = &profile {
                 profile.apply(&mut request_body, account(auth), self.official())?;
             }
@@ -353,7 +438,7 @@ impl StreamingProvider for AnthropicAdapter {
             let status = response.status();
             tracing::debug!(status = %status, "Response received from {}", crate::domain::models::RedactedUrl::new(self.base_url.clone()).origin_display());
             if status.is_success() {
-                break response;
+                break (response, skipped, loop_start, prefix, scope);
             }
             if status.as_u16() == 401 && self.recover_auth(&mut resolved, &mut auth_retried).await?
             {
@@ -409,19 +494,31 @@ impl StreamingProvider for AnthropicAdapter {
 
         // Stream the response bytes through SseLineBuffer -> StreamTransformer
         let byte_stream = response.bytes_stream();
+        let mut transformer = StreamTransformer::with_profile(plan.profile);
+        if let Some(prefix) = prefix {
+            transformer = transformer.capturing(stream::ReplayOwner {
+                model: options.model.clone(),
+                scope,
+                prefix,
+            });
+        }
 
         let stream = futures::stream::unfold(
             (
                 byte_stream,
-                SseLineBuffer::new(),
-                StreamTransformer::with_profile(plan.profile),
+                SseLineBuffer::with_limit(sse::MAX_FRAME_BYTES),
+                transformer,
                 std::collections::VecDeque::new(),
+                false,
             ),
-            |(mut byte_stream, mut sse_buf, mut transformer, mut pending)| async move {
+            |(mut byte_stream, mut sse_buf, mut transformer, mut pending, done)| async move {
                 loop {
                     // Drain pending chunks first (FIFO order)
                     if let Some(chunk) = pending.pop_front() {
-                        return Some((chunk, (byte_stream, sse_buf, transformer, pending)));
+                        return Some((chunk, (byte_stream, sse_buf, transformer, pending, done)));
+                    }
+                    if done {
+                        return None;
                     }
 
                     // Get next bytes from HTTP stream
@@ -432,6 +529,17 @@ impl StreamingProvider for AnthropicAdapter {
                                 let chunks = transformer.transform(&frame);
                                 pending.extend(chunks);
                             }
+                            if sse_buf.overflowed() {
+                                // One event larger than any honest one: the
+                                // stream ends here, nothing of it is kept.
+                                pending.push_back(StreamChunk::Error {
+                                    content: "Stream event exceeded the size limit".into(),
+                                });
+                                return Some((
+                                    pending.pop_front().expect("just pushed"),
+                                    (byte_stream, sse_buf, transformer, pending, true),
+                                ));
+                            }
                             // Loop back to drain pending
                         }
                         Some(Err(e)) => {
@@ -439,7 +547,7 @@ impl StreamingProvider for AnthropicAdapter {
                                 StreamChunk::Error {
                                     content: format!("Stream read error: {}", e),
                                 },
-                                (byte_stream, sse_buf, transformer, pending),
+                                (byte_stream, sse_buf, transformer, pending, done),
                             ));
                         }
                         None => return None, // Stream ended
@@ -448,6 +556,19 @@ impl StreamingProvider for AnthropicAdapter {
             },
         );
 
+        if skipped && self.first_skip_notice(options.session_id.as_ref(), loop_start) {
+            // Asked for thinking, ran without: said, never silent.
+            let notice = StreamChunk::Notice {
+                notice: crate::domain::models::reasoning::ReasoningNotice {
+                    requested: options.reasoning,
+                    effective: crate::domain::models::Reasoning::ModelDefault,
+                    adjustment: crate::domain::models::reasoning::Adjustment::ThinkingSkipped,
+                },
+            };
+            return Ok(Box::pin(
+                futures::stream::once(async move { notice }).chain(stream),
+            ));
+        }
         Ok(Box::pin(stream))
     }
 
@@ -459,9 +580,12 @@ impl StreamingProvider for AnthropicAdapter {
         Ok(())
     }
 
-    /// This provider's effort dialect arrives with Story 22.3/22.4.
+    /// Direct Anthropic carries effort (Story 22.3). A gateway's Messages
+    /// transport (a request profile) keeps the plain request: nothing is sent
+    /// and the run says so.
     fn effort_gate(&self, _model: &str) -> Option<crate::domain::models::reasoning::Adjustment> {
-        Some(crate::domain::models::reasoning::Adjustment::NotYetSupported)
+        self.profiled()
+            .then_some(crate::domain::models::reasoning::Adjustment::NotYetSupported)
     }
     fn provider_id(&self) -> String {
         "anthropic".to_string()
@@ -653,6 +777,70 @@ mod tests {
         assert!(debug_output.contains("***"));
         assert!(debug_output.contains("ApiKey"));
         assert!(debug_output.contains("claude-sonnet-4-6"));
+    }
+
+    #[test]
+    fn story22_3_direct_anthropic_carries_effort_and_the_published_fact_names_the_mode() {
+        use crate::adapters::reasoning_catalog::ThinkingTraits;
+        use crate::domain::models::reasoning::{
+            CapabilitySource, ReasoningCapability, ReasoningFact, ReasoningSupport,
+            ThinkingMechanism,
+        };
+        let adapter = AnthropicAdapter::new(
+            AuthMode::ApiKey(crate::domain::models::SecretString::new("k".to_string())),
+            "claude-sonnet-4-6".to_string(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(adapter.effort_gate("claude-sonnet-4-6"), None);
+        // Bundled row, then the current API shape for an id nobody knows.
+        assert_eq!(
+            adapter.thinking_traits_for("claude-haiku-4-5").mode,
+            ThinkingMechanism::Manual
+        );
+        assert_eq!(
+            adapter.thinking_traits_for("claude-future-9"),
+            ThinkingTraits::UNKNOWN
+        );
+        // A catalogue published with a fact (a live fetch or a fresh disk-cache
+        // hit alike) is the only source of an unbundled model's mode.
+        let mut descriptor = adapter
+            .list_models()
+            .into_iter()
+            .next()
+            .expect("the embedded seed lists models");
+        descriptor.model_id = "claude-future-9".into();
+        descriptor.reasoning = Some(ReasoningFact::new(
+            ReasoningCapability::Reasoning(ReasoningSupport {
+                efforts: Default::default(),
+                default: None,
+                can_disable: true,
+                mechanism: Some(ThinkingMechanism::Manual),
+            }),
+            CapabilitySource::Discovered,
+        ));
+        adapter.set_discovered_models(vec![descriptor]);
+        let traits = adapter.thinking_traits_for("claude-future-9");
+        assert_eq!(
+            (traits.mode, traits.effort_param),
+            (ThinkingMechanism::Manual, false)
+        );
+    }
+
+    #[test]
+    fn story22_3_a_skipped_loop_is_noticed_once() {
+        let adapter = AnthropicAdapter::new(
+            AuthMode::ApiKey(crate::domain::models::SecretString::new("k".to_string())),
+            "claude-sonnet-4-6".to_string(),
+            None,
+        )
+        .unwrap();
+        let session = Some("s1".to_string());
+        assert!(adapter.first_skip_notice(session.as_ref(), 3));
+        assert!(!adapter.first_skip_notice(session.as_ref(), 3));
+        // The next loop of the same session, or another session, is its own.
+        assert!(adapter.first_skip_notice(session.as_ref(), 7));
+        assert!(adapter.first_skip_notice(Some(&"s2".to_string()), 7));
     }
 
     #[test]

@@ -220,6 +220,16 @@ impl<'de> Deserialize<'de> for EffortSet {
     }
 }
 
+/// How a provider that has more than one takes thinking on its wire. Part of the
+/// capability fact so it is cached and published with the catalogue it came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ThinkingMechanism {
+    /// The model decides; the tier is a separate effort field.
+    Adaptive,
+    /// The caller gives a token budget.
+    Manual,
+}
+
 /// What a model is known to do with reasoning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ReasoningSupport {
@@ -230,6 +240,9 @@ pub struct ReasoningSupport {
     pub default: Option<Effort>,
     /// `false` = mandatory reasoning.
     pub can_disable: bool,
+    /// The wire mechanism, where the provider offers more than one (Anthropic).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanism: Option<ThinkingMechanism>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -317,6 +330,7 @@ impl ModelReasoningOverride {
                 efforts,
                 default: known.and_then(|support| support.default),
                 can_disable,
+                mechanism: known.and_then(|support| support.mechanism),
             }),
             CapabilitySource::Configured,
         ))
@@ -339,6 +353,10 @@ pub enum Adjustment {
     NotYetSupported,
     /// The capability is unknown: the request is sent as asked.
     Unverified,
+    /// The provider could not use the requested thinking for this request (no
+    /// room under the output limit, or earlier thinking of an in-flight tool
+    /// loop cannot be replayed to this model and account); it ran without.
+    ThinkingSkipped,
 }
 
 impl Adjustment {
@@ -351,6 +369,9 @@ impl Adjustment {
             Adjustment::NotApplicable => "the model does not reason",
             Adjustment::NotYetSupported => "effort is not supported for this provider yet",
             Adjustment::Unverified => "the model's effort support is not known; sent as asked",
+            Adjustment::ThinkingSkipped => {
+                "thinking could not be used for this request (no output room, or the earlier thinking of this tool loop cannot be replayed)"
+            }
         }
     }
 }
@@ -505,6 +526,7 @@ mod tests {
             efforts: EffortSet::of(efforts.iter().copied()),
             default: None,
             can_disable,
+            mechanism: None,
         })
     }
 

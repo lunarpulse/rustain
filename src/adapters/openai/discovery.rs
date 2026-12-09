@@ -140,6 +140,7 @@ fn openrouter_reasoning(item: &ModelsListItem) -> Option<ReasoningFact> {
             efforts,
             default,
             can_disable: !mandatory,
+            mechanism: None,
         }),
         CapabilitySource::Discovered,
     ))

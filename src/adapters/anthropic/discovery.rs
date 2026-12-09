@@ -18,6 +18,9 @@ struct Page {
 struct Item {
     id: String,
     display_name: Option<String>,
+    /// Read defensively: a shape this build does not know must never break discovery.
+    #[serde(default)]
+    capabilities: Option<serde_json::Value>,
 }
 
 impl AnthropicAdapter {
@@ -85,7 +88,14 @@ impl AnthropicAdapter {
                 .or_else(|| page.data.last().map(|item| item.id.clone()));
             for item in page.data {
                 if !is_noise_model_id(&item.id) && matches_any(&filter, &item.id) {
+                    // The wire mechanism rides in the fact: cached and published
+                    // with this credential's catalogue, never beside it.
+                    let reasoning = item
+                        .capabilities
+                        .as_ref()
+                        .and_then(|caps| super::thinking::discovered(&item.id, caps));
                     models.push(ModelRecord {
+                        reasoning,
                         model_id: item.id,
                         display_name: item.display_name,
                         ..Default::default()
