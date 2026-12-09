@@ -256,6 +256,10 @@ impl StreamingProvider for OllamaAdapter {
         Ok(())
     }
 
+    /// This provider's effort dialect arrives with Story 22.3/22.4.
+    fn effort_gate(&self) -> Option<crate::domain::models::reasoning::Adjustment> {
+        Some(crate::domain::models::reasoning::Adjustment::NotYetSupported)
+    }
     fn provider_id(&self) -> String {
         "ollama".to_string()
     }
@@ -329,6 +333,7 @@ impl StreamingProvider for OllamaAdapter {
                             pricing_tier: Some("local".to_string()),
                             stale: false,
                             wire_model_id: None,
+                            reasoning: None,
                         }
                     })
                     .collect();
@@ -947,6 +952,7 @@ mod tests {
             },
         ];
         let options = CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: "model".into(),
             max_tokens: 64,
@@ -979,6 +985,7 @@ mod thinking_goldens {
 
     fn body(messages: &[Message]) -> serde_json::Value {
         let options = CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: "model".into(),
             max_tokens: 64,

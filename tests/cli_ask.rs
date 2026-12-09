@@ -33,6 +33,8 @@ mod d24_session_store;
 #[path = "cli_ask/d24b_scratch_sweep.rs"]
 mod d24b_scratch_sweep;
 
+#[path = "cli_ask/effort_22_1a.rs"]
+mod effort_22_1a;
 #[path = "cli_ask/failover_23_6.rs"]
 mod failover_23_6;
 #[path = "cli_ask/tool_output_offload.rs"]

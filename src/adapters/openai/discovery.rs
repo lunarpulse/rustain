@@ -36,6 +36,9 @@ use crate::adapters::openai::types::{ModelsListItem, ModelsListResponse};
 use crate::adapters::openai::variant::OpenAiCompatibleVariant;
 use crate::domain::errors::ProviderError;
 use crate::domain::models::provider::{ModelCapability, ModelRecord};
+use crate::domain::models::reasoning::{
+    CapabilitySource, Effort, EffortSet, ReasoningCapability, ReasoningFact, ReasoningSupport,
+};
 
 /// Parse a JSON payload and filter it through the noise regex and user `model_filter` globs.
 ///
@@ -96,6 +99,7 @@ pub fn parse_and_filter_models(
             capabilities,
             pricing_tier: None,
             wire_model_id: None,
+            reasoning: openrouter.then(|| openrouter_reasoning(item)).flatten(),
         });
     }
 
@@ -109,6 +113,36 @@ pub fn parse_and_filter_models(
     }
 
     Ok(result)
+}
+
+/// OpenRouter `reasoning.*`: absent = silent (older rows, non-reasoning and router
+/// rows all omit it); `supported_efforts: null` = every gateway tier; a missing
+/// list = reasons without a selector; `mandatory: true` rejects `none`.
+fn openrouter_reasoning(item: &ModelsListItem) -> Option<ReasoningFact> {
+    let object = item.reasoning.as_ref()?.as_object()?;
+    let efforts: EffortSet = match object.get("supported_efforts") {
+        Some(serde_json::Value::Null) => Effort::ALL.into_iter().collect(),
+        Some(serde_json::Value::Array(list)) => list
+            .iter()
+            .filter_map(|v| v.as_str()?.parse::<Effort>().ok())
+            .collect(),
+        _ => EffortSet::default(),
+    };
+    let default = object
+        .get("default_effort")
+        .and_then(|v| v.as_str()?.parse::<Effort>().ok());
+    let mandatory = object
+        .get("mandatory")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    Some(ReasoningFact::new(
+        ReasoningCapability::Reasoning(ReasoningSupport {
+            efforts,
+            default,
+            can_disable: !mandatory,
+        }),
+        CapabilitySource::Discovered,
+    ))
 }
 
 fn has_parameter(item: &ModelsListItem, name: &str) -> bool {
@@ -158,6 +192,44 @@ mod tests {
         assert_eq!(result[0].display_name, None);
         assert_eq!(result[0].context_window, None);
         assert_eq!(result[0].capabilities, None);
+    }
+
+    #[test]
+    fn story22_1a_openrouter_reasoning_metadata_becomes_a_discovered_fact() {
+        let payload = r#"{"data":[
+            {"id":"a/tiers","supported_parameters":["tools","reasoning"],
+             "reasoning":{"supported_efforts":["low","high","bogus","none"],"default_effort":"high","mandatory":false}},
+            {"id":"a/all","supported_parameters":["tools"],
+             "reasoning":{"supported_efforts":null,"mandatory":true}},
+            {"id":"a/selectorless","supported_parameters":["tools"],"reasoning":{}},
+            {"id":"a/none","supported_parameters":["tools"]},
+            {"id":"a/odd","supported_parameters":["tools"],"reasoning":true}
+        ]}"#;
+        let rows =
+            parse_and_filter_models(payload, &OpenAiCompatibleVariant::OpenRouter, &["*".into()])
+                .unwrap();
+        let get = |id: &str| rows.iter().find(|r| r.model_id == id).unwrap().reasoning;
+        let support = |id: &str| match get(id).unwrap().capability {
+            ReasoningCapability::Reasoning(support) => support,
+            other => panic!("{id}: {other:?}"),
+        };
+        let tiers = support("a/tiers");
+        assert_eq!(tiers.efforts, EffortSet::of([Effort::Low, Effort::High]));
+        assert_eq!(tiers.default, Some(Effort::High));
+        assert!(tiers.can_disable);
+        assert_eq!(get("a/tiers").unwrap().source, CapabilitySource::Discovered);
+        let all = support("a/all");
+        assert_eq!(all.efforts, Effort::ALL.into_iter().collect());
+        assert!(!all.can_disable, "mandatory rejects none");
+        assert!(support("a/selectorless").efforts.is_empty());
+        // Absent or malformed metadata is silence, never NonReasoning.
+        assert_eq!(get("a/none"), None);
+        assert_eq!(get("a/odd"), None);
+        // Only the OpenRouter roster is read for it.
+        let other =
+            parse_and_filter_models(payload, &OpenAiCompatibleVariant::OpenAI, &["*".into()])
+                .unwrap();
+        assert!(other.iter().all(|r| r.reasoning.is_none()));
     }
 
     #[test]
@@ -327,6 +399,7 @@ mod tests {
                 supported_parameters: Some(vec!["tools".to_string()]),
                 object: None,
                 architecture: None,
+                reasoning: None,
             };
             let payload = serde_json::to_string(&ModelsListResponse { data: vec![item] }).unwrap();
             let result = parse_and_filter_models(
@@ -377,6 +450,7 @@ mod tests {
                     }),
                     object: None,
                     architecture: None,
+                    reasoning: None,
                 })
                 .collect(),
         })

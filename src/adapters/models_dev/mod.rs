@@ -34,6 +34,7 @@ use crate::adapters::model_filter::is_noise_model_id;
 use crate::domain::models::AppConfig;
 use crate::domain::models::pricing::PricingConfig;
 use crate::domain::models::provider::{ModelCapability, ModelRecord};
+use crate::domain::models::reasoning::{CapabilitySource, ReasoningCapability, ReasoningFact};
 use crate::domain::services::pricing_resolver::bare_model_id;
 use crate::domain::services::pricing_resolver::resolve_effective_pricing;
 use crate::infrastructure::paths;
@@ -240,6 +241,12 @@ fn reduce_model_metadata(catalog: &Catalog) -> BTreeMap<String, Vec<ModelRecord>
                     .then_some(capabilities),
                 pricing_tier: None,
                 wire_model_id: None,
+                // models.dev says only whether a model reasons: `false` is a known
+                // non-reasoning model; `true` carries no tiers, so it stays silent
+                // and the tier facts of the other layers apply.
+                reasoning: (reasoning == Some(false)).then(|| {
+                    ReasoningFact::new(ReasoningCapability::NonReasoning, CapabilitySource::Bundled)
+                }),
             });
         }
         records.sort_by(|a, b| a.model_id.cmp(&b.model_id));
@@ -382,6 +389,27 @@ mod tests {
         assert_eq!(models["anthropic"][0].model_id, "claude-chat");
         assert_eq!(models["google"][0].model_id, "gemini-chat");
         assert_eq!(models["deepseek"][0].model_id, "deepseek-chat");
+    }
+
+    #[test]
+    fn story22_1a_models_dev_speaks_only_for_a_model_that_does_not_reason() {
+        let raw = r#"{"openai":{"models":{
+            "plain":{"reasoning":false},
+            "thinker":{"reasoning":true},
+            "silent":{"name":"Silent"}
+        }}}"#;
+        let models = reduce_models(raw).unwrap();
+        let fact = |id: &str| {
+            models["openai"]
+                .iter()
+                .find(|row| row.model_id == id)
+                .unwrap()
+                .reasoning
+                .map(|fact| fact.capability)
+        };
+        assert_eq!(fact("plain"), Some(ReasoningCapability::NonReasoning));
+        assert_eq!(fact("thinker"), None, "`true` carries no tiers");
+        assert_eq!(fact("silent"), None);
     }
 
     #[test]

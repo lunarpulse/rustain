@@ -182,6 +182,17 @@ impl NoticeDraft {
         }
     }
 
+    /// Story 22.1a AC9: an adjusted or unverified effort, attributed to its
+    /// conversation. Informational: the turn runs on.
+    #[must_use]
+    pub fn effort(
+        notice: &crate::domain::models::reasoning::ReasoningNotice,
+        conversation_id: &str,
+    ) -> Self {
+        Self::new(NoticeSource::Model, NoticeSeverity::Info, notice.text())
+            .conversation(conversation_id)
+    }
+
     #[must_use]
     pub fn conversation(mut self, conversation_id: impl Into<String>) -> Self {
         self.conversation_id = Some(conversation_id.into());
@@ -791,6 +802,25 @@ pub fn format_hms(wall_ms: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn story22_1a_an_effort_notice_is_an_informational_draft_for_its_conversation() {
+        use crate::domain::models::reasoning::{Adjustment, ReasoningNotice};
+        use crate::domain::models::{Effort, Reasoning};
+        let notice = ReasoningNotice {
+            requested: Reasoning::Effort(Effort::High),
+            effective: Reasoning::ModelDefault,
+            adjustment: Adjustment::NotApplicable,
+        };
+        let draft = super::NoticeDraft::effort(&notice, "conv-1");
+        assert_eq!(draft.severity, super::NoticeSeverity::Info);
+        assert_eq!(draft.conversation_id.as_deref(), Some("conv-1"));
+        assert_eq!(
+            draft.message,
+            "Effort high requested, default used: the model does not reason."
+        );
+        assert!(draft.action.is_none());
+    }
+
     use super::*;
     use crate::domain::clock::MockClock;
 

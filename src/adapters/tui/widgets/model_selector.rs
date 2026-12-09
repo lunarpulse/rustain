@@ -443,6 +443,7 @@ mod tests {
                         pricing_tier: None,
                         stale: false,
                         wire_model_id: None,
+                        reasoning: None,
                     },
                     ModelDescriptor {
                         model_id: "ghost-model".to_string(),
@@ -453,6 +454,7 @@ mod tests {
                         pricing_tier: None,
                         stale: true,
                         wire_model_id: None,
+                        reasoning: None,
                     },
                 ],
             }],
@@ -499,6 +501,7 @@ mod tests {
                     pricing_tier: None,
                     stale: false,
                     wire_model_id: None,
+                    reasoning: None,
                 })
                 .collect(),
         }

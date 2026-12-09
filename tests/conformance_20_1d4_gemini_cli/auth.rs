@@ -318,6 +318,7 @@ pub(crate) fn build() -> Arc<dyn StreamingProvider> {
 }
 pub(crate) fn options(model: &str) -> CompletionOptions {
     CompletionOptions {
+        reasoning: Default::default(),
         model: model.into(),
         max_tokens: 8192,
         system_prompt: String::new(),

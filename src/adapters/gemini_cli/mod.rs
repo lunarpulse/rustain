@@ -637,6 +637,10 @@ impl StreamingProvider for GeminiCliAdapter {
         self.inner.abort.abort().await;
         Ok(())
     }
+    /// This provider's effort dialect arrives with Story 22.3/22.4.
+    fn effort_gate(&self) -> Option<crate::domain::models::reasoning::Adjustment> {
+        Some(crate::domain::models::reasoning::Adjustment::NotYetSupported)
+    }
     fn provider_id(&self) -> String {
         PROVIDER_KIND.into()
     }

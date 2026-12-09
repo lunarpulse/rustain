@@ -317,6 +317,7 @@ mod tests {
             provider_replay: vec![],
         }];
         let options = CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: "claude-sonnet-4-6".into(),
             max_tokens: 8192,
@@ -355,6 +356,7 @@ mod tests {
             provider_replay: vec![],
         }];
         let options = CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: "claude-sonnet-4-6".into(),
             max_tokens: 1024,
@@ -391,6 +393,7 @@ mod tests {
             provider_replay: vec![],
         }];
         let options = CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: "claude-sonnet-4-6".into(),
             max_tokens: 8192,
@@ -490,6 +493,7 @@ mod tests {
             },
         ];
         let options = CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: "claude-sonnet-4-6".into(),
             max_tokens: 8192,
@@ -570,6 +574,7 @@ mod tests {
             },
         ];
         let options = CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: "claude-sonnet-4-6".into(),
             max_tokens: 8192,
@@ -616,6 +621,7 @@ mod tests {
             provider_replay: vec![],
         }];
         let options = CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: "claude-sonnet-4-6".into(),
             max_tokens: 8192,
@@ -667,6 +673,7 @@ mod tests {
             provider_replay: vec![],
         }];
         let options = CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: "claude-sonnet-4-6".into(),
             max_tokens: 8192,
@@ -702,6 +709,7 @@ mod tests {
             provider_replay: vec![],
         }];
         let options = CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: "claude-sonnet-4-6".into(),
             max_tokens: 8192,
@@ -730,6 +738,7 @@ mod thinking_goldens {
 
     fn body(messages: &[Message]) -> serde_json::Value {
         let options = CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: "claude-sonnet-4.6".into(),
             max_tokens: 1024,

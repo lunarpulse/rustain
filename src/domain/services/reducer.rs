@@ -374,9 +374,9 @@ pub fn reduce(state: &mut ReducerState, chunk: StreamChunk, clock: &dyn Clock) -
             state.pending_usage = Some(usage);
             ChunkAction::None
         }
-        StreamChunk::AccountingUsage { .. } | StreamChunk::AccountingRetry { .. } => {
-            ChunkAction::None
-        }
+        StreamChunk::AccountingUsage { .. }
+        | StreamChunk::AccountingRetry { .. }
+        | StreamChunk::Notice { .. } => ChunkAction::None,
 
         // ── Text ─────────────────────────────────────────────────────────
         StreamChunk::Text { content, .. } => {

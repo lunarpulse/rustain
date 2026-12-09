@@ -11,7 +11,7 @@ use tokio::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::models::provider::{ModelDescriptor, ModelRecord};
+use crate::domain::models::provider::{ModelCapability, ModelDescriptor, ModelRecord};
 use crate::domain::ports::StreamingProvider;
 use crate::infrastructure::paths;
 
@@ -527,8 +527,29 @@ pub fn embedded_seed_json() -> &'static str {
 /// zero allocations after first call.
 pub fn load_embedded_seed() -> Option<&'static CachedCatalog> {
     static SEED: OnceLock<Option<CachedCatalog>> = OnceLock::new();
-    SEED.get_or_init(|| serde_json::from_str(EMBEDDED_SEED_JSON).ok())
-        .as_ref()
+    SEED.get_or_init(|| {
+        let mut seed: CachedCatalog = serde_json::from_str(EMBEDDED_SEED_JSON).ok()?;
+        // The documented exact-id reasoning facts are the lowest layer (Story 22.1a).
+        for (kind, entry) in &mut seed.providers {
+            for model in &mut entry.models {
+                let descriptor = &mut model.descriptor;
+                if descriptor.reasoning.is_none() {
+                    descriptor.reasoning = crate::adapters::reasoning_catalog::bundled_reasoning(
+                        kind,
+                        &descriptor.model_id,
+                    );
+                }
+                if matches!(
+                    descriptor.reasoning_capability(),
+                    crate::domain::models::reasoning::ReasoningCapability::Reasoning(_)
+                ) {
+                    descriptor.capabilities.insert(ModelCapability::Thinking);
+                }
+            }
+        }
+        Some(seed)
+    })
+    .as_ref()
 }
 
 #[cfg(test)]
@@ -691,6 +712,7 @@ mod tests {
                     capabilities: Some([ModelCapability::ToolUse].into_iter().collect()),
                     pricing_tier: Some("flagship".to_string()),
                     wire_model_id: None,
+                    reasoning: None,
                 },
                 ModelRecord {
                     model_id: "m2".to_string(),
@@ -791,6 +813,7 @@ mod tests {
                         pricing_tier: None,
                         stale: false,
                         wire_model_id: None,
+                        reasoning: None,
                     },
                 }],
             },

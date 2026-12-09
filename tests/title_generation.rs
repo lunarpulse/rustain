@@ -307,6 +307,7 @@ async fn test_generate_title_via_mock_provider() {
         provider_replay: vec![],
     }];
     let options = CompletionOptions {
+        reasoning: Default::default(),
         session_id: None,
         model: "test-model".to_string(),
         max_tokens: 30,
@@ -348,6 +349,7 @@ async fn test_title_generation_failure_silent() {
                 provider_replay: vec![],
             }],
             CompletionOptions {
+                reasoning: Default::default(),
                 session_id: None,
                 model: "test".to_string(),
                 max_tokens: 30,

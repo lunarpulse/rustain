@@ -99,6 +99,7 @@ async fn make_provider() -> (
                 pricing_tier: None,
                 stale: false,
                 wire_model_id: None,
+                reasoning: None,
             })
         }
         fn get_model_provider(&self, _model_id: &str, _prefer: Option<&str>) -> Option<String> {

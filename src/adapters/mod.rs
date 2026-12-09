@@ -50,6 +50,7 @@ pub mod project_context_loader;
 pub mod project_scoped_memory;
 pub mod provider;
 pub mod rap;
+pub mod reasoning_catalog;
 pub mod relay_config;
 // Story 18.4c-b — the embedded `iroh-relay` server behind `rustain relay serve`
 // (FR159). Feature-gated: the server tree is ~15 crates and stays out of a

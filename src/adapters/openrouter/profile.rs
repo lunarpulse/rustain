@@ -33,6 +33,7 @@ use crate::adapters::provider::http_retry::{HttpRetryPolicy, OPENAI_WIRE};
 use crate::adapters::provider::request_profile::{RequestContext, RequestProfile};
 use crate::adapters::provider::stream_retry::{self, StreamResilience};
 use crate::adapters::responses::{Dialect, WireProfile, transport::Wire};
+use crate::domain::models::Reasoning;
 use crate::domain::{
     errors::ProviderError,
     models::{CompletionOptions, ResolvedAuth},
@@ -85,6 +86,7 @@ pub(super) struct Responses {
     reasoning: bool,
     vision: bool,
     temperature: Option<f32>,
+    effort: Reasoning,
 }
 
 impl Responses {
@@ -99,6 +101,7 @@ impl Responses {
             reasoning,
             vision,
             temperature: options.temperature,
+            effort: options.reasoning,
         }
     }
 }
@@ -129,6 +132,9 @@ impl WireProfile for Responses {
     }
     fn temperature(&self) -> Option<f32> {
         self.temperature
+    }
+    fn reasoning_effort(&self) -> Reasoning {
+        self.effort
     }
     fn routing_session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
@@ -233,6 +239,7 @@ impl ChatProfile for OpenRouterChatProfile {
             },
             anthropic_cache_control: anthropic_class(model),
             echo_reasoning_content: false,
+            reasoning: Default::default(),
         }
     }
 }
@@ -243,6 +250,7 @@ mod tests {
 
     fn options(session: Option<&str>, model: &str) -> CompletionOptions {
         CompletionOptions {
+            reasoning: Default::default(),
             session_id: session.map(str::to_owned),
             model: model.into(),
             max_tokens: 8_192,

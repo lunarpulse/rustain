@@ -309,6 +309,7 @@ mod tests {
             pricing_tier: None,
             stale: false,
             wire_model_id: None,
+            reasoning: None,
         }])));
         assert_eq!(served.traits("a/m"), (true, true));
         assert_eq!(served.traits("a/m:nitro"), (true, true));

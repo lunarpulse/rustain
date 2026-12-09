@@ -207,6 +207,7 @@ impl StreamingProvider for FailingHealthCheckProvider {
             pricing_tier: None,
             stale: false,
             wire_model_id: None,
+            reasoning: None,
         }]
     }
 

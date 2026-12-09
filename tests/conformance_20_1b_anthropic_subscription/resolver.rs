@@ -72,6 +72,7 @@ fn identity() -> Value {
 }
 fn options() -> CompletionOptions {
     CompletionOptions {
+        reasoning: Default::default(),
         session_id: None,
         model: "claude-test".into(),
         max_tokens: 8,

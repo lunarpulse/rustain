@@ -22,6 +22,18 @@ pub enum ChatImages {
     Omitted,
 }
 
+/// How a Chat endpoint takes a reasoning effort (Story 22.1a AC6).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ChatReasoning {
+    /// No field: the endpoint has its own dialect (22.4) or none.
+    #[default]
+    None,
+    /// OpenAI's top-level `"reasoning_effort": "<tier>"`.
+    OpenAi,
+    /// OpenRouter's `"reasoning": {"effort": "<tier>"}` object.
+    OpenRouter,
+}
+
 /// Body switches; the default reproduces the historical request bytes.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ChatCompat {
@@ -37,6 +49,8 @@ pub struct ChatCompat {
     /// messages. Only the DeepSeek-family thinking mode with tools requires it
     /// (Story 22.0b); the default sends none.
     pub echo_reasoning_content: bool,
+    /// The effort dialect of this endpoint; set per request by the adapter.
+    pub reasoning: ChatReasoning,
 }
 
 /// What a provider sent as an error inside a 2xx answer: a body without any

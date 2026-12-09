@@ -438,6 +438,7 @@ fn records(seed: &[CachedModelEntry], roster: Roster, model_filter: &[String]) -
                 capabilities: Some(capabilities(spec)),
                 pricing_tier: None,
                 wire_model_id: None,
+                reasoning: None,
             },
         }
     });
@@ -451,6 +452,7 @@ fn records(seed: &[CachedModelEntry], roster: Roster, model_filter: &[String]) -
             capabilities: Some(capabilities(spec)),
             pricing_tier: None,
             wire_model_id: spec.wire.clone(),
+            reasoning: None,
         });
     let filter = compile_filter_patterns(model_filter);
     bundled

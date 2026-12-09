@@ -149,6 +149,7 @@ fn config(base: &str, env: &str) -> ProviderConfig {
 }
 fn options() -> CompletionOptions {
     CompletionOptions {
+        reasoning: Default::default(),
         session_id: None,
         model: "test-model".into(),
         max_tokens: 32,

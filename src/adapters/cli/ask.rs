@@ -1096,7 +1096,13 @@ async fn run_ask_core_with_interrupt(
         fallback_model: app_config.model.clone(),
     };
     let resolved = resolve_effective_model(&req, &app_config.router);
+    let effort = crate::domain::services::turn_reasoning::resolve_turn_reasoning(
+        app_config,
+        provider.as_ref(),
+        &resolved.model,
+    );
     let options = CompletionOptions {
+        reasoning: effort.effective,
         session_id: Some(conversation.id.clone()),
         model: resolved.model.clone(),
         max_tokens: 8192,
@@ -1185,6 +1191,13 @@ async fn run_ask_core_with_interrupt(
     };
 
     let recording = if opts.dry_run { None } else { recording };
+    if let Some(notice) = effort.notice() {
+        let notice_event = AppEvent::ProviderChunk {
+            conversation_id: conv_id.clone(),
+            chunk: StreamChunk::Notice { notice },
+        };
+        let _ = event_tx.send(notice_event); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 22-1a AC9 — the turn's effort notice rides the turn's own event channel, ahead of the producer's first chunk
+    }
     let turn_task = tokio::spawn(crate::adapters::stop_signal::CHILD_CLEANUP.scope(
         children,
         turn::run_turn_recorded(
@@ -1488,6 +1501,12 @@ async fn run_ask_core_with_interrupt(
                     if !turn_complete {
                         provider_replay.push(ContentBlockType::ProviderReplay(item.clone()));
                         span.replay();
+                    }
+                }
+                StreamChunk::Notice { notice } => {
+                    // Story 22.1a AC9: values and a reason, on the diagnostics channel.
+                    if !final_message_only {
+                        let _ = writeln!(err, "{}", notice.text());
                     }
                 }
                 StreamChunk::Error { content } => {

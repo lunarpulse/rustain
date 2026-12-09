@@ -453,6 +453,9 @@ impl ChildRouting {
             let planned = &self.plan.targets[self.cursor];
             if self.cursor > 0 {
                 options.model.clone_from(&planned.target.model);
+                // The effort was resolved for the primary model: a replacement
+                // gets its provider default, never another model's tier.
+                options.reasoning = crate::domain::models::Reasoning::ModelDefault;
             }
             // A routed child needs a proven window for its destination, primary included.
             let Some(window) = planned.context_window else {
@@ -911,6 +914,7 @@ mod tests {
                     pricing_tier: None,
                     stale: self.stale,
                     wire_model_id: None,
+                    reasoning: None,
                 })
                 .collect()
         }
@@ -960,6 +964,7 @@ mod tests {
 
     fn options(tools: bool) -> CompletionOptions {
         CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: "big".into(),
             max_tokens: 10,
@@ -1195,6 +1200,7 @@ mod turn_tests {
         opens: Mutex<VecDeque<Open>>,
         requests: AtomicUsize,
         models: Mutex<Vec<String>>,
+        reasonings: Mutex<Vec<crate::domain::models::Reasoning>>,
         saw_no_resend: std::sync::atomic::AtomicBool,
         cancel_on_open: Option<CancellationToken>,
     }
@@ -1206,6 +1212,7 @@ mod turn_tests {
                 opens: Mutex::new(opens.into()),
                 requests: AtomicUsize::new(0),
                 models: Mutex::new(Vec::new()),
+                reasonings: Mutex::new(Vec::new()),
                 saw_no_resend: std::sync::atomic::AtomicBool::new(false),
                 cancel_on_open: None,
             })
@@ -1217,6 +1224,7 @@ mod turn_tests {
                 opens: Mutex::new(opens.into()),
                 requests: AtomicUsize::new(0),
                 models: Mutex::new(Vec::new()),
+                reasonings: Mutex::new(Vec::new()),
                 saw_no_resend: std::sync::atomic::AtomicBool::new(false),
                 cancel_on_open: Some(token),
             })
@@ -1241,6 +1249,7 @@ mod turn_tests {
                 crate::adapters::provider::ambiguous_resend_forbidden(),
                 Ordering::SeqCst,
             );
+            self.reasonings.lock().await.push(options.reasoning);
             self.models.lock().await.push(options.model);
             match self.opens.lock().await.pop_front() {
                 Some(Ok(chunks)) => Ok(Box::pin(futures::stream::iter(chunks))),
@@ -1433,6 +1442,9 @@ mod turn_tests {
                     provider_replay: vec![],
                 }],
                 CompletionOptions {
+                    reasoning: crate::domain::models::Reasoning::Effort(
+                        crate::domain::models::Effort::High,
+                    ),
                     session_id: None,
                     model: "big".into(),
                     max_tokens: 10,
@@ -1515,6 +1527,13 @@ mod turn_tests {
         let (events, rows) = simple(route).await;
         assert_eq!((a.count(), b.count(), c.count()), (1, 1, 0));
         assert_eq!(*b.models.lock().await, ["big-b"]);
+        // Story 22.1a: the primary's tier is not carried to another model.
+        use crate::domain::models::{Effort, Reasoning};
+        assert_eq!(
+            *a.reasonings.lock().await,
+            [Reasoning::Effort(Effort::High)]
+        );
+        assert_eq!(*b.reasonings.lock().await, [Reasoning::ModelDefault]);
         assert!(
             events[0].starts_with("notice:Advisory:Provider switch"),
             "{events:?}"
@@ -1684,6 +1703,7 @@ mod turn_tests {
                     provider_replay: vec![],
                 }],
                 CompletionOptions {
+                    reasoning: Default::default(),
                     session_id: None,
                     model: "m".into(),
                     max_tokens: 10,
@@ -2043,6 +2063,7 @@ mod turn_tests {
         );
         let (events, mut rx) = crate::infrastructure::runtime::event_bus::EventBus::new(16);
         let mut options = CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: "m".into(),
             max_tokens: 10,

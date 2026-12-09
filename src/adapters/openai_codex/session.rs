@@ -134,6 +134,7 @@ mod tests {
     use super::*;
     fn options(id: Option<String>) -> CompletionOptions {
         CompletionOptions {
+            reasoning: Default::default(),
             model: "m".into(),
             max_tokens: 1,
             system_prompt: String::new(),

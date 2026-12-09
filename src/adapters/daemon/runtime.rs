@@ -638,7 +638,15 @@ impl DaemonTurnRuntime {
         // empty `mcp__` catalogue because the servers are still handshaking. The
         // wait lives here, not in `ensure_runtime`, so a cron profile's boot
         // pre-warm never blocks daemon readiness.
+        // Story 22.1a I3: resolved once per turn. The daemon does not publish the
+        // notice: the attach protocol carries no effort frame until 22.5.
+        let effort = crate::domain::services::turn_reasoning::resolve_turn_reasoning(
+            &config,
+            self.provider.as_ref(),
+            &resolved.model,
+        );
         let options = CompletionOptions {
+            reasoning: effort.effective,
             session_id: Some(conversation.id.clone()),
             model: resolved.model.clone(),
             max_tokens: 8192, // TODO: wire max_tokens from model config when available
@@ -928,6 +936,7 @@ mod tests {
                 provider.clone(),
                 Vec::new(),
                 CompletionOptions {
+                    reasoning: Default::default(),
                     session_id,
                     model: "model".into(),
                     max_tokens: 16,

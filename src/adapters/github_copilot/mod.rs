@@ -39,6 +39,7 @@ pub mod plan;
 pub mod policy;
 pub mod routing;
 
+use crate::domain::models::Reasoning;
 use std::{
     collections::HashMap,
     num::NonZeroUsize,
@@ -281,6 +282,7 @@ struct CopilotWire {
     vision: bool,
     max_output_tokens: Option<u32>,
     temperature: Option<f32>,
+    effort: Reasoning,
     warm: bool,
     /// Message-derived headers, fixed for the logical request.
     route_headers: HeaderMap,
@@ -315,6 +317,9 @@ impl WireProfile for CopilotWire {
     }
     fn temperature(&self) -> Option<f32> {
         self.temperature
+    }
+    fn reasoning_effort(&self) -> Reasoning {
+        self.effort
     }
     /// Every bundled reasoning Responses row supports the developer role.
     fn system_role(&self) -> SystemRole {
@@ -515,6 +520,7 @@ impl CopilotAdapter {
             vision: has(ModelCapability::Vision),
             max_output_tokens: (options.max_tokens > 0).then_some(options.max_tokens),
             temperature: options.temperature,
+            effort: options.reasoning,
             warm,
             route_headers,
             state: self.inner.responses.state(&resolved, &root),
@@ -876,6 +882,7 @@ mod tests {
             cache_key: None,
             reasoning: false,
             vision: false,
+            effort: Reasoning::ModelDefault,
             max_output_tokens: None,
             temperature: None,
             warm: false,

@@ -71,6 +71,8 @@ pub const KNOWN_TOP_LEVEL_FIELDS: &[&str] = &[
     "onboarding",
     "failover",
     "tool_output",
+    "effort",
+    "models",
 ];
 
 /// Top-level keys whose settings were retired: old files and `-c` overrides that still carry
@@ -1804,6 +1806,42 @@ mod tests {
             serde_json::to_value(AppConfig::default()).unwrap(),
             "defaults are byte-for-byte what they were"
         );
+    }
+
+    #[test]
+    fn story22_1a_effort_layers_like_any_top_level_key_and_models_carry_overrides() {
+        use crate::domain::models::{Effort, Reasoning};
+        struct Profile;
+        impl ProfileResolver for Profile {
+            fn resolve_active_profile_defaults(&self) -> Option<figment::value::Value> {
+                figment::value::Value::serialize(serde_json::json!({"effort": "low"})).ok()
+            }
+        }
+        // Absent: send nothing.
+        let none = load_layers(None, None, &[], &NoopProfileResolver);
+        assert_eq!(none.effort, Reasoning::ModelDefault);
+        // A profile supplies it; the user file overrides the profile; `-c` overrides both.
+        let profile = load_layers(None, None, &[], &Profile);
+        assert_eq!(profile.effort, Reasoning::Effort(Effort::Low));
+        let file = load_layers(Some("effort = \"high\""), None, &[], &Profile);
+        assert_eq!(file.effort, Reasoning::Effort(Effort::High));
+        let flag = load_layers(Some("effort = \"high\""), None, &["effort=off"], &Profile);
+        assert_eq!(flag.effort, Reasoning::Off);
+        assert!(KNOWN_TOP_LEVEL_FIELDS.contains(&"effort"));
+        assert!(KNOWN_TOP_LEVEL_FIELDS.contains(&"models"));
+        // The per-model override table.
+        let models = load_layers(
+            Some(
+                "[models.\"openai/gpt-5.4\"]\neffort = [\"low\", \"high\"]\ncan_disable = true\n\n[models.\"x/y\"]\nreasoning = false",
+            ),
+            None,
+            &[],
+            &NoopProfileResolver,
+        );
+        let over = &models.models["openai/gpt-5.4"];
+        assert_eq!(over.effort, Some(vec![Effort::Low, Effort::High]));
+        assert_eq!(over.can_disable, Some(true));
+        assert_eq!(models.models["x/y"].reasoning, Some(false));
     }
 
     #[test]

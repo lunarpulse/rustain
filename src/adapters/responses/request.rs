@@ -27,7 +27,7 @@
 //! SOFTWARE.
 
 use super::{Dialect, SystemRole, WireProfile, repair, schema};
-use crate::domain::models::{CompletionOptions, Message, MessageRole};
+use crate::domain::models::{CompletionOptions, Message, MessageRole, Reasoning};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -69,7 +69,8 @@ struct CodexBody<'a> {
 }
 
 /// Declaration order is omp `buildParams` order for generic backends: no
-/// `client_metadata`, `reasoning`, `tool_choice` or retention fields.
+/// `client_metadata`, `tool_choice` or retention fields; `reasoning` appears only
+/// for an explicit effort.
 #[derive(Debug, Serialize)]
 struct GenericBody<'a> {
     model: &'a str,
@@ -90,8 +91,16 @@ struct GenericBody<'a> {
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<FunctionTool<'a>>>,
+    /// `{"effort": "<tier>"}` (Story 22.1a); absent for `ModelDefault`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<ReasoningBody>,
     #[serde(skip_serializing_if = "Option::is_none")]
     include: Option<[&'static str; 1]>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReasoningBody {
+    effort: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -208,6 +217,7 @@ impl<'a> GenericBody<'a> {
                 input.splice(0..0, developer);
             }
         }
+        let effort = profile.reasoning_effort();
         let reject = profile.reject_root_object_union();
         let tools = (!options.tools.is_empty()).then(|| {
             options
@@ -246,8 +256,18 @@ impl<'a> GenericBody<'a> {
             store: false,
             cache_control: profile.cache_control(),
             max_output_tokens: profile.max_output_tokens(),
-            temperature: profile.temperature(),
+            // An effort tier replaces the sampling temperature.
+            temperature: profile
+                .temperature()
+                .filter(|_| !matches!(effort, Reasoning::Effort(_))),
             tools,
+            reasoning: match effort {
+                Reasoning::ModelDefault => None,
+                Reasoning::Off => Some(ReasoningBody { effort: "none" }),
+                Reasoning::Effort(tier) => Some(ReasoningBody {
+                    effort: tier.as_str(),
+                }),
+            },
             include: profile.reasoning().then_some(ENCRYPTED_REASONING),
         }
     }

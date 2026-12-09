@@ -11,6 +11,7 @@ use crate::domain::events::AppEvent;
 use crate::domain::models::provider::{
     DiscoveryStatus, ModelCapability, ModelDescriptor, ModelRecord,
 };
+use crate::domain::models::reasoning::ReasoningCapability;
 use crate::domain::models::{AppConfig, AuthSnapshot, NoticeLevel};
 use crate::domain::ports::StreamingProvider;
 use crate::infrastructure::runtime::event_bus::EventBus;
@@ -112,6 +113,10 @@ fn fold_record(earlier: &mut ModelRecord, later: &ModelRecord) {
     }
     if later.wire_model_id.is_some() {
         earlier.wire_model_id.clone_from(&later.wire_model_id);
+    }
+    // A layer that says nothing keeps the earlier fact; one that speaks replaces it.
+    if later.reasoning.is_some() {
+        earlier.reasoning = later.reasoning;
     }
 }
 
@@ -236,6 +241,24 @@ pub fn merge_catalog(layers: CatalogLayers, live: LiveOutcome) -> MergeResult {
             if !seen.insert(index) || !matches_any(&filter, &record.model_id) {
                 return None;
             }
+            // Lowest layer: a documented bundled fact only fills a row no layer described.
+            let reasoning = record.reasoning.or_else(|| {
+                crate::adapters::reasoning_catalog::bundled_reasoning(
+                    &layers.kind,
+                    &record.model_id,
+                )
+            });
+            let mut capabilities = record
+                .capabilities
+                .clone()
+                .unwrap_or_else(|| HashSet::from([ModelCapability::ToolUse]));
+            // `Thinking` follows a known reasoning fact; it is never removed here.
+            if matches!(
+                reasoning.map(|fact| fact.capability),
+                Some(ReasoningCapability::Reasoning(_))
+            ) {
+                capabilities.insert(ModelCapability::Thinking);
+            }
             Some(ModelDescriptor {
                 model_id: record.model_id.clone(),
                 display_name: record
@@ -246,13 +269,11 @@ pub fn merge_catalog(layers: CatalogLayers, live: LiveOutcome) -> MergeResult {
                 context_window: record
                     .context_window
                     .unwrap_or_else(|| bottom_context(&layers, &record.model_id)),
-                capabilities: record
-                    .capabilities
-                    .clone()
-                    .unwrap_or_else(|| HashSet::from([ModelCapability::ToolUse])),
+                capabilities,
                 pricing_tier: record.pricing_tier.clone(),
                 stale: rejected,
                 wire_model_id: record.wire_model_id.clone(),
+                reasoning,
             })
         })
         .collect();
@@ -718,6 +739,7 @@ pub async fn rediscover_after_auth_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::models::reasoning::{CapabilitySource, ReasoningFact};
 
     fn record(
         id: &str,
@@ -732,6 +754,7 @@ mod tests {
             capabilities: capabilities.map(|caps| caps.into_iter().collect()),
             pricing_tier: None,
             wire_model_id: None,
+            reasoning: None,
         }
     }
     fn catalog() -> CatalogLayers {
@@ -747,6 +770,7 @@ mod tests {
                 pricing_tier: Some("base".into()),
                 stale: false,
                 wire_model_id: None,
+                reasoning: None,
             }],
             models_dev: vec![record(
                 "model",
@@ -758,6 +782,98 @@ mod tests {
             model_filter: vec!["*".into()],
             adapter: None,
         }
+    }
+
+    fn fact(capability: ReasoningCapability, source: CapabilitySource) -> Option<ReasoningFact> {
+        Some(ReasoningFact::new(capability, source))
+    }
+
+    fn tiers(efforts: &[crate::domain::models::Effort]) -> ReasoningCapability {
+        ReasoningCapability::Reasoning(crate::domain::models::reasoning::ReasoningSupport {
+            efforts: efforts.iter().copied().collect(),
+            default: None,
+            can_disable: true,
+        })
+    }
+
+    #[test]
+    fn story22_1a_k3_silent_layers_keep_the_fact_and_speaking_layers_replace_it() {
+        use crate::domain::models::Effort::{High, Low};
+        let mut layers = catalog();
+        layers.bundled[0].reasoning = fact(tiers(&[Low]), CapabilitySource::Bundled);
+        // models.dev and a live roster that say nothing keep the bundled fact.
+        let silent = merge_catalog(
+            catalog_with(layers, |records| records[0].reasoning = None),
+            LiveOutcome::Success(vec![record("model", None, None, None)]),
+        );
+        let got = silent.served[0].reasoning.unwrap();
+        assert_eq!(
+            (got.capability, got.source),
+            (tiers(&[Low]), CapabilitySource::Bundled)
+        );
+        // A speaking live layer replaces it, and records its provenance.
+        let mut live = record("model", None, None, None);
+        live.reasoning = fact(tiers(&[High]), CapabilitySource::Discovered);
+        let mut layers = catalog();
+        layers.bundled[0].reasoning = fact(tiers(&[Low]), CapabilitySource::Bundled);
+        let spoken = merge_catalog(layers, LiveOutcome::Success(vec![live]));
+        let got = spoken.served[0].reasoning.unwrap();
+        assert_eq!(
+            (got.capability, got.source),
+            (tiers(&[High]), CapabilitySource::Discovered)
+        );
+    }
+
+    fn catalog_with(
+        mut layers: CatalogLayers,
+        edit: impl FnOnce(&mut Vec<ModelRecord>),
+    ) -> CatalogLayers {
+        edit(&mut layers.models_dev);
+        layers
+    }
+
+    #[test]
+    fn story22_1a_k3_models_dev_non_reasoning_outranks_the_bundled_table() {
+        let mut layers = catalog();
+        layers.provider_id = "openai".into();
+        layers.bundled.clear();
+        let mut plain = record("gpt-5", None, None, None);
+        plain.reasoning = fact(ReasoningCapability::NonReasoning, CapabilitySource::Bundled);
+        layers.models_dev = vec![plain];
+        let merged = merge_catalog(layers, LiveOutcome::NotAttempted);
+        assert_eq!(
+            merged.served[0].reasoning_capability(),
+            ReasoningCapability::NonReasoning
+        );
+        // Without any layer, the documented exact-id table fills the row ...
+        let mut layers = catalog();
+        layers.bundled.clear();
+        layers.models_dev = vec![record("gpt-5", None, None, None)];
+        let merged = merge_catalog(layers, LiveOutcome::NotAttempted);
+        assert!(matches!(
+            merged.served[0].reasoning_capability(),
+            ReasoningCapability::Reasoning(_)
+        ));
+        // `Thinking` follows the fact (the row's own capabilities never said it).
+        assert!(
+            merged.served[0]
+                .capabilities
+                .contains(&ModelCapability::Thinking)
+        );
+        // ... and never by substring.
+        let mut layers = catalog();
+        layers.bundled.clear();
+        layers.models_dev = vec![record("gpt-5-nano-x", None, None, None)];
+        let merged = merge_catalog(layers, LiveOutcome::NotAttempted);
+        assert_eq!(
+            merged.served[0].reasoning_capability(),
+            ReasoningCapability::Unknown
+        );
+        assert!(
+            !merged.served[0]
+                .capabilities
+                .contains(&ModelCapability::Thinking)
+        );
     }
 
     #[test]

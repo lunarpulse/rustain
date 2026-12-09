@@ -961,6 +961,7 @@ async fn explicit_overrides_disabled_rows_unknown_kinds_and_locked_router_are_di
         .stream_completion(
             vec![],
             rustain::domain::models::CompletionOptions {
+                reasoning: Default::default(),
                 session_id: None,
                 model: "claude-sonnet-4-6".into(),
                 max_tokens: 1,

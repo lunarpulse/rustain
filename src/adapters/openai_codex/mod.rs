@@ -183,6 +183,11 @@ impl StreamingProvider for CodexAdapter {
     fn provider_id(&self) -> String {
         PROVIDER_KIND.into()
     }
+    /// The Codex request body carries no `reasoning` field: whether the backend
+    /// accepts one is not yet proven live (Story 22.1a T0).
+    fn effort_gate(&self) -> Option<crate::domain::models::reasoning::Adjustment> {
+        Some(crate::domain::models::reasoning::Adjustment::NotSelectable)
+    }
     fn list_models(&self) -> Vec<ModelDescriptor> {
         if let Some(models) = &**self.inner.discovered_models.load() {
             return models.clone();

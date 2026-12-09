@@ -70,6 +70,7 @@ pub mod profile;
 pub mod project_context;
 pub mod provider;
 pub mod provider_capabilities;
+pub mod reasoning;
 pub mod recipient_item;
 pub mod redacted_url;
 pub mod redaction;
@@ -261,6 +262,7 @@ pub use plan::{
     PlanTaskStatus, TaskResult,
 };
 pub use policy_principal::{PinnedVia, PolicyPrincipal, PrincipalKind};
+pub use reasoning::{Effort, Reasoning};
 pub use recipient_item::{
     A2aIngressPrincipal, ItemAddress, ItemId, ItemIdCollision, ItemPrincipal, ItemScope,
     MAX_REPLY_BYTES, REPLY_TURN_ID_PREFIX, RecipientItemAllocator, RecipientItemState,

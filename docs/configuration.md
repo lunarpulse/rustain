@@ -478,6 +478,71 @@ deliberate:
 
 This describes local sessions only; it does not describe attached sessions.
 
+### Effort (`effort`)
+
+`effort` sets how hard a reasoning model thinks. It is a top-level key, and a
+profile may override it:
+
+```toml
+effort = "high"
+```
+
+Values: `default` (send nothing; the provider's own default, and the value when
+the key is absent), `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
+Any other value is refused with the list of valid ones.
+
+`rustain ask --effort <value>` overrides the config value for that run.
+
+How the value is used depends on what rustain knows about the model:
+
+- **Reasoning model with listed tiers.** A tier the model does not offer is
+  replaced by the nearest lower one (else the nearest higher one). `off` on a
+  model that always reasons uses its lowest tier. A model that reasons but offers
+  no tier choice is sent nothing.
+- **Non-reasoning model.** Nothing is sent: the request is the same as without
+  `effort`, and `off` needs no notice.
+- **Unknown model.** The value is sent as asked and reported as unverified.
+  Rustain does not guess a model's tiers from its name.
+- **ChatGPT Codex.** The subscription backend is not yet known to accept an
+  effort, so none is sent and the run reports it.
+- **Anthropic, Gemini, Ollama, DeepSeek, Moonshot and Google endpoints.** Their
+  effort fields are not supported yet: nothing is sent and the run reports it.
+
+Whenever the value used differs from the one asked for, or is sent unverified,
+the turn says so: a notification in the TUI, a line on stderr for `ask`
+(suppressed by `--final-message-only`), and a notice in ACP. The note names the
+two values and the reason, never a provider response.
+
+Where a model's tiers are known: models.dev (only `reasoning: false`, which marks
+a model as non-reasoning), OpenRouter's model list, and a bundled table of
+documented OpenAI, Copilot (non-Claude) and xAI models. Your own word wins over
+all of them:
+
+```toml
+[models."openai/gpt-5.4"]
+effort = ["low", "medium", "high"]  # the tiers it takes
+can_disable = true                  # `off` may be sent
+# reasoning = false                 # or: the model never reasons
+```
+
+The key is `"<provider>/<model>"`. `reasoning = false` takes precedence over the
+other two. `can_disable` alone, on a model with no known tiers, assumes `low`,
+`medium` and `high`.
+
+Request fields: Chat Completions sends `"reasoning_effort"` (`"none"` for `off`);
+OpenRouter's Chat sends `"reasoning": {"effort": …}`; Responses requests (generic,
+xAI, OpenRouter, Copilot) send `"reasoning": {"effort": …}`. A tier replaces
+`temperature` in the request. DeepSeek, Moonshot and Google endpoints and the
+other providers' own dialects are not covered yet (the run reports that).
+
+The effort is read once when a turn starts and every request of that turn's tool
+loop uses it; a change applies from the next turn. A failover replacement model
+gets its provider's default. The daemon applies `effort` to its turns without
+announcing an adjustment.
+
+Changing the effort can reset provider prompt caches on Anthropic and OpenAI
+routes, so the first request after a change may cost more than the next ones.
+
 ### Decisions that need an answer
 
 A few prompts are decisions, not notices, so they never expire: the startup

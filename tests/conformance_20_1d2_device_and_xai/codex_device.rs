@@ -114,6 +114,7 @@ fn user(text: &str) -> Message {
 }
 fn options() -> CompletionOptions {
     CompletionOptions {
+        reasoning: Default::default(),
         model: MODEL.into(),
         max_tokens: 4096,
         system_prompt: String::new(),

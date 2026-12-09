@@ -274,6 +274,11 @@ fn tool_call_surface(
     (Vec::new(), Vec::new())
 }
 
+/// Story 22.1a AC9: the ACP text of an adjusted or unverified effort.
+pub fn effort_notice_text(notice: &crate::domain::models::reasoning::ReasoningNotice) -> String {
+    format!("Notice: {}", notice.text())
+}
+
 pub fn stream_chunk_to_session_update(
     chunk: &StreamChunk,
     cwd: &Path,
@@ -316,6 +321,9 @@ pub fn stream_chunk_to_session_update(
                 ),
             ))
         }
+        StreamChunk::Notice { notice } => Some(acp::SessionUpdate::AgentMessageChunk(
+            acp::ContentChunk::new(acp::ContentBlock::from(effort_notice_text(notice))),
+        )),
         // Operator-private provider replay state: never a session update.
         StreamChunk::ProviderReplay { .. } => None,
         _ => None,
@@ -533,6 +541,31 @@ pub fn permission_response_to_outcome(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn story22_1a_an_effort_notice_is_an_agent_message_with_values_and_a_reason() {
+        use crate::domain::models::reasoning::{Adjustment, ReasoningNotice};
+        use crate::domain::models::{Effort, Reasoning, StreamChunk};
+        let chunk = StreamChunk::Notice {
+            notice: ReasoningNotice {
+                requested: Reasoning::Effort(Effort::Max),
+                effective: Reasoning::Effort(Effort::High),
+                adjustment: Adjustment::Clamped {
+                    from: Effort::Max,
+                    to: Effort::High,
+                },
+            },
+        };
+        let update = super::stream_chunk_to_session_update(&chunk, std::path::Path::new("/"))
+            .expect("a notice is shown to the client");
+        let json = serde_json::to_string(&update).unwrap();
+        assert!(
+            json.contains(
+                "Notice: Effort max requested, high used: the model does not offer that effort."
+            ),
+            "{json}"
+        );
+    }
+
     use super::mcp_servers_from_acp;
     use crate::domain::models::{McpServerSource, McpTransport};
     use agent_client_protocol as acp;

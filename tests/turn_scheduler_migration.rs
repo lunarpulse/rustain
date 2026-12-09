@@ -352,6 +352,7 @@ async fn turn_scheduler_migration() {
             provider_replay: vec![],
         }],
         CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: "test".into(),
             max_tokens: 100,
@@ -464,6 +465,7 @@ async fn bash_after_source_awaits_approval(
             provider_replay: vec![],
         }],
         CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: "test".into(),
             max_tokens: 100,
@@ -632,6 +634,7 @@ async fn scripted_turn(chunks: Vec<StreamChunk>) -> Vec<StreamChunk> {
             provider_replay: vec![],
         }],
         CompletionOptions {
+            reasoning: Default::default(),
             session_id: None,
             model: "test".into(),
             max_tokens: 100,
