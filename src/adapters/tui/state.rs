@@ -1135,6 +1135,9 @@ pub struct ModelSelectorState {
     pub sign_in: HashMap<String, String>,
     /// The discovery line under a column after its sign-in: (column id, line).
     pub bloom: Option<(String, String)>,
+    /// Story 22.2: "effort if selected" per (provider id, model id), filled only while the
+    /// conversation asks for an effort of its own.
+    pub effort_preview: HashMap<(String, String), String>,
 }
 
 impl ModelSelectorState {
@@ -1151,6 +1154,7 @@ impl ModelSelectorState {
             filtered_indices: Vec::new(),
             sign_in: HashMap::new(),
             bloom: None,
+            effort_preview: HashMap::new(),
         }
     }
 
@@ -1228,6 +1232,7 @@ impl ModelSelectorState {
         self.search_active = false;
         self.search_query.clear();
         self.filtered_indices.clear();
+        self.effort_preview.clear();
     }
 
     /// Navigate between providers (Left/Right). Wraps around; no-op when ≤1 column (AC7).
@@ -2368,6 +2373,13 @@ pub struct TuiState {
     >,
     /// Usage/cost panel state (Ctrl+X, U) (Story 7.5 AC3).
     pub usage_panel: UsagePanelState,
+    /// The `/effort` panel's snapshot (Story 22.2).
+    pub effort_panel: crate::adapters::tui::effort::EffortPanelState,
+    /// The next turn's effort as the status chip and panel read it (Story 22.2).
+    pub effort_view: crate::adapters::tui::effort::EffortView,
+    /// The effort each conversation's latest turn was sent with, by conversation id:
+    /// the chip's `>` compares it with the next turn's (Story 22.2).
+    pub turn_effort: HashMap<String, crate::domain::models::reasoning::Reasoning>,
     /// Story 19.16g — the transparency-log reminder's value state.
     pub log_awareness: LogAwarenessView,
     /// Story 19.16g — the active tab's unpresented `team-log` visit (saved
@@ -2844,6 +2856,9 @@ impl TuiState {
             profile_switcher: ProfileSwitcherState::new(),
             active_profile: None,
             usage_panel: UsagePanelState::new(),
+            effort_panel: Default::default(),
+            effort_view: Default::default(),
+            turn_effort: HashMap::new(),
             log_awareness: LogAwarenessView::default(),
             pending_log_visit: None,
             local_read_only: false,

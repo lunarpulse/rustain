@@ -234,6 +234,19 @@ pub fn render(
         }
     }
 
+    // Story 22.2: the effort chip, an optional fact beside the context ratio: it yields
+    // at the far end of a crowded row like it, and a default session paints nothing.
+    let mut effort_forms = None;
+    if let Some(chip) = badges.effort {
+        let wide = area.width >= EFFORT_WIDE_COLUMNS;
+        left_spans.push(Span::styled(sep.to_string(), Style::default().fg(fg)));
+        effort_forms = Some((left_spans.len(), chip.compact()));
+        left_spans.push(Span::styled(
+            if wide { chip.wide() } else { chip.compact() },
+            Style::default().fg(theme.colors.accent),
+        ));
+    }
+
     // Context window ratio (Story 7.4 AC1/AC2)
     if context_window > 0 {
         let used = token_usage.map_or(0, |u| u.prompt_tokens());
@@ -358,6 +371,31 @@ pub fn render(
         .or_else(|| decision_queue::mirror_cue(badges.mirror_waiting));
     let reserved_width = reminder.as_deref().map_or(0, |text| geom::cells(text) + 1)
         + cue.as_deref().map_or(0, |text| geom::cells(text) + 1);
+    // Story 22.2: the effort chip is whole or absent. Under pressure its full words give
+    // way to the compact code, and then the whole chip (with its separator) to the facts
+    // that must stay; a marker is never painted alone and the chip is never half clipped.
+    if let Some((index, compact)) = effort_forms {
+        let needed = |spans: &[Span], model: usize| {
+            spans
+                .iter()
+                .map(|span| geom::cells(&span.content))
+                .sum::<usize>()
+                - model
+                + reserved_width
+        };
+        if needed(&left_spans, model_width) > usize::from(area.width) {
+            let before = geom::cells(&left_spans[index].content);
+            left_spans[index].content = compact.into();
+            left_width -= before - geom::cells(&left_spans[index].content);
+        }
+        if needed(&left_spans, model_width) > usize::from(area.width) {
+            let dropped = geom::cells(&left_spans[index].content)
+                + geom::cells(&left_spans[index - 1].content);
+            left_spans[index].content = "".into();
+            left_spans[index - 1].content = "".into();
+            left_width -= dropped;
+        }
+    }
     // The role is mandatory, its explanation is not: keep the complete state
     // word ahead of optional detail even when the model has already yielded.
     if let Some(index) = attached_role_span {
@@ -569,6 +607,9 @@ pub fn render(
     frame.render_widget(widget, area);
 }
 
+/// At this width the effort chip spells out its word, chord and legend (Story 22.2).
+const EFFORT_WIDE_COLUMNS: u16 = 120;
+
 /// What the status row's right edge may add beside the hint: the unseen
 /// warning/error badge and the waiting-decision cue. A bare `u64` is a badge
 /// with no decisions.
@@ -581,6 +622,8 @@ pub struct NoticeBadges {
     pub mirror_waiting: usize,
     /// Story 21.3 A10: the rightmost segment (`^X menu` / pending prefix).
     pub tail: crate::adapters::tui::keymap::render::StatusTail,
+    /// Story 22.2: the conversation's effort, when it is not the provider's own.
+    pub effort: Option<crate::adapters::tui::effort::EffortChip>,
 }
 
 impl From<u64> for NoticeBadges {
@@ -590,6 +633,7 @@ impl From<u64> for NoticeBadges {
             decisions: 0,
             mirror_waiting: 0,
             tail: Default::default(),
+            effort: None,
         }
     }
 }
@@ -1698,6 +1742,60 @@ mod tests {
         })
         .unwrap();
         row_text(t.backend().buffer())
+    }
+
+    fn effort_chip(limit_requested: crate::domain::models::reasoning::Reasoning) -> NoticeBadges {
+        use crate::adapters::tui::effort::{EffortView, ViewFacts};
+        use crate::domain::models::reasoning::{Adjustment, ResolvedReasoning};
+        let mut view = EffortView::default();
+        view.store(
+            ViewFacts {
+                conversation: "c".into(),
+                own: Some(limit_requested),
+                configured: Default::default(),
+                provider: "p".into(),
+                model: "m".into(),
+                sent: None,
+                running: false,
+            },
+            ResolvedReasoning {
+                requested: limit_requested,
+                effective: limit_requested,
+                adjustment: Some(Adjustment::Unverified),
+            },
+            None,
+        );
+        NoticeBadges {
+            effort: view.chip(),
+            ..Default::default()
+        }
+    }
+
+    /// Story 22.2: the chip reads `effort H?` at 80 columns, spells itself out at 120, never
+    /// paints a marker alone and goes whole when the facts that must stay need the row.
+    #[test]
+    fn story22_2_the_effort_chip_is_compact_at_80_words_at_120_and_whole_or_absent() {
+        use crate::domain::models::reasoning::{Effort, Reasoning};
+        let high = Reasoning::Effort(Effort::High);
+        let row = draw_tail_bar(80, LogAwareness::Hidden, effort_chip(high));
+        assert!(row.contains(" │ effort H? │ "), "{row}");
+        assert!(!row.contains("effort high"), "{row}");
+        let wide = draw_tail_bar(130, LogAwareness::Hidden, effort_chip(high));
+        assert!(wide.contains("effort high selected, unverified"), "{wide}");
+        // No resolution, no chip: the default layout is untouched.
+        let none = draw_tail_bar(80, LogAwareness::Hidden, NoticeBadges::default());
+        assert!(!none.contains("effort"), "{none}");
+        // Narrow: the chip yields whole, never `effort`, `H` or `?` cut off.
+        for width in 14..=40 {
+            let row = draw_tail_bar(width, LogAwareness::Hidden, effort_chip(high));
+            let painted = row.contains("effort");
+            let whole = row.contains("effort H?");
+            assert!(!painted || whole, "{width}: a half-clipped chip: {row}");
+            assert!(
+                !row.contains(" H?") || whole,
+                "{width}: a lone marker: {row}"
+            );
+        }
     }
 
     #[test]

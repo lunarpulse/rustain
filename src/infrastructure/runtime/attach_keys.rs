@@ -2303,6 +2303,18 @@ pub(crate) mod tests {
         assert!(rig.frames().is_empty(), "a local answer, nothing sent");
         exercised.insert("Q".to_owned());
 
+        // `f`: effort control has no daemon frame yet (Story 22.2): the one registry sentence,
+        // nothing sent.
+        let mut rig = Rig::new(false);
+        rig.ctrl('x').await;
+        assert_eq!(rig.ch('f').await, KeyFlow::Continue);
+        assert_eq!(
+            rig.notice(NoticeSource::Chord),
+            Some(crate::adapters::tui::keymap::table::ATTACHED_EFFORT)
+        );
+        assert!(rig.frames().is_empty(), "a local answer, nothing sent");
+        exercised.insert("F".to_owned());
+
         // `a`: the Adapters window opens over the origin with the daemon's link
         // state (nothing published here, so the honest note); Esc closes it and
         // the draft survives. Nothing is sent to the daemon.
@@ -5278,7 +5290,7 @@ pub(crate) mod tests {
         let unknown = [
             (Key::Char('j'), "j"),
             (Key::Char('5'), "5"),
-            (Key::Char('f'), "f"),
+            (Key::Char('g'), "g"),
             (Key::Tab, "Tab"),
             (Key::Left, "Left"),
             (Key::F(2), "F2"),
@@ -5397,6 +5409,7 @@ pub(crate) mod tests {
                 | LeaderCmd::Artifacts
                 | LeaderCmd::Tasks
                 | LeaderCmd::Usage
+                | LeaderCmd::Effort
                 | LeaderCmd::History
                 | LeaderCmd::Monitor => {
                     let Availability::Unavailable(remedy) = row.availability(&avail) else {
@@ -6810,6 +6823,7 @@ pub(crate) mod tests {
                     | Surface::DecisionQueue
                     | Surface::ModelSelector
                     | Surface::ProfileSwitcher
+                    | Surface::EffortPanel
                     | Surface::UsagePanel
                     | Surface::Search
                     | Surface::BookmarkList

@@ -911,6 +911,13 @@ fn attached_sign_in_command(input: &str) -> bool {
     )
 }
 
+fn attached_effort_command(input: &str) -> bool {
+    matches!(
+        crate::domain::services::slash_command::parse_slash_command(input),
+        Some(("effort", _))
+    )
+}
+
 const ATTACHED_ACCOUNT_CHANGE: &str = "Account changes are not available in an attached session. Run `rustain auth accounts`, `rustain auth use <provider> --id <N>` or `rustain auth logout <provider> --id <N>` in a terminal.";
 
 fn attached_account_command(input: &str) -> bool {
@@ -957,6 +964,17 @@ fn attached_composer_key_with_team_requests(
             state.cursor_position = 0;
             state.input_scroll_offset = 0;
             notifications::info(state, NoticeSource::Login, ATTACHED_SIGN_IN);
+        }
+        // `/effort` has no daemon frame yet (Story 22.5): refused, never a model turn.
+        KeyCode::Enter if attached_effort_command(&state.input_buffer) => {
+            state.input_buffer.clear();
+            state.cursor_position = 0;
+            state.input_scroll_offset = 0;
+            notifications::info(
+                state,
+                NoticeSource::Model,
+                crate::adapters::tui::keymap::table::ATTACHED_EFFORT,
+            );
         }
         // `/logout` and `/accounts` likewise; a CLI account change reaches the
         // daemon's built providers on their next request.
@@ -1185,6 +1203,7 @@ fn attached_notice_badges(
         decisions: crate::adapters::tui::decision_queue::waiting(state),
         mirror_waiting: state.decisions.mirror_waiting(),
         tail: attach_keys::status_tail(state),
+        effort: None,
     }
 }
 
@@ -9213,6 +9232,17 @@ mod tests {
             &["login", "models"],
             NoticeSource::Login,
             "Sign-in is not available in an attached session. Run `rustain auth login <provider>` in a terminal; restart the daemon to unlock newly signed-in providers.",
+        );
+    }
+
+    /// Story 22.2: `/effort` has no daemon frame until Story 22.5; the attached client refuses it
+    /// locally with the registry's one sentence, sends no frame and starts no model turn.
+    #[test]
+    fn story22_2_attached_effort_command_is_a_typed_refusal() {
+        assert_attached_auth_commands(
+            &["effort"],
+            NoticeSource::Model,
+            crate::adapters::tui::keymap::table::ATTACHED_EFFORT,
         );
     }
 

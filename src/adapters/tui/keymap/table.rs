@@ -34,6 +34,8 @@ pub enum LeaderCmd {
     Notifications,
     ClearToasts,
     Decisions,
+    /// `Ctrl+X f`: cycle the conversation's effort through the model's supported levels.
+    Effort,
     Send,
     /// `Ctrl+Q` while the menu is open: ask to quit without closing it.
     QuitRequest,
@@ -189,7 +191,7 @@ fn palette_command_target(name: &str, args: Option<&str>) -> PaletteTarget {
     let args = args.map(str::trim).filter(|args| !args.is_empty());
     let subcommand = args.and_then(|args| args.split_whitespace().next());
     match (name, args) {
-        ("login" | "logout" | "accounts" | "models", _) => LocalSurface,
+        ("login" | "logout" | "accounts" | "models" | "effort", _) => LocalSurface,
         ("retract-auto" | "cancel-plan", _) => LegacySurface,
         ("room" | "artifacts", None) => NoLegacySurface,
         ("artifact", Some(_)) if matches!(subcommand, Some("apply" | "resolve")) => LegacySurface,
@@ -246,6 +248,13 @@ pub fn palette_availability(action: &PaletteAction, c: &AvailCtx) -> Availabilit
     }
 }
 
+/// Attached refusal for effort control: the daemon carries no effort frame yet (Story 22.5).
+pub const ATTACHED_EFFORT: &str =
+    "Effort control is not available in attached sessions on this version.";
+
+fn attached_effort(c: &AvailCtx) -> Availability {
+    local_surface(c, ATTACHED_EFFORT)
+}
 fn attached_profile(c: &AvailCtx) -> Availability {
     local_surface(c, ATTACHED_PROFILE)
 }
@@ -315,7 +324,7 @@ const GLOBAL: &[Binding] = &[
 ];
 
 /// Menu order (21-1/21-2 relative order kept): Detach before Help before
-/// Notifications, Clear toasts, Decisions, then Send and Cancel.
+/// Notifications, Clear toasts, Decisions, Effort, then Send and Cancel.
 #[rustfmt::skip]
 const LEADER: &[Binding] = &[
     l(&[Key::Char('p')], LeaderCmd::Profile, "Profile").avail(attached_profile).help(C, "Ctrl+X, P", "Profile switcher").witness("Profile Switcher"),
@@ -335,6 +344,7 @@ const LEADER: &[Binding] = &[
     l(&[Key::Char('n')], LeaderCmd::Notifications, "Notifications").slash("/notifications").help(C, "Ctrl+X, N", "Notification Log (also /notifications); Log !N counts unseen warnings and errors").witness("Notifications"),
     l(&[Key::Char('x')], LeaderCmd::ClearToasts, "Clear toasts").help(C, "Ctrl+X, X", "Clear toasts (hides every visible toast; the log keeps them)"),
     l(&[Key::Char('q')], LeaderCmd::Decisions, "Decisions").help(C, "Ctrl+X, Q", "Decisions: open the Needs-you queue (status cue: Needs you)").witness("No decisions waiting"),
+    l(&[Key::Char('f')], LeaderCmd::Effort, "Effort").slash("/effort").avail(attached_effort).help(C, "Ctrl+X, F", "Cycle the reasoning effort of this conversation through the model's supported levels (the next turn uses it; /effort opens the panel)"),
     l(&[Key::Enter], LeaderCmd::Send, "Send").help(C, "Ctrl+X, Enter", "Send the composer from any terminal (multi-line safe send)"),
     l(&[Key::Esc], LeaderCmd::Cancel, "Cancel").does("Close the menu without doing anything"),
     l(&[Key::Ctrl('c')], LeaderCmd::Cancel, "").does("Close the menu without doing anything"),

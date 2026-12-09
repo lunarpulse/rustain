@@ -57,6 +57,7 @@ use crate::adapters::tui::terminal::Tui;
 use crate::adapters::tui::widgets::{autocomplete_popup, chat_pane};
 use crate::adapters::tui::{accounts_runtime, login_runtime, login_ui::TuiLoginUi};
 use crate::domain::services::session_index::SessionIndex;
+use crate::infrastructure::runtime::effort_bridge;
 use crate::infrastructure::runtime::history_bridge;
 use crate::infrastructure::runtime::launchpad_facts;
 use crate::infrastructure::runtime::panel_bridge;
@@ -972,6 +973,13 @@ pub async fn run(
     #[cfg(feature = "session-visit")]
     macro_rules! render_local {
         ($context_window:expr) => {{
+            handlers::effort::refresh_view(
+                &mut state,
+                &AppContext::new(&app_state, &router),
+                config,
+                &conversation,
+                streaming.is_streaming,
+            );
             visit_open::render_with_visit(
                 terminal,
                 &mut state,
@@ -992,6 +1000,13 @@ pub async fn run(
     #[cfg(not(feature = "session-visit"))]
     macro_rules! render_local {
         ($context_window:expr) => {{
+            handlers::effort::refresh_view(
+                &mut state,
+                &AppContext::new(&app_state, &router),
+                config,
+                &conversation,
+                streaming.is_streaming,
+            );
             render(
                 terminal,
                 &mut state,
@@ -2180,6 +2195,9 @@ pub async fn run(
                                                 }
                                             }
                                         }
+                                    } else if cmd_name == "effort" {
+                                        let info = AppContext::new(&app_state, &router);
+                                        effort_bridge::EffortHost { state: &mut state, info: &info, config, conversation: &mut conversation, streaming: &streaming, tab_manager: &mut tab_manager, session_manager: &session_manager, turn_queue: &turn_queue, storage: &storage, pending_save: &mut _pending_save }.command(cmd_arg).await;
                                     } else if cmd_name == "models" {
                                         handlers::model_switch::open_selector(&mut state, &AppContext::new(&app_state, &router), config, None);
                                     } else if cmd_name == "ml" {
@@ -2276,6 +2294,7 @@ pub async fn run(
                                             compaction: None,
                                             peer_row_controls: Default::default(),
                                             peer_row_revision: 0,
+                                            effort: None,
                                             persist: Default::default(),
                                         };
                                         reset_stage_conversation(&mut tab_manager, &mut conversation, &mut state, replacement);
@@ -4080,6 +4099,11 @@ pub async fn run(
                                         }
                                         _ => unreachable!("compaction handler only returns Quiet or RequestCompaction"),
                                     }
+                                }
+                                action @ (InputAction::CycleEffort | InputAction::SetEffort(_)) => {
+                                    // Story 22.2: the effort experience is one bridge, not event-loop code.
+                                    let info = AppContext::new(&app_state, &router);
+                                    effort_bridge::EffortHost { state: &mut state, info: &info, config, conversation: &mut conversation, streaming: &streaming, tab_manager: &mut tab_manager, session_manager: &session_manager, turn_queue: &turn_queue, storage: &storage, pending_save: &mut _pending_save }.run(action).await;
                                 }
                                 InputAction::OpenUsagePanel => {
                                     // Story 7.5 AC3: aggregate ledger + open panel.
@@ -8550,6 +8574,7 @@ mod tests {
             compaction: None,
             peer_row_controls: Default::default(),
             peer_row_revision: 0,
+            effort: None,
             persist: Default::default(),
         }
     }

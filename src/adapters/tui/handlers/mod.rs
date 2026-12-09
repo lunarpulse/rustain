@@ -34,6 +34,7 @@ pub mod config_slash;
 pub mod consolidation;
 pub mod context_command;
 pub mod context_warning;
+pub mod effort;
 pub mod export;
 pub mod forget_command;
 pub mod login;

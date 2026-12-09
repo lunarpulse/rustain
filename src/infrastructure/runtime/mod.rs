@@ -12,6 +12,7 @@ mod attach_keys_split_tests;
 #[cfg(unix)]
 pub mod attach_loop;
 pub mod decision_effects;
+pub mod effort_bridge;
 pub(crate) mod error_notices;
 pub mod event_bus;
 pub mod event_loop;

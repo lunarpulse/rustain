@@ -402,6 +402,8 @@ pub enum Context {
     CommandPalette,
     ModelSelector,
     ProfileSwitcher,
+    /// The `/effort` panel (Story 22.2): pick the reasoning effort of this conversation.
+    EffortPanel,
     UsagePanel,
     CrossSearch,
     ReverseSearch,
@@ -454,7 +456,7 @@ pub enum Context {
 }
 
 impl Context {
-    pub const ALL: [Context; 61 + cfg!(feature = "session-visit") as usize] = [
+    pub const ALL: [Context; 62 + cfg!(feature = "session-visit") as usize] = [
         Context::Global,
         Context::Leader,
         Context::TextEntry,
@@ -487,6 +489,7 @@ impl Context {
         Context::CommandPalette,
         Context::ModelSelector,
         Context::ProfileSwitcher,
+        Context::EffortPanel,
         Context::UsagePanel,
         Context::CrossSearch,
         Context::ReverseSearch,
@@ -555,6 +558,7 @@ impl Context {
             Context::CommandPalette => "Command palette",
             Context::ModelSelector => "Model selector",
             Context::ProfileSwitcher => "Profile switcher",
+            Context::EffortPanel => "Effort panel",
             Context::UsagePanel => "Usage",
             Context::CrossSearch => "Cross-search",
             Context::ReverseSearch => "Reverse search",
@@ -603,6 +607,7 @@ impl Context {
             | Context::Help
             | Context::InspectorBody
             | Context::ProfileSwitcher
+            | Context::EffortPanel
             | Context::UsagePanel
             | Context::Autocomplete
             | Context::NotificationLog

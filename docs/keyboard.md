@@ -37,6 +37,7 @@ Reach: *portable* keys work in every terminal; *extended keyboard* keys need a k
 | `Ctrl+X, N` | Notification Log (also /notifications); Log !N counts unseen warnings and errors | local, attached | portable |  |
 | `Ctrl+X, X` | Clear toasts (hides every visible toast; the log keeps them) | local, attached | portable |  |
 | `Ctrl+X, Q` | Decisions: open the Needs-you queue (status cue: Needs you) | local, attached | portable |  |
+| `Ctrl+X, F` | Cycle the reasoning effort of this conversation through the model's supported levels (the next turn uses it; /effort opens the panel) | local, attached | portable | not available in an attached session |
 | `Ctrl+X, Enter` | Send the composer from any terminal (multi-line safe send) | local, attached | portable |  |
 | `Ctrl+X, Esc` | Close the menu without doing anything | local, attached | portable |  |
 | `Ctrl+X, Ctrl+C` | Close the menu without doing anything | local, attached | portable |  |
@@ -534,6 +535,19 @@ Also inherits: Append-only text field.
 | `Ctrl+C` | Leave the preview, else close the switcher (back one frame) | local | portable |  |
 | `y` | Switch to the previewed profile (only in the preview) | local | portable |  |
 | `n` | Leave the preview (only in the preview) | local | portable |  |
+
+## Effort panel
+
+| Keys | Does | Hosts | Reach | Notes |
+|---|---|---|---|---|
+| `Ctrl+X` | Open the menu above this frame | local | portable |  |
+| `Ctrl+P` | Open the command palette above this frame | local | portable |  |
+| `Ctrl+Q` | Ask to quit without closing the effort panel | local | portable |  |
+| `Up` | Select the previous effort level | local | portable |  |
+| `Down` | Select the next effort level | local | portable |  |
+| `Enter` | Apply the selected effort to this conversation, from the next turn | local | portable |  |
+| `Esc` | Close the effort panel | local | portable |  |
+| `Ctrl+C` | Close the effort panel (back one frame) | local | portable |  |
 
 ## Usage
 
