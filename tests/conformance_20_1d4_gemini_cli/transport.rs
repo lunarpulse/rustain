@@ -164,7 +164,9 @@ fn describe(chunks: &[StreamChunk]) -> Vec<String> {
                 ),
                 StreamChunk::TurnComplete { stop_reason } => format!("done:{stop_reason:?}"),
                 StreamChunk::Error { content } => format!("error:{content}"),
-                other @ (StreamChunk::ToolResult { .. } | StreamChunk::Blocked { .. }) => {
+                other @ (StreamChunk::ToolResult { .. }
+                | StreamChunk::Blocked { .. }
+                | StreamChunk::Notice { .. }) => {
                     format!("{other:?}")
                 }
             })
