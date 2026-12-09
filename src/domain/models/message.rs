@@ -28,8 +28,10 @@ pub struct Message {
     /// Tool use blocks from assistant messages (needed for multi-turn tool conversations).
     pub tool_uses: Vec<ToolUseMessage>,
     pub context_prefix: Option<String>,
-    /// Reasoning/thinking content (DeepSeek v4 thinking mode). Echoed back verbatim
-    /// on assistant messages so the API can validate continuity.
+    /// Reasoning/thinking content (DeepSeek v4 thinking mode), set only for a
+    /// turn recorded as produced by a DeepSeek-family model (Story 22.0b); echoed
+    /// back verbatim on assistant messages so the API can validate continuity.
+    /// Never set from a foreign or unrecorded producer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
     /// Provider-native items replayed only to the same provider kind and model

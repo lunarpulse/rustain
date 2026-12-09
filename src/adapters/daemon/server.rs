@@ -4508,6 +4508,27 @@ impl AttachServer {
                 None
             }
         };
+        // The claim above only proves the request was pending a moment ago;
+        // `resolve` is first-wins, so a writer that lost the race to another
+        // resolver is told so rather than left to assume its decision applied.
+        let refusal = match (refusal, runtime) {
+            (None, Some(runtime)) => {
+                if runtime
+                    .approval
+                    .resolve(
+                        &request_id,
+                        outcome,
+                        crate::domain::models::PermissionResolution::Operator,
+                    )
+                    .await
+                {
+                    None
+                } else {
+                    Some(ApprovalRefusal::NoLongerPending)
+                }
+            }
+            (refusal, _) => refusal,
+        };
         if let Some(reason) = refusal {
             let mut registry = self.registry.lock().await;
             if let Some(conn) = registry.conns.iter().find(|conn| conn.id == conn_id) {
@@ -4520,15 +4541,6 @@ impl AttachServer {
                     registry.remove(conn_id);
                 }
             }
-        } else if let Some(runtime) = runtime {
-            runtime
-                .approval
-                .resolve(
-                    &request_id,
-                    outcome,
-                    crate::domain::models::PermissionResolution::Operator,
-                )
-                .await;
         }
     }
 
@@ -4990,7 +5002,7 @@ async fn apply_unattended_tool_policy(
             )
             .await;
     } else {
-        approval
+        let denied = approval
             .resolve(
                 &review.id,
                 crate::domain::models::ApprovalOutcome::Reject {
@@ -5002,6 +5014,10 @@ async fn apply_unattended_tool_policy(
                 crate::domain::models::PermissionResolution::Policy,
             )
             .await;
+        // Another resolver may have decided first; then nothing was blocked.
+        if !denied {
+            return;
+        }
         blocked.fetch_add(1, Ordering::SeqCst);
         let history_source = if matches!(
             review.source,
@@ -10579,6 +10595,60 @@ mod tests {
         };
         assert_eq!(level, crate::domain::models::NoticeLevel::Warning);
         assert!(message.contains("Could not show the sender consent card"));
+    }
+
+    /// A denial that lost the race to another resolver changed nothing, so it
+    /// must not count as a blocked action or write history.
+    #[tokio::test]
+    async fn unattended_denial_side_effects_require_winning_the_resolve() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_core, storage) = mock_core(tmp.path(), vec![]);
+        let conversation = Arc::new(Mutex::new(Conversation::default()));
+        let approval = ApprovalRuntime::new(16, Arc::new(NoOpApprovalPersistence));
+        let blocked = AtomicUsize::new(0);
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let (id, _rx) = approval
+                .request(
+                    crate::domain::models::tool_call::ApprovalSource::ForegroundTurn {
+                        conversation_id: "c".into(),
+                    },
+                    "Write".into(),
+                    serde_json::json!({"file_path": "/w/a"}),
+                    ToolRisk::Standard,
+                    None,
+                    None,
+                )
+                .await;
+            ids.push(id.unwrap());
+        }
+        let mut reviews = Vec::new();
+        for id in &ids {
+            reviews.push(
+                approval
+                    .pending_review(
+                        id,
+                        crate::domain::services::approval_runtime::ReviewScope::AllTools,
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        // Another resolver wins the first request before the policy runs.
+        approval
+            .resolve(
+                &ids[0],
+                crate::domain::models::ApprovalOutcome::Once,
+                crate::domain::models::PermissionResolution::Operator,
+            )
+            .await;
+        let (lost, won) = (reviews.remove(0), reviews.remove(0));
+        apply_unattended_tool_policy(&approval, lost, &blocked, &conversation, &storage).await;
+        assert_eq!(blocked.load(Ordering::SeqCst), 0);
+        assert!(conversation.lock().await.messages.is_empty());
+        apply_unattended_tool_policy(&approval, won, &blocked, &conversation, &storage).await;
+        assert_eq!(blocked.load(Ordering::SeqCst), 1);
+        assert_eq!(conversation.lock().await.messages.len(), 1);
     }
 
     #[tokio::test]

@@ -47,7 +47,10 @@ pub fn build_compaction_prompt_input(
         .iter()
         .filter(|m| !m.is_ephemeral_display())
     {
-        parts.push(flatten_for_compaction(msg));
+        parts.push(flatten_for_compaction(
+            msg,
+            &conversation.answer_content(msg),
+        ));
     }
 
     let mut result = parts.join("");
@@ -79,7 +82,7 @@ pub fn build_compaction_prompt_input(
 /// and its `| ` gutter), and every other non-terminal origin is labelled with
 /// its channel and gutter-prefixed, so its text can never start a line that
 /// reads as another speaker (`[System]: …`).
-fn flatten_for_compaction(msg: &ChatMessage) -> String {
+fn flatten_for_compaction(msg: &ChatMessage, content: &str) -> String {
     let channel_label = match (msg.role, msg.origin) {
         (MessageRole::User, ChannelKind::Slack) => {
             return format!("[User]: {}\n", provider_visible_content(msg));
@@ -92,13 +95,13 @@ fn flatten_for_compaction(msg: &ChatMessage) -> String {
                 MessageRole::Assistant => "[Assistant]",
                 MessageRole::System => "[System]",
             };
-            return format!("{}: {}\n\n", label, msg.content);
+            return format!("{}: {}\n\n", label, content);
         }
     };
-    let mut out = String::with_capacity(channel_label.len() + msg.content.len() + 16);
+    let mut out = String::with_capacity(channel_label.len() + content.len() + 16);
     out.push_str(channel_label);
     out.push_str(":\n");
-    push_gutter_lines(&mut out, &msg.content);
+    push_gutter_lines(&mut out, content);
     out.push('\n');
     out
 }

@@ -11,6 +11,8 @@ use crate::domain::services::message_builder::build_api_messages;
 
 pub(crate) const THINK_1: &str = "think-one";
 pub(crate) const THINK_2: &str = "think-two";
+/// The recorded producer of the fixture's turns: a DeepSeek-family model.
+pub(crate) const PRODUCER: &str = "deepseek-v4-pro";
 pub(crate) const ANSWER_1: &str = "answer-one";
 pub(crate) const ANSWER_2: &str = "answer-two";
 
@@ -67,6 +69,9 @@ fn reduced() -> Conversation {
             &clock,
         );
     }
+    for turn in &mut conversation.turns {
+        turn.model = PRODUCER.into();
+    }
     conversation.rebuild_messages_mirror();
     conversation
 }
@@ -105,4 +110,23 @@ pub(crate) fn marked() -> Vec<Message> {
 /// The provider messages of [`fallback_conversation`].
 pub(crate) fn fallback() -> Vec<Message> {
     build_api_messages(&fallback_conversation())
+}
+
+/// The marked-path messages of a turn whose recorded producer is `model`
+/// (`""` is an unrecorded producer).
+pub(crate) fn marked_by(model: &str) -> Vec<Message> {
+    let mut conversation = marked_conversation();
+    for turn in &mut conversation.turns {
+        turn.model = model.into();
+    }
+    build_api_messages(&conversation)
+}
+
+/// The fallback-path messages of a turn whose recorded producer is `model`.
+pub(crate) fn fallback_by(model: &str) -> Vec<Message> {
+    let mut conversation = fallback_conversation();
+    for turn in &mut conversation.turns {
+        turn.model = model.into();
+    }
+    build_api_messages(&conversation)
 }

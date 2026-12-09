@@ -520,10 +520,7 @@ impl OpenAiAdapter {
             OpenAiCompatibleVariant::DeepSeek => true,
             OpenAiCompatibleVariant::Custom { provider_id, .. } => {
                 provider_id.as_str() != crate::adapters::github_copilot::PROVIDER_ID
-                    && model
-                        .rsplit('/')
-                        .next()
-                        .is_some_and(|id| id.to_ascii_lowercase().starts_with("deepseek"))
+                    && crate::domain::services::message_builder::deepseek_family_model(model)
             }
             _ => false,
         }

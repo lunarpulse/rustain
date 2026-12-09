@@ -541,13 +541,15 @@ impl ApprovalRuntime {
             .map(|record| record.request.source.clone())
     }
 
-    /// Resolve a pending approval with an outcome.
+    /// Resolve a pending approval with an outcome. Returns `true` when this
+    /// call consumed the pending record (first resolver wins), `false` when
+    /// the request was already resolved, cancelled or never existed.
     pub async fn resolve(
         &self,
         id: &RequestId,
         outcome: ApprovalOutcome,
         resolver: PermissionResolution,
-    ) {
+    ) -> bool {
         let record = self.pending.write().await.remove(id);
         if let Some(record) = record {
             // `[a]` on the sender-consent card is persisted by the consent
@@ -601,12 +603,23 @@ impl ApprovalRuntime {
                 }
             }
 
-            {
+            // Only a changed session grant can newly cover other pending
+            // requests; a plain Once/Reject/Cancel must never sweep anything.
+            let grant_changed = !matches!(
+                session_outcome,
+                ApprovalOutcome::Once | ApprovalOutcome::Reject { .. } | ApprovalOutcome::Cancel
+            );
+            if grant_changed {
                 let mut session = self.session.write().await;
                 let mut to_resolve: Vec<RequestId> = Vec::new();
                 {
                     let pending = self.pending.read().await;
                     for (pid, rec) in pending.iter() {
+                        // Sender-consent is never covered by a tool grant: the
+                        // peer is admitted only by an explicit answer.
+                        if is_sender_consent(&rec.request.tool, &rec.request.source) {
+                            continue;
+                        }
                         let srv: Option<&str> = rec.request.server_id.as_deref();
                         let pth: Option<&str> = rec.request.path_hint.as_deref();
                         if session.is_auto_approved(&rec.request.tool, srv, pth) {
@@ -639,7 +652,9 @@ impl ApprovalRuntime {
                 id: id.clone(),
                 outcome,
             });
+            return true;
         }
+        false
     }
 
     /// Cancel all pending approvals matching the given source.
@@ -1271,6 +1286,62 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    /// A persisted `always_tools` entry for the consent pseudo-tool must not let
+    /// an unrelated resolve (or an Always grant) admit an unanswered peer.
+    #[tokio::test]
+    async fn persisted_consent_grant_never_sweeps_pending_sender_consent() {
+        for outcome in [
+            ApprovalOutcome::Once,
+            ApprovalOutcome::AlwaysTool {
+                tool_name: "Write".into(),
+            },
+        ] {
+            let rt = make_runtime();
+            let mut seed = SessionApprovalSet::default();
+            seed.always_tools.insert("a2a/sender-consent".into());
+            rt.seed_session(seed).await;
+            let peer =
+                crate::domain::models::peer_identity::PeerId::from_public_key(&[7u8; 32]).unwrap();
+            let (consent, _crx) = rt
+                .request(
+                    ApprovalSource::RemotePeer {
+                        conversation_id: "c".into(),
+                        peer_id: peer,
+                        principal: None,
+                    },
+                    "a2a/sender-consent".into(),
+                    serde_json::json!({"card": "consent"}),
+                    ToolRisk::Elevated,
+                    None,
+                    None,
+                )
+                .await;
+            let consent = consent.expect("consent stays pending despite the grant");
+            let (other, _orx) = rt
+                .request(
+                    ApprovalSource::ForegroundTurn {
+                        conversation_id: "c".into(),
+                    },
+                    "Write".into(),
+                    serde_json::json!({}),
+                    ToolRisk::Standard,
+                    None,
+                    None,
+                )
+                .await;
+            assert!(
+                rt.resolve(
+                    &other.unwrap(),
+                    outcome,
+                    crate::domain::models::PermissionResolution::Operator,
+                )
+                .await
+            );
+            assert_eq!(rt.pending_sender_consent().await.len(), 1);
+            assert_eq!(rt.pending_sender_consent().await[0].0, consent);
+        }
     }
 
     /// Sender-consent cards are not tool approvals: no snapshot, no rescan

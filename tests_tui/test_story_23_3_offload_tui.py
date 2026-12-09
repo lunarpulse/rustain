@@ -8,12 +8,13 @@ the same workspace and data root restores the session, and a new prompt pages th
 reference out of the resumed history.
 
 Only a binary built with ``--features tool-output-offload`` (on a Linux host with Landlock)
-offloads, so the test runs when ``RUSTAIN_TUI_BINARY`` names such a binary and is skipped
-otherwise. A named binary that does not offload fails the first assertion.
+offloads, so the test runs only when ``RUSTAIN_TUI_OFFLOAD=1`` and ``RUSTAIN_TUI_BINARY`` names
+such a binary, and is skipped otherwise. With the opt-in set, a binary that does not offload fails
+the first assertion.
 
 Run:
     cargo build --features tool-output-offload
-    RUSTAIN_TUI_BINARY=target/debug/rustain pytest tests_tui/test_story_23_3_offload_tui.py
+    RUSTAIN_TUI_OFFLOAD=1 RUSTAIN_TUI_BINARY=target/debug/rustain pytest tests_tui/test_story_23_3_offload_tui.py
 
 Registered in ``tests_tui/lanes.json`` (``core``); no new test root.
 """
@@ -38,8 +39,9 @@ sys.path.insert(0, str(Path(__file__).parent))
 from harness import PROTECTED_DATA_PARENT, RustainTUI
 
 pytestmark = pytest.mark.skipif(
-    not os.environ.get("RUSTAIN_TUI_BINARY", "").strip(),
-    reason="needs RUSTAIN_TUI_BINARY = a binary built with --features tool-output-offload",
+    os.environ.get("RUSTAIN_TUI_OFFLOAD") != "1" or not os.environ.get("RUSTAIN_TUI_BINARY", "").strip(),
+    reason="SKIPPED: needs RUSTAIN_TUI_OFFLOAD=1 and RUSTAIN_TUI_BINARY = a binary built with "
+    "--features tool-output-offload (the core lane's binary does not offload)",
 )
 
 MODEL = "off233-model"
