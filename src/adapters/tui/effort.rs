@@ -259,6 +259,15 @@ pub fn change_notice(resolved: &ResolvedReasoning, running: Option<Reasoning>) -
             false,
             format!("Effort: {requested}, unverified; next turn."),
         ),
+        // A request-time outcome (shown once per loop by the provider), never a
+        // change result; the same fixed reason as the CLI and ACP notices.
+        Some(Adjustment::ThinkingSkipped) => (
+            false,
+            format!(
+                "Effort {requested}: {}.",
+                Adjustment::ThinkingSkipped.reason()
+            ),
+        ),
         None => match running.filter(|current| *current != resolved.requested) {
             Some(current) => (
                 false,
