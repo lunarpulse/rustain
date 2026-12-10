@@ -75,6 +75,8 @@ pub enum RejectReason {
 pub struct InboundMessage {
     /// The admitted DM conversation (`D…`): the only place the reply goes.
     pub channel: String,
+    /// The admitted (allow-listed) sender's Slack user ID.
+    pub user: String,
     pub text: String,
 }
 
@@ -267,6 +269,7 @@ fn admit(
     }
     Ok(InboundMessage {
         channel: channel.to_string(),
+        user: user.to_string(),
         text,
     })
 }
@@ -413,6 +416,7 @@ mod tests {
             handled.action,
             Action::Dispatch(InboundMessage {
                 channel: "D0AAAA111".into(),
+                user: "U111AAAA".into(),
                 text: "hello there".into(),
             })
         );

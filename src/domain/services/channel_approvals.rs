@@ -26,8 +26,8 @@
 //!   sanitized target/change summary built from the pending input; an offer
 //!   with no usable summary is refused.
 //! - **Bounded outcomes.** A channel can only allow once or reject. It cannot
-//!   mint `Always*` grants, cannot answer sender-consent cards, and by default
-//!   cannot answer `Elevated` requests.
+//!   mint `Always*` grants, and it never decides an `Elevated` request or a
+//!   sender-consent card: those are refused at offer time, with no opt-in.
 //! - **Recorded.** Every effective decision is kept with the channel identity
 //!   and logged; the runtime sees [`PermissionResolution::Channel`].
 //!
@@ -88,7 +88,6 @@ pub enum PolicyError {
 #[derive(Clone, Debug)]
 pub struct ChannelApprovalPolicy {
     allow: Vec<ChannelIdentity>,
-    allow_elevated: bool,
     ttl: Duration,
     max_failures: u32,
     max_outstanding: usize,
@@ -100,7 +99,6 @@ impl ChannelApprovalPolicy {
     pub fn disabled() -> Self {
         Self {
             allow: Vec::new(),
-            allow_elevated: false,
             ttl: DEFAULT_TTL,
             max_failures: DEFAULT_MAX_FAILURES,
             max_outstanding: DEFAULT_MAX_OUTSTANDING,
@@ -124,12 +122,6 @@ impl ChannelApprovalPolicy {
         })
     }
 
-    /// Let channels answer `Elevated` (execution / egress) requests. Off by default.
-    pub fn allow_elevated(mut self, yes: bool) -> Self {
-        self.allow_elevated = yes;
-        self
-    }
-
     /// How long a challenge stays answerable.
     pub fn with_ttl(mut self, ttl: Duration) -> Self {
         self.ttl = ttl;
@@ -150,6 +142,11 @@ impl ChannelApprovalPolicy {
         self
     }
 
+    /// How long a challenge stays answerable.
+    pub fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
     fn is_enabled(&self) -> bool {
         !self.allow.is_empty()
     }
@@ -167,7 +164,7 @@ pub enum OfferError {
     /// No pending tool approval with that ID (resolved, cancelled, or a
     /// sender-consent card, which a channel can never answer).
     NotPending,
-    /// The request's risk is beyond what the policy lets a channel decide.
+    /// Only `Safe` and `Standard` requests can be decided from a channel.
     RiskNotChannelApprovable,
     /// The pending input yields no target/change summary: a channel decision
     /// would be blind, so none is offered.
@@ -297,6 +294,16 @@ impl ChannelApprovalBroker {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// How long a challenge stays answerable.
+    pub fn ttl(&self) -> Duration {
+        self.policy.ttl
+    }
+
+    /// Retire the challenge for `request` (delivery failed, or it was resolved).
+    pub fn withdraw(&self, request: &RequestId) {
+        self.state().retire_request(request);
+    }
+
     /// Live challenges right now (after no implicit pruning).
     pub fn outstanding(&self) -> usize {
         self.state().challenges.len()
@@ -371,12 +378,9 @@ impl ChannelApprovalBroker {
             .pending_review(id, ReviewScope::AllTools)
             .await
             .ok_or(OfferError::NotPending)?;
-        let approvable = match review.risk {
-            ToolRisk::Safe | ToolRisk::Standard => true,
-            ToolRisk::Elevated => self.policy.allow_elevated,
-            ToolRisk::Blocked => false,
-        };
-        if !approvable {
+        // Execution/egress (`Elevated`) and blocked patterns are never decided
+        // from a channel; there is no policy switch for it.
+        if !matches!(review.risk, ToolRisk::Safe | ToolRisk::Standard) {
             return Err(OfferError::RiskNotChannelApprovable);
         }
         let summary = bounded_summary(&review.tool, &review.input).ok_or(OfferError::NoSummary)?;
@@ -898,16 +902,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn elevated_needs_explicit_opt_in_and_blocked_never() {
+    async fn elevated_is_never_offered_to_a_channel() {
         let (rt, broker) = mk(two_allowed());
         let (id, _rx) = pend(&rt, "Bash", ToolRisk::Elevated).await;
         assert_eq!(
             broker.offer(&id, &alice(), now()).await.unwrap_err(),
             OfferError::RiskNotChannelApprovable
         );
-        let (rt2, opted) = mk(two_allowed().allow_elevated(true));
-        let (id2, _rx2) = pend(&rt2, "Bash", ToolRisk::Elevated).await;
-        assert!(opted.offer(&id2, &alice(), now()).await.is_ok());
+        assert!(still_pending(&rt, &id).await);
     }
 
     #[tokio::test]

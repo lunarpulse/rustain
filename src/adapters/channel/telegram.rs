@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::domain::errors::{AdapterCompositionError, TransitionError};
 use crate::domain::models::{ChannelKind, ChannelTurnRequest, HealthSummary, PortDimension};
-use crate::domain::ports::ChannelPort;
+use crate::domain::ports::{ChannelPort, ChannelReplyRouter};
 
 pub const TELEGRAM_MAX_MESSAGE_LEN: usize = 4096;
 pub const MAX_TELEGRAM_INPUT_LEN: usize = 8192;
@@ -46,6 +46,8 @@ pub struct TelegramChannelAdapter {
     shutdown: CancellationToken,
     health: Arc<AtomicU8>,
     handle: Arc<Mutex<Option<JoinHandle<()>>>>,
+    /// Approval reply router (Story 24.2); unset = every message is an ordinary turn.
+    reply_router: Arc<std::sync::OnceLock<Arc<dyn ChannelReplyRouter>>>,
 }
 
 impl TelegramChannelAdapter {
@@ -68,6 +70,7 @@ impl TelegramChannelAdapter {
             shutdown: CancellationToken::new(),
             health: Arc::new(AtomicU8::new(HEALTH_DEGRADED)),
             handle: Arc::new(Mutex::new(None)),
+            reply_router: Arc::new(std::sync::OnceLock::new()),
         })
     }
 
@@ -122,8 +125,9 @@ impl ChannelPort for TelegramChannelAdapter {
         let turn_tx = self.turn_tx.clone();
         let cancel = self.shutdown.clone();
         let health = self.health.clone();
+        let router = self.reply_router.clone();
         *slot = Some(tokio::spawn(async move {
-            run_long_poll_loop(bot, allowed_chat_ids, turn_tx, cancel, health).await;
+            run_long_poll_loop(bot, allowed_chat_ids, turn_tx, cancel, health, router).await;
         }));
         Ok(())
     }
@@ -141,6 +145,35 @@ impl ChannelPort for TelegramChannelAdapter {
             }
         }
         Ok(())
+    }
+
+    fn set_reply_router(&self, router: Arc<dyn ChannelReplyRouter>) {
+        let _ = self.reply_router.set(router);
+    }
+
+    /// Send `text` to one allow-listed chat and nowhere else. A recipient that
+    /// is not a positive decimal chat ID on the allow-list is refused before
+    /// any I/O. Bounded, never retried.
+    async fn notify_recipient(&self, recipient: &str, text: &str) -> Result<(), TransitionError> {
+        let failed = |reason: &str| TransitionError::RestartFailed {
+            port_type: "channels",
+            adapter_id: "telegram".into(),
+            reason: reason.into(),
+        };
+        let chat_id = recipient
+            .parse::<i64>()
+            .ok()
+            .filter(|id| self.allowed_chat_ids.contains(id))
+            .ok_or_else(|| failed("recipient is not on the allow-list"))?;
+        match tokio::time::timeout(
+            Duration::from_secs(30),
+            split_and_send_response(&self.bot, ChatId(chat_id), text),
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(failed("recipient send failed or timed out; not retried")),
+        }
     }
 
     async fn notify(&self, text: &str) -> Result<(), TransitionError> {
@@ -164,6 +197,7 @@ async fn run_long_poll_loop(
     turn_tx: mpsc::UnboundedSender<ChannelTurnRequest>,
     cancel: CancellationToken,
     health: Arc<AtomicU8>,
+    router: Arc<std::sync::OnceLock<Arc<dyn ChannelReplyRouter>>>,
 ) {
     let mut offset: i32 = 0;
     let mut retry_count: u32 = 0;
@@ -198,6 +232,21 @@ async fn run_long_poll_loop(
                                     continue;
                                 }
 
+                                // Approval replies are routed before the turn queue
+                                // and never wait behind a turn that may itself be
+                                // blocked on them.
+                                if let Some(router) = router.get() {
+                                    if let Some(reply) = router
+                                        .route(ChannelKind::Telegram, &chat_id.to_string(), &sanitized)
+                                        .await
+                                    {
+                                        if let Err(e) = split_and_send_response(&bot, ChatId(chat_id), &reply).await {
+                                            tracing::warn!(chat_id, error = %e, "telegram: approval reply send failed");
+                                        }
+                                        continue;
+                                    }
+                                }
+
                                 let (response_tx, response_rx) = tokio::sync::oneshot::channel();
                                 let req = ChannelTurnRequest {
                                     text: sanitized,
@@ -208,13 +257,15 @@ async fn run_long_poll_loop(
                                     tracing::warn!(chat_id, "telegram: daemon channel turn receiver closed");
                                     continue;
                                 }
-                                match response_rx.await {
-                                    Ok(response) => {
-                                        if let Err(e) = split_and_send_response(&bot, ChatId(chat_id), &response).await {
-                                            tracing::warn!(chat_id, error = %e, "telegram: response send failed");
-                                        }
-                                    }
-                                    Err(e) => tracing::warn!(chat_id, error = %e, "telegram: response channel closed"),
+                                if router.get().is_some() {
+                                    // With approvals wired the poll loop must keep
+                                    // reading while a turn waits for a decision.
+                                    let bot = bot.clone();
+                                    tokio::spawn(async move {
+                                        deliver_response(&bot, chat_id, response_rx).await;
+                                    });
+                                } else {
+                                    deliver_response(&bot, chat_id, response_rx).await;
                                 }
                             }
                         }
@@ -238,6 +289,21 @@ async fn run_long_poll_loop(
                 }
             }
         }
+    }
+}
+
+async fn deliver_response(
+    bot: &Bot,
+    chat_id: i64,
+    response_rx: tokio::sync::oneshot::Receiver<String>,
+) {
+    match response_rx.await {
+        Ok(response) => {
+            if let Err(e) = split_and_send_response(bot, ChatId(chat_id), &response).await {
+                tracing::warn!(chat_id, error = %e, "telegram: response send failed");
+            }
+        }
+        Err(e) => tracing::warn!(chat_id, error = %e, "telegram: response channel closed"),
     }
 }
 
@@ -584,6 +650,106 @@ mod tests {
         })
         .unwrap();
         assert_eq!(rx.try_recv().unwrap().origin, ChannelKind::Telegram);
+    }
+
+    struct EchoRouter;
+
+    #[async_trait::async_trait]
+    impl crate::domain::ports::ChannelReplyRouter for EchoRouter {
+        async fn route(&self, from: ChannelKind, sender: &str, text: &str) -> Option<String> {
+            assert_eq!((from, sender), (ChannelKind::Telegram, "101"));
+            text.starts_with("approve ")
+                .then(|| "routed reply".to_owned())
+        }
+    }
+
+    async fn telegram_api() -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let api = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/bottesttoken/SendMessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": {"message_id": 11, "date": 1,
+                    "chat": {"id": 101, "type": "private", "first_name": "F"}, "text": "x"}
+            })))
+            .mount(&api)
+            .await;
+        api
+    }
+
+    #[tokio::test]
+    async fn notify_recipient_sends_to_the_one_allow_listed_chat_and_refuses_others() {
+        let api = telegram_api().await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let adapter = TelegramChannelAdapter::new_with_api_url_for_test(
+            "testtoken".into(),
+            vec![101, 102],
+            tx,
+            api.uri().parse().unwrap(),
+        )
+        .unwrap();
+        adapter.notify_recipient("102", "prompt").await.unwrap();
+        assert!(adapter.notify_recipient("999", "x").await.is_err());
+        assert!(adapter.notify_recipient("not-a-number", "x").await.is_err());
+        let sent = api.received_requests().await.unwrap();
+        assert_eq!(sent.len(), 1, "refused recipients send nothing");
+        let body = String::from_utf8_lossy(&sent[0].body).into_owned();
+        assert!(body.contains("102") && body.contains("prompt"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_routed_approval_reply_is_answered_and_never_becomes_a_turn() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let api = telegram_api().await;
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = polls.clone();
+        Mock::given(method("POST"))
+            .and(path("/bottesttoken/GetUpdates"))
+            .respond_with(move |_: &wiremock::Request| {
+                let result = if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    serde_json::json!([{
+                        "update_id": 1,
+                        "message": {"message_id": 10, "date": 1,
+                            "chat": {"id": 101, "type": "private", "first_name": "F"},
+                            "text": "approve 1 ABCD2345"}
+                    }])
+                } else {
+                    serde_json::json!([])
+                };
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": result}))
+            })
+            .mount(&api)
+            .await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let adapter = TelegramChannelAdapter::new_with_api_url_for_test(
+            "testtoken".into(),
+            vec![101],
+            tx,
+            api.uri().parse().unwrap(),
+        )
+        .unwrap();
+        adapter.set_reply_router(Arc::new(EchoRouter));
+        adapter.start_loop().await.unwrap();
+        // The reply is sent once the update was routed.
+        for _ in 0..200 {
+            let sent = api.received_requests().await.unwrap();
+            if sent.iter().any(|r| r.url.path().ends_with("SendMessage")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        adapter.shutdown_loop().await.unwrap();
+        let sent = api.received_requests().await.unwrap();
+        let reply = sent
+            .iter()
+            .find(|r| r.url.path().ends_with("SendMessage"))
+            .expect("routed reply sent");
+        assert!(String::from_utf8_lossy(&reply.body).contains("routed reply"));
+        assert!(rx.try_recv().is_err(), "consumed message is not a turn");
     }
 
     /// Dark-path live lane — requires real Telegram bot credentials.

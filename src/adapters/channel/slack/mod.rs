@@ -50,7 +50,7 @@ use crate::domain::errors::{AdapterCompositionError, TransitionError};
 use crate::domain::models::{
     ChannelKind, ChannelLinkState, ChannelTurnRequest, HealthSummary, PortDimension,
 };
-use crate::domain::ports::ChannelPort;
+use crate::domain::ports::{ChannelPort, ChannelReplyRouter};
 use crate::domain::services::channel_allowlist::{
     AllowlistEntryError, classify_slack_user_id, is_slack_user_id,
 };
@@ -170,6 +170,8 @@ pub struct SlackChannelAdapter {
     link: watch::Sender<ChannelLinkState>,
     handle: Arc<Mutex<Option<JoinHandle<()>>>>,
     notification_dm_channel_id: Option<String>,
+    /// Approval reply router (Story 24.2); unset = every DM is an ordinary turn.
+    reply_router: Arc<std::sync::OnceLock<Arc<dyn ChannelReplyRouter>>>,
 }
 
 impl SlackChannelAdapter {
@@ -213,6 +215,7 @@ impl SlackChannelAdapter {
         let (link, _) = watch::channel(ChannelLinkState::Connecting);
         Ok(Self {
             notification_dm_channel_id: None,
+            reply_router: Arc::new(std::sync::OnceLock::new()),
             transport,
             allowed_user_ids: Arc::new(allowed_user_ids),
             turn_tx,
@@ -283,8 +286,9 @@ impl ChannelPort for SlackChannelAdapter {
         let turn_tx = self.turn_tx.clone();
         let cancel = self.shutdown.clone();
         let link = self.link.clone();
+        let router = self.reply_router.clone();
         *slot = Some(tokio::spawn(async move {
-            run_adapter(transport, allowed, turn_tx, cancel, link).await;
+            run_adapter(transport, allowed, turn_tx, cancel, link, router).await;
         }));
         Ok(())
     }
@@ -312,6 +316,37 @@ impl ChannelPort for SlackChannelAdapter {
     /// overflows into extra posts), under the reply deadline, cancelled by
     /// shutdown, never retried. The error is fixed text: no credential, body or
     /// destination.
+    fn set_reply_router(&self, router: Arc<dyn ChannelReplyRouter>) {
+        let _ = self.reply_router.set(router);
+    }
+
+    /// Post `text` to one allow-listed Slack user's app DM (`chat.postMessage`
+    /// addressed by user ID) and nowhere else. A recipient outside the
+    /// allow-list is refused before any I/O. Bounded, never retried, fixed
+    /// error text.
+    async fn notify_recipient(&self, recipient: &str, text: &str) -> Result<(), TransitionError> {
+        let failed = |reason: &str| TransitionError::RestartFailed {
+            port_type: "channels",
+            adapter_id: "slack".into(),
+            reason: reason.into(),
+        };
+        if !self.allowed_user_ids.iter().any(|id| id == recipient) {
+            return Err(failed("recipient is not on the allow-list"));
+        }
+        let Some(chunk) = split_reply(text).into_iter().next() else {
+            return Ok(());
+        };
+        if self.shutdown.is_cancelled() {
+            return Err(failed("channel is shutting down"));
+        }
+        match tokio::time::timeout(POST_TIMEOUT, self.transport.post_message(recipient, &chunk))
+            .await
+        {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(failed("recipient post failed or timed out; not retried")),
+        }
+    }
+
     async fn notify_completion(
         &self,
         summary: &str,
@@ -348,10 +383,12 @@ async fn run_adapter(
     turn_tx: mpsc::UnboundedSender<ChannelTurnRequest>,
     cancel: CancellationToken,
     link: watch::Sender<ChannelLinkState>,
+    router: Arc<std::sync::OnceLock<Arc<dyn ChannelReplyRouter>>>,
 ) {
     let (pending_tx, pending_rx) = mpsc::channel::<InboundMessage>(PENDING_TURN_CAPACITY);
     let worker = run_reply_worker(transport.clone(), turn_tx, pending_rx, cancel.clone());
-    let connection = run_connection_loop(transport, allowed, pending_tx, cancel.clone(), link);
+    let connection =
+        run_connection_loop(transport, allowed, pending_tx, cancel.clone(), link, router);
     tokio::join!(worker, connection);
 }
 
@@ -386,6 +423,7 @@ async fn run_connection_loop(
     pending_tx: mpsc::Sender<InboundMessage>,
     cancel: CancellationToken,
     link: watch::Sender<ChannelLinkState>,
+    router: Arc<std::sync::OnceLock<Arc<dyn ChannelReplyRouter>>>,
 ) {
     let mut seen = DedupeWindow::new(DEDUPE_CAPACITY);
     let mut retries: u32 = 0;
@@ -401,7 +439,7 @@ async fn run_connection_loop(
         );
         let end = tokio::select! {
             () = cancel.cancelled() => return,
-            end = run_session(&*transport, &allowed, &pending_tx, &mut seen, &link) => end,
+            end = run_session(&*transport, &allowed, &pending_tx, &mut seen, &link, &router) => end,
         };
         match end {
             SessionEnd::LostAfterHello => retries = 0,
@@ -434,6 +472,7 @@ async fn run_session(
     pending_tx: &mpsc::Sender<InboundMessage>,
     seen: &mut DedupeWindow,
     link: &watch::Sender<ChannelLinkState>,
+    router: &std::sync::OnceLock<Arc<dyn ChannelReplyRouter>>,
 ) -> SessionEnd {
     let mut socket = match tokio::time::timeout(CONNECT_TIMEOUT, transport.connect()).await {
         Ok(Ok(socket)) => socket,
@@ -482,6 +521,25 @@ async fn run_session(
                 return ended(hello);
             }
             Action::Dispatch(message) => {
+                // Approval replies must not queue behind the serial reply
+                // worker: the turn it waits on may be blocked on this very
+                // reply. Consumed messages never become turns.
+                if let Some(router) = router.get() {
+                    if let Some(reply) = router
+                        .route(ChannelKind::Slack, &message.user, &message.text)
+                        .await
+                    {
+                        let sent = tokio::time::timeout(
+                            POST_TIMEOUT,
+                            transport.post_message(&message.channel, &reply),
+                        )
+                        .await;
+                        if !matches!(sent, Ok(Ok(()))) {
+                            tracing::warn!("slack: approval reply not sent");
+                        }
+                        continue;
+                    }
+                }
                 if pending_tx.try_send(message).is_err() {
                     tracing::warn!("slack: too many pending turns; dropping an admitted DM");
                 }
