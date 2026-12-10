@@ -80,6 +80,23 @@ impl Served {
     fn new() -> Self {
         Self(arc_swap::ArcSwap::from_pointee(None))
     }
+    /// The served row's reasoning fact (below the learned layer); an id with a
+    /// routing suffix reads its base model's row.
+    fn fact(&self, model: &str) -> Option<crate::domain::models::reasoning::ReasoningFact> {
+        let served = self.0.load();
+        let find = |id: &str| match &**served {
+            Some(models) => models
+                .iter()
+                .find(|m| m.model_id == id)
+                .and_then(|m| m.reasoning),
+            None => OpenAiCompatibleVariant::OpenRouter
+                .known_models("")
+                .iter()
+                .find(|m| m.model_id == id)
+                .and_then(|m| m.reasoning),
+        };
+        find(model).or_else(|| model.rsplit_once(':').and_then(|(base, _)| find(base)))
+    }
     /// `(reasoning, vision)` of the served row of `model`; unknown ids have neither.
     /// A routing suffix (`:nitro`, `:floor`, …) is no catalogue row: an id with
     /// one reads its base model's row, as omp keeps the variant out of the id.
@@ -154,6 +171,8 @@ pub struct OpenRouterAdapter {
     inner: Arc<Inner>,
     chat: OpenAiAdapter,
     served: Arc<Served>,
+    /// Story 22.1b: learned effort facts of the Responses dialect.
+    learning: Arc<crate::adapters::provider::effort_negotiation::Learning>,
 }
 
 impl std::fmt::Debug for OpenRouterAdapter {
@@ -192,6 +211,12 @@ impl OpenRouterAdapter {
             }),
             chat,
             served,
+            learning: crate::adapters::provider::effort_negotiation::Learning::new(
+                "openrouter",
+                "responses",
+                crate::adapters::provider::effort_negotiation::Route::Other,
+                &["reasoning.effort", "reasoning"],
+            ),
         })
     }
 }
@@ -210,7 +235,14 @@ impl StreamingProvider for OpenRouterAdapter {
         let cancel = self.inner.abort.arm();
         let resolved = cancel.run(self.inner.handle.current()).await?;
         let (reasoning, vision) = self.served.traits(&options.model);
-        let wire = profile::Responses::new(&options, reasoning, vision);
+        let link =
+            (options.reasoning != crate::domain::models::Reasoning::ModelDefault).then(|| {
+                crate::adapters::provider::effort_negotiation::EffortLink {
+                    learning: self.learning.clone(),
+                    catalogue: self.served.fact(&options.model),
+                }
+            });
+        let wire = profile::Responses::new(&options, reasoning, vision).with_link(link);
         let url = format!("{}/responses", self.inner.base());
         transport::stream(
             self.inner.clone(),
@@ -231,7 +263,9 @@ impl StreamingProvider for OpenRouterAdapter {
         self.chat.provider_id()
     }
     fn list_models(&self) -> Vec<ModelDescriptor> {
-        self.chat.list_models()
+        let mut models = self.chat.list_models();
+        self.learning.overlay(&mut models);
+        models
     }
     fn set_discovered_models(&self, models: Vec<ModelDescriptor>) {
         self.served.0.store(Arc::new(Some(models.clone())));

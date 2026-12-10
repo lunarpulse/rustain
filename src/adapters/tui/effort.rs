@@ -261,12 +261,13 @@ pub fn change_notice(resolved: &ResolvedReasoning, running: Option<Reasoning>) -
         ),
         // A request-time outcome (shown once per loop by the provider), never a
         // change result; the same fixed reason as the CLI and ACP notices.
-        Some(Adjustment::ThinkingSkipped) => (
+        Some(
+            adjustment @ (Adjustment::ThinkingSkipped
+            | Adjustment::ProviderListedLevels
+            | Adjustment::ProviderRejectedEffort),
+        ) => (
             false,
-            format!(
-                "Effort {requested}: {}.",
-                Adjustment::ThinkingSkipped.reason()
-            ),
+            format!("Effort {requested}: {}.", adjustment.reason()),
         ),
         None => match running.filter(|current| *current != resolved.requested) {
             Some(current) => (

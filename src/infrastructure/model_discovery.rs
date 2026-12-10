@@ -116,7 +116,10 @@ fn fold_record(earlier: &mut ModelRecord, later: &ModelRecord) {
     }
     // A layer that says nothing keeps the earlier fact; one that speaks replaces it,
     // except that an aggregator's claim never replaces a vendor-documented one.
+    // A learned fact is an overlay of the serving adapter, never a catalogue layer
+    // (it must not leak into the merged roster through a `bundled` listing).
     if let Some(fact) = later.reasoning
+        && fact.source != CapabilitySource::Learned
         && !(fact.source == CapabilitySource::ThirdParty
             && earlier
                 .reasoning
@@ -176,7 +179,15 @@ pub fn merge_catalog(layers: CatalogLayers, live: LiveOutcome) -> MergeResult {
     let mut records: Vec<ModelRecord> = Vec::new();
     let mut indices: HashMap<String, usize> = HashMap::new();
     for model in &layers.bundled {
-        let record = ModelRecord::from(model);
+        let mut record = ModelRecord::from(model);
+        // A listing the serving adapter overlaid with learned facts is still
+        // only a catalogue layer: the learned fact is not part of it.
+        if record
+            .reasoning
+            .is_some_and(|fact| fact.source == CapabilitySource::Learned)
+        {
+            record.reasoning = None;
+        }
         if let Some(&index) = indices.get(&record.model_id) {
             fold_record(&mut records[index], &record);
         } else {
@@ -787,6 +798,26 @@ mod tests {
             model_filter: vec!["*".into()],
             adapter: None,
         }
+    }
+
+    #[test]
+    fn story22_1b_learned_facts_never_enter_the_merged_catalogue() {
+        let mut layers = catalog();
+        layers.bundled[0].reasoning =
+            fact(ReasoningCapability::NonReasoning, CapabilitySource::Learned);
+        layers.models_dev = vec![];
+        let merged = merge_catalog(layers, LiveOutcome::NotAttempted);
+        assert_eq!(
+            merged.served[0].reasoning, None,
+            "a bundled listing's learned overlay is dropped"
+        );
+        // A live record that carries one (it should not) is ignored the same way.
+        let mut live = record("model", None, None, None);
+        live.reasoning = fact(ReasoningCapability::NonReasoning, CapabilitySource::Learned);
+        let mut layers = catalog();
+        layers.models_dev = vec![];
+        let merged = merge_catalog(layers, LiveOutcome::Success(vec![live]));
+        assert_eq!(merged.served[0].reasoning, None);
     }
 
     fn fact(capability: ReasoningCapability, source: CapabilitySource) -> Option<ReasoningFact> {

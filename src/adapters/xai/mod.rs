@@ -105,6 +105,8 @@ struct Inner {
     configured_base: Option<String>,
     abort: AbortSlot,
     discovered_models: arc_swap::ArcSwap<Option<Vec<ModelDescriptor>>>,
+    /// Story 22.1b: learned effort facts of this endpoint's Responses dialect.
+    learning: Arc<crate::adapters::provider::effort_negotiation::Learning>,
 }
 
 impl Host for Inner {
@@ -159,6 +161,23 @@ impl Inner {
             .find(|m| m.model_id == model)
             .map(of)
             .unwrap_or_default()
+    }
+    /// The served row's reasoning fact, below the learned layer.
+    fn catalogue_fact(
+        &self,
+        model: &str,
+    ) -> Option<crate::domain::models::reasoning::ReasoningFact> {
+        if let Some(models) = &**self.discovered_models.load() {
+            return models
+                .iter()
+                .find(|m| m.model_id == model)
+                .and_then(|m| m.reasoning);
+        }
+        self.seed()
+            .iter()
+            .map(|entry| &entry.descriptor)
+            .find(|m| m.model_id == model)
+            .and_then(|m| m.reasoning)
     }
     /// `GET <base>/models`, status only; a stored row's 401 recovers once.
     async fn probe_status(&self) -> Result<(u16, Duration), ProviderError> {
@@ -223,6 +242,12 @@ impl XaiAdapter {
                 configured_base,
                 abort: AbortSlot::default(),
                 discovered_models: arc_swap::ArcSwap::from_pointee(None),
+                learning: crate::adapters::provider::effort_negotiation::Learning::new(
+                    kind.id(),
+                    "responses",
+                    crate::adapters::provider::effort_negotiation::Route::XaiResponses,
+                    &["reasoning.effort", "reasoning"],
+                ),
             }),
         })
     }
@@ -239,7 +264,15 @@ impl StreamingProvider for XaiAdapter {
         let cancel = self.inner.abort.arm();
         let resolved = cancel.run(self.inner.handle.current()).await?;
         let (reasoning, vision) = self.inner.traits(&options.model);
-        let profile = profile::Profile::new(self.inner.kind, &options, reasoning, vision);
+        let link =
+            (options.reasoning != crate::domain::models::Reasoning::ModelDefault).then(|| {
+                crate::adapters::provider::effort_negotiation::EffortLink {
+                    learning: self.inner.learning.clone(),
+                    catalogue: self.inner.catalogue_fact(&options.model),
+                }
+            });
+        let profile =
+            profile::Profile::new(self.inner.kind, &options, reasoning, vision).with_link(link);
         let url = format!("{}/responses", self.inner.base());
         transport::stream(
             self.inner.clone(),
@@ -260,14 +293,18 @@ impl StreamingProvider for XaiAdapter {
         self.inner.kind.id().into()
     }
     fn list_models(&self) -> Vec<ModelDescriptor> {
-        if let Some(models) = &**self.inner.discovered_models.load() {
-            return models.clone();
-        }
-        self.inner
-            .seed()
-            .iter()
-            .map(|entry| entry.descriptor.clone())
-            .collect()
+        let mut models: Vec<ModelDescriptor> =
+            if let Some(models) = &**self.inner.discovered_models.load() {
+                models.clone()
+            } else {
+                self.inner
+                    .seed()
+                    .iter()
+                    .map(|entry| entry.descriptor.clone())
+                    .collect()
+            };
+        self.inner.learning.overlay(&mut models);
+        models
     }
     fn set_discovered_models(&self, models: Vec<ModelDescriptor>) {
         self.inner.discovered_models.store(Arc::new(Some(models)));

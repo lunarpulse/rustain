@@ -97,8 +97,67 @@ pub enum Outcome {
     Failure {
         status: u16,
         headers: HeaderMap,
+        /// At most [`MAX_ERROR_BODY`] bytes, read while streaming.
         body: String,
+        /// The whole body fitted the bound and was read without error: only a
+        /// complete body is evidence for effort negotiation.
+        complete: bool,
     },
+}
+
+/// Bytes of an error body ever buffered (the rest is never read).
+pub(crate) const MAX_ERROR_BODY: usize = 256 * 1024;
+
+/// One logical request's physical-send allowance and absolute deadline: every
+/// send that may have been billed (first send, retries, identity alternates,
+/// corrected resends, pre-output replays) charges it (Story 22.1b).
+#[derive(Debug)]
+pub struct SendBudget {
+    deadline: std::time::Instant,
+    cap: u32,
+    used: std::sync::atomic::AtomicU32,
+}
+
+impl SendBudget {
+    pub fn new(deadline: std::time::Instant, cap: u32) -> Self {
+        Self {
+            deadline,
+            cap,
+            used: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    /// Charge one send; `false` = the deadline passed or the cap is spent.
+    pub fn charge(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        std::time::Instant::now() < self.deadline
+            && self.used.fetch_add(1, Ordering::SeqCst) < self.cap
+    }
+
+    pub fn deadline(&self) -> std::time::Instant {
+        self.deadline
+    }
+
+    pub fn used(&self) -> u32 {
+        self.used.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// An error body, read while streaming up to [`MAX_ERROR_BODY`] bytes (lossy
+/// UTF-8): a longer body stops being read and reports `complete = false`.
+pub(crate) async fn bounded_text(
+    mut response: reqwest::Response,
+) -> Result<(String, bool), reqwest::Error> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        let room = MAX_ERROR_BODY - bytes.len();
+        if chunk.len() > room {
+            bytes.extend_from_slice(&chunk[..room]);
+            return Ok((String::from_utf8_lossy(&bytes).into_owned(), false));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), true))
 }
 
 /// A failure before establishing the connection or building the request
@@ -166,7 +225,7 @@ pub async fn send(
     state: Option<&mut (dyn RequestState + '_)>,
     policy: Option<&HttpRetryPolicy>,
 ) -> Result<Outcome, ProviderError> {
-    exchange(client, request, state, policy, &mut 0)
+    exchange(client, request, state, policy, &mut 0, None)
         .await
         .map(|(outcome, _)| outcome)
         .map_err(|failure| failure.error)
@@ -182,7 +241,7 @@ pub(crate) async fn send_adopting(
     state: Option<&mut (dyn RequestState + '_)>,
     policy: Option<&HttpRetryPolicy>,
 ) -> Result<Outcome, FailedSend> {
-    send_adopting_accounted(client, request, state, policy, &mut 0).await
+    send_adopting_accounted(client, request, state, policy, &mut 0, None).await
 }
 
 /// The Chat open boundary also reports how many abandoned HTTP requests
@@ -193,8 +252,10 @@ pub(crate) async fn send_adopting_accounted(
     state: Option<&mut (dyn RequestState + '_)>,
     policy: Option<&HttpRetryPolicy>,
     ambiguous_retries: &mut u8,
+    budget: Option<&SendBudget>,
 ) -> Result<Outcome, FailedSend> {
-    let (outcome, won) = exchange(client, request, state, policy, ambiguous_retries).await?;
+    let (outcome, won) =
+        exchange(client, request, state, policy, ambiguous_retries, budget).await?;
     if let Some(won) = won {
         for (name, value) in &won {
             request.headers_mut().insert(name, value.clone());
@@ -210,7 +271,17 @@ async fn exchange(
     mut state: Option<&mut (dyn RequestState + '_)>,
     policy: Option<&HttpRetryPolicy>,
     ambiguous_retries: &mut u8,
+    budget: Option<&SendBudget>,
 ) -> Result<(Outcome, Option<HeaderMap>), FailedSend> {
+    let charge = || {
+        if budget.is_none_or(SendBudget::charge) {
+            Ok(())
+        } else {
+            Err(FailedSend::from(ProviderError::ConnectionFailed(
+                "Effort negotiation send budget exhausted".into(),
+            )))
+        }
+    };
     let reuse = || {
         request
             .try_clone()
@@ -218,6 +289,7 @@ async fn exchange(
     };
     let mut retries = 0u32;
     loop {
+        charge()?;
         let response = match client.execute(reuse()?).await {
             Ok(response) => response,
             Err(error) => {
@@ -241,8 +313,11 @@ async fn exchange(
         }
         let mut status = response.status().as_u16();
         let mut headers = response.headers().clone();
-        let mut body = read_body(response).await;
+        let (mut body, mut complete) = read_body(response).await;
+        // An identity alternate is a resend: a routed or limited call never makes
+        // one after a status that may have been served.
         if matches!(status, 400 | 403)
+            && !resend_forbidden_after(status, &body)
             && let Some(alternate) = state
                 .as_deref_mut()
                 .and_then(|state| state.alternate(status, body.as_bytes(), request.headers()))
@@ -253,6 +328,7 @@ async fn exchange(
             }
             // omp: a resend that never answered settles nothing (the learned
             // identity stays); its transport error is retried like any other.
+            charge()?;
             match client.execute(resend).await {
                 Ok(response) if response.status().is_success() => {
                     (alternate.settle)(true);
@@ -262,7 +338,7 @@ async fn exchange(
                     (alternate.settle)(false);
                     status = response.status().as_u16();
                     headers = response.headers().clone();
-                    body = read_body(response).await;
+                    (body, complete) = read_body(response).await;
                 }
                 Err(error) => {
                     if let Some(delay) =
@@ -296,6 +372,7 @@ async fn exchange(
                 status,
                 headers,
                 body,
+                complete,
             },
             None,
         ));
@@ -304,11 +381,10 @@ async fn exchange(
 
 /// An error body; an unreadable one reads `unknown`, as the single-attempt
 /// transports always reported it.
-async fn read_body(response: reqwest::Response) -> String {
-    response
-        .text()
+async fn read_body(response: reqwest::Response) -> (String, bool) {
+    bounded_text(response)
         .await
-        .unwrap_or_else(|_| "unknown".to_owned())
+        .unwrap_or_else(|_| ("unknown".to_owned(), false))
 }
 
 #[cfg(test)]
@@ -388,5 +464,145 @@ mod tests {
         let after = final_send_failure(refused().await, 1);
         assert!(matches!(after.error, ProviderError::Offline(_)));
         assert!(after.possibly_billed);
+    }
+
+    // ── Story 22.1b security pins ───────────────────────────────────────────
+
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn get(server: &MockServer) -> reqwest::Request {
+        reqwest::Client::new().get(server.uri()).build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn story22_1b_an_error_body_is_bounded_while_streaming_and_flagged_incomplete() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_string("x".repeat(MAX_ERROR_BODY * 3)),
+            )
+            .mount(&server)
+            .await;
+        let request = get(&server).await;
+        let outcome = send_adopting_accounted(
+            &reqwest::Client::new(),
+            &mut { request },
+            None,
+            None,
+            &mut 0,
+            None,
+        )
+        .await
+        .map_err(|e| e.error)
+        .unwrap();
+        let Outcome::Failure { body, complete, .. } = outcome else {
+            panic!("a 400 is a failure")
+        };
+        assert_eq!(
+            body.len(),
+            MAX_ERROR_BODY,
+            "never more than the bound is buffered"
+        );
+        assert!(!complete);
+        // A small body is complete.
+        let small = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("small"))
+            .mount(&small)
+            .await;
+        let mut request = get(&small).await;
+        let Ok(Outcome::Failure { body, complete, .. }) = send_adopting_accounted(
+            &reqwest::Client::new(),
+            &mut request,
+            None,
+            None,
+            &mut 0,
+            None,
+        )
+        .await
+        else {
+            panic!("a failure")
+        };
+        assert_eq!((body.as_str(), complete), ("small", true));
+    }
+
+    #[tokio::test]
+    async fn story22_1b_every_physical_send_charges_the_budget_retries_included() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503).insert_header("retry-after-ms", "0"))
+            .mount(&server)
+            .await;
+        let budget = SendBudget::new(
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            2,
+        );
+        let mut request = get(&server).await;
+        let result = send_adopting_accounted(
+            &reqwest::Client::new(),
+            &mut request,
+            None,
+            Some(&OPENAI_WIRE),
+            &mut 0,
+            Some(&budget),
+        )
+        .await;
+        assert!(matches!(
+            result.map(|_| ()).map_err(|e| e.error),
+            Err(ProviderError::ConnectionFailed(text)) if text.contains("send budget")
+        ));
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            2,
+            "two sends were allowed, the third was refused before it left"
+        );
+    }
+
+    struct Alternating;
+    impl RequestState for Alternating {
+        fn alternate(
+            &mut self,
+            _: u16,
+            _: &[u8],
+            _: &HeaderMap,
+        ) -> Option<crate::adapters::provider::request_profile::Alternate> {
+            Some(crate::adapters::provider::request_profile::Alternate {
+                headers: HeaderMap::new(),
+                settle: Box::new(|_| {}),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn story22_1b_an_identity_alternate_is_a_resend_a_routed_call_never_makes() {
+        for (routed, want) in [(false, 2usize), (true, 1usize)] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(403).set_body_string("denied"))
+                .mount(&server)
+                .await;
+            let mut request = get(&server).await;
+            let mut state = Alternating;
+            let result = crate::adapters::provider::NO_AMBIGUOUS_RESEND
+                .scope(
+                    routed,
+                    send_adopting_accounted(
+                        &reqwest::Client::new(),
+                        &mut request,
+                        Some(&mut state),
+                        None,
+                        &mut 0,
+                        None,
+                    ),
+                )
+                .await;
+            assert!(matches!(result, Ok(Outcome::Failure { status: 403, .. })));
+            assert_eq!(
+                server.received_requests().await.unwrap().len(),
+                want,
+                "routed = {routed}"
+            );
+        }
     }
 }
