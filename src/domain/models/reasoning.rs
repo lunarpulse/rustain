@@ -357,6 +357,12 @@ pub enum Adjustment {
     /// room under the output limit, or earlier thinking of an in-flight tool
     /// loop cannot be replayed to this model and account); it ran without.
     ThinkingSkipped,
+    /// The provider rejected the request and listed the levels it takes; the
+    /// nearest listed one was sent instead (Story 22.1b).
+    ProviderListedLevels,
+    /// The provider rejected the effort control itself; the request was sent
+    /// without it (Story 22.1b).
+    ProviderRejectedEffort,
 }
 
 impl Adjustment {
@@ -369,6 +375,10 @@ impl Adjustment {
             Adjustment::NotApplicable => "the model does not reason",
             Adjustment::NotYetSupported => "effort is not supported for this provider yet",
             Adjustment::Unverified => "the model's effort support is not known; sent as asked",
+            Adjustment::ProviderListedLevels => "the provider reported the levels it supports",
+            Adjustment::ProviderRejectedEffort => {
+                "the provider does not accept an effort for this model"
+            }
             Adjustment::ThinkingSkipped => {
                 "thinking could not be used for this request (no output room, or the earlier thinking of this tool loop cannot be replayed)"
             }

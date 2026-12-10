@@ -67,6 +67,16 @@ pub struct OpenAiAdapter {
     #[allow(dead_code)] // Used by abort() method
     abort_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
     discovered_models: Arc<arc_swap::ArcSwap<Option<Vec<ModelDescriptor>>>>,
+    /// Story 22.1b: the learned effort facts of this endpoint's Chat dialect.
+    learning: Arc<crate::adapters::provider::effort_negotiation::Learning>,
+}
+
+/// The field names a rejection may attribute an effort to on this variant's Chat dialect.
+fn effort_fields(variant: &OpenAiCompatibleVariant) -> &'static [&'static str] {
+    match variant {
+        OpenAiCompatibleVariant::OpenRouter => &["reasoning.effort", "reasoning"],
+        _ => &["reasoning_effort"],
+    }
 }
 
 /// Consolidated secret exposure: the `Authorization` value of every request
@@ -404,6 +414,7 @@ impl OpenAiAdapter {
             .build()
             .map_err(|e| ProviderError::ConnectionFailed(e.to_string()))?;
 
+        let learning = Self::init_learning(&variant, &credential, &*profile, None);
         Ok(Self {
             client,
             credential,
@@ -412,7 +423,48 @@ impl OpenAiAdapter {
             profile,
             abort_handle: Arc::new(Mutex::new(None)),
             discovered_models: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
+            learning,
         })
+    }
+
+    /// The learned-effort link of one endpoint: its dialect, and the scope of a
+    /// fixed key (known before any request).
+    fn init_learning(
+        variant: &OpenAiCompatibleVariant,
+        credential: &ChatCredential,
+        profile: &dyn ChatProfile,
+        store: Option<Arc<crate::adapters::effort_store::LearnedStore>>,
+    ) -> Arc<crate::adapters::provider::effort_negotiation::Learning> {
+        use crate::adapters::provider::effort_negotiation::{Learning, Route};
+        let fields = effort_fields(variant);
+        let learning = match store {
+            Some(store) => {
+                Learning::with_store(store, variant.provider_id(), "chat", Route::Other, fields)
+            }
+            None => Learning::new(variant.provider_id(), "chat", Route::Other, fields),
+        };
+        if let ChatCredential::Fixed(key) = credential {
+            let fixed = Resolved {
+                source: AuthSource::Runtime,
+                auth: ResolvedAuth::ApiKey(key.clone()),
+                row: None,
+                identity: None,
+            };
+            if let Ok(base) = profile.base_url(&fixed) {
+                learning.note_key(&base, key);
+            }
+        }
+        learning
+    }
+
+    /// The same adapter learning into `store` instead of the process-wide one.
+    pub fn with_learned_store(
+        mut self,
+        store: Arc<crate::adapters::effort_store::LearnedStore>,
+    ) -> Self {
+        self.learning =
+            Self::init_learning(&self.variant, &self.credential, &*self.profile, Some(store));
+        self
     }
 
     /// The credential of one logical request.
@@ -541,6 +593,60 @@ impl OpenAiAdapter {
         }
     }
 
+    /// Lay this endpoint's learned effort facts over `models` (the Copilot
+    /// adapter serves its Chat route's through its own listing).
+    pub(crate) fn overlay_learned(&self, models: &mut [ModelDescriptor]) {
+        self.learning.overlay(models);
+    }
+
+    /// The model's catalogue fact below the learned layer (what a learned fact is
+    /// learned against and retired by).
+    fn catalogue_fact(
+        &self,
+        model: &str,
+    ) -> Option<crate::domain::models::reasoning::ReasoningFact> {
+        let guard = self.discovered_models.load();
+        let models = match &**guard {
+            Some(models) => models.clone(),
+            None => self.variant.known_models(&self.model),
+        };
+        models
+            .into_iter()
+            .find(|m| m.model_id == model)
+            .and_then(|m| m.reasoning)
+    }
+
+    /// The negotiation of one logical request, for an explicit effort this
+    /// endpoint's dialect carries; also notes the request's learning scope.
+    fn negotiation(
+        &self,
+        resolved: &Resolved,
+        options: &CompletionOptions,
+    ) -> Option<crate::adapters::provider::effort_negotiation::Negotiation> {
+        use crate::adapters::provider::effort_negotiation::{Negotiation, Route};
+        let base = self.profile.base_url(resolved).ok()?;
+        self.learning.note_resolved(&base, resolved);
+        if self.reasoning_dialect() == ChatReasoning::None {
+            return None;
+        }
+        let route = match &self.variant {
+            OpenAiCompatibleVariant::OpenAI => Route::OpenAiChat,
+            OpenAiCompatibleVariant::Custom { .. }
+                if base.contains("://api.groq.com/") || base.ends_with("://api.groq.com") =>
+            {
+                Route::GroqChat
+            }
+            _ => Route::Other,
+        };
+        Negotiation::new(
+            route,
+            effort_fields(&self.variant),
+            &options.model,
+            options.reasoning,
+            self.catalogue_fact(&options.model).is_some(),
+        )
+    }
+
     /// The request of one attempt set: headers are the bearer, the profile's,
     /// then the request state's (which override).
     fn attempt(
@@ -632,6 +738,8 @@ impl OpenAiAdapter {
         };
         let mut recovered = false;
         let mut ambiguous_retries = 0;
+        let mut options = options;
+        let mut negotiation = self.negotiation(&resolved, &options);
         loop {
             // The first-event watchdog is armed once the credential is read.
             let deadline = resilience.map(|_| stream_retry::deadline());
@@ -663,12 +771,21 @@ impl OpenAiAdapter {
                         _ => open_stream(response, errors).await?,
                     };
                     let first = with_open_accounting(first, ambiguous_retries);
-                    return Ok(match (resilience, deadline) {
+                    let stream = match (resilience, deadline) {
                         (Some(policy), Some(deadline)) => {
                             stream_retry::resume(first, Box::new(attempt), policy, deadline)
                         }
                         _ => first,
-                    });
+                    };
+                    // A corrected send was accepted: the fact is learned now, once.
+                    if let Some(learned) = negotiation.as_mut().and_then(|n| n.accepted()) {
+                        let catalogue = self.catalogue_fact(&options.model);
+                        let notice = self.learning.learn(&options.model, catalogue, learned);
+                        return Ok(Box::pin(
+                            futures::stream::once(async move { notice }).chain(stream),
+                        ));
+                    }
+                    return Ok(stream);
                 }
                 Outcome::Failure { status: 401, .. }
                     if self.recover(&mut resolved, &mut recovered).await? =>
@@ -679,7 +796,19 @@ impl OpenAiAdapter {
                     status,
                     headers,
                     body,
-                } => return Err(attempt.error(status, &headers, &body)),
+                } => {
+                    // Story 22.1b: a rejected effort is corrected at most twice, only
+                    // where a resend after this status is allowed at all.
+                    if let Some(next) = negotiation
+                        .as_mut()
+                        .filter(|_| !http_retry::resend_forbidden_after(status, &body))
+                        .and_then(|n| n.on_rejection(status, &body))
+                    {
+                        options.reasoning = next;
+                        continue;
+                    }
+                    return Err(attempt.error(status, &headers, &body));
+                }
             }
         }
     }
@@ -766,10 +895,12 @@ impl StreamingProvider for OpenAiAdapter {
 
     fn list_models(&self) -> Vec<ModelDescriptor> {
         let guard = self.discovered_models.load();
-        match &**guard {
+        let mut models = match &**guard {
             Some(models) => models.clone(),
             None => self.variant.known_models(&self.model),
-        }
+        };
+        self.learning.overlay(&mut models);
+        models
     }
 
     async fn health_check(&self) -> Result<(), ProviderError> {
@@ -1957,5 +2088,376 @@ mod open_tests {
             assert_eq!(request["model"], "m");
             assert_eq!(request["stream"], true);
         }
+    }
+}
+#[cfg(test)]
+mod negotiation_tests {
+    //! Story 22.1b through the real Chat adapter against a loopback server: the
+    //! correction ladder, the budget, learning only after an accepted send, reuse
+    //! without a rejection, expiry-by-store, and cancellation.
+
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use futures::StreamExt as _;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    use super::*;
+    use crate::adapters::effort_store::LearnedStore;
+    use crate::domain::models::reasoning::{Adjustment, CapabilitySource, Effort, Reasoning};
+    use crate::domain::models::{Message, MessageRole};
+
+    const SSE: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+
+    fn o1(rejected: &str, list: &str) -> serde_json::Value {
+        serde_json::json!({"error": {"message": format!(
+        "Unsupported value: 'reasoning_effort' does not support '{rejected}' with this model. Supported values are: {list}."
+    ), "type": "invalid_request_error", "param": "reasoning_effort", "code": "unsupported_value"}})
+    }
+
+    fn ok() -> ResponseTemplate {
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "text/event-stream")
+            .set_body_string(SSE)
+    }
+
+    /// Replays `answers` in order, then the last one; records every request body.
+    struct Script {
+        answers: Vec<ResponseTemplate>,
+        bodies: Arc<parking_lot::Mutex<Vec<serde_json::Value>>>,
+    }
+
+    impl Respond for Script {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let mut bodies = self.bodies.lock();
+            bodies.push(serde_json::from_slice(&request.body).unwrap());
+            let index = (bodies.len() - 1).min(self.answers.len() - 1);
+            self.answers[index].clone()
+        }
+    }
+
+    type Bodies = Arc<parking_lot::Mutex<Vec<serde_json::Value>>>;
+
+    async fn serve(answers: Vec<ResponseTemplate>) -> (MockServer, Bodies) {
+        let server = MockServer::start().await;
+        let bodies: Bodies = Arc::default();
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(Script {
+                answers,
+                bodies: bodies.clone(),
+            })
+            .mount(&server)
+            .await;
+        (server, bodies)
+    }
+
+    fn adapter(server: &MockServer, store: &Arc<LearnedStore>) -> OpenAiAdapter {
+        OpenAiAdapter::new(
+            OpenAiCompatibleVariant::OpenAI,
+            ChatCredential::Fixed(SecretString::new("test-key".to_string())),
+            "gpt-x".to_string(),
+            StaticChatProfile::new(&format!("{}/v1", server.uri())),
+        )
+        .unwrap()
+        .with_learned_store(store.clone())
+    }
+
+    fn options(reasoning: Reasoning) -> CompletionOptions {
+        CompletionOptions {
+            reasoning,
+            session_id: None,
+            model: "gpt-x".into(),
+            max_tokens: 64,
+            system_prompt: String::new(),
+            temperature: Some(0.3),
+            tools: vec![],
+        }
+    }
+
+    fn user() -> Vec<Message> {
+        vec![Message {
+            role: MessageRole::User,
+            content: "hi".into(),
+            images: vec![],
+            tool_results: vec![],
+            tool_uses: vec![],
+            context_prefix: None,
+            reasoning_content: None,
+            provider_replay: vec![],
+        }]
+    }
+
+    async fn run(
+        adapter: &OpenAiAdapter,
+        reasoning: Reasoning,
+    ) -> Result<Vec<StreamChunk>, ProviderError> {
+        let stream = adapter
+            .stream_completion(user(), options(reasoning))
+            .await?;
+        Ok(stream.collect().await)
+    }
+
+    fn efforts(bodies: &Bodies) -> Vec<Option<String>> {
+        bodies
+            .lock()
+            .iter()
+            .map(|b| b["reasoning_effort"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    fn notice(chunks: &[StreamChunk]) -> Option<ReasoningNotice> {
+        chunks.iter().find_map(|c| match c {
+            StreamChunk::Notice { notice } => Some(*notice),
+            _ => None,
+        })
+    }
+
+    use crate::domain::models::reasoning::ReasoningNotice;
+
+    #[tokio::test]
+    async fn story22_1b_a_listed_rejection_is_corrected_learned_once_and_reused() {
+        let rejection = ResponseTemplate::new(400).set_body_json(o1(
+            "minimal",
+            "'none', 'low', 'medium', 'high', and 'xhigh'",
+        ));
+        let (server, bodies) = serve(vec![rejection, ok(), ok()]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("effort_learned.json");
+        let store = Arc::new(LearnedStore::open(Some(file.clone())));
+        let adapter = adapter(&server, &store);
+
+        let chunks = run(&adapter, Reasoning::Effort(Effort::Minimal))
+            .await
+            .unwrap();
+        // One rejection, one corrected send: low, with temperature restored by the rebuild
+        // only where an effort tier does not suppress it (low still does).
+        assert_eq!(
+            efforts(&bodies),
+            [Some("minimal".into()), Some("low".into())]
+        );
+        assert!(bodies.lock()[1].get("temperature").is_none());
+        // One notice, fixed text, no provider words.
+        let notice = notice(&chunks).expect("a newly learned fact is announced");
+        assert_eq!(notice.adjustment, Adjustment::ProviderListedLevels);
+        assert_eq!(
+            (notice.requested, notice.effective),
+            (
+                Reasoning::Effort(Effort::Minimal),
+                Reasoning::Effort(Effort::Low)
+            )
+        );
+        assert!(
+            !notice.text().contains("Supported values"),
+            "{}",
+            notice.text()
+        );
+        assert!(chunks.iter().any(|c| matches!(c, StreamChunk::Text { .. })));
+
+        // The learned fact is the model's capability now (source Learned) ...
+        let listed = adapter.list_models();
+        let row = listed.iter().find(|m| m.model_id == "gpt-x");
+        assert!(
+            row.is_none(),
+            "the bundled listing does not carry the test model"
+        );
+        let mut probe = vec![crate::domain::models::ModelDescriptor {
+            model_id: "gpt-x".into(),
+            display_name: "x".into(),
+            provider_id: "openai".into(),
+            context_window: 1,
+            capabilities: Default::default(),
+            pricing_tier: None,
+            stale: false,
+            wire_model_id: None,
+            reasoning: None,
+        }];
+        adapter.overlay_learned(&mut probe);
+        let fact = probe[0]
+            .reasoning
+            .expect("learned fact overlays the listing");
+        assert_eq!(fact.source, CapabilitySource::Learned);
+
+        // ... so a request resolved against it never meets the rejection again.
+        let resolved = crate::domain::models::reasoning::resolve_for_model(
+            Reasoning::Effort(Effort::Minimal),
+            Some(fact),
+            None,
+        );
+        assert_eq!(resolved.effective, Reasoning::Effort(Effort::Low));
+        run(&adapter, resolved.effective).await.unwrap();
+        assert_eq!(efforts(&bodies).len(), 3, "one request, no rejection");
+
+        // It survives a restart (a new store over the same file).
+        let reopened = Arc::new(LearnedStore::open(Some(file)));
+        let adapter = self::adapter(&server, &reopened);
+        let mut probe2 = probe;
+        probe2[0].reasoning = None;
+        adapter.overlay_learned(&mut probe2);
+        assert_eq!(
+            probe2[0].reasoning.unwrap().source,
+            CapabilitySource::Learned
+        );
+    }
+
+    #[tokio::test]
+    async fn story22_1b_the_budget_is_two_corrections_then_the_original_error_surfaces() {
+        let narrowing = vec![
+            ResponseTemplate::new(400).set_body_json(o1("minimal", "'low', 'medium', and 'high'")),
+            ResponseTemplate::new(400).set_body_json(o1("low", "'medium' and 'high'")),
+            ResponseTemplate::new(400).set_body_json(o1("medium", "'high'")),
+        ];
+        let (server, bodies) = serve(narrowing).await;
+        let store = Arc::new(LearnedStore::open(None));
+        let adapter = adapter(&server, &store);
+        let result = run(&adapter, Reasoning::Effort(Effort::Minimal)).await;
+        assert!(result.is_err(), "the third rejection is final");
+        assert_eq!(
+            efforts(&bodies),
+            [
+                Some("minimal".into()),
+                Some("low".into()),
+                Some("medium".into())
+            ],
+            "1 send + 2 corrections, no more"
+        );
+        assert!(
+            store.is_empty(),
+            "nothing is learned from a send that was never accepted"
+        );
+    }
+
+    #[tokio::test]
+    async fn story22_1b_never_match_classes_send_once_and_learn_nothing() {
+        for (status, body) in [
+            (
+                400,
+                serde_json::json!({"error":{"message":"maximum context length exceeded","code":"context_length_exceeded"}}),
+            ),
+            (
+                400,
+                serde_json::json!({"error":{"message":"You exceeded your current quota","type":"insufficient_quota"}}),
+            ),
+            (
+                400,
+                serde_json::json!({"error":{"message":"Unsupported value: 'none' is not supported. Supported values are: 'auto', 'required'.","param":"tool_choice"}}),
+            ),
+            (
+                401,
+                serde_json::json!({"error":{"message":"Incorrect API key"}}),
+            ),
+        ] {
+            let (server, bodies) = serve(vec![
+                ResponseTemplate::new(status).set_body_json(body.clone()),
+            ])
+            .await;
+            let store = Arc::new(LearnedStore::open(None));
+            let adapter = adapter(&server, &store);
+            let result = tokio::time::timeout(
+                Duration::from_secs(20),
+                run(&adapter, Reasoning::Effort(Effort::High)),
+            )
+            .await
+            .expect("no retry loop");
+            assert!(result.is_err(), "{status} {body}");
+            // A negotiation resend would be a body without the effort field.
+            assert!(
+                efforts(&bodies)
+                    .iter()
+                    .all(|e| e.as_deref() == Some("high")),
+                "{status}: no corrected body was ever sent: {:?}",
+                efforts(&bodies)
+            );
+            assert!(store.is_empty(), "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn story22_1b_an_unknown_model_is_resent_without_effort_and_learns_only_on_success() {
+        // Success: the resend without the control is accepted.
+        let bad = ResponseTemplate::new(400)
+            .set_body_json(serde_json::json!({"error":{"message":"Invalid request"}}));
+        let (server, bodies) = serve(vec![bad.clone(), ok()]).await;
+        let store = Arc::new(LearnedStore::open(None));
+        let adapter = adapter(&server, &store);
+        let chunks = run(&adapter, Reasoning::Effort(Effort::High))
+            .await
+            .unwrap();
+        assert_eq!(efforts(&bodies), [Some("high".into()), None]);
+        // The rebuild restores what the tier had suppressed.
+        assert_eq!(bodies.lock()[1]["temperature"], 0.3_f32);
+        assert_eq!(
+            notice(&chunks).unwrap().adjustment,
+            Adjustment::ProviderRejectedEffort
+        );
+        assert_eq!(store.len(), 1);
+
+        // Failure: the resend fails too, so the original error surfaces and nothing is learned.
+        let (server, bodies) = serve(vec![bad]).await;
+        let store = Arc::new(LearnedStore::open(None));
+        let adapter = self::adapter(&server, &store);
+        assert!(
+            run(&adapter, Reasoning::Effort(Effort::High))
+                .await
+                .is_err()
+        );
+        assert_eq!(efforts(&bodies), [Some("high".into()), None]);
+        assert!(
+            store.is_empty(),
+            "an inferred fact needs an accepted resend"
+        );
+    }
+
+    #[tokio::test]
+    async fn story22_1b_default_and_off_are_never_negotiated() {
+        for reasoning in [Reasoning::ModelDefault, Reasoning::Off] {
+            let bad = ResponseTemplate::new(400)
+                .set_body_json(serde_json::json!({"error":{"message":"Invalid request"}}));
+            let (server, bodies) = serve(vec![bad]).await;
+            let store = Arc::new(LearnedStore::open(None));
+            let adapter = adapter(&server, &store);
+            assert!(run(&adapter, reasoning).await.is_err());
+            assert_eq!(bodies.lock().len(), 1, "{reasoning:?}: one send");
+            assert!(store.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn story22_1b_dropping_the_request_mid_negotiation_sends_nothing_further() {
+        let rejection = ResponseTemplate::new(400).set_body_json(o1("minimal", "'low' and 'high'"));
+        let stalled = ok().set_delay(Duration::from_secs(30));
+        let (server, bodies) = serve(vec![rejection, stalled]).await;
+        let store = Arc::new(LearnedStore::open(None));
+        let adapter = adapter(&server, &store);
+        // The turn is cancelled while the corrected send is in flight.
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(500),
+            run(&adapter, Reasoning::Effort(Effort::Minimal)),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the corrected send was still pending");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(bodies.lock().len(), 2, "no third send after the cancel");
+        assert!(store.is_empty(), "a send that never opened teaches nothing");
+    }
+
+    #[tokio::test]
+    async fn story22_1b_nothing_is_negotiated_after_the_first_committed_chunk() {
+        // A 200 stream that errors after content is committed: the answer is partial,
+        // and the request is not replayed as an effort correction.
+        let committed = ResponseTemplate::new(200)
+        .insert_header("content-type", "text/event-stream")
+        .set_body_string(format!(
+            "data: {}\n\ndata: {}\n\n",
+            r#"{"choices":[{"index":0,"delta":{"content":"partial"}}]}"#,
+            r#"{"error":{"message":"Unsupported value: 'reasoning_effort' does not support 'high' with this model. Supported values are: 'low'.","param":"reasoning_effort"}}"#
+        ));
+        let (server, bodies) = serve(vec![committed]).await;
+        let store = Arc::new(LearnedStore::open(None));
+        let adapter = adapter(&server, &store);
+        let _ = run(&adapter, Reasoning::Effort(Effort::High)).await;
+        assert_eq!(bodies.lock().len(), 1);
+        assert!(store.is_empty());
     }
 }

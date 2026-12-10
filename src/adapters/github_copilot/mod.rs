@@ -205,6 +205,8 @@ struct Inner {
     abort: AbortSlot,
     shared: Arc<Shared>,
     responses: CopilotProfile,
+    /// Story 22.1b: learned effort facts of the Responses route.
+    learning: Arc<crate::adapters::provider::effort_negotiation::Learning>,
 }
 
 impl Host for Inner {
@@ -283,6 +285,7 @@ struct CopilotWire {
     max_output_tokens: Option<u32>,
     temperature: Option<f32>,
     effort: Reasoning,
+    link: Option<crate::adapters::provider::effort_negotiation::EffortLink>,
     warm: bool,
     /// Message-derived headers, fixed for the logical request.
     route_headers: HeaderMap,
@@ -320,6 +323,12 @@ impl WireProfile for CopilotWire {
     }
     fn reasoning_effort(&self) -> Reasoning {
         self.effort
+    }
+    fn set_effort(&mut self, effort: Reasoning) {
+        self.effort = effort;
+    }
+    fn effort_link(&self) -> Option<crate::adapters::provider::effort_negotiation::EffortLink> {
+        self.link.clone()
     }
     /// Every bundled reasoning Responses row supports the developer role.
     fn system_role(&self) -> SystemRole {
@@ -423,6 +432,12 @@ impl CopilotAdapter {
                 handle,
                 abort: AbortSlot::default(),
                 responses: CopilotProfile::new(Route::Responses, shared.clone()),
+                learning: crate::adapters::provider::effort_negotiation::Learning::new(
+                    PROVIDER_ID,
+                    "responses",
+                    crate::adapters::provider::effort_negotiation::Route::Other,
+                    &["reasoning.effort", "reasoning"],
+                ),
                 shared,
             }),
             messages,
@@ -521,6 +536,12 @@ impl CopilotAdapter {
             max_output_tokens: (options.max_tokens > 0).then_some(options.max_tokens),
             temperature: options.temperature,
             effort: options.reasoning,
+            link: (options.reasoning != Reasoning::ModelDefault).then(|| {
+                crate::adapters::provider::effort_negotiation::EffortLink {
+                    learning: self.inner.learning.clone(),
+                    catalogue: descriptor.as_ref().and_then(|d| d.reasoning),
+                }
+            }),
             warm,
             route_headers,
             state: self.inner.responses.state(&resolved, &root),
@@ -638,13 +659,19 @@ impl StreamingProvider for CopilotAdapter {
         PROVIDER_ID.into()
     }
     fn list_models(&self) -> Vec<ModelDescriptor> {
-        if let Some(models) = &**self.inner.shared.served.load() {
-            return models.clone();
-        }
-        Shared::seed()
-            .iter()
-            .map(|entry| entry.descriptor.clone())
-            .collect()
+        let mut models: Vec<ModelDescriptor> =
+            if let Some(models) = &**self.inner.shared.served.load() {
+                models.clone()
+            } else {
+                Shared::seed()
+                    .iter()
+                    .map(|entry| entry.descriptor.clone())
+                    .collect()
+            };
+        // Learned facts of the Responses and Chat routes (each its own dialect).
+        self.inner.learning.overlay(&mut models);
+        self.chat.overlay_learned(&mut models);
+        models
     }
     fn set_discovered_models(&self, models: Vec<ModelDescriptor>) {
         self.inner.shared.served.store(Arc::new(Some(models)));
@@ -907,6 +934,7 @@ mod tests {
             reasoning: false,
             vision: false,
             effort: Reasoning::ModelDefault,
+            link: None,
             max_output_tokens: None,
             temperature: None,
             warm: false,

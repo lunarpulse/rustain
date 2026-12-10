@@ -359,6 +359,9 @@ struct Exchange<H, W> {
     request: reqwest::Request,
     cancel: Armed,
     headers: HeaderMap,
+    /// The final 400/422 answer of the last `open`, bounded, for effort
+    /// negotiation (Story 22.1b). Never mapped, logged or shown.
+    rejected: Option<(u16, String)>,
 }
 
 struct Opened {
@@ -551,6 +554,12 @@ impl<H: Host, W: Wire> Exchange<H, W> {
                     );
                     continue;
                 }
+            }
+            if matches!(status, 400 | 422) {
+                self.rejected = Some((
+                    status,
+                    crate::adapters::provider::effort_negotiation::bounded(&body).to_owned(),
+                ));
             }
             return Err(self.wire.http_error(status, &headers, &body, &self.headers));
         }
@@ -911,14 +920,32 @@ pub async fn stream<H: Host, W: Wire>(
     let scope = wire
         .replay_provider()
         .map(|provider| replay_scope(provider, &resolved));
-    let body = serde_json::to_vec(&ResponsesRequest::new(
-        &messages,
-        &options,
-        &wire,
-        scope.as_deref(),
-    ))
-    .map_err(|_| ProviderError::Other(policy.texts().encode.into()))?;
-    drop(messages);
+    // Story 22.1b: an explicit effort on a negotiating endpoint keeps its rebuild
+    // recipe (history, options, scope) until the response opens; otherwise the
+    // history is dropped as before.
+    let link = wire.effort_link();
+    let mut negotiation = link.as_ref().and_then(|link| {
+        link.learning.note_resolved(url, &resolved);
+        crate::adapters::provider::effort_negotiation::Negotiation::new(
+            link.learning.route,
+            link.learning.fields,
+            &options.model,
+            options.reasoning,
+            link.catalogue.is_some(),
+        )
+    });
+    let encode = |wire: &W, options: &CompletionOptions, messages: &[Message]| {
+        serde_json::to_vec(&ResponsesRequest::new(
+            messages,
+            options,
+            wire,
+            scope.as_deref(),
+        ))
+        .map_err(|_| ProviderError::Other(policy.texts().encode.into()))
+    };
+    let body = encode(&wire, &options, &messages)?;
+    let recipe = negotiation.is_some().then_some(messages);
+    let mut options = options;
     let request = host
         .client()
         .post(url)
@@ -931,13 +958,46 @@ pub async fn stream<H: Host, W: Wire>(
         resolved,
         auth_retried: false,
         wire,
-        model: options.model,
+        model: options.model.clone(),
         request,
         cancel,
         headers: HeaderMap::new(),
+        rejected: None,
     };
     let mut pending = VecDeque::new();
-    let opened = ctx.open(&mut pending).await?;
+    let opened = loop {
+        let error = match ctx.open(&mut pending).await {
+            Ok(opened) => break opened,
+            Err(error) => error,
+        };
+        // A rejected effort is corrected at most twice, never after a cancel and
+        // only where a resend after this status is allowed at all.
+        let next = ctx.rejected.take().and_then(|(status, body)| {
+            if ctx.cancel.is_cancelled()
+                || crate::adapters::provider::http_retry::resend_forbidden_after(status, &body)
+            {
+                return None;
+            }
+            negotiation.as_mut()?.on_rejection(status, &body)
+        });
+        let (Some(next), Some(messages)) = (next, recipe.as_deref()) else {
+            return Err(error);
+        };
+        options.reasoning = next;
+        ctx.wire.set_effort(next);
+        let body = encode(&ctx.wire, &options, messages)?;
+        ctx.request = ctx
+            .host
+            .client()
+            .post(url)
+            .body(body)
+            .build()
+            .map_err(|e| crate::adapters::provider::classify_reqwest_error(&e))?;
+    };
+    // A corrected send was accepted: the fact is learned now, once.
+    if let (Some(link), Some(learned)) = (&link, negotiation.as_mut().and_then(|n| n.accepted())) {
+        pending.push_back(link.learning.learn(&ctx.model, link.catalogue, learned));
+    }
     let mapper = ctx.mapper();
     let state = StreamState {
         ctx,
@@ -1417,5 +1477,282 @@ mod tests {
             "the rejected request is never resent"
         );
         assert_eq!(host.abort.live(), 0);
+    }
+
+    mod negotiation {
+        use super::*;
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        // ── Story 22.1b: effort negotiation through the Responses rebuild recipe ──
+
+        /// A Generic wire that carries an effort and links to a learned store.
+        struct EffortWire {
+            effort: crate::domain::models::Reasoning,
+            link: crate::adapters::provider::effort_negotiation::EffortLink,
+        }
+
+        impl WireProfile for EffortWire {
+            fn dialect(&self) -> Dialect {
+                Dialect::Generic
+            }
+            fn prompt_cache_key(&self) -> Option<&str> {
+                None
+            }
+            fn client_metadata(&self) -> Option<&Value> {
+                None
+            }
+            fn temperature(&self) -> Option<f32> {
+                Some(0.4)
+            }
+            fn reasoning_effort(&self) -> crate::domain::models::Reasoning {
+                self.effort
+            }
+            fn set_effort(&mut self, effort: crate::domain::models::Reasoning) {
+                self.effort = effort;
+            }
+            fn effort_link(
+                &self,
+            ) -> Option<crate::adapters::provider::effort_negotiation::EffortLink> {
+                Some(self.link.clone())
+            }
+        }
+
+        #[async_trait]
+        impl Wire for EffortWire {
+            fn headers(&self, _: &str, auth: &ResolvedAuth) -> Result<HeaderMap, ProviderError> {
+                TestWire(Dialect::Generic).headers("", auth)
+            }
+            fn http_error(
+                &self,
+                status: u16,
+                _: &HeaderMap,
+                _: &str,
+                _: &HeaderMap,
+            ) -> ProviderError {
+                ProviderError::Other(format!("HTTP {status}"))
+            }
+            fn redact(&self, message: &str, _: &HeaderMap) -> String {
+                message.to_owned()
+            }
+        }
+
+        struct Answers {
+            answers: Vec<ResponseTemplate>,
+            bodies: Arc<Mutex<Vec<Value>>>,
+        }
+
+        impl wiremock::Respond for Answers {
+            fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+                let mut bodies = self.bodies.lock().unwrap();
+                bodies.push(serde_json::from_slice(&request.body).unwrap());
+                self.answers[(bodies.len() - 1).min(self.answers.len() - 1)].clone()
+            }
+        }
+
+        const OK: &str = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}}\n\n",
+        );
+
+        /// Run one Generic request with `effort` against `answers`; returns the stream's
+        /// chunks (or the error), the bodies received and the store used.
+        async fn negotiate(
+            effort: crate::domain::models::Reasoning,
+            route: crate::adapters::provider::effort_negotiation::Route,
+            known: bool,
+            answers: Vec<ResponseTemplate>,
+            timeout: Duration,
+        ) -> (
+            Option<Result<Vec<StreamChunk>, ProviderError>>,
+            Vec<Value>,
+            Arc<crate::adapters::effort_store::LearnedStore>,
+        ) {
+            use crate::adapters::effort_store::LearnedStore;
+            use crate::adapters::provider::effort_negotiation::{EffortLink, Learning};
+            use crate::domain::models::reasoning::{
+                CapabilitySource, ReasoningCapability, ReasoningFact,
+            };
+            let server = MockServer::start().await;
+            let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
+            Mock::given(method("POST"))
+                .and(path("/responses"))
+                .respond_with(Answers {
+                    answers,
+                    bodies: bodies.clone(),
+                })
+                .mount(&server)
+                .await;
+            let store = Arc::new(LearnedStore::open(None));
+            let learning = Learning::with_store(
+                store.clone(),
+                "xai",
+                "responses",
+                route,
+                &["reasoning.effort", "reasoning"],
+            );
+            let host = TestHost::new(runtime_handle());
+            let cancel = host.abort_slot().arm();
+            let resolved = host.handle.current().await.unwrap();
+            let wire = EffortWire {
+                effort,
+                link: EffortLink {
+                    learning,
+                    catalogue: known.then(|| {
+                        ReasoningFact::new(
+                            ReasoningCapability::NonReasoning,
+                            CapabilitySource::Bundled,
+                        )
+                    }),
+                },
+            };
+            let mut opts = options("grok-4-1-fast");
+            opts.reasoning = effort;
+            let url = format!("{}/responses", server.uri());
+            let run = async {
+                let stream =
+                    stream(host, &url, cancel, resolved, wire, vec![user("hi")], opts).await?;
+                Ok::<_, ProviderError>(stream.collect::<Vec<_>>().await)
+            };
+            let result = tokio::time::timeout(timeout, run).await.ok();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let bodies = bodies.lock().unwrap().clone();
+            (result, bodies, store)
+        }
+
+        fn effort_of(body: &Value) -> Option<String> {
+            body["reasoning"]["effort"].as_str().map(str::to_owned)
+        }
+
+        #[tokio::test]
+        async fn story22_1b_x1_drops_the_control_rebuilds_the_body_and_learns_after_the_accepted_resend()
+         {
+            use crate::adapters::provider::effort_negotiation::Route;
+            use crate::domain::models::{Effort, Reasoning};
+            let x1 = ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "code": "Client specified an invalid argument",
+                "error": "Model grok-4-1-fast does not support parameter reasoningEffort."
+            }));
+            let ok = ResponseTemplate::new(200).set_body_string(OK);
+            let (result, bodies, store) = negotiate(
+                Reasoning::Effort(Effort::High),
+                Route::XaiResponses,
+                true,
+                vec![x1, ok],
+                Duration::from_secs(10),
+            )
+            .await;
+            let chunks = result.expect("finished").expect("accepted");
+            assert_eq!(bodies.len(), 2);
+            assert_eq!(effort_of(&bodies[0]), Some("high".into()));
+            // The tier had suppressed the temperature; the rebuilt body restores it.
+            assert!(bodies[0].get("temperature").is_none());
+            assert_eq!(effort_of(&bodies[1]), None);
+            assert_eq!(bodies[1]["temperature"], 0.4_f32);
+            // History is intact in the rebuilt body.
+            assert_eq!(bodies[0]["input"], bodies[1]["input"]);
+            // One notice, ahead of the answer, with no provider text.
+            let notices: Vec<_> = chunks
+                .iter()
+                .filter_map(|c| match c {
+                    StreamChunk::Notice { notice } => Some(*notice),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(notices.len(), 1);
+            assert_eq!(
+                notices[0].adjustment,
+                crate::domain::models::reasoning::Adjustment::ProviderRejectedEffort
+            );
+            assert!(!notices[0].text().contains("grok"), "{}", notices[0].text());
+            assert!(chunks.iter().any(|c| matches!(c, StreamChunk::Text { .. })));
+            // Learned only because the resend was accepted — but no scope exists for a
+            // memory-only test link until a request noted one: `stream` noted it.
+            assert_eq!(store.len(), 1);
+        }
+
+        #[tokio::test]
+        async fn story22_1b_a_failed_resend_surfaces_the_original_error_and_learns_nothing() {
+            use crate::adapters::provider::effort_negotiation::Route;
+            use crate::domain::models::{Effort, Reasoning};
+            let x1 = ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": "Model grok-4-1-fast does not support parameter reasoningEffort."
+            }));
+            let (result, bodies, store) = negotiate(
+                Reasoning::Effort(Effort::High),
+                Route::XaiResponses,
+                true,
+                vec![x1.clone(), x1],
+                Duration::from_secs(10),
+            )
+            .await;
+            let error = result.expect("finished").expect_err("both sends rejected");
+            assert!(matches!(error, ProviderError::Other(_)), "{error:?}");
+            assert_eq!(
+                bodies.len(),
+                2,
+                "one correction; the dropped decision is never repeated"
+            );
+            assert!(store.is_empty());
+        }
+
+        #[tokio::test]
+        async fn story22_1b_other_rejections_and_default_or_off_are_not_negotiated() {
+            use crate::adapters::provider::effort_negotiation::Route;
+            use crate::domain::models::{Effort, Reasoning};
+            let context = ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "error": {"message": "maximum context length exceeded", "code": "context_length_exceeded"}
+        }));
+            let (result, bodies, store) = negotiate(
+                Reasoning::Effort(Effort::High),
+                Route::XaiResponses,
+                false,
+                vec![context],
+                Duration::from_secs(10),
+            )
+            .await;
+            assert!(result.expect("finished").is_err());
+            assert_eq!(bodies.len(), 1);
+            assert!(store.is_empty());
+            let opaque = ResponseTemplate::new(400).set_body_string("nope");
+            for effort in [Reasoning::ModelDefault, Reasoning::Off] {
+                let (result, bodies, _) = negotiate(
+                    effort,
+                    Route::XaiResponses,
+                    false,
+                    vec![opaque.clone()],
+                    Duration::from_secs(10),
+                )
+                .await;
+                assert!(result.expect("finished").is_err());
+                assert_eq!(bodies.len(), 1, "{effort:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn story22_1b_a_cancelled_request_is_never_resent() {
+            use crate::adapters::provider::effort_negotiation::Route;
+            use crate::domain::models::{Effort, Reasoning};
+            let x1 = ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": "Model grok-4-1-fast does not support parameter reasoningEffort."
+            }));
+            let stalled = ResponseTemplate::new(200)
+                .set_body_string(OK)
+                .set_delay(Duration::from_secs(30));
+            // The corrected send hangs; the caller gives up (drops the request).
+            let (result, bodies, store) = negotiate(
+                Reasoning::Effort(Effort::High),
+                Route::XaiResponses,
+                true,
+                vec![x1, stalled],
+                Duration::from_millis(600),
+            )
+            .await;
+            assert!(result.is_none(), "still negotiating when cancelled");
+            assert_eq!(bodies.len(), 2, "nothing further after the cancel");
+            assert!(store.is_empty());
+        }
     }
 }

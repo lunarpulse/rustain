@@ -87,9 +87,19 @@ pub(super) struct Responses {
     vision: bool,
     temperature: Option<f32>,
     effort: Reasoning,
+    link: Option<crate::adapters::provider::effort_negotiation::EffortLink>,
 }
 
 impl Responses {
+    /// Story 22.1b: the learned-effort link of this request.
+    pub(super) fn with_link(
+        mut self,
+        link: Option<crate::adapters::provider::effort_negotiation::EffortLink>,
+    ) -> Self {
+        self.link = link;
+        self
+    }
+
     /// `reasoning`/`vision` come from the served catalogue row of `options.model`.
     pub(super) fn new(options: &CompletionOptions, reasoning: bool, vision: bool) -> Self {
         let session = options.session_id.as_deref().filter(|id| !id.is_empty());
@@ -102,6 +112,7 @@ impl Responses {
             vision,
             temperature: options.temperature,
             effort: options.reasoning,
+            link: None,
         }
     }
 }
@@ -135,6 +146,12 @@ impl WireProfile for Responses {
     }
     fn reasoning_effort(&self) -> Reasoning {
         self.effort
+    }
+    fn set_effort(&mut self, effort: Reasoning) {
+        self.effort = effort;
+    }
+    fn effort_link(&self) -> Option<crate::adapters::provider::effort_negotiation::EffortLink> {
+        self.link.clone()
     }
     fn routing_session_id(&self) -> Option<&str> {
         self.session_id.as_deref()

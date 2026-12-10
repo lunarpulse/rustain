@@ -1,4 +1,6 @@
 #[cfg(feature = "openai")]
+pub mod effort_negotiation;
+#[cfg(feature = "openai")]
 pub mod http_retry;
 pub mod registry;
 #[cfg(feature = "openai")]

@@ -19,6 +19,8 @@ pub mod clipboard_adapter;
 pub mod command_registry;
 pub mod daemon;
 pub mod daily_log_memory;
+#[cfg(feature = "openai")]
+pub mod effort_store;
 pub mod file_scanner;
 pub mod filesystem;
 pub mod importers;

@@ -566,6 +566,39 @@ adjustment as an advisory notice.
 Changing the effort can reset provider prompt caches on Anthropic and OpenAI
 routes, so the first request after a change may cost more than the next ones.
 
+#### When a provider rejects the effort
+
+For an explicit tier (`minimal` … `max`) on the OpenAI-family routes (OpenAI,
+OpenAI-compatible and Groq Chat, OpenRouter, xAI, Copilot), a provider that
+rejects the effort before it has answered is handled once per request, in the
+background:
+
+- Only a 400 or 422 that is unmistakably about the effort is corrected. OpenAI
+  Chat's "supported values" rejection sends the nearest listed tier; a rejected
+  control (OpenAI and xAI Responses, Groq, or any 400 that names the effort
+  field, or an unattributed 400 for a model nothing is known about) is resent
+  without the effort. Authentication, rate limits, server errors, context length,
+  billing, policy, replay and every rejection that names another field are never
+  corrected, and `default` and `off` are never negotiated.
+- At most two corrected sends follow the first one, never the same value twice,
+  within 30 seconds, and none after the answer began. A turn that is cancelled
+  sends nothing more. A routed or limited call (`ask --max-*`, failover) does not
+  resend after a rejection at all.
+- The fact is learned only after a corrected send is accepted. Then one notice
+  says what was done (for example "Effort minimal requested, low used: the
+  provider reported the levels it supports.") and the next requests use the
+  learned fact without meeting the rejection again. The notice never carries the
+  provider's text.
+- Learned facts live in `effort_learned.json` in the data directory (private to
+  you, never in a workspace), keyed by provider, model, wire dialect and the
+  endpoint-and-credential they were learned on. They hold the levels or "no
+  effort control", the rule that produced them and dates, never a response body or
+  a secret. They expire after 30 days, are retired when the provider's own listing
+  of the model changes, hold at most 256 entries, and rank below your
+  `[models.*]` override and above discovered and bundled facts.
+- The effort comes from your configuration: the daemon negotiates only an
+  effort that operator-owned layers set.
+
 #### Changing the effort in the TUI
 
 The effort belongs to the conversation: it is saved with it, comes back when you

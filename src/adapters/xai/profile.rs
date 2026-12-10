@@ -139,6 +139,7 @@ pub(super) struct Profile {
     max_output_tokens: Option<u32>,
     temperature: Option<f32>,
     effort: Reasoning,
+    link: Option<crate::adapters::provider::effort_negotiation::EffortLink>,
 }
 
 impl Profile {
@@ -163,7 +164,17 @@ impl Profile {
             max_output_tokens: max_output_tokens(kind, &options.model, options.max_tokens),
             temperature: options.temperature,
             effort: options.reasoning,
+            link: None,
         }
+    }
+
+    /// Story 22.1b: the learned-effort link of this request.
+    pub(super) fn with_link(
+        mut self,
+        link: Option<crate::adapters::provider::effort_negotiation::EffortLink>,
+    ) -> Self {
+        self.link = link;
+        self
     }
 }
 
@@ -194,6 +205,12 @@ impl WireProfile for Profile {
     }
     fn reasoning_effort(&self) -> Reasoning {
         self.effort
+    }
+    fn set_effort(&mut self, effort: Reasoning) {
+        self.effort = effort;
+    }
+    fn effort_link(&self) -> Option<crate::adapters::provider::effort_negotiation::EffortLink> {
+        self.link.clone()
     }
     fn reject_root_object_union(&self) -> bool {
         true

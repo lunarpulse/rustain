@@ -69,6 +69,15 @@ pub trait WireProfile {
     fn reasoning_effort(&self) -> Reasoning {
         Reasoning::ModelDefault
     }
+    /// `Generic`: replace the effort this request asks for (Story 22.1b: a
+    /// negotiation correction). The rebuilt body restores what an effort tier
+    /// suppressed (`temperature`).
+    fn set_effort(&mut self, _effort: Reasoning) {}
+    /// `Generic`: the learned-effort link of this request, when the endpoint
+    /// negotiates one.
+    fn effort_link(&self) -> Option<crate::adapters::provider::effort_negotiation::EffortLink> {
+        None
+    }
     /// `Generic`: the model accepts image input; otherwise images become a placeholder.
     fn vision(&self) -> bool {
         true
