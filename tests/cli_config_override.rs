@@ -115,6 +115,10 @@ fn known_field_names_match_app_config_serde_fields() {
     actual.sort_unstable();
 
     let mut expected = rustain::infrastructure::config::KNOWN_TOP_LEVEL_FIELDS.to_vec();
+    // `channel_approvals` is read from operator-owned layers only (Story 24.2, D-93): its
+    // value lives in a serde-skipped `AppConfig` field, so it is a known key but never a
+    // serialized field.
+    expected.retain(|field| *field != "channel_approvals");
     expected.sort_unstable();
 
     assert_eq!(
