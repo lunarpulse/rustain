@@ -389,6 +389,19 @@ impl InboundTask {
         if state.rap == target {
             return true;
         }
+        // The node's watch channel coalesces, so a parked task whose operator
+        // resolved the response can be observed `Waiting` then directly
+        // `Completed`. The FSM only reaches `Completed` from `Working`; take
+        // that hop here, atomically, rather than refusing the completion and
+        // leaving the task parked at `auth-required` forever.
+        if target == RapTaskState::Completed
+            && matches!(
+                state.rap,
+                RapTaskState::AuthRequired | RapTaskState::InputRequired
+            )
+        {
+            state.rap = RapTaskState::Working;
+        }
         let transitioned = match state.rap.transition_or_err(target) {
             Ok(()) => true,
             Err(error) => {
@@ -1194,6 +1207,24 @@ mod tests {
         // Terminal is terminal: a late watcher update cannot resurrect it.
         assert!(!task.advance(RapTaskState::Working).await);
         assert_eq!(task.snapshot().await.state, RapTaskState::Completed);
+    }
+
+    #[tokio::test]
+    async fn a_parked_task_completes_when_the_watch_coalesces_past_working() {
+        let task = InboundTask::new(
+            "t".to_owned(),
+            mint_inbound_node_id(&SubmitterKey::loopback(), "t"),
+            SubmitterKey::loopback(),
+            RapTaskState::Submitted,
+            None,
+        );
+        assert!(task.advance(RapTaskState::Working).await);
+        assert!(task.advance(RapTaskState::AuthRequired).await);
+        // Operator resolution moves the node Waiting -> Running -> Completed
+        // faster than the watcher wakes: it never sees Running.
+        assert!(task.advance(RapTaskState::Completed).await);
+        assert_eq!(task.snapshot().await.state, RapTaskState::Completed);
+        task.wait_for_terminal().await;
     }
 
     #[tokio::test]

@@ -305,6 +305,19 @@ mod interrupt {
                 0
             );
             if available > 0 && available > capacity - response_bytes {
+                // The pipe has less room than one response, but the server may
+                // already have answered every request written so far, leaving
+                // nothing blocked on stdout. Send one more request: its
+                // response cannot fit, so the server is deterministically
+                // wedged on the full pipe when the caller closes stdin.
+                let request = format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "jsonrpc": "2.0", "id": id, "method": "initialize",
+                        "params": { "protocolVersion": 1, "clientCapabilities": {} }
+                    })
+                );
+                acp.stdin.write_all(request.as_bytes()).await.unwrap();
                 return;
             }
             assert!(Instant::now() < deadline, "stdout pipe never filled");
