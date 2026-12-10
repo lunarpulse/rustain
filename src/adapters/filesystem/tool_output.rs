@@ -555,6 +555,8 @@ impl FileSystemStorage {
         let body = bytes.to_vec();
         let issued = handle.clone();
         let quota = self.tool_output_quota;
+        let pending_set = self.tool_output_pending.clone();
+        let (pending_id, pending_handle) = (id.to_owned(), issued.as_str().to_owned());
         // The finishing task owns the authority: a dropped turn cannot release the lock under
         // a running worker.
         session_authority::owned(held, move |guard| async move {
@@ -606,13 +608,17 @@ impl FileSystemStorage {
             })
             .await
             .map_err(|e| io_error("failed to commit the tool output receipt", e))?;
+            // Provisional before the authority is released: the next writer's sweep keeps
+            // only adopted or pending receipts, and must never find this committed one in
+            // neither set.
+            pending_set.lock().insert((pending_id, pending_handle));
+            #[cfg(test)]
+            let _ =
+                session_authority::fault::hit(guard.root(), "tool_output_receipt_committed").await;
             drop(guard);
             Ok(())
         })
         .await?;
-        self.tool_output_pending
-            .lock()
-            .insert((id.to_owned(), issued.as_str().to_owned()));
         Ok(Some(issued))
     }
 
@@ -1039,6 +1045,43 @@ mod tests {
             .collect();
         n.sort();
         n
+    }
+
+    #[tokio::test]
+    async fn a_committed_receipt_is_provisional_before_the_session_authority_is_released() {
+        let dir = TempDir::new().unwrap();
+        let store = store(&dir);
+        session(&store, "s1", &[]).await;
+        let (reached_tx, reached) = tokio::sync::oneshot::channel();
+        let (release_tx, release) = tokio::sync::oneshot::channel();
+        session_authority::fault::arm(
+            &dir.path().join("sessions"),
+            "tool_output_receipt_committed",
+            session_authority::fault::Action::Pause {
+                reached: reached_tx,
+                release,
+            },
+        );
+        let writer = {
+            let store = store.clone();
+            tokio::spawn(async move { issue(&store, "s1", &body(2000), "Read").await })
+        };
+        reached.await.unwrap();
+        // Another writer may take the authority the instant it is released and sweep
+        // every receipt that is neither adopted nor pending: the committed one must
+        // already be pending here, not registered after the release.
+        assert_eq!(
+            store.pending_tool_output_handles("s1").len(),
+            1,
+            "a swept window: the receipt is committed but not yet provisional"
+        );
+        release_tx.send(()).unwrap();
+        let handle = writer.await.unwrap();
+        assert!(
+            objects(&dir, "s1")
+                .join(format!("{}.receipt", handle.as_str()))
+                .exists()
+        );
     }
 
     #[tokio::test]
