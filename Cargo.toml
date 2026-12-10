@@ -566,10 +566,16 @@ panic = "abort"
 
 # Cold dependency code optimizes for size. Hot means non-generic work per
 # rendered frame, streamed chunk, TLS record/bulk byte, match or signed message.
-# Generic monomorphizations in rustain retain level 3; startup/CLI/control is cold.
+# rustain itself is built at level 2 (not 3); `strip` is restated because a package
+# override otherwise drops it for the final binary (52 MB unstripped, measured).
+# NFR9 size ledger: the 22.x/24.2 merges grew the shipped binary by 314,872 B and
+# left 100,696 B under the 40 MiB ceiling; level 2 for rustain plus level z for the
+# matching crates (regex, regex-automata, aho-corasick, globset: intentionally cold,
+# they run per tool call, not per frame or chunk) won back ~500,000 B locally.
 # Keep this reviewed list synchronized with K2 in conformance_release_workflow.
 [profile.release.package]
 "*" = { opt-level = "z" }
+rustain = { opt-level = 2, strip = true }
 # Runtime / IO
 tokio = { opt-level = 3 }
 tokio-util = { opt-level = 3 }
@@ -583,7 +589,6 @@ bytes = { opt-level = 3 }
 ratatui-core = { opt-level = 3 }
 ratatui-widgets = { opt-level = 3 }
 ratatui-crossterm = { opt-level = 3 }
-crossterm = { opt-level = 3 }
 kasuari = { opt-level = 3 }
 compact_str = { opt-level = 3 }
 unicode-width = { opt-level = 3 }
@@ -591,6 +596,7 @@ unicode-segmentation = { opt-level = 3 }
 unicode-truncate = { opt-level = 3 }
 lru = { opt-level = 3 }
 pulldown-cmark = { opt-level = 3 }
+crossterm = { opt-level = 3 }
 # Streaming, HTTP and TLS records
 serde_json = { opt-level = 3 }
 memchr = { opt-level = 3 }
@@ -603,11 +609,6 @@ httparse = { opt-level = 3 }
 rustls = { opt-level = 3 }
 tokio-rustls = { opt-level = 3 }
 ring = { opt-level = 3 }
-# Matching
-regex = { opt-level = 3 }
-regex-automata = { opt-level = 3 }
-aho-corasick = { opt-level = 3 }
-globset = { opt-level = 3 }
 # Containers and cryptography
 hashbrown = { opt-level = 3 }
 sha2 = { opt-level = 3 }
