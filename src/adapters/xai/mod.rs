@@ -289,6 +289,9 @@ impl StreamingProvider for XaiAdapter {
         self.inner.abort.abort().await;
         Ok(())
     }
+    fn forget_learned_effort(&self, model: &str) -> bool {
+        self.inner.learning.forget(model)
+    }
     fn provider_id(&self) -> String {
         self.inner.kind.id().into()
     }

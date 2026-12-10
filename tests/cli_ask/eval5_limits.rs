@@ -1143,22 +1143,19 @@ async fn r3_03_interrupt_does_not_wait_for_stalled_provider() {
 }
 
 #[cfg(target_os = "linux")]
-async fn assert_blocked_render_stops(stderr: bool) {
+async fn assert_blocked_render_stops() {
     use std::os::unix::process::CommandExt as _;
 
     let fixture = Eval5Ask::ollama(false, None).await;
-    let response = if stderr {
-        ResponseTemplate::new(400).set_body_raw("x".repeat(1024 * 1024), "text/plain")
-    } else {
-        let reply = json!({
-            "model": EVAL5_MODEL,
-            "done": true,
-            "done_reason": "stop",
-            "message": {"role": "assistant", "content": "x".repeat(1024 * 1024)},
-            "eval_count": 1,
-        });
-        ResponseTemplate::new(200).set_body_raw(format!("{reply}\n"), "application/x-ndjson")
-    };
+    let reply = json!({
+        "model": EVAL5_MODEL,
+        "done": true,
+        "done_reason": "stop",
+        "message": {"role": "assistant", "content": "x".repeat(1024 * 1024)},
+        "eval_count": 1,
+    });
+    let response =
+        ResponseTemplate::new(200).set_body_raw(format!("{reply}\n"), "application/x-ndjson");
     Mock::given(method("POST"))
         .and(path(fixture.chat_path))
         .respond_with(response)
@@ -1184,11 +1181,7 @@ async fn assert_blocked_render_stops(stderr: bool) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    if stderr {
-        command.stderr(pipe.writer.try_clone().unwrap());
-    } else {
-        command.stdout(pipe.writer.try_clone().unwrap());
-    }
+    command.stdout(pipe.writer.try_clone().unwrap());
     command.as_std_mut().process_group(0);
     let mut child = command.spawn().expect("launch fixture CLI");
     let group = child.id().unwrap() as i32;
@@ -1223,14 +1216,47 @@ async fn assert_blocked_render_stops(stderr: bool) {
     assert_eq!(status.code(), Some(128 + libc::SIGTERM), "{status:?}");
 }
 
+/// Story 22.4: a provider's own error text (here a 1 MiB body) never reaches
+/// stderr: the Ollama error is a fixed summary, so there is no large diagnostic
+/// for a stalled stderr to block on.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn r3_02_full_stderr_does_not_block_termination() {
-    assert_blocked_render_stops(true).await;
+async fn r3_02_a_provider_error_body_never_reaches_stderr() {
+    let fixture = Eval5Ask::ollama(false, None).await;
+    Mock::given(method("POST"))
+        .and(path(fixture.chat_path))
+        .respond_with(ResponseTemplate::new(400).set_body_raw("x".repeat(1024 * 1024), "text/plain"))
+        .mount(&fixture.server)
+        .await;
+    let root = fixture.root.path();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rustain"))
+        .env_clear()
+        .env("HOME", root.join("home"))
+        .env("RUSTAIN_CONFIG_DIR", root.join("config"))
+        .env("RUSTAIN_DATA_DIR", fixture.data.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .current_dir(root.join("workspace"))
+        .args([
+            "ask",
+            "Exercise the local fixture",
+            "--yolo",
+            "--output-format=stream-json",
+        ])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("run the fixture CLI");
+    assert_eq!(output.status.code(), Some(1), "{:?}", output.status);
+    assert!(
+        output.stderr.len() < 16 * 1024 && !String::from_utf8_lossy(&output.stderr).contains("xxxx"),
+        "stderr holds {} bytes",
+        output.stderr.len()
+    );
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn r3_02_full_stdout_writer_does_not_block_termination() {
-    assert_blocked_render_stops(false).await;
+    assert_blocked_render_stops().await;
 }

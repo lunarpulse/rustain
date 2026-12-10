@@ -542,7 +542,11 @@ How the value is used depends on what rustain knows about the model:
 - **DeepSeek, Moonshot and other named Chat endpoints.** DeepSeek sends
   `thinking: {type: enabled|disabled}` and `reasoning_effort` (`minimal`/`low` →
   `low`, `medium`/`high`/`xhigh` → `high`, `max` → `max`, the vendor's own
-  mapping); every earlier `reasoning_content` is echoed while tools are in play.
+  mapping); every earlier `reasoning_content` is echoed while tools are in play, but only
+  to a request of the same provider, model, endpoint and credential that produced
+  it (each response carries a marker of its origin); a turn from another producer,
+  a local model that merely has "deepseek" in its name, or history from before
+  markers sends no thinking.
   Moonshot sends `reasoning_effort` the same way and `thinking: {type: disabled}`
   for `off`. For another `openai-compatible` endpoint name its dialect:
 
@@ -552,6 +556,11 @@ How the value is used depends on what rustain knows about the model:
   base_url = "https://example.invalid/v1"
   effort_dialect = "zai"   # openai | deepseek | zai | dashscope | moonshot
   ```
+
+  `effort_dialect` is read from operator-owned layers only (your user config,
+  `--config-file`, environment and `-c`); a workspace file, local override or
+  profile that sets it is ignored with a warning, because the dialect decides which
+  request fields the endpoint is sent.
 
   `zai` sends `thinking: {type: enabled|disabled}` and `dashscope` sends
   `enable_thinking: true|false`; neither has tiers, so any tier means "on". Without
@@ -636,6 +645,15 @@ background:
   `[models.*]` override and above discovered and bundled facts.
 - The effort comes from your configuration: the daemon negotiates only an
   effort that operator-owned layers set.
+- A correction is made only when it changes the request's bytes, and only an
+  attributed rule's fact is stored: a recovery that rested on an unattributed 400
+  (the "differential" resend) fixes that one request and is never persisted. Facts
+  are keyed by the wire dialect too, so renaming `effort_dialect` starts afresh.
+  `/effort forget` drops what was learned about the next turn's model on the active
+  endpoint and credential. For negotiating requests, every later send, backoff and
+  error-body read answers to the 60-second deadline, and the send budget outlives a
+  credential recovery. Ollama and Gemini errors show a fixed summary, never the
+  server's text.
 
 #### Changing the effort in the TUI
 

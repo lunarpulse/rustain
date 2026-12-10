@@ -863,6 +863,9 @@ impl StreamingProvider for ConfiguredProvider {
     fn provider_id(&self) -> String {
         self.id.clone()
     }
+    fn forget_learned_effort(&self, model: &str) -> bool {
+        self.inner.forget_learned_effort(model)
+    }
     fn effort_gate(&self, model: &str) -> Option<crate::domain::models::reasoning::Adjustment> {
         self.inner.effort_gate(model)
     }

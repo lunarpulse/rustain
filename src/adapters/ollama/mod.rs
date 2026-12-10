@@ -20,6 +20,8 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::adapters::provider::effort_negotiation::{Learning, Negotiation, Route};
+use crate::adapters::provider::http_retry;
+use crate::adapters::responses::transport::AbortSlot;
 use crate::domain::errors::ProviderError;
 use crate::domain::models::provider::{ModelCapability, ModelDescriptor};
 use crate::domain::models::reasoning::{
@@ -39,6 +41,13 @@ pub struct OllamaAdapter {
     /// Learned effort facts of this endpoint (Story 22.4); no store is opened until
     /// an effort is in use.
     learning: Arc<Learning>,
+    /// The cancellation tokens of in-flight requests.
+    cancel: AbortSlot,
+}
+
+/// The pre-acceptance deadline of a negotiating request passed.
+fn deadline_error() -> ProviderError {
+    ProviderError::ConnectionFailed("Ollama request stopped: the request's deadline passed".into())
 }
 
 /// The one field a rejection may attribute the effort to.
@@ -94,6 +103,7 @@ impl OllamaAdapter {
             abort_handle: Arc::new(Mutex::new(None)),
             discovered_models: ArcSwap::from_pointee(Vec::new()),
             learning,
+            cancel: AbortSlot::default(),
         })
     }
 
@@ -274,7 +284,11 @@ impl StreamingProvider for OllamaAdapter {
         } else {
             options.model.clone()
         };
+        // Armed before anything is sent: an abort cancels the request from here on,
+        // and nothing is sent after it.
+        let cancel = self.cancel.arm();
         let mut negotiation = self.negotiation(&model_name, options.reasoning);
+        let budget = negotiation.as_ref().map(|n| n.budget());
         let url = format!("{}/api/chat", self.base_url);
 
         tracing::debug!(
@@ -284,24 +298,41 @@ impl StreamingProvider for OllamaAdapter {
             "Sending Ollama chat request"
         );
 
+        let encode = |options: &CompletionOptions| {
+            serde_json::to_vec(&OllamaChatRequest::from((
+                messages.as_slice(),
+                options,
+                model_name.as_str(),
+            )))
+            .map_err(|_| ProviderError::Other("Could not encode Ollama request".into()))
+        };
+        let mut body = encode(&options)?;
         let response = loop {
-            let request_body =
-                OllamaChatRequest::from((messages.as_slice(), &options, model_name.as_str()));
+            if cancel.is_cancelled() {
+                return Err(ProviderError::Cancelled);
+            }
             // Every physical send of a negotiating request is charged to its budget.
-            if negotiation.as_ref().is_some_and(|n| !n.budget().charge()) {
+            if budget.as_ref().is_some_and(|b| !b.charge()) {
                 return Err(ProviderError::Other(
                     "Ollama request stopped: the effort negotiation's send allowance is spent"
                         .to_string(),
                 ));
             }
-            let response = self
+            let send = self
                 .client
                 .post(&url)
                 .header("content-type", "application/json")
                 .timeout(std::time::Duration::from_secs(120))
-                .json(&request_body)
-                .send()
-                .await
+                .body(body.clone())
+                .send();
+            // The first send keeps its own timeout; later ones answer to the absolute deadline.
+            let later = budget.as_ref().is_some_and(|b| b.used() > 1);
+            let sent = tokio::select! {biased;
+                () = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                sent = http_retry::by_deadline(budget.as_deref().filter(|_| later), send) => sent,
+            };
+            let response = sent
+                .ok_or_else(deadline_error)?
                 .map_err(|e| crate::adapters::provider::classify_reqwest_error(&e))?;
 
             let status = response.status();
@@ -309,46 +340,47 @@ impl StreamingProvider for OllamaAdapter {
                 break response;
             }
             let code = status.as_u16();
-            if matches!(code, 400 | 422)
-                && let Some(n) = negotiation.as_mut()
-            {
-                let (body, complete) =
-                    crate::adapters::provider::http_retry::bounded_text(response)
-                        .await
-                        .unwrap_or_default();
-                // Story 22.4: a rejected think is corrected at most twice, only where a
-                // resend after this status is allowed at all.
-                if !crate::adapters::provider::http_retry::resend_forbidden_after(code, &body)
-                    && let Some(next) = n.on_rejection(code, &body, complete)
-                {
-                    options.reasoning = next;
-                    continue;
-                }
-                return Err(ProviderError::Other(format!("HTTP {}: {}", status, body)));
-            }
-            return match code {
-                404 => Err(ProviderError::Other(format!(
+            if code == 404 {
+                return Err(ProviderError::Other(format!(
                     "model '{}' not found — try `ollama pull {}`",
                     self.model, self.model
-                ))),
-                status_code if status_code >= 500 => {
-                    let body = response
-                        .text()
-                        .await
-                        .unwrap_or_else(|_| "unknown".to_string());
-                    Err(ProviderError::ServerError {
-                        status: status_code,
-                        detail: body,
-                    })
-                }
-                _ => {
-                    let body = response
-                        .text()
-                        .await
-                        .unwrap_or_else(|_| "unknown".to_string());
-                    Err(ProviderError::Other(format!("HTTP {}: {}", status, body)))
-                }
+                )));
+            }
+            // Every error body is read through the bounded reader, under the cancel
+            // token and the request's absolute deadline; it is evidence for the
+            // negotiation only and is never shown or logged.
+            let read = tokio::select! {biased;
+                () = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                read = http_retry::by_deadline(budget.as_deref(), http_retry::bounded_text(response)) => read,
             };
+            let (text, complete) = read.and_then(Result::ok).unwrap_or_default();
+            // Story 22.4: a rejected think is corrected at most twice, only where a
+            // resend after this status is allowed at all, and only when the encoded
+            // request actually changes.
+            if matches!(code, 400 | 422)
+                && !http_retry::resend_forbidden_after(code, &text)
+                && let Some(next) = negotiation
+                    .as_mut()
+                    .and_then(|n| n.on_rejection(code, &text, complete))
+            {
+                let mut candidate = options.clone();
+                candidate.reasoning = next;
+                let changed = encode(&candidate)?;
+                if changed != body {
+                    options = candidate;
+                    body = changed;
+                    continue;
+                }
+            }
+            // Fixed summaries only: the body is the server's text.
+            return Err(if code >= 500 {
+                ProviderError::ServerError {
+                    status: code,
+                    detail: "the Ollama server reported an error".to_string(),
+                }
+            } else {
+                ProviderError::Other(format!("HTTP {status}"))
+            });
         };
 
         let byte_stream = response.bytes_stream();
@@ -376,10 +408,12 @@ impl StreamingProvider for OllamaAdapter {
                             }
                             // Loop back to drain pending
                         }
-                        Some(Err(e)) => {
+                        Some(Err(_)) => {
                             return Some((
                                 StreamChunk::Error {
-                                    content: format!("Stream read error: {}", e),
+                                    content:
+                                        "Stream read error: the response body could not be read"
+                                            .to_string(),
                                 },
                                 (byte_stream, ndjson_buf, transformer),
                             ));
@@ -411,6 +445,7 @@ impl StreamingProvider for OllamaAdapter {
     }
 
     async fn abort(&self) -> Result<(), ProviderError> {
+        self.cancel.abort().await;
         let mut handle = self.abort_handle.lock().await;
         if let Some(h) = handle.take() {
             h.abort();
@@ -418,6 +453,9 @@ impl StreamingProvider for OllamaAdapter {
         Ok(())
     }
 
+    fn forget_learned_effort(&self, model: &str) -> bool {
+        self.learning.forget(model)
+    }
     fn provider_id(&self) -> String {
         "ollama".to_string()
     }
@@ -615,7 +653,12 @@ impl OllamaStreamTransformer {
         let response: OllamaChatResponse = match serde_json::from_str(line) {
             Ok(r) => r,
             Err(e) => {
-                tracing::warn!("Failed to parse Ollama NDJSON line: {} — raw: {}", e, line);
+                // Category and position only: the line is the server's text.
+                tracing::warn!(
+                    category = ?e.classify(),
+                    column = e.column(),
+                    "Failed to parse an Ollama NDJSON line"
+                );
                 return;
             }
         };
@@ -648,7 +691,10 @@ impl OllamaStreamTransformer {
                 if let Some(function) = tc.function {
                     let input: serde_json::Value = serde_json::from_str(&function.arguments)
                         .unwrap_or_else(|e| {
-                            tracing::warn!("Failed to parse Ollama tool arguments: {}", e);
+                            tracing::warn!(
+                                category = ?e.classify(),
+                                "Failed to parse Ollama tool arguments"
+                            );
                             serde_json::Value::Object(serde_json::Map::new())
                         });
                     self.tool_call_counter += 1;
@@ -1557,12 +1603,153 @@ mod thinking_goldens {
             let error = run(&adapter, Reasoning::Effort(Effort::High))
                 .await
                 .unwrap_err();
+            // The server's text is never shown: the error is a fixed summary.
             assert!(
-                error.to_string().contains("invalid message role"),
+                !error.to_string().contains("invalid message role"),
                 "{error}"
             );
+            assert!(error.to_string().contains("HTTP 400"), "{error}");
             assert_eq!(bodies.lock().len(), 1);
             assert!(store.is_empty());
+        }
+
+        #[tokio::test]
+        async fn story22_4_forgetting_drops_the_learned_fact_and_says_whether_one_was_held() {
+            let (server, _bodies) = serve(vec![l1("m"), ok()]).await;
+            let store = Arc::new(LearnedStore::open(None));
+            let adapter = adapter(&server, &store);
+            assert!(!adapter.forget_learned_effort("m"), "nothing learned yet");
+            run(&adapter, Reasoning::Effort(Effort::High))
+                .await
+                .unwrap();
+            assert_eq!(store.len(), 1);
+            assert!(adapter.forget_learned_effort("m"));
+            assert!(store.is_empty());
+            assert!(
+                !adapter.forget_learned_effort("m"),
+                "a second forget holds nothing"
+            );
+        }
+
+        #[tokio::test]
+        async fn story22_4_l1_needs_http_400_and_nothing_beside_the_error_member() {
+            // 422, or a body with another member, is not Ollama's L1.
+            for (status, body) in [
+                (
+                    422,
+                    serde_json::json!({"error": "\"m\" does not support thinking"}),
+                ),
+                (
+                    400,
+                    serde_json::json!({"error": "\"m\" does not support thinking", "hint": 1}),
+                ),
+            ] {
+                let (server, bodies) =
+                    serve(vec![ResponseTemplate::new(status).set_body_json(body)]).await;
+                let store = Arc::new(LearnedStore::open(None));
+                let adapter = adapter(&server, &store);
+                adapter.discovered_models.store(Arc::new(vec![known("m")]));
+                assert!(
+                    run(&adapter, Reasoning::Effort(Effort::High))
+                        .await
+                        .is_err()
+                );
+                assert_eq!(bodies.lock().len(), 1, "{status}");
+                assert!(store.is_empty());
+            }
+        }
+
+        fn known(id: &str) -> ModelDescriptor {
+            ModelDescriptor {
+                model_id: id.into(),
+                display_name: id.into(),
+                provider_id: "ollama".into(),
+                context_window: 1,
+                capabilities: Default::default(),
+                pricing_tier: None,
+                stale: false,
+                wire_model_id: None,
+                reasoning: Some(ReasoningFact::new(
+                    ReasoningCapability::Reasoning(ReasoningSupport {
+                        efforts: EffortSet::of([Effort::Low, Effort::High]),
+                        default: None,
+                        can_disable: false,
+                        mechanism: None,
+                    }),
+                    CapabilitySource::Discovered,
+                )),
+            }
+        }
+
+        #[tokio::test]
+        async fn story22_4_an_unattributed_recovery_is_request_local_and_never_persisted() {
+            // An unknown model, an unattributed 400, a corrected send that passes: the
+            // request recovers (and says so) but nothing is stored.
+            let odd = ResponseTemplate::new(400)
+                .set_body_json(serde_json::json!({"error": "bad request"}));
+            let (server, bodies) = serve(vec![odd, ok()]).await;
+            let store = Arc::new(LearnedStore::open(None));
+            let adapter = adapter(&server, &store);
+            let chunks = run(&adapter, Reasoning::Effort(Effort::High))
+                .await
+                .unwrap();
+            assert_eq!(thinks(&bodies), [Some(serde_json::json!("high")), None]);
+            assert!(
+                chunks
+                    .iter()
+                    .any(|c| matches!(c, StreamChunk::Notice { .. }))
+            );
+            assert!(store.is_empty(), "an inference is never persisted");
+        }
+
+        #[tokio::test]
+        async fn story22_4_error_text_never_reaches_the_error_and_a_huge_body_is_bounded() {
+            for (status, body) in [
+                (400, "SECRET-SERVER-TEXT".to_owned()),
+                (500, "SECRET-SERVER-TEXT".to_owned()),
+                (503, "x".repeat(4 * 1024 * 1024)),
+            ] {
+                let (server, _bodies) =
+                    serve(vec![ResponseTemplate::new(status).set_body_string(body)]).await;
+                let store = Arc::new(LearnedStore::open(None));
+                let adapter = adapter(&server, &store);
+                let error = run(&adapter, Reasoning::ModelDefault)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    !error.contains("SECRET-SERVER-TEXT") && !error.contains("xxxx"),
+                    "{status}: {error}"
+                );
+                assert!(error.len() < 200, "{status}: {error}");
+            }
+        }
+
+        #[tokio::test]
+        async fn story22_4_an_abort_cancels_a_request_that_is_waiting_for_the_server() {
+            let slow = ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_secs(30))
+                .set_body_string(NDJSON);
+            let (server, bodies) = serve(vec![slow]).await;
+            let store = Arc::new(LearnedStore::open(None));
+            let adapter = Arc::new(adapter(&server, &store));
+            let task = {
+                let adapter = adapter.clone();
+                tokio::spawn(async move { run(&adapter, Reasoning::Effort(Effort::High)).await })
+            };
+            while bodies.lock().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            adapter.abort().await.unwrap();
+            let result = tokio::time::timeout(std::time::Duration::from_secs(10), task)
+                .await
+                .expect("the abort ended the wait")
+                .unwrap();
+            assert!(
+                matches!(result, Err(ProviderError::Cancelled)),
+                "{result:?}"
+            );
+            assert_eq!(bodies.lock().len(), 1, "nothing is sent after the abort");
         }
     }
 }

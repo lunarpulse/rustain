@@ -78,6 +78,36 @@ pub struct OpenAiAdapter {
     store: Option<Arc<crate::adapters::effort_store::LearnedStore>>,
 }
 
+/// Stamps the origin of a turn's plain thinking on its stream: before the turn's
+/// completion, one marker (provider, model, endpoint-and-credential scope) follows
+/// any thinking, so the thinking can later be echoed only to a request of the
+/// same origin (Story 22.4). The marker carries no thinking text.
+fn with_reasoning_origin(
+    stream: BoxStream<'static, StreamChunk>,
+    origin: crate::domain::models::ProviderReplayItem,
+) -> BoxStream<'static, StreamChunk> {
+    let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    Box::pin(stream.flat_map(move |chunk| {
+        use std::sync::atomic::Ordering::SeqCst;
+        let out = match &chunk {
+            StreamChunk::Thinking { .. } => {
+                seen.store(true, SeqCst);
+                vec![chunk]
+            }
+            StreamChunk::TurnComplete { .. } if seen.swap(false, SeqCst) => {
+                vec![
+                    StreamChunk::ProviderReplay {
+                        item: origin.clone(),
+                    },
+                    chunk,
+                ]
+            }
+            _ => vec![chunk],
+        };
+        futures::stream::iter(out)
+    }))
+}
+
 /// The effort dialect of a variant: OpenAI's enum for OpenAI and the custom
 /// endpoints (Copilot included), OpenRouter's object, DeepSeek's and Moonshot's
 /// own; nothing for Google's compatibility endpoint (not carried yet).
@@ -90,6 +120,19 @@ fn variant_dialect(variant: &OpenAiCompatibleVariant) -> ChatReasoning {
         OpenAiCompatibleVariant::DeepSeek => ChatReasoning::DeepSeek,
         OpenAiCompatibleVariant::Moonshot => ChatReasoning::Moonshot,
         OpenAiCompatibleVariant::Google => ChatReasoning::None,
+    }
+}
+
+/// The learned-store dialect of a Chat dialect: what a fact is learned for is the
+/// wire the request spoke, so a fact never crosses to another dialect of the same
+/// endpoint (an operator renaming `effort_dialect` starts afresh).
+fn dialect_label(dialect: ChatReasoning) -> &'static str {
+    match dialect {
+        ChatReasoning::None | ChatReasoning::OpenAi | ChatReasoning::OpenRouter => "chat",
+        ChatReasoning::DeepSeek => "chat-deepseek",
+        ChatReasoning::Zai => "chat-zai",
+        ChatReasoning::DashScope => "chat-dashscope",
+        ChatReasoning::Moonshot => "chat-moonshot",
     }
 }
 
@@ -469,12 +512,14 @@ impl OpenAiAdapter {
         store: Option<Arc<crate::adapters::effort_store::LearnedStore>>,
     ) -> Arc<crate::adapters::provider::effort_negotiation::Learning> {
         use crate::adapters::provider::effort_negotiation::{Learning, Route};
-        let fields = effort_fields(named.unwrap_or_else(|| variant_dialect(variant)));
+        let dialect = named.unwrap_or_else(|| variant_dialect(variant));
+        let fields = effort_fields(dialect);
+        let label = dialect_label(dialect);
         let learning = match store {
             Some(store) => {
-                Learning::with_store(store, variant.provider_id(), "chat", Route::Other, fields)
+                Learning::with_store(store, variant.provider_id(), label, Route::Other, fields)
             }
-            None => Learning::new(variant.provider_id(), "chat", Route::Other, fields),
+            None => Learning::new(variant.provider_id(), label, Route::Other, fields),
         };
         if let ChatCredential::Fixed(key) = credential {
             let fixed = Resolved {
@@ -632,6 +677,15 @@ impl OpenAiAdapter {
         }
     }
 
+    /// The opaque scope of the endpoint and credential whose thinking a marker
+    /// stamps: another endpoint or another credential is another scope.
+    fn reasoning_scope(&self, base: &str, resolved: &Resolved) -> String {
+        crate::adapters::model_catalog_cache::request_scope(
+            &format!("reasoning\0{}\0{}", self.variant.provider_id(), base),
+            resolved,
+        )
+    }
+
     /// The effort dialect of this endpoint: the one the operator named, else its
     /// variant's (Story 22.1a, 22.4).
     fn reasoning_dialect(&self) -> ChatReasoning {
@@ -715,8 +769,32 @@ impl OpenAiAdapter {
         let mut compat = self.profile.compat(resolved, &ctx);
         compat.echo_reasoning_content = self.echoes_reasoning(&options.model);
         compat.reasoning = self.reasoning_dialect();
-        let request_body = OpenAiRequest::new(messages, options, &compat);
         let base = self.profile.base_url(resolved)?;
+        // Plain thinking is echoed only under a marker of this very provider, model,
+        // endpoint and credential scope; an unmarked or foreign one never leaves.
+        let scope = self.reasoning_scope(&base, resolved);
+        let provider = self.variant.provider_id();
+        let admitted: std::borrow::Cow<'_, [Message]> = if compat.echo_reasoning_content
+            && messages.iter().any(|m| m.reasoning_content.is_some())
+        {
+            std::borrow::Cow::Owned(
+                messages
+                    .iter()
+                    .map(|m| {
+                        let mut m = m.clone();
+                        if !m.provider_replay.iter().any(|item| {
+                            item.is_reasoning_origin_for(provider, &options.model, &scope)
+                        }) {
+                            m.reasoning_content = None;
+                        }
+                        m
+                    })
+                    .collect(),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(messages)
+        };
+        let request_body = OpenAiRequest::new(&admitted, options, &compat);
         let url = format!("{base}/chat/completions");
         tracing::debug!(
             target_url = %url,
@@ -800,6 +878,9 @@ impl OpenAiAdapter {
         let mut ambiguous_retries = 0;
         let mut options = options;
         let mut negotiation = self.negotiation(&resolved, &options);
+        // The logical request's send allowance outlives the negotiation: a credential
+        // recovery drops the learning, never the budget.
+        let budget = negotiation.as_ref().map(|n| n.budget());
         loop {
             // The first-event watchdog is armed once the credential is read.
             if cancel.is_cancelled() {
@@ -807,7 +888,7 @@ impl OpenAiAdapter {
             }
             let deadline = resilience.map(|_| stream_retry::deadline());
             let mut attempt = self.attempt(&resolved, &messages, &options)?;
-            attempt.budget = negotiation.as_ref().map(|n| n.budget());
+            attempt.budget = budget.clone();
             let outcome = cancel
                 .run(async {
                     match (resilience, deadline) {
@@ -845,6 +926,17 @@ impl OpenAiAdapter {
                         }
                         _ => first,
                     };
+                    let stream = match self.profile.base_url(&resolved) {
+                        Ok(base) if self.echoes_reasoning(&options.model) => with_reasoning_origin(
+                            stream,
+                            crate::domain::models::ProviderReplayItem::reasoning_origin(
+                                self.variant.provider_id(),
+                                &options.model,
+                                &self.reasoning_scope(&base, &resolved),
+                            ),
+                        ),
+                        _ => stream,
+                    };
                     // A corrected send was accepted: the fact is learned now, once.
                     if let Some(n) = negotiation.as_mut()
                         && let Some(learned) = n.accepted()
@@ -877,8 +969,17 @@ impl OpenAiAdapter {
                         .filter(|_| !http_retry::resend_forbidden_after(status, &body))
                         .and_then(|n| n.on_rejection(status, &body, complete))
                     {
-                        options.reasoning = next;
-                        continue;
+                        // Only when the encoded control changes: a correction that
+                        // would send the same bytes again is no correction.
+                        let mut candidate = options.clone();
+                        candidate.reasoning = next;
+                        let changed = self.attempt(&resolved, &messages, &candidate)?;
+                        if changed.request.body().and_then(|b| b.as_bytes())
+                            != attempt.request.body().and_then(|b| b.as_bytes())
+                        {
+                            options = candidate;
+                            continue;
+                        }
                     }
                     return Err(attempt.error(status, &headers, &body));
                 }
@@ -909,6 +1010,9 @@ impl StreamingProvider for OpenAiAdapter {
     fn effort_gate(&self, _model: &str) -> Option<crate::domain::models::reasoning::Adjustment> {
         (self.reasoning_dialect() == ChatReasoning::None)
             .then_some(crate::domain::models::reasoning::Adjustment::NotYetSupported)
+    }
+    fn forget_learned_effort(&self, model: &str) -> bool {
+        self.learning.forget(model)
     }
     fn provider_id(&self) -> String {
         self.variant.provider_id().to_string()
@@ -2465,7 +2569,10 @@ mod negotiation_tests {
             notice(&chunks).unwrap().adjustment,
             Adjustment::ProviderRejectedEffort
         );
-        assert_eq!(store.len(), 1);
+        assert!(
+            store.is_empty(),
+            "an inference from an unattributed 400 is request-local, never persisted"
+        );
 
         // Failure: the resend fails too, so the original error surfaces and nothing is learned.
         let (server, bodies) = serve(vec![bad]).await;
@@ -2672,59 +2779,247 @@ mod negotiation_tests {
         );
     }
 
+    fn deepseek() -> OpenAiAdapter {
+        OpenAiAdapter::new(
+            OpenAiCompatibleVariant::DeepSeek,
+            ChatCredential::Fixed(SecretString::new("k".to_string())),
+            "deepseek-v4-pro".to_string(),
+            StaticChatProfile::new("http://127.0.0.1:1/v1"),
+        )
+        .unwrap()
+    }
+
+    fn key() -> Resolved {
+        Resolved {
+            source: AuthSource::Runtime,
+            auth: ResolvedAuth::ApiKey(SecretString::new("k".into())),
+            row: None,
+            identity: None,
+        }
+    }
+
+    /// The Chat body of `messages` sent to the DeepSeek adapter with tools in play.
+    fn deepseek_body(messages: &[Message], reasoning: Reasoning) -> serde_json::Value {
+        let mut opts = options(reasoning);
+        opts.tools = vec![crate::domain::models::ToolDefinition {
+            name: "t".into(),
+            description: "d".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+            parallel_safe: false,
+        }];
+        opts.model = "deepseek-v4-pro".into();
+        let attempt = deepseek().attempt(&key(), messages, &opts).unwrap();
+        serde_json::from_slice(attempt.request.body().unwrap().as_bytes().unwrap()).unwrap()
+    }
+
+    /// An assistant turn with thinking `T`, stamped (or not) with an origin.
+    fn thought(origin: Option<crate::domain::models::ProviderReplayItem>) -> Vec<Message> {
+        let mut assistant = user().remove(0);
+        assistant.role = MessageRole::Assistant;
+        assistant.content = "a".into();
+        assistant.reasoning_content = Some("T".into());
+        assistant.provider_replay = origin.into_iter().collect();
+        vec![user().remove(0), assistant]
+    }
+
+    fn own_origin() -> crate::domain::models::ProviderReplayItem {
+        let scope = deepseek().reasoning_scope("http://127.0.0.1:1/v1", &key());
+        crate::domain::models::ProviderReplayItem::reasoning_origin(
+            "deepseek",
+            "deepseek-v4-pro",
+            &scope,
+        )
+    }
+
     #[test]
     fn story22_4_deepseek_tools_carry_every_prior_reasoning_content_whatever_the_effort() {
-        // The all-turn replay the dialect requires is the 22.0b echo; a tier does not turn it off.
-        let thought = |reasoning| {
-            let mut assistant = user().remove(0);
-            assistant.role = MessageRole::Assistant;
-            assistant.content = "a".into();
-            assistant.reasoning_content = Some("T".into());
-            let mut opts = options(reasoning);
-            opts.tools = vec![crate::domain::models::ToolDefinition {
-                name: "t".into(),
-                description: "d".into(),
-                input_schema: serde_json::json!({"type": "object"}),
-                parallel_safe: false,
-            }];
-            let adapter = OpenAiAdapter::new(
-                OpenAiCompatibleVariant::DeepSeek,
-                ChatCredential::Fixed(SecretString::new("k".to_string())),
-                "deepseek-v4-pro".to_string(),
-                StaticChatProfile::new("http://127.0.0.1:1/v1"),
-            )
-            .unwrap();
-            opts.model = "deepseek-v4-pro".into();
-            let attempt = adapter
-                .attempt(
-                    &Resolved {
-                        source: AuthSource::Runtime,
-                        auth: ResolvedAuth::ApiKey(SecretString::new("k".into())),
-                        row: None,
-                        identity: None,
-                    },
-                    &[user().remove(0), assistant],
-                    &opts,
-                )
-                .unwrap();
-            let body: serde_json::Value =
-                serde_json::from_slice(attempt.request.body().unwrap().as_bytes().unwrap())
-                    .unwrap();
-            body
-        };
+        // The all-turn replay the dialect requires is the 22.0b echo, under this
+        // request's own origin; a tier does not turn it off.
         for reasoning in [
             Reasoning::ModelDefault,
             Reasoning::Effort(Effort::High),
             Reasoning::Off,
         ] {
-            let body = thought(reasoning);
+            let body = deepseek_body(&thought(Some(own_origin())), reasoning);
             assert_eq!(
                 body["messages"][1]["reasoning_content"], "T",
                 "{reasoning:?}"
             );
         }
-        let high = thought(Reasoning::Effort(Effort::High));
+        let high = deepseek_body(
+            &thought(Some(own_origin())),
+            Reasoning::Effort(Effort::High),
+        );
         assert_eq!(high["thinking"], serde_json::json!({"type": "enabled"}));
         assert_eq!(high["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn story22_4_thinking_leaves_only_for_the_origin_that_produced_it() {
+        use crate::domain::models::ProviderReplayItem as Item;
+        let sent = |origin: Option<Item>| {
+            deepseek_body(&thought(origin), Reasoning::ModelDefault)["messages"][1]
+                .get("reasoning_content")
+                .is_some()
+        };
+        assert!(sent(Some(own_origin())));
+        // Unmarked history (an Ollama `deepseek-r1` turn, or a session from before
+        // origins) sends no thinking, whatever the model's name.
+        assert!(!sent(None));
+        // Another endpoint, credential, model or provider is another origin.
+        let scope = deepseek().reasoning_scope("http://127.0.0.1:1/v1", &key());
+        let other_key = Resolved {
+            auth: ResolvedAuth::ApiKey(SecretString::new("other".into())),
+            ..key()
+        };
+        let other_credential = deepseek().reasoning_scope("http://127.0.0.1:1/v1", &other_key);
+        let other_endpoint = deepseek().reasoning_scope("http://127.0.0.1:2/v1", &key());
+        assert_ne!(scope, other_credential);
+        assert_ne!(scope, other_endpoint);
+        for stamped in [
+            Item::reasoning_origin("deepseek", "deepseek-v4-pro", &other_credential),
+            Item::reasoning_origin("deepseek", "deepseek-v4-pro", &other_endpoint),
+            Item::reasoning_origin("deepseek", "deepseek-r1", &scope),
+            Item::reasoning_origin("ollama", "deepseek-v4-pro", &scope),
+        ] {
+            assert!(!sent(Some(stamped)));
+        }
+        // An unscoped marker (the field absent) never matches.
+        let mut unscoped = own_origin();
+        unscoped.scope = None;
+        assert!(!sent(Some(unscoped)));
+    }
+
+    #[tokio::test]
+    async fn story22_4_a_deepseek_turn_stamps_its_origin() {
+        let thinking =
+            serde_json::json!({"choices":[{"index":0,"delta":{"reasoning_content":"T"}}]});
+        let stop = serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+        let sse = format!("data: {thinking}\n\ndata: {stop}\n\ndata: [DONE]\n\n");
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .mount(&server)
+            .await;
+        let base = format!("{}/v1", server.uri());
+        let adapter = OpenAiAdapter::new(
+            OpenAiCompatibleVariant::DeepSeek,
+            ChatCredential::Fixed(SecretString::new("k".to_string())),
+            "deepseek-v4-pro".to_string(),
+            StaticChatProfile::new(&base),
+        )
+        .unwrap();
+        let mut opts = options(Reasoning::ModelDefault);
+        opts.model = "deepseek-v4-pro".into();
+        let chunks: Vec<StreamChunk> = adapter
+            .stream_completion(user(), opts)
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        let marker = chunks
+            .iter()
+            .position(|c| matches!(c, StreamChunk::ProviderReplay { .. }));
+        let done = chunks
+            .iter()
+            .position(|c| matches!(c, StreamChunk::TurnComplete { .. }));
+        assert!(
+            marker.is_some() && marker < done,
+            "the marker precedes the turn's end"
+        );
+        let Some(StreamChunk::ProviderReplay { item }) = marker.map(|i| &chunks[i]) else {
+            unreachable!()
+        };
+        assert!(item.is_reasoning_origin_for(
+            "deepseek",
+            "deepseek-v4-pro",
+            &adapter.reasoning_scope(&base, &key()),
+        ));
+        assert!(
+            !format!("{item:?}").contains("\"T\""),
+            "the marker carries no thinking"
+        );
+    }
+
+    #[test]
+    fn story22_4_a_deepseek_named_local_model_never_leaves_through_a_deepseek_endpoint() {
+        // An Ollama turn recorded as `deepseek-r1` stamps no origin: switching the
+        // conversation to DeepSeek Chat sends none of its thinking.
+        use crate::domain::services::thinking_fixture;
+        for messages in [
+            thinking_fixture::marked_by("deepseek-r1"),
+            thinking_fixture::fallback_by("deepseek-r1"),
+        ] {
+            let text = deepseek_body(&messages, Reasoning::ModelDefault).to_string();
+            assert!(
+                !text.contains("reasoning_content")
+                    && !text.contains(thinking_fixture::THINK_1)
+                    && !text.contains(thinking_fixture::THINK_2),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn story22_4_what_is_learned_is_keyed_by_the_wire_dialect_it_was_learned_for() {
+        let store = Arc::new(LearnedStore::open(None));
+        let custom = |dialect: Option<EffortDialect>| {
+            let adapter = OpenAiAdapter::new(
+                OpenAiCompatibleVariant::Custom {
+                    provider_id: "gateway".into(),
+                    display_name: "gateway".into(),
+                    context_window: None,
+                    supports_tools: None,
+                },
+                ChatCredential::Fixed(SecretString::new("k".to_string())),
+                "m".to_string(),
+                StaticChatProfile::new("http://127.0.0.1:1/v1"),
+            )
+            .unwrap();
+            match dialect {
+                Some(dialect) => adapter.with_effort_dialect(dialect),
+                None => adapter,
+            }
+            .with_learned_store(store.clone())
+        };
+        let label = |dialect| {
+            custom(dialect)
+                .learning
+                .request_key("http://127.0.0.1:1/v1", &key(), "m")
+                .dialect
+        };
+        let labels = [
+            label(None),
+            label(Some(EffortDialect::DeepSeek)),
+            label(Some(EffortDialect::Zai)),
+            label(Some(EffortDialect::DashScope)),
+            label(Some(EffortDialect::Moonshot)),
+        ];
+        let distinct: std::collections::HashSet<_> = labels.iter().collect();
+        assert_eq!(distinct.len(), labels.len(), "{labels:?}");
+        // Naming the OpenAI enum is the endpoint's own default: its facts stay valid.
+        assert_eq!(label(Some(EffortDialect::OpenAi)), label(None));
+    }
+
+    #[tokio::test]
+    async fn story22_4_forgetting_a_learned_effort_fact_is_a_provider_action() {
+        let rejection = ResponseTemplate::new(400).set_body_json(serde_json::json!({"error": {
+            "message": "Unsupported parameter: 'thinking' is not supported by this model.",
+            "param": "thinking"}}));
+        let (server, _bodies) = serve(vec![rejection, ok()]).await;
+        let store = Arc::new(LearnedStore::open(None));
+        let adapter = named(&server, &store, EffortDialect::Zai);
+        run(&adapter, Reasoning::Effort(Effort::High))
+            .await
+            .unwrap();
+        assert_eq!(store.len(), 1);
+        assert!(adapter.forget_learned_effort("gpt-x"));
+        assert!(store.is_empty());
+        assert!(!adapter.forget_learned_effort("gpt-x"));
     }
 }

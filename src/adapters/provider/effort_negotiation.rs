@@ -238,7 +238,7 @@ impl Negotiation {
             self.mechanism = Some(mechanism);
             return Some(current);
         }
-        let (rule, learn, next) = self.decide(&parsed, inspected, current_tier)?;
+        let (rule, learn, next) = self.decide(&parsed, inspected, current_tier, status)?;
         // A correction must change the request, and never repeat a decision.
         if next == current || self.sent.contains(&next) {
             return None;
@@ -265,13 +265,14 @@ impl Negotiation {
         parsed: &Parsed,
         text: &str,
         current: Effort,
+        status: u16,
     ) -> Option<(Rule, Learn, Reasoning)> {
         // No route, attribution or fallback ever overrides a never-match class.
         if never_match(parsed, text) {
             return None;
         }
         // 1. Route matchers (evidence-backed shapes only).
-        if let Some(found) = self.route_matcher(parsed, current) {
+        if let Some(found) = self.route_matcher(parsed, current, status) {
             return Some(found);
         }
         // A rejection of another value than the one sent is not this request's.
@@ -319,7 +320,12 @@ impl Negotiation {
         None
     }
 
-    fn route_matcher(&self, parsed: &Parsed, current: Effort) -> Option<(Rule, Learn, Reasoning)> {
+    fn route_matcher(
+        &self,
+        parsed: &Parsed,
+        current: Effort,
+        status: u16,
+    ) -> Option<(Rule, Learn, Reasoning)> {
         let message = parsed.message.as_deref()?;
         match self.route {
             Route::OpenAiChat => {
@@ -395,7 +401,9 @@ impl Negotiation {
             // Ollama's server source: HTTP 400 and the sole string `error`
             // `"<model>" does not support thinking`, the model Go-quoted [S]. The
             // text must be exactly that for the model this request named.
-            Route::OllamaChat => (parsed.top_level_string_error
+            Route::OllamaChat => (status == 400
+                && parsed.top_level_string_error
+                && parsed.only_error_member
                 && go_quoted(&self.model).is_some_and(|quoted| {
                     message == format!("{quoted} does not support thinking")
                 }))
@@ -513,6 +521,8 @@ struct Parsed {
     status: Option<String>,
     /// `error` was a bare string at the top level (xAI).
     top_level_string_error: bool,
+    /// The body is an object whose only member is `error` (Ollama's shape).
+    only_error_member: bool,
 }
 
 fn parse(text: &str) -> Parsed {
@@ -525,6 +535,7 @@ fn parse(text: &str) -> Parsed {
             message: Some(message.clone()),
             code: str_of(&value, "code"),
             top_level_string_error: true,
+            only_error_member: value.as_object().is_some_and(|members| members.len() == 1),
             ..Parsed::default()
         },
         Some(error @ Value::Object(_)) => Parsed {
@@ -534,6 +545,7 @@ fn parse(text: &str) -> Parsed {
             kind: str_of(error, "type"),
             status: str_of(error, "status"),
             top_level_string_error: false,
+            only_error_member: false,
         },
         _ => Parsed {
             message: str_of(&value, "message"),
@@ -542,6 +554,7 @@ fn parse(text: &str) -> Parsed {
             kind: str_of(&value, "type"),
             status: str_of(&value, "status"),
             top_level_string_error: false,
+            only_error_member: false,
         },
     }
 }
@@ -765,6 +778,21 @@ impl Learning {
         }
     }
 
+    /// Forget what was learned about `model` on this endpoint and credential (the
+    /// scope an earlier request noted): `true` when a fact was held.
+    pub fn forget(&self, model: &str) -> bool {
+        let Some(scope) = self.scope.load_full() else {
+            return false;
+        };
+        self.store()
+            .clear(&crate::adapters::effort_store::LearnKey {
+                provider: self.provider.clone(),
+                scope: (*scope).clone(),
+                model: model.to_owned(),
+                dialect: self.dialect,
+            })
+    }
+
     /// Persist a fact learned after an accepted corrected send, under the
     /// request's own `key`, and build the one notice that announces it.
     /// `catalogue` is the model's fact before the overlay.
@@ -776,7 +804,9 @@ impl Learning {
     ) -> crate::domain::models::StreamChunk {
         use crate::adapters::effort_store::LearnedFact;
         use crate::domain::models::reasoning::{Adjustment, ReasoningNotice};
-        if let Some(key) = key {
+        // An inference from an unattributed rejection stays request-local: only an
+        // attributed rule's fact is ever persisted.
+        if let Some(key) = key.filter(|_| !learned.inferred) {
             let fact = match learned.learn {
                 Learn::Levels {
                     efforts,
@@ -1396,5 +1426,87 @@ mod tests {
             store.lookup_at(&key, None, 5).map(|f| f.capability),
             Some(ReasoningCapability::NonReasoning)
         );
+    }
+
+    #[test]
+    fn story22_4_l1_needs_http_400_and_the_error_to_be_the_only_member() {
+        let mut n = named(Route::OllamaChat, OLLAMA, "gpt-oss:20b", true);
+        assert_eq!(
+            n.on_rejection(422, &l1("gpt-oss:20b"), true),
+            None,
+            "422 is no L1"
+        );
+        let extra =
+            serde_json::json!({"error": "\"gpt-oss:20b\" does not support thinking", "hint": 1})
+                .to_string();
+        let mut n = named(Route::OllamaChat, OLLAMA, "gpt-oss:20b", true);
+        assert_eq!(
+            n.on_rejection(400, &extra, true),
+            None,
+            "another member is no L1"
+        );
+        let mut n = named(Route::OllamaChat, OLLAMA, "gpt-oss:20b", true);
+        assert!(n.on_rejection(400, &l1("gpt-oss:20b"), true).is_some());
+    }
+
+    #[test]
+    fn story22_4_an_inferred_fact_is_never_persisted_but_still_announced() {
+        use crate::adapters::effort_store::{LearnKey, LearnedStore};
+        let store = std::sync::Arc::new(LearnedStore::open(None));
+        let learning = Learning::with_store(store.clone(), "p", "chat", Route::Other, CHAT);
+        let key = LearnKey {
+            provider: "p".into(),
+            scope: "s".into(),
+            model: "m".into(),
+            dialect: "chat",
+        };
+        let inferred = Learned {
+            rule: Rule::Differential,
+            learn: Learn::ControlUnsupported,
+            requested: Effort::High,
+            effective: Reasoning::ModelDefault,
+            inferred: true,
+        };
+        let notice = learning.learn(Some(&key), None, inferred);
+        assert!(matches!(
+            notice,
+            crate::domain::models::StreamChunk::Notice { .. }
+        ));
+        assert!(store.is_empty(), "request-local");
+        // An attributed rule's fact is persisted.
+        let attributed = Learned {
+            rule: Rule::AttributedField,
+            inferred: false,
+            ..inferred
+        };
+        learning.learn(Some(&key), None, attributed);
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn story22_4_forgetting_needs_a_noted_scope_and_clears_only_that_models_fact() {
+        use crate::adapters::effort_store::{LearnKey, LearnedFact, LearnedStore};
+        use crate::domain::models::SecretString;
+        let store = std::sync::Arc::new(LearnedStore::open(None));
+        let learning = Learning::with_store(store.clone(), "p", "chat", Route::Other, CHAT);
+        assert!(!learning.forget("m"), "no scope noted, nothing to forget");
+        learning.note_key("https://a", &SecretString::new("k".into()));
+        let key = |model: &str| LearnKey {
+            provider: "p".into(),
+            scope: learning.scope.load_full().map(|s| (*s).clone()).unwrap(),
+            model: model.into(),
+            dialect: "chat",
+        };
+        store.record(&key("m"), LearnedFact::ControlUnsupported, "x", false, None);
+        store.record(
+            &key("other"),
+            LearnedFact::ControlUnsupported,
+            "x",
+            false,
+            None,
+        );
+        assert!(learning.forget("m"));
+        assert!(!learning.forget("m"));
+        assert_eq!(store.len(), 1, "the other model's fact stays");
     }
 }

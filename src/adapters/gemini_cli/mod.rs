@@ -325,6 +325,10 @@ struct Call {
     /// The effort negotiation of this request's first open; dropped once the response
     /// opened (nothing is corrected after output starts) and by a credential change.
     negotiation: Option<Negotiation>,
+    /// The send allowance and absolute deadline of this logical request: charged by
+    /// every send (retries, credential recovery, empty-response replays), whatever
+    /// the negotiation's state, so no recovery path adds sends.
+    budget: Option<Arc<crate::adapters::provider::http_retry::SendBudget>>,
 }
 
 impl Call {
@@ -358,6 +362,16 @@ impl Call {
     /// omp `fetchWithRetry` under one pre-response watchdog that spans every
     /// attempt and backoff until headers arrive. `attempts` is 1 for the plain
     /// empty-response re-POST.
+    /// The latest instant a wait may end: the pre-response watchdog, and, for a
+    /// negotiating request's later sends, body reads and backoffs, its absolute
+    /// deadline.
+    fn horizon(&self, watchdog: Instant, bounded: bool) -> Instant {
+        match &self.budget {
+            Some(budget) if bounded => watchdog.min(Instant::from_std(budget.deadline())),
+            _ => watchdog,
+        }
+    }
+
     async fn open(&mut self, attempts: u32) -> Result<(reqwest::Response, u32), ProviderError> {
         let watchdog = Instant::now() + retry::timeout(self.profile.first_event_ms);
         let timed_out = || ProviderError::ConnectionFailed(FIRST_EVENT_TIMEOUT.into());
@@ -373,14 +387,11 @@ impl Call {
                     ProviderError::Other("Could not reuse Cloud Code Assist request body".into())
                 })?;
             *request.headers_mut() = self.headers.clone();
-            if self
-                .negotiation
-                .as_ref()
-                .is_some_and(|n| !n.budget().charge())
-            {
+            if self.budget.as_ref().is_some_and(|b| !b.charge()) {
                 return Err(ProviderError::Other(NEGOTIATION_SPENT.into()));
             }
-            let sent = tokio::select! {biased;()=self.cancel.cancelled()=>return Err(ProviderError::Cancelled),sent=tokio::time::timeout_at(watchdog,self.inner.client.execute(request))=>sent};
+            let later = self.budget.as_ref().is_some_and(|b| b.used() > 1);
+            let sent = tokio::select! {biased;()=self.cancel.cancelled()=>return Err(ProviderError::Cancelled),sent=tokio::time::timeout_at(self.horizon(watchdog, later),self.inner.client.execute(request))=>sent};
             let response = match sent {
                 Err(_) => return Err(timed_out()),
                 Ok(Ok(response)) => response,
@@ -397,8 +408,11 @@ impl Call {
                             crate::adapters::provider::classify_send_error(&error)
                         });
                     }
-                    self.backoff(retry::default_delay_ms(attempt), watchdog)
-                        .await?;
+                    self.backoff(
+                        retry::default_delay_ms(attempt),
+                        self.horizon(watchdog, true),
+                    )
+                    .await?;
                     ambiguous_retries += u32::from(
                         crate::adapters::provider::http_retry::possibly_billed_send(&error),
                     );
@@ -428,7 +442,7 @@ impl Call {
                 continue;
             }
             let headers = response.headers().clone();
-            let body = tokio::select! {biased;()=self.cancel.cancelled()=>return Err(ProviderError::Cancelled),body=tokio::time::timeout_at(watchdog,crate::adapters::provider::http_retry::bounded_text(response))=>body};
+            let body = tokio::select! {biased;()=self.cancel.cancelled()=>return Err(ProviderError::Cancelled),body=tokio::time::timeout_at(self.horizon(watchdog, true),crate::adapters::provider::http_retry::bounded_text(response))=>body};
             let (body, complete) = match body {
                 Err(_) => return Err(timed_out()),
                 Ok(body) => body.unwrap_or_default(),
@@ -442,10 +456,32 @@ impl Call {
                     !crate::adapters::provider::http_retry::resend_forbidden_after(status, &body)
                 })
                 .and_then(|n| n.on_rejection(status, &body, complete));
+            // Only when the encoded control changes: a correction that would send the
+            // same bytes again is no correction.
             if let Some(next) = corrected {
-                self.options.reasoning = next;
-                self.encode()?;
-                continue;
+                let mut candidate = self.options.clone();
+                candidate.reasoning = next;
+                let changed = request::encode(
+                    &self.messages,
+                    &candidate,
+                    &self.profile,
+                    project(&self.resolved)?,
+                    &self.replay_scope(),
+                )
+                .map_err(|_| {
+                    ProviderError::Other("Could not encode Cloud Code Assist request".into())
+                })?;
+                let same = self
+                    .request
+                    .as_ref()
+                    .and_then(|r| r.body())
+                    .and_then(|b| b.as_bytes())
+                    == Some(changed.as_slice());
+                if !same {
+                    self.options = candidate;
+                    self.encode()?;
+                    continue;
+                }
             }
             if retry::retry_status(status)
                 && attempt + 1 < attempts
@@ -460,7 +496,7 @@ impl Call {
                     let delay = hint
                         .unwrap_or_else(|| retry::default_delay_ms(attempt))
                         .min(retry::MAX_DELAY_MS);
-                    self.backoff(delay, watchdog).await?;
+                    self.backoff(delay, self.horizon(watchdog, true)).await?;
                     if status != 429
                         && !crate::adapters::responses::retry::admission_rejection(&headers, &body)
                         && !crate::adapters::responses::retry::request_body_read_timeout(
@@ -715,6 +751,7 @@ impl StreamingProvider for GeminiCliAdapter {
             request: None,
             headers: HeaderMap::new(),
             cancel,
+            budget: negotiation.as_ref().map(|n| n.budget()),
             negotiation,
         };
         call.encode()?;
@@ -757,6 +794,9 @@ impl StreamingProvider for GeminiCliAdapter {
     async fn abort(&self) -> Result<(), ProviderError> {
         self.inner.abort.abort().await;
         Ok(())
+    }
+    fn forget_learned_effort(&self, model: &str) -> bool {
+        self.inner.learning.forget(model)
     }
     fn provider_id(&self) -> String {
         PROVIDER_KIND.into()
@@ -1451,6 +1491,128 @@ mod tests {
                 adapter.effort_gate("gemini-3.1-pro-preview"),
                 None,
                 "effort is wired"
+            );
+        }
+
+        #[tokio::test]
+        async fn story22_4_a_correction_that_encodes_the_same_bytes_is_never_sent() {
+            // `gemini-2.0-flash` does not think: the effort encodes to the default's
+            // bytes, so dropping it changes nothing and no resend is made.
+            let (server, bodies) = serve(vec![names("thinkingBudget"), ok()]).await;
+            let store = Arc::new(LearnedStore::open(None));
+            let (_, result) = run(
+                &server,
+                &store,
+                "gemini-2.0-flash",
+                Reasoning::Effort(Effort::High),
+            )
+            .await;
+            assert!(result.is_err(), "the original rejection surfaces");
+            assert_eq!(bodies.lock().len(), 1);
+            assert!(store.is_empty());
+        }
+
+        #[tokio::test]
+        async fn story22_4_an_unattributed_recovery_on_an_unlisted_row_is_request_local() {
+            let odd = ResponseTemplate::new(400).set_body_json(serde_json::json!({"error":
+                {"code":400,"message":"Request contains an invalid argument.","status":"INVALID_ARGUMENT"}}));
+            let (server, bodies) = serve(vec![odd, ok()]).await;
+            let store = Arc::new(LearnedStore::open(None));
+            // An id no table lists: its capability is unknown, so the differential
+            // fallback recovers this request and learns nothing.
+            let (_, result) = run(
+                &server,
+                &store,
+                "gemini-9-unknown-preview",
+                Reasoning::Effort(Effort::High),
+            )
+            .await;
+            let chunks = result.unwrap();
+            assert_eq!(bodies.lock().len(), 2);
+            assert!(
+                chunks
+                    .iter()
+                    .any(|c| matches!(c, StreamChunk::Notice { .. }))
+            );
+            assert!(store.is_empty(), "an inference is never persisted");
+        }
+    }
+
+    // ── Story 22.4 round 2: the request's own allowance, whatever the negotiation does ──
+
+    mod allowance {
+        use super::*;
+        use crate::adapters::provider::http_retry::SendBudget;
+
+        async fn call(adapter: &GeminiCliAdapter, handle: &CredentialHandle) -> Call {
+            let resolved = handle.current().await.unwrap();
+            let mut call = Call {
+                inner: adapter.inner.clone(),
+                url: format!(
+                    "{}/v1internal:streamGenerateContent?alt=sse",
+                    adapter.inner.base
+                ),
+                messages: vec![user("hi")],
+                options: options("gemini-2.5-flash"),
+                profile: adapter.inner.profile("gemini-2.5-flash"),
+                tool_names: Default::default(),
+                resolved,
+                auth_retried: false,
+                request: None,
+                headers: HeaderMap::new(),
+                cancel: adapter.inner.abort.arm(),
+                negotiation: None,
+                budget: None,
+            };
+            call.encode().unwrap();
+            call
+        }
+
+        #[tokio::test]
+        async fn story22_4_a_spent_budget_refuses_a_send_with_no_negotiation_left() {
+            let (handle, _refresh, _dir) = stored_oauth(PROVIDER_KIND, false, identity()).await;
+            let (listener, origin) = loopback().await;
+            let adapter = GeminiCliAdapter::new(handle.clone(), origin).unwrap();
+            let mut call = call(&adapter, &handle).await;
+            // The negotiation is gone (a recovery drops it); the allowance is not.
+            call.budget = Some(Arc::new(SendBudget::new(
+                std::time::Instant::now() + Duration::from_secs(60),
+                0,
+            )));
+            let result = call.open(1).await;
+            assert!(matches!(result, Err(ProviderError::Other(_))), "{result:?}");
+            assert!(
+                listener.accept().now_or_never().is_none(),
+                "nothing was sent"
+            );
+            // An elapsed deadline refuses just the same (a replay after the window).
+            call.budget = Some(Arc::new(SendBudget::new(std::time::Instant::now(), 8)));
+            assert!(call.open(1).await.is_err());
+            assert!(listener.accept().now_or_never().is_none());
+        }
+
+        #[tokio::test]
+        async fn story22_4_a_wait_never_outlasts_the_requests_deadline() {
+            let (handle, _refresh, _dir) = stored_oauth(PROVIDER_KIND, false, identity()).await;
+            let (_listener, origin) = loopback().await;
+            let adapter = GeminiCliAdapter::new(handle.clone(), origin).unwrap();
+            let mut call = call(&adapter, &handle).await;
+            let watchdog = Instant::now() + Duration::from_secs(300);
+            assert_eq!(
+                call.horizon(watchdog, true),
+                watchdog,
+                "no budget, no deadline"
+            );
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            call.budget = Some(Arc::new(SendBudget::new(deadline, 8)));
+            assert!(
+                call.horizon(watchdog, true) < watchdog,
+                "a later wait answers to the deadline"
+            );
+            assert_eq!(
+                call.horizon(watchdog, false),
+                watchdog,
+                "the first send keeps its own timeout"
             );
         }
     }

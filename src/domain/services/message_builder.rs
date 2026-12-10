@@ -93,8 +93,9 @@ pub fn build_command_context_prefix(command: &ResolvedCommandContext) -> String 
 }
 
 /// Whether `model` (an id, optionally `vendor/`-prefixed) is a DeepSeek-family
-/// model: the only producers whose plain thinking a Chat endpoint wants echoed
-/// back (Story 22.0b).
+/// model: the only models a Chat endpoint is assumed to want its thinking
+/// echoed for (Story 22.0b). This names the DESTINATION's need; it never admits
+/// a producer: thinking is echoed only under a matching reasoning-origin marker.
 pub fn deepseek_family_model(model: &str) -> bool {
     model
         .rsplit('/')
@@ -146,13 +147,13 @@ pub fn build_api_messages_for(chat_messages: &[ChatMessage], turns: &[Turn]) -> 
                     _ => None,
                 })
                 .collect();
-            // Story 22.0b: plain thinking rides `reasoning_content` only from a
-            // producer recorded as a DeepSeek-family model (its turn's `model`).
-            // A foreign, unrecorded or turn-less producer is omitted, so no
-            // adapter can echo another model's thinking.
-            let echoable = turns_by_id
-                .get(cm.id.as_str())
-                .is_some_and(|turn| deepseek_family_model(&turn.model));
+            // Story 22.0b/22.4: plain thinking rides `reasoning_content` only from a
+            // producer that stamped its origin (provider, model, endpoint and
+            // credential scope) on the turn; the adapter echoes it only to a request
+            // of that same origin. A model NAME admits nothing: a local model called
+            // `deepseek-r1` is no DeepSeek producer. An unmarked turn is omitted.
+            let echoable =
+                |items: &[&ProviderReplayItem]| items.iter().any(|item| item.is_reasoning_origin());
             if let Some(spans) = response_spans(cm, &replay, &turns_by_id) {
                 let (mut calls, mut items) = (cm.tool_calls.as_slice(), replay.as_slice());
                 for span in spans {
@@ -163,7 +164,7 @@ pub fn build_api_messages_for(chat_messages: &[ChatMessage], turns: &[Turn]) -> 
                         &mut messages,
                         &mut pending_tool_results,
                         span.text.clone(),
-                        span.reasoning.clone().filter(|_| echoable),
+                        span.reasoning.clone().filter(|_| echoable(own_items)),
                         own_calls,
                         own_items,
                     );
@@ -179,7 +180,7 @@ pub fn build_api_messages_for(chat_messages: &[ChatMessage], turns: &[Turn]) -> 
                     ContentBlockType::Thinking(text) => Some(text.clone()),
                     _ => None,
                 })
-                .filter(|_| echoable);
+                .filter(|_| echoable(&replay));
             // Story 22.0b: thinking is never ordinary prompt text. A legacy
             // turn-backed row stored the old reasoning-then-prose fold as its
             // `content`; send the answer alone. Thinking travels only in the
@@ -651,14 +652,42 @@ mod tests {
         }
     }
 
-    /// `rows` plus a turn of id `id` that a DeepSeek-family model produced: the
-    /// recorded producer that lets a row's thinking ride `reasoning_content`.
-    fn produced_by_deepseek(rows: Vec<ChatMessage>, id: &str) -> Conversation {
-        let mut c = conversation(rows);
-        let mut turn = Turn::new("deepseek-v4-pro".into(), 0);
-        turn.id = crate::domain::models::TurnId(id.into());
-        c.turns.push(turn);
-        c
+    /// The origin marker a Chat producer stamps on a response.
+    fn origin() -> ProviderReplayItem {
+        ProviderReplayItem::reasoning_origin("deepseek", "deepseek-v4-pro", "scope")
+    }
+
+    /// `rows` with the row `id` stamped by its producer: each ProviderReplay-bearing
+    /// first response (or, for a spanless row, the row) carries a reasoning-origin
+    /// marker, so its thinking may ride `reasoning_content` (Story 22.4).
+    fn stamped(mut rows: Vec<ChatMessage>, id: &str) -> Conversation {
+        for row in rows.iter_mut().filter(|row| row.id == id) {
+            let has_spans = row
+                .content_blocks
+                .iter()
+                .any(|block| matches!(block, ContentBlockType::ResponseSpan(_)));
+            if has_spans {
+                // The marker is the first span's last replay item.
+                let at = row
+                    .content_blocks
+                    .iter()
+                    .position(|block| matches!(block, ContentBlockType::ProviderReplay(_)))
+                    .map_or(0, |first| first + 1);
+                row.content_blocks
+                    .insert(at, ContentBlockType::ProviderReplay(origin()));
+                if let Some(ContentBlockType::ResponseSpan(span)) = row
+                    .content_blocks
+                    .iter_mut()
+                    .find(|block| matches!(block, ContentBlockType::ResponseSpan(_)))
+                {
+                    span.replay += 1;
+                }
+            } else {
+                row.content_blocks
+                    .push(ContentBlockType::ProviderReplay(origin()));
+            }
+        }
+        conversation(rows)
     }
 
     #[test]
@@ -670,7 +699,7 @@ mod tests {
 
     #[test]
     fn spans_rebuild_one_message_per_response_with_its_own_calls_results_and_replay() {
-        let api = build_api_messages(&produced_by_deepseek(
+        let api = build_api_messages(&stamped(
             vec![user("go"), spanned_row(), user("next")],
             "row",
         ));
@@ -703,7 +732,7 @@ mod tests {
                     Some("T"),
                     vec!["A", "B"],
                     vec![],
-                    1
+                    2
                 ),
                 (MessageRole::User, "", None, vec![], vec!["A", "B"], 0),
                 (MessageRole::Assistant, "", None, vec!["C"], vec![], 1),
@@ -764,14 +793,14 @@ mod tests {
             }],
             ..Default::default()
         };
-        let api = build_api_messages(&produced_by_deepseek(
+        let api = build_api_messages(&stamped(
             vec![user("go"), row, only_notice, user("next")],
             "row",
         ));
         assert_eq!(api.len(), 7);
         assert_eq!(api[1].content, "V");
         assert_eq!(api[1].reasoning_content.as_deref(), Some("T"));
-        assert_eq!(api[1].provider_replay, vec![item("r1")]);
+        assert_eq!(api[1].provider_replay, vec![item("r1"), origin()]);
         assert_eq!(
             api[1]
                 .tool_uses
@@ -859,7 +888,7 @@ mod tests {
             tool_calls: vec![call("tc_1", None, Some("r")), call("tc_2", None, None)],
             ..Default::default()
         };
-        let api = build_api_messages(&produced_by_deepseek(vec![row, user("next")], "row"));
+        let api = build_api_messages(&stamped(vec![row, user("next")], "row"));
         assert_eq!(api.len(), 2);
         assert_eq!(api[0].content, "text");
         assert_eq!(api[0].reasoning_content.as_deref(), Some("think"));
@@ -1131,18 +1160,6 @@ mod thinking_hygiene_tests {
     }
 
     #[test]
-    fn only_a_deepseek_family_producer_may_carry_thinking_in_the_reasoning_field() {
-        use crate::domain::services::thinking_fixture::{PRODUCER, fallback_by, marked_by};
-        for build in [marked_by, fallback_by] {
-            let carries = |model: &str| build(model).iter().any(|m| m.reasoning_content.is_some());
-            assert!(carries(PRODUCER));
-            assert!(carries("deepseek-ai/DeepSeek-V4"));
-            assert!(!carries("claude-sonnet-4.6"));
-            assert!(!carries(""), "an unrecorded producer is omitted");
-        }
-    }
-
-    #[test]
     fn building_never_rewrites_the_stored_row() {
         let conversation = fallback_conversation();
         let before: Vec<String> = conversation
@@ -1157,5 +1174,34 @@ mod thinking_hygiene_tests {
             .map(|m| m.content.clone())
             .collect();
         assert_eq!(before, after);
+    }
+
+    /// Story 22.4: a model NAME admits nothing; only a stamped origin does.
+    #[test]
+    fn story22_4_thinking_rides_only_a_turn_that_stamped_its_origin() {
+        use crate::domain::services::thinking_fixture;
+        let carried =
+            |messages: Vec<Message>| messages.iter().any(|m| m.reasoning_content.is_some());
+        assert!(carried(thinking_fixture::marked()));
+        assert!(carried(thinking_fixture::fallback()));
+        for model in [
+            "deepseek-v4-pro",
+            "deepseek-r1",
+            "DeepSeek-Chat",
+            "vendor/deepseek-x",
+            "",
+        ] {
+            assert!(!carried(thinking_fixture::marked_by(model)), "{model:?}");
+            assert!(!carried(thinking_fixture::fallback_by(model)), "{model:?}");
+        }
+        // The marker rides the replay items the adapter matches against its own origin.
+        let stamped = thinking_fixture::marked();
+        assert!(stamped.iter().any(|m| m.provider_replay.iter().any(|i| {
+            i.is_reasoning_origin_for(
+                "deepseek",
+                thinking_fixture::PRODUCER,
+                thinking_fixture::ORIGIN_SCOPE,
+            )
+        })));
     }
 }

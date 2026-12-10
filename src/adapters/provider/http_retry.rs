@@ -264,6 +264,22 @@ pub(crate) async fn send_adopting_accounted(
     Ok(outcome)
 }
 
+/// Runs `work` under the request's absolute deadline, if it has a budget:
+/// `None` when the deadline passed first. Without a budget nothing is bounded.
+pub(crate) async fn by_deadline<F: std::future::Future>(
+    budget: Option<&SendBudget>,
+    work: F,
+) -> Option<F::Output> {
+    match budget {
+        Some(budget) => {
+            tokio::time::timeout_at(tokio::time::Instant::from_std(budget.deadline()), work)
+                .await
+                .ok()
+        }
+        None => Some(work.await),
+    }
+}
+
 /// One logical exchange, and the headers of an identity alternate that won.
 async fn exchange(
     client: &reqwest::Client,
@@ -287,10 +303,22 @@ async fn exchange(
             .try_clone()
             .ok_or_else(|| ProviderError::Other("Could not reuse request body".into()))
     };
+    let expired = || {
+        FailedSend::from(ProviderError::ConnectionFailed(
+            "Effort negotiation deadline passed".into(),
+        ))
+    };
     let mut retries = 0u32;
     loop {
         charge()?;
-        let response = match client.execute(reuse()?).await {
+        // The first send keeps its own timeouts; every later send, backoff and error
+        // body read of a negotiating request is bounded by its absolute deadline.
+        let sent = if retries == 0 && budget.is_none_or(|b| b.used() <= 1) {
+            Some(client.execute(reuse()?).await)
+        } else {
+            by_deadline(budget, client.execute(reuse()?)).await
+        };
+        let response = match sent.ok_or_else(expired)? {
             Ok(response) => response,
             Err(error) => {
                 if let Some(delay) =
@@ -301,7 +329,9 @@ async fn exchange(
                         })
                 {
                     retries += 1;
-                    tokio::time::sleep(retry::delay(delay)).await;
+                    by_deadline(budget, tokio::time::sleep(retry::delay(delay)))
+                        .await
+                        .ok_or_else(expired)?;
                     *ambiguous_retries += u8::from(possibly_billed_send(&error));
                     continue;
                 }
@@ -313,7 +343,7 @@ async fn exchange(
         }
         let mut status = response.status().as_u16();
         let mut headers = response.headers().clone();
-        let (mut body, mut complete) = read_body(response).await;
+        let (mut body, mut complete) = read_body(budget, response).await;
         // An identity alternate is a resend: a routed or limited call never makes
         // one after a status that may have been served.
         if matches!(status, 400 | 403)
@@ -329,7 +359,10 @@ async fn exchange(
             // omp: a resend that never answered settles nothing (the learned
             // identity stays); its transport error is retried like any other.
             charge()?;
-            match client.execute(resend).await {
+            match by_deadline(budget, client.execute(resend))
+                .await
+                .ok_or_else(expired)?
+            {
                 Ok(response) if response.status().is_success() => {
                     (alternate.settle)(true);
                     return Ok((Outcome::Success(response), Some(alternate.headers)));
@@ -338,7 +371,7 @@ async fn exchange(
                     (alternate.settle)(false);
                     status = response.status().as_u16();
                     headers = response.headers().clone();
-                    (body, complete) = read_body(response).await;
+                    (body, complete) = read_body(budget, response).await;
                 }
                 Err(error) => {
                     if let Some(delay) =
@@ -350,7 +383,9 @@ async fn exchange(
                             })
                     {
                         retries += 1;
-                        tokio::time::sleep(retry::delay(delay)).await;
+                        by_deadline(budget, tokio::time::sleep(retry::delay(delay)))
+                            .await
+                            .ok_or_else(expired)?;
                         *ambiguous_retries += u8::from(possibly_billed_send(&error));
                         continue;
                     }
@@ -363,7 +398,9 @@ async fn exchange(
             .filter(|_| !resend_forbidden_after(status, &body))
         {
             retries += 1;
-            tokio::time::sleep(retry::delay(delay)).await;
+            by_deadline(budget, tokio::time::sleep(retry::delay(delay)))
+                .await
+                .ok_or_else(expired)?;
             *ambiguous_retries += u8::from(status != 429);
             continue;
         }
@@ -381,10 +418,11 @@ async fn exchange(
 
 /// An error body; an unreadable one reads `unknown`, as the single-attempt
 /// transports always reported it.
-async fn read_body(response: reqwest::Response) -> (String, bool) {
-    bounded_text(response)
+async fn read_body(budget: Option<&SendBudget>, response: reqwest::Response) -> (String, bool) {
+    by_deadline(budget, bounded_text(response))
         .await
-        .unwrap_or_else(|_| ("unknown".to_owned(), false))
+        .and_then(Result::ok)
+        .unwrap_or_else(|| ("unknown".to_owned(), false))
 }
 
 #[cfg(test)]
@@ -604,5 +642,24 @@ mod tests {
                 "routed = {routed}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn story22_4_work_past_the_requests_deadline_is_cut_off_and_unbudgeted_work_is_not() {
+        let slow = || tokio::time::sleep(std::time::Duration::from_secs(30));
+        assert!(by_deadline(None, async { 7 }).await == Some(7));
+        let open = SendBudget::new(
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+            8,
+        );
+        assert_eq!(by_deadline(Some(&open), async { 7 }).await, Some(7));
+        let tight = SendBudget::new(
+            std::time::Instant::now() + std::time::Duration::from_millis(30),
+            8,
+        );
+        assert!(
+            by_deadline(Some(&tight), slow()).await.is_none(),
+            "a backoff or body read is cut off"
+        );
     }
 }

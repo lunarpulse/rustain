@@ -303,6 +303,11 @@ impl OpenAiRequest {
         // assistant turn). Everywhere else it never reaches the request.
         let echo_reasoning = compat.echo_reasoning_content
             && (!options.tools.is_empty() || messages.iter().any(|m| !m.tool_uses.is_empty()));
+        // Only a message that carries a reasoning-origin marker (the adapter matched
+        // it to this request's provider, model and scope) is echoed.
+        let echoes = |msg: &Message| {
+            echo_reasoning && msg.provider_replay.iter().any(|i| i.is_reasoning_origin())
+        };
         for msg in messages {
             let role = match msg.role {
                 MessageRole::User => "user",
@@ -369,7 +374,7 @@ impl OpenAiRequest {
                         content,
                         tool_calls,
                         tool_call_id: None,
-                        reasoning_content: msg.reasoning_content.clone().filter(|_| echo_reasoning),
+                        reasoning_content: msg.reasoning_content.clone().filter(|_| echoes(msg)),
                     });
                 }
             } else {
@@ -399,7 +404,7 @@ impl OpenAiRequest {
                     content,
                     tool_calls,
                     tool_call_id: None,
-                    reasoning_content: msg.reasoning_content.clone().filter(|_| echo_reasoning),
+                    reasoning_content: msg.reasoning_content.clone().filter(|_| echoes(msg)),
                 });
             }
         }
@@ -892,8 +897,15 @@ mod thinking_goldens {
     }
 
     #[test]
-    fn a_foreign_or_unrecorded_producer_is_never_echoed() {
-        for model in ["claude-sonnet-4.6", "gpt-6.1-sol", ""] {
+    fn a_foreign_unrecorded_or_unstamped_producer_is_never_echoed() {
+        // A model NAME admits nothing: `deepseek-r1` on a local endpoint stamped no origin.
+        for model in [
+            "claude-sonnet-4.6",
+            "gpt-6.1-sol",
+            "",
+            "deepseek-r1",
+            "deepseek-v4-pro",
+        ] {
             for messages in [
                 thinking_fixture::marked_by(model),
                 thinking_fixture::fallback_by(model),

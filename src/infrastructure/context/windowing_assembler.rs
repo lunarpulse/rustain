@@ -919,8 +919,8 @@ mod tests {
     fn active_block_rebuilds_a_marked_turn_with_reasoning_per_span() {
         use crate::domain::models::turn::ResponseMark;
         let mut last = assistant_turn(60 * MIN + 1000, "", &[("Edit", "src/parser/d.rs")]);
-        // The thinking rides `reasoning_content` only from a recorded
-        // DeepSeek-family producer (Story 22.0b).
+        // The thinking rides `reasoning_content` only from a producer that stamped
+        // its origin (Story 22.0b/22.4).
         last.model = "deepseek-v4-pro".into();
         last.push_part(|id| TurnPart::Reasoning {
             id,
@@ -931,6 +931,14 @@ mod tests {
         last.push_part(|id| TurnPart::Prose {
             id,
             text: "parser d".into(),
+        });
+        last.push_part(|id| TurnPart::ProviderReplay {
+            id,
+            item: crate::domain::models::ProviderReplayItem::reasoning_origin(
+                "deepseek",
+                "deepseek-v4-pro",
+                "scope",
+            ),
         });
         let end = last.parts.len();
         last.responses.push(ResponseMark {

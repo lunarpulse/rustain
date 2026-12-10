@@ -293,6 +293,33 @@ pub fn announce(
     state.needs_redraw = true;
 }
 
+/// `/effort forget`: drop what a provider's rejections taught about the next turn's
+/// model on the active endpoint and credential (Story 22.4). The notice is fixed
+/// text; the cached chip is recomputed against the catalogue below the learned layer.
+pub fn forget_learned(state: &mut TuiState, info: &dyn ProviderInfoPort, config: &AppConfig) {
+    let model = next_model(state, config).to_owned();
+    let held = info
+        .get_provider(&info.active_delegate_id())
+        .is_some_and(|provider| {
+            let delegate = provider.delegate(None);
+            let serving: &dyn crate::domain::ports::StreamingProvider =
+                delegate.as_deref().unwrap_or(provider.as_ref());
+            serving.forget_learned_effort(&model)
+        });
+    state.effort_view.invalidate();
+    notifications::info(
+        state,
+        NoticeSource::Model,
+        if held {
+            "Forgot what was learned about this model's effort."
+        } else {
+            "Nothing was learned about this model's effort."
+        }
+        .to_owned(),
+    );
+    state.needs_redraw = true;
+}
+
 /// Say why `Ctrl+X f` / `/effort` changed nothing.
 pub fn refuse(state: &mut TuiState, message: String) {
     notifications::info(state, NoticeSource::Model, message);
