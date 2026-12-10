@@ -539,6 +539,7 @@ fn validation_config(server: &MockServer) -> rustain::domain::models::ProviderCo
         discover_models: false,
         model_filter: vec![],
         cache_ttl_seconds: 0,
+        effort_dialect: None,
     }
 }
 

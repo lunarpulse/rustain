@@ -231,6 +231,7 @@ async fn k01_reducer_persists_replay_across_local_reload_and_never_leaves_codex(
             discover_models: false,
             model_filter: vec![],
             cache_ttl_seconds: 3600,
+            effort_dialect: None,
         },
     )
     .unwrap();

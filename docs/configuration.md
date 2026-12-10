@@ -525,9 +525,39 @@ How the value is used depends on what rustain knows about the model:
   and sent back byte for byte, only to the same model, account and system
   prompt/tool set; if it cannot be (another account or model), that request runs
   without thinking and says so. With `effort` unset nothing changes.
-- **Gemini, Ollama, DeepSeek, Moonshot and Google endpoints, and Copilot's
-  Claude models.** Their effort fields are not supported yet: nothing is sent and
-  the run reports it.
+- **Gemini (Cloud Code Assist).** The tier picks `thinkingLevel` (level models)
+  or a `thinkingBudget` (1024, 4096, 8192, 16384 for `minimal` … `high`, added to
+  the output limit like the default's). Each model publishes its own tiers: the
+  Pro level models offer `low` and `high`, Flash level models all four, 2.5 Pro
+  the four budgets. A tier above `high` is replaced by `high`. `off` is a zero
+  budget (2.5 Flash) or the model's lowest level where thinking is mandatory.
+  `default` sends exactly what Gemini sent before.
+- **Ollama.** A tier is sent as `think: "<tier>"`, `off` as `think: false`.
+  The tiers come from the model's `/api/show` `thinking.values`: named levels are
+  offered exactly; `[false]` marks a model that does not think; boolean values
+  (or a `thinking` capability without a list) make a toggle with no tiers; absent
+  metadata is unknown. The model's `message.thinking` is shown as its thinking.
+  A server answering `"<model>" does not support thinking` (HTTP 400) is resent
+  without `think` and the model is remembered as not reasoning.
+- **DeepSeek, Moonshot and other named Chat endpoints.** DeepSeek sends
+  `thinking: {type: enabled|disabled}` and `reasoning_effort` (`minimal`/`low` →
+  `low`, `medium`/`high`/`xhigh` → `high`, `max` → `max`, the vendor's own
+  mapping); every earlier `reasoning_content` is echoed while tools are in play.
+  Moonshot sends `reasoning_effort` the same way and `thinking: {type: disabled}`
+  for `off`. For another `openai-compatible` endpoint name its dialect:
+
+  ```toml
+  [provider.glm]
+  kind = "openai-compatible"
+  base_url = "https://example.invalid/v1"
+  effort_dialect = "zai"   # openai | deepseek | zai | dashscope | moonshot
+  ```
+
+  `zai` sends `thinking: {type: enabled|disabled}` and `dashscope` sends
+  `enable_thinking: true|false`; neither has tiers, so any tier means "on". Without
+  `effort_dialect` such an endpoint takes the OpenAI enum as before. Google's
+  OpenAI-compatible endpoint and Copilot's Claude models are not supported yet:
+  nothing is sent and the run reports it.
 
 Whenever the value used differs from the one asked for, or is sent unverified,
 the turn says so: a notification in the TUI, a line on stderr for `ask`
@@ -553,8 +583,8 @@ other two. `can_disable` alone, on a model with no known tiers, assumes `low`,
 Request fields: Chat Completions sends `"reasoning_effort"` (`"none"` for `off`);
 OpenRouter's Chat sends `"reasoning": {"effort": …}`; Responses requests (generic,
 xAI, OpenRouter, Copilot) send `"reasoning": {"effort": …}`. A tier replaces
-`temperature` in the request. DeepSeek, Moonshot and Google endpoints and the
-other providers' own dialects are not covered yet (the run reports that).
+`temperature` in the request. The Gemini, Ollama and named Chat dialects send
+the fields listed above.
 
 The effort is read once when a turn starts and every request of that turn's tool
 loop uses it; a change applies from the next turn. A failover replacement model
@@ -569,7 +599,8 @@ routes, so the first request after a change may cost more than the next ones.
 #### When a provider rejects the effort
 
 For an explicit tier (`minimal` … `max`) on the OpenAI-family routes (OpenAI,
-OpenAI-compatible and Groq Chat, OpenRouter, xAI, Copilot), a provider that
+OpenAI-compatible and Groq Chat, OpenRouter, xAI, Copilot), the named Chat
+dialects, Ollama and Gemini Cloud Code Assist, a provider that
 rejects the effort before it has answered is handled once per request, in the
 background:
 

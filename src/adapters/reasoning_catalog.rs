@@ -141,6 +141,19 @@ pub fn bundled_reasoning(kind: &str, model_id: &str) -> Option<ReasoningFact> {
             | "grok-4.20-beta-latest-non-reasoning" => Some(ReasoningCapability::NonReasoning),
             _ => None,
         },
+        // DeepSeek V4 documents `low`/`high`/`max`, mapping the other tiers (minimal →
+        // low, medium/xhigh → high); thinking can be switched off. Moonshot Kimi
+        // K2.6 documents `thinking.type` only: a toggle, no tiers.
+        "deepseek" => match model_id {
+            "deepseek-v4-pro" | "deepseek-v4-flash" | "deepseek-flash" => {
+                Some(reasons(&Effort::ALL, Some(Effort::High), true))
+            }
+            _ => None,
+        },
+        "moonshot" => match model_id {
+            "kimi-k2.6" => Some(reasons(&[], None, true)),
+            _ => None,
+        },
         _ => None,
     }?;
     Some(ReasoningFact::new(capability, CapabilitySource::Bundled))
@@ -191,5 +204,23 @@ mod tests {
         assert!(!tiers("claude-opus-4-6").contains(Effort::Xhigh));
         assert!(anthropic_row("claude-opus-4-7").unwrap().0.rejects_sampling);
         assert_eq!(bundled_reasoning("openai", "claude-opus-4-7"), None);
+    }
+
+    #[test]
+    fn story22_4_deepseek_and_moonshot_rows_are_exact_ids() {
+        let get = |kind, id| bundled_reasoning(kind, id).map(|f| f.capability);
+        for id in ["deepseek-v4-pro", "deepseek-v4-flash", "deepseek-flash"] {
+            assert_eq!(
+                get("deepseek", id),
+                Some(reasons(&Effort::ALL, Some(Effort::High), true)),
+                "{id}"
+            );
+        }
+        assert_eq!(get("deepseek", "deepseek-v4-pro-max"), None);
+        assert_eq!(get("deepseek", "deepseek-chat"), None);
+        // Kimi K2.6 takes the thinking object only: it reasons, offers no tier, can be disabled.
+        assert_eq!(get("moonshot", "kimi-k2.6"), Some(reasons(&[], None, true)));
+        assert_eq!(get("moonshot", "kimi-k2.7-code"), None);
+        assert_eq!(get("openai", "deepseek-v4-pro"), None);
     }
 }

@@ -169,7 +169,7 @@ pub use config::OperatorEffort;
 pub use config::RuntimeConfig;
 #[allow(unused_imports)]
 pub use config::{
-    AuthHeaderScheme, AutoApprovePolicy, DaemonConfig, MarkdownConfig, MouseConfig,
+    AuthHeaderScheme, AutoApprovePolicy, DaemonConfig, EffortDialect, MarkdownConfig, MouseConfig,
     NotificationTtlSecs, NotificationsConfig, OnboardingConfig, ProviderConfig, ReasoningDisplay,
     SandboxConfig, SearchConfig, SubTaskFailurePolicy, SubagentIsolation, SubagentsConfig,
     ToolProgressConfig,

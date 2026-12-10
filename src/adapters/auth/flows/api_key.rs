@@ -43,6 +43,7 @@ pub(super) async fn verify(provider: &str, ctx: &FlowCtx, key: &str) -> Result<b
                 discover_models: false,
                 model_filter: vec![],
                 cache_ttl_seconds: 0,
+                effort_dialect: None,
             }
         }
     };

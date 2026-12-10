@@ -172,6 +172,7 @@ pub(crate) fn resolve_provider(
                 discover_models: false,
                 model_filter: vec![],
                 cache_ttl_seconds: 0,
+                effort_dialect: None,
             });
         return Ok((meta.display_name.into(), meta.requires_key, config));
     }

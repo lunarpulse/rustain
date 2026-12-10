@@ -41,6 +41,14 @@ pub enum Route {
     XaiResponses,
     /// A Groq Chat endpoint.
     GroqChat,
+    /// Gemini `generateContent` on the native API or Vertex: the G1/G2 matchers.
+    /// (Story 22.4: no adapter in this repository speaks it yet.)
+    GeminiNative,
+    /// Gemini Cloud Code Assist: no body of its own was captured, so only the
+    /// attributed and differential fallbacks apply; G1/G2 never do (Story 22.4).
+    GeminiCca,
+    /// Ollama's native `/api/chat` (the L1 matcher).
+    OllamaChat,
     /// Any other route: the attributed and differential fallbacks only.
     Other,
 }
@@ -52,6 +60,9 @@ pub enum Rule {
     OpenAiResponsesControl,
     XaiControl,
     GroqControl,
+    GeminiBudgetAndLevel,
+    GeminiBudgetUnsupported,
+    OllamaNoThinking,
     AttributedField,
     Differential,
 }
@@ -63,6 +74,9 @@ impl Rule {
             Rule::OpenAiResponsesControl => "openai-responses-control",
             Rule::XaiControl => "xai-control",
             Rule::GroqControl => "groq-control",
+            Rule::GeminiBudgetAndLevel => "gemini-budget-and-level",
+            Rule::GeminiBudgetUnsupported => "gemini-budget-unsupported",
+            Rule::OllamaNoThinking => "ollama-no-thinking",
             Rule::AttributedField => "attributed-field",
             Rule::Differential => "differential",
         }
@@ -79,6 +93,18 @@ pub enum Learn {
     },
     /// The effort control itself is not accepted for this model.
     ControlUnsupported,
+    /// The server says the model does not think at all (Ollama L1).
+    NonReasoning,
+}
+
+/// The thinking control a Gemini request carries (native/Vertex): a rejection
+/// that names the other one moves the request to this one, the effort unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mechanism {
+    /// `thinkingLevel`.
+    Level,
+    /// `thinkingBudget`.
+    Budget,
 }
 
 /// A newly learned fact, ready to store and announce.
@@ -108,6 +134,10 @@ pub struct Negotiation {
     sent: Vec<Reasoning>,
     /// No layer knows this model's capability (the differential fallback applies).
     unknown: bool,
+    /// The control the caller's profile says this model takes (native Gemini).
+    model_mechanism: Option<Mechanism>,
+    /// The control a correction moved the request to; sent at most once.
+    mechanism: Option<Mechanism>,
     corrections: u8,
     /// Charged by every physical send of this request, wherever it is made.
     budget: std::sync::Arc<crate::adapters::provider::http_retry::SendBudget>,
@@ -136,6 +166,8 @@ impl Negotiation {
             requested,
             sent: vec![sent],
             unknown: !capability_known,
+            model_mechanism: None,
+            mechanism: None,
             corrections: 0,
             budget: std::sync::Arc::new(crate::adapters::provider::http_retry::SendBudget::new(
                 Instant::now() + NEGOTIATION_DEADLINE,
@@ -155,6 +187,19 @@ impl Negotiation {
 
     pub fn key(&self) -> Option<&crate::adapters::effort_store::LearnKey> {
         self.key.as_ref()
+    }
+
+    /// The thinking control this model's profile takes (native/Vertex Gemini):
+    /// what a "both controls together" rejection (G1) moves the request to.
+    pub fn with_model_mechanism(mut self, mechanism: Mechanism) -> Self {
+        self.model_mechanism = Some(mechanism);
+        self
+    }
+
+    /// The control the last correction moved the request to, if it was a
+    /// mechanism correction (the effort stays what was sent).
+    pub fn mechanism(&self) -> Option<Mechanism> {
+        self.mechanism
     }
 
     /// The send budget every physical send of this request charges.
@@ -183,6 +228,16 @@ impl Negotiation {
         let Reasoning::Effort(current_tier) = current else {
             return None;
         };
+        // A mechanism correction changes the control, not the effort; the effort
+        // stays and nothing is learned from it (it names no capability).
+        if let Some(mechanism) = self.mechanism_correction(&parsed, inspected) {
+            if self.mechanism.is_some() {
+                return None;
+            }
+            self.corrections += 1;
+            self.mechanism = Some(mechanism);
+            return Some(current);
+        }
         let (rule, learn, next) = self.decide(&parsed, inspected, current_tier)?;
         // A correction must change the request, and never repeat a decision.
         if next == current || self.sent.contains(&next) {
@@ -337,8 +392,58 @@ impl Negotiation {
                 Learn::ControlUnsupported,
                 Reasoning::ModelDefault,
             )),
-            Route::Other => None,
+            // Ollama's server source: HTTP 400 and the sole string `error`
+            // `"<model>" does not support thinking`, the model Go-quoted [S]. The
+            // text must be exactly that for the model this request named.
+            Route::OllamaChat => (parsed.top_level_string_error
+                && go_quoted(&self.model).is_some_and(|quoted| {
+                    message == format!("{quoted} does not support thinking")
+                }))
+            .then_some((
+                Rule::OllamaNoThinking,
+                Learn::NonReasoning,
+                Reasoning::ModelDefault,
+            )),
+            // G1/G2 are mechanism corrections (`mechanism_correction`); CCA has no
+            // captured body, so both fall to the attributed/differential fallbacks.
+            Route::GeminiNative | Route::GeminiCca | Route::Other => None,
         }
+    }
+
+    /// Gemini native/Vertex only (evidence 09 G1, G2): the rejection names the
+    /// thinking control the request carried; the other one is used instead.
+    fn mechanism_correction(&self, parsed: &Parsed, text: &str) -> Option<Mechanism> {
+        if self.route != Route::GeminiNative || never_match(parsed, text) {
+            return None;
+        }
+        let message = parsed.message.as_deref()?;
+        // G2 [reported; literal JSON]: `error.status` INVALID_ARGUMENT.
+        if parsed.status.as_deref() == Some("INVALID_ARGUMENT")
+            && message.starts_with(
+                "Thinking budget is not supported for this model. Use thinking level instead.",
+            )
+        {
+            return Some(Mechanism::Level);
+        }
+        // G1 [reported; application-wrapped]: the message is an SSE frame carrying the
+        // provider's own error; both controls were sent, the model's own one stays.
+        let inner = message
+            .strip_prefix("data:")
+            .and_then(|frame| serde_json::from_str::<Value>(frame.trim()).ok())
+            .and_then(|frame| {
+                frame
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+        inner
+            .as_deref()
+            .unwrap_or(message)
+            .starts_with(
+                "Unable to submit request because thinking_budget and thinking_level are not supported together",
+            )
+            .then_some(self.model_mechanism)
+            .flatten()
     }
 
     fn names_effort(&self, param: &str) -> bool {
@@ -375,6 +480,16 @@ fn levels(list: &str) -> Option<(EffortSet, bool)> {
     (!efforts.is_empty()).then(|| (EffortSet::of(efforts), none))
 }
 
+/// Go's `%q` of a model id, only for ids made of characters it never escapes;
+/// any other id is no match (fails closed rather than re-implementing escaping).
+fn go_quoted(model: &str) -> Option<String> {
+    let plain = !model.is_empty()
+        && model.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/' | b'@' | b'+')
+        });
+    plain.then(|| format!("\"{model}\""))
+}
+
 /// The inspected prefix of a body, cut on a character boundary.
 pub(crate) fn bounded(body: &str) -> &str {
     if body.len() <= MAX_INSPECTED_BYTES {
@@ -394,6 +509,8 @@ struct Parsed {
     param: Option<String>,
     code: Option<String>,
     kind: Option<String>,
+    /// `error.status` (Google's canonical status).
+    status: Option<String>,
     /// `error` was a bare string at the top level (xAI).
     top_level_string_error: bool,
 }
@@ -415,6 +532,7 @@ fn parse(text: &str) -> Parsed {
             param: str_of(error, "param"),
             code: str_of(error, "code"),
             kind: str_of(error, "type"),
+            status: str_of(error, "status"),
             top_level_string_error: false,
         },
         _ => Parsed {
@@ -422,6 +540,7 @@ fn parse(text: &str) -> Parsed {
             param: str_of(&value, "param"),
             code: str_of(&value, "code"),
             kind: str_of(&value, "type"),
+            status: str_of(&value, "status"),
             top_level_string_error: false,
         },
     }
@@ -667,6 +786,7 @@ impl Learning {
                     can_disable,
                 },
                 Learn::ControlUnsupported => LearnedFact::ControlUnsupported,
+                Learn::NonReasoning => LearnedFact::NonReasoning,
             };
             self.store()
                 .record(key, fact, learned.rule.id(), learned.inferred, catalogue);
@@ -678,6 +798,7 @@ impl Learning {
                 adjustment: match learned.learn {
                     Learn::Levels { .. } => Adjustment::ProviderListedLevels,
                     Learn::ControlUnsupported => Adjustment::ProviderRejectedEffort,
+                    Learn::NonReasoning => Adjustment::NotApplicable,
                 },
             },
         }
@@ -1077,5 +1198,203 @@ mod tests {
         // An elapsed deadline refuses both.
         let expired = crate::adapters::provider::http_retry::SendBudget::new(Instant::now(), 8);
         assert!(!expired.charge());
+    }
+
+    // ── Story 22.4: Gemini and Ollama matchers ─────────────────────────────
+    // Fixtures carry their evidence tier (evidence 09 §2): G1 [reported;
+    // application-wrapped], G2 [reported; literal JSON], L1 [server-source
+    // construction; the body is built from the Go format, not captured]; the
+    // CCA attribution body is [synthetic] — no Cloud Code Assist rejection has
+    // been captured.
+
+    /// G2 [reported; literal JSON; Vertex].
+    const G2: &str = r#"{"error":{"code":400,"message":"Thinking budget is not supported for this model. Use thinking level instead. See https://ai.google.dev/gemini-api/docs/thinking for details.","status":"INVALID_ARGUMENT"}}"#;
+    /// G1 [reported; the application wrapper around a provider SSE frame].
+    fn g1() -> String {
+        serde_json::json!({"error": {
+            "message": "data: {\"error\": {\"message\": \"Unable to submit request because thinking_budget and thinking_level are not supported together.. Learn more: https://cloud.google.com/vertex-ai/generative-ai/docs/model-reference/gemini\", \"type\": \"api_error\", \"code\": 400}}\n\n",
+            "code": 400, "status": "Bad Request"}, "status": 400,
+            "modelId": "gemini-3-pro-preview", "providerId": "gemini"})
+        .to_string()
+    }
+    /// L1 [server-source construction].
+    fn l1(model: &str) -> String {
+        serde_json::json!({"error": format!("\"{model}\" does not support thinking")}).to_string()
+    }
+    /// [synthetic] An attributed Google-style rejection naming a thinking field.
+    const GEMINI_FIELD: &str = r#"{"error":{"code":400,"message":"Unknown name 'thinkingLevel' at 'request.generation_config.thinking_config': Cannot find field.","status":"INVALID_ARGUMENT"}}"#;
+    const GEMINI: &[&str] = &["thinkingConfig", "thinkingLevel", "thinkingBudget"];
+    const OLLAMA: &[&str] = &["think"];
+
+    fn named(
+        route: Route,
+        fields: &'static [&'static str],
+        model: &str,
+        known: bool,
+    ) -> Negotiation {
+        Negotiation::new(route, fields, model, Reasoning::Effort(Effort::High), known).unwrap()
+    }
+
+    #[test]
+    fn story22_4_g2_moves_a_native_gemini_request_to_the_level_with_the_effort_unchanged() {
+        let mut n = named(Route::GeminiNative, GEMINI, "gemini-3-pro-preview", true);
+        assert_eq!(
+            n.on_rejection(400, G2, true),
+            Some(Reasoning::Effort(Effort::High)),
+            "the effort stays; the control changes"
+        );
+        assert_eq!(n.mechanism(), Some(Mechanism::Level));
+        assert!(
+            n.accepted().is_none(),
+            "a mechanism names no capability: nothing is learned"
+        );
+        // One mechanism correction per request: the same rejection again is final.
+        assert_eq!(n.on_rejection(400, G2, true), None);
+    }
+
+    #[test]
+    fn story22_4_g1_keeps_the_control_the_models_own_profile_takes() {
+        let mut n = named(Route::GeminiNative, GEMINI, "gemini-3-pro-preview", true)
+            .with_model_mechanism(Mechanism::Level);
+        assert_eq!(
+            n.on_rejection(400, &g1(), true),
+            Some(Reasoning::Effort(Effort::High))
+        );
+        assert_eq!(n.mechanism(), Some(Mechanism::Level));
+        let mut n = named(Route::GeminiNative, GEMINI, "gemini-2.5-pro", true)
+            .with_model_mechanism(Mechanism::Budget);
+        assert!(n.on_rejection(400, &g1(), true).is_some());
+        assert_eq!(n.mechanism(), Some(Mechanism::Budget));
+        // Without the profile's own control there is nothing to keep: no correction.
+        let mut n = named(Route::GeminiNative, GEMINI, "gemini-3-pro-preview", true);
+        assert_eq!(n.on_rejection(400, &g1(), true), None);
+        // A wrapper that is not a provider frame is not G1.
+        let other = serde_json::json!({"error": {"message":
+            "data: {\"error\": {\"message\": \"something else entirely\"}}"}})
+        .to_string();
+        let mut n = named(Route::GeminiNative, GEMINI, "gemini-3-pro-preview", true)
+            .with_model_mechanism(Mechanism::Level);
+        assert_eq!(n.on_rejection(400, &other, true), None);
+    }
+
+    #[test]
+    fn story22_4_g1_and_g2_never_apply_to_cloud_code_assist_or_other_routes() {
+        for route in [Route::GeminiCca, Route::Other, Route::OpenAiChat] {
+            for body in [G2.to_owned(), g1()] {
+                // A known model is never guessed at.
+                let mut n = named(route, GEMINI, "gemini-3-pro-preview", true)
+                    .with_model_mechanism(Mechanism::Level);
+                assert_eq!(n.on_rejection(400, &body, true), None, "{route:?}");
+                assert_eq!(n.mechanism(), None);
+                // An unknown one falls to the differential fallback: drop the control.
+                let mut n = named(route, GEMINI, "gemini-3-pro-preview", false)
+                    .with_model_mechanism(Mechanism::Level);
+                assert_eq!(
+                    n.on_rejection(400, &body, true),
+                    Some(Reasoning::ModelDefault)
+                );
+                assert_eq!(n.accepted().unwrap().rule, Rule::Differential);
+                assert_eq!(n.mechanism(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn story22_4_cloud_code_assist_uses_the_attributed_fallback_for_a_named_thinking_field() {
+        let mut n = named(Route::GeminiCca, GEMINI, "gemini-3-flash-preview", true);
+        assert_eq!(
+            n.on_rejection(400, GEMINI_FIELD, true),
+            Some(Reasoning::ModelDefault)
+        );
+        let learned = n.accepted().unwrap();
+        assert_eq!(
+            (learned.rule, learned.learn),
+            (Rule::AttributedField, Learn::ControlUnsupported)
+        );
+        // A budget or level rejection that names no thinking field on a known row is not ours.
+        let mut n = named(Route::GeminiCca, GEMINI, "gemini-3-flash-preview", true);
+        assert_eq!(n.on_rejection(400, r#"{"error":{"code":400,"message":"Invalid JSON payload","status":"INVALID_ARGUMENT"}}"#, true), None);
+    }
+
+    #[test]
+    fn story22_4_l1_matches_only_the_exact_text_for_the_exact_model() {
+        let mut n = named(Route::OllamaChat, OLLAMA, "gpt-oss:20b", true);
+        assert_eq!(
+            n.on_rejection(400, &l1("gpt-oss:20b"), true),
+            Some(Reasoning::ModelDefault)
+        );
+        let learned = n.accepted().unwrap();
+        assert_eq!(
+            (learned.rule, learned.learn),
+            (Rule::OllamaNoThinking, Learn::NonReasoning)
+        );
+        assert!(
+            !learned.inferred,
+            "L1 is attributed by the server's own text"
+        );
+        // Another model's text, a longer message, or the shape on another route is no L1.
+        let mut n = named(Route::OllamaChat, OLLAMA, "gpt-oss:20b", true);
+        assert_eq!(n.on_rejection(400, &l1("llama3"), true), None);
+        let longer =
+            serde_json::json!({"error": "\"gpt-oss:20b\" does not support thinking, retry later"})
+                .to_string();
+        assert_eq!(n.on_rejection(400, &longer, true), None);
+        let mut n = named(Route::Other, OLLAMA, "gpt-oss:20b", true);
+        assert_eq!(n.on_rejection(400, &l1("gpt-oss:20b"), true), None);
+        // The object envelope is not Ollama's.
+        let mut n = named(Route::OllamaChat, OLLAMA, "gpt-oss:20b", true);
+        let enveloped =
+            serde_json::json!({"error": {"message": "\"gpt-oss:20b\" does not support thinking"}})
+                .to_string();
+        assert_eq!(n.on_rejection(400, &enveloped, true), None);
+    }
+
+    #[test]
+    fn story22_4_l1_fails_closed_for_a_model_id_go_would_escape() {
+        // A model id with a quote or control character would be escaped by `%q`; the
+        // matcher does not re-implement the escaping, so it never matches such an id.
+        for model in ["we\"ird", "a\\b", "new\nline", "ünï", ""] {
+            let body =
+                serde_json::json!({"error": format!("\"{model}\" does not support thinking")})
+                    .to_string();
+            let mut n = named(Route::OllamaChat, OLLAMA, model, true);
+            assert_eq!(n.on_rejection(400, &body, true), None, "{model:?}");
+        }
+    }
+
+    #[test]
+    fn story22_4_the_learned_non_reasoning_notice_says_so_in_fixed_words() {
+        use crate::adapters::effort_store::LearnedStore;
+        let store = std::sync::Arc::new(LearnedStore::open(None));
+        let learning =
+            Learning::with_store(store.clone(), "ollama", "chat", Route::OllamaChat, OLLAMA);
+        let key = crate::adapters::effort_store::LearnKey {
+            provider: "ollama".into(),
+            scope: "s".into(),
+            model: "m".into(),
+            dialect: "chat",
+        };
+        let notice = learning.learn(
+            Some(&key),
+            None,
+            Learned {
+                rule: Rule::OllamaNoThinking,
+                learn: Learn::NonReasoning,
+                requested: Effort::High,
+                effective: Reasoning::ModelDefault,
+                inferred: false,
+            },
+        );
+        let crate::domain::models::StreamChunk::Notice { notice } = notice else {
+            panic!("a notice")
+        };
+        assert_eq!(
+            notice.adjustment,
+            crate::domain::models::reasoning::Adjustment::NotApplicable
+        );
+        assert_eq!(
+            store.lookup_at(&key, None, 5).map(|f| f.capability),
+            Some(ReasoningCapability::NonReasoning)
+        );
     }
 }

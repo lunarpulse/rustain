@@ -174,6 +174,7 @@ async fn gemini_cli_rows_stay_home_and_a_login_only_kind_serves_its_login_alone(
         discover_models: true,
         model_filter: vec!["*".into()],
         cache_ttl_seconds: 3600,
+        effort_dialect: None,
     };
     let before = server.received_requests().await.unwrap().len();
     assert_locked(

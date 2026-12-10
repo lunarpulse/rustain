@@ -26,8 +26,9 @@
 //! OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 //! SOFTWARE.
 
-use super::profile::{Effort, EffortRoutes, GeminiModelProfile, Thinking};
+use super::profile::{CANONICAL, EffortRoutes, GeminiModelProfile, Thinking};
 use crate::adapters::responses::request::NON_VISION_IMAGE_PLACEHOLDER;
+use crate::domain::models::reasoning::{Effort, Reasoning, resolve_reasoning};
 use crate::domain::models::{CompletionOptions, ImageAttachment, Message, MessageRole};
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
@@ -262,7 +263,16 @@ fn generation<'p>(
         max_output_tokens,
         thinking_config,
     };
-    if let Some(effort) = mandatory_effort(profile) {
+    // The caller's effort, clamped to what the row offers (a no-op for a value the
+    // resolver already clamped), else the row's mandatory default (omp
+    // `normalizeMandatoryReasoningOptions`): `ModelDefault` is today's bytes.
+    let effective = resolve_reasoning(options.reasoning, &profile.capability()).effective;
+    let tier = match effective {
+        Reasoning::ModelDefault => mandatory_effort(profile),
+        Reasoning::Effort(effort) => Some(effort),
+        Reasoning::Off => None,
+    };
+    if let Some(effort) = tier {
         match profile.thinking {
             Thinking::Level { .. } => {
                 let thinking = ThinkingConfig {
@@ -294,8 +304,11 @@ fn generation<'p>(
             Thinking::None => {}
         }
     }
-    let suppress =
-        (profile.reasoning && profile.suppress_when_off).then_some(match profile.thinking {
+    // An explicit `off` suppresses thinking on any row that can; the default does so
+    // only where the row asks for it.
+    let off = effective == Reasoning::Off;
+    let suppress = (profile.reasoning && (off || profile.suppress_when_off)).then_some(
+        match profile.thinking {
             Thinking::Level { .. } => ThinkingConfig {
                 include_thoughts: false,
                 thinking_level: Some("MINIMAL"),
@@ -306,22 +319,19 @@ fn generation<'p>(
                 thinking_level: None,
                 thinking_budget: Some(0),
             },
-        });
+        },
+    );
     (config(base.min(profile.max_output), suppress), route(None))
 }
 
 /// omp `normalizeMandatoryReasoningOptions` + `defaultSupportedEffort`: the effort
 /// whose route is the row's `requestModelId`, else `minimumSupportedEffort`.
-fn mandatory_effort(profile: &GeminiModelProfile) -> Option<Effort> {
+pub(super) fn mandatory_effort(profile: &GeminiModelProfile) -> Option<Effort> {
     if !profile.reasoning || !profile.thinking.requires_effort() || profile.suppress_when_off {
         return None;
     }
     let efforts = profile.thinking.efforts();
-    let supported = || {
-        Effort::CANONICAL
-            .into_iter()
-            .filter(|e| efforts.contains(e))
-    };
+    let supported = || CANONICAL.into_iter().filter(|e| efforts.contains(e));
     profile
         .routes
         .as_ref()
@@ -342,7 +352,8 @@ fn thinking_level(effort: Effort, routes: Option<&EffortRoutes>) -> &'static str
         },
         Effort::Low => "LOW",
         Effort::Medium => "MEDIUM",
-        Effort::High => "HIGH",
+        // Tiers above Gemini's four are clamped to High before they get here.
+        Effort::High | Effort::Xhigh | Effort::Max => "HIGH",
     }
 }
 
@@ -352,7 +363,7 @@ fn google_budget(effort: Effort) -> u32 {
         Effort::Minimal => 1024,
         Effort::Low => 4096,
         Effort::Medium => 8192,
-        Effort::High => 16384,
+        Effort::High | Effort::Xhigh | Effort::Max => 16384,
     }
 }
 
@@ -1958,6 +1969,125 @@ mod tests {
                 r#"[{"role":"model","parts":[{"functionCall":{"name":"read","args":{}},"thoughtSignature":"skip_thought_signature_validator"}]},"#,
                 r#"{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"output":"A"}}}]}]"#
             )
+        );
+    }
+
+    // ── Story 22.4: the caller's effort ────────────────────────────────────
+
+    fn asking(model: &str, reasoning: Reasoning) -> String {
+        let mut opts = options(model);
+        opts.reasoning = reasoning;
+        generation_json(&opts, &for_model(model))
+    }
+
+    fn tier(effort: Effort) -> Reasoning {
+        Reasoning::Effort(effort)
+    }
+
+    #[test]
+    fn story22_4_a_level_row_takes_the_tier_clamped_to_the_levels_it_offers() {
+        let level = |l| {
+            format!(
+                r#"{{"maxOutputTokens":8192,"thinkingConfig":{{"includeThoughts":true,"thinkingLevel":"{l}"}}}}"#
+            )
+        };
+        // Pro rows offer low and high only.
+        assert_eq!(asking(PRO31, tier(Effort::High)), level("HIGH"));
+        assert_eq!(
+            asking(PRO31, tier(Effort::Medium)),
+            level("LOW"),
+            "down to the nearest"
+        );
+        assert_eq!(
+            asking(PRO31, tier(Effort::Minimal)),
+            level("LOW"),
+            "up when nothing is below"
+        );
+        assert_eq!(asking(PRO31, tier(Effort::Max)), level("HIGH"));
+        // Thinking is mandatory on a level row: `off` becomes its lowest level.
+        assert_eq!(asking(PRO31, Reasoning::Off), level("LOW"));
+        // Flash rows offer all four.
+        let flash = "gemini-3-flash-preview";
+        assert_eq!(asking(flash, tier(Effort::Minimal)), level("MINIMAL"));
+        assert_eq!(asking(flash, tier(Effort::Medium)), level("MEDIUM"));
+        assert_eq!(asking(flash, tier(Effort::Xhigh)), level("HIGH"));
+        assert_eq!(asking(flash, Reasoning::Off), level("MINIMAL"));
+    }
+
+    #[test]
+    fn story22_4_a_budget_row_spends_the_tier_as_a_budget_and_off_only_where_it_can() {
+        assert_eq!(
+            asking("gemini-2.5-pro", tier(Effort::High)),
+            r#"{"maxOutputTokens":24576,"thinkingConfig":{"includeThoughts":true,"thinkingBudget":16384}}"#
+        );
+        // 2.5 Pro cannot switch thinking off: `off` is its lowest budget (the default).
+        assert_eq!(
+            asking("gemini-2.5-pro", Reasoning::Off),
+            r#"{"maxOutputTokens":9216,"thinkingConfig":{"includeThoughts":true,"thinkingBudget":1024}}"#
+        );
+        // 2.5 Flash can: a zero budget, thoughts off.
+        assert_eq!(
+            asking("gemini-2.5-flash", Reasoning::Off),
+            r#"{"maxOutputTokens":8192,"thinkingConfig":{"includeThoughts":false,"thinkingBudget":0}}"#
+        );
+        assert_eq!(
+            asking("gemini-2.5-flash", tier(Effort::Medium)),
+            r#"{"maxOutputTokens":16384,"thinkingConfig":{"includeThoughts":true,"thinkingBudget":8192}}"#
+        );
+    }
+
+    #[test]
+    fn story22_4_a_row_that_does_not_think_ignores_the_effort() {
+        let plain = r#"{"maxOutputTokens":8192}"#;
+        for reasoning in [tier(Effort::High), Reasoning::Off] {
+            assert_eq!(asking("gemini-2.0-flash", reasoning), plain);
+        }
+    }
+
+    #[test]
+    fn story22_4_a_route_follows_the_chosen_effort() {
+        let mut opts = options("gemini-2.5-flash");
+        opts.reasoning = Reasoning::Off;
+        let profile = for_model("gemini-2.5-flash");
+        assert_eq!(
+            generation(&opts, &profile).1,
+            Some("gemini-2.5-flash"),
+            "the off route"
+        );
+    }
+
+    #[test]
+    fn story22_4_profiles_publish_their_capability() {
+        use crate::domain::models::reasoning::{ReasoningCapability, ReasoningSupport};
+        let support = |id| match for_model(id).capability() {
+            ReasoningCapability::Reasoning(ReasoningSupport {
+                efforts,
+                default,
+                can_disable,
+                ..
+            }) => (efforts.iter().collect::<Vec<_>>(), default, can_disable),
+            other => panic!("{id}: {other:?}"),
+        };
+        assert_eq!(
+            support(PRO31),
+            (vec![Effort::Low, Effort::High], Some(Effort::Low), false)
+        );
+        assert_eq!(
+            support("gemini-3-flash-preview"),
+            (CANONICAL.to_vec(), Some(Effort::Minimal), false)
+        );
+        // 2.5 Pro: budget tiers, mandatory. 2.5 Flash: switchable, no mandatory default.
+        assert_eq!(
+            support("gemini-2.5-pro"),
+            (CANONICAL.to_vec(), Some(Effort::Minimal), false)
+        );
+        assert_eq!(
+            support("gemini-2.5-flash"),
+            (CANONICAL.to_vec(), None, true)
+        );
+        assert_eq!(
+            for_model("gemini-2.0-flash").capability(),
+            ReasoningCapability::NonReasoning
         );
     }
 }

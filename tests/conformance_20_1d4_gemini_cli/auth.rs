@@ -310,6 +310,7 @@ pub(crate) fn config(base: Option<&str>) -> ProviderConfig {
         discover_models: true,
         model_filter: vec!["*".into()],
         cache_ttl_seconds: 3600,
+        effort_dialect: None,
     }
 }
 pub(crate) fn build() -> Arc<dyn StreamingProvider> {

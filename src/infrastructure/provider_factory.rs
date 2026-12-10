@@ -1017,16 +1017,18 @@ fn build_openai_compatible_from_config(
     };
     let credential = chat_credential(provider_id, cfg, key)?;
 
-    let adapter = Arc::new(
-        OpenAiAdapter::new(
-            variant,
-            credential,
-            cfg.model_id.clone(),
-            StaticChatProfile::new(&base_url),
-        )
-        .map_err(|e| ProviderError::Other(format!("Failed to create OpenAI adapter: {}", e)))?,
-    );
-    Ok(adapter)
+    let mut adapter = OpenAiAdapter::new(
+        variant,
+        credential,
+        cfg.model_id.clone(),
+        StaticChatProfile::new(&base_url),
+    )
+    .map_err(|e| ProviderError::Other(format!("Failed to create OpenAI adapter: {}", e)))?;
+    // The operator names the dialect of an endpoint rustain cannot recognise (22.4).
+    if let Some(dialect) = cfg.effort_dialect {
+        adapter = adapter.with_effort_dialect(dialect);
+    }
+    Ok(Arc::new(adapter))
 }
 
 #[cfg(feature = "ollama")]
@@ -1122,6 +1124,7 @@ mod tests {
             discover_models: true,
             model_filter: vec!["*".into()],
             cache_ttl_seconds: 3600,
+            effort_dialect: None,
         }
     }
 
@@ -1216,5 +1219,76 @@ mod tests {
         assert!(!oauth_allowed("xai-oauth", &foreign));
         // API keys have no stored-OAuth origin rule.
         assert!(oauth_allowed("xai", &foreign));
+    }
+
+    /// Story 22.4: the dialect an operator names for an `openai-compatible` entry is
+    /// the one its requests speak, through the factory's own wiring.
+    #[tokio::test]
+    async fn story22_4_a_configured_effort_dialect_reaches_the_request() {
+        use crate::adapters::responses::transport::test_support::{options, user};
+        use crate::domain::models::EffortDialect;
+        use crate::domain::models::reasoning::{Effort, Reasoning};
+        use futures::StreamExt as _;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for (dialect, expected) in [
+            (None, serde_json::json!({"reasoning_effort": "high"})),
+            (
+                Some(EffortDialect::Zai),
+                serde_json::json!({"thinking": {"type": "enabled"}}),
+            ),
+            (
+                Some(EffortDialect::DashScope),
+                serde_json::json!({"enable_thinking": true}),
+            ),
+            (
+                Some(EffortDialect::DeepSeek),
+                serde_json::json!({"thinking": {"type": "enabled"}, "reasoning_effort": "high"}),
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .respond_with(ResponseTemplate::new(200).insert_header("content-type", "text/event-stream").set_body_string(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                ))
+                .mount(&server)
+                .await;
+            let cfg = ProviderConfig {
+                provider_id: "gw".into(),
+                kind: Some("openai-compatible".into()),
+                model_id: "m".into(),
+                api_key_env: String::new(),
+                auth_header: None,
+                enabled: true,
+                base_url: Some(format!("{}/v1", server.uri()).into()),
+                context_window: None,
+                supports_tools: None,
+                discover_models: false,
+                model_filter: vec!["*".into()],
+                cache_ttl_seconds: 3600,
+                effort_dialect: dialect,
+            };
+            let provider = build_provider_for_config("gw", &cfg).expect("built");
+            let mut opts = options("m");
+            opts.reasoning = Reasoning::Effort(Effort::High);
+            let stream = provider
+                .stream_completion(vec![user("hi")], opts)
+                .await
+                .unwrap();
+            let _: Vec<_> = stream.collect().await;
+            let requests = server.received_requests().await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+            for (field, value) in expected.as_object().unwrap() {
+                assert_eq!(&body[field], value, "{dialect:?} {field}");
+            }
+            for field in ["reasoning_effort", "thinking", "enable_thinking"] {
+                assert_eq!(
+                    body.get(field).is_some(),
+                    expected.get(field).is_some(),
+                    "{dialect:?}: only the dialect's own fields ({field})"
+                );
+            }
+        }
     }
 }

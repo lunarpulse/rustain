@@ -27,24 +27,18 @@
 //! SOFTWARE.
 
 use super::collapse::{Family as VariantFamily, Role};
+use crate::domain::models::reasoning::{
+    CapabilitySource, Effort, EffortSet, ReasoningCapability, ReasoningFact, ReasoningSupport,
+};
 use std::borrow::Cow;
 
-/// omp thinking effort tiers a Gemini CLI row can expose, in canonical order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Effort {
-    Minimal,
-    Low,
-    Medium,
-    High,
-}
+/// The tiers a Gemini CLI row can expose, in canonical order (omp `THINKING_EFFORTS`,
+/// the subset Gemini rows use). The domain `Effort` is the value; Gemini's rows
+/// publish only these four of its six tiers.
+pub(crate) const CANONICAL: [Effort; 4] =
+    [Effort::Minimal, Effort::Low, Effort::Medium, Effort::High];
 
-impl Effort {
-    /// omp `THINKING_EFFORTS` order (the subset Gemini rows use).
-    pub(crate) const CANONICAL: [Effort; 4] =
-        [Effort::Minimal, Effort::Low, Effort::Medium, Effort::High];
-}
-
-pub(super) const ALL_EFFORTS: &[Effort] = &Effort::CANONICAL;
+pub(super) const ALL_EFFORTS: &[Effort] = &CANONICAL;
 pub(super) const LOW_HIGH: &[Effort] = &[Effort::Low, Effort::High];
 /// Budget rows carry the pre-3 four-tier ladder (`gemini.kdl` `revision "<3"`).
 pub(crate) const BUDGET_EFFORTS: &[Effort] = ALL_EFFORTS;
@@ -104,7 +98,8 @@ impl EffortRoutes {
             Some(Effort::Minimal) => self.minimal.as_deref(),
             Some(Effort::Low) => self.low.as_deref(),
             Some(Effort::Medium) => self.medium.as_deref(),
-            Some(Effort::High) => self.high.as_deref(),
+            // A tier above Gemini's four is clamped before it gets here.
+            Some(Effort::High | Effort::Xhigh | Effort::Max) => self.high.as_deref(),
         }
     }
 }
@@ -129,6 +124,40 @@ pub(crate) struct GeminiModelProfile {
     pub suppress_when_off: bool,
     /// `multimodalFunctionResponse`.
     pub multimodal_function_response: bool,
+}
+
+impl GeminiModelProfile {
+    /// What this row publishes as its effort capability (Story 22.4): the tiers its
+    /// thinking mode offers, whether thinking can be switched off (a row without a
+    /// mandatory effort, one that suppresses it, or one with an `off` route), and
+    /// the default tier a request without an effort sends.
+    pub(crate) fn capability(&self) -> ReasoningCapability {
+        if !self.reasoning || matches!(self.thinking, Thinking::None) {
+            return ReasoningCapability::NonReasoning;
+        }
+        let can_disable = !self.thinking.requires_effort()
+            || self.suppress_when_off
+            || self
+                .routes
+                .as_ref()
+                .is_some_and(|routes| routes.off.is_some());
+        ReasoningCapability::Reasoning(ReasoningSupport {
+            efforts: EffortSet::of(self.thinking.efforts().iter().copied()),
+            default: super::request::mandatory_effort(self),
+            can_disable,
+            mechanism: None,
+        })
+    }
+
+    /// The capability as a catalogue fact of the adapter's own table.
+    pub(crate) fn fact(&self) -> ReasoningFact {
+        ReasoningFact::new(self.capability(), CapabilitySource::Bundled)
+    }
+
+    /// Whether `id` is one of the exact bundled rows.
+    pub(crate) fn is_bundled(id: &str) -> bool {
+        BUNDLED.iter().any(|(bundled, _)| *bundled == id)
+    }
 }
 
 const DEFAULT_MAX_OUTPUT: u32 = 65_536;

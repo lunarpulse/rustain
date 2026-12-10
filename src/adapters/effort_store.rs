@@ -78,6 +78,9 @@ pub enum LearnedFact {
         can_disable: bool,
     },
     ControlUnsupported,
+    /// The server said the model does not think (Ollama, Story 22.4). A file
+    /// holding one reads as empty to a build that predates it.
+    NonReasoning,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,6 +202,7 @@ impl LearnedStore {
                     mechanism: None,
                     can_disable: *can_disable,
                 }),
+                LearnedFact::NonReasoning => ReasoningCapability::NonReasoning,
                 // No tier is selectable: the resolver publishes it as such.
                 LearnedFact::ControlUnsupported => {
                     ReasoningCapability::Reasoning(ReasoningSupport {
@@ -719,5 +723,29 @@ mod tests {
         }
         let merged = LearnedStore::open(Some(path));
         assert_eq!(merged.len(), 6);
+    }
+
+    #[test]
+    fn story22_4_a_non_reasoning_fact_survives_a_restart_and_expires_like_any_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("effort_learned.json");
+        let store = LearnedStore::open(Some(file.clone()));
+        store.record_at(
+            &key("a"),
+            LearnedFact::NonReasoning,
+            "ollama-no-thinking",
+            false,
+            None,
+            10,
+        );
+        let fact = LearnedStore::open(Some(file))
+            .lookup_at(&key("a"), None, 11)
+            .expect("read back");
+        assert_eq!(fact.capability, ReasoningCapability::NonReasoning);
+        assert_eq!(fact.source, CapabilitySource::Learned);
+        assert!(
+            store.lookup_at(&key("a"), None, 10 + EXPIRY_SECS).is_none(),
+            "expired"
+        );
     }
 }

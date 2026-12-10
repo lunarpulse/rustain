@@ -19,8 +19,13 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
+use crate::adapters::provider::effort_negotiation::{Learning, Negotiation, Route};
 use crate::domain::errors::ProviderError;
 use crate::domain::models::provider::{ModelCapability, ModelDescriptor};
+use crate::domain::models::reasoning::{
+    CapabilitySource, Effort, EffortSet, Reasoning, ReasoningCapability, ReasoningFact,
+    ReasoningSupport,
+};
 use crate::domain::models::{CompletionOptions, Message, MessageRole, StreamChunk, UsageInfo};
 use crate::domain::ports::StreamingProvider;
 
@@ -31,6 +36,25 @@ pub struct OllamaAdapter {
     base_url: String,
     abort_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
     discovered_models: ArcSwap<Vec<ModelDescriptor>>,
+    /// Learned effort facts of this endpoint (Story 22.4); no store is opened until
+    /// an effort is in use.
+    learning: Arc<Learning>,
+}
+
+/// The one field a rejection may attribute the effort to.
+const EFFORT_FIELDS: &[&str] = &["think"];
+
+/// The credential an Ollama request carries: none. The learning scope is the
+/// endpoint alone.
+fn no_credential() -> crate::infrastructure::key_resolver::Resolved {
+    crate::infrastructure::key_resolver::Resolved {
+        source: crate::domain::models::AuthSource::Runtime,
+        auth: crate::domain::models::ResolvedAuth::ApiKey(
+            crate::domain::models::SecretString::new(String::new()),
+        ),
+        row: None,
+        identity: None,
+    }
 }
 
 impl OllamaAdapter {
@@ -58,12 +82,62 @@ impl OllamaAdapter {
             &base_url.unwrap_or_else(|| "http://localhost:11434".to_string()),
         );
 
+        let learning = Learning::new("ollama", "chat", Route::OllamaChat, EFFORT_FIELDS);
+        learning.note_key(
+            &resolved_base_url,
+            &crate::domain::models::SecretString::new(String::new()),
+        );
         Ok(Self {
             client,
             model,
             base_url: resolved_base_url,
             abort_handle: Arc::new(Mutex::new(None)),
             discovered_models: ArcSwap::from_pointee(Vec::new()),
+            learning,
+        })
+    }
+
+    /// The same adapter learning into `store` instead of the process-wide one.
+    pub fn with_learned_store(
+        mut self,
+        store: Arc<crate::adapters::effort_store::LearnedStore>,
+    ) -> Self {
+        self.learning =
+            Learning::with_store(store, "ollama", "chat", Route::OllamaChat, EFFORT_FIELDS);
+        self.learning.note_key(
+            &self.base_url,
+            &crate::domain::models::SecretString::new(String::new()),
+        );
+        self
+    }
+
+    /// The model's catalogue fact below the learned layer (`/api/show`).
+    fn catalogue_fact(&self, model: &str) -> Option<ReasoningFact> {
+        self.discovered_models
+            .load()
+            .iter()
+            .find(|row| row.model_id == model)
+            .and_then(|row| row.reasoning)
+    }
+
+    /// The negotiation of one request, for an explicit tier.
+    fn negotiation(&self, model: &str, reasoning: Reasoning) -> Option<Negotiation> {
+        if !reasoning.is_default() {
+            crate::domain::services::turn_reasoning::mark_effort_in_use();
+        }
+        Negotiation::new(
+            Route::OllamaChat,
+            EFFORT_FIELDS,
+            model,
+            reasoning,
+            self.catalogue_fact(model).is_some(),
+        )
+        .map(|n| {
+            n.with_key(Some(self.learning.request_key(
+                &self.base_url,
+                &no_credential(),
+                model,
+            )))
         })
     }
 }
@@ -72,7 +146,11 @@ impl OllamaAdapter {
     async fn fetch_model_capabilities(
         &self,
         model_name: &str,
-    ) -> Option<(std::collections::HashSet<ModelCapability>, Option<u32>)> {
+    ) -> Option<(
+        std::collections::HashSet<ModelCapability>,
+        Option<u32>,
+        Option<ReasoningCapability>,
+    )> {
         let url = format!("{}/api/show", self.base_url);
         let request_body = OllamaShowRequest {
             model: model_name.to_string(),
@@ -93,6 +171,7 @@ impl OllamaAdapter {
         }
 
         let show_resp: OllamaShowResponse = response.json().await.ok()?;
+        let reasoning = thinking_capability(&show_resp);
         let capabilities = show_resp.capabilities?;
 
         let mut caps = std::collections::HashSet::new();
@@ -118,8 +197,52 @@ impl OllamaAdapter {
             .and_then(|(_, v)| v.as_u64())
             .map(|v| v as u32);
 
-        Some((caps, context_window))
+        Some((caps, context_window, reasoning))
     }
+}
+
+/// What `/api/show` says about thinking (Story 22.4): `thinking.values` of
+/// `[false]` → the model does not think; named levels → exactly those (the values
+/// `think` takes), with no way to switch off; `true`/`false` values, or a
+/// `thinking` capability without a `values` list → a toggle (no tiers, can be
+/// switched off). Anything else, absence included, proves nothing: `None`.
+fn thinking_capability(show: &OllamaShowResponse) -> Option<ReasoningCapability> {
+    use serde_json::Value;
+    let thinks = show
+        .capabilities
+        .as_ref()
+        .is_some_and(|caps| caps.iter().any(|cap| cap == "thinking"));
+    let Some(values) = show.thinking.as_ref().and_then(|t| t.values.as_ref()) else {
+        return thinks.then_some(ReasoningCapability::Reasoning(ReasoningSupport {
+            efforts: EffortSet::default(),
+            default: None,
+            can_disable: true,
+            mechanism: None,
+        }));
+    };
+    if matches!(values.as_slice(), [Value::Bool(false)]) {
+        return Some(ReasoningCapability::NonReasoning);
+    }
+    let efforts: EffortSet = values
+        .iter()
+        .filter_map(|v| v.as_str()?.parse::<Effort>().ok())
+        .collect();
+    let toggles = values.iter().any(Value::is_boolean);
+    if efforts.is_empty() && !toggles {
+        return None;
+    }
+    let default = show
+        .thinking
+        .as_ref()
+        .and_then(|t| t.default.as_ref())
+        .and_then(|d| d.as_str()?.parse::<Effort>().ok())
+        .filter(|d| efforts.contains(*d));
+    Some(ReasoningCapability::Reasoning(ReasoningSupport {
+        efforts,
+        default,
+        can_disable: toggles,
+        mechanism: None,
+    }))
 }
 
 impl fmt::Debug for OllamaAdapter {
@@ -144,16 +267,14 @@ impl StreamingProvider for OllamaAdapter {
             ));
         }
 
-        let request_body = OllamaChatRequest::from((
-            messages.as_slice(),
-            &options,
-            // A routed call names its own model; an empty one keeps the entry default.
-            if options.model.is_empty() {
-                self.model.as_str()
-            } else {
-                options.model.as_str()
-            },
-        ));
+        let mut options = options;
+        // A routed call names its own model; an empty one keeps the entry default.
+        let model_name = if options.model.is_empty() {
+            self.model.clone()
+        } else {
+            options.model.clone()
+        };
+        let mut negotiation = self.negotiation(&model_name, options.reasoning);
         let url = format!("{}/api/chat", self.base_url);
 
         tracing::debug!(
@@ -163,19 +284,49 @@ impl StreamingProvider for OllamaAdapter {
             "Sending Ollama chat request"
         );
 
-        let response = self
-            .client
-            .post(&url)
-            .header("content-type", "application/json")
-            .timeout(std::time::Duration::from_secs(120))
-            .json(&request_body)
-            .send()
-            .await
-            .map_err(|e| crate::adapters::provider::classify_reqwest_error(&e))?;
+        let response = loop {
+            let request_body =
+                OllamaChatRequest::from((messages.as_slice(), &options, model_name.as_str()));
+            // Every physical send of a negotiating request is charged to its budget.
+            if negotiation.as_ref().is_some_and(|n| !n.budget().charge()) {
+                return Err(ProviderError::Other(
+                    "Ollama request stopped: the effort negotiation's send allowance is spent"
+                        .to_string(),
+                ));
+            }
+            let response = self
+                .client
+                .post(&url)
+                .header("content-type", "application/json")
+                .timeout(std::time::Duration::from_secs(120))
+                .json(&request_body)
+                .send()
+                .await
+                .map_err(|e| crate::adapters::provider::classify_reqwest_error(&e))?;
 
-        let status = response.status();
-        if !status.is_success() {
-            return match status.as_u16() {
+            let status = response.status();
+            if status.is_success() {
+                break response;
+            }
+            let code = status.as_u16();
+            if matches!(code, 400 | 422)
+                && let Some(n) = negotiation.as_mut()
+            {
+                let (body, complete) =
+                    crate::adapters::provider::http_retry::bounded_text(response)
+                        .await
+                        .unwrap_or_default();
+                // Story 22.4: a rejected think is corrected at most twice, only where a
+                // resend after this status is allowed at all.
+                if !crate::adapters::provider::http_retry::resend_forbidden_after(code, &body)
+                    && let Some(next) = n.on_rejection(code, &body, complete)
+                {
+                    options.reasoning = next;
+                    continue;
+                }
+                return Err(ProviderError::Other(format!("HTTP {}: {}", status, body)));
+            }
+            return match code {
                 404 => Err(ProviderError::Other(format!(
                     "model '{}' not found — try `ollama pull {}`",
                     self.model, self.model
@@ -198,7 +349,7 @@ impl StreamingProvider for OllamaAdapter {
                     Err(ProviderError::Other(format!("HTTP {}: {}", status, body)))
                 }
             };
-        }
+        };
 
         let byte_stream = response.bytes_stream();
         let model = self.model.clone();
@@ -245,6 +396,17 @@ impl StreamingProvider for OllamaAdapter {
             },
         );
 
+        // A corrected send was accepted: the fact is learned now, once.
+        if let Some(n) = negotiation.as_mut()
+            && let Some(learned) = n.accepted()
+        {
+            let notice = self
+                .learning
+                .learn(n.key(), self.catalogue_fact(&model_name), learned);
+            return Ok(Box::pin(
+                futures::stream::once(async move { notice }).chain(stream),
+            ));
+        }
         Ok(Box::pin(stream))
     }
 
@@ -256,16 +418,14 @@ impl StreamingProvider for OllamaAdapter {
         Ok(())
     }
 
-    /// This provider's effort dialect arrives with Story 22.3/22.4.
-    fn effort_gate(&self, _model: &str) -> Option<crate::domain::models::reasoning::Adjustment> {
-        Some(crate::domain::models::reasoning::Adjustment::NotYetSupported)
-    }
     fn provider_id(&self) -> String {
         "ollama".to_string()
     }
 
     fn list_models(&self) -> Vec<ModelDescriptor> {
-        self.discovered_models.load().as_ref().clone()
+        let mut models = self.discovered_models.load().as_ref().clone();
+        self.learning.overlay(&mut models);
+        models
     }
 
     async fn health_check(&self) -> Result<(), ProviderError> {
@@ -305,12 +465,12 @@ impl StreamingProvider for OllamaAdapter {
                     .into_iter()
                     .zip(capabilities_results)
                     .map(|(m, caps_result)| {
-                        let (capabilities, context_window) = match caps_result {
-                            Some((caps, ctx)) => {
+                        let (capabilities, context_window, reasoning) = match caps_result {
+                            Some((caps, ctx, reasoning)) => {
                                 let ctx = ctx.unwrap_or_else(|| {
                                     guess_context_from_parameter_size(&m.details.parameter_size)
                                 });
-                                (caps, ctx)
+                                (caps, ctx, reasoning)
                             }
                             None => {
                                 tracing::debug!(
@@ -321,7 +481,7 @@ impl StreamingProvider for OllamaAdapter {
                                     guess_context_from_parameter_size(&m.details.parameter_size);
                                 let caps =
                                     std::collections::HashSet::from([ModelCapability::ToolUse]);
-                                (caps, ctx)
+                                (caps, ctx, None)
                             }
                         };
                         ModelDescriptor {
@@ -333,7 +493,8 @@ impl StreamingProvider for OllamaAdapter {
                             pricing_tier: Some("local".to_string()),
                             stale: false,
                             wire_model_id: None,
-                            reasoning: None,
+                            reasoning: reasoning
+                                .map(|cap| ReasoningFact::new(cap, CapabilitySource::Discovered)),
                         }
                     })
                     .collect();
@@ -461,6 +622,16 @@ impl OllamaStreamTransformer {
 
         let message = response.message;
 
+        // Thinking leads the text of the same line.
+        if let Some(thinking) = message.as_ref().and_then(|m| m.thinking.clone())
+            && !thinking.is_empty()
+        {
+            self.pending.push_back(StreamChunk::Thinking {
+                content: thinking,
+                parent_tool_use_id: None,
+            });
+        }
+
         // Text content
         if let Some(content) = message.as_ref().and_then(|m| m.content.clone()) {
             if !content.is_empty() {
@@ -529,6 +700,10 @@ struct OllamaChatRequest {
     stream: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<OllamaToolDef>,
+    /// `false` for `Off`, the exact level name for a tier; absent for the model's
+    /// own default (Story 22.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    think: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -589,6 +764,9 @@ struct OllamaChatResponse {
 struct OllamaResponseMessage {
     #[serde(default)]
     content: Option<String>,
+    /// The model's thinking, on its own field (`think` requests; Story 22.4).
+    #[serde(default)]
+    thinking: Option<String>,
     #[serde(default)]
     tool_calls: Option<Vec<OllamaToolCall>>,
 }
@@ -631,9 +809,19 @@ struct OllamaShowRequest {
 }
 
 #[derive(Debug, Deserialize)]
+struct OllamaShowThinking {
+    #[serde(default)]
+    values: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    default: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
 struct OllamaShowResponse {
     #[serde(default)]
     capabilities: Option<Vec<String>>,
+    #[serde(default)]
+    thinking: Option<OllamaShowThinking>,
     #[serde(default)]
     model_info: std::collections::HashMap<String, serde_json::Value>,
 }
@@ -763,6 +951,11 @@ impl From<(&[Message], &CompletionOptions, &str)> for OllamaChatRequest {
             messages: ollama_messages,
             stream: true,
             tools,
+            think: match options.reasoning {
+                Reasoning::ModelDefault => None,
+                Reasoning::Off => Some(serde_json::Value::Bool(false)),
+                Reasoning::Effort(effort) => Some(serde_json::Value::from(effort.as_str())),
+            },
         }
     }
 }
@@ -1037,5 +1230,339 @@ mod thinking_goldens {
                 (json!("tool"), json!("result-a")),
             ]
         );
+    }
+
+    // ── Story 22.4: effort ─────────────────────────────────────────────────
+
+    fn effort_body(reasoning: Reasoning) -> serde_json::Value {
+        let options = CompletionOptions {
+            reasoning,
+            session_id: None,
+            model: "m".into(),
+            max_tokens: 64,
+            system_prompt: String::new(),
+            temperature: None,
+            tools: vec![],
+        };
+        serde_json::to_value(OllamaChatRequest::from((
+            [Message {
+                role: MessageRole::User,
+                content: "hi".into(),
+                images: vec![],
+                tool_results: vec![],
+                tool_uses: vec![],
+                context_prefix: None,
+                reasoning_content: None,
+                provider_replay: vec![],
+            }]
+            .as_slice(),
+            &options,
+            "m",
+        )))
+        .unwrap()
+    }
+
+    #[test]
+    fn story22_4_think_is_absent_false_or_the_exact_level_name() {
+        // The default is today's request: no `think` key at all.
+        assert!(effort_body(Reasoning::ModelDefault).get("think").is_none());
+        assert_eq!(
+            effort_body(Reasoning::Off)["think"],
+            serde_json::json!(false)
+        );
+        for effort in Effort::ALL {
+            assert_eq!(
+                effort_body(Reasoning::Effort(effort))["think"],
+                serde_json::json!(effort.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn story22_4_message_thinking_is_ingested_as_thinking_ahead_of_the_text() {
+        let mut transformer = OllamaStreamTransformer::new("m".into());
+        transformer.process_line(
+            r#"{"model":"m","message":{"role":"assistant","content":"","thinking":"hm"},"done":false}"#,
+        );
+        transformer.process_line(
+            r#"{"model":"m","message":{"role":"assistant","content":"hi","thinking":"ok"},"done":false}"#,
+        );
+        let mut seen = Vec::new();
+        while let Some(chunk) = transformer.pop_pending() {
+            seen.push(match chunk {
+                StreamChunk::Thinking { content, .. } => format!("thinking:{content}"),
+                StreamChunk::Text { content, .. } => format!("text:{content}"),
+                other => panic!("{other:?}"),
+            });
+        }
+        assert_eq!(seen, ["thinking:hm", "thinking:ok", "text:hi"]);
+    }
+
+    fn show(json: serde_json::Value) -> Option<ReasoningCapability> {
+        thinking_capability(&serde_json::from_value(json).unwrap())
+    }
+
+    fn levels(cap: Option<ReasoningCapability>) -> Option<(Vec<Effort>, Option<Effort>, bool)> {
+        match cap {
+            Some(ReasoningCapability::Reasoning(s)) => {
+                Some((s.efforts.iter().collect(), s.default, s.can_disable))
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn story22_4_show_values_feed_the_capability() {
+        // `[false]` is the one proof the model does not think.
+        assert_eq!(
+            show(serde_json::json!({"capabilities":["completion"],"thinking":{"values":[false]}})),
+            Some(ReasoningCapability::NonReasoning)
+        );
+        // Named levels are exactly what `think` takes; they cannot be switched off.
+        let named = show(serde_json::json!({"capabilities":["thinking"],
+            "thinking":{"values":["low","medium","high"],"default":"medium"}}));
+        assert_eq!(
+            levels(named),
+            Some((
+                vec![Effort::Low, Effort::Medium, Effort::High],
+                Some(Effort::Medium),
+                false
+            ))
+        );
+        // A boolean model toggles: no tiers, can be switched off.
+        assert_eq!(
+            levels(show(
+                serde_json::json!({"capabilities":["thinking"],"thinking":{"values":[true,false]}})
+            )),
+            Some((vec![], None, true))
+        );
+        assert_eq!(
+            levels(show(
+                serde_json::json!({"capabilities":["completion","thinking"]})
+            )),
+            Some((vec![], None, true)),
+            "the capability without a values list is a toggle"
+        );
+        // Absent metadata proves nothing; neither does a vocabulary rustain has no name for.
+        assert_eq!(
+            show(serde_json::json!({"capabilities":["completion"]})),
+            None
+        );
+        assert_eq!(show(serde_json::json!({})), None);
+        assert_eq!(
+            show(serde_json::json!({"capabilities":["thinking"],"thinking":{"values":["ultra"]}})),
+            None
+        );
+        // A default the model does not list is not shown.
+        assert_eq!(
+            levels(show(
+                serde_json::json!({"thinking":{"values":["low","high"],"default":"medium"}})
+            )),
+            Some((vec![Effort::Low, Effort::High], None, false))
+        );
+    }
+
+    mod negotiation {
+        use super::*;
+        use crate::adapters::effort_store::LearnedStore;
+        use crate::domain::models::reasoning::{Adjustment, ReasoningNotice};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        type Bodies = Arc<parking_lot::Mutex<Vec<serde_json::Value>>>;
+
+        struct Script {
+            answers: Vec<ResponseTemplate>,
+            bodies: Bodies,
+        }
+
+        impl Respond for Script {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let mut bodies = self.bodies.lock();
+                bodies.push(serde_json::from_slice(&request.body).unwrap());
+                self.answers[(bodies.len() - 1).min(self.answers.len() - 1)].clone()
+            }
+        }
+
+        const NDJSON: &str = concat!(
+            r#"{"model":"m","message":{"role":"assistant","content":"hi"},"done":false}"#,
+            "\n",
+            r#"{"model":"m","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop"}"#,
+            "\n"
+        );
+
+        fn ok() -> ResponseTemplate {
+            ResponseTemplate::new(200).set_body_string(NDJSON)
+        }
+
+        fn l1(model: &str) -> ResponseTemplate {
+            ResponseTemplate::new(400).set_body_json(
+                serde_json::json!({"error": format!("\"{model}\" does not support thinking")}),
+            )
+        }
+
+        async fn serve(answers: Vec<ResponseTemplate>) -> (MockServer, Bodies) {
+            let server = MockServer::start().await;
+            let bodies: Bodies = Arc::default();
+            Mock::given(method("POST"))
+                .and(path("/api/chat"))
+                .respond_with(Script {
+                    answers,
+                    bodies: bodies.clone(),
+                })
+                .mount(&server)
+                .await;
+            (server, bodies)
+        }
+
+        fn adapter(server: &MockServer, store: &Arc<LearnedStore>) -> OllamaAdapter {
+            OllamaAdapter::new("m".into(), Some(server.uri()))
+                .unwrap()
+                .with_learned_store(store.clone())
+        }
+
+        async fn run(
+            adapter: &OllamaAdapter,
+            reasoning: Reasoning,
+        ) -> Result<Vec<StreamChunk>, ProviderError> {
+            let options = CompletionOptions {
+                reasoning,
+                session_id: None,
+                model: "m".into(),
+                max_tokens: 64,
+                system_prompt: String::new(),
+                temperature: None,
+                tools: vec![],
+            };
+            let message = Message {
+                role: MessageRole::User,
+                content: "hi".into(),
+                images: vec![],
+                tool_results: vec![],
+                tool_uses: vec![],
+                context_prefix: None,
+                reasoning_content: None,
+                provider_replay: vec![],
+            };
+            let stream = adapter.stream_completion(vec![message], options).await?;
+            Ok(stream.collect().await)
+        }
+
+        fn thinks(bodies: &Bodies) -> Vec<Option<serde_json::Value>> {
+            bodies
+                .lock()
+                .iter()
+                .map(|b| b.get("think").cloned())
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn story22_4_l1_resends_without_think_and_learns_non_reasoning_once() {
+            let (server, bodies) = serve(vec![l1("m"), ok(), ok()]).await;
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(LearnedStore::open(Some(
+                dir.path().join("effort_learned.json"),
+            )));
+            let adapter = adapter(&server, &store);
+            let chunks = run(&adapter, Reasoning::Effort(Effort::High))
+                .await
+                .unwrap();
+            assert_eq!(thinks(&bodies), [Some(serde_json::json!("high")), None]);
+            let notice = chunks
+                .iter()
+                .find_map(|c| match c {
+                    StreamChunk::Notice { notice } => Some(*notice),
+                    _ => None,
+                })
+                .expect("a newly learned fact is announced");
+            assert_eq!(
+                notice,
+                ReasoningNotice {
+                    requested: Reasoning::Effort(Effort::High),
+                    effective: Reasoning::ModelDefault,
+                    adjustment: Adjustment::NotApplicable
+                }
+            );
+            assert!(chunks.iter().any(|c| matches!(c, StreamChunk::Text { .. })));
+            // The listing now says so, and the fact is the learned one.
+            adapter
+                .discovered_models
+                .store(Arc::new(vec![ModelDescriptor {
+                    model_id: "m".into(),
+                    display_name: "m".into(),
+                    provider_id: "ollama".into(),
+                    context_window: 1,
+                    capabilities: Default::default(),
+                    pricing_tier: None,
+                    stale: false,
+                    wire_model_id: None,
+                    reasoning: None,
+                }]));
+            let fact = adapter.list_models()[0].reasoning.expect("learned overlay");
+            assert_eq!(fact.capability, ReasoningCapability::NonReasoning);
+            assert_eq!(fact.source, CapabilitySource::Learned);
+            // A second request resolved against it sends no think and meets no rejection.
+            run(&adapter, Reasoning::ModelDefault).await.unwrap();
+            assert_eq!(bodies.lock().len(), 3);
+        }
+
+        #[tokio::test]
+        async fn story22_4_another_models_l1_text_and_default_or_off_are_never_corrected() {
+            let (server, bodies) = serve(vec![l1("other")]).await;
+            let store = Arc::new(LearnedStore::open(None));
+            let adapter = adapter(&server, &store);
+            // Known capability is absent, so the differential fallback may drop think for
+            // a non-matching 400 — but only an unattributed one; L1 for another model
+            // is still an unattributed 400 on an unknown model.
+            let _ = run(&adapter, Reasoning::Effort(Effort::High)).await;
+            for reasoning in [Reasoning::ModelDefault, Reasoning::Off] {
+                bodies.lock().clear();
+                assert!(run(&adapter, reasoning).await.is_err());
+                assert_eq!(
+                    bodies.lock().len(),
+                    1,
+                    "{reasoning:?} is sent once and never negotiated"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn story22_4_a_known_model_with_an_unmatched_400_surfaces_the_original_error() {
+            let rejection = ResponseTemplate::new(400)
+                .set_body_json(serde_json::json!({"error": "invalid message role"}));
+            let (server, bodies) = serve(vec![rejection]).await;
+            let store = Arc::new(LearnedStore::open(None));
+            let adapter = adapter(&server, &store);
+            adapter
+                .discovered_models
+                .store(Arc::new(vec![ModelDescriptor {
+                    model_id: "m".into(),
+                    display_name: "m".into(),
+                    provider_id: "ollama".into(),
+                    context_window: 1,
+                    capabilities: Default::default(),
+                    pricing_tier: None,
+                    stale: false,
+                    wire_model_id: None,
+                    reasoning: Some(ReasoningFact::new(
+                        ReasoningCapability::Reasoning(ReasoningSupport {
+                            efforts: EffortSet::of([Effort::Low, Effort::High]),
+                            default: None,
+                            can_disable: false,
+                            mechanism: None,
+                        }),
+                        CapabilitySource::Discovered,
+                    )),
+                }]));
+            let error = run(&adapter, Reasoning::Effort(Effort::High))
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("invalid message role"),
+                "{error}"
+            );
+            assert_eq!(bodies.lock().len(), 1);
+            assert!(store.is_empty());
+        }
     }
 }

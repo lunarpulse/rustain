@@ -48,6 +48,7 @@ pub(crate) fn entry(server: &MockServer, id: &str, kind: &str, env: &str) -> Pro
         discover_models: true,
         model_filter: vec!["*".into()],
         cache_ttl_seconds: 3600,
+        effort_dialect: None,
     }
 }
 /// The `[provider.openai]` entry.

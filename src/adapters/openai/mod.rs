@@ -71,13 +71,36 @@ pub struct OpenAiAdapter {
     learning: Arc<crate::adapters::provider::effort_negotiation::Learning>,
     /// The cancellation tokens of in-flight logical requests (open phase).
     cancel: crate::adapters::responses::transport::AbortSlot,
+    /// The effort dialect an operator named for this endpoint (Story 22.4); absent,
+    /// the variant's own applies.
+    dialect: Option<ChatReasoning>,
+    /// The learned store this adapter was pointed at, if not the process-wide one.
+    store: Option<Arc<crate::adapters::effort_store::LearnedStore>>,
 }
 
-/// The field names a rejection may attribute an effort to on this variant's Chat dialect.
-fn effort_fields(variant: &OpenAiCompatibleVariant) -> &'static [&'static str] {
+/// The effort dialect of a variant: OpenAI's enum for OpenAI and the custom
+/// endpoints (Copilot included), OpenRouter's object, DeepSeek's and Moonshot's
+/// own; nothing for Google's compatibility endpoint (not carried yet).
+fn variant_dialect(variant: &OpenAiCompatibleVariant) -> ChatReasoning {
     match variant {
-        OpenAiCompatibleVariant::OpenRouter => &["reasoning.effort", "reasoning"],
-        _ => &["reasoning_effort"],
+        OpenAiCompatibleVariant::OpenAI | OpenAiCompatibleVariant::Custom { .. } => {
+            ChatReasoning::OpenAi
+        }
+        OpenAiCompatibleVariant::OpenRouter => ChatReasoning::OpenRouter,
+        OpenAiCompatibleVariant::DeepSeek => ChatReasoning::DeepSeek,
+        OpenAiCompatibleVariant::Moonshot => ChatReasoning::Moonshot,
+        OpenAiCompatibleVariant::Google => ChatReasoning::None,
+    }
+}
+
+/// The field names a rejection may attribute an effort to on a Chat dialect.
+fn effort_fields(dialect: ChatReasoning) -> &'static [&'static str] {
+    match dialect {
+        ChatReasoning::OpenRouter => &["reasoning.effort", "reasoning"],
+        ChatReasoning::DeepSeek | ChatReasoning::Moonshot => &["reasoning_effort", "thinking"],
+        ChatReasoning::Zai => &["thinking"],
+        ChatReasoning::DashScope => &["enable_thinking"],
+        ChatReasoning::OpenAi | ChatReasoning::None => &["reasoning_effort"],
     }
 }
 
@@ -420,7 +443,7 @@ impl OpenAiAdapter {
             .build()
             .map_err(|e| ProviderError::ConnectionFailed(e.to_string()))?;
 
-        let learning = Self::init_learning(&variant, &credential, &*profile, None);
+        let learning = Self::init_learning(&variant, None, &credential, &*profile, None);
         Ok(Self {
             client,
             credential,
@@ -431,6 +454,8 @@ impl OpenAiAdapter {
             discovered_models: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
             learning,
             cancel: Default::default(),
+            dialect: None,
+            store: None,
         })
     }
 
@@ -438,12 +463,13 @@ impl OpenAiAdapter {
     /// fixed key (known before any request).
     fn init_learning(
         variant: &OpenAiCompatibleVariant,
+        named: Option<ChatReasoning>,
         credential: &ChatCredential,
         profile: &dyn ChatProfile,
         store: Option<Arc<crate::adapters::effort_store::LearnedStore>>,
     ) -> Arc<crate::adapters::provider::effort_negotiation::Learning> {
         use crate::adapters::provider::effort_negotiation::{Learning, Route};
-        let fields = effort_fields(variant);
+        let fields = effort_fields(named.unwrap_or_else(|| variant_dialect(variant)));
         let learning = match store {
             Some(store) => {
                 Learning::with_store(store, variant.provider_id(), "chat", Route::Other, fields)
@@ -469,8 +495,28 @@ impl OpenAiAdapter {
         mut self,
         store: Arc<crate::adapters::effort_store::LearnedStore>,
     ) -> Self {
-        self.learning =
-            Self::init_learning(&self.variant, &self.credential, &*self.profile, Some(store));
+        self.store = Some(store);
+        self.learning = Self::init_learning(
+            &self.variant,
+            self.dialect,
+            &self.credential,
+            &*self.profile,
+            self.store.clone(),
+        );
+        self
+    }
+
+    /// Name the effort dialect of this endpoint (an `openai-compatible` entry's
+    /// `effort_dialect`); the built-in variants keep their own.
+    pub fn with_effort_dialect(mut self, dialect: crate::domain::models::EffortDialect) -> Self {
+        self.dialect = Some(ChatReasoning::named(dialect));
+        self.learning = Self::init_learning(
+            &self.variant,
+            self.dialect,
+            &self.credential,
+            &*self.profile,
+            self.store.clone(),
+        );
         self
     }
 
@@ -578,26 +624,19 @@ impl OpenAiAdapter {
         match &self.variant {
             OpenAiCompatibleVariant::DeepSeek => true,
             OpenAiCompatibleVariant::Custom { provider_id, .. } => {
-                provider_id.as_str() != crate::adapters::github_copilot::PROVIDER_ID
-                    && crate::domain::services::message_builder::deepseek_family_model(model)
+                self.dialect == Some(ChatReasoning::DeepSeek)
+                    || (provider_id.as_str() != crate::adapters::github_copilot::PROVIDER_ID
+                        && crate::domain::services::message_builder::deepseek_family_model(model))
             }
             _ => false,
         }
     }
 
-    /// The effort dialect of this variant (Story 22.1a): OpenAI's enum for OpenAI and
-    /// the custom OpenAI-compatible endpoints (Copilot included), OpenRouter's
-    /// object, nothing for the variants whose dialects arrive with 22.4.
+    /// The effort dialect of this endpoint: the one the operator named, else its
+    /// variant's (Story 22.1a, 22.4).
     fn reasoning_dialect(&self) -> ChatReasoning {
-        match &self.variant {
-            OpenAiCompatibleVariant::OpenAI | OpenAiCompatibleVariant::Custom { .. } => {
-                ChatReasoning::OpenAi
-            }
-            OpenAiCompatibleVariant::OpenRouter => ChatReasoning::OpenRouter,
-            OpenAiCompatibleVariant::Google
-            | OpenAiCompatibleVariant::DeepSeek
-            | OpenAiCompatibleVariant::Moonshot => ChatReasoning::None,
-        }
+        self.dialect
+            .unwrap_or_else(|| variant_dialect(&self.variant))
     }
 
     /// Lay this endpoint's learned effort facts over `models` (the Copilot
@@ -650,7 +689,7 @@ impl OpenAiAdapter {
         };
         Negotiation::new(
             route,
-            effort_fields(&self.variant),
+            effort_fields(self.reasoning_dialect()),
             &options.model,
             options.reasoning,
             self.catalogue_fact(&options.model).is_some(),
@@ -2535,5 +2574,157 @@ mod negotiation_tests {
         let _ = run(&adapter, Reasoning::Effort(Effort::High)).await;
         assert_eq!(bodies.lock().len(), 1);
         assert!(store.is_empty());
+    }
+
+    // ── Story 22.4: the named Chat dialects through the adapter ────────────
+
+    fn named(
+        server: &MockServer,
+        store: &Arc<LearnedStore>,
+        dialect: EffortDialect,
+    ) -> OpenAiAdapter {
+        OpenAiAdapter::new(
+            OpenAiCompatibleVariant::Custom {
+                provider_id: "gateway".into(),
+                display_name: "gateway".into(),
+                context_window: None,
+                supports_tools: None,
+            },
+            ChatCredential::Fixed(SecretString::new("test-key".to_string())),
+            "gpt-x".to_string(),
+            StaticChatProfile::new(&format!("{}/v1", server.uri())),
+        )
+        .unwrap()
+        .with_effort_dialect(dialect)
+        .with_learned_store(store.clone())
+    }
+
+    use crate::domain::models::EffortDialect;
+
+    #[tokio::test]
+    async fn story22_4_a_named_dialect_reaches_the_wire_and_a_rejection_naming_it_drops_it() {
+        let rejection = ResponseTemplate::new(400).set_body_json(serde_json::json!({"error": {
+            "message": "Unsupported parameter: 'thinking' is not supported by this model.",
+            "type": "invalid_request_error", "param": "thinking"}}));
+        let (server, bodies) = serve(vec![rejection, ok()]).await;
+        let store = Arc::new(LearnedStore::open(None));
+        let adapter = named(&server, &store, EffortDialect::Zai);
+        let chunks = run(&adapter, Reasoning::Effort(Effort::High))
+            .await
+            .unwrap();
+        let sent = bodies.lock().clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["thinking"], serde_json::json!({"type": "enabled"}));
+        assert!(
+            sent[0].get("reasoning_effort").is_none(),
+            "no other dialect's field"
+        );
+        assert!(sent[1].get("thinking").is_none());
+        assert_eq!(
+            notice(&chunks).map(|n| n.adjustment),
+            Some(Adjustment::ProviderRejectedEffort)
+        );
+        // `off` is never negotiated: a rejection of it is the original error.
+        let (server, bodies) = serve(vec![ResponseTemplate::new(400).set_body_json(
+            serde_json::json!({"error": {"message": "bad", "param": "thinking"}}),
+        )])
+        .await;
+        let adapter = named(&server, &store, EffortDialect::Zai);
+        assert!(run(&adapter, Reasoning::Off).await.is_err());
+        assert_eq!(bodies.lock().len(), 1);
+        assert_eq!(
+            bodies.lock()[0]["thinking"],
+            serde_json::json!({"type": "disabled"})
+        );
+    }
+
+    #[tokio::test]
+    async fn story22_4_dashscope_attributes_a_rejection_to_its_own_field_only() {
+        // A rejection naming another field (`reasoning_effort`) is not DashScope's.
+        let other = ResponseTemplate::new(400).set_body_json(serde_json::json!({"error": {
+            "message": "bad param", "param": "reasoning_effort"}}));
+        let (server, bodies) = serve(vec![other]).await;
+        let store = Arc::new(LearnedStore::open(None));
+        let adapter = named(&server, &store, EffortDialect::DashScope);
+        assert!(run(&adapter, Reasoning::Effort(Effort::Low)).await.is_err());
+        assert_eq!(bodies.lock().len(), 1);
+        assert_eq!(bodies.lock()[0]["enable_thinking"], true);
+    }
+
+    #[test]
+    fn story22_4_the_gate_follows_the_dialect_each_variant_carries() {
+        let gate = |variant| {
+            OpenAiAdapter::new(
+                variant,
+                ChatCredential::Fixed(SecretString::new("k".to_string())),
+                "m".to_string(),
+                StaticChatProfile::new("http://127.0.0.1:1/v1"),
+            )
+            .unwrap()
+            .effort_gate("m")
+        };
+        assert_eq!(gate(OpenAiCompatibleVariant::DeepSeek), None);
+        assert_eq!(gate(OpenAiCompatibleVariant::Moonshot), None);
+        // Google's compatibility endpoint carries no dialect yet: nothing is sent, and it says so.
+        assert_eq!(
+            gate(OpenAiCompatibleVariant::Google),
+            Some(Adjustment::NotYetSupported)
+        );
+    }
+
+    #[test]
+    fn story22_4_deepseek_tools_carry_every_prior_reasoning_content_whatever_the_effort() {
+        // The all-turn replay the dialect requires is the 22.0b echo; a tier does not turn it off.
+        let thought = |reasoning| {
+            let mut assistant = user().remove(0);
+            assistant.role = MessageRole::Assistant;
+            assistant.content = "a".into();
+            assistant.reasoning_content = Some("T".into());
+            let mut opts = options(reasoning);
+            opts.tools = vec![crate::domain::models::ToolDefinition {
+                name: "t".into(),
+                description: "d".into(),
+                input_schema: serde_json::json!({"type": "object"}),
+                parallel_safe: false,
+            }];
+            let adapter = OpenAiAdapter::new(
+                OpenAiCompatibleVariant::DeepSeek,
+                ChatCredential::Fixed(SecretString::new("k".to_string())),
+                "deepseek-v4-pro".to_string(),
+                StaticChatProfile::new("http://127.0.0.1:1/v1"),
+            )
+            .unwrap();
+            opts.model = "deepseek-v4-pro".into();
+            let attempt = adapter
+                .attempt(
+                    &Resolved {
+                        source: AuthSource::Runtime,
+                        auth: ResolvedAuth::ApiKey(SecretString::new("k".into())),
+                        row: None,
+                        identity: None,
+                    },
+                    &[user().remove(0), assistant],
+                    &opts,
+                )
+                .unwrap();
+            let body: serde_json::Value =
+                serde_json::from_slice(attempt.request.body().unwrap().as_bytes().unwrap())
+                    .unwrap();
+            body
+        };
+        for reasoning in [
+            Reasoning::ModelDefault,
+            Reasoning::Effort(Effort::High),
+            Reasoning::Off,
+        ] {
+            let body = thought(reasoning);
+            assert_eq!(
+                body["messages"][1]["reasoning_content"], "T",
+                "{reasoning:?}"
+            );
+        }
+        let high = thought(Reasoning::Effort(Effort::High));
+        assert_eq!(high["thinking"], serde_json::json!({"type": "enabled"}));
+        assert_eq!(high["reasoning_effort"], "high");
     }
 }

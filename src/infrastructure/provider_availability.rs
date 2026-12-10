@@ -69,6 +69,7 @@ pub fn effective_providers(config: &AppConfig) -> Vec<EffectiveProvider> {
                 discover_models: true,
                 model_filter: vec!["*".into()],
                 cache_ttl_seconds: 3600,
+                effort_dialect: None,
             },
         });
     }
