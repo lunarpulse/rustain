@@ -391,6 +391,9 @@ fn the_expected_target_set_is_exactly_the_build_matrix() {
 }
 
 // Story 18.7 K2: only crates whose own non-generic code is on the hot path.
+// The matching crates (regex, regex-automata, aho-corasick, globset) are deliberately
+// absent: they run per tool call, not per frame or chunk, so NFR9 size pressure
+// builds them at level z like every other cold dependency.
 const HOT_CRATES: &[&str] = &[
     "tokio",
     "tokio-util",
@@ -422,10 +425,6 @@ const HOT_CRATES: &[&str] = &[
     "rustls",
     "tokio-rustls",
     "ring",
-    "regex",
-    "regex-automata",
-    "aho-corasick",
-    "globset",
     "hashbrown",
     "sha2",
     "blake3",
@@ -444,7 +443,16 @@ fn k2_release_keeps_hot_code_fast_and_cold_dependencies_small() {
     assert_eq!(packages["*"]["opt-level"].as_str(), Some("z"));
     let mut actual = std::collections::BTreeSet::new();
     for (name, settings) in packages {
-        assert_eq!(settings.as_table().expect("package settings").len(), 1);
+        let table = settings.as_table().expect("package settings");
+        if name == "rustain" {
+            // NFR9 size lever: the crate itself builds at level 2, not 3. A package
+            // override drops the profile's `strip`, so it is restated here.
+            assert_eq!(table.len(), 2);
+            assert_eq!(settings["opt-level"].as_integer(), Some(2));
+            assert_eq!(settings["strip"].as_bool(), Some(true));
+            continue;
+        }
+        assert_eq!(table.len(), 1);
         if name != "*" {
             assert_eq!(settings["opt-level"].as_integer(), Some(3), "{name}");
             actual.insert(name.as_str());
