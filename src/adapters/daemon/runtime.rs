@@ -1406,24 +1406,83 @@ mod tests {
         .with_mcp_admission(admission)
     }
 
-    /// `/proc/<pid>` is gone, or the process is a zombie awaiting its owner's
-    /// reap: it has TERMINATED. (Shutdown guarantees exit; reaping is the owning
-    /// `Child`'s / Tokio's job and is asserted separately within a bound.)
+    /// Pin the child's identity both for the immediate exit check (pidfd) and
+    /// for the later reap check (an open `/proc/<pid>` directory). Neither
+    /// witness can start observing a different process if the PID is reused.
     #[cfg(target_os = "linux")]
-    fn terminated(pid: u32) -> bool {
-        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Err(_) => true,
-            Ok(stat) => stat
-                .rsplit(')')
-                .next()
-                .is_some_and(|rest| rest.trim_start().starts_with('Z')),
-        }
+    struct ChildWitness {
+        handle: crate::adapters::mcp::child_handle::ChildHandle,
+        // Retains the directory referenced by `stat_path`.
+        _proc_dir: std::fs::File,
+        stat_path: PathBuf,
     }
 
     #[cfg(target_os = "linux")]
-    async fn reaped_within(pid: u32, secs: u64) -> bool {
+    impl ChildWitness {
+        fn open(pid: u32) -> Option<Self> {
+            use std::os::fd::AsRawFd;
+            let handle = crate::adapters::mcp::child_handle::ChildHandle::open(pid);
+            let proc_dir = std::fs::File::open(format!("/proc/{pid}")).ok()?;
+            let stat_path = PathBuf::from(format!("/proc/self/fd/{}/stat", proc_dir.as_raw_fd()));
+            handle.has_mechanism().then_some(Self {
+                handle,
+                _proc_dir: proc_dir,
+                stat_path,
+            })
+        }
+
+        fn assert_running(&self) {
+            assert_eq!(
+                self.handle.exit_state(),
+                crate::adapters::mcp::child_handle::ExitState::Running,
+                "control: child alive before shutdown"
+            );
+        }
+
+        fn assert_exited(&self) {
+            assert_eq!(
+                self.handle.exit_state(),
+                crate::adapters::mcp::child_handle::ExitState::Exited,
+                "the child must have exited when shutdown returns"
+            );
+        }
+
+        fn reaped(&self) -> bool {
+            use std::io::Read;
+            // Read the pinned proc entry; even a cached inode cannot yield
+            // stat bytes once its original task has been detached from the PID.
+            match std::fs::File::open(&self.stat_path)
+                .and_then(|mut stat| stat.read_exact(&mut [0]))
+            {
+                Ok(()) => false,
+                Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+                    true
+                }
+                Err(error) => panic!("could not observe MCP child reap: {error}"),
+            }
+        }
+    }
+
+    /// Confirm the registered attempt stayed alive while both handles were taken.
+    /// Until that attempt exits its PID cannot be recycled.
+    #[cfg(target_os = "linux")]
+    async fn witnessed_live_child(
+        client: &crate::adapters::mcp::client::McpClientAdapter,
+    ) -> Option<ChildWitness> {
+        let pid = client.live_child_pids().await.first().copied()?;
+        let witness = ChildWitness::open(pid)?;
+        client
+            .live_child_pids()
+            .await
+            .contains(&pid)
+            .then_some(witness)
+    }
+
+    /// Reaping by the transport owner is separate from the exit at shutdown.
+    #[cfg(target_os = "linux")]
+    async fn reaped_within(witness: &ChildWitness, secs: u64) -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
-        while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+        while !witness.reaped() {
             if std::time::Instant::now() >= deadline {
                 return false;
             }
@@ -1454,9 +1513,9 @@ mod tests {
 
         let client = Arc::clone(&composite_of(&tools).mcp_clients()[0]);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let pid = loop {
-            if let Some(pid) = client.live_child_pids().await.first().copied() {
-                break pid;
+        let witness = loop {
+            if let Some(found) = witnessed_live_child(&client).await {
+                break found;
             }
             assert!(
                 std::time::Instant::now() < deadline,
@@ -1464,15 +1523,15 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         };
-        assert!(!terminated(pid), "control: alive before shutdown");
+        witness.assert_running();
 
         core.shutdown_mcp(std::time::Duration::from_secs(3)).await;
 
+        witness.assert_exited();
         assert!(
-            terminated(pid),
-            "the child must have exited when shutdown returns"
+            reaped_within(&witness, 5).await,
+            "and be reaped by its owner"
         );
-        assert!(reaped_within(pid, 5).await, "and be reaped by its owner");
         // Never-built / second call: returns at once, nothing to stop.
         core.shutdown_mcp(std::time::Duration::from_secs(3)).await;
     }
@@ -1492,7 +1551,7 @@ mod tests {
             );
             return;
         }
-        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::mpsc;
         let tmp = tempfile::tempdir().unwrap();
         let tag = format!("c3-race-{}", generate_message_id());
@@ -1517,12 +1576,12 @@ mod tests {
             }));
         }
 
-        let observed_pid = Arc::new(AtomicU32::new(0));
+        let observed = Arc::new(std::sync::OnceLock::<ChildWitness>::new());
         let handle = tokio::runtime::Handle::current();
         let starter = {
             let admission = Arc::clone(&admission);
             let tools = Arc::clone(&tools);
-            let observed_pid = Arc::clone(&observed_pid);
+            let observed = Arc::clone(&observed);
             std::thread::spawn(move || {
                 admission.start_if_open(&tools, || {
                     let client = Arc::clone(&composite_of(&tools).mcp_clients()[0]);
@@ -1533,8 +1592,9 @@ mod tests {
                     // Still holding the admission: wait until the child exists.
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                     loop {
-                        if let Some(pid) = handle.block_on(client.live_child_pids()).first() {
-                            observed_pid.store(*pid, Ordering::SeqCst);
+                        if let Some(witness) = handle.block_on(witnessed_live_child(&client)) {
+                            witness.assert_running();
+                            assert!(observed.set(witness).is_ok(), "observed once");
                             break;
                         }
                         assert!(
@@ -1564,25 +1624,19 @@ mod tests {
                 .is_err(),
             "shutdown must stay pending while the starter holds the admission"
         );
-        assert_eq!(
-            observed_pid.load(Ordering::SeqCst),
-            0,
-            "no child before the release"
-        );
+        assert!(observed.get().is_none(), "no child before the release");
 
         release_tx.send(()).expect("release");
         assert!(starter.join().expect("starter thread"), "start ran");
-        let pid = observed_pid.load(Ordering::SeqCst);
-        assert_ne!(
-            pid, 0,
-            "the child was positively observed before shutdown ran"
-        );
+        let witness = observed
+            .get()
+            .expect("the child was positively observed before shutdown ran");
         tokio::time::timeout(std::time::Duration::from_secs(20), closer)
             .await
             .expect("shutdown finishes once released")
             .expect("shutdown task");
-        assert!(terminated(pid), "the observed child must have exited");
-        assert!(reaped_within(pid, 5).await);
+        witness.assert_exited();
+        assert!(reaped_within(witness, 5).await);
         // The gate is closed for good: a later start spawns nothing.
         assert!(!admission.start_if_open(&tools, || panic!("must not start after shutdown")));
     }

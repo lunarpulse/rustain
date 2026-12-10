@@ -6634,7 +6634,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "quarantine DF-19-20C-K07-CI-PEER-ACCEPTED-ORDER until 2026-12-07"]
     async fn story19_20c_projection_k07_cap_keeps_attached_connections_alive() {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             let workspace = tempfile::tempdir().unwrap();
@@ -6672,11 +6671,11 @@ mod tests {
                     assert!(!matches!(frame, DaemonFrame::FrameTooLarge { .. }), "tool input must use typed withholding");
                 }
             }
-            let mut approved = false;
+            let mut approved = None;
             loop {
                 match projection_read(&mut writer).await {
                     DaemonFrame::ApprovalRequest { request_id, .. } => {
-                        approved = true;
+                        approved = Some(request_id.clone());
                         write_frame(&mut writer, &ClientFrame::ApprovalResponse {
                             request_id, outcome: crate::domain::models::ApprovalOutcome::Once,
                         }).await.unwrap();
@@ -6685,22 +6684,59 @@ mod tests {
                     _ => {}
                 }
             }
-            assert!(approved);
+            let approved = approved.expect("the writer approved the over-cap input");
             assert_eq!(std::fs::metadata(&path).unwrap().len(), u64::from(MAX_FRAME_BYTES),
                 "real scheduler/executor keeps the over-cap input exact");
             // Non-input prose cannot be stripped: exercise the universal writer guard.
+            // Production fans bus events out under the registry lock, independently of
+            // this direct fanout, and writer-only turn and approval cleanup can
+            // also interleave. Queue a control between the cap frame and the
+            // marker to prove that liveness doesn't depend on adjacency.
+            const INTERLEAVE: &str = "k07 interleave control";
             server.fanout(DaemonFrame::TeamStatusResult {
                 request: "oversize".into(), message: "p".repeat(MAX_FRAME_BYTES as usize),
             }).await;
+            server.fanout(DaemonFrame::Event(RawEvent {
+                conversation_id: None,
+                timestamp_ms: 0,
+                kind: RawEventKind::SystemNotice {
+                    level: crate::domain::models::NoticeLevel::Info,
+                    message: INTERLEAVE.into(),
+                },
+            })).await;
             server.fanout(DaemonFrame::PeerAccepted { sequence: 992 }).await;
-            for (role, stream) in [("writer", &mut writer), ("mirror", &mut mirror), ("peer", &mut peer)] {
+            for (role, stream, is_writer) in [("writer", &mut writer, true), ("mirror", &mut mirror, false), ("peer", &mut peer, false)] {
                 loop {
-                    let DaemonFrame::FrameTooLarge { frame, bytes } = projection_read(stream).await else { continue };
-                    assert!(frame == "TeamStatusResult", "{role}: wrong cap notice");
-                    assert!(bytes > u64::from(MAX_FRAME_BYTES), "{role}: invalid cap notice"); break;
+                    match projection_read(stream).await {
+                        DaemonFrame::FrameTooLarge { frame, bytes } => {
+                            assert!(frame == "TeamStatusResult", "{role}: wrong cap notice");
+                            assert!(bytes > u64::from(MAX_FRAME_BYTES), "{role}: invalid cap notice");
+                            break;
+                        }
+                        DaemonFrame::PeerAccepted { .. } => panic!("{role}: liveness marker arrived before the cap notice"),
+                        _ => {}
+                    }
                 }
-                let frame = projection_read(stream).await;
-                assert!(matches!(frame, DaemonFrame::PeerAccepted { sequence: 992 }), "{role}: expected liveness witness immediately after cap notice; got {}", frame_variant_name(&frame));
+                // Only frames production may queue between the two fanouts are
+                // tolerated: bus events for every audience, and the writer's own
+                // turn-end or approval cleanup. Any other frame or EOF fails.
+                let mut saw_control = false;
+                loop {
+                    let frame = projection_read(stream).await;
+                    match frame {
+                        DaemonFrame::PeerAccepted { sequence: 992 } => {
+                            assert!(saw_control, "{role}: missing interleaved event");
+                            break;
+                        }
+                        DaemonFrame::Event(RawEvent {
+                            kind: RawEventKind::SystemNotice { message, .. }, ..
+                        }) if message == INTERLEAVE => saw_control = true,
+                        DaemonFrame::Event(_) => {}
+                        DaemonFrame::ActiveTurn { generation: None } if is_writer => {}
+                        DaemonFrame::ApprovalClosed { request_id } if is_writer && request_id == approved => {}
+                        other => panic!("{role}: expected liveness witness 992 after cap notice; got {}", frame_variant_name(&other)),
+                    }
+                }
             }
             shutdown.cancel(); drop((writer, mirror, peer)); service.await.unwrap();
         }).await.expect("K07 cap guard keeps sockets connected");

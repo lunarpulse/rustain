@@ -5,7 +5,7 @@
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](#license)
 [![Rust](https://img.shields.io/badge/rust-edition_2024-orange.svg)](Cargo.toml)
-[![Status](https://img.shields.io/badge/status-v0.7.0--alpha-yellow.svg)](#project-status--roadmap)
+[![Status](https://img.shields.io/badge/status-v1.0.0--candidate-yellow.svg)](#project-status--roadmap)
 
 Rustain is a standalone Rust terminal application. By default it's an AI coding
 agent — streaming responses, tool execution, collapsible content blocks,
@@ -614,7 +614,7 @@ stays confined to the workspace by the [sandbox](#sandbox)), and Plan
 
 ## Project status & roadmap
 
-**Status: v0.7.0, alpha, actively developed.** Epics 1–18 and 21 are closed in
+**Status: preparing v1.0.0.** The latest published release is v0.7.0. Epics 1–18 and 21 are closed in
 the sprint ledger; Epics 19 (team journeys) and 20 (OAuth sign-in for the
 supported providers) are still open there for their remaining rows. The release
 assets carry the `self-update`, `relay-server`, `a2a`, `p2p`, `telegram`,
@@ -629,8 +629,9 @@ assets carry the `self-update`, `relay-server`, `a2a`, `p2p`, `telegram`,
 | **v0.4.0** | OAuth sign-in (Epic 20), federation features in release assets, TUI layered modals (Epic 21) | Shipped |
 | **v0.4.1** | Patch: `--version` prints the real features and protocol versions; the OpenAI-compatible stream decoder accepts GitHub Copilot Chat chunks without an `object` field and reports empty, error and non-stream replies; clearer Copilot login and model-refusal messages; macOS install guide; TUI test-suite refinement | Shipped |
 | **v0.5.0** | Completion lane: Telegram and cron in the release assets; persona loaded from the profile's `config.file`; config-resolved MCP servers in the daemon; Tier-1 skill catalog in the TUI and ACP system prompts; turn, duration and cost limits for `rustain ask`; usage counted once and recorded for `ask` and ACP; signed `install.sh` installer; per-session write authority and owned rewind; provider credentials kept out of MCP server and bash tool environments; whole-plan cancel; Agents-tab delegation rows open the peer thread for follow-ups | Shipped |
-| **v0.6.0** | Slack channel (C-12) in the release assets: Socket Mode direct messages from allowlisted users, a `rustain init` channel step and attached adapter link health; startup sweep of orphaned session temp files (d-24b); the daemon child and service unit use the CLI-resolved `--profile` | Current release |
-| **v1.0** | Hardening: containment and cost control | Planned |
+| **v0.6.0** | Slack channel (C-12) in the release assets: Socket Mode direct messages from allowlisted users, a `rustain init` channel step and attached adapter link health; startup sweep of orphaned session temp files (d-24b); the daemon child and service unit use the CLI-resolved `--profile` | Shipped |
+| **v0.7.0** | Signed release assets for Linux and macOS | Current release |
+| **v1.0.0** | Hardening: containment and cost control | Candidate |
 | **v2.0** | Dynamic adapter loading, community hub | Planned |
 
 Detailed sprint tracking in

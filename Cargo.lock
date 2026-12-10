@@ -6295,7 +6295,7 @@ dependencies = [
 
 [[package]]
 name = "rustain"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
