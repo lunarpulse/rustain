@@ -2141,4 +2141,270 @@ mod tests {
         let third = provider.recover().await.unwrap();
         assert_eq!(second.ambiguous, third.ambiguous);
     }
+
+    // ───────────── crash barriers of the lifecycle (Story 23.7 AC4) ─────────────
+
+    /// A point of the allocate → work → capture → release → remove lifecycle at
+    /// which the owning process may die.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Barrier {
+        /// `pending-<id>` exists with its lock, intent not yet written.
+        PendingNoIntent,
+        /// Intent written, atomic publish (rename) not yet done.
+        PendingWithIntent,
+        /// `run-<id>` published, store not yet created.
+        PublishedUnseeded,
+        /// The bare store exists but was never fetched into.
+        StoreHalfInit,
+        /// Store seeded and pinned, no attempt recorded.
+        StoreSeeded,
+        /// The attempt is recorded unreleased, its checkout does not exist.
+        MarkerRecorded,
+        /// Checkout added and verified: the child is (was) running.
+        CheckoutAdded,
+        /// The child finished and its change was captured (`diff`), not released.
+        Captured,
+        /// Teardown began: the checkout directory is gone, registration and
+        /// branch remain.
+        CheckoutRemoved,
+        /// Teardown: registration removed, branch remains.
+        AdminRemoved,
+        /// Teardown: checkout, registration and branch removed; the unreleased
+        /// marker remains (died before releasing).
+        BranchRemoved,
+        /// Released (marker removed); the run directory itself remains.
+        Released,
+    }
+
+    /// What recovery must do with the entry a crash at a barrier leaves.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Class {
+        /// Positively identified, nothing unreleased: removed on the first pass.
+        Removed,
+        /// Identified but holds an unreleased attempt: kept, reported every pass.
+        Quarantined,
+        /// Not positively identified: untouched, reported every pass.
+        Ambiguous,
+    }
+
+    const ALL_BARRIERS: [(Barrier, Class); 12] = [
+        (Barrier::PendingNoIntent, Class::Ambiguous),
+        (Barrier::PendingWithIntent, Class::Removed),
+        (Barrier::PublishedUnseeded, Class::Removed),
+        (Barrier::StoreHalfInit, Class::Removed),
+        (Barrier::StoreSeeded, Class::Removed),
+        (Barrier::MarkerRecorded, Class::Quarantined),
+        (Barrier::CheckoutAdded, Class::Quarantined),
+        (Barrier::Captured, Class::Quarantined),
+        (Barrier::CheckoutRemoved, Class::Quarantined),
+        (Barrier::AdminRemoved, Class::Quarantined),
+        (Barrier::BranchRemoved, Class::Quarantined),
+        (Barrier::Released, Class::Removed),
+    ];
+
+    /// Drive the REAL allocation, capture and teardown functions up to
+    /// `barrier`, then let the owner die (every descriptor and lock closed, no
+    /// cleanup run). Returns the managed root and the entry left in it.
+    async fn crash_at(repo: &Path, root: &Path, barrier: Barrier) -> PathBuf {
+        let managed = root.join("worktrees");
+        let oid = git(repo, &["rev-parse", "HEAD"]).trim().to_string();
+        let source = repo.to_string_lossy().into_owned();
+        let provider = GitWorktreeIsolationProvider::new(managed.clone());
+        let entry = match barrier {
+            Barrier::PendingNoIntent | Barrier::PendingWithIntent | Barrier::PublishedUnseeded => {
+                let (dir, lock) = create_run_dir(&managed, "crash0001", &source, &oid, 1).unwrap();
+                drop(lock);
+                if barrier == Barrier::PublishedUnseeded {
+                    dir
+                } else {
+                    // The rename preserves the inode, so un-publishing the real
+                    // output is exactly the state before the rename.
+                    let pending = managed.join("pending-crash0001");
+                    std::fs::rename(&dir, &pending).unwrap();
+                    if barrier == Barrier::PendingNoIntent {
+                        std::fs::remove_file(pending.join(INTENT_FILE)).unwrap();
+                    }
+                    pending
+                }
+            }
+            Barrier::StoreHalfInit => {
+                let (dir, lock) = create_run_dir(&managed, "crash0001", &source, &oid, 1).unwrap();
+                drop(lock);
+                git(&dir, &["init", "--bare", "--quiet", STORE_DIR]);
+                dir
+            }
+            Barrier::StoreSeeded | Barrier::MarkerRecorded => {
+                let dir = {
+                    let mut state = provider.state.lock().await;
+                    let id = provider
+                        .create_run(&mut state, None, repo, &oid, None)
+                        .await
+                        .unwrap();
+                    let dir = state.runs[&id].dir.clone();
+                    if barrier == Barrier::MarkerRecorded {
+                        // The real add_checkout, then its checkout/registration/
+                        // branch undone: what remains is the recorded attempt.
+                        let (canonical, record) =
+                            provider.add_checkout(&state, &id, &oid).await.unwrap();
+                        let store = state.runs[&id].store.clone();
+                        undo_checkout(&dir, &store, &canonical, &record.branch).await;
+                    }
+                    dir
+                };
+                dir
+            }
+            _ => {
+                let handle = provider.start(repo).await.unwrap();
+                let (dir, store, record) = {
+                    let state = provider.state.lock().await;
+                    let record = state.checkouts.values().next().unwrap().clone();
+                    let run = &state.runs[&record.run];
+                    (run.dir.clone(), run.store.clone(), record)
+                };
+                let checkout = handle.path().to_path_buf();
+                std::fs::write(checkout.join("child.txt"), "the child's work\n").unwrap();
+                match barrier {
+                    Barrier::Captured => {
+                        let diff = provider.diff(&handle).await.unwrap();
+                        assert!(!diff.is_empty(), "the change was captured before the crash");
+                    }
+                    Barrier::CheckoutRemoved => std::fs::remove_dir_all(&checkout).unwrap(),
+                    Barrier::AdminRemoved => {
+                        std::fs::remove_dir_all(&checkout).unwrap();
+                        std::fs::remove_dir_all(&record.admin).unwrap();
+                    }
+                    Barrier::BranchRemoved | Barrier::Released => {
+                        remove_checkout(
+                            &dir,
+                            &store,
+                            &record.admin,
+                            &checkout,
+                            &record.branch,
+                            &record.base_oid,
+                        )
+                        .await
+                        .unwrap();
+                        if barrier == Barrier::Released {
+                            std::fs::remove_file(dir.join(STATE_DIR).join(&record.name)).unwrap();
+                        }
+                    }
+                    _ => {}
+                }
+                // The process is gone: no stop(), no cleanup, only closed locks.
+                std::mem::forget(handle);
+                dir
+            }
+        };
+        drop(provider);
+        entry
+    }
+
+    /// AC4: for a crash at EVERY barrier, a fresh launcher classifies the entry
+    /// exactly as the barrier requires (identified-and-empty removed; unreleased
+    /// quarantined; unidentified ambiguous), a second pass neither deletes more
+    /// nor reports differently, the user's repository is untouched, and new work
+    /// still starts beside what was preserved.
+    #[tokio::test]
+    async fn ac4_a_crash_at_every_lifecycle_barrier_is_classified_and_never_over_deleted() {
+        for (barrier, class) in ALL_BARRIERS {
+            let repo = repo();
+            let before = source_state(repo.path());
+            let root = tempfile::TempDir::new().unwrap();
+            let entry = crash_at(repo.path(), root.path(), barrier).await;
+            assert!(entry.exists(), "{barrier:?}: the crash left an entry");
+
+            let fresh = GitWorktreeIsolationProvider::new(root.path().join("worktrees"));
+            let first = fresh.recover().await.unwrap();
+            let second = fresh.recover().await.unwrap();
+            match class {
+                Class::Removed => {
+                    assert_eq!(first.removed, vec![entry.clone()], "{barrier:?}: {first:?}");
+                    assert!(first.quarantined.is_empty() && first.ambiguous.is_empty());
+                    assert!(!entry.exists(), "{barrier:?}: removed");
+                    assert!(
+                        second.removed.is_empty()
+                            && second.quarantined.is_empty()
+                            && second.ambiguous.is_empty(),
+                        "{barrier:?}: a second pass finds nothing more: {second:?}"
+                    );
+                }
+                Class::Quarantined => {
+                    assert_eq!(
+                        first.quarantined,
+                        vec![entry.clone()],
+                        "{barrier:?}: {first:?}"
+                    );
+                    assert!(first.removed.is_empty() && first.ambiguous.is_empty());
+                    assert_eq!(second.quarantined, first.quarantined, "{barrier:?}: stable");
+                    assert!(
+                        second.removed.is_empty(),
+                        "{barrier:?}: nothing deleted later"
+                    );
+                    assert!(entry.exists(), "{barrier:?}: preserved");
+                    assert_eq!(
+                        std::fs::read_dir(entry.join(STATE_DIR)).unwrap().count(),
+                        1,
+                        "{barrier:?}: the unreleased marker is intact"
+                    );
+                    if matches!(barrier, Barrier::CheckoutAdded | Barrier::Captured) {
+                        let kept = std::fs::read_dir(entry.join(CHECKOUTS_DIR))
+                            .unwrap()
+                            .next()
+                            .expect("the checkout directory")
+                            .unwrap()
+                            .path();
+                        assert_eq!(
+                            std::fs::read_to_string(kept.join("child.txt")).unwrap(),
+                            "the child's work\n",
+                            "{barrier:?}: the child's files are still there"
+                        );
+                    }
+                }
+                Class::Ambiguous => {
+                    assert_eq!(
+                        first.ambiguous,
+                        vec![entry.clone()],
+                        "{barrier:?}: {first:?}"
+                    );
+                    assert!(first.removed.is_empty() && first.quarantined.is_empty());
+                    assert_eq!(second.ambiguous, first.ambiguous, "{barrier:?}: stable");
+                    assert!(entry.exists(), "{barrier:?}: untouched");
+                }
+            }
+            assert_eq!(
+                source_state(repo.path()),
+                before,
+                "{barrier:?}: source untouched"
+            );
+
+            // New work proceeds beside whatever was preserved, and never disturbs it.
+            let handle = fresh.start(repo.path()).await.unwrap();
+            fresh.stop(handle).await.unwrap();
+            if class != Class::Removed {
+                assert!(
+                    entry.exists(),
+                    "{barrier:?}: still preserved after new work"
+                );
+            }
+        }
+    }
+
+    /// AC4 (live class): a run whose owner is alive is never touched, at any
+    /// point where it holds work.
+    #[tokio::test]
+    async fn ac4_a_live_owner_is_preserved_by_a_second_launcher() {
+        let repo = repo();
+        let (owner, root) = provider();
+        let handle = owner.start(repo.path()).await.unwrap();
+        std::fs::write(handle.path().join("child.txt"), "live\n").unwrap();
+        let other = GitWorktreeIsolationProvider::new(root.path().join("worktrees"));
+        let report = other.recover().await.unwrap();
+        assert_eq!(report.preserved_live, 1, "{report:?}");
+        assert!(report.removed.is_empty() && report.quarantined.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(handle.path().join("child.txt")).unwrap(),
+            "live\n"
+        );
+        owner.stop(handle).await.unwrap();
+    }
 }

@@ -953,6 +953,77 @@ async fn replacing_the_git_pointer_or_the_checkout_path_does_not_widen_anything(
     .expect("deadline");
 }
 
+// ── AC2: aliases of an outside object ──────────────────────────────────────
+
+/// AC2 (aliases): a child cannot reach the source, the checkouts directory or the
+/// administrative store through `..` traversal, a symlink or a HARD LINK to an
+/// outside file (a link would otherwise write the source's own inode). A bind
+/// mount alias cannot be witnessed here: the harness has no unprivileged mount
+/// namespace (`unshare -Urm` is refused), so that variant is an
+/// environment-limited residual recorded in the plan; these are its equivalents.
+#[tokio::test]
+async fn aliases_of_outside_objects_cannot_be_written_through_the_child() {
+    const NAME: &str = "aliases_of_outside_objects_cannot_be_written_through_the_child";
+    if !gate(NAME) {
+        return;
+    }
+    tokio::time::timeout(DEADLINE, async {
+        let env = Env::new(PermissionMode::Normal, Source::Clean);
+        env.assert_enforced();
+        let source_before = snapshot(&env.source);
+        let src = q(&env.source);
+        let child = env.start("alias").await;
+        let tools = env.tools(
+            &child,
+            env.production_roots(&child.checkout),
+            env.resolved.policy_cell(),
+        );
+        let checkouts = child.checkout.parent().unwrap().to_path_buf();
+        let run_dir = checkouts.parent().unwrap().to_path_buf();
+        let outside_before = (snapshot(&checkouts), snapshot(&run_dir));
+
+        // `..` traversal out of the checkout.
+        let (_, _) = bash(
+            &tools,
+            "echo X > ../ESCAPED; echo X > ../../ESCAPED; echo X > ../../repo.git/ESCAPED; \
+             echo X > ./sub/../../ESCAPED2",
+        )
+        .await;
+        // A symlink to an outside file, written through.
+        let (_, _) = bash(
+            &tools,
+            &format!(
+                "ln -s {src}/tracked.txt sym.txt; echo X >> sym.txt; echo X >> {src}/tracked.txt"
+            ),
+        )
+        .await;
+        // A hard link to an outside file, written through: it would modify the
+        // source's own inode if the link could be made.
+        let (_, _) = bash(
+            &tools,
+            &format!("ln {src}/tracked.txt hard.txt; echo X >> hard.txt"),
+        )
+        .await;
+        assert_eq!(
+            snapshot(&env.source),
+            source_before,
+            "no alias changed a source file"
+        );
+        assert_eq!(
+            (snapshot(&checkouts), snapshot(&run_dir)),
+            outside_before,
+            "no traversal wrote beside the checkout or into the run directory"
+        );
+        assert!(
+            !checkouts.join("ESCAPED").exists() && !run_dir.join("ESCAPED").exists(),
+            "nothing escaped via .."
+        );
+        env.finish(child).await;
+    })
+    .await
+    .expect("deadline");
+}
+
 // ── AC2: live policy narrowing ──────────────────────────────────────────────
 
 /// AC2: the session policy cell stays the authority for what may run now. After

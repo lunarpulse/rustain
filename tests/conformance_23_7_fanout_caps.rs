@@ -512,10 +512,13 @@ fn script(gate: Arc<Gate>) -> Handler {
                     .tags()
                     .into_iter()
                     .map(|tag| {
-                        let input = json!({
+                        let mut input = json!({
                             "description": format!("work {tag}"),
                             "prompt": format!("CHILDMARK-{tag} do the work"),
                         });
+                        if tag.contains("ISO") {
+                            input["subagent_type"] = json!("isolated-worker");
+                        }
                         (format!("call-{tag}"), "task".to_owned(), input.to_string())
                     })
                     .collect();
@@ -996,6 +999,8 @@ struct Cfg {
     launch_barrier: Option<usize>,
     /// Story 23.7 (AC5/AC6): the per-child allowance, when configured.
     limits: Option<Limits>,
+    /// Worktree isolation selected: an isolated direct `task` is refused (D-93).
+    refuse_isolated_direct: bool,
 }
 
 /// The configured per-child allowance of a metered world.
@@ -1028,6 +1033,7 @@ impl Cfg {
             isolation: Isolation::Off,
             launch_barrier: None,
             limits: None,
+            refuse_isolated_direct: false,
         }
     }
 
@@ -1228,12 +1234,20 @@ impl World {
         let mut subagent = SubagentProvider::new(
             tap.clone() as Arc<dyn SubagentRunner>,
             node_tree,
-            Arc::new(tokio::sync::RwLock::new(AgentRegistry::from_agents(
-                Vec::new(),
-            ))),
+            Arc::new(tokio::sync::RwLock::new(AgentRegistry::from_agents(vec![
+                {
+                    let mut def = rustain::domain::models::agent::AgentDef::default_worker();
+                    def.name = "isolated-worker".to_owned();
+                    def.isolated = true;
+                    def
+                },
+            ]))),
             info,
             spool,
         );
+        if cfg.refuse_isolated_direct {
+            subagent = subagent.refusing_isolated_direct_tasks();
+        }
         if cfg.limits.is_some() {
             subagent = subagent.with_child_accounting();
         }
@@ -2506,5 +2520,36 @@ async fn ac5_ac6_without_a_configured_allowance_children_run_exactly_as_before()
     assert!(
         world.ledger.rows.lock().is_empty(),
         "unconfigured: no child row, no route pinned"
+    );
+}
+
+/// AC1 contract (D-93): with worktree isolation selected, a model-issued direct
+/// `task` for an isolated agent is refused before any resource is allocated or
+/// any provider request is made; a non-isolated direct task still runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ac1_a_direct_isolated_task_is_refused_under_worktree_isolation() {
+    let mut cfg = Cfg::caps(8, 8);
+    cfg.refuse_isolated_direct = true;
+    cfg.isolation = Isolation::CountingFailClosed;
+    let world = World::new(cfg).await;
+    world.gate.open();
+    world.turn("iso", &["ISOA"], "session-one").await;
+    let result = only_task_result(&world, "iso");
+    assert!(
+        result.contains("Isolated direct tasks are unavailable with worktree isolation"),
+        "{result}"
+    );
+    assert_eq!(world.fg.child_requests().len(), 0, "no provider request");
+    assert!(world.tap.decisions().is_empty(), "no launch was attempted");
+    assert_eq!(
+        world.isolation_starts.load(Ordering::SeqCst),
+        0,
+        "no workspace allocated"
+    );
+
+    world.turn("plain", &["B"], "session-one").await;
+    assert!(
+        only_task_result(&world, "plain").contains("ANSWER-B"),
+        "a non-isolated direct task still runs"
     );
 }
