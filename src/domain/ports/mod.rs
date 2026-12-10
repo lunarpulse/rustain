@@ -118,7 +118,7 @@ pub use authority_trust::{AuthorityAnchor, AuthorityTrust, AuthorityTrustError};
 pub use capability_provider::CapabilityProvider;
 pub use catalog_observer::CatalogObserver;
 pub use catalog_observer::{ObserverError, SubscriptionHandle, SubscriptionId};
-pub use channel::ChannelPort;
+pub use channel::{ChannelPort, ChannelReplyRouter};
 pub use clipboard::ClipboardPort;
 pub use config_store::ConfigStorePort;
 pub use consent_projection::{

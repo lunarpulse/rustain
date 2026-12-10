@@ -1398,6 +1398,9 @@ struct PreparedPeerNode {
 /// inside the gate, so joining the gate also joins all input delivery.
 struct ApprovalGate {
     tasks: Mutex<Vec<(Arc<ApprovalRuntime>, tokio::task::JoinHandle<()>)>>,
+    /// Story 24.2: set only when the operator's profile configures a channel
+    /// approval recipient. Unset = the gate behaves exactly as before.
+    channel_approvals: std::sync::OnceLock<Arc<super::channel_approvals::ChannelApprovals>>,
     shutdown: CancellationToken,
     replay: watch::Sender<u64>,
     issues: Mutex<ApprovalIssues>,
@@ -1430,6 +1433,7 @@ struct ApprovalIssues {
 impl Default for ApprovalGate {
     fn default() -> Self {
         Self {
+            channel_approvals: std::sync::OnceLock::new(),
             tasks: Mutex::new(Vec::new()),
             shutdown: CancellationToken::new(),
             replay: watch::channel(0).0,
@@ -1993,6 +1997,15 @@ impl AttachServer {
     /// wins; the daemon composition root calls it exactly once.
     pub fn set_completion_channel(&self, channel: Arc<dyn crate::domain::ports::ChannelPort>) {
         let _ = self.completion_channel.set(channel);
+    }
+
+    /// Install the operator-configured channel approvals (Story 24.2). First
+    /// call wins; the composition root calls it at most once.
+    pub(crate) fn configure_channel_approvals(
+        &self,
+        approvals: Arc<super::channel_approvals::ChannelApprovals>,
+    ) {
+        let _ = self.approval_gate.channel_approvals.set(approvals);
     }
     /// Deterministic seam for attached-send lifecycle conformance.
     pub fn team_send_observations(&self) -> (usize, usize, usize, usize) {
@@ -4986,6 +4999,90 @@ async fn issue_tool_approval(
     None
 }
 
+/// An unattended tool request: when the operator configured a channel approval
+/// recipient and the broker takes the request, it stays pending for that one
+/// recipient (a local decision still wins) and the unattended denial runs only
+/// if the recipient cannot be reached or the challenge lapses unanswered.
+/// Without a configured recipient, or when the broker refuses (Elevated, no
+/// summary, caps), this is exactly [`apply_unattended_tool_policy`].
+/// Claim a still-pending request for the unattended denial. Holds the same two
+/// locks, in the same order, as [`issue_tool_approval`], so issuance to a writer
+/// and this claim are mutually exclusive: the claim fails if any approval writer
+/// is registered, if a decision is in flight, or if the request was ever issued
+/// to a writer. A successful claim marks the request `deciding`, which makes any
+/// later issuance a no-op; the resolve that follows retires the mark.
+async fn claim_unattended(
+    approval: &ApprovalRuntime,
+    registry: &Mutex<ConnRegistry>,
+    gate: &ApprovalGate,
+    id: &crate::domain::models::RequestId,
+) -> bool {
+    use crate::domain::services::approval_runtime::ReviewScope;
+    let mut issues = gate.issues.lock().await;
+    let registry = registry.lock().await;
+    if gate.shutdown.is_cancelled()
+        || issues.deciding.contains(id)
+        || registry.approval_writer().is_some()
+        || issues.issued.get(id) != Some(&None)
+    {
+        return false;
+    }
+    if approval
+        .pending_review(id, ReviewScope::AllTools)
+        .await
+        .is_none()
+    {
+        return false;
+    }
+    issues.deciding.insert(id.clone());
+    true
+}
+
+async fn unattended_or_channel(
+    approval: &Arc<ApprovalRuntime>,
+    review: crate::domain::services::approval_runtime::PendingReview,
+    blocked: &Arc<AtomicUsize>,
+    conversation: &Arc<Mutex<Conversation>>,
+    storage: &Arc<dyn crate::domain::ports::StoragePort>,
+    registry: &Arc<Mutex<ConnRegistry>>,
+    gate: &Arc<ApprovalGate>,
+) {
+    if review.risk != ToolRisk::Safe
+        && let Some(channel_approvals) = gate.channel_approvals.get().cloned()
+        && let Some(offered) = channel_approvals.offer(approval, &review.id).await
+    {
+        let (approval, blocked, conversation, storage, registry, gate) = (
+            approval.clone(),
+            blocked.clone(),
+            conversation.clone(),
+            storage.clone(),
+            registry.clone(),
+            gate.clone(),
+        );
+        tokio::spawn(async move {
+            let id = review.id.clone();
+            let delivered = channel_approvals.deliver(&offered).await;
+            if delivered {
+                // Answerable until the challenge lapses; shutdown ends the wait.
+                tokio::select! {
+                    () = gate.shutdown.cancelled() => return,
+                    () = tokio::time::sleep(channel_approvals.ttl() + std::time::Duration::from_secs(1)) => {}
+                }
+            }
+            offered.broker.withdraw(&id);
+            // Nobody decided. Deny only if the request is still pending AND no
+            // writer owns it, claimed atomically under the same locks writer
+            // issuance uses, so a writer that attaches now is never raced.
+            if claim_unattended(&approval, &registry, &gate, &id).await {
+                apply_unattended_tool_policy(&approval, review, &blocked, &conversation, &storage)
+                    .await;
+            }
+        });
+        return;
+    }
+    apply_unattended_tool_policy(approval, review, blocked, conversation, storage).await;
+}
+
 async fn apply_unattended_tool_policy(
     approval: &ApprovalRuntime,
     review: crate::domain::services::approval_runtime::PendingReview,
@@ -5095,7 +5192,7 @@ async fn run_approval_gate(
                 for request in approval.pending_tool_requests(ReviewScope::AllTools).await {
                     if gate.shutdown.is_cancelled() { break; }
                     if let Some(review) = issue_tool_approval(&approval, &registry, &gate, &request.id).await {
-                        apply_unattended_tool_policy(&approval, review, &blocked, &conversation, &storage).await;
+                        unattended_or_channel(&approval, review, &blocked, &conversation, &storage, &registry, &gate).await;
                     }
                 }
                 #[cfg(any(test, feature = "test-instrumentation"))]
@@ -5116,12 +5213,14 @@ async fn run_approval_gate(
                     if let Some(review) =
                         issue_tool_approval(&approval, &registry, &gate, &id).await
                     {
-                        apply_unattended_tool_policy(
+                        unattended_or_channel(
                             &approval,
                             review,
                             &blocked,
                             &conversation,
                             &storage,
+                            &registry,
+                            &gate,
                         )
                         .await;
                     }
@@ -5211,12 +5310,14 @@ async fn run_approval_gate(
                     if let Some(review) =
                         issue_tool_approval(&approval, &registry, &gate, &request.id).await
                     {
-                        apply_unattended_tool_policy(
+                        unattended_or_channel(
                             &approval,
                             review,
                             &blocked,
                             &conversation,
                             &storage,
+                            &registry,
+                            &gate,
                         )
                         .await;
                     }
@@ -10649,6 +10750,359 @@ mod tests {
         apply_unattended_tool_policy(&approval, won, &blocked, &conversation, &storage).await;
         assert_eq!(blocked.load(Ordering::SeqCst), 1);
         assert_eq!(conversation.lock().await.messages.len(), 1);
+    }
+
+    mod channel_gate {
+        use super::*;
+        use crate::adapters::daemon::channel_approvals::test_support::{FakeChannel, reply_tail};
+        use crate::adapters::daemon::channel_approvals::{ChannelApprovals, NOT_PENDING_REPLY};
+        use crate::domain::models::{ApprovalOutcome, PermissionResolution};
+        use crate::domain::ports::ChannelReplyRouter;
+        use crate::domain::services::channel_approvals::{ChannelApprovalPolicy, ChannelIdentity};
+        use std::time::Duration;
+
+        const RECIPIENT: &str = "U111AAAA";
+
+        struct Rig {
+            approval: Arc<ApprovalRuntime>,
+            blocked: Arc<AtomicUsize>,
+            fake: Arc<FakeChannel>,
+            approvals: Arc<ChannelApprovals>,
+            _gate: tokio::task::JoinHandle<()>,
+        }
+
+        async fn rig(policy: ChannelApprovalPolicy) -> Rig {
+            let tmp = tempfile::tempdir().unwrap();
+            let storage: Arc<dyn crate::domain::ports::StoragePort> =
+                Arc::new(FileSystemStorage::with_workspace_root(
+                    crate::infrastructure::paths::sessions_dir(tmp.path()),
+                    tmp.path().to_path_buf(),
+                ));
+            std::mem::forget(tmp);
+            let approval = ApprovalRuntime::new(64, Arc::new(NoOpApprovalPersistence));
+            let registry = Arc::new(Mutex::new(ConnRegistry::default())); // no writer
+            let blocked = Arc::new(AtomicUsize::new(0));
+            let conversation = Arc::new(Mutex::new(Conversation::default()));
+            let fake = Arc::new(FakeChannel::default());
+            let approvals = ChannelApprovals::for_test(
+                fake.clone(),
+                ChannelIdentity::new(ChannelKind::Slack, RECIPIENT),
+                policy,
+            );
+            let owner = Arc::new(ApprovalGate::default());
+            owner.channel_approvals.set(approvals.clone()).ok().unwrap();
+            let events = approval.subscribe();
+            let replay = owner.replay.subscribe();
+            let gate = tokio::spawn(run_approval_gate(
+                events,
+                approval.clone(),
+                registry,
+                blocked.clone(),
+                conversation,
+                storage,
+                mpsc::unbounded_channel().0,
+                Arc::new(Mutex::new(std::collections::HashMap::new())),
+                owner,
+                replay,
+            ));
+            Rig {
+                approval,
+                blocked,
+                fake,
+                approvals,
+                _gate: gate,
+            }
+        }
+
+        /// The counter moves just after the resolve the test awaited.
+        async fn wait_blocked(rig: &Rig, want: usize) {
+            for _ in 0..200 {
+                if rig.blocked.load(Ordering::SeqCst) == want {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(rig.blocked.load(Ordering::SeqCst), want);
+        }
+
+        fn allow() -> ChannelApprovalPolicy {
+            ChannelApprovalPolicy::new(vec![ChannelIdentity::new(ChannelKind::Slack, RECIPIENT)])
+                .unwrap()
+        }
+
+        async fn request(
+            rig: &Rig,
+            tool: &str,
+            risk: ToolRisk,
+        ) -> tokio::sync::oneshot::Receiver<
+            crate::domain::services::approval_runtime::ResolvedApproval,
+        > {
+            rig.approval
+                .request(
+                    crate::domain::models::tool_call::ApprovalSource::ForegroundTurn {
+                        conversation_id: "c".into(),
+                    },
+                    tool.into(),
+                    serde_json::json!({"file_path": "/w/a.rs"}),
+                    risk,
+                    None,
+                    None,
+                )
+                .await
+                .1
+        }
+
+        async fn prompt_tail(rig: &Rig) -> String {
+            tokio::time::timeout(Duration::from_secs(5), rig.fake.notified.acquire())
+                .await
+                .expect("prompt delivered")
+                .unwrap()
+                .forget();
+            let sent = rig.fake.sent.lock().unwrap();
+            assert_eq!(
+                sent.last().unwrap().0,
+                RECIPIENT,
+                "addressed to the recipient only"
+            );
+            reply_tail(&sent.last().unwrap().1)
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_unattended_request_waits_for_the_recipient_and_their_reply_resolves_it() {
+            let rig = rig(allow()).await;
+            let mut rx = request(&rig, "Write", ToolRisk::Standard).await;
+            let tail = prompt_tail(&rig).await;
+            assert!(matches!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            assert_eq!(
+                rig.blocked.load(Ordering::SeqCst),
+                0,
+                "not denied while it waits"
+            );
+            // Another sender, or a non-decision, resolves nothing.
+            assert_eq!(
+                rig.approvals
+                    .route(
+                        ChannelKind::Slack,
+                        Some("U999ZZZZ"),
+                        &format!("approve {tail}")
+                    )
+                    .await
+                    .as_deref(),
+                Some(NOT_PENDING_REPLY)
+            );
+            assert_eq!(
+                rig.approvals
+                    .route(ChannelKind::Slack, Some(RECIPIENT), "hello")
+                    .await,
+                None
+            );
+            assert!(matches!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            let reply = rig
+                .approvals
+                .route(
+                    ChannelKind::Slack,
+                    Some(RECIPIENT),
+                    &format!("approve {tail}"),
+                )
+                .await;
+            assert_eq!(reply.as_deref(), Some("Recorded: approved once."));
+            let resolved = rx.await.unwrap();
+            assert_eq!(resolved.outcome, ApprovalOutcome::Once);
+            assert_eq!(resolved.resolution, PermissionResolution::Channel);
+            assert_eq!(rig.blocked.load(Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_local_decision_wins_and_the_late_channel_reply_gets_the_fixed_answer() {
+            let rig = rig(allow()).await;
+            let rx = request(&rig, "Write", ToolRisk::Standard).await;
+            let tail = prompt_tail(&rig).await;
+            let pending = rig
+                .approval
+                .pending_tool_requests(
+                    crate::domain::services::approval_runtime::ReviewScope::AllTools,
+                )
+                .await;
+            assert!(
+                rig.approval
+                    .resolve(
+                        &pending[0].id,
+                        ApprovalOutcome::Reject { feedback: None },
+                        PermissionResolution::Operator,
+                    )
+                    .await
+            );
+            assert_eq!(
+                rig.approvals
+                    .route(
+                        ChannelKind::Slack,
+                        Some(RECIPIENT),
+                        &format!("approve {tail}")
+                    )
+                    .await
+                    .as_deref(),
+                Some(NOT_PENDING_REPLY)
+            );
+            let resolved = rx.await.unwrap();
+            assert!(matches!(resolved.outcome, ApprovalOutcome::Reject { .. }));
+            assert_eq!(resolved.resolution, PermissionResolution::Operator);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_malformed_reply_carrying_the_live_code_is_consumed_never_forwarded() {
+            let rig = rig(allow()).await;
+            let mut rx = request(&rig, "Write", ToolRisk::Standard).await;
+            let tail = prompt_tail(&rig).await;
+            let code = tail.split_once(' ').unwrap().1.to_owned();
+            assert_eq!(
+                rig.approvals
+                    .route(
+                        ChannelKind::Slack,
+                        Some(RECIPIENT),
+                        &format!("sure, {code} please")
+                    )
+                    .await
+                    .as_deref(),
+                Some(NOT_PENDING_REPLY)
+            );
+            assert!(matches!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_unreachable_recipient_falls_back_to_the_unattended_denial() {
+            let rig = rig(allow()).await;
+            rig.fake.fail.store(true, Ordering::SeqCst);
+            let rx = request(&rig, "Write", ToolRisk::Standard).await;
+            assert!(matches!(
+                rx.await.unwrap().outcome,
+                ApprovalOutcome::Reject { .. }
+            ));
+            wait_blocked(&rig, 1).await;
+        }
+
+        /// A claim and writer issuance share one gate: exactly one claimant wins
+        /// a free request, and none wins one a writer owns, is deciding, or that
+        /// is no longer pending.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn the_unattended_claim_is_exclusive_and_never_takes_a_writers_request() {
+            let rig = rig(allow()).await;
+            let registry = Arc::new(Mutex::new(ConnRegistry::default()));
+            let gate = Arc::new(ApprovalGate::default());
+            let mut rx = request(&rig, "Write", ToolRisk::Standard).await;
+            let id = rig
+                .approval
+                .pending_tool_requests(
+                    crate::domain::services::approval_runtime::ReviewScope::AllTools,
+                )
+                .await[0]
+                .id
+                .clone();
+            // Not yet issued as unattended: nothing to claim.
+            assert!(!claim_unattended(&rig.approval, &registry, &gate, &id).await);
+            gate.issues.lock().await.issued.insert(id.clone(), None);
+            let mut claims = Vec::new();
+            for _ in 0..16 {
+                let (approval, registry, gate, id) = (
+                    rig.approval.clone(),
+                    registry.clone(),
+                    gate.clone(),
+                    id.clone(),
+                );
+                claims.push(tokio::spawn(async move {
+                    claim_unattended(&approval, &registry, &gate, &id).await
+                }));
+            }
+            let mut winners = 0;
+            for claim in claims {
+                winners += usize::from(claim.await.unwrap());
+            }
+            assert_eq!(winners, 1, "exactly one claimant");
+            // The request is still pending (the claimant, not this test, resolves it).
+            assert!(matches!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            // A request a writer owns (issued to connection 7) is never claimed.
+            let owned = request(&rig, "Edit", ToolRisk::Standard).await;
+            let owned_id = rig
+                .approval
+                .pending_tool_requests(
+                    crate::domain::services::approval_runtime::ReviewScope::AllTools,
+                )
+                .await
+                .into_iter()
+                .find(|p| p.id != id)
+                .unwrap()
+                .id;
+            gate.issues
+                .lock()
+                .await
+                .issued
+                .insert(owned_id.clone(), Some(7));
+            assert!(!claim_unattended(&rig.approval, &registry, &gate, &owned_id).await);
+            // A request a writer is deciding is never claimed.
+            gate.issues
+                .lock()
+                .await
+                .issued
+                .insert(owned_id.clone(), None);
+            gate.issues.lock().await.deciding.insert(owned_id.clone());
+            assert!(!claim_unattended(&rig.approval, &registry, &gate, &owned_id).await);
+            // A request resolved elsewhere is never claimed.
+            gate.issues.lock().await.deciding.remove(&owned_id);
+            rig.approval
+                .resolve(
+                    &owned_id,
+                    ApprovalOutcome::Once,
+                    PermissionResolution::Operator,
+                )
+                .await;
+            assert!(!claim_unattended(&rig.approval, &registry, &gate, &owned_id).await);
+            drop(owned);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn elevated_is_denied_unattended_and_never_offered() {
+            let rig = rig(allow()).await;
+            let rx = request(&rig, "Bash", ToolRisk::Elevated).await;
+            assert!(matches!(
+                rx.await.unwrap().outcome,
+                ApprovalOutcome::Reject { .. }
+            ));
+            assert!(rig.fake.sent.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_unanswered_challenge_lapses_into_the_unattended_denial() {
+            let rig = rig(allow().with_ttl(Duration::from_millis(50))).await;
+            let rx = request(&rig, "Write", ToolRisk::Standard).await;
+            let tail = prompt_tail(&rig).await;
+            assert!(matches!(
+                rx.await.unwrap().outcome,
+                ApprovalOutcome::Reject { .. }
+            ));
+            wait_blocked(&rig, 1).await;
+            assert_eq!(
+                rig.approvals
+                    .route(
+                        ChannelKind::Slack,
+                        Some(RECIPIENT),
+                        &format!("approve {tail}")
+                    )
+                    .await
+                    .as_deref(),
+                Some(NOT_PENDING_REPLY)
+            );
+        }
     }
 
     #[tokio::test]

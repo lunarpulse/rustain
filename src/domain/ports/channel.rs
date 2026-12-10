@@ -2,6 +2,28 @@
 //! SDK STABILITY: New methods MUST carry a default impl. Removing a method
 //! or changing a signature is a MAJOR version bump. See
 //! docs/adapter-composition.md § Adapter SDK Compatibility (Story 8.3 AC-6).
+/// Routes one admitted inbound channel message to the approval authority
+/// before it can become a turn (Story 24.2). Adapters hold it optionally; with
+/// none set, every message takes the ordinary path exactly as before.
+#[async_trait::async_trait]
+pub trait ChannelReplyRouter: Send + Sync {
+    /// `text` MUST be the original message exactly as the channel delivered it,
+    /// before any model-input sanitization (which strips markers, truncates and
+    /// normalizes). `sender` is the authenticated origin; `None` means the
+    /// adapter could not establish it (forwarded, via-bot, non-private, bot),
+    /// in which case reserved decision syntax is consumed without acting.
+    ///
+    /// `Some(reply)`: the message used the reserved decision syntax (or leaked a
+    /// live code) and is consumed: send `reply` back and do NOT forward it as a
+    /// turn. `None`: not an approval message; handle it normally.
+    async fn route(
+        &self,
+        from: crate::domain::models::ChannelKind,
+        sender: Option<&str>,
+        text: &str,
+    ) -> Option<String>;
+}
+
 /// Multi-channel communication (TUI, Telegram, Slack, etc.).
 ///
 /// Claudian equivalent: N/A (v1.0+ port, no Claudian counterpart)
@@ -37,6 +59,23 @@ pub trait ChannelPort: Send + Sync {
     async fn notify(&self, _text: &str) -> Result<(), crate::domain::errors::TransitionError> {
         Ok(())
     }
+    /// Send `text` to one specific allow-listed recipient (a Slack user ID or a
+    /// Telegram chat ID, as the adapter's allow-list spells it) and nowhere
+    /// else. The default is an error, never a silent success: an adapter that
+    /// cannot address a recipient must not appear to have delivered.
+    async fn notify_recipient(
+        &self,
+        _recipient: &str,
+        _text: &str,
+    ) -> Result<(), crate::domain::errors::TransitionError> {
+        Err(crate::domain::errors::TransitionError::RestartFailed {
+            port_type: "channels",
+            adapter_id: "unsupported".into(),
+            reason: "this channel cannot address a single recipient".into(),
+        })
+    }
+    /// Install the approval reply router (Story 24.2). Default: ignored.
+    fn set_reply_router(&self, _router: std::sync::Arc<dyn ChannelReplyRouter>) {}
     /// Push a completion notice. `summary` is status-only text (no prompt, reply
     /// or tool output); `scheduled_reply` is a result the owner explicitly chose
     /// to forward. The default sends the reply when present, else the summary,

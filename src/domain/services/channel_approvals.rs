@@ -26,8 +26,8 @@
 //!   sanitized target/change summary built from the pending input; an offer
 //!   with no usable summary is refused.
 //! - **Bounded outcomes.** A channel can only allow once or reject. It cannot
-//!   mint `Always*` grants, cannot answer sender-consent cards, and by default
-//!   cannot answer `Elevated` requests.
+//!   mint `Always*` grants, and it never decides an `Elevated` request or a
+//!   sender-consent card: those are refused at offer time, with no opt-in.
 //! - **Recorded.** Every effective decision is kept with the channel identity
 //!   and logged; the runtime sees [`PermissionResolution::Channel`].
 //!
@@ -88,7 +88,6 @@ pub enum PolicyError {
 #[derive(Clone, Debug)]
 pub struct ChannelApprovalPolicy {
     allow: Vec<ChannelIdentity>,
-    allow_elevated: bool,
     ttl: Duration,
     max_failures: u32,
     max_outstanding: usize,
@@ -100,7 +99,6 @@ impl ChannelApprovalPolicy {
     pub fn disabled() -> Self {
         Self {
             allow: Vec::new(),
-            allow_elevated: false,
             ttl: DEFAULT_TTL,
             max_failures: DEFAULT_MAX_FAILURES,
             max_outstanding: DEFAULT_MAX_OUTSTANDING,
@@ -124,12 +122,6 @@ impl ChannelApprovalPolicy {
         })
     }
 
-    /// Let channels answer `Elevated` (execution / egress) requests. Off by default.
-    pub fn allow_elevated(mut self, yes: bool) -> Self {
-        self.allow_elevated = yes;
-        self
-    }
-
     /// How long a challenge stays answerable.
     pub fn with_ttl(mut self, ttl: Duration) -> Self {
         self.ttl = ttl;
@@ -150,6 +142,11 @@ impl ChannelApprovalPolicy {
         self
     }
 
+    /// How long a challenge stays answerable.
+    pub fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
     fn is_enabled(&self) -> bool {
         !self.allow.is_empty()
     }
@@ -167,7 +164,7 @@ pub enum OfferError {
     /// No pending tool approval with that ID (resolved, cancelled, or a
     /// sender-consent card, which a channel can never answer).
     NotPending,
-    /// The request's risk is beyond what the policy lets a channel decide.
+    /// Only `Safe` and `Standard` requests can be decided from a channel.
     RiskNotChannelApprovable,
     /// The pending input yields no target/change summary: a channel decision
     /// would be blind, so none is offered.
@@ -297,6 +294,16 @@ impl ChannelApprovalBroker {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// How long a challenge stays answerable.
+    pub fn ttl(&self) -> Duration {
+        self.policy.ttl
+    }
+
+    /// Retire the challenge for `request` (delivery failed, or it was resolved).
+    pub fn withdraw(&self, request: &RequestId) {
+        self.state().retire_request(request);
+    }
+
     /// Live challenges right now (after no implicit pruning).
     pub fn outstanding(&self) -> usize {
         self.state().challenges.len()
@@ -371,12 +378,9 @@ impl ChannelApprovalBroker {
             .pending_review(id, ReviewScope::AllTools)
             .await
             .ok_or(OfferError::NotPending)?;
-        let approvable = match review.risk {
-            ToolRisk::Safe | ToolRisk::Standard => true,
-            ToolRisk::Elevated => self.policy.allow_elevated,
-            ToolRisk::Blocked => false,
-        };
-        if !approvable {
+        // Execution/egress (`Elevated`) and blocked patterns are never decided
+        // from a channel; there is no policy switch for it.
+        if !matches!(review.risk, ToolRisk::Safe | ToolRisk::Standard) {
             return Err(OfferError::RiskNotChannelApprovable);
         }
         let summary = bounded_summary(&review.tool, &review.input).ok_or(OfferError::NoSummary)?;
@@ -443,17 +447,26 @@ impl ChannelApprovalBroker {
         if !self.policy.is_enabled() {
             return ReplyOutcome::Passthrough;
         }
-        let parsed = parse_decision(text);
+        // `text` is the ORIGINAL message as the channel delivered it: never the
+        // model-input sanitized form, which strips role markers, truncates and
+        // normalizes. Only an exact command can resolve anything.
+        let shape = classify_decision(text);
         if !self.policy.permits(from) {
-            return if parsed.is_some() || looks_like_decision(text) {
-                ReplyOutcome::Ignored(IgnoreReason::NotAllowListed)
-            } else {
+            return if shape == DecisionShape::Ordinary {
                 ReplyOutcome::Passthrough
+            } else {
+                ReplyOutcome::Ignored(IgnoreReason::NotAllowListed)
             };
         }
-        let Some((approved, handle, code)) = parsed else {
-            // Not exactly a decision. A live code of this sender inside it is
-            // spent so it can never travel on as an ordinary turn.
+        let DecisionShape::Command {
+            approved,
+            handle,
+            code,
+        } = shape
+        else {
+            // Not an exact command. A live code of this sender inside it is
+            // spent so it can never travel on as an ordinary turn; other
+            // reserved-syntax text is consumed too; ordinary prose is not.
             let mut state = self.state();
             state.prune_expired(now);
             let upper = text.to_ascii_uppercase();
@@ -470,7 +483,7 @@ impl ChannelApprovalBroker {
             for handle in leaked {
                 state.remove(handle);
             }
-            return if consumed || looks_like_decision(text) {
+            return if consumed || shape == DecisionShape::Reserved {
                 ReplyOutcome::Ignored(IgnoreReason::Malformed)
             } else {
                 ReplyOutcome::Passthrough
@@ -580,13 +593,6 @@ fn verb(token: &str) -> Option<bool> {
     }
 }
 
-/// Starts with a decision verb and carries a handle-or-code-shaped token.
-fn looks_like_decision(text: &str) -> bool {
-    let mut tokens = text.split_whitespace();
-    tokens.next().and_then(verb).is_some()
-        && tokens.any(|t| code_shaped(t) || t.bytes().all(|b| b.is_ascii_digit()))
-}
-
 fn code_shaped(token: &str) -> bool {
     token.len() == CODE_LEN
         && token
@@ -594,25 +600,71 @@ fn code_shaped(token: &str) -> bool {
             .all(|b| CODE_ALPHABET.contains(&b.to_ascii_uppercase()))
 }
 
-/// Exactly `approve|deny HANDLE CODE`, nothing else.
-fn parse_decision(text: &str) -> Option<(bool, u64, [u8; CODE_LEN])> {
-    let mut tokens = text.split_whitespace();
-    let approved = verb(tokens.next()?)?;
-    let handle_token = tokens.next()?;
-    let token = tokens.next()?;
-    if tokens.next().is_some()
-        || !code_shaped(token)
-        || handle_token.len() > 18
-        || !handle_token.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
+/// How a channel message relates to the reserved decision syntax
+/// `approve|deny HANDLE CODE` (case-insensitive verb, decimal handle, an
+/// 8-symbol code). Classified on the ORIGINAL text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecisionShape {
+    /// Exactly the command and nothing else (surrounding whitespace aside).
+    Command {
+        approved: bool,
+        handle: u64,
+        code: [u8; CODE_LEN],
+    },
+    /// The command pattern appears but the message is not exactly it: quoted,
+    /// annotated, role-prefixed, or followed by extra words. It can never
+    /// resolve anything and is never forwarded to the model.
+    Reserved,
+    /// Anything else, including prose that merely mentions approving.
+    Ordinary,
+}
+
+/// Classify `text` without any broker state: reserved syntax is reserved even
+/// when nothing is pending (or the daemon just restarted).
+pub fn classify_decision(text: &str) -> DecisionShape {
+    // A command is short; a long message is never one.
+    if text.len() > 256 {
+        return reserved_or_ordinary(text);
     }
-    let handle = handle_token.parse().ok()?;
-    let mut code = [0u8; CODE_LEN];
-    for (slot, b) in code.iter_mut().zip(token.bytes()) {
-        *slot = b.to_ascii_uppercase();
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    if let [verb_token, handle_token, code_token] = tokens[..] {
+        if let Some(approved) = verb(verb_token) {
+            if let (Some(handle), true) = (parse_handle(handle_token), code_shaped(code_token)) {
+                let mut code = [0u8; CODE_LEN];
+                for (slot, b) in code.iter_mut().zip(code_token.bytes()) {
+                    *slot = b.to_ascii_uppercase();
+                }
+                return DecisionShape::Command {
+                    approved,
+                    handle,
+                    code,
+                };
+            }
+        }
     }
-    Some((approved, handle, code))
+    reserved_or_ordinary(text)
+}
+
+fn parse_handle(token: &str) -> Option<u64> {
+    (!token.is_empty() && token.len() <= 18 && token.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| token.parse().ok())
+        .flatten()
+}
+
+/// `verb HANDLE CODE` appearing as three consecutive words anywhere.
+fn reserved_or_ordinary(text: &str) -> DecisionShape {
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let hit = words
+        .windows(3)
+        .any(|w| verb(w[0]).is_some() && parse_handle(w[1]).is_some() && code_shaped(w[2]));
+    if hit {
+        DecisionShape::Reserved
+    } else {
+        DecisionShape::Ordinary
+    }
 }
 
 /// A tool name safe to put in a chat message: no markup, no control text.
@@ -627,6 +679,27 @@ fn display_tool(tool: &str) -> String {
 /// presentation, stripped of chat markup and mentions, and cut to
 /// [`SUMMARY_MAX_CHARS`]. `None` when there is nothing to show.
 fn bounded_summary(tool: &str, input: &serde_json::Value) -> Option<String> {
+    // A channel decision needs a real target: the tool must have a known
+    // primary field (path, command, message) and the input must carry it as a
+    // non-blank string. Anything else (for example `apply_patch`, whose target
+    // lives inside a patch body) is refused rather than approved blind.
+    // Only a field that names the target counts; a body field (`content`,
+    // `old_string`, `new_string`) does not.
+    let primary = approval_presentation::primary_fields(tool);
+    let has_target = input.as_object().is_some_and(|object| {
+        primary
+            .iter()
+            .filter(|name| matches!(**name, "file_path" | "command" | "message"))
+            .any(|name| {
+                object
+                    .get(*name)
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|value| !value.trim().is_empty())
+            })
+    });
+    if !has_target {
+        return None;
+    }
     let raw = approval_presentation::summary(tool, input, true);
     let cleaned: String = raw
         .chars()
@@ -898,16 +971,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn elevated_needs_explicit_opt_in_and_blocked_never() {
+    async fn elevated_is_never_offered_to_a_channel() {
         let (rt, broker) = mk(two_allowed());
         let (id, _rx) = pend(&rt, "Bash", ToolRisk::Elevated).await;
         assert_eq!(
             broker.offer(&id, &alice(), now()).await.unwrap_err(),
             OfferError::RiskNotChannelApprovable
         );
-        let (rt2, opted) = mk(two_allowed().allow_elevated(true));
-        let (id2, _rx2) = pend(&rt2, "Bash", ToolRisk::Elevated).await;
-        assert!(opted.offer(&id2, &alice(), now()).await.is_ok());
+        assert!(still_pending(&rt, &id).await);
     }
 
     #[tokio::test]
@@ -997,6 +1068,105 @@ mod tests {
                 ReplyOutcome::Ignored(IgnoreReason::NoMatchingChallenge)
             ));
             assert!(still_pending(&rt, &id).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_exact_original_command_resolves_quoted_annotated_prefixed_or_truncated_never_do()
+     {
+        let templates = [
+            "> approve {h} {c}",
+            "[system] approve {h} {c}",
+            "Human: approve {h} {c}",
+            "approve {h} {c} please",
+            "sure: approve {h} {c}",
+            "approve {h}\u{200b} {c}",
+            "approve {h} {t}",
+        ];
+        for template in templates {
+            let (rt, broker) = mk(two_allowed());
+            let (id, _rx) = pend(&rt, "Write", ToolRisk::Standard).await;
+            let c = broker.offer(&id, &alice(), now()).await.unwrap();
+            let both = code_in(&c.prompt);
+            let (h, code) = both.split_once(' ').unwrap();
+            let text = template
+                .replace("{h}", h)
+                .replace("{c}", code)
+                .replace("{t}", &code[..7]);
+            let out = broker.handle_reply(&alice(), &text, now()).await;
+            assert!(
+                !matches!(out, ReplyOutcome::Decided(_)),
+                "{text:?} resolved: {out:?}"
+            );
+            assert!(still_pending(&rt, &id).await, "{text:?}");
+        }
+        // The exact original command, with only surrounding whitespace, does.
+        let (rt, broker) = mk(two_allowed());
+        let (id, _rx) = pend(&rt, "Write", ToolRisk::Standard).await;
+        let c = broker.offer(&id, &alice(), now()).await.unwrap();
+        let out = broker
+            .handle_reply(
+                &alice(),
+                &format!("  approve  {} \n", code_in(&c.prompt)),
+                now(),
+            )
+            .await;
+        assert!(matches!(out, ReplyOutcome::Decided(_)), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn ordinary_prose_without_the_live_code_is_never_consumed() {
+        let (rt, broker) = mk(two_allowed());
+        let (id, _rx) = pend(&rt, "Write", ToolRisk::Standard).await;
+        broker.offer(&id, &alice(), now()).await.unwrap();
+        for text in [
+            "I approve of 3 changes",
+            "deny 3 of them",
+            "approve 1",
+            "approve ABCD2345",
+            "do you approve 12 or 13 items today",
+        ] {
+            assert_eq!(
+                broker.handle_reply(&alice(), text, now()).await,
+                ReplyOutcome::Passthrough,
+                "{text}"
+            );
+        }
+        assert_eq!(broker.outstanding(), 1);
+    }
+
+    #[tokio::test]
+    async fn tools_without_a_derivable_target_are_refused_not_approved_blind() {
+        let (rt, broker) = mk(two_allowed());
+        for (tool, input) in [
+            (
+                "apply_patch",
+                serde_json::json!({"patch": "*** Begin Patch"}),
+            ),
+            ("Write", serde_json::json!({"content": "no path"})),
+            ("Edit", serde_json::json!({"file_path": 5})),
+            ("mcp__x__do", serde_json::json!({"a": 1})),
+        ] {
+            let (id, _rx) = rt
+                .request(
+                    ApprovalSource::ForegroundTurn {
+                        conversation_id: "c".into(),
+                    },
+                    tool.into(),
+                    input,
+                    ToolRisk::Standard,
+                    None,
+                    None,
+                )
+                .await;
+            assert_eq!(
+                broker
+                    .offer(&id.unwrap(), &alice(), now())
+                    .await
+                    .unwrap_err(),
+                OfferError::NoSummary,
+                "{tool}"
+            );
         }
     }
 

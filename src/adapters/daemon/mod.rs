@@ -25,6 +25,8 @@ mod attach_audience;
 #[cfg(unix)]
 pub(crate) mod attach_client;
 #[cfg(unix)]
+pub(crate) mod channel_approvals;
+#[cfg(unix)]
 pub(crate) mod consent;
 #[cfg(unix)]
 mod crash;
@@ -734,6 +736,32 @@ async fn run_daemon_foreground(
         );
     }
     server.set_completion_channel(channel.clone());
+    // Story 24.2 (D-93): channel approvals exist only when an operator-owned
+    // config layer names `[channel_approvals] recipient`; a workspace file or a
+    // workspace-selected profile never does. Otherwise nothing is installed and
+    // no adapter sees a router.
+    {
+        let kind = match channel_adapter.as_str() {
+            "slack" => crate::domain::models::ChannelKind::Slack,
+            "telegram" => crate::domain::models::ChannelKind::Telegram,
+            _ => crate::domain::models::ChannelKind::Terminal,
+        };
+        let channel_config = selection
+            .dimensions
+            .get(&crate::domain::models::PortDimension::Channels)
+            .and_then(|a| a._config.as_ref());
+        if let Some(approvals) = channel_approvals::ChannelApprovals::from_config(
+            kind,
+            config.operator_channel_approval_recipient.as_deref(),
+            channel_config,
+            channel.clone(),
+        )
+        .map_err(|e| anyhow::anyhow!("channel approvals: {e}"))?
+        {
+            channel.set_reply_router(approvals.clone());
+            server.configure_channel_approvals(approvals);
+        }
+    }
     if let Some(batch) = urgency_router
         .flush_pending_on_start()
         .await

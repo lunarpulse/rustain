@@ -75,6 +75,11 @@ pub enum RejectReason {
 pub struct InboundMessage {
     /// The admitted DM conversation (`D…`): the only place the reply goes.
     pub channel: String,
+    /// The admitted (allow-listed) sender's Slack user ID.
+    pub user: String,
+    /// The event text exactly as Slack delivered it. Approval replies are
+    /// classified on this, never on the sanitized `text`.
+    pub original_text: String,
     pub text: String,
 }
 
@@ -261,12 +266,15 @@ fn admit(
     if !seen.insert(format!("{channel}:{ts}")) {
         return Err(RejectReason::Duplicate);
     }
+    let original_text = text.to_owned();
     let text = sanitize_inbound_text(&unescape_slack_text(text), MAX_SLACK_INPUT_LEN, "slack");
     if text.is_empty() {
         return Err(RejectReason::EmptyText);
     }
     Ok(InboundMessage {
         channel: channel.to_string(),
+        user: user.to_string(),
+        original_text,
         text,
     })
 }
@@ -413,6 +421,8 @@ mod tests {
             handled.action,
             Action::Dispatch(InboundMessage {
                 channel: "D0AAAA111".into(),
+                user: "U111AAAA".into(),
+                original_text: "hello there".into(),
                 text: "hello there".into(),
             })
         );
