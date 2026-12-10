@@ -526,7 +526,11 @@ async fn run_session(
                 // reply. Consumed messages never become turns.
                 if let Some(router) = router.get() {
                     if let Some(reply) = router
-                        .route(ChannelKind::Slack, &message.user, &message.text)
+                        .route(
+                            ChannelKind::Slack,
+                            Some(&message.user),
+                            &message.original_text,
+                        )
                         .await
                     {
                         let sent = tokio::time::timeout(

@@ -939,6 +939,12 @@ pub struct AppConfig {
     /// workspace file, local override or profile). Runtime-only; unattended hosts use it.
     #[serde(skip)]
     pub operator_effort: OperatorEffort,
+    /// Story 24.2 (D-93): the one channel-approval recipient, read from
+    /// operator-owned layers only (`[channel_approvals] recipient`). Never from the
+    /// workspace file, a local override or a profile, and never selected by a
+    /// workspace-chosen profile. `None` = channel approvals are off.
+    #[serde(skip)]
+    pub operator_channel_approval_recipient: Option<String>,
 }
 
 /// Effort settings from operator-owned configuration layers.
@@ -1161,6 +1167,7 @@ impl Default for AppConfig {
             effort: Default::default(),
             models: Default::default(),
             operator_effort: Default::default(),
+            operator_channel_approval_recipient: None,
         }
     }
 }

@@ -7,13 +7,19 @@
 /// none set, every message takes the ordinary path exactly as before.
 #[async_trait::async_trait]
 pub trait ChannelReplyRouter: Send + Sync {
-    /// `Some(reply)`: the message was an approval reply (or approval-shaped) and
-    /// is consumed — send `reply` back to the sender and do NOT forward it as a
+    /// `text` MUST be the original message exactly as the channel delivered it,
+    /// before any model-input sanitization (which strips markers, truncates and
+    /// normalizes). `sender` is the authenticated origin; `None` means the
+    /// adapter could not establish it (forwarded, via-bot, non-private, bot),
+    /// in which case reserved decision syntax is consumed without acting.
+    ///
+    /// `Some(reply)`: the message used the reserved decision syntax (or leaked a
+    /// live code) and is consumed: send `reply` back and do NOT forward it as a
     /// turn. `None`: not an approval message; handle it normally.
     async fn route(
         &self,
         from: crate::domain::models::ChannelKind,
-        sender: &str,
+        sender: Option<&str>,
         text: &str,
     ) -> Option<String>;
 }

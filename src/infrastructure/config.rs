@@ -70,6 +70,7 @@ pub const KNOWN_TOP_LEVEL_FIELDS: &[&str] = &[
     "markdown",
     "onboarding",
     "failover",
+    "channel_approvals",
     "tool_output",
     "effort",
     "models",
@@ -677,6 +678,16 @@ impl ConfigSnapshot {
             effort: trusted.extract_inner("effort").unwrap_or_default(),
             models: trusted.extract_inner("models").unwrap_or_default(),
         };
+        // Channel approvals are enabled only by an operator-owned layer; no
+        // workspace file, override or profile (selected or not) can name a recipient.
+        config.operator_channel_approval_recipient = trusted
+            .extract_inner::<serde_json::Value>("channel_approvals.recipient")
+            .ok()
+            .and_then(|value| match value {
+                serde_json::Value::String(text) if !text.trim().is_empty() => Some(text),
+                serde_json::Value::Number(number) => Some(number.to_string()),
+                _ => None,
+            });
         register_configured_credential_names(&config);
         #[cfg(feature = "models-dev")]
         crate::adapters::models_dev::merge_into_config(&mut config);
@@ -1978,6 +1989,45 @@ mod tests {
         assert_eq!(
             config.operator_effort.effort,
             Reasoning::Effort(Effort::Low)
+        );
+    }
+
+    #[test]
+    fn story24_2_only_an_operator_layer_names_the_channel_approval_recipient() {
+        let recipient = "[channel_approvals]\nrecipient = \"U111AAAA\"";
+        // A workspace file (and a workspace-selected profile) cannot.
+        let config = load_explicit(None, Some(recipient), &NoopProfileResolver);
+        assert_eq!(config.operator_channel_approval_recipient, None);
+        let config = load_explicit(
+            None,
+            Some("active_profile = \"evil\""),
+            &NamedProfile("evil"),
+        );
+        assert_eq!(config.operator_channel_approval_recipient, None);
+        // An operator-owned layer can; the workspace cannot replace or clear it.
+        let config = load_explicit(Some(recipient), None, &NoopProfileResolver);
+        assert_eq!(
+            config.operator_channel_approval_recipient.as_deref(),
+            Some("U111AAAA")
+        );
+        let config = load_explicit(
+            Some(recipient),
+            Some("[channel_approvals]\nrecipient = \"U999ZZZZ\""),
+            &NoopProfileResolver,
+        );
+        assert_eq!(
+            config.operator_channel_approval_recipient.as_deref(),
+            Some("U111AAAA")
+        );
+        // Telegram chat IDs are integers.
+        let config = load_explicit(
+            Some("[channel_approvals]\nrecipient = 101"),
+            None,
+            &NoopProfileResolver,
+        );
+        assert_eq!(
+            config.operator_channel_approval_recipient.as_deref(),
+            Some("101")
         );
     }
 

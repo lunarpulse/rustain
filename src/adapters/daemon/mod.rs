@@ -736,9 +736,10 @@ async fn run_daemon_foreground(
         );
     }
     server.set_completion_channel(channel.clone());
-    // Story 24.2 (D-93): channel approvals exist only when the operator's
-    // profile names an `approval_recipient`; otherwise nothing is installed
-    // and no adapter sees a router.
+    // Story 24.2 (D-93): channel approvals exist only when an operator-owned
+    // config layer names `[channel_approvals] recipient`; a workspace file or a
+    // workspace-selected profile never does. Otherwise nothing is installed and
+    // no adapter sees a router.
     {
         let kind = match channel_adapter.as_str() {
             "slack" => crate::domain::models::ChannelKind::Slack,
@@ -749,9 +750,13 @@ async fn run_daemon_foreground(
             .dimensions
             .get(&crate::domain::models::PortDimension::Channels)
             .and_then(|a| a._config.as_ref());
-        if let Some(approvals) =
-            channel_approvals::ChannelApprovals::from_config(kind, channel_config, channel.clone())
-                .map_err(|e| anyhow::anyhow!("channel approvals: {e}"))?
+        if let Some(approvals) = channel_approvals::ChannelApprovals::from_config(
+            kind,
+            config.operator_channel_approval_recipient.as_deref(),
+            channel_config,
+            channel.clone(),
+        )
+        .map_err(|e| anyhow::anyhow!("channel approvals: {e}"))?
         {
             channel.set_reply_router(approvals.clone());
             server.configure_channel_approvals(approvals);

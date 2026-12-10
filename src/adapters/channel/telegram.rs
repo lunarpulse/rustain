@@ -201,6 +201,19 @@ async fn run_long_poll_loop(
 ) {
     let mut offset: i32 = 0;
     let mut retry_count: u32 = 0;
+    // With approvals wired, ordinary turns go through one bounded, ordered
+    // worker so the poll loop keeps reading while a turn waits for a decision.
+    // Without a router the original inline path is unchanged.
+    let queue = router.get().is_some().then(|| {
+        let (tx, rx) = mpsc::channel(TURN_QUEUE_CAPACITY);
+        tokio::spawn(run_turn_worker(
+            bot.clone(),
+            turn_tx.clone(),
+            rx,
+            cancel.clone(),
+        ));
+        tx
+    });
 
     loop {
         tokio::select! {
@@ -226,18 +239,18 @@ async fn run_long_poll_loop(
                                     continue;
                                 };
 
-                                let sanitized = sanitize_channel_input(text);
-                                if sanitized.is_empty() {
-                                    tracing::warn!(chat_id, "telegram: sanitized inbound message is empty; dropping");
-                                    continue;
-                                }
-
-                                // Approval replies are routed before the turn queue
-                                // and never wait behind a turn that may itself be
-                                // blocked on them.
+                                // Approval replies are classified on the ORIGINAL text,
+                                // before model-input sanitization, and routed ahead of
+                                // the turn queue so they never wait behind a turn that
+                                // may itself be blocked on them. An origin that is not
+                                // authentic (forwarded, via-bot, non-private, a bot,
+                                // another user) reaches the router with no sender, so
+                                // decision syntax in it is consumed without acting.
                                 if let Some(router) = router.get() {
+                                    let sender = message_is_authentic(&message, chat_id)
+                                        .then(|| chat_id.to_string());
                                     if let Some(reply) = router
-                                        .route(ChannelKind::Telegram, &chat_id.to_string(), &sanitized)
+                                        .route(ChannelKind::Telegram, sender.as_deref(), text)
                                         .await
                                     {
                                         if let Err(e) = split_and_send_response(&bot, ChatId(chat_id), &reply).await {
@@ -245,6 +258,24 @@ async fn run_long_poll_loop(
                                         }
                                         continue;
                                     }
+                                }
+
+                                let sanitized = sanitize_channel_input(text);
+                                if sanitized.is_empty() {
+                                    tracing::warn!(chat_id, "telegram: sanitized inbound message is empty; dropping");
+                                    continue;
+                                }
+
+                                if let Some(queue) = &queue {
+                                    // Non-blocking admission: the poll loop never waits on a
+                                    // turn, and a full queue drops with a notice.
+                                    if admit_turn(queue, chat_id, sanitized) == Admission::Full {
+                                        let bot = bot.clone();
+                                        tokio::spawn(async move {
+                                            let _ = split_and_send_response(&bot, ChatId(chat_id), QUEUE_FULL_REPLY).await;
+                                        });
+                                    }
+                                    continue;
                                 }
 
                                 let (response_tx, response_rx) = tokio::sync::oneshot::channel();
@@ -257,16 +288,7 @@ async fn run_long_poll_loop(
                                     tracing::warn!(chat_id, "telegram: daemon channel turn receiver closed");
                                     continue;
                                 }
-                                if router.get().is_some() {
-                                    // With approvals wired the poll loop must keep
-                                    // reading while a turn waits for a decision.
-                                    let bot = bot.clone();
-                                    tokio::spawn(async move {
-                                        deliver_response(&bot, chat_id, response_rx).await;
-                                    });
-                                } else {
-                                    deliver_response(&bot, chat_id, response_rx).await;
-                                }
+                                deliver_response(&bot, chat_id, response_rx).await;
                             }
                         }
                     }
@@ -290,6 +312,71 @@ async fn run_long_poll_loop(
             }
         }
     }
+}
+
+/// Ordinary turns admitted while approvals are wired.
+const TURN_QUEUE_CAPACITY: usize = 8;
+const QUEUE_FULL_REPLY: &str =
+    "Too many messages are waiting; this one was dropped. Try again shortly.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Queued,
+    Full,
+}
+
+fn admit_turn(queue: &mpsc::Sender<(i64, String)>, chat_id: i64, text: String) -> Admission {
+    match queue.try_send((chat_id, text)) {
+        Ok(()) => Admission::Queued,
+        Err(_) => Admission::Full,
+    }
+}
+
+/// One ordered worker: each admitted message becomes a turn and its reply is
+/// sent before the next message starts.
+async fn run_turn_worker(
+    bot: Bot,
+    turn_tx: mpsc::UnboundedSender<ChannelTurnRequest>,
+    mut rx: mpsc::Receiver<(i64, String)>,
+    cancel: CancellationToken,
+) {
+    loop {
+        let (chat_id, text) = tokio::select! {
+            _ = cancel.cancelled() => return,
+            message = rx.recv() => match message {
+                Some(message) => message,
+                None => return,
+            },
+        };
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+        let req = ChannelTurnRequest {
+            text,
+            origin: ChannelKind::Telegram,
+            response_tx,
+        };
+        if turn_tx.send(req).is_err() {
+            tracing::warn!(chat_id, "telegram: daemon channel turn receiver closed");
+            continue;
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = deliver_response(&bot, chat_id, response_rx) => {}
+        }
+    }
+}
+
+/// An approval reply is authentic only when it is an original private message
+/// from a non-bot user whose ID is the chat it arrived in. Forwarded, via-bot,
+/// on-behalf-of-chat and group messages are not.
+fn message_is_authentic(message: &teloxide::types::Message, chat_id: i64) -> bool {
+    message.chat.is_private()
+        && message.forward_origin().is_none()
+        && message.via_bot.is_none()
+        && message.sender_chat.is_none()
+        && message
+            .from
+            .as_ref()
+            .is_some_and(|user| !user.is_bot && user.id.0 as i64 == chat_id)
 }
 
 async fn deliver_response(
@@ -656,10 +743,20 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::domain::ports::ChannelReplyRouter for EchoRouter {
-        async fn route(&self, from: ChannelKind, sender: &str, text: &str) -> Option<String> {
-            assert_eq!((from, sender), (ChannelKind::Telegram, "101"));
-            text.starts_with("approve ")
-                .then(|| "routed reply".to_owned())
+        async fn route(
+            &self,
+            from: ChannelKind,
+            sender: Option<&str>,
+            text: &str,
+        ) -> Option<String> {
+            assert_eq!(from, ChannelKind::Telegram);
+            // Unauthenticated origins reach the router with no sender and the
+            // decision syntax is consumed without acting.
+            text.starts_with("approve ").then(|| match sender {
+                Some("101") => "routed reply".to_owned(),
+                None => "not authentic".to_owned(),
+                other => panic!("unexpected sender {other:?}"),
+            })
         }
     }
 
@@ -710,12 +807,24 @@ mod tests {
             .and(path("/bottesttoken/GetUpdates"))
             .respond_with(move |_: &wiremock::Request| {
                 let result = if counter.fetch_add(1, Ordering::SeqCst) == 0 {
-                    serde_json::json!([{
-                        "update_id": 1,
-                        "message": {"message_id": 10, "date": 1,
-                            "chat": {"id": 101, "type": "private", "first_name": "F"},
-                            "text": "approve 1 ABCD2345"}
-                    }])
+                    let user = serde_json::json!({"id": 101, "is_bot": false, "first_name": "F"});
+                    let chat = serde_json::json!({"id": 101, "type": "private", "first_name": "F"});
+                    serde_json::json!([
+                        {"update_id": 1, "message": {"message_id": 10, "date": 1,
+                            "chat": chat, "from": user, "text": "approve 1 ABCD2345"}},
+                        {"update_id": 2, "message": {"message_id": 11, "date": 1,
+                            "chat": chat, "from": user, "text": "approve 1 ABCD2345",
+                            "forward_origin": {"type": "user", "date": 1,
+                                "sender_user": {"id": 5, "is_bot": false, "first_name": "X"}}}},
+                        {"update_id": 3, "message": {"message_id": 12, "date": 1,
+                            "chat": chat, "from": user, "text": "approve 1 ABCD2345",
+                            "via_bot": {"id": 9, "is_bot": true, "first_name": "B"}}},
+                        {"update_id": 4, "message": {"message_id": 13, "date": 1,
+                            "chat": chat, "from": {"id": 101, "is_bot": true, "first_name": "B"},
+                            "text": "approve 1 ABCD2345"}},
+                        {"update_id": 5, "message": {"message_id": 14, "date": 1,
+                            "chat": chat, "text": "approve 1 ABCD2345"}}
+                    ])
                 } else {
                     serde_json::json!([])
                 };
@@ -734,22 +843,47 @@ mod tests {
         .unwrap();
         adapter.set_reply_router(Arc::new(EchoRouter));
         adapter.start_loop().await.unwrap();
-        // The reply is sent once the update was routed.
+        // One reply per routed update.
         for _ in 0..200 {
             let sent = api.received_requests().await.unwrap();
-            if sent.iter().any(|r| r.url.path().ends_with("SendMessage")) {
+            if sent
+                .iter()
+                .filter(|r| r.url.path().ends_with("SendMessage"))
+                .count()
+                >= 5
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         adapter.shutdown_loop().await.unwrap();
         let sent = api.received_requests().await.unwrap();
-        let reply = sent
+        let bodies: Vec<String> = sent
             .iter()
-            .find(|r| r.url.path().ends_with("SendMessage"))
-            .expect("routed reply sent");
-        assert!(String::from_utf8_lossy(&reply.body).contains("routed reply"));
-        assert!(rx.try_recv().is_err(), "consumed message is not a turn");
+            .filter(|r| r.url.path().ends_with("SendMessage"))
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect();
+        assert_eq!(bodies.len(), 5, "{bodies:?}");
+        assert!(bodies[0].contains("routed reply"), "{}", bodies[0]);
+        // Forwarded, via-bot, bot-sender and sender-less messages are consumed
+        // without acting: the router saw no authenticated sender.
+        assert!(
+            bodies[1..].iter().all(|b| b.contains("not authentic")),
+            "{bodies:?}"
+        );
+        assert!(rx.try_recv().is_err(), "consumed messages are not turns");
+    }
+
+    #[test]
+    fn the_turn_queue_admits_without_blocking_and_drops_when_full() {
+        let (tx, mut rx) = mpsc::channel(2);
+        assert_eq!(admit_turn(&tx, 1, "a".into()), Admission::Queued);
+        assert_eq!(admit_turn(&tx, 1, "b".into()), Admission::Queued);
+        assert_eq!(admit_turn(&tx, 1, "c".into()), Admission::Full);
+        // Ordered: what was admitted comes out in order; the dropped one is gone.
+        assert_eq!(rx.try_recv().unwrap().1, "a");
+        assert_eq!(rx.try_recv().unwrap().1, "b");
+        assert!(rx.try_recv().is_err());
     }
 
     /// Dark-path live lane — requires real Telegram bot credentials.

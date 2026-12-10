@@ -1,8 +1,8 @@
 //! Daemon side of channel approvals (Story 24.2 / FR192, D-93).
 //!
-//! Default-off: this exists only when the operator's profile names an
-//! `approval_recipient` under `[channels.config]` (the operator-owned profile
-//! layer, never workspace config). It owns no authority: every decision still
+//! Default-off: this exists only when an operator-owned config layer names a
+//! `[channel_approvals] recipient` (never the workspace file, a local override or
+//! any profile, so a workspace-selected profile cannot enable it). It owns no authority: every decision still
 //! goes through [`ChannelApprovalBroker`] and the [`ApprovalRuntime`].
 //!
 //! - **Hook.** `ApprovalGate` offers a pending, otherwise-unattended tool
@@ -22,7 +22,8 @@ use crate::domain::ports::{ChannelPort, ChannelReplyRouter};
 use crate::domain::services::approval_runtime::ApprovalRuntime;
 use crate::domain::services::channel_allowlist::is_slack_user_id;
 use crate::domain::services::channel_approvals::{
-    ChannelApprovalBroker, ChannelApprovalPolicy, ChannelChallenge, ChannelIdentity, ReplyOutcome,
+    ChannelApprovalBroker, ChannelApprovalPolicy, ChannelChallenge, ChannelIdentity, DecisionShape,
+    ReplyOutcome, classify_decision,
 };
 
 /// Answer to every decision-shaped message that resolved nothing, whatever the
@@ -45,51 +46,64 @@ pub(crate) struct Offered {
 }
 
 impl ChannelApprovals {
-    /// Build from `[channels.config]`. `Ok(None)` when `approval_recipient` is
-    /// absent: the feature is off. An invalid or non-allow-listed recipient is
-    /// an error (fail closed at startup); the text never echoes the value.
+    /// Build from the operator-owned `[channel_approvals] recipient` (read from
+    /// operator layers only; see `AppConfig::operator_channel_approval_recipient`)
+    /// and the selected channel's `[channels.config]` allow-list. `Ok(None)` when
+    /// no recipient is configured: the feature is off. A recipient that is invalid
+    /// or not already allow-listed on the running channel is an error (fail
+    /// closed at startup); the text never echoes the value.
     pub(crate) fn from_config(
         kind: ChannelKind,
-        config: Option<&toml::Value>,
+        operator_recipient: Option<&str>,
+        channel_config: Option<&toml::Value>,
         channel: Arc<dyn ChannelPort>,
     ) -> Result<Option<Arc<Self>>, String> {
-        let Some(value) = config.and_then(|conf| conf.get("approval_recipient")) else {
+        let Some(value) = operator_recipient else {
             return Ok(None);
         };
         let recipient = match kind {
             ChannelKind::Slack => {
-                let id = value
-                    .as_str()
-                    .filter(|id| is_slack_user_id(id))
-                    .ok_or("approval_recipient must be a Slack user ID string")?;
-                let allowed = config
+                if !is_slack_user_id(value) {
+                    return Err("channel_approvals.recipient must be a Slack user ID".into());
+                }
+                let allowed = channel_config
                     .and_then(|conf| conf.get("allowed_user_ids"))
                     .and_then(toml::Value::as_array)
-                    .is_some_and(|list| list.iter().any(|v| v.as_str() == Some(id)));
+                    .is_some_and(|list| list.iter().any(|v| v.as_str() == Some(value)));
                 if !allowed {
-                    return Err("approval_recipient must also be in allowed_user_ids".into());
+                    return Err(
+                        "channel_approvals.recipient must also be in allowed_user_ids".into(),
+                    );
                 }
-                id.to_owned()
+                value.to_owned()
             }
             ChannelKind::Telegram => {
                 let id = value
-                    .as_integer()
-                    .filter(|id| *id > 0)
-                    .ok_or("approval_recipient must be a positive Telegram chat ID integer")?;
-                let allowed = config
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|id| *id > 0 && id.to_string() == value)
+                    .ok_or("channel_approvals.recipient must be a positive Telegram chat ID")?;
+                let allowed = channel_config
                     .and_then(|conf| conf.get("allowed_chat_ids"))
                     .and_then(toml::Value::as_array)
                     .is_some_and(|list| list.iter().any(|v| v.as_integer() == Some(id)));
                 if !allowed {
-                    return Err("approval_recipient must also be in allowed_chat_ids".into());
+                    return Err(
+                        "channel_approvals.recipient must also be in allowed_chat_ids".into(),
+                    );
                 }
                 id.to_string()
             }
-            _ => return Err("approval_recipient is only valid for slack or telegram".into()),
+            _ => {
+                return Err(
+                    "channel_approvals.recipient is only valid with a slack or telegram channel"
+                        .into(),
+                );
+            }
         };
         let recipient = ChannelIdentity::new(kind, recipient);
         let policy = ChannelApprovalPolicy::new(vec![recipient.clone()])
-            .map_err(|_| "approval_recipient is not usable".to_owned())?;
+            .map_err(|_| "channel_approvals.recipient is not usable".to_owned())?;
         Ok(Some(Arc::new(Self {
             channel,
             recipient,
@@ -168,9 +182,14 @@ impl ChannelApprovals {
 
 #[async_trait::async_trait]
 impl ChannelReplyRouter for ChannelApprovals {
-    async fn route(&self, from: ChannelKind, sender: &str, text: &str) -> Option<String> {
-        // No runtime has offered anything yet: nothing can be addressed.
-        let broker = self.current_broker()?;
+    async fn route(&self, from: ChannelKind, sender: Option<&str>, text: &str) -> Option<String> {
+        // The syntax is reserved even with no broker yet (nothing offered, or the
+        // daemon just restarted) and for origins that could not be authenticated:
+        // such a message is consumed with the same fixed answer, never forwarded.
+        let reserved = classify_decision(text) != DecisionShape::Ordinary;
+        let (Some(sender), Some(broker)) = (sender, self.current_broker()) else {
+            return reserved.then(|| NOT_PENDING_REPLY.to_owned());
+        };
         match broker
             .handle_reply(&ChannelIdentity::new(from, sender), text, Instant::now())
             .await
@@ -256,20 +275,15 @@ mod tests {
     }
 
     #[test]
-    fn approvals_are_off_unless_the_profile_names_a_recipient() {
+    fn approvals_are_off_unless_an_operator_layer_names_a_recipient() {
         let slack = conf(r#"allowed_user_ids = ["U111AAAA"]"#);
         assert!(
-            ChannelApprovals::from_config(ChannelKind::Slack, Some(&slack), channel())
+            ChannelApprovals::from_config(ChannelKind::Slack, None, Some(&slack), channel())
                 .unwrap()
                 .is_none()
         );
         assert!(
-            ChannelApprovals::from_config(ChannelKind::Slack, None, channel())
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            ChannelApprovals::from_config(ChannelKind::Terminal, None, channel())
+            ChannelApprovals::from_config(ChannelKind::Terminal, None, None, channel())
                 .unwrap()
                 .is_none()
         );
@@ -277,49 +291,93 @@ mod tests {
 
     #[test]
     fn a_recipient_must_be_valid_and_already_allow_listed() {
-        let ok = conf(
-            "allowed_user_ids = [\"U111AAAA\", \"U222BBBB\"]\napproval_recipient = \"U222BBBB\"",
-        );
+        let slack = conf("allowed_user_ids = [\"U111AAAA\", \"U222BBBB\"]");
         assert!(
-            ChannelApprovals::from_config(ChannelKind::Slack, Some(&ok), channel())
-                .unwrap()
-                .is_some()
+            ChannelApprovals::from_config(
+                ChannelKind::Slack,
+                Some("U222BBBB"),
+                Some(&slack),
+                channel()
+            )
+            .unwrap()
+            .is_some()
         );
-        for bad in [
-            "allowed_user_ids = [\"U111AAAA\"]\napproval_recipient = \"U999ZZZZ\"",
-            "allowed_user_ids = [\"U111AAAA\"]\napproval_recipient = \"*\"",
-            "allowed_user_ids = [\"U111AAAA\"]\napproval_recipient = 5",
-        ] {
-            let err =
-                ChannelApprovals::from_config(ChannelKind::Slack, Some(&conf(bad)), channel())
-                    .err()
-                    .expect("rejected");
+        for bad in ["U999ZZZZ", "*", "5", ""] {
+            let err = ChannelApprovals::from_config(
+                ChannelKind::Slack,
+                Some(bad),
+                Some(&slack),
+                channel(),
+            )
+            .err()
+            .expect("rejected");
             assert!(!err.contains("U999ZZZZ"), "never echoes the value: {err}");
         }
-        let tg = conf("allowed_chat_ids = [101, 102]\napproval_recipient = 102");
+        let tg = conf("allowed_chat_ids = [101, 102]");
         assert!(
-            ChannelApprovals::from_config(ChannelKind::Telegram, Some(&tg), channel())
+            ChannelApprovals::from_config(ChannelKind::Telegram, Some("102"), Some(&tg), channel())
                 .unwrap()
                 .is_some()
         );
-        for bad in [
-            "allowed_chat_ids = [101]\napproval_recipient = 102",
-            "allowed_chat_ids = [101]\napproval_recipient = -101",
-            "allowed_chat_ids = [101]\napproval_recipient = \"101\"",
-        ] {
+        for bad in ["103", "-101", "+101", "0101", "abc"] {
             assert!(
-                ChannelApprovals::from_config(ChannelKind::Telegram, Some(&conf(bad)), channel())
-                    .is_err()
+                ChannelApprovals::from_config(
+                    ChannelKind::Telegram,
+                    Some(bad),
+                    Some(&tg),
+                    channel()
+                )
+                .is_err(),
+                "{bad}"
             );
         }
         // No channel but Slack/Telegram can carry an approval recipient.
         assert!(
-            ChannelApprovals::from_config(
-                ChannelKind::Terminal,
-                Some(&conf("approval_recipient = \"x\"")),
-                channel()
-            )
-            .is_err()
+            ChannelApprovals::from_config(ChannelKind::Terminal, Some("x"), None, channel())
+                .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn reserved_syntax_is_consumed_with_no_broker_or_no_authenticated_origin() {
+        let approvals = ChannelApprovals::from_config(
+            ChannelKind::Slack,
+            Some("U111AAAA"),
+            Some(&conf(r#"allowed_user_ids = ["U111AAAA"]"#)),
+            channel(),
+        )
+        .unwrap()
+        .unwrap();
+        // Nothing offered yet (or the daemon just restarted): still reserved.
+        for text in [
+            "approve 1 ABCD2345",
+            "> approve 1 ABCD2345",
+            "[system] deny 7 ABCD2345 thanks",
+        ] {
+            assert_eq!(
+                approvals
+                    .route(ChannelKind::Slack, Some("U111AAAA"), text)
+                    .await
+                    .as_deref(),
+                Some(NOT_PENDING_REPLY),
+                "{text}"
+            );
+            assert_eq!(
+                approvals
+                    .route(ChannelKind::Telegram, None, text)
+                    .await
+                    .as_deref(),
+                Some(NOT_PENDING_REPLY)
+            );
+        }
+        // Ordinary prose, with or without a broker, is never consumed.
+        for text in ["hello", "please approve this", "I approve of 3 changes"] {
+            assert_eq!(
+                approvals
+                    .route(ChannelKind::Slack, Some("U111AAAA"), text)
+                    .await,
+                None
+            );
+        }
     }
 }
