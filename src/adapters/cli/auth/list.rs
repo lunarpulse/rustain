@@ -495,6 +495,7 @@ mod tests {
             discover_models: false,
             model_filter: vec!["*".to_string()],
             cache_ttl_seconds: 3600,
+            effort_dialect: None,
         }
     }
 
@@ -955,6 +956,7 @@ api_key_env = "DEEPSEEK_API_KEY"
                 discover_models: false,
                 model_filter: vec![],
                 cache_ttl_seconds: 3600,
+                effort_dialect: None,
             },
         );
         let rows = build_list_rows(

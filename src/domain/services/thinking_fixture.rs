@@ -16,9 +16,18 @@ pub(crate) const PRODUCER: &str = "deepseek-v4-pro";
 pub(crate) const ANSWER_1: &str = "answer-one";
 pub(crate) const ANSWER_2: &str = "answer-two";
 
+/// The origin marker a DeepSeek Chat producer stamps on each response of the fixture.
+pub(crate) fn origin() -> crate::domain::models::ProviderReplayItem {
+    crate::domain::models::ProviderReplayItem::reasoning_origin("deepseek", PRODUCER, ORIGIN_SCOPE)
+}
+
+/// The scope the fixture's producer ran under.
+pub(crate) const ORIGIN_SCOPE: &str = "scope-of-the-producer";
+
 /// `user, [thinking, answer, call], result, [thinking, answer]`, reduced and
-/// mirrored exactly as the TUI does.
-fn reduced() -> Conversation {
+/// mirrored exactly as the TUI does. `stamped`: each response carries the
+/// producer's reasoning-origin marker.
+fn reduced(stamped: bool) -> Conversation {
     let mut conversation = Conversation::default();
     conversation.messages.push(ChatMessage {
         id: "u".into(),
@@ -36,7 +45,18 @@ fn reduced() -> Conversation {
         content: content.into(),
         parent_tool_use_id: None,
     };
-    for chunk in [
+    let stamp = |chunks: Vec<StreamChunk>| -> Vec<StreamChunk> {
+        if stamped {
+            chunks
+        } else {
+            chunks
+                .into_iter()
+                .filter(|c| !matches!(c, StreamChunk::ProviderReplay { .. }))
+                .collect()
+        }
+    };
+    let marker = || StreamChunk::ProviderReplay { item: origin() };
+    for chunk in stamp(vec![
         thinking(THINK_1),
         text(ANSWER_1),
         StreamChunk::ToolUse {
@@ -44,6 +64,7 @@ fn reduced() -> Conversation {
             name: "read".into(),
             input: serde_json::json!({"p": 1}),
         },
+        marker(),
         StreamChunk::TurnComplete {
             stop_reason: StopReason::ToolUse,
         },
@@ -57,10 +78,11 @@ fn reduced() -> Conversation {
         },
         thinking(THINK_2),
         text(ANSWER_2),
+        marker(),
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
         },
-    ] {
+    ]) {
         crate::domain::services::reducer::apply_chunk_for_tests(
             &mut conversation,
             &mut streaming,
@@ -78,14 +100,14 @@ fn reduced() -> Conversation {
 
 /// The conversation of the marked-span path: its turn carries response marks.
 pub(crate) fn marked_conversation() -> Conversation {
-    reduced()
+    reduced(true)
 }
 
 /// The conversation of the fallback path: a session file from before the turn
 /// recorded response marks, whose row `content` is the old reasoning-then-prose
 /// fold and whose thinking sits in a `Thinking` block.
 pub(crate) fn fallback_conversation() -> Conversation {
-    let mut conversation = reduced();
+    let mut conversation = reduced(true);
     for turn in &mut conversation.turns {
         turn.responses.clear();
     }
@@ -112,19 +134,33 @@ pub(crate) fn fallback() -> Vec<Message> {
     build_api_messages(&fallback_conversation())
 }
 
-/// The marked-path messages of a turn whose recorded producer is `model`
-/// (`""` is an unrecorded producer).
+/// The marked-path messages of a turn recorded as produced by `model` that never
+/// stamped a reasoning origin (`""` is an unrecorded producer): a local model
+/// called `deepseek-r1` is one. The name admits nothing.
 pub(crate) fn marked_by(model: &str) -> Vec<Message> {
-    let mut conversation = marked_conversation();
+    let mut conversation = reduced(false);
     for turn in &mut conversation.turns {
         turn.model = model.into();
     }
     build_api_messages(&conversation)
 }
 
-/// The fallback-path messages of a turn whose recorded producer is `model`.
+/// The fallback-path messages of an unstamped turn recorded as produced by `model`.
 pub(crate) fn fallback_by(model: &str) -> Vec<Message> {
-    let mut conversation = fallback_conversation();
+    let mut conversation = reduced(false);
+    for turn in &mut conversation.turns {
+        turn.responses.clear();
+    }
+    let row = conversation
+        .messages
+        .iter_mut()
+        .find(|m| m.role == MessageRole::Assistant)
+        .expect("the assistant row");
+    row.content_blocks
+        .retain(|block| !matches!(block, ContentBlockType::ResponseSpan(_)));
+    row.content = format!("{THINK_1}{ANSWER_1}{THINK_2}{ANSWER_2}");
+    row.content_blocks
+        .push(ContentBlockType::Thinking(format!("{THINK_1}{THINK_2}")));
     for turn in &mut conversation.turns {
         turn.model = model.into();
     }

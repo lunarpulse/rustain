@@ -125,6 +125,7 @@ fn entry(rows: &str, kind: &str, base: &str) -> ProviderConfig {
         discover_models: true,
         model_filter: vec!["*".into()],
         cache_ttl_seconds: 3600,
+        effort_dialect: None,
     }
 }
 async fn roster(server: &MockServer, credential: &str, id: &str) {

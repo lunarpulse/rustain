@@ -12,6 +12,48 @@ pub enum AuthHeaderScheme {
     Bearer,
 }
 
+/// How an OpenAI-compatible Chat endpoint takes a reasoning effort. Named by the
+/// operator for an endpoint whose dialect rustain cannot know from its kind
+/// (`effort_dialect` of a `[provider.*]` entry); the built-in `openai`,
+/// `deepseek` and `moonshot` kinds carry theirs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EffortDialect {
+    /// Top-level `reasoning_effort`.
+    OpenAi,
+    /// `thinking.type` plus `reasoning_effort` (`low`/`high`/`max`).
+    DeepSeek,
+    /// `thinking.type` (`enabled`/`disabled`); no tiers.
+    Zai,
+    /// Top-level `enable_thinking` (boolean); no tiers.
+    DashScope,
+    /// `reasoning_effort` (`low`/`high`/`max`), `thinking.type` to disable.
+    Moonshot,
+}
+
+impl EffortDialect {
+    /// The spellings, for the error message.
+    pub const VALUES: &'static str = "openai, deepseek, zai, dashscope, moonshot";
+}
+
+impl<'de> Deserialize<'de> for EffortDialect {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Value-free on purpose: a stored value never reaches a diagnostic.
+        let text = String::deserialize(deserializer)?;
+        match text.to_ascii_lowercase().as_str() {
+            "openai" => Ok(Self::OpenAi),
+            "deepseek" => Ok(Self::DeepSeek),
+            "zai" => Ok(Self::Zai),
+            "dashscope" => Ok(Self::DashScope),
+            "moonshot" => Ok(Self::Moonshot),
+            _ => Err(serde::de::Error::custom(format!(
+                "not a valid effort dialect (valid: {})",
+                Self::VALUES
+            ))),
+        }
+    }
+}
+
 /// Configuration for a single LLM provider.
 ///
 /// `api_key_env` names an environment variable — the adapter reads
@@ -53,6 +95,11 @@ pub struct ProviderConfig {
     /// Seconds before cached catalog is considered stale.
     #[serde(default = "ProviderConfig::default_cache_ttl_seconds")]
     pub cache_ttl_seconds: u64,
+    /// The reasoning-effort dialect of an `openai-compatible` endpoint, named
+    /// explicitly (Story 22.4). Absent: such an endpoint takes the OpenAI enum;
+    /// a built-in kind keeps its own dialect.
+    #[serde(default)]
+    pub effort_dialect: Option<EffortDialect>,
 }
 
 impl ProviderConfig {
@@ -1764,5 +1811,36 @@ auto_approve = "deny"
             serialized.contains("auto_approve = \"deny\""),
             "serialized TOML must contain auto_approve = deny"
         );
+    }
+
+    #[test]
+    fn story22_4_effort_dialect_is_an_explicit_enum_and_its_message_names_no_value() {
+        let entry = |dialect: &str| {
+            format!(
+                "[provider.gw]\nprovider_id = \"gw\"\nmodel_id = \"m\"\napi_key_env = \"\"\n\
+                 kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\n{dialect}"
+            )
+        };
+        let parse = |dialect: &str| toml::from_str::<AppConfig>(&entry(dialect));
+        let none = parse("").unwrap();
+        assert_eq!(
+            none.provider["gw"].effort_dialect, None,
+            "absent keeps today's endpoint"
+        );
+        for (word, expected) in [
+            ("openai", EffortDialect::OpenAi),
+            ("deepseek", EffortDialect::DeepSeek),
+            ("zai", EffortDialect::Zai),
+            ("dashscope", EffortDialect::DashScope),
+            ("moonshot", EffortDialect::Moonshot),
+        ] {
+            let parsed = parse(&format!("effort_dialect = \"{word}\"")).unwrap();
+            assert_eq!(parsed.provider["gw"].effort_dialect, Some(expected));
+        }
+        // Our own message lists the valid words; it does not repeat the given one (the
+        // TOML parser's source excerpt is the file's own line, not ours).
+        let error = parse("effort_dialect = \"nonsense\"").unwrap_err();
+        assert!(error.message().contains(EffortDialect::VALUES), "{error}");
+        assert!(!error.message().contains("nonsense"), "{error}");
     }
 }

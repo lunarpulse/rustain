@@ -94,6 +94,7 @@ fn config(id: &str, kind: &str, key: &str, url: Option<String>) -> ProviderConfi
         discover_models: true,
         model_filter: vec!["*".into()],
         cache_ttl_seconds: 3600,
+        effort_dialect: None,
     }
 }
 

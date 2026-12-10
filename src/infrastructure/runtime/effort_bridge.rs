@@ -49,6 +49,9 @@ impl EffortHost<'_> {
     pub async fn command(mut self, args: Option<&str>) {
         match args.map(str::trim).filter(|args| !args.is_empty()) {
             None => self.open_panel(),
+            Some(args) if args.eq_ignore_ascii_case("forget") => {
+                handler::forget_learned(self.state, self.info, self.config)
+            }
             Some(args) => match handler::parse_argument(args) {
                 Some(value) => self.set(value).await,
                 None => handler::refuse_value(self.state),
@@ -266,5 +269,80 @@ mod tests {
             .expect("saved");
         assert_eq!(loaded.effort, Some(Reasoning::Off));
         drop(world.dir);
+    }
+
+    /// A provider that holds one learned fact about `m` until it is forgotten.
+    struct Forgetful {
+        held: std::sync::atomic::AtomicBool,
+        asked: parking_lot::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::domain::ports::StreamingProvider for Forgetful {
+        async fn stream_completion(
+            &self,
+            _: Vec<crate::domain::models::Message>,
+            _: crate::domain::models::CompletionOptions,
+        ) -> Result<
+            futures::stream::BoxStream<'static, crate::domain::models::StreamChunk>,
+            crate::domain::errors::ProviderError,
+        > {
+            unreachable!()
+        }
+        async fn abort(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        fn provider_id(&self) -> String {
+            "prov".into()
+        }
+        fn forget_learned_effort(&self, model: &str) -> bool {
+            self.asked.lock().push(model.to_owned());
+            self.held.swap(false, std::sync::atomic::Ordering::SeqCst)
+        }
+        fn list_models(&self) -> Vec<crate::domain::models::provider::ModelDescriptor> {
+            vec![]
+        }
+        async fn health_check(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        async fn connectivity_probe(
+            &self,
+        ) -> Result<crate::domain::ports::ProbeOutcome, crate::domain::errors::ProviderError>
+        {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn story22_4_effort_forget_asks_the_active_provider_and_says_what_it_did() {
+        let mut world = world();
+        let provider = Arc::new(Forgetful {
+            held: true.into(),
+            asked: Default::default(),
+        });
+        world.info = ScriptedInfo {
+            provider: provider.clone(),
+        };
+        world.host().command(Some("forget")).await;
+        world.host().command(Some(" FORGET ")).await;
+        let notices = world.notices();
+        assert!(
+            notices
+                .iter()
+                .any(|n| n == "Forgot what was learned about this model's effort."),
+            "{notices:?}"
+        );
+        assert!(
+            notices
+                .iter()
+                .any(|n| n == "Nothing was learned about this model's effort."),
+            "{notices:?}"
+        );
+        assert_eq!(
+            *provider.asked.lock(),
+            ["m", "m"],
+            "the next turn's model, each time"
+        );
+        assert_eq!(world.conversation.effort, None, "forget sets no effort");
     }
 }

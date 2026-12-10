@@ -36,6 +36,8 @@ mod request;
 mod retry;
 mod schema;
 
+use crate::adapters::provider::effort_negotiation::{Learning, Negotiation, Route};
+use crate::domain::models::reasoning::ReasoningFact;
 use crate::{
     adapters::{
         anthropic::sse::SseLineBuffer,
@@ -73,6 +75,8 @@ const FIRST_EVENT_TIMEOUT: &str =
     "Cloud Code Assist stream timed out while waiting for the first event";
 const INVALID_JSON: &str = "Cloud Code Assist stream returned invalid JSON";
 const EMPTY: &str = "Cloud Code Assist API returned an empty response";
+const NEGOTIATION_SPENT: &str =
+    "Cloud Code Assist request stopped: the effort negotiation's send allowance is spent";
 const BODY_TRANSPORT: &str = "Cloud Code Assist transport error reading response body";
 /// omp `loadCodeAssist` body without a project (probe and project-less discovery).
 const LOAD_CODE_ASSIST_BODY: &str = r#"{"metadata":{"ideType":"IDE_UNSPECIFIED","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}}"#;
@@ -144,9 +148,52 @@ struct Inner {
     base: String,
     abort: AbortSlot,
     discovered_models: arc_swap::ArcSwap<Option<Vec<ModelDescriptor>>>,
+    /// Learned effort facts (Story 22.4); the store is not opened until an effort is in use.
+    learning: Arc<Learning>,
 }
 
+/// The fields a Cloud Code Assist rejection may attribute the thinking control to.
+const EFFORT_FIELDS: &[&str] = &[
+    "thinkingConfig",
+    "thinkingLevel",
+    "thinkingBudget",
+    "thinking_config",
+    "thinking_level",
+    "thinking_budget",
+];
+
 impl Inner {
+    /// The catalogue rows served now: the live roster, else the bundled seed, each
+    /// carrying the capability this adapter's own profile table publishes where
+    /// no layer said anything (a positive one, or an exact bundled row).
+    fn catalogue(&self) -> Vec<ModelDescriptor> {
+        let mut models = match &**self.discovered_models.load() {
+            Some(models) => models.clone(),
+            None => self
+                .seed()
+                .iter()
+                .map(|entry| entry.descriptor.clone())
+                .collect(),
+        };
+        for model in &mut models {
+            if model.reasoning.is_none() {
+                let profile = self.profile(&model.model_id);
+                if profile.reasoning || profile::GeminiModelProfile::is_bundled(&model.model_id) {
+                    model.reasoning = Some(profile.fact());
+                }
+            }
+        }
+        models
+    }
+
+    /// The model's catalogue fact below the learned layer.
+    fn catalogue_fact(&self, model: &str) -> Option<ReasoningFact> {
+        self.catalogue()
+            .into_iter()
+            .find(|row| row.model_id == model)
+            .and_then(|row| row.reasoning)
+    }
+
     fn seed(&self) -> &'static [crate::adapters::model_catalog_cache::CachedModelEntry] {
         crate::adapters::model_catalog_cache::load_embedded_seed()
             .and_then(|catalog| catalog.providers.get(PROVIDER_KIND))
@@ -223,6 +270,22 @@ impl std::fmt::Debug for GeminiCliAdapter {
 }
 
 impl GeminiCliAdapter {
+    /// The same adapter learning into `store` instead of the process-wide one.
+    pub fn with_learned_store(
+        mut self,
+        store: Arc<crate::adapters::effort_store::LearnedStore>,
+    ) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).expect("the adapter is not shared yet");
+        inner.learning = Learning::with_store(
+            store,
+            PROVIDER_KIND,
+            "generate",
+            Route::GeminiCca,
+            EFFORT_FIELDS,
+        );
+        self
+    }
+
     /// `base` is the configured `base_url` or the default endpoint ([`base_url`]).
     pub fn new(handle: CredentialHandle, base: String) -> Result<Self, ProviderError> {
         let client = reqwest::Client::builder()
@@ -238,6 +301,7 @@ impl GeminiCliAdapter {
                 base: base.trim_end_matches('/').to_owned(),
                 abort: AbortSlot::default(),
                 discovered_models: arc_swap::ArcSwap::from_pointee(None),
+                learning: Learning::new(PROVIDER_KIND, "generate", Route::GeminiCca, EFFORT_FIELDS),
             }),
         })
     }
@@ -258,6 +322,13 @@ struct Call {
     request: Option<reqwest::Request>,
     headers: HeaderMap,
     cancel: Armed,
+    /// The effort negotiation of this request's first open; dropped once the response
+    /// opened (nothing is corrected after output starts) and by a credential change.
+    negotiation: Option<Negotiation>,
+    /// The send allowance and absolute deadline of this logical request: charged by
+    /// every send (retries, credential recovery, empty-response replays), whatever
+    /// the negotiation's state, so no recovery path adds sends.
+    budget: Option<Arc<crate::adapters::provider::http_retry::SendBudget>>,
 }
 
 impl Call {
@@ -291,6 +362,16 @@ impl Call {
     /// omp `fetchWithRetry` under one pre-response watchdog that spans every
     /// attempt and backoff until headers arrive. `attempts` is 1 for the plain
     /// empty-response re-POST.
+    /// The latest instant a wait may end: the pre-response watchdog, and, for a
+    /// negotiating request's later sends, body reads and backoffs, its absolute
+    /// deadline.
+    fn horizon(&self, watchdog: Instant, bounded: bool) -> Instant {
+        match &self.budget {
+            Some(budget) if bounded => watchdog.min(Instant::from_std(budget.deadline())),
+            _ => watchdog,
+        }
+    }
+
     async fn open(&mut self, attempts: u32) -> Result<(reqwest::Response, u32), ProviderError> {
         let watchdog = Instant::now() + retry::timeout(self.profile.first_event_ms);
         let timed_out = || ProviderError::ConnectionFailed(FIRST_EVENT_TIMEOUT.into());
@@ -306,7 +387,11 @@ impl Call {
                     ProviderError::Other("Could not reuse Cloud Code Assist request body".into())
                 })?;
             *request.headers_mut() = self.headers.clone();
-            let sent = tokio::select! {biased;()=self.cancel.cancelled()=>return Err(ProviderError::Cancelled),sent=tokio::time::timeout_at(watchdog,self.inner.client.execute(request))=>sent};
+            if self.budget.as_ref().is_some_and(|b| !b.charge()) {
+                return Err(ProviderError::Other(NEGOTIATION_SPENT.into()));
+            }
+            let later = self.budget.as_ref().is_some_and(|b| b.used() > 1);
+            let sent = tokio::select! {biased;()=self.cancel.cancelled()=>return Err(ProviderError::Cancelled),sent=tokio::time::timeout_at(self.horizon(watchdog, later),self.inner.client.execute(request))=>sent};
             let response = match sent {
                 Err(_) => return Err(timed_out()),
                 Ok(Ok(response)) => response,
@@ -323,8 +408,11 @@ impl Call {
                             crate::adapters::provider::classify_send_error(&error)
                         });
                     }
-                    self.backoff(retry::default_delay_ms(attempt), watchdog)
-                        .await?;
+                    self.backoff(
+                        retry::default_delay_ms(attempt),
+                        self.horizon(watchdog, true),
+                    )
+                    .await?;
                     ambiguous_retries += u32::from(
                         crate::adapters::provider::http_retry::possibly_billed_send(&error),
                     );
@@ -347,16 +435,54 @@ impl Call {
                     ))
                     .await?
             {
-                // The recovered grant supplies both the bearer and the project.
+                // The recovered grant supplies both the bearer and the project; what
+                // was negotiated so far belonged to the other one.
+                self.negotiation = None;
                 self.encode()?;
                 continue;
             }
             let headers = response.headers().clone();
-            let body = tokio::select! {biased;()=self.cancel.cancelled()=>return Err(ProviderError::Cancelled),body=tokio::time::timeout_at(watchdog,response.text())=>body};
-            let body = match body {
+            let body = tokio::select! {biased;()=self.cancel.cancelled()=>return Err(ProviderError::Cancelled),body=tokio::time::timeout_at(self.horizon(watchdog, true),crate::adapters::provider::http_retry::bounded_text(response))=>body};
+            let (body, complete) = match body {
                 Err(_) => return Err(timed_out()),
                 Ok(body) => body.unwrap_or_default(),
             };
+            // Story 22.4: a rejected effort is corrected at most twice, only where a
+            // resend after this status is allowed at all (routed/limited calls never).
+            let corrected = self
+                .negotiation
+                .as_mut()
+                .filter(|_| {
+                    !crate::adapters::provider::http_retry::resend_forbidden_after(status, &body)
+                })
+                .and_then(|n| n.on_rejection(status, &body, complete));
+            // Only when the encoded control changes: a correction that would send the
+            // same bytes again is no correction.
+            if let Some(next) = corrected {
+                let mut candidate = self.options.clone();
+                candidate.reasoning = next;
+                let changed = request::encode(
+                    &self.messages,
+                    &candidate,
+                    &self.profile,
+                    project(&self.resolved)?,
+                    &self.replay_scope(),
+                )
+                .map_err(|_| {
+                    ProviderError::Other("Could not encode Cloud Code Assist request".into())
+                })?;
+                let same = self
+                    .request
+                    .as_ref()
+                    .and_then(|r| r.body())
+                    .and_then(|b| b.as_bytes())
+                    == Some(changed.as_slice());
+                if !same {
+                    self.options = candidate;
+                    self.encode()?;
+                    continue;
+                }
+            }
             if retry::retry_status(status)
                 && attempt + 1 < attempts
                 && !crate::adapters::provider::http_retry::resend_forbidden_after(status, &body)
@@ -370,7 +496,7 @@ impl Call {
                     let delay = hint
                         .unwrap_or_else(|| retry::default_delay_ms(attempt))
                         .min(retry::MAX_DELAY_MS);
-                    self.backoff(delay, watchdog).await?;
+                    self.backoff(delay, self.horizon(watchdog, true)).await?;
                     if status != 429
                         && !crate::adapters::responses::retry::admission_rejection(&headers, &body)
                         && !crate::adapters::responses::retry::request_body_read_timeout(
@@ -591,6 +717,25 @@ impl StreamingProvider for GeminiCliAdapter {
         project(&resolved)?;
         let profile = self.inner.profile(&options.model);
         let tool_names = options.tools.iter().map(|tool| tool.name.clone()).collect();
+        let learning = &self.inner.learning;
+        learning.note_resolved(&self.inner.base, &resolved);
+        if !options.reasoning.is_default() {
+            crate::domain::services::turn_reasoning::mark_effort_in_use();
+        }
+        let negotiation = Negotiation::new(
+            Route::GeminiCca,
+            EFFORT_FIELDS,
+            &options.model,
+            options.reasoning,
+            self.inner.catalogue_fact(&options.model).is_some(),
+        )
+        .map(|n| {
+            n.with_key(Some(learning.request_key(
+                &self.inner.base,
+                &resolved,
+                &options.model,
+            )))
+        });
         let mut call = Call {
             inner: self.inner.clone(),
             url: format!(
@@ -606,17 +751,30 @@ impl StreamingProvider for GeminiCliAdapter {
             request: None,
             headers: HeaderMap::new(),
             cancel,
+            budget: negotiation.as_ref().map(|n| n.budget()),
+            negotiation,
         };
         call.encode()?;
         let (response, ambiguous_retries) = call.open(retry::ATTEMPTS).await?;
+        // The response opened: a corrected send was accepted, so its fact is learned
+        // now, once; nothing is negotiated after this (a later re-POST never is).
+        let notice = call.negotiation.take().and_then(|mut n| {
+            let learned = n.accepted()?;
+            Some(learning.learn(
+                n.key(),
+                self.inner.catalogue_fact(&call.options.model),
+                learned,
+            ))
+        });
         let mapper = call.mapper();
         let mut state = StreamState {
             call,
             response: None,
             buffer: SseLineBuffer::new(),
             mapper,
-            pending: (0..ambiguous_retries)
-                .map(|_| StreamChunk::AccountingRetry { usage: None })
+            pending: notice
+                .into_iter()
+                .chain((0..ambiguous_retries).map(|_| StreamChunk::AccountingRetry { usage: None }))
                 .collect(),
             attempt_usage: None,
             retry_at: None,
@@ -637,22 +795,16 @@ impl StreamingProvider for GeminiCliAdapter {
         self.inner.abort.abort().await;
         Ok(())
     }
-    /// This provider's effort dialect arrives with Story 22.3/22.4.
-    fn effort_gate(&self, _model: &str) -> Option<crate::domain::models::reasoning::Adjustment> {
-        Some(crate::domain::models::reasoning::Adjustment::NotYetSupported)
+    fn forget_learned_effort(&self, model: &str) -> bool {
+        self.inner.learning.forget(model)
     }
     fn provider_id(&self) -> String {
         PROVIDER_KIND.into()
     }
     fn list_models(&self) -> Vec<ModelDescriptor> {
-        if let Some(models) = &**self.inner.discovered_models.load() {
-            return models.clone();
-        }
-        self.inner
-            .seed()
-            .iter()
-            .map(|entry| entry.descriptor.clone())
-            .collect()
+        let mut models = self.inner.catalogue();
+        self.inner.learning.overlay(&mut models);
+        models
     }
     fn set_discovered_models(&self, models: Vec<ModelDescriptor>) {
         self.inner.discovered_models.store(Arc::new(Some(models)));
@@ -1162,6 +1314,306 @@ mod tests {
                     assert_eq!(r.replay, None);
                 }
             }
+        }
+    }
+
+    // ── Story 22.4: effort negotiation on Cloud Code Assist ────────────────
+
+    mod negotiation {
+        use super::*;
+        use crate::adapters::effort_store::LearnedStore;
+        use crate::domain::models::reasoning::{Adjustment, CapabilitySource, Effort, Reasoning};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        type Bodies = Arc<parking_lot::Mutex<Vec<serde_json::Value>>>;
+
+        struct Script {
+            answers: Vec<ResponseTemplate>,
+            bodies: Bodies,
+        }
+
+        impl Respond for Script {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let mut bodies = self.bodies.lock();
+                bodies.push(serde_json::from_slice(&request.body).unwrap());
+                self.answers[(bodies.len() - 1).min(self.answers.len() - 1)].clone()
+            }
+        }
+
+        const SSE: &str = concat!(
+            "data: ",
+            r#"{"response":{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}}"#,
+            "\n\n",
+        );
+
+        fn ok() -> ResponseTemplate {
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(SSE)
+        }
+
+        /// [synthetic] A Google-style rejection naming a thinking field; no Cloud
+        /// Code Assist rejection body has been captured.
+        fn names(field: &str) -> ResponseTemplate {
+            ResponseTemplate::new(400).set_body_json(serde_json::json!({"error": {
+                "code": 400,
+                "message": format!("Unknown name '{field}' at 'request.generation_config.thinking_config': Cannot find field."),
+                "status": "INVALID_ARGUMENT"}}))
+        }
+
+        async fn serve(answers: Vec<ResponseTemplate>) -> (MockServer, Bodies) {
+            let server = MockServer::start().await;
+            let bodies: Bodies = Arc::default();
+            Mock::given(method("POST"))
+                .and(path("/v1internal:streamGenerateContent"))
+                .respond_with(Script {
+                    answers,
+                    bodies: bodies.clone(),
+                })
+                .mount(&server)
+                .await;
+            (server, bodies)
+        }
+
+        async fn run(
+            server: &MockServer,
+            store: &Arc<LearnedStore>,
+            model: &str,
+            reasoning: Reasoning,
+        ) -> (GeminiCliAdapter, Result<Vec<StreamChunk>, ProviderError>) {
+            let (handle, _refresh, _dir) = stored_oauth(PROVIDER_KIND, false, identity()).await;
+            let adapter = GeminiCliAdapter::new(handle, server.uri())
+                .unwrap()
+                .with_learned_store(store.clone());
+            let mut opts = options(model);
+            opts.reasoning = reasoning;
+            let result = match adapter.stream_completion(vec![user("hi")], opts).await {
+                Ok(stream) => Ok(stream.collect().await),
+                Err(error) => Err(error),
+            };
+            (adapter, result)
+        }
+
+        fn thinking(bodies: &Bodies) -> Vec<serde_json::Value> {
+            bodies
+                .lock()
+                .iter()
+                .map(|b| b["request"]["generationConfig"]["thinkingConfig"].clone())
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn story22_4_a_rejected_thinking_field_is_dropped_once_learned_and_announced() {
+            let (server, bodies) = serve(vec![names("thinkingBudget"), ok()]).await;
+            let store = Arc::new(LearnedStore::open(None));
+            let (adapter, result) = run(
+                &server,
+                &store,
+                "gemini-2.5-flash",
+                Reasoning::Effort(Effort::High),
+            )
+            .await;
+            let chunks = result.unwrap();
+            // The budget went out, was named in the rejection, and the resend is the
+            // model's own default: no thinking configuration at all.
+            let sent = thinking(&bodies);
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[0]["thinkingBudget"], 16384);
+            assert!(sent[1].is_null(), "{sent:?}");
+            let notice = chunks
+                .iter()
+                .find_map(|c| match c {
+                    StreamChunk::Notice { notice } => Some(*notice),
+                    _ => None,
+                })
+                .expect("a newly learned fact is announced");
+            assert_eq!(notice.adjustment, Adjustment::ProviderRejectedEffort);
+            assert!(chunks.iter().any(|c| matches!(c, StreamChunk::Text { .. })));
+            // The fact overlays this endpoint's listing for that model, as a learned one.
+            let row = adapter
+                .list_models()
+                .into_iter()
+                .find(|m| m.model_id == "gemini-2.5-flash")
+                .and_then(|m| m.reasoning)
+                .expect("a fact");
+            assert_eq!(row.source, CapabilitySource::Learned);
+        }
+
+        #[tokio::test]
+        async fn story22_4_the_default_and_an_unnamed_rejection_are_sent_once() {
+            let unnamed = ResponseTemplate::new(400).set_body_json(serde_json::json!({"error":
+                {"code":400,"message":"Invalid JSON payload received.","status":"INVALID_ARGUMENT"}}));
+            let (server, bodies) = serve(vec![unnamed]).await;
+            let store = Arc::new(LearnedStore::open(None));
+            // A known row, an unattributed 400: the original error surfaces after one send.
+            let (_, result) = run(
+                &server,
+                &store,
+                "gemini-2.5-flash",
+                Reasoning::Effort(Effort::High),
+            )
+            .await;
+            assert!(result.is_err());
+            assert_eq!(bodies.lock().len(), 1);
+            for reasoning in [Reasoning::ModelDefault, Reasoning::Off] {
+                bodies.lock().clear();
+                let (_, result) = run(&server, &store, "gemini-2.5-flash", reasoning).await;
+                assert!(result.is_err());
+                assert_eq!(bodies.lock().len(), 1, "{reasoning:?}");
+            }
+            assert!(store.is_empty());
+        }
+
+        #[tokio::test]
+        async fn story22_4_the_listing_publishes_the_profile_capability() {
+            let (handle, _refresh, _dir) = stored_oauth(PROVIDER_KIND, false, identity()).await;
+            let adapter = GeminiCliAdapter::new(handle, "http://127.0.0.1:1".into()).unwrap();
+            let listed = adapter.list_models();
+            let fact = |id: &str| {
+                listed
+                    .iter()
+                    .find(|m| m.model_id == id)
+                    .and_then(|m| m.reasoning)
+                    .map(|f| (f.capability, f.source))
+            };
+            let (cap, source) = fact("gemini-3.1-pro-preview").expect("published");
+            assert_eq!(source, CapabilitySource::Bundled);
+            assert!(matches!(
+                cap,
+                crate::domain::models::reasoning::ReasoningCapability::Reasoning(_)
+            ));
+            assert_eq!(
+                fact("gemini-2.0-flash").map(|f| f.0),
+                Some(crate::domain::models::reasoning::ReasoningCapability::NonReasoning)
+            );
+            assert_eq!(
+                adapter.effort_gate("gemini-3.1-pro-preview"),
+                None,
+                "effort is wired"
+            );
+        }
+
+        #[tokio::test]
+        async fn story22_4_a_correction_that_encodes_the_same_bytes_is_never_sent() {
+            // `gemini-2.0-flash` does not think: the effort encodes to the default's
+            // bytes, so dropping it changes nothing and no resend is made.
+            let (server, bodies) = serve(vec![names("thinkingBudget"), ok()]).await;
+            let store = Arc::new(LearnedStore::open(None));
+            let (_, result) = run(
+                &server,
+                &store,
+                "gemini-2.0-flash",
+                Reasoning::Effort(Effort::High),
+            )
+            .await;
+            assert!(result.is_err(), "the original rejection surfaces");
+            assert_eq!(bodies.lock().len(), 1);
+            assert!(store.is_empty());
+        }
+
+        #[tokio::test]
+        async fn story22_4_an_unattributed_recovery_on_an_unlisted_row_is_request_local() {
+            let odd = ResponseTemplate::new(400).set_body_json(serde_json::json!({"error":
+                {"code":400,"message":"Request contains an invalid argument.","status":"INVALID_ARGUMENT"}}));
+            let (server, bodies) = serve(vec![odd, ok()]).await;
+            let store = Arc::new(LearnedStore::open(None));
+            // An id no table lists: its capability is unknown, so the differential
+            // fallback recovers this request and learns nothing.
+            let (_, result) = run(
+                &server,
+                &store,
+                "gemini-9-unknown-preview",
+                Reasoning::Effort(Effort::High),
+            )
+            .await;
+            let chunks = result.unwrap();
+            assert_eq!(bodies.lock().len(), 2);
+            assert!(
+                chunks
+                    .iter()
+                    .any(|c| matches!(c, StreamChunk::Notice { .. }))
+            );
+            assert!(store.is_empty(), "an inference is never persisted");
+        }
+    }
+
+    // ── Story 22.4 round 2: the request's own allowance, whatever the negotiation does ──
+
+    mod allowance {
+        use super::*;
+        use crate::adapters::provider::http_retry::SendBudget;
+
+        async fn call(adapter: &GeminiCliAdapter, handle: &CredentialHandle) -> Call {
+            let resolved = handle.current().await.unwrap();
+            let mut call = Call {
+                inner: adapter.inner.clone(),
+                url: format!(
+                    "{}/v1internal:streamGenerateContent?alt=sse",
+                    adapter.inner.base
+                ),
+                messages: vec![user("hi")],
+                options: options("gemini-2.5-flash"),
+                profile: adapter.inner.profile("gemini-2.5-flash"),
+                tool_names: Default::default(),
+                resolved,
+                auth_retried: false,
+                request: None,
+                headers: HeaderMap::new(),
+                cancel: adapter.inner.abort.arm(),
+                negotiation: None,
+                budget: None,
+            };
+            call.encode().unwrap();
+            call
+        }
+
+        #[tokio::test]
+        async fn story22_4_a_spent_budget_refuses_a_send_with_no_negotiation_left() {
+            let (handle, _refresh, _dir) = stored_oauth(PROVIDER_KIND, false, identity()).await;
+            let (listener, origin) = loopback().await;
+            let adapter = GeminiCliAdapter::new(handle.clone(), origin).unwrap();
+            let mut call = call(&adapter, &handle).await;
+            // The negotiation is gone (a recovery drops it); the allowance is not.
+            call.budget = Some(Arc::new(SendBudget::new(
+                std::time::Instant::now() + Duration::from_secs(60),
+                0,
+            )));
+            let result = call.open(1).await;
+            assert!(matches!(result, Err(ProviderError::Other(_))), "{result:?}");
+            assert!(
+                listener.accept().now_or_never().is_none(),
+                "nothing was sent"
+            );
+            // An elapsed deadline refuses just the same (a replay after the window).
+            call.budget = Some(Arc::new(SendBudget::new(std::time::Instant::now(), 8)));
+            assert!(call.open(1).await.is_err());
+            assert!(listener.accept().now_or_never().is_none());
+        }
+
+        #[tokio::test]
+        async fn story22_4_a_wait_never_outlasts_the_requests_deadline() {
+            let (handle, _refresh, _dir) = stored_oauth(PROVIDER_KIND, false, identity()).await;
+            let (_listener, origin) = loopback().await;
+            let adapter = GeminiCliAdapter::new(handle.clone(), origin).unwrap();
+            let mut call = call(&adapter, &handle).await;
+            let watchdog = Instant::now() + Duration::from_secs(300);
+            assert_eq!(
+                call.horizon(watchdog, true),
+                watchdog,
+                "no budget, no deadline"
+            );
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            call.budget = Some(Arc::new(SendBudget::new(deadline, 8)));
+            assert!(
+                call.horizon(watchdog, true) < watchdog,
+                "a later wait answers to the deadline"
+            );
+            assert_eq!(
+                call.horizon(watchdog, false),
+                watchdog,
+                "the first send keeps its own timeout"
+            );
         }
     }
 }

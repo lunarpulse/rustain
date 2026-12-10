@@ -664,6 +664,7 @@ async fn k09_other_model_gets_unsigned_text_and_no_thinking_and_other_providers_
             discover_models: false,
             model_filter: vec![],
             cache_ttl_seconds: 3600,
+            effort_dialect: None,
         },
     )
     .unwrap();

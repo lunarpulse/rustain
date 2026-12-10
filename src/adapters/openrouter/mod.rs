@@ -259,6 +259,9 @@ impl StreamingProvider for OpenRouterAdapter {
         self.inner.abort.abort().await;
         self.chat.abort().await
     }
+    fn forget_learned_effort(&self, model: &str) -> bool {
+        self.learning.forget(model)
+    }
     fn provider_id(&self) -> String {
         self.chat.provider_id()
     }

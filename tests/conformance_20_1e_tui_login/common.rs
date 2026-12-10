@@ -585,6 +585,7 @@ pub(crate) fn stubai(base: &str) -> ProviderConfig {
         discover_models: true,
         model_filter: vec!["*".into()],
         cache_ttl_seconds: 0,
+        effort_dialect: None,
     }
 }
 

@@ -678,6 +678,30 @@ impl ConfigSnapshot {
             effort: trusted.extract_inner("effort").unwrap_or_default(),
             models: trusted.extract_inner("models").unwrap_or_default(),
         };
+        // The Chat effort dialect of an endpoint decides which request fields it is
+        // sent (and what a rejection may teach): only an operator-owned layer names
+        // one. A workspace, local or profile layer's `effort_dialect` is dropped.
+        let trusted_providers = trusted
+            .extract_inner::<serde_json::Value>("provider")
+            .unwrap_or_default();
+        for (id, entry) in config.provider.iter_mut() {
+            let named = trusted_providers
+                .pointer(&format!(
+                    "/{}/effort_dialect",
+                    id.replace('~', "~0").replace('/', "~1")
+                ))
+                .and_then(|value| {
+                    serde_json::from_value::<crate::domain::models::EffortDialect>(value.clone())
+                        .ok()
+                });
+            if entry.effort_dialect != named {
+                tracing::warn!(
+                    "Ignored `effort_dialect` from a layer that is not operator-owned \
+                     (workspace, local override or profile)"
+                );
+            }
+            entry.effort_dialect = named;
+        }
         // Channel approvals are enabled only by an operator-owned layer; no
         // workspace file, override or profile (selected or not) can name a recipient.
         config.operator_channel_approval_recipient = trusted
@@ -1966,6 +1990,42 @@ mod tests {
         );
         let config = load_explicit(Some(&operator), Some(zero), &NoopProfileResolver);
         assert_eq!(config.pricing["m2"].input_per_million, 2.0);
+    }
+
+    #[test]
+    fn story22_4_only_an_operator_layer_names_a_chat_effort_dialect() {
+        use crate::domain::models::EffortDialect;
+        let entry = |dialect: &str| {
+            format!(
+                "[provider.gw]\nprovider_id = \"gw\"\nmodel_id = \"m\"\napi_key_env = \"\"\n\
+                 kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\n{dialect}"
+            )
+        };
+        // A workspace layer cannot set it ...
+        let workspace = entry("effort_dialect = \"zai\"");
+        let config = load_explicit(None, Some(&workspace), &NoopProfileResolver);
+        assert_eq!(config.provider["gw"].effort_dialect, None);
+        // ... an operator-owned layer can, and the workspace cannot change or clear it.
+        let operator = entry("effort_dialect = \"deepseek\"");
+        let config = load_explicit(Some(&operator), None, &NoopProfileResolver);
+        assert_eq!(
+            config.provider["gw"].effort_dialect,
+            Some(EffortDialect::DeepSeek)
+        );
+        let config = load_explicit(Some(&operator), Some(&workspace), &NoopProfileResolver);
+        assert_eq!(
+            config.provider["gw"].effort_dialect,
+            Some(EffortDialect::DeepSeek)
+        );
+        let config = load_explicit(
+            Some(&operator),
+            Some(&entry("effort_dialect = \"dashscope\"")),
+            &NoopProfileResolver,
+        );
+        assert_eq!(
+            config.provider["gw"].effort_dialect,
+            Some(EffortDialect::DeepSeek)
+        );
     }
 
     #[test]

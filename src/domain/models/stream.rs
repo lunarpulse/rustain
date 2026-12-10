@@ -152,7 +152,37 @@ mod shared_value {
     }
 }
 
+/// Payload key of a reasoning-origin marker.
+const REASONING_ORIGIN_KEY: &str = "reasoningOrigin";
+
 impl ProviderReplayItem {
+    /// A marker that the plain thinking of the turn it rides on was produced by
+    /// `provider`/`model` under the credential and endpoint `scope`. It carries no
+    /// thinking: the text stays in the turn, and a Chat adapter echoes it back
+    /// only to a request whose own provider, model and scope are these (22.4).
+    pub fn reasoning_origin(provider: &str, model: &str, scope: &str) -> Self {
+        Self {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            payload: std::sync::Arc::new(serde_json::json!({ REASONING_ORIGIN_KEY: true })),
+            scope: Some(scope.to_owned()),
+        }
+    }
+
+    /// Whether this is a reasoning-origin marker.
+    pub fn is_reasoning_origin(&self) -> bool {
+        self.payload.get(REASONING_ORIGIN_KEY) == Some(&serde_json::Value::Bool(true))
+    }
+
+    /// Whether this is a marker produced exactly for this destination; an
+    /// unscoped one (or any other) never matches.
+    pub fn is_reasoning_origin_for(&self, provider: &str, model: &str, scope: &str) -> bool {
+        self.is_reasoning_origin()
+            && self.provider == provider
+            && self.model == model
+            && self.scope.as_deref() == Some(scope)
+    }
+
     /// Encoded payload size in bytes, measured without materialising the JSON.
     pub fn encoded_len(&self) -> usize {
         struct Count(usize);

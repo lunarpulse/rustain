@@ -68,6 +68,13 @@ pub trait StreamingProvider: Send + Sync {
         None
     }
 
+    /// Forget what was learned about `model`'s effort on this provider's current
+    /// endpoint and credential (Story 22.4): `true` when a fact was held. A provider
+    /// that learns nothing holds nothing.
+    fn forget_learned_effort(&self, _model: &str) -> bool {
+        false
+    }
+
     /// Return the metadata of all models available through this provider.
     fn list_models(&self) -> Vec<ModelDescriptor>;
 

@@ -137,6 +137,7 @@ fn build() -> Arc<dyn StreamingProvider> {
         discover_models: true,
         model_filter: vec!["*".into()],
         cache_ttl_seconds: 3600,
+        effort_dialect: None,
     };
     build_provider_for_config(PROVIDER, &config).unwrap()
 }

@@ -751,6 +751,7 @@ fn entry(id: &str, model: &str, base_url: &str) -> ProviderConfig {
         discover_models: false,
         model_filter: vec!["*".to_owned()],
         cache_ttl_seconds: 3600,
+        effort_dialect: None,
     }
 }
 

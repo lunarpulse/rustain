@@ -25,13 +25,37 @@ pub enum ChatImages {
 /// How a Chat endpoint takes a reasoning effort (Story 22.1a AC6).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum ChatReasoning {
-    /// No field: the endpoint has its own dialect (22.4) or none.
+    /// No field: the endpoint has no dialect rustain knows.
     #[default]
     None,
     /// OpenAI's top-level `"reasoning_effort": "<tier>"`.
     OpenAi,
     /// OpenRouter's `"reasoning": {"effort": "<tier>"}` object.
     OpenRouter,
+    /// DeepSeek: `"thinking": {"type": "enabled"|"disabled"}` and, for a tier,
+    /// `"reasoning_effort": "low"|"high"|"max"` (Story 22.4).
+    DeepSeek,
+    /// Z.ai: `"thinking": {"type": "enabled"|"disabled"}`; no tiers.
+    Zai,
+    /// DashScope: top-level `"enable_thinking": true|false`; no tiers.
+    DashScope,
+    /// Moonshot: `"reasoning_effort": "low"|"high"|"max"`; `"thinking":
+    /// {"type": "disabled"}` for `Off`.
+    Moonshot,
+}
+
+impl ChatReasoning {
+    /// The dialect an operator named for a custom endpoint.
+    pub fn named(dialect: crate::domain::models::EffortDialect) -> Self {
+        use crate::domain::models::EffortDialect;
+        match dialect {
+            EffortDialect::OpenAi => Self::OpenAi,
+            EffortDialect::DeepSeek => Self::DeepSeek,
+            EffortDialect::Zai => Self::Zai,
+            EffortDialect::DashScope => Self::DashScope,
+            EffortDialect::Moonshot => Self::Moonshot,
+        }
+    }
 }
 
 /// Body switches; the default reproduces the historical request bytes.

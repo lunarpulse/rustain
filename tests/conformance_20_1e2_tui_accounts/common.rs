@@ -40,6 +40,7 @@ pub(crate) fn openai(base: &str, enabled: bool) -> ProviderConfig {
         discover_models: true,
         model_filter: vec!["*".into()],
         cache_ttl_seconds: 0,
+        effort_dialect: None,
     }
 }
 

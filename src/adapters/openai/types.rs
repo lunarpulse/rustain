@@ -39,6 +39,99 @@ pub struct OpenAiRequest {
     /// OpenRouter dialect: `{"effort": "<tier>"}`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningEffortBody>,
+    /// DeepSeek, Z.ai and Moonshot (disable): `{"type": "enabled"|"disabled"}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<ThinkingToggle>,
+    /// DashScope: whether the model thinks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_thinking: Option<bool>,
+}
+
+/// The `thinking` request object of the toggle dialects.
+#[derive(Debug, Serialize)]
+pub struct ThinkingToggle {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+}
+
+/// What a Chat dialect puts on the wire for one effort (Story 22.4). Every field
+/// is a fixed word chosen here, never text from a provider or a stored value.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct EffortWire {
+    /// Top-level `reasoning_effort`.
+    effort: Option<&'static str>,
+    /// OpenRouter's `reasoning.effort`.
+    object: Option<&'static str>,
+    thinking: Option<&'static str>,
+    enable_thinking: Option<bool>,
+}
+
+/// DeepSeek and Moonshot take `low`/`high`/`max`; the vendor maps the other tiers
+/// the same way (minimal/low → low, medium/high/xhigh → high, max → max).
+fn low_high_max(effort: crate::domain::models::Effort) -> &'static str {
+    use crate::domain::models::Effort;
+    match effort {
+        Effort::Minimal | Effort::Low => "low",
+        Effort::Medium | Effort::High | Effort::Xhigh => "high",
+        Effort::Max => "max",
+    }
+}
+
+impl EffortWire {
+    fn of(dialect: ChatReasoning, reasoning: Reasoning) -> Self {
+        let on = "enabled";
+        let off = "disabled";
+        match (dialect, reasoning) {
+            (ChatReasoning::None, _) | (_, Reasoning::ModelDefault) => Self::default(),
+            (ChatReasoning::OpenAi, Reasoning::Off) => Self {
+                effort: Some("none"),
+                ..Self::default()
+            },
+            (ChatReasoning::OpenAi, Reasoning::Effort(effort)) => Self {
+                effort: Some(effort.as_str()),
+                ..Self::default()
+            },
+            (ChatReasoning::OpenRouter, Reasoning::Off) => Self {
+                object: Some("none"),
+                ..Self::default()
+            },
+            (ChatReasoning::OpenRouter, Reasoning::Effort(effort)) => Self {
+                object: Some(effort.as_str()),
+                ..Self::default()
+            },
+            (ChatReasoning::DeepSeek, Reasoning::Off)
+            | (ChatReasoning::Zai, Reasoning::Off)
+            | (ChatReasoning::Moonshot, Reasoning::Off) => Self {
+                thinking: Some(off),
+                ..Self::default()
+            },
+            (ChatReasoning::DeepSeek, Reasoning::Effort(effort)) => Self {
+                effort: Some(low_high_max(effort)),
+                thinking: Some(on),
+                ..Self::default()
+            },
+            (ChatReasoning::Zai, Reasoning::Effort(_)) => Self {
+                thinking: Some(on),
+                ..Self::default()
+            },
+            (ChatReasoning::Moonshot, Reasoning::Effort(effort)) => Self {
+                effort: Some(low_high_max(effort)),
+                ..Self::default()
+            },
+            (ChatReasoning::DashScope, Reasoning::Off) => Self {
+                enable_thinking: Some(false),
+                ..Self::default()
+            },
+            (ChatReasoning::DashScope, Reasoning::Effort(_)) => Self {
+                enable_thinking: Some(true),
+                ..Self::default()
+            },
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// OpenRouter's `reasoning` request object.
@@ -210,6 +303,11 @@ impl OpenAiRequest {
         // assistant turn). Everywhere else it never reaches the request.
         let echo_reasoning = compat.echo_reasoning_content
             && (!options.tools.is_empty() || messages.iter().any(|m| !m.tool_uses.is_empty()));
+        // Only a message that carries a reasoning-origin marker (the adapter matched
+        // it to this request's provider, model and scope) is echoed.
+        let echoes = |msg: &Message| {
+            echo_reasoning && msg.provider_replay.iter().any(|i| i.is_reasoning_origin())
+        };
         for msg in messages {
             let role = match msg.role {
                 MessageRole::User => "user",
@@ -276,7 +374,7 @@ impl OpenAiRequest {
                         content,
                         tool_calls,
                         tool_call_id: None,
-                        reasoning_content: msg.reasoning_content.clone().filter(|_| echo_reasoning),
+                        reasoning_content: msg.reasoning_content.clone().filter(|_| echoes(msg)),
                     });
                 }
             } else {
@@ -306,7 +404,7 @@ impl OpenAiRequest {
                     content,
                     tool_calls,
                     tool_call_id: None,
-                    reasoning_content: msg.reasoning_content.clone().filter(|_| echo_reasoning),
+                    reasoning_content: msg.reasoning_content.clone().filter(|_| echoes(msg)),
                 });
             }
         }
@@ -317,15 +415,11 @@ impl OpenAiRequest {
 
         let tools: Vec<OpenAiToolDef> = options.tools.iter().map(OpenAiToolDef::from).collect();
 
-        // The wire word of the effort, if the dialect carries one. `ModelDefault`
-        // sends nothing; an effort tier replaces `temperature`.
-        let effort = match (compat.reasoning, options.reasoning) {
-            (ChatReasoning::None, _) | (_, Reasoning::ModelDefault) => None,
-            (_, Reasoning::Off) => Some("none"),
-            (_, Reasoning::Effort(effort)) => Some(effort.as_str()),
-        };
+        // What the dialect carries for the effort; `ModelDefault` sends nothing and an
+        // effort tier replaces `temperature`.
+        let wire = EffortWire::of(compat.reasoning, options.reasoning);
         let drops_temperature =
-            matches!(options.reasoning, Reasoning::Effort(_)) && effort.is_some();
+            matches!(options.reasoning, Reasoning::Effort(_)) && !wire.is_empty();
 
         OpenAiRequest {
             model: options.model.clone(),
@@ -342,10 +436,10 @@ impl OpenAiRequest {
                 include_usage: true,
             }),
             max_completion_tokens: compat.max_completion_tokens,
-            reasoning_effort: effort.filter(|_| compat.reasoning == ChatReasoning::OpenAi),
-            reasoning: effort
-                .filter(|_| compat.reasoning == ChatReasoning::OpenRouter)
-                .map(|effort| ReasoningEffortBody { effort }),
+            reasoning_effort: wire.effort,
+            reasoning: wire.object.map(|effort| ReasoningEffortBody { effort }),
+            thinking: wire.thinking.map(|kind| ThinkingToggle { kind }),
+            enable_thinking: wire.enable_thinking,
         }
     }
 }
@@ -803,8 +897,15 @@ mod thinking_goldens {
     }
 
     #[test]
-    fn a_foreign_or_unrecorded_producer_is_never_echoed() {
-        for model in ["claude-sonnet-4.6", "gpt-6.1-sol", ""] {
+    fn a_foreign_unrecorded_or_unstamped_producer_is_never_echoed() {
+        // A model NAME admits nothing: `deepseek-r1` on a local endpoint stamped no origin.
+        for model in [
+            "claude-sonnet-4.6",
+            "gpt-6.1-sol",
+            "",
+            "deepseek-r1",
+            "deepseek-v4-pro",
+        ] {
             for messages in [
                 thinking_fixture::marked_by(model),
                 thinking_fixture::fallback_by(model),
@@ -876,7 +977,14 @@ mod story22_1a_chat_wire {
             Some(0.3),
         ))
         .unwrap();
-        for dialect in [ChatReasoning::OpenAi, ChatReasoning::OpenRouter] {
+        for dialect in [
+            ChatReasoning::OpenAi,
+            ChatReasoning::OpenRouter,
+            ChatReasoning::DeepSeek,
+            ChatReasoning::Zai,
+            ChatReasoning::DashScope,
+            ChatReasoning::Moonshot,
+        ] {
             let got = body(Reasoning::ModelDefault, dialect, Some(0.3));
             assert_eq!(serde_json::to_string(&got).unwrap(), plain, "{dialect:?}");
             assert_eq!(got["temperature"], 0.3_f32);
@@ -922,5 +1030,141 @@ mod story22_1a_chat_wire {
         );
         assert!(got.get("reasoning_effort").is_none() && got.get("reasoning").is_none());
         assert_eq!(got["temperature"], 0.3_f32);
+    }
+
+    // ── Story 22.4: the named dialects (request goldens) ───────────────────
+
+    /// What a dialect adds to the request beside the plain body.
+    fn added(reasoning: Reasoning, dialect: ChatReasoning) -> serde_json::Map<String, Value> {
+        let plain = body(Reasoning::ModelDefault, ChatReasoning::None, None);
+        let got = body(reasoning, dialect, None);
+        got.as_object()
+            .unwrap()
+            .iter()
+            .filter(|(k, v)| plain.get(k.as_str()) != Some(*v))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    fn golden(pairs: Value) -> serde_json::Map<String, Value> {
+        pairs.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn story22_4_deepseek_sends_the_thinking_toggle_and_the_documented_levels() {
+        let ds = ChatReasoning::DeepSeek;
+        assert_eq!(
+            added(Reasoning::Off, ds),
+            golden(json!({"thinking": {"type": "disabled"}}))
+        );
+        // minimal/low → low; medium/high/xhigh → high; max → max (the vendor's own mapping).
+        for (effort, wire) in [
+            (Effort::Minimal, "low"),
+            (Effort::Low, "low"),
+            (Effort::Medium, "high"),
+            (Effort::High, "high"),
+            (Effort::Xhigh, "high"),
+            (Effort::Max, "max"),
+        ] {
+            assert_eq!(
+                added(Reasoning::Effort(effort), ds),
+                golden(json!({"thinking": {"type": "enabled"}, "reasoning_effort": wire})),
+                "{effort}"
+            );
+        }
+        // Thinking mode ignores sampling: a tier drops it; `off` keeps it.
+        let tier = body(Reasoning::Effort(Effort::High), ds, Some(0.3));
+        assert!(tier.get("temperature").is_none());
+        assert_eq!(body(Reasoning::Off, ds, Some(0.3))["temperature"], 0.3_f32);
+    }
+
+    #[test]
+    fn story22_4_zai_and_dashscope_are_toggles_without_tiers() {
+        for effort in Effort::ALL {
+            assert_eq!(
+                added(Reasoning::Effort(effort), ChatReasoning::Zai),
+                golden(json!({"thinking": {"type": "enabled"}})),
+                "{effort}"
+            );
+            assert_eq!(
+                added(Reasoning::Effort(effort), ChatReasoning::DashScope),
+                golden(json!({"enable_thinking": true})),
+                "{effort}"
+            );
+        }
+        assert_eq!(
+            added(Reasoning::Off, ChatReasoning::Zai),
+            golden(json!({"thinking": {"type": "disabled"}}))
+        );
+        assert_eq!(
+            added(Reasoning::Off, ChatReasoning::DashScope),
+            golden(json!({"enable_thinking": false}))
+        );
+    }
+
+    #[test]
+    fn story22_4_moonshot_takes_a_level_and_disables_through_the_thinking_object() {
+        let moon = ChatReasoning::Moonshot;
+        assert_eq!(
+            added(Reasoning::Effort(Effort::Medium), moon),
+            golden(json!({"reasoning_effort": "high"}))
+        );
+        assert_eq!(
+            added(Reasoning::Effort(Effort::Max), moon),
+            golden(json!({"reasoning_effort": "max"}))
+        );
+        assert_eq!(
+            added(Reasoning::Off, moon),
+            golden(json!({"thinking": {"type": "disabled"}}))
+        );
+    }
+
+    #[test]
+    fn story22_4_no_dialect_leaks_another_dialects_field() {
+        let fields = [
+            "reasoning_effort",
+            "reasoning",
+            "thinking",
+            "enable_thinking",
+        ];
+        let own = [
+            (ChatReasoning::OpenAi, vec!["reasoning_effort"]),
+            (ChatReasoning::OpenRouter, vec!["reasoning"]),
+            (
+                ChatReasoning::DeepSeek,
+                vec!["reasoning_effort", "thinking"],
+            ),
+            (ChatReasoning::Zai, vec!["thinking"]),
+            (ChatReasoning::DashScope, vec!["enable_thinking"]),
+            (
+                ChatReasoning::Moonshot,
+                vec!["reasoning_effort", "thinking"],
+            ),
+        ];
+        for (dialect, allowed) in own {
+            for reasoning in [Reasoning::Off, Reasoning::Effort(Effort::High)] {
+                let got = body(reasoning, dialect, None);
+                for field in fields {
+                    assert!(
+                        allowed.contains(&field) || got.get(field).is_none(),
+                        "{dialect:?} {reasoning:?} carries {field}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn story22_4_an_operator_named_dialect_maps_one_to_one() {
+        use crate::domain::models::EffortDialect;
+        for (named, dialect) in [
+            (EffortDialect::OpenAi, ChatReasoning::OpenAi),
+            (EffortDialect::DeepSeek, ChatReasoning::DeepSeek),
+            (EffortDialect::Zai, ChatReasoning::Zai),
+            (EffortDialect::DashScope, ChatReasoning::DashScope),
+            (EffortDialect::Moonshot, ChatReasoning::Moonshot),
+        ] {
+            assert_eq!(ChatReasoning::named(named), dialect);
+        }
     }
 }

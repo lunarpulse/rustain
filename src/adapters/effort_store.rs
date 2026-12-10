@@ -78,6 +78,9 @@ pub enum LearnedFact {
         can_disable: bool,
     },
     ControlUnsupported,
+    /// The server said the model does not think (Ollama, Story 22.4). A file
+    /// holding one reads as empty to a build that predates it.
+    NonReasoning,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,10 +102,45 @@ struct Entry {
     catalogue: Option<ReasoningFact>,
 }
 
+/// The file. Entries are read one by one, so an entry that does not parse (or fails
+/// its validation) is dropped alone. Facts of the kinds the first version of the
+/// store knew live in `entries`; later kinds (`non_reasoning`) live in `extended`,
+/// a section a reader that predates them ignores, so such a reader neither fails on
+/// the file nor overwrites an unrelated fact it could read.
 #[derive(Debug, Serialize, Deserialize)]
 struct File {
     version: u32,
-    entries: Vec<Entry>,
+    entries: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extended: Vec<serde_json::Value>,
+}
+
+impl LearnedFact {
+    /// Whether a reader of the first store version can hold this kind.
+    fn is_base_kind(&self) -> bool {
+        !matches!(self, LearnedFact::NonReasoning)
+    }
+}
+
+/// Whether a loaded entry is well formed: a digest key, bounded text and a
+/// lifetime no longer than the expiry D11 allows.
+fn valid(entry: &Entry) -> bool {
+    entry.key.len() == 64
+        && entry.key.bytes().all(|b| b.is_ascii_hexdigit())
+        && [
+            &entry.provider,
+            &entry.model,
+            &entry.dialect,
+            &entry.matcher,
+        ]
+        .iter()
+        .all(|text| text.chars().count() <= MAX_TEXT)
+        && entry.learned_at <= entry.expires_at
+        && entry.expires_at - entry.learned_at <= EXPIRY_SECS
+        && match &entry.fact {
+            LearnedFact::Levels { efforts, .. } => efforts.len() <= Effort::ALL.len(),
+            LearnedFact::ControlUnsupported | LearnedFact::NonReasoning => true,
+        }
 }
 
 /// The process's view of the store plus its file.
@@ -199,6 +237,7 @@ impl LearnedStore {
                     mechanism: None,
                     can_disable: *can_disable,
                 }),
+                LearnedFact::NonReasoning => ReasoningCapability::NonReasoning,
                 // No tier is selectable: the resolver publishes it as such.
                 LearnedFact::ControlUnsupported => {
                     ReasoningCapability::Reasoning(ReasoningSupport {
@@ -284,9 +323,18 @@ impl LearnedStore {
             .collect();
         change(&mut fresh);
         bound(&mut fresh, expire_at);
+        let (base, extended): (Vec<&Entry>, Vec<&Entry>) =
+            fresh.values().partition(|entry| entry.fact.is_base_kind());
+        let encode = |entries: Vec<&Entry>| {
+            entries
+                .into_iter()
+                .filter_map(|entry| serde_json::to_value(entry).ok())
+                .collect::<Vec<_>>()
+        };
         let file = File {
             version: STORE_VERSION,
-            entries: fresh.values().cloned().collect(),
+            entries: encode(base),
+            extended: encode(extended),
         };
         if let Ok(json) = serde_json::to_vec(&file)
             && let Err(error) = write_private(path, &json)
@@ -378,9 +426,15 @@ fn load_file(path: &Path) -> Vec<Entry> {
         return Vec::new();
     }
     match serde_json::from_slice::<File>(&bytes) {
-        Ok(file) if file.version == STORE_VERSION => {
-            file.entries.into_iter().take(MAX_ENTRIES).collect()
-        }
+        Ok(file) if file.version == STORE_VERSION => file
+            .entries
+            .into_iter()
+            .chain(file.extended)
+            .take(MAX_ENTRIES * 2)
+            .filter_map(|value| serde_json::from_value::<Entry>(value).ok())
+            .filter(valid)
+            .take(MAX_ENTRIES)
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -631,6 +685,7 @@ mod tests {
             serde_json::to_vec(&File {
                 version: STORE_VERSION,
                 entries: vec![],
+                extended: vec![],
             })
             .unwrap(),
         )
@@ -667,6 +722,7 @@ mod tests {
         let mut text = serde_json::to_string(&File {
             version: STORE_VERSION,
             entries: vec![],
+            extended: vec![],
         })
         .unwrap();
         text.push_str(&" ".repeat(MAX_FILE_BYTES as usize));
@@ -719,5 +775,98 @@ mod tests {
         }
         let merged = LearnedStore::open(Some(path));
         assert_eq!(merged.len(), 6);
+    }
+
+    #[test]
+    fn story22_4_a_non_reasoning_fact_survives_a_restart_and_expires_like_any_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("effort_learned.json");
+        let store = LearnedStore::open(Some(file.clone()));
+        store.record_at(
+            &key("a"),
+            LearnedFact::NonReasoning,
+            "ollama-no-thinking",
+            false,
+            None,
+            10,
+        );
+        let fact = LearnedStore::open(Some(file))
+            .lookup_at(&key("a"), None, 11)
+            .expect("read back");
+        assert_eq!(fact.capability, ReasoningCapability::NonReasoning);
+        assert_eq!(fact.source, CapabilitySource::Learned);
+        assert!(
+            store.lookup_at(&key("a"), None, 10 + EXPIRY_SECS).is_none(),
+            "expired"
+        );
+    }
+
+    #[test]
+    fn story22_4_a_reader_of_the_first_version_keeps_unrelated_facts_beside_a_non_reasoning_one() {
+        // What the first store version's file struct looked like: no `extended`.
+        #[derive(Deserialize)]
+        struct First {
+            version: u32,
+            entries: Vec<Entry>,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let store = LearnedStore::open(Some(path.clone()));
+        store.record_at(&key("a"), levels(), "m", false, None, 1);
+        store.record_at(&key("b"), LearnedFact::NonReasoning, "l1", false, None, 2);
+        let first: First = serde_json::from_slice(&std::fs::read(&path).unwrap())
+            .expect("an older reader parses the file");
+        assert_eq!(first.version, STORE_VERSION);
+        assert_eq!(
+            first.entries.len(),
+            1,
+            "only the fact it knows is in `entries`"
+        );
+        assert_eq!(first.entries[0].fact, levels());
+        // This build reads both sections back.
+        let reopened = LearnedStore::open(Some(path));
+        assert!(reopened.lookup_at(&key("a"), None, 3).is_some());
+        assert_eq!(
+            reopened.lookup_at(&key("b"), None, 3).map(|f| f.capability),
+            Some(ReasoningCapability::NonReasoning)
+        );
+    }
+
+    #[test]
+    fn story22_4_an_invalid_entry_is_dropped_alone_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let store = LearnedStore::open(Some(path.clone()));
+        store.record_at(&key("a"), levels(), "m", false, None, 100);
+        let good: serde_json::Value = serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(&path).unwrap(),
+        )
+        .unwrap()["entries"][0]
+            .clone();
+        let mutate = |f: &dyn Fn(&mut serde_json::Value)| {
+            let mut entry = good.clone();
+            f(&mut entry);
+            entry
+        };
+        let entries = vec![
+            good.clone(),
+            // A lifetime longer than the expiry, a bad key, over-long text, an unknown kind.
+            mutate(&|e| e["expires_at"] = serde_json::json!(100 + EXPIRY_SECS + 1)),
+            mutate(&|e| e["key"] = serde_json::json!("not-a-digest")),
+            mutate(&|e| e["matcher"] = serde_json::json!("x".repeat(MAX_TEXT + 1))),
+            mutate(&|e| e["fact"] = serde_json::json!({"kind": "from_the_future"})),
+            mutate(&|e| e["learned_at"] = serde_json::json!(e["expires_at"].as_u64().unwrap() + 1)),
+        ];
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({"version": STORE_VERSION, "entries": entries}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_file(&path).len(),
+            1,
+            "only the well-formed entry survives"
+        );
     }
 }
