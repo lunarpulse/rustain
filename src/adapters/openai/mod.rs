@@ -69,6 +69,8 @@ pub struct OpenAiAdapter {
     discovered_models: Arc<arc_swap::ArcSwap<Option<Vec<ModelDescriptor>>>>,
     /// Story 22.1b: the learned effort facts of this endpoint's Chat dialect.
     learning: Arc<crate::adapters::provider::effort_negotiation::Learning>,
+    /// The cancellation tokens of in-flight logical requests (open phase).
+    cancel: crate::adapters::responses::transport::AbortSlot,
 }
 
 /// The field names a rejection may attribute an effort to on this variant's Chat dialect.
@@ -334,6 +336,8 @@ struct ChatAttempt {
     profile: Arc<dyn ChatProfile>,
     /// The model id this request sent.
     model: String,
+    /// Every physical send of the logical request charges this (Story 22.1b).
+    budget: Option<Arc<http_retry::SendBudget>>,
 }
 
 impl ChatAttempt {
@@ -347,6 +351,7 @@ impl ChatAttempt {
                 .map(|s| s as &mut dyn RequestState),
             self.profile.retry(),
             ambiguous_retries,
+            self.budget.as_deref(),
         )
         .await
         .map_err(|failure| failure.error)
@@ -383,6 +388,7 @@ impl stream_retry::Attempt for ChatAttempt {
                 status,
                 headers,
                 body,
+                ..
             } => Err(self.error(status, &headers, &body).into()),
         }
     }
@@ -424,6 +430,7 @@ impl OpenAiAdapter {
             abort_handle: Arc::new(Mutex::new(None)),
             discovered_models: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
             learning,
+            cancel: Default::default(),
         })
     }
 
@@ -626,6 +633,9 @@ impl OpenAiAdapter {
         use crate::adapters::provider::effort_negotiation::{Negotiation, Route};
         let base = self.profile.base_url(resolved).ok()?;
         self.learning.note_resolved(&base, resolved);
+        if !options.reasoning.is_default() {
+            crate::domain::services::turn_reasoning::mark_effort_in_use();
+        }
         if self.reasoning_dialect() == ChatReasoning::None {
             return None;
         }
@@ -645,6 +655,13 @@ impl OpenAiAdapter {
             options.reasoning,
             self.catalogue_fact(&options.model).is_some(),
         )
+        .map(|n| {
+            n.with_key(Some(self.learning.request_key(
+                &base,
+                resolved,
+                &options.model,
+            )))
+        })
     }
 
     /// The request of one attempt set: headers are the bearer, the profile's,
@@ -696,6 +713,7 @@ impl OpenAiAdapter {
             state,
             profile: self.profile.clone(),
             model: options.model.clone(),
+            budget: None,
         })
     }
 }
@@ -732,9 +750,12 @@ impl OpenAiAdapter {
         }
 
         let resilience = self.profile.resilience();
+        // Armed before the credential resolves: an abort cancels the request from
+        // its first await, and no send starts after it.
+        let cancel = self.cancel.arm();
         let mut resolved = match resolved {
             Some(resolved) => resolved,
-            None => self.resolve().await?,
+            None => cancel.run(self.resolve()).await?,
         };
         let mut recovered = false;
         let mut ambiguous_retries = 0;
@@ -742,19 +763,27 @@ impl OpenAiAdapter {
         let mut negotiation = self.negotiation(&resolved, &options);
         loop {
             // The first-event watchdog is armed once the credential is read.
+            if cancel.is_cancelled() {
+                return Err(ProviderError::Cancelled);
+            }
             let deadline = resilience.map(|_| stream_retry::deadline());
             let mut attempt = self.attempt(&resolved, &messages, &options)?;
-            let outcome = match (resilience, deadline) {
-                (Some(policy), Some(deadline)) => {
-                    stream_retry::first_open(
-                        deadline,
-                        policy,
-                        attempt.exchange(&mut ambiguous_retries),
-                    )
-                    .await?
-                }
-                _ => attempt.exchange(&mut ambiguous_retries).await?,
-            };
+            attempt.budget = negotiation.as_ref().map(|n| n.budget());
+            let outcome = cancel
+                .run(async {
+                    match (resilience, deadline) {
+                        (Some(policy), Some(deadline)) => {
+                            stream_retry::first_open(
+                                deadline,
+                                policy,
+                                attempt.exchange(&mut ambiguous_retries),
+                            )
+                            .await
+                        }
+                        _ => attempt.exchange(&mut ambiguous_retries).await,
+                    }
+                })
+                .await?;
             match outcome {
                 Outcome::Success(response) => {
                     tracing::debug!(status = %response.status(), "Response received");
@@ -778,9 +807,11 @@ impl OpenAiAdapter {
                         _ => first,
                     };
                     // A corrected send was accepted: the fact is learned now, once.
-                    if let Some(learned) = negotiation.as_mut().and_then(|n| n.accepted()) {
+                    if let Some(n) = negotiation.as_mut()
+                        && let Some(learned) = n.accepted()
+                    {
                         let catalogue = self.catalogue_fact(&options.model);
-                        let notice = self.learning.learn(&options.model, catalogue, learned);
+                        let notice = self.learning.learn(n.key(), catalogue, learned);
                         return Ok(Box::pin(
                             futures::stream::once(async move { notice }).chain(stream),
                         ));
@@ -790,19 +821,22 @@ impl OpenAiAdapter {
                 Outcome::Failure { status: 401, .. }
                     if self.recover(&mut resolved, &mut recovered).await? =>
                 {
+                    // A different credential: nothing learned so far belongs to it.
+                    negotiation = None;
                     continue;
                 }
                 Outcome::Failure {
                     status,
                     headers,
                     body,
+                    complete,
                 } => {
                     // Story 22.1b: a rejected effort is corrected at most twice, only
                     // where a resend after this status is allowed at all.
                     if let Some(next) = negotiation
                         .as_mut()
                         .filter(|_| !http_retry::resend_forbidden_after(status, &body))
-                        .and_then(|n| n.on_rejection(status, &body))
+                        .and_then(|n| n.on_rejection(status, &body, complete))
                     {
                         options.reasoning = next;
                         continue;
@@ -825,6 +859,7 @@ impl StreamingProvider for OpenAiAdapter {
     }
 
     async fn abort(&self) -> Result<(), ProviderError> {
+        self.cancel.abort().await;
         let mut handle = self.abort_handle.lock().await;
         if let Some(h) = handle.take() {
             h.abort();
@@ -2440,6 +2475,47 @@ mod negotiation_tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(bodies.lock().len(), 2, "no third send after the cancel");
         assert!(store.is_empty(), "a send that never opened teaches nothing");
+    }
+
+    #[tokio::test]
+    async fn story22_1b_an_incomplete_rejection_body_is_never_corrected() {
+        let mut body = o1("minimal", "'low' and 'high'").to_string();
+        body.push_str(&" ".repeat(crate::adapters::provider::http_retry::MAX_ERROR_BODY * 2));
+        let rejection = ResponseTemplate::new(400).set_body_string(body);
+        let (server, bodies) = serve(vec![rejection]).await;
+        let store = Arc::new(LearnedStore::open(None));
+        let adapter = adapter(&server, &store);
+        assert!(
+            run(&adapter, Reasoning::Effort(Effort::Minimal))
+                .await
+                .is_err()
+        );
+        assert_eq!(bodies.lock().len(), 1, "a truncated body is no evidence");
+        assert!(store.is_empty());
+    }
+
+    #[tokio::test]
+    async fn story22_1b_an_abort_cancels_the_open_and_nothing_is_sent_after_it() {
+        let stalled = ok().set_delay(Duration::from_secs(30));
+        let (server, bodies) = serve(vec![stalled]).await;
+        let store = Arc::new(LearnedStore::open(None));
+        let adapter = Arc::new(adapter(&server, &store));
+        let task = tokio::spawn({
+            let adapter = adapter.clone();
+            async move { run(&adapter, Reasoning::Effort(Effort::Minimal)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        adapter.abort().await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the abort ended the request")
+            .unwrap();
+        assert!(
+            matches!(result, Err(ProviderError::Cancelled)),
+            "{result:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(bodies.lock().len(), 1);
     }
 
     #[tokio::test]

@@ -581,17 +581,24 @@ background:
   billing, policy, replay and every rejection that names another field are never
   corrected, and `default` and `off` are never negotiated.
 - At most two corrected sends follow the first one, never the same value twice,
-  within 30 seconds, and none after the answer began. A turn that is cancelled
-  sends nothing more. A routed or limited call (`ask --max-*`, failover) does not
-  resend after a rejection at all.
+  none after the answer began, and none if the request's credential or endpoint
+  changed meanwhile. One request makes at most 8 physical sends in all (retries,
+  identity alternates, replays and corrections together) within 60 seconds; a
+  rejection body is read only up to 256 KiB, and a longer one is never used as
+  evidence. A turn that is cancelled or aborted sends nothing more. A routed or
+  limited call (`ask --max-*`, failover) does not resend after a rejection at all,
+  nor try an identity alternate.
 - The fact is learned only after a corrected send is accepted. Then one notice
   says what was done (for example "Effort minimal requested, low used: the
   provider reported the levels it supports.") and the next requests use the
   learned fact without meeting the rejection again. The notice never carries the
   provider's text.
 - Learned facts live in `effort_learned.json` in the data directory (private to
-  you, never in a workspace), keyed by provider, model, wire dialect and the
-  endpoint-and-credential they were learned on. They hold the levels or "no
+  you, never in a workspace), keyed by a digest of provider, model, wire dialect
+  and the endpoint-and-credential they were learned on. The file is not opened
+  while no effort is requested, is never followed through a link, is written
+  through a private temporary file, and changes are applied under a lock to the
+  file's current contents. They hold the levels or "no
   effort control", the rule that produced them and dates, never a response body or
   a secret. They expire after 30 days, are retired when the provider's own listing
   of the model changes, hold at most 256 entries, and rank below your

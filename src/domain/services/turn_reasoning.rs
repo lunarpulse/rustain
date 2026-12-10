@@ -8,6 +8,20 @@ use crate::domain::models::reasoning::{
 };
 use crate::domain::ports::StreamingProvider;
 
+static EFFORT_IN_USE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether any effort has been resolved or listed in this process. Learned
+/// effort facts (and their file) are consulted only once it has: with effort
+/// unset nothing is read, written or opened.
+pub fn effort_in_use() -> bool {
+    EFFORT_IN_USE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Record that an effort is in use (an adapter carrying one calls this).
+pub fn mark_effort_in_use() {
+    EFFORT_IN_USE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Resolve the configured effort for `model` on the provider that serves it.
 /// `ModelDefault` short-circuits: no catalogue is read and nothing is adjusted.
 pub fn resolve_turn_reasoning(
@@ -85,6 +99,7 @@ fn model_reasoning<'a>(
     provider: &dyn StreamingProvider,
     model: &str,
 ) -> Result<ModelReasoning<'a>, Adjustment> {
+    EFFORT_IN_USE.store(true, std::sync::atomic::Ordering::Relaxed);
     // A router answers for its delegates; the override key names the real provider.
     let delegate = provider.delegate(None);
     let serving: &dyn StreamingProvider = delegate.as_deref().unwrap_or(provider);

@@ -22,8 +22,11 @@ use crate::domain::models::reasoning::{
 
 /// Corrective resends allowed for one logical request.
 pub const MAX_CORRECTIONS: u8 = 2;
-/// One logical deadline for the whole negotiation, measured from the first rejection.
-pub const NEGOTIATION_DEADLINE: Duration = Duration::from_secs(30);
+/// One absolute deadline for the whole logical request, measured from its start.
+pub const NEGOTIATION_DEADLINE: Duration = Duration::from_secs(60);
+/// Physical sends one logical request may make in all: the first send, transport
+/// retries, identity alternates, replays and the corrected resends together.
+pub const MAX_PHYSICAL_SENDS: u32 = 8;
 /// Bytes of a rejection body ever inspected.
 pub const MAX_INSPECTED_BYTES: usize = 8 * 1024;
 
@@ -106,7 +109,11 @@ pub struct Negotiation {
     /// No layer knows this model's capability (the differential fallback applies).
     unknown: bool,
     corrections: u8,
-    deadline: Option<Instant>,
+    /// Charged by every physical send of this request, wherever it is made.
+    budget: std::sync::Arc<crate::adapters::provider::http_retry::SendBudget>,
+    /// The immutable key of the endpoint, credential and model this request
+    /// started with; a learned fact is stored under it and under no other.
+    key: Option<crate::adapters::effort_store::LearnKey>,
     pending: Option<Learned>,
 }
 
@@ -130,25 +137,44 @@ impl Negotiation {
             sent: vec![sent],
             unknown: !capability_known,
             corrections: 0,
-            deadline: None,
+            budget: std::sync::Arc::new(crate::adapters::provider::http_retry::SendBudget::new(
+                Instant::now() + NEGOTIATION_DEADLINE,
+                MAX_PHYSICAL_SENDS,
+            )),
+            key: None,
             pending: None,
         })
+    }
+
+    /// Bind the request's own learning key (computed from the credential it
+    /// resolved, before its first send).
+    pub fn with_key(mut self, key: Option<crate::adapters::effort_store::LearnKey>) -> Self {
+        self.key = key;
+        self
+    }
+
+    pub fn key(&self) -> Option<&crate::adapters::effort_store::LearnKey> {
+        self.key.as_ref()
+    }
+
+    /// The send budget every physical send of this request charges.
+    pub fn budget(&self) -> std::sync::Arc<crate::adapters::provider::http_retry::SendBudget> {
+        self.budget.clone()
     }
 
     /// The effort to resend after a rejection, or `None` when the rejection is
     /// not one this module may correct (the caller then surfaces the original
     /// error unchanged). Counts as one correction when it answers.
-    pub fn on_rejection(&mut self, status: u16, body: &str) -> Option<Reasoning> {
-        if self.corrections >= MAX_CORRECTIONS {
+    pub fn on_rejection(&mut self, status: u16, body: &str, complete: bool) -> Option<Reasoning> {
+        if self.corrections >= MAX_CORRECTIONS
+            || Instant::now() >= self.budget.deadline()
+            || self.budget.used() >= MAX_PHYSICAL_SENDS
+        {
             return None;
         }
-        let now = Instant::now();
-        let deadline = *self.deadline.get_or_insert(now + NEGOTIATION_DEADLINE);
-        if now > deadline {
-            return None;
-        }
-        // Only an unambiguous pre-output request rejection is eligible.
-        if !matches!(status, 400 | 422) {
+        // Only an unambiguous pre-output request rejection is eligible, and only
+        // a body that was read whole and within the bound is evidence.
+        if !complete || !matches!(status, 400 | 422) {
             return None;
         }
         let inspected = bounded(body);
@@ -185,6 +211,10 @@ impl Negotiation {
         text: &str,
         current: Effort,
     ) -> Option<(Rule, Learn, Reasoning)> {
+        // No route, attribution or fallback ever overrides a never-match class.
+        if never_match(parsed, text) {
+            return None;
+        }
         // 1. Route matchers (evidence-backed shapes only).
         if let Some(found) = self.route_matcher(parsed, current) {
             return Some(found);
@@ -461,14 +491,24 @@ pub struct EffortLink {
     pub catalogue: Option<crate::domain::models::reasoning::ReasoningFact>,
 }
 
+/// Where an adapter's learned facts live. The process-wide store is not
+/// touched (so its file is not opened) until something asks for it.
+enum StoreRef {
+    Global,
+    Fixed(std::sync::Arc<crate::adapters::effort_store::LearnedStore>),
+}
+
 /// One adapter's link to the learned store: where it learns, which dialect and
-/// route it speaks, and the endpoint-and-credential scope of its last request.
+/// route it speaks, and the endpoint-and-credential scope the overlay serves.
 pub struct Learning {
-    store: std::sync::Arc<crate::adapters::effort_store::LearnedStore>,
+    store: StoreRef,
     provider: String,
     dialect: &'static str,
     pub route: Route,
     pub fields: &'static [&'static str],
+    /// The scope the listing overlay reads: set only from an explicitly resolved
+    /// credential and endpoint (`note_*`), never inferred. Learning itself does
+    /// not use it: a request learns under its own immutable key.
     scope: arc_swap::ArcSwapOption<String>,
 }
 
@@ -489,17 +529,21 @@ impl Learning {
         route: Route,
         fields: &'static [&'static str],
     ) -> std::sync::Arc<Self> {
-        Self::with_store(
-            crate::adapters::effort_store::LearnedStore::global(),
-            provider,
-            dialect,
-            route,
-            fields,
-        )
+        Self::build(StoreRef::Global, provider, dialect, route, fields)
     }
 
     pub fn with_store(
         store: std::sync::Arc<crate::adapters::effort_store::LearnedStore>,
+        provider: &str,
+        dialect: &'static str,
+        route: Route,
+        fields: &'static [&'static str],
+    ) -> std::sync::Arc<Self> {
+        Self::build(StoreRef::Fixed(store), provider, dialect, route, fields)
+    }
+
+    fn build(
+        store: StoreRef,
         provider: &str,
         dialect: &'static str,
         route: Route,
@@ -515,19 +559,50 @@ impl Learning {
         })
     }
 
+    fn store(&self) -> std::sync::Arc<crate::adapters::effort_store::LearnedStore> {
+        match &self.store {
+            StoreRef::Global => crate::adapters::effort_store::LearnedStore::global(),
+            StoreRef::Fixed(store) => store.clone(),
+        }
+    }
+
     fn context(&self, base: &str) -> String {
         format!("effort\0{}\0{}\0{}", self.provider, self.dialect, base)
     }
 
-    /// Note the scope of the credential and endpoint a request uses.
+    fn scope_of(
+        &self,
+        base: &str,
+        resolved: &crate::infrastructure::key_resolver::Resolved,
+    ) -> String {
+        crate::adapters::model_catalog_cache::request_scope(&self.context(base), resolved)
+    }
+
+    /// The learning key of a request: its endpoint, the credential it resolved
+    /// and its model. Immutable: nothing another request does can change it.
+    pub fn request_key(
+        &self,
+        base: &str,
+        resolved: &crate::infrastructure::key_resolver::Resolved,
+        model: &str,
+    ) -> crate::adapters::effort_store::LearnKey {
+        crate::adapters::effort_store::LearnKey {
+            provider: self.provider.clone(),
+            scope: self.scope_of(base, resolved),
+            model: model.to_owned(),
+            dialect: self.dialect,
+        }
+    }
+
+    /// Note the scope of an explicitly resolved credential and endpoint, for the
+    /// listing overlay.
     pub fn note_resolved(
         &self,
         base: &str,
         resolved: &crate::infrastructure::key_resolver::Resolved,
     ) {
-        let scope =
-            crate::adapters::model_catalog_cache::request_scope(&self.context(base), resolved);
-        self.scope.store(Some(std::sync::Arc::new(scope)));
+        self.scope
+            .store(Some(std::sync::Arc::new(self.scope_of(base, resolved))));
     }
 
     /// Note the scope of a fixed key and endpoint (known before any request).
@@ -539,44 +614,50 @@ impl Learning {
         self.scope.store(Some(std::sync::Arc::new(scope)));
     }
 
-    fn key(&self, model: &str) -> Option<crate::adapters::effort_store::LearnKey> {
-        let scope = self.scope.load_full()?;
-        Some(crate::adapters::effort_store::LearnKey {
-            provider: self.provider.clone(),
-            scope: (*scope).clone(),
-            model: model.to_owned(),
-            dialect: self.dialect,
-        })
-    }
-
     /// Lay the learned facts over a catalogue listing: a learned fact is
     /// preferred to the discovered and bundled ones, and only while the fact it
-    /// was learned against is still the catalogue's.
+    /// was learned against is still the catalogue's. Nothing happens, and no
+    /// store is opened, until an effort is in use or while no scope was resolved.
     pub fn overlay(&self, models: &mut [crate::domain::models::ModelDescriptor]) {
-        if self.scope.load().is_none() {
+        self.overlay_if(
+            crate::domain::services::turn_reasoning::effort_in_use(),
+            models,
+        );
+    }
+
+    fn overlay_if(&self, in_use: bool, models: &mut [crate::domain::models::ModelDescriptor]) {
+        if !in_use {
             return;
         }
+        let Some(scope) = self.scope.load_full() else {
+            return;
+        };
+        let store = self.store();
         for model in models {
-            if let Some(key) = self.key(&model.model_id)
-                && let Some(fact) = self.store.lookup(&key, model.reasoning.as_ref())
-            {
+            let key = crate::adapters::effort_store::LearnKey {
+                provider: self.provider.clone(),
+                scope: (*scope).clone(),
+                model: model.model_id.clone(),
+                dialect: self.dialect,
+            };
+            if let Some(fact) = store.lookup(&key, model.reasoning.as_ref()) {
                 model.reasoning = Some(fact);
             }
         }
     }
 
-    /// Persist a fact learned after an accepted corrected send and build the one
-    /// notice that announces it. `catalogue` is the model's fact before this
-    /// overlay.
+    /// Persist a fact learned after an accepted corrected send, under the
+    /// request's own `key`, and build the one notice that announces it.
+    /// `catalogue` is the model's fact before the overlay.
     pub fn learn(
         &self,
-        model: &str,
+        key: Option<&crate::adapters::effort_store::LearnKey>,
         catalogue: Option<crate::domain::models::reasoning::ReasoningFact>,
         learned: Learned,
     ) -> crate::domain::models::StreamChunk {
         use crate::adapters::effort_store::LearnedFact;
         use crate::domain::models::reasoning::{Adjustment, ReasoningNotice};
-        if let Some(key) = self.key(model) {
+        if let Some(key) = key {
             let fact = match learned.learn {
                 Learn::Levels {
                     efforts,
@@ -587,8 +668,8 @@ impl Learning {
                 },
                 Learn::ControlUnsupported => LearnedFact::ControlUnsupported,
             };
-            self.store
-                .record(&key, fact, learned.rule.id(), learned.inferred, catalogue);
+            self.store()
+                .record(key, fact, learned.rule.id(), learned.inferred, catalogue);
         }
         crate::domain::models::StreamChunk::Notice {
             notice: ReasoningNotice {
@@ -648,7 +729,7 @@ mod tests {
     #[test]
     fn story22_1b_o1_lists_the_supported_values_and_clamps_to_the_nearest() {
         let mut n = negotiation(Route::OpenAiChat, CHAT, Effort::Minimal, false);
-        let next = n.on_rejection(400, &o1("minimal")).unwrap();
+        let next = n.on_rejection(400, &o1("minimal"), true).unwrap();
         // `minimal` is below every listed tier: the lowest listed tier above it.
         assert_eq!(next, Reasoning::Effort(Effort::Low));
         let learned = n.accepted().unwrap();
@@ -668,7 +749,7 @@ mod tests {
     fn story22_1b_o1_only_matches_the_value_that_was_sent() {
         // The body rejects `max`, but the request carried `high`: not this request's rejection.
         let mut n = negotiation(Route::OpenAiChat, CHAT, Effort::High, true);
-        assert_eq!(n.on_rejection(400, &o1("max")), None);
+        assert_eq!(n.on_rejection(400, &o1("max"), true), None);
         // A vocabulary with a non-effort word is not an effort list.
         let body = serde_json::json!({"error": {"message":
             "Unsupported value: 'reasoning_effort' does not support 'high' with this model. Supported values are: 'auto', 'required'.",
@@ -676,7 +757,7 @@ mod tests {
         .to_string();
         let mut n = negotiation(Route::OpenAiChat, CHAT, Effort::High, true);
         assert_eq!(
-            n.on_rejection(400, &body).map(|r| r.as_str()),
+            n.on_rejection(400, &body, true).map(|r| r.as_str()),
             Some("default"),
             "falls to the attributed fallback"
         );
@@ -687,18 +768,18 @@ mod tests {
     fn story22_1b_o3_x1_q1_each_match_their_own_route_only() {
         let drop = Some(Reasoning::ModelDefault);
         let mut n = negotiation(Route::OpenAiResponses, RESPONSES, Effort::High, true);
-        assert_eq!(n.on_rejection(400, O3), drop);
+        assert_eq!(n.on_rejection(400, O3, true), drop);
         assert_eq!(n.accepted().unwrap().rule, Rule::OpenAiResponsesControl);
         let mut n = negotiation(Route::XaiResponses, RESPONSES, Effort::High, true);
-        assert_eq!(n.on_rejection(400, X1), drop);
+        assert_eq!(n.on_rejection(400, X1, true), drop);
         assert_eq!(n.accepted().unwrap().rule, Rule::XaiControl);
         let mut n = negotiation(Route::GroqChat, CHAT, Effort::High, true);
-        assert_eq!(n.on_rejection(400, Q1), drop);
+        assert_eq!(n.on_rejection(400, Q1, true), drop);
         assert_eq!(n.accepted().unwrap().rule, Rule::GroqControl);
         // The xAI shape on another route, or naming another model, is only an
         // unattributed 400: a known model does not negotiate.
         let mut n = negotiation(Route::Other, RESPONSES, Effort::High, true);
-        assert_eq!(n.on_rejection(400, X1), None);
+        assert_eq!(n.on_rejection(400, X1, true), None);
         let mut n = Negotiation::new(
             Route::XaiResponses,
             RESPONSES,
@@ -707,13 +788,13 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(n.on_rejection(400, X1), None);
+        assert_eq!(n.on_rejection(400, X1, true), None);
         // Q1 names the field bare, in its message: no attribution on a route
         // without the Groq matcher; only an unknown model falls to the differential.
         let mut n = negotiation(Route::Other, CHAT, Effort::High, true);
-        assert_eq!(n.on_rejection(400, Q1), None);
+        assert_eq!(n.on_rejection(400, Q1, true), None);
         let mut n = negotiation(Route::Other, CHAT, Effort::High, false);
-        assert_eq!(n.on_rejection(400, Q1), drop);
+        assert_eq!(n.on_rejection(400, Q1, true), drop);
         assert_eq!(n.accepted().unwrap().rule, Rule::Differential);
     }
 
@@ -771,7 +852,7 @@ mod tests {
                 let mut n = negotiation(Route::OpenAiChat, CHAT, Effort::High, known);
                 // Unattributed non-class text may still be differential for an unknown
                 // model; every class above must not be.
-                let got = n.on_rejection(status, body);
+                let got = n.on_rejection(status, body, true);
                 if body == "not json at all" && !known && status == 400 {
                     assert_eq!(
                         got,
@@ -791,20 +872,20 @@ mod tests {
         let body = r#"{"error":{"message":"Invalid request"}}"#;
         let mut known = negotiation(Route::Other, CHAT, Effort::High, true);
         assert_eq!(
-            known.on_rejection(400, body),
+            known.on_rejection(400, body, true),
             None,
             "a known model is never guessed at"
         );
         let mut unknown = negotiation(Route::Other, CHAT, Effort::High, false);
         assert_eq!(
-            unknown.on_rejection(400, body),
+            unknown.on_rejection(400, body, true),
             Some(Reasoning::ModelDefault)
         );
         let learned = unknown.accepted().unwrap();
         assert_eq!((learned.rule, learned.inferred), (Rule::Differential, true));
         // 422 counts as a rejection too.
         let mut unknown = negotiation(Route::Other, CHAT, Effort::High, false);
-        assert!(unknown.on_rejection(422, body).is_some());
+        assert!(unknown.on_rejection(422, body, true).is_some());
     }
 
     #[test]
@@ -812,7 +893,7 @@ mod tests {
         let mut n = negotiation(Route::OpenAiChat, CHAT, Effort::Max, false);
         // 1st: O1 lists none..xhigh → xhigh is the highest below `max`.
         assert_eq!(
-            n.on_rejection(400, &o1("max")),
+            n.on_rejection(400, &o1("max"), true),
             Some(Reasoning::Effort(Effort::Xhigh))
         );
         // 2nd: the corrected send is rejected too (xhigh unsupported on this model).
@@ -820,14 +901,21 @@ mod tests {
             "Unsupported value: 'reasoning_effort' does not support 'xhigh' with this model. Supported values are: 'low', 'medium', and 'high'.",
             "param": "reasoning_effort"}})
         .to_string();
-        let second = n.on_rejection(400, &narrower);
+        let second = n.on_rejection(400, &narrower, true);
         assert_eq!(second, Some(Reasoning::Effort(Effort::High)));
         // 3rd: the budget is spent.
-        assert_eq!(n.on_rejection(400, &o1("high")), None);
+        assert_eq!(n.on_rejection(400, &o1("high"), true), None);
         // And a repeat of an earlier decision is refused even inside the budget.
         let mut n = negotiation(Route::Other, CHAT, Effort::High, false);
-        assert_eq!(n.on_rejection(400, "{}"), Some(Reasoning::ModelDefault));
-        assert_eq!(n.on_rejection(400, "{}"), None, "default was already sent");
+        assert_eq!(
+            n.on_rejection(400, "{}", true),
+            Some(Reasoning::ModelDefault)
+        );
+        assert_eq!(
+            n.on_rejection(400, "{}", true),
+            None,
+            "default was already sent"
+        );
     }
 
     #[test]
@@ -844,7 +932,7 @@ mod tests {
         body.push_str("'reasoning_effort'\"}}");
         let mut n = negotiation(Route::Other, CHAT, Effort::High, true);
         // The cut falls inside the message: not valid JSON, no attribution, no panic.
-        assert_eq!(n.on_rejection(400, &body), None);
+        assert_eq!(n.on_rejection(400, &body, true), None);
         assert!(bounded(&body).len() <= MAX_INSPECTED_BYTES);
     }
 
@@ -852,8 +940,142 @@ mod tests {
     fn story22_1b_outputs_carry_no_provider_text() {
         // `Learned` and `Rule` are enums and numbers; their Debug form is fixed.
         let mut n = negotiation(Route::OpenAiResponses, RESPONSES, Effort::High, true);
-        n.on_rejection(400, O3).unwrap();
+        n.on_rejection(400, O3, true).unwrap();
         let shown = format!("{:?}", n.accepted().unwrap());
         assert!(!shown.contains("not supported with this model"), "{shown}");
+    }
+
+    // ── security-pass pins ──────────────────────────────────────────────────
+
+    fn descriptor(id: &str) -> crate::domain::models::ModelDescriptor {
+        crate::domain::models::ModelDescriptor {
+            model_id: id.into(),
+            display_name: id.into(),
+            provider_id: "p".into(),
+            context_window: 1,
+            capabilities: Default::default(),
+            pricing_tier: None,
+            stale: false,
+            wire_model_id: None,
+            reasoning: None,
+        }
+    }
+
+    fn learned(tier: Effort) -> Learned {
+        Learned {
+            rule: Rule::AttributedField,
+            learn: Learn::ControlUnsupported,
+            requested: tier,
+            effective: Reasoning::ModelDefault,
+            inferred: false,
+        }
+    }
+
+    #[test]
+    fn story22_1b_the_overlay_is_inert_without_an_effort_in_use_or_an_explicit_scope() {
+        use crate::adapters::effort_store::LearnedStore;
+        let store = std::sync::Arc::new(LearnedStore::open(None));
+        let learning = Learning::with_store(store.clone(), "p", "chat", Route::Other, CHAT);
+        let key = crate::adapters::effort_store::LearnKey {
+            provider: "p".into(),
+            scope: "s".into(),
+            model: "m".into(),
+            dialect: "chat",
+        };
+        store.record(
+            &key,
+            crate::adapters::effort_store::LearnedFact::ControlUnsupported,
+            "x",
+            false,
+            None,
+        );
+        learning
+            .scope
+            .store(Some(std::sync::Arc::new("s".to_owned())));
+        // Effort unset: the listing is untouched and the store is not consulted.
+        let mut models = vec![descriptor("m")];
+        learning.overlay_if(false, &mut models);
+        assert_eq!(models[0].reasoning, None);
+        // In use: the fact overlays.
+        learning.overlay_if(true, &mut models);
+        assert_eq!(
+            models[0].reasoning.map(|f| f.source),
+            Some(crate::domain::models::reasoning::CapabilitySource::Learned)
+        );
+        // No explicitly resolved scope: nothing, even with an effort in use.
+        let bare = Learning::with_store(store, "p", "chat", Route::Other, CHAT);
+        let mut models = vec![descriptor("m")];
+        bare.overlay_if(true, &mut models);
+        assert_eq!(models[0].reasoning, None);
+    }
+
+    #[test]
+    fn story22_1b_a_request_learns_under_its_own_key_whatever_another_request_noted() {
+        use crate::adapters::effort_store::LearnedStore;
+        use crate::domain::models::SecretString;
+        let store = std::sync::Arc::new(LearnedStore::open(None));
+        let learning = Learning::with_store(store.clone(), "p", "chat", Route::Other, CHAT);
+        learning.note_key("https://a", &SecretString::new("key-a".into()));
+        let mine = learning.request_key(
+            "https://a",
+            &crate::infrastructure::key_resolver::Resolved {
+                source: crate::domain::models::AuthSource::Runtime,
+                auth: crate::domain::models::ResolvedAuth::ApiKey(SecretString::new(
+                    "key-a".into(),
+                )),
+                row: None,
+                identity: None,
+            },
+            "m",
+        );
+        // Another request (another credential) notes its own scope meanwhile.
+        learning.note_key("https://b", &SecretString::new("key-b".into()));
+        let _ = learning.learn(Some(&mine), None, learned(Effort::High));
+        assert!(
+            store.lookup_at(&mine, None, 5).is_some(),
+            "stored under the request's key"
+        );
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn story22_1b_the_never_match_veto_precedes_every_route_correction() {
+        // A body that satisfies the OpenAI Chat matcher but is a billing/quota class.
+        let body = serde_json::json!({"error": {"message":
+            "Unsupported value: 'reasoning_effort' does not support 'minimal' with this model. Supported values are: 'low', 'high'. Check your billing quota.",
+            "param": "reasoning_effort", "type": "insufficient_quota"}})
+        .to_string();
+        let mut n = negotiation(Route::OpenAiChat, CHAT, Effort::Minimal, false);
+        assert_eq!(n.on_rejection(400, &body, true), None);
+        // Same for the xAI shape wrapped in a policy message.
+        let body = r#"{"code":"x","error":"Model grok-4-1-fast does not support parameter reasoningEffort. Content policy."}"#;
+        let mut n = negotiation(Route::XaiResponses, RESPONSES, Effort::High, true);
+        assert_eq!(n.on_rejection(400, body, true), None);
+    }
+
+    #[test]
+    fn story22_1b_an_incomplete_body_is_never_evidence() {
+        let mut n = negotiation(Route::OpenAiChat, CHAT, Effort::Minimal, false);
+        assert_eq!(n.on_rejection(400, &o1("minimal"), false), None);
+        assert!(n.accepted().is_none());
+    }
+
+    #[test]
+    fn story22_1b_one_budget_covers_every_physical_send_and_the_deadline() {
+        let mut n = negotiation(Route::Other, CHAT, Effort::High, false);
+        let budget = n.budget();
+        // Transport retries and alternates spend the same allowance as corrections.
+        for _ in 0..MAX_PHYSICAL_SENDS {
+            assert!(budget.charge());
+        }
+        assert!(!budget.charge(), "the ninth physical send is refused");
+        assert_eq!(
+            n.on_rejection(400, "{}", true),
+            None,
+            "and no correction follows an exhausted budget"
+        );
+        // An elapsed deadline refuses both.
+        let expired = crate::adapters::provider::http_retry::SendBudget::new(Instant::now(), 8);
+        assert!(!expired.charge());
     }
 }

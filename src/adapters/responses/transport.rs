@@ -106,6 +106,7 @@ enum Resent {
         status: u16,
         headers: HeaderMap,
         body: String,
+        complete: bool,
     },
     /// The resend got no answer (`None`: its deadline passed); it settled nothing.
     Unanswered(Option<reqwest::Error>),
@@ -361,7 +362,10 @@ struct Exchange<H, W> {
     headers: HeaderMap,
     /// The final 400/422 answer of the last `open`, bounded, for effort
     /// negotiation (Story 22.1b). Never mapped, logged or shown.
-    rejected: Option<(u16, String)>,
+    rejected: Option<(u16, String, bool)>,
+    /// Every physical send of this logical request charges it (Story 22.1b);
+    /// `None` when the request does not negotiate.
+    budget: Option<Arc<crate::adapters::provider::http_retry::SendBudget>>,
 }
 
 struct Opened {
@@ -385,6 +389,11 @@ impl<H: Host, W: Wire> Exchange<H, W> {
         mapper.with_dialect(self.wire.dialect())
     }
 
+    /// One physical send of this logical request; `false` = the budget is spent.
+    fn charge(&self) -> bool {
+        self.budget.as_ref().is_none_or(|budget| budget.charge())
+    }
+
     async fn open(&mut self, pending: &mut VecDeque<StreamChunk>) -> Result<Opened, ProviderError> {
         let policy = self.policy;
         let texts = policy.texts();
@@ -402,6 +411,9 @@ impl<H: Host, W: Wire> Exchange<H, W> {
                 RetryPolicy::Codex => Instant::now() + retry::stream_timeout(),
                 RetryPolicy::Generic => watchdog,
             };
+            if !self.charge() {
+                return Err(policy.first_event_timeout());
+            }
             let sent = tokio::select! {biased;()=self.cancel.cancelled()=>return Err(ProviderError::Cancelled),result=tokio::time::timeout_at(deadline,self.host.client().execute(request))=>result};
             let response = match sent {
                 Ok(Ok(response)) => response,
@@ -465,8 +477,8 @@ impl<H: Host, W: Wire> Exchange<H, W> {
                 continue;
             }
             let headers = response.headers().clone();
-            let body = tokio::select! {biased;()=self.cancel.cancelled()=>return Err(ProviderError::Cancelled),body=tokio::time::timeout_at(deadline,response.text())=>body};
-            let body = match body {
+            let body = tokio::select! {biased;()=self.cancel.cancelled()=>return Err(ProviderError::Cancelled),body=tokio::time::timeout_at(deadline,crate::adapters::provider::http_retry::bounded_text(response))=>body};
+            let (body, complete) = match body {
                 Ok(Ok(body)) => body,
                 Err(_) if policy == RetryPolicy::Generic => {
                     return Err(policy.first_event_timeout());
@@ -491,8 +503,8 @@ impl<H: Host, W: Wire> Exchange<H, W> {
                     return Err(ProviderError::ConnectionFailed(texts.error_body.into()));
                 }
             };
-            let (status, headers, body) = match self
-                .resend_alternate(status, headers, body, deadline)
+            let (status, headers, body, complete) = match self
+                .resend_alternate(status, headers, body, complete, deadline)
                 .await?
             {
                 Resent::Opened(opened) => return Ok(opened),
@@ -500,7 +512,8 @@ impl<H: Host, W: Wire> Exchange<H, W> {
                     status,
                     headers,
                     body,
-                } => (status, headers, body),
+                    complete,
+                } => (status, headers, body, complete),
                 // As an unanswered send above: the denial is not the answer.
                 Resent::Unanswered(error) => {
                     if error.is_none() && policy == RetryPolicy::Generic {
@@ -556,10 +569,7 @@ impl<H: Host, W: Wire> Exchange<H, W> {
                 }
             }
             if matches!(status, 400 | 422) {
-                self.rejected = Some((
-                    status,
-                    crate::adapters::provider::effort_negotiation::bounded(&body).to_owned(),
-                ));
+                self.rejected = Some((status, body.clone(), complete));
             }
             return Err(self.wire.http_error(status, &headers, &body, &self.headers));
         }
@@ -572,13 +582,19 @@ impl<H: Host, W: Wire> Exchange<H, W> {
         status: u16,
         headers: HeaderMap,
         body: String,
+        complete: bool,
         deadline: Instant,
     ) -> Result<Resent, ProviderError> {
-        if !matches!(status, 400 | 403) {
+        // An identity alternate is a resend: a routed or limited call never makes
+        // one after a status that may have been served.
+        if !matches!(status, 400 | 403)
+            || crate::adapters::provider::http_retry::resend_forbidden_after(status, &body)
+        {
             return Ok(Resent::Answer {
                 status,
                 headers,
                 body,
+                complete,
             });
         }
         let Some(alternate) = self.wire.alternate(status, &body, &self.headers) else {
@@ -586,8 +602,12 @@ impl<H: Host, W: Wire> Exchange<H, W> {
                 status,
                 headers,
                 body,
+                complete,
             });
         };
+        if !self.charge() {
+            return Err(self.policy.first_event_timeout());
+        }
         let mut request = self
             .request
             .try_clone()
@@ -617,11 +637,13 @@ impl<H: Host, W: Wire> Exchange<H, W> {
         }
         let status = response.status().as_u16();
         let headers = response.headers().clone();
-        let body = tokio::select! {biased;()=self.cancel.cancelled()=>return Err(ProviderError::Cancelled),body=tokio::time::timeout_at(deadline,response.text())=>body};
+        let body = tokio::select! {biased;()=self.cancel.cancelled()=>return Err(ProviderError::Cancelled),body=tokio::time::timeout_at(deadline,crate::adapters::provider::http_retry::bounded_text(response))=>body};
+        let (body, complete) = body.ok().and_then(Result::ok).unwrap_or_default();
         Ok(Resent::Answer {
             status,
             headers,
-            body: body.ok().and_then(Result::ok).unwrap_or_default(),
+            body,
+            complete,
         })
     }
 }
@@ -924,6 +946,9 @@ pub async fn stream<H: Host, W: Wire>(
     // recipe (history, options, scope) until the response opens; otherwise the
     // history is dropped as before.
     let link = wire.effort_link();
+    if link.is_some() {
+        crate::domain::services::turn_reasoning::mark_effort_in_use();
+    }
     let mut negotiation = link.as_ref().and_then(|link| {
         link.learning.note_resolved(url, &resolved);
         crate::adapters::provider::effort_negotiation::Negotiation::new(
@@ -934,6 +959,7 @@ pub async fn stream<H: Host, W: Wire>(
             link.catalogue.is_some(),
         )
     });
+    let budget = negotiation.as_ref().map(|n| n.budget());
     let encode = |wire: &W, options: &CompletionOptions, messages: &[Message]| {
         serde_json::to_vec(&ResponsesRequest::new(
             messages,
@@ -952,6 +978,14 @@ pub async fn stream<H: Host, W: Wire>(
         .body(body)
         .build()
         .map_err(|e| crate::adapters::provider::classify_reqwest_error(&e))?;
+    // The request's own immutable learning key: its endpoint (as built), the
+    // credential it resolved and its model.
+    if let (Some(link), Some(n)) = (&link, negotiation.take()) {
+        let key = link
+            .learning
+            .request_key(request.url().as_str(), &resolved, &options.model);
+        negotiation = Some(n.with_key(Some(key)));
+    }
     let mut ctx = Exchange {
         host,
         policy,
@@ -963,6 +997,7 @@ pub async fn stream<H: Host, W: Wire>(
         cancel,
         headers: HeaderMap::new(),
         rejected: None,
+        budget,
     };
     let mut pending = VecDeque::new();
     let opened = loop {
@@ -971,14 +1006,17 @@ pub async fn stream<H: Host, W: Wire>(
             Err(error) => error,
         };
         // A rejected effort is corrected at most twice, never after a cancel and
-        // only where a resend after this status is allowed at all.
-        let next = ctx.rejected.take().and_then(|(status, body)| {
-            if ctx.cancel.is_cancelled()
+        // only where a resend after this status is allowed at all, and only while
+        // the credential and endpoint the request started with are still in use.
+        let same_identity = identity_unchanged(link.as_ref(), negotiation.as_ref(), &ctx);
+        let next = ctx.rejected.take().and_then(|(status, body, complete)| {
+            if !same_identity
+                || ctx.cancel.is_cancelled()
                 || crate::adapters::provider::http_retry::resend_forbidden_after(status, &body)
             {
                 return None;
             }
-            negotiation.as_mut()?.on_rejection(status, &body)
+            negotiation.as_mut()?.on_rejection(status, &body, complete)
         });
         let (Some(next), Some(messages)) = (next, recipe.as_deref()) else {
             return Err(error);
@@ -986,17 +1024,16 @@ pub async fn stream<H: Host, W: Wire>(
         options.reasoning = next;
         ctx.wire.set_effort(next);
         let body = encode(&ctx.wire, &options, messages)?;
-        ctx.request = ctx
-            .host
-            .client()
-            .post(url)
-            .body(body)
-            .build()
-            .map_err(|e| crate::adapters::provider::classify_reqwest_error(&e))?;
+        replace_body(&mut ctx, body)?;
     };
     // A corrected send was accepted: the fact is learned now, once.
-    if let (Some(link), Some(learned)) = (&link, negotiation.as_mut().and_then(|n| n.accepted())) {
-        pending.push_back(link.learning.learn(&ctx.model, link.catalogue, learned));
+    // ... and only if the accepted send was still the identity it started as.
+    let unchanged = identity_unchanged(link.as_ref(), negotiation.as_ref(), &ctx);
+    if let (Some(link), Some(n)) = (&link, negotiation.as_mut())
+        && let Some(learned) = n.accepted()
+        && unchanged
+    {
+        pending.push_back(link.learning.learn(n.key(), link.catalogue, learned));
     }
     let mapper = ctx.mapper();
     let state = StreamState {
@@ -1022,6 +1059,41 @@ pub async fn stream<H: Host, W: Wire>(
             Some((chunk, state))
         },
     )))
+}
+
+/// Whether the request still sends as the credential and to the endpoint its
+/// negotiation started with (a 401 recovery may have changed either).
+fn identity_unchanged<H: Host, W: Wire>(
+    link: Option<&crate::adapters::provider::effort_negotiation::EffortLink>,
+    negotiation: Option<&crate::adapters::provider::effort_negotiation::Negotiation>,
+    ctx: &Exchange<H, W>,
+) -> bool {
+    match (link, negotiation.and_then(|n| n.key())) {
+        (Some(link), Some(start)) => {
+            link.learning
+                .request_key(ctx.request.url().as_str(), &ctx.resolved, &ctx.model)
+                == *start
+        }
+        _ => false,
+    }
+}
+
+/// Replace the body of the request in flight, keeping its CURRENT URL (a 401
+/// recovery may have re-rooted it): a correction never goes back to an origin
+/// the request left.
+fn replace_body<H: Host, W: Wire>(
+    ctx: &mut Exchange<H, W>,
+    body: Vec<u8>,
+) -> Result<(), ProviderError> {
+    let current = ctx.request.url().clone();
+    ctx.request = ctx
+        .host
+        .client()
+        .post(current)
+        .body(body)
+        .build()
+        .map_err(|e| crate::adapters::provider::classify_reqwest_error(&e))?;
+    Ok(())
 }
 
 /// Credential and loopback fixtures of the Responses and Gemini CLI cancellation tests.
@@ -1729,6 +1801,135 @@ mod tests {
                 assert!(result.expect("finished").is_err());
                 assert_eq!(bodies.len(), 1, "{effort:?}");
             }
+        }
+
+        /// An `Exchange` over a fresh host, as `stream` builds it.
+        async fn exchange_at(
+            url: &str,
+        ) -> (
+            Exchange<TestHost, TestWire>,
+            crate::adapters::provider::effort_negotiation::EffortLink,
+        ) {
+            use crate::adapters::effort_store::LearnedStore;
+            use crate::adapters::provider::effort_negotiation::{EffortLink, Learning, Route};
+            let host = TestHost::new(runtime_handle());
+            let cancel = host.abort_slot().arm();
+            let resolved = host.handle.current().await.unwrap();
+            let request = host.client.post(url).body("{}").build().unwrap();
+            let learning = Learning::with_store(
+                Arc::new(LearnedStore::open(None)),
+                "copilot",
+                "responses",
+                Route::Other,
+                &["reasoning.effort", "reasoning"],
+            );
+            let ctx = Exchange {
+                host,
+                policy: RetryPolicy::of(Dialect::Generic),
+                resolved,
+                auth_retried: false,
+                wire: TestWire(Dialect::Generic),
+                model: "m".into(),
+                request,
+                cancel,
+                headers: HeaderMap::new(),
+                rejected: None,
+                budget: None,
+            };
+            (
+                ctx,
+                EffortLink {
+                    learning,
+                    catalogue: None,
+                },
+            )
+        }
+
+        #[tokio::test]
+        async fn story22_1b_a_correction_keeps_the_current_url_and_a_changed_identity_stops_it() {
+            use crate::adapters::provider::effort_negotiation::Negotiation;
+            use crate::domain::models::{Effort, Reasoning};
+            let (mut ctx, link) = exchange_at("https://old.example/v1/responses").await;
+            let key =
+                link.learning
+                    .request_key(ctx.request.url().as_str(), &ctx.resolved, &ctx.model);
+            let negotiation = Negotiation::new(
+                link.learning.route,
+                link.learning.fields,
+                "m",
+                Reasoning::Effort(Effort::High),
+                false,
+            )
+            .map(|n| n.with_key(Some(key)));
+            assert!(identity_unchanged(Some(&link), negotiation.as_ref(), &ctx));
+            // A 401 recovery re-roots the request (`Wire::recovered`).
+            *ctx.request.url_mut() = "https://new.example/tenant/responses".parse().unwrap();
+            assert!(
+                !identity_unchanged(Some(&link), negotiation.as_ref(), &ctx),
+                "a rejection of another endpoint is not this negotiation's"
+            );
+            // Even so, a body replacement never goes back to the original origin.
+            replace_body(&mut ctx, b"{\"corrected\":true}".to_vec()).unwrap();
+            assert_eq!(
+                ctx.request.url().as_str(),
+                "https://new.example/tenant/responses"
+            );
+            assert_eq!(
+                ctx.request.body().and_then(|b| b.as_bytes()),
+                Some(&b"{\"corrected\":true}"[..])
+            );
+        }
+
+        #[tokio::test]
+        async fn story22_1b_the_open_loop_charges_every_send_to_the_budget() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/responses"))
+                .respond_with(ResponseTemplate::new(503).insert_header("retry-after-ms", "0"))
+                .mount(&server)
+                .await;
+            let (mut ctx, _) = exchange_at(&format!("{}/responses", server.uri())).await;
+            ctx.budget = Some(Arc::new(
+                crate::adapters::provider::http_retry::SendBudget::new(
+                    std::time::Instant::now() + Duration::from_secs(30),
+                    2,
+                ),
+            ));
+            let mut pending = VecDeque::new();
+            let error = within(ctx.open(&mut pending)).await.err().expect("refused");
+            assert!(
+                matches!(error, ProviderError::ConnectionFailed(_)),
+                "{error:?}"
+            );
+            assert_eq!(
+                server.received_requests().await.unwrap().len(),
+                2,
+                "the retry loop stops at the shared allowance"
+            );
+        }
+
+        #[tokio::test]
+        async fn story22_1b_an_incomplete_rejection_body_is_ineligible() {
+            let server = MockServer::start().await;
+            let mut body = serde_json::json!({
+                "error": "Model grok-4-1-fast does not support parameter reasoningEffort."
+            })
+            .to_string();
+            body.push_str(&" ".repeat(crate::adapters::provider::http_retry::MAX_ERROR_BODY * 2));
+            Mock::given(method("POST"))
+                .and(path("/responses"))
+                .respond_with(ResponseTemplate::new(400).set_body_string(body))
+                .mount(&server)
+                .await;
+            let (mut ctx, _) = exchange_at(&format!("{}/responses", server.uri())).await;
+            let mut pending = VecDeque::new();
+            let _ = within(ctx.open(&mut pending))
+                .await
+                .err()
+                .expect("rejected");
+            let (_, kept, complete) = ctx.rejected.take().expect("400 is kept for negotiation");
+            assert!(!complete, "the bound cut it");
+            assert!(kept.len() <= crate::adapters::provider::http_retry::MAX_ERROR_BODY);
         }
 
         #[tokio::test]

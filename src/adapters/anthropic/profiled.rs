@@ -129,6 +129,7 @@ impl stream_retry::Attempt for MessagesAttempt {
                 status,
                 headers,
                 body,
+                ..
             } => Err(Rejected::status(
                 self.error(status, &headers, &body),
                 status,
@@ -255,6 +256,7 @@ impl AnthropicAdapter {
                     status,
                     headers,
                     body,
+                    ..
                 }) => Rejected::status(
                     attempt.error(status, &headers, &body),
                     status,
