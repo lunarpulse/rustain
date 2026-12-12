@@ -839,6 +839,15 @@ async fn k10_anthropic_pages_use_shared_auth_and_provider_metadata() {
 }
 
 fn auth_binary(world: &World, cwd: &std::path::Path, action: &str) -> std::process::Output {
+    auth_binary_env(world, cwd, action, &[])
+}
+
+fn auth_binary_env(
+    world: &World,
+    cwd: &std::path::Path,
+    action: &str,
+    extra_env: &[(&str, &str)],
+) -> std::process::Output {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rustain"));
     command
         .current_dir(cwd)
@@ -850,6 +859,7 @@ fn auth_binary(world: &World, cwd: &std::path::Path, action: &str) -> std::proce
         command.env_remove(name);
     }
     command.env("OPENAI_API_KEY", "binary-env-key");
+    command.envs(extra_env.iter().copied());
     command.output().unwrap()
 }
 
@@ -1189,12 +1199,20 @@ async fn anthropic_stale_oauth_scope_survives_access_rotation_and_gateway_never_
             .provider_ids()
             .contains("anthropic")
     );
-    std::fs::write(
-        world.dir.path().join("config.toml"),
-        toml::to_string(&cfg).unwrap(),
-    )
-    .unwrap();
-    let out = auth_binary(&world, world.dir.path(), "list");
+    // The gateway entry reaches the binary through the environment layer: a config
+    // file in this scratch directory is exposed to the agent (temp dirs are sandbox
+    // roots), so its provider bindings would rightly not be honoured.
+    let gateway = [
+        ("RUSTAIN_PROVIDER__ANTHROPIC__PROVIDER_ID", "anthropic"),
+        ("RUSTAIN_PROVIDER__ANTHROPIC__KIND", "anthropic"),
+        ("RUSTAIN_PROVIDER__ANTHROPIC__MODEL_ID", "configured-model"),
+        ("RUSTAIN_PROVIDER__ANTHROPIC__API_KEY_ENV", "GW_TOKEN"),
+        (
+            "RUSTAIN_PROVIDER__ANTHROPIC__BASE_URL",
+            "http://127.0.0.1:1",
+        ),
+    ];
+    let out = auth_binary_env(&world, world.dir.path(), "list", &gateway);
     assert!(out.status.success());
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(
@@ -1206,7 +1224,7 @@ async fn anthropic_stale_oauth_scope_survives_access_rotation_and_gateway_never_
             .unwrap()["configured"],
         false
     );
-    let out = auth_binary(&world, world.dir.path(), "status");
+    let out = auth_binary_env(&world, world.dir.path(), "status", &gateway);
     assert!(out.status.success());
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let row = value["providers"]

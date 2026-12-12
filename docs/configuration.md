@@ -22,7 +22,23 @@ application startup and `rustain config show`. Its `config.toml` is used from
 every working directory; a workspace configuration remains an explicit higher
 priority override.
 
-## Naming conventions
+### Provider bindings are operator-owned
+
+A `[provider.*]` entry sends your prompts and your credential to its `base_url`, so
+the *binding* of a provider (`kind`, `base_url`, `provider_id`, `api_key_env`,
+`auth_header` and `effort_dialect`) is read from operator-owned layers only: your
+user config, `--config-file`, environment and `-c`. For a bundled provider
+(`anthropic`, `openai`, `openrouter`, ...) or an entry those layers define, a
+workspace file, local override or profile cannot change the binding; the change is
+ignored with a warning (the warning never prints the value). Such a layer may
+still set non-binding fields such as `model_id`, `enabled` or `context_window`, and
+may add entries under new ids (for example a local `ollama`-style endpoint). An
+entry only a workspace, local override or unselected profile defines receives no
+ambient credential: its `api_key_env`, `auth_header` and the stored login of any
+other entry are ignored, so define the entry in your user config when it needs a
+key. A profile you selected yourself (`--profile`, `RUSTAIN_PROFILE`, or
+`active_profile` in an operator-owned layer) keeps the entries it defines.
+
 
 | Format | Canonical case | Examples |
 |--------|---------------|----------|

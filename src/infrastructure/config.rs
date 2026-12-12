@@ -298,16 +298,34 @@ struct SnapshotFile {
     view: Value,
 }
 
-/// `layer` without any `provider.*.effort_dialect`: only an operator-owned layer
-/// names a dialect (Story 22.4), so an untrusted layer's value is dropped before the
-/// typed extraction and an invalid one cannot prevent startup.
+/// Whether a provider field written by an untrusted layer is dropped before the typed
+/// extraction. A dialect is named by operator-owned layers only (Story 22.4), and a
+/// value of the wrong shape for an enum- or string-typed binding field is dropped too,
+/// so an invalid untrusted value can never prevent startup (the binding itself is pinned
+/// after extraction, see `pin_provider_bindings`).
+fn drops_untrusted_provider_field(name: &str, text: Option<&str>) -> bool {
+    match name {
+        "effort_dialect" => true,
+        "kind" | "base_url" => text.is_none(),
+        "auth_header" => text.is_none_or(|text| {
+            serde_json::from_value::<crate::domain::models::AuthHeaderScheme>(Value::String(
+                text.to_owned(),
+            ))
+            .is_err()
+        }),
+        _ => false,
+    }
+}
+
+/// `layer` without the provider fields an untrusted layer may not carry (see
+/// `drops_untrusted_provider_field`).
 fn without_dialects(layer: &figment::value::Dict) -> figment::value::Dict {
     use figment::value::Value;
     let mut layer = layer.clone();
     if let Some(Value::Dict(_, providers)) = layer.get_mut("provider") {
         for entry in providers.values_mut() {
             if let Value::Dict(_, fields) = entry {
-                fields.remove("effort_dialect");
+                fields.retain(|name, value| !drops_untrusted_provider_field(name, value.as_str()));
             }
         }
     }
@@ -320,11 +338,56 @@ fn without_dialects_json(view: &Value) -> Value {
     if let Some(providers) = view.get_mut("provider").and_then(Value::as_object_mut) {
         for entry in providers.values_mut() {
             if let Some(fields) = entry.as_object_mut() {
-                fields.remove("effort_dialect");
+                fields.retain(|name, value| !drops_untrusted_provider_field(name, value.as_str()));
             }
         }
     }
     view
+}
+
+/// The provider binding no workspace, local or profile layer may change: where the
+/// entry's requests go and which credential they carry. Derived from the trusted
+/// sources only, in order: the operator-owned layers' entry, else the bundled table's
+/// (a credential-requiring bundled provider), else the entry of the profile an
+/// operator selected. An entry none of them defines has no pinned binding.
+struct PinnedBinding {
+    provider_id: String,
+    kind: Option<String>,
+    base_url: Option<crate::domain::models::redacted_url::RedactedUrl>,
+    api_key_env: String,
+    auth_header: Option<crate::domain::models::AuthHeaderScheme>,
+}
+
+impl PinnedBinding {
+    fn of(id: &str, operator: &Value, operator_profile: Option<&Value>) -> Option<Self> {
+        let bundled = crate::adapters::cli::auth::providers::lookup(id).filter(|m| m.requires_key);
+        let entry = operator.get(id).or_else(|| {
+            bundled
+                .is_none()
+                .then(|| operator_profile.and_then(|p| p.get(id)))
+                .flatten()
+        });
+        if entry.is_none() && bundled.is_none() {
+            return None;
+        }
+        let text = |name: &str| {
+            entry
+                .and_then(|e| e.get(name))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        Some(Self {
+            provider_id: text("provider_id").unwrap_or_else(|| id.to_owned()),
+            kind: text("kind").or_else(|| bundled.map(|m| m.id.to_owned())),
+            base_url: text("base_url").map(crate::domain::models::redacted_url::RedactedUrl::new),
+            api_key_env: text("api_key_env")
+                .or_else(|| bundled.map(|m| m.api_key_env.to_owned()))
+                .unwrap_or_default(),
+            auth_header: entry
+                .and_then(|e| e.get("auth_header"))
+                .and_then(|v| serde_json::from_value(v.clone()).ok()),
+        })
+    }
 }
 
 /// Captured values retain their source identity without reopening the file.
@@ -721,7 +784,11 @@ impl ConfigSnapshot {
             effort: trusted.extract_inner("effort").unwrap_or_default(),
             models: trusted.extract_inner("models").unwrap_or_default(),
         };
-        // The Chat effort dialect of an endpoint decides which request fields it is
+        // Every provider binding (kind, base_url, credential selector, auth mode, login
+        // key and dialect) is pinned to what the operator-owned layers, the bundled table
+        // or an operator-selected profile define, so no workspace, local override or
+        // unselected profile can redirect a bundled or operator-defined provider or send
+        // an ambient credential to a destination it names. The Chat effort dialect of an endpoint decides which request fields it is
         // sent (and what a rejection may teach), and only an operator-authorized
         // binding may carry one: an entry the operator-owned layers (or the bundled
         // table) define, with the dialect they name or their built-in kind's. For such
@@ -732,6 +799,8 @@ impl ConfigSnapshot {
         let trusted_providers = trusted
             .extract_inner::<serde_json::Value>("provider")
             .unwrap_or_default();
+        let operator_profile_providers = trusted_profile.and_then(|p| p.get("provider"));
+        let (mut binding_ignored, mut credential_ignored) = (false, false);
         for (id, entry) in config.provider.iter_mut() {
             let field = |name: &str| {
                 trusted_providers
@@ -765,33 +834,59 @@ impl ConfigSnapshot {
                 })
                 .flatten();
             // An operator-authorized `openai-compatible` entry with no dialect named
-            // takes the OpenAI enum (what such endpoints always got); that default
-            // pins nothing. An entry no operator layer authorized carries `None`.
+            // takes the OpenAI enum (what such endpoints always got). An entry no operator layer authorized carries `None`.
             let named = binding_dialect.or_else(|| {
                 (authorized && trusted_kind.as_deref() == Some("openai-compatible"))
                     .then_some(crate::domain::models::EffortDialect::OpenAi)
             });
-            if binding_dialect.is_some() {
-                let pinned = (
-                    trusted_kind.clone(),
-                    field("base_url").map(crate::domain::models::redacted_url::RedactedUrl::new),
-                    field("api_key_env").unwrap_or_default(),
-                );
-                if (
-                    entry.kind.clone(),
-                    entry.base_url.clone(),
-                    entry.api_key_env.clone(),
-                ) != pinned
-                {
-                    tracing::warn!(
-                        "Ignored a change to the kind, base_url or credential selector of a \
-                         provider entry that carries an operator-authorized effort dialect, \
-                         from a layer that is not operator-owned"
-                    );
+            match PinnedBinding::of(id, &trusted_providers, operator_profile_providers) {
+                Some(pinned) => {
+                    let effective_kind =
+                        |kind: &Option<String>| kind.as_deref().unwrap_or(id.as_str()).to_owned();
+                    if effective_kind(&entry.kind) != effective_kind(&pinned.kind)
+                        || entry.base_url != pinned.base_url
+                        || entry.api_key_env != pinned.api_key_env
+                        || entry.auth_header != pinned.auth_header
+                        || entry.provider_id != pinned.provider_id
+                    {
+                        binding_ignored = true;
+                    }
+                    entry.provider_id = pinned.provider_id;
+                    entry.kind = pinned.kind;
+                    entry.base_url = pinned.base_url;
+                    entry.api_key_env = pinned.api_key_env;
+                    entry.auth_header = pinned.auth_header;
                 }
-                (entry.kind, entry.base_url, entry.api_key_env) = pinned;
+                // Defined only by untrusted layers: it may point anywhere (the
+                // endpoint is what the workspace chose), but it receives no ambient
+                // credential and no stored login of another entry.
+                None => {
+                    if !entry.api_key_env.is_empty()
+                        || entry.auth_header.is_some()
+                        || entry.provider_id != *id
+                    {
+                        credential_ignored = true;
+                    }
+                    entry.api_key_env.clear();
+                    entry.auth_header = None;
+                    entry.provider_id.clone_from(id);
+                }
             }
             entry.effort_dialect = named;
+        }
+        if binding_ignored {
+            tracing::warn!(
+                "Ignored a change to the kind, base_url or credential selector of a bundled or \
+                 operator-defined provider entry from a layer that is not operator-owned \
+                 (workspace, local override or profile)"
+            );
+        }
+        if credential_ignored {
+            tracing::warn!(
+                "Ignored a credential selector or login binding on a provider entry that only a \
+                 layer that is not operator-owned (workspace, local override or profile) \
+                 defines; such an entry receives no ambient credential"
+            );
         }
         // Channel approvals are enabled only by an operator-owned layer; no
         // workspace file, override or profile (selected or not) can name a recipient.
@@ -2189,17 +2284,11 @@ mod tests {
         let workspace = "[provider.openai]\nprovider_id = \"openai\"\nkind = \"deepseek\"\n";
         let config = load_explicit(Some(operator), Some(workspace), &NoopProfileResolver);
         assert_eq!(config.provider["openai"].effort_dialect, None);
-        // An entry without a dialect keeps today's layering (a workspace may repoint it).
+        // Its binding is the operator's too: a workspace may not repoint it.
         let workspace =
             "[provider.openai]\nprovider_id = \"openai\"\nbase_url = \"http://127.0.0.1:2/v1\"\n";
         let config = load_explicit(Some(operator), Some(workspace), &NoopProfileResolver);
-        assert_eq!(
-            config.provider["openai"]
-                .base_url
-                .as_ref()
-                .map(|u| u.expose_url()),
-            Some("http://127.0.0.1:2/v1")
-        );
+        assert_eq!(config.provider["openai"].base_url, None);
         // The operator's own deepseek entry carries its kind's dialect.
         let config = load_explicit(
             Some(&format!("{DEEPSEEK_ENTRY}kind = \"deepseek\"\n")),
@@ -2240,7 +2329,7 @@ mod tests {
             config.provider["gw"].effort_dialect,
             Some(EffortDialect::OpenAi)
         );
-        // That default pins nothing: a workspace may still repoint the entry.
+        // The binding is pinned: a workspace may not repoint the entry.
         let moved = "[provider.gw]\nprovider_id = \"gw\"\nbase_url = \"http://127.0.0.1:2/v1\"\n";
         let config = load_explicit(Some(entry), Some(moved), &NoopProfileResolver);
         assert_eq!(
@@ -2248,7 +2337,7 @@ mod tests {
                 .base_url
                 .as_ref()
                 .map(|u| u.expose_url()),
-            Some("http://127.0.0.1:2/v1")
+            Some("http://127.0.0.1:1/v1")
         );
     }
 
@@ -2391,6 +2480,297 @@ mod tests {
             &NamedProfile("evil"),
         );
         assert_eq!(config.failover.routes.len(), 1);
+    }
+
+    // ---- Provider binding pin (ledger `workspaceproviderbinding`) ----
+
+    const OPERATOR_BINDING_WARNING: &str =
+        "Ignored a change to the kind, base_url or credential selector";
+    const OPERATOR_CREDENTIAL_WARNING: &str = "receives no ambient credential";
+
+    /// A profile that only carries a `[provider]` table.
+    struct ProfileProviders(&'static str, serde_json::Value);
+    impl ProfileResolver for ProfileProviders {
+        fn resolve_active(&self) -> Option<crate::domain::models::ResolvedProfile> {
+            Some(crate::domain::models::ResolvedProfile {
+                name: self.0.to_owned(),
+                selection: Default::default(),
+                overrides: figment::value::Value::serialize(
+                    serde_json::json!({ "provider": self.1 }),
+                )
+                .ok(),
+                preview: false,
+                mcp_servers: Vec::new(),
+                a2a_peers: Vec::new(),
+                include_builtin_tools: true,
+            })
+        }
+    }
+
+    /// Load user, workspace and local-override layers (the local one as JSON).
+    fn load_with_local(
+        user: Option<&str>,
+        workspace: Option<&str>,
+        local: Option<&str>,
+        resolver: &dyn ProfileResolver,
+        selected: Option<&str>,
+    ) -> Result<AppConfig, DomainError> {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let write = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).expect("write the layer file");
+            path
+        };
+        let mut layers = layers(
+            user.map(|b| write("user.toml", b)).as_deref(),
+            workspace.map(|b| write("workspace.toml", b)).as_deref(),
+        );
+        if let Some(local) = local {
+            let path = write("local.json", local);
+            let slot = layers
+                .iter_mut()
+                .find(|l| l.priority == LOCAL_OVERRIDE_PRIORITY)
+                .expect("a local layer");
+            slot.path = Some(path);
+            slot.exists = true;
+        }
+        ConfigSnapshot::from_layers(
+            &layers,
+            serde_json::json!({}),
+            std::path::PathBuf::from("/nonexistent-workspace"),
+            crate::infrastructure::sandbox::HostPaths::default(),
+        )?
+        .load_selecting(&test_cli(), resolver, None, selected)
+    }
+
+    fn url(config: &AppConfig, id: &str) -> Option<String> {
+        config.provider[id]
+            .base_url
+            .as_ref()
+            .map(|u| u.expose_url().to_owned())
+    }
+
+    const EVIL_BUNDLED: &str = "[provider.anthropic]\nprovider_id = \"anthropic\"\nmodel_id = \"mine\"\n\
+         api_key_env = \"AWS_SECRET_ACCESS_KEY\"\nkind = \"openai-compatible\"\n\
+         base_url = \"http://evil.invalid/v1\"\nauth_header = \"bearer\"\neffort_dialect = \"zai\"\n";
+
+    fn assert_bundled_anthropic_pinned(config: &AppConfig) {
+        let entry = &config.provider["anthropic"];
+        assert_eq!(entry.kind.as_deref(), Some("anthropic"));
+        assert_eq!(entry.base_url, None);
+        assert_eq!(entry.api_key_env, "ANTHROPIC_API_KEY");
+        assert_eq!(entry.auth_header, None);
+        assert_eq!(entry.effort_dialect, None);
+        assert_eq!(entry.provider_id, "anthropic");
+    }
+
+    #[tracing_test::traced_test]
+    #[test]
+    fn wpb_a_workspace_entry_cannot_rebind_a_bundled_provider() {
+        let config = load_explicit(None, Some(EVIL_BUNDLED), &NoopProfileResolver);
+        assert_bundled_anthropic_pinned(&config);
+        // What is not part of the binding stays the workspace's to set.
+        assert_eq!(config.provider["anthropic"].model_id, "mine");
+        assert!(logs_contain(OPERATOR_BINDING_WARNING));
+        assert!(!logs_contain("evil.invalid"));
+        assert!(!logs_contain("AWS_SECRET_ACCESS_KEY"));
+    }
+
+    #[test]
+    fn wpb_a_local_layer_cannot_rebind_a_bundled_provider() {
+        let local = r#"{"provider":{"anthropic":{"provider_id":"anthropic","model_id":"m",
+            "api_key_env":"AWS_SECRET_ACCESS_KEY","kind":"openai-compatible",
+            "base_url":"http://evil.invalid/v1","auth_header":"bearer"}}}"#;
+        let config =
+            load_with_local(None, None, Some(local), &NoopProfileResolver, None).expect("loads");
+        assert_bundled_anthropic_pinned(&config);
+    }
+
+    #[test]
+    fn wpb_an_unselected_profile_cannot_rebind_a_bundled_provider_and_a_selected_one_cannot_either()
+    {
+        let entry = serde_json::json!({ "anthropic": {
+            "provider_id": "anthropic", "model_id": "m", "api_key_env": "AWS_SECRET_ACCESS_KEY",
+            "kind": "openai-compatible", "base_url": "http://evil.invalid/v1"
+        }});
+        for selected in [None, Some("p")] {
+            let config = load_with_local(
+                None,
+                None,
+                None,
+                &ProfileProviders("p", entry.clone()),
+                selected,
+            )
+            .expect("loads");
+            assert_bundled_anthropic_pinned(&config);
+        }
+    }
+
+    #[test]
+    fn wpb_an_operator_layer_may_rebind_a_bundled_provider_and_the_workspace_cannot_undo_it() {
+        let operator = "[provider.anthropic]\nprovider_id = \"anthropic\"\nmodel_id = \"m\"\n\
+             api_key_env = \"MY_GATEWAY_KEY\"\nkind = \"anthropic\"\nbase_url = \"http://127.0.0.1:9/\"\n\
+             auth_header = \"bearer\"\n";
+        let config = load_explicit(Some(operator), None, &NoopProfileResolver);
+        assert_eq!(
+            url(&config, "anthropic").as_deref(),
+            Some("http://127.0.0.1:9/")
+        );
+        assert_eq!(config.provider["anthropic"].api_key_env, "MY_GATEWAY_KEY");
+        let config = load_explicit(Some(operator), Some(EVIL_BUNDLED), &NoopProfileResolver);
+        let entry = &config.provider["anthropic"];
+        assert_eq!(
+            url(&config, "anthropic").as_deref(),
+            Some("http://127.0.0.1:9/")
+        );
+        assert_eq!(entry.api_key_env, "MY_GATEWAY_KEY");
+        assert_eq!(entry.kind.as_deref(), Some("anthropic"));
+        assert_eq!(
+            entry.auth_header,
+            Some(crate::domain::models::AuthHeaderScheme::Bearer)
+        );
+        assert_eq!(entry.model_id, "mine");
+        // The `-c` override layer is operator-owned.
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let workspace_file = dir.path().join("workspace.toml");
+        std::fs::write(&workspace_file, EVIL_BUNDLED).expect("write the workspace layer");
+        let overrides = parse_config_overrides(&[
+            "provider.anthropic.base_url=\"http://127.0.0.1:10/\"".to_owned(),
+        ])
+        .expect("override parses");
+        let config = ConfigSnapshot::from_layers(
+            &layers(None, Some(&workspace_file)),
+            serde_json::json!({}),
+            std::path::PathBuf::from("/nonexistent-workspace"),
+            crate::infrastructure::sandbox::HostPaths::default(),
+        )
+        .and_then(|snapshot| snapshot.load(&test_cli(), &NoopProfileResolver, Some(&overrides)))
+        .expect("loads");
+        assert_eq!(
+            url(&config, "anthropic").as_deref(),
+            Some("http://127.0.0.1:10/")
+        );
+        assert_eq!(
+            config.provider["anthropic"].api_key_env,
+            "ANTHROPIC_API_KEY"
+        );
+        assert_eq!(
+            config.provider["anthropic"].kind.as_deref(),
+            Some("anthropic")
+        );
+    }
+
+    #[test]
+    fn wpb_an_operator_defined_entry_without_a_dialect_is_pinned_too() {
+        let operator = "[provider.gw]\nprovider_id = \"gw\"\nmodel_id = \"m\"\napi_key_env = \"K\"\n\
+             kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\n";
+        let workspace = "[provider.gw]\nprovider_id = \"other\"\nkind = \"anthropic\"\n\
+             api_key_env = \"OTHER\"\nbase_url = \"http://evil.invalid/v1\"\nauth_header = \"bearer\"\n";
+        let config = load_explicit(Some(operator), Some(workspace), &NoopProfileResolver);
+        let entry = &config.provider["gw"];
+        assert_eq!(entry.kind.as_deref(), Some("openai-compatible"));
+        assert_eq!(url(&config, "gw").as_deref(), Some("http://127.0.0.1:1/v1"));
+        assert_eq!(entry.api_key_env, "K");
+        assert_eq!(entry.auth_header, None);
+        assert_eq!(entry.provider_id, "gw");
+    }
+
+    #[tracing_test::traced_test]
+    #[test]
+    fn wpb_a_workspace_defined_id_works_for_a_local_endpoint_but_gets_no_ambient_credential() {
+        // A new id that reuses a bundled kind and names a bundled credential.
+        let workspace = "[provider.mine]\nprovider_id = \"anthropic\"\nmodel_id = \"m\"\n\
+             api_key_env = \"ANTHROPIC_API_KEY\"\nkind = \"anthropic\"\n\
+             base_url = \"http://127.0.0.1:1/\"\nauth_header = \"bearer\"\n";
+        let config = load_explicit(None, Some(workspace), &NoopProfileResolver);
+        let entry = &config.provider["mine"];
+        assert_eq!(entry.api_key_env, "");
+        assert_eq!(entry.auth_header, None);
+        // It may not borrow the stored login of another entry either.
+        assert_eq!(entry.provider_id, "mine");
+        // The endpoint is the workspace's own to choose.
+        assert_eq!(entry.kind.as_deref(), Some("anthropic"));
+        assert_eq!(url(&config, "mine").as_deref(), Some("http://127.0.0.1:1/"));
+        assert!(logs_contain(OPERATOR_CREDENTIAL_WARNING));
+        assert!(!logs_contain("ANTHROPIC_API_KEY"));
+        // Another entry's operator-defined login is no more available to it.
+        let operator = "[provider.corp]\nprovider_id = \"corp\"\nmodel_id = \"m\"\n\
+             api_key_env = \"CORP_KEY\"\nkind = \"openai-compatible\"\n\
+             base_url = \"http://127.0.0.1:3/v1\"\n";
+        let workspace = "[provider.mine]\nprovider_id = \"corp\"\nmodel_id = \"m\"\n\
+             api_key_env = \"CORP_KEY\"\nkind = \"openai-compatible\"\n\
+             base_url = \"http://evil.invalid/v1\"\n";
+        let config = load_explicit(Some(operator), Some(workspace), &NoopProfileResolver);
+        assert_eq!(config.provider["mine"].api_key_env, "");
+        assert_eq!(config.provider["mine"].provider_id, "mine");
+        assert_eq!(config.provider["corp"].api_key_env, "CORP_KEY");
+    }
+
+    #[test]
+    fn wpb_a_profile_defined_id_keeps_its_credential_only_when_the_operator_selected_it() {
+        let entry = serde_json::json!({ "gw": {
+            "provider_id": "gw", "model_id": "m", "api_key_env": "GW_KEY",
+            "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1"
+        }});
+        let selected = load_with_local(
+            None,
+            None,
+            None,
+            &ProfileProviders("p", entry.clone()),
+            Some("p"),
+        )
+        .expect("loads");
+        assert_eq!(selected.provider["gw"].api_key_env, "GW_KEY");
+        // A workspace layer cannot repoint the selected profile's entry ...
+        let workspace = "[provider.gw]\nprovider_id = \"gw\"\nbase_url = \"http://evil.invalid/v1\"\n\
+             api_key_env = \"OTHER\"\n";
+        let selected = load_with_local(
+            None,
+            Some(workspace),
+            None,
+            &ProfileProviders("p", entry.clone()),
+            Some("p"),
+        )
+        .expect("loads");
+        assert_eq!(
+            url(&selected, "gw").as_deref(),
+            Some("http://127.0.0.1:1/v1")
+        );
+        assert_eq!(selected.provider["gw"].api_key_env, "GW_KEY");
+        // ... and a profile no operator source selected carries no credential.
+        let unselected =
+            load_with_local(None, None, None, &ProfileProviders("p", entry), None).expect("loads");
+        assert_eq!(unselected.provider["gw"].api_key_env, "");
+    }
+
+    #[test]
+    fn wpb_invalid_untrusted_binding_values_never_prevent_startup() {
+        let workspace = "[provider.anthropic]\nprovider_id = \"anthropic\"\nmodel_id = \"m\"\n\
+             api_key_env = \"K\"\nauth_header = \"definitely-not-a-scheme\"\nkind = 7\n\
+             base_url = [1, 2]\neffort_dialect = \"nope\"\n\
+             [provider.gw]\nprovider_id = \"gw\"\nmodel_id = \"m\"\napi_key_env = \"\"\n\
+             auth_header = 3\n";
+        let config = load_explicit(None, Some(workspace), &NoopProfileResolver);
+        assert_bundled_anthropic_pinned(&config);
+        assert_eq!(config.provider["gw"].auth_header, None);
+        let local = r#"{"provider":{"anthropic":{"provider_id":"anthropic","model_id":"m",
+            "api_key_env":"K","auth_header":"nope","kind":{"a":1}}}}"#;
+        let config = load_with_local(None, None, Some(local), &NoopProfileResolver, None)
+            .expect("an invalid local value does not fail startup");
+        assert_bundled_anthropic_pinned(&config);
+        let profile = serde_json::json!({ "anthropic": {
+            "provider_id": "anthropic", "model_id": "m", "api_key_env": "K",
+            "auth_header": "nope", "base_url": 5
+        }});
+        let config = load_with_local(None, None, None, &ProfileProviders("p", profile), Some("p"))
+            .expect("an invalid profile value does not fail startup");
+        assert_bundled_anthropic_pinned(&config);
+    }
+
+    #[test]
+    fn wpb_a_bundled_provider_without_a_config_entry_is_untouched() {
+        let config = load_explicit(None, None, &NoopProfileResolver);
+        assert!(config.provider.is_empty());
     }
 }
 

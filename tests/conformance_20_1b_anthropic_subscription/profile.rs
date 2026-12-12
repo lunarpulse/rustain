@@ -717,26 +717,27 @@ async fn billing_utf16_and_already_profiled_system_use_production_serializer() {
 #[serial]
 fn config_validate_prints_migration_warning_and_honors_explicit_header() {
     let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("config.toml");
+    // The entry arrives through the operator-owned environment layer: a config file in a
+    // temp directory is exposed to the agent, so its credential selector is not honoured.
     for (env, explicit, expected) in [
-        ("GW_TOKEN", "", true),
-        ("GW_TOKEN", "auth_header = \"bearer\"\n", false),
-        ("ANTHROPIC_AUTH_TOKEN", "", false),
+        ("GW_TOKEN", None, true),
+        ("GW_TOKEN", Some("bearer"), false),
+        ("ANTHROPIC_AUTH_TOKEN", None, false),
     ] {
-        std::fs::write(&config, format!("[provider.gateway]\nprovider_id = \"gateway\"\nkind = \"anthropic\"\nmodel_id = \"test-model\"\napi_key_env = \"{env}\"\n{explicit}")).unwrap();
-        let result = std::process::Command::new(env!("CARGO_BIN_EXE_rustain"))
-            .args([
-                "--config-file",
-                config.to_str().unwrap(),
-                "config",
-                "validate",
-                "--json",
-            ])
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rustain"));
+        command
+            .args(["config", "validate", "--json"])
             .env("HOME", dir.path())
             .env("RUSTAIN_CONFIG_DIR", dir.path())
             .env("RUSTAIN_DATA_DIR", dir.path())
-            .output()
-            .unwrap();
+            .env("RUSTAIN_PROVIDER__GATEWAY__PROVIDER_ID", "gateway")
+            .env("RUSTAIN_PROVIDER__GATEWAY__KIND", "anthropic")
+            .env("RUSTAIN_PROVIDER__GATEWAY__MODEL_ID", "test-model")
+            .env("RUSTAIN_PROVIDER__GATEWAY__API_KEY_ENV", env);
+        if let Some(explicit) = explicit {
+            command.env("RUSTAIN_PROVIDER__GATEWAY__AUTH_HEADER", explicit);
+        }
+        let result = command.output().unwrap();
         assert!(
             result.status.success(),
             "{}",

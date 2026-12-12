@@ -94,16 +94,32 @@ impl Drop for World {
     }
 }
 fn auth_status(world: &World, cfg: &AppConfig) -> serde_json::Value {
-    std::fs::write(
-        world.dir.path().join("config.toml"),
-        toml::to_string(cfg).unwrap(),
-    )
-    .unwrap();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rustain"))
+    // The provider table reaches the binary through the operator-owned environment layer:
+    // a config file in this scratch directory is exposed to the agent, so its provider
+    // bindings (and the login row an entry names) would rightly not be honoured.
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rustain"));
+    command
         .current_dir(world.dir.path())
-        .args(["auth", "status", "--json"])
-        .output()
-        .unwrap();
+        .args(["auth", "status", "--json"]);
+    for (id, entry) in &cfg.provider {
+        let entry = serde_json::to_value(entry).unwrap();
+        for (field, value) in entry.as_object().unwrap() {
+            let text = match value {
+                serde_json::Value::String(text) => text.clone(),
+                serde_json::Value::Bool(flag) => flag.to_string(),
+                _ => continue,
+            };
+            command.env(
+                format!(
+                    "RUSTAIN_PROVIDER__{}__{}",
+                    id.to_uppercase(),
+                    field.to_uppercase()
+                ),
+                text,
+            );
+        }
+    }
+    let output = command.output().unwrap();
     assert!(
         output.status.success(),
         "{}",

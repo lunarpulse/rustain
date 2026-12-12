@@ -102,25 +102,35 @@ base_url = "https://user:SECRET-TOK@api.example.com/v1"
 #[test]
 #[serial]
 fn p0_1b_api_key_env_name_shown_value_never_resolved() {
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.toml");
-    std::fs::write(
-        &config_path,
-        r#"[provider.test]
-provider_id = "test"
-model_id = "test-model"
-api_key_env = "DEADBEEF_TEST_KEY_ENV"
-base_url = "https://api.example.com"
-"#,
-    )
-    .unwrap();
+    // The entry comes from the operator-owned environment layer: a config file in a temp
+    // directory is exposed to the agent, so its credential selector is not honoured.
+    let entry = [
+        ("RUSTAIN_PROVIDER__TEST__PROVIDER_ID", "test"),
+        ("RUSTAIN_PROVIDER__TEST__MODEL_ID", "test-model"),
+        (
+            "RUSTAIN_PROVIDER__TEST__API_KEY_ENV",
+            "DEADBEEF_TEST_KEY_ENV",
+        ),
+        (
+            "RUSTAIN_PROVIDER__TEST__BASE_URL",
+            "https://api.example.com",
+        ),
+    ];
+    for (name, value) in entry {
+        unsafe { std::env::set_var(name, value) };
+    }
+    let _entry_cleanup = scopeguard::guard((), |_| {
+        for (name, _) in entry {
+            unsafe { std::env::remove_var(name) };
+        }
+    });
 
     unsafe { std::env::set_var("DEADBEEF_TEST_KEY_ENV", "DEADBEEF-DO-NOT-LEAK-7F3A") };
     let _cleanup = scopeguard::guard((), |_| unsafe {
         std::env::remove_var("DEADBEEF_TEST_KEY_ENV");
     });
 
-    let cli = cli_from(&["rustain", "--config-file", config_path.to_str().unwrap()]);
+    let cli = cli_from(&["rustain"]);
     let noop = rustain::adapters::profile_resolver::noop::NoopProfileResolver;
     let config = rustain::infrastructure::config::try_load(&cli, &noop).unwrap();
     let display = config_cmd::ConfigDisplay::from_config(&config, None);
