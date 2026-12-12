@@ -122,10 +122,22 @@ impl LearnedFact {
     }
 }
 
-/// Whether a loaded entry is well formed: a digest key, bounded text and a
-/// lifetime no longer than the expiry D11 allows.
-fn valid(entry: &Entry) -> bool {
-    entry.key.len() == 64
+/// What the reader sees of a file: the optional `extended` section is decoded on its
+/// own, so a malformed one never discards the base facts beside it.
+#[derive(Deserialize)]
+struct Loaded {
+    version: u32,
+    entries: Vec<serde_json::Value>,
+    #[serde(default)]
+    extended: serde_json::Value,
+}
+
+/// Whether a loaded entry is well formed: a digest key, bounded text, a lifetime
+/// no longer than the expiry D11 allows, and one that has begun (`learned_at` is
+/// never in the future, so a hand-edited date cannot outlive the expiry).
+fn valid(entry: &Entry, now: u64) -> bool {
+    entry.learned_at <= now
+        && entry.key.len() == 64
         && entry.key.bytes().all(|b| b.is_ascii_hexdigit())
         && [
             &entry.provider,
@@ -222,7 +234,10 @@ impl LearnedStore {
         let id = key.id();
         let mut entries = self.lock();
         let entry = entries.get(&id)?;
-        if entry.expires_at <= now || entry.catalogue.as_ref() != catalogue {
+        if entry.expires_at <= now
+            || entry.learned_at > now
+            || entry.catalogue.as_ref() != catalogue
+        {
             entries.remove(&id);
             return None;
         }
@@ -425,16 +440,22 @@ fn load_file(path: &Path) -> Vec<Entry> {
     {
         return Vec::new();
     }
-    match serde_json::from_slice::<File>(&bytes) {
-        Ok(file) if file.version == STORE_VERSION => file
-            .entries
-            .into_iter()
-            .chain(file.extended)
-            .take(MAX_ENTRIES * 2)
-            .filter_map(|value| serde_json::from_value::<Entry>(value).ok())
-            .filter(valid)
-            .take(MAX_ENTRIES)
-            .collect(),
+    let now = now_unix();
+    match serde_json::from_slice::<Loaded>(&bytes) {
+        Ok(file) if file.version == STORE_VERSION => {
+            let extended = match file.extended {
+                serde_json::Value::Array(values) => values,
+                _ => Vec::new(),
+            };
+            file.entries
+                .into_iter()
+                .chain(extended)
+                .take(MAX_ENTRIES * 2)
+                .filter_map(|value| serde_json::from_value::<Entry>(value).ok())
+                .filter(|entry| valid(entry, now))
+                .take(MAX_ENTRIES)
+                .collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -868,5 +889,42 @@ mod tests {
             1,
             "only the well-formed entry survives"
         );
+    }
+
+    #[test]
+    fn story22_4r_a_future_dated_fact_is_refused_on_load_and_on_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let now = now_unix();
+        let store = LearnedStore::open(Some(path.clone()));
+        store.record_at(&key("a"), levels(), "m", false, None, now + 1_000_000);
+        // Valid shape, but it begins in the future: never loaded.
+        assert!(load_file(&path).is_empty());
+        // And a lookup before its own start finds nothing (and drops it).
+        assert!(store.lookup_at(&key("a"), None, now).is_none());
+        // One that has begun is served.
+        store.record_at(&key("b"), levels(), "m", false, None, now - 10);
+        assert_eq!(load_file(&path).len(), 1);
+        assert!(store.lookup_at(&key("b"), None, now).is_some());
+    }
+
+    #[test]
+    fn story22_4r_a_malformed_extended_section_keeps_the_base_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let store = LearnedStore::open(Some(path.clone()));
+        let now = now_unix();
+        store.record_at(&key("a"), levels(), "m", false, None, now - 10);
+        let mut file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for broken in [
+            serde_json::json!("nope"),
+            serde_json::json!({"x": 1}),
+            serde_json::json!([1, 2]),
+        ] {
+            file["extended"] = broken;
+            std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+            assert_eq!(load_file(&path).len(), 1, "the base fact survives");
+        }
     }
 }

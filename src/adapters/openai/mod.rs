@@ -84,20 +84,25 @@ pub struct OpenAiAdapter {
 /// same origin (Story 22.4). The marker carries no thinking text.
 fn with_reasoning_origin(
     stream: BoxStream<'static, StreamChunk>,
-    origin: crate::domain::models::ProviderReplayItem,
+    provider: String,
+    model: String,
+    scope: String,
 ) -> BoxStream<'static, StreamChunk> {
-    let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The thinking of the response so far; the marker digests exactly this text.
+    let thinking = Arc::new(parking_lot::Mutex::new(String::new()));
     Box::pin(stream.flat_map(move |chunk| {
-        use std::sync::atomic::Ordering::SeqCst;
         let out = match &chunk {
-            StreamChunk::Thinking { .. } => {
-                seen.store(true, SeqCst);
+            StreamChunk::Thinking { content, .. } => {
+                thinking.lock().push_str(content);
                 vec![chunk]
             }
-            StreamChunk::TurnComplete { .. } if seen.swap(false, SeqCst) => {
+            StreamChunk::TurnComplete { .. } if !thinking.lock().is_empty() => {
+                let text = std::mem::take(&mut *thinking.lock());
                 vec![
                     StreamChunk::ProviderReplay {
-                        item: origin.clone(),
+                        item: crate::domain::models::ProviderReplayItem::reasoning_origin(
+                            &provider, &model, &scope, &text,
+                        ),
                     },
                     chunk,
                 ]
@@ -109,17 +114,19 @@ fn with_reasoning_origin(
 }
 
 /// The effort dialect of a variant: OpenAI's enum for OpenAI and the custom
-/// endpoints (Copilot included), OpenRouter's object, DeepSeek's and Moonshot's
-/// own; nothing for Google's compatibility endpoint (not carried yet).
+/// endpoints (Copilot included), OpenRouter's object; nothing for the built-in
+/// DeepSeek, Moonshot and Google kinds until an authorized entry names a dialect.
 fn variant_dialect(variant: &OpenAiCompatibleVariant) -> ChatReasoning {
     match variant {
         OpenAiCompatibleVariant::OpenAI | OpenAiCompatibleVariant::Custom { .. } => {
             ChatReasoning::OpenAi
         }
         OpenAiCompatibleVariant::OpenRouter => ChatReasoning::OpenRouter,
-        OpenAiCompatibleVariant::DeepSeek => ChatReasoning::DeepSeek,
-        OpenAiCompatibleVariant::Moonshot => ChatReasoning::Moonshot,
-        OpenAiCompatibleVariant::Google => ChatReasoning::None,
+        // Their dialects arrive through `with_effort_dialect`, from an entry the
+        // operator (or the bundled table) authorized; a kind alone selects none.
+        OpenAiCompatibleVariant::DeepSeek
+        | OpenAiCompatibleVariant::Moonshot
+        | OpenAiCompatibleVariant::Google => ChatReasoning::None,
     }
 }
 
@@ -242,11 +249,12 @@ fn zero_event_error(
         raw: &body,
         in_stream: false,
     });
-    // Only the text already made safe (normalised, request-redacted, bounded)
-    // is logged: no separate raw header or body field.
+    // A fixed summary: the answer is the provider's text, and only the error
+    // returned to the caller (made safe above) carries any of it.
     tracing::warn!(
         status = errors.status(),
-        "Chat answer carried no stream event: {text}"
+        truncated,
+        "Chat answer carried no stream event"
     );
     ProviderError::Other(text)
 }
@@ -680,7 +688,8 @@ impl OpenAiAdapter {
     /// The opaque scope of the endpoint and credential whose thinking a marker
     /// stamps: another endpoint or another credential is another scope.
     fn reasoning_scope(&self, base: &str, resolved: &Resolved) -> String {
-        crate::adapters::model_catalog_cache::request_scope(
+        // Login-generation-aware: a re-login of the same account is another scope.
+        crate::adapters::model_catalog_cache::replay_scope(
             &format!("reasoning\0{}\0{}", self.variant.provider_id(), base),
             resolved,
         )
@@ -782,9 +791,19 @@ impl OpenAiAdapter {
                     .iter()
                     .map(|m| {
                         let mut m = m.clone();
-                        if !m.provider_replay.iter().any(|item| {
-                            item.is_reasoning_origin_for(provider, &options.model, &scope)
-                        }) {
+                        // Discard a carrier whose marker does not vouch for exactly this
+                        // destination and this text (transplanted, edited or unmarked).
+                        let verified = m.reasoning_content.as_deref().is_some_and(|text| {
+                            m.provider_replay.iter().any(|item| {
+                                item.verifies_reasoning_origin(
+                                    provider,
+                                    &options.model,
+                                    &scope,
+                                    text,
+                                )
+                            })
+                        });
+                        if !verified {
                             m.reasoning_content = None;
                         }
                         m
@@ -929,11 +948,9 @@ impl OpenAiAdapter {
                     let stream = match self.profile.base_url(&resolved) {
                         Ok(base) if self.echoes_reasoning(&options.model) => with_reasoning_origin(
                             stream,
-                            crate::domain::models::ProviderReplayItem::reasoning_origin(
-                                self.variant.provider_id(),
-                                &options.model,
-                                &self.reasoning_scope(&base, &resolved),
-                            ),
+                            self.variant.provider_id().to_owned(),
+                            options.model.clone(),
+                            self.reasoning_scope(&base, &resolved),
                         ),
                         _ => stream,
                     };
@@ -2770,8 +2787,14 @@ mod negotiation_tests {
             .unwrap()
             .effort_gate("m")
         };
-        assert_eq!(gate(OpenAiCompatibleVariant::DeepSeek), None);
-        assert_eq!(gate(OpenAiCompatibleVariant::Moonshot), None);
+        // A kind alone carries no dialect: DeepSeek's and Moonshot's come from an
+        // authorized entry (`with_effort_dialect`).
+        for variant in [
+            OpenAiCompatibleVariant::DeepSeek,
+            OpenAiCompatibleVariant::Moonshot,
+        ] {
+            assert_eq!(gate(variant), Some(Adjustment::NotYetSupported));
+        }
         // Google's compatibility endpoint carries no dialect yet: nothing is sent, and it says so.
         assert_eq!(
             gate(OpenAiCompatibleVariant::Google),
@@ -2787,6 +2810,7 @@ mod negotiation_tests {
             StaticChatProfile::new("http://127.0.0.1:1/v1"),
         )
         .unwrap()
+        .with_effort_dialect(EffortDialect::DeepSeek)
     }
 
     fn key() -> Resolved {
@@ -2828,6 +2852,7 @@ mod negotiation_tests {
             "deepseek",
             "deepseek-v4-pro",
             &scope,
+            "T",
         )
     }
 
@@ -2877,10 +2902,10 @@ mod negotiation_tests {
         assert_ne!(scope, other_credential);
         assert_ne!(scope, other_endpoint);
         for stamped in [
-            Item::reasoning_origin("deepseek", "deepseek-v4-pro", &other_credential),
-            Item::reasoning_origin("deepseek", "deepseek-v4-pro", &other_endpoint),
-            Item::reasoning_origin("deepseek", "deepseek-r1", &scope),
-            Item::reasoning_origin("ollama", "deepseek-v4-pro", &scope),
+            Item::reasoning_origin("deepseek", "deepseek-v4-pro", &other_credential, "T"),
+            Item::reasoning_origin("deepseek", "deepseek-v4-pro", &other_endpoint, "T"),
+            Item::reasoning_origin("deepseek", "deepseek-r1", &scope, "T"),
+            Item::reasoning_origin("ollama", "deepseek-v4-pro", &scope, "T"),
         ] {
             assert!(!sent(Some(stamped)));
         }
@@ -2935,10 +2960,17 @@ mod negotiation_tests {
         let Some(StreamChunk::ProviderReplay { item }) = marker.map(|i| &chunks[i]) else {
             unreachable!()
         };
-        assert!(item.is_reasoning_origin_for(
+        assert!(item.verifies_reasoning_origin(
             "deepseek",
             "deepseek-v4-pro",
             &adapter.reasoning_scope(&base, &key()),
+            "T",
+        ));
+        assert!(!item.verifies_reasoning_origin(
+            "deepseek",
+            "deepseek-v4-pro",
+            &adapter.reasoning_scope(&base, &key()),
+            "other text",
         ));
         assert!(
             !format!("{item:?}").contains("\"T\""),
@@ -3021,5 +3053,78 @@ mod negotiation_tests {
         assert!(adapter.forget_learned_effort("gpt-x"));
         assert!(store.is_empty());
         assert!(!adapter.forget_learned_effort("gpt-x"));
+    }
+
+    #[test]
+    fn story22_4r_a_marker_vouches_only_for_the_thinking_it_was_made_for() {
+        // A marker transplanted beside other text (another session's thinking), or a
+        // carrier whose text was edited, is unverifiable and is discarded.
+        let with_text = |text: &str| {
+            let mut messages = thought(Some(own_origin()));
+            messages[1].reasoning_content = Some(text.into());
+            deepseek_body(&messages, Reasoning::ModelDefault)["messages"][1]
+                .get("reasoning_content")
+                .cloned()
+        };
+        assert_eq!(with_text("T"), Some(serde_json::json!("T")));
+        assert_eq!(with_text("T "), None);
+        assert_eq!(with_text("another session's thinking"), None);
+        // A marker with its digest or nonce removed verifies nothing.
+        for member in ["digest", "nonce"] {
+            let mut item = own_origin();
+            let mut payload = (*item.payload).clone();
+            payload.as_object_mut().unwrap().remove(member);
+            item.payload = std::sync::Arc::new(payload);
+            let sent = deepseek_body(&thought(Some(item)), Reasoning::ModelDefault)["messages"][1]
+                .get("reasoning_content")
+                .is_some();
+            assert!(!sent, "{member}");
+        }
+        // Two responses' markers cannot be moved onto each other's text.
+        let a = crate::domain::models::ProviderReplayItem::reasoning_origin(
+            "deepseek",
+            "deepseek-v4-pro",
+            "s",
+            "one",
+        );
+        assert!(!a.verifies_reasoning_origin("deepseek", "deepseek-v4-pro", "s", "two"));
+        let b = crate::domain::models::ProviderReplayItem::reasoning_origin(
+            "deepseek",
+            "deepseek-v4-pro",
+            "s",
+            "one",
+        );
+        assert_ne!(a.payload, b.payload, "each response has its own nonce");
+    }
+
+    #[test]
+    fn story22_4r_chat_reasoning_replay_follows_the_login_generation() {
+        use crate::domain::models::{CredentialGeneration, CredentialId, CredentialStamp};
+        let login = |generation: u8, rev: u64| Resolved {
+            source: AuthSource::StoredOAuth,
+            auth: ResolvedAuth::OAuth {
+                access: format!("access-{rev}").into(),
+                account_id: None,
+                project_id: None,
+                routing: Default::default(),
+            },
+            row: Some(CredentialStamp {
+                id: CredentialId(1),
+                rev,
+                generation: CredentialGeneration([generation; 16]),
+            }),
+            identity: Some("account:a".into()),
+        };
+        let adapter = deepseek();
+        let base = "http://127.0.0.1:1/v1";
+        // A token refresh keeps the scope; a re-login of the same account does not.
+        assert_eq!(
+            adapter.reasoning_scope(base, &login(7, 1)),
+            adapter.reasoning_scope(base, &login(7, 2))
+        );
+        assert_ne!(
+            adapter.reasoning_scope(base, &login(7, 1)),
+            adapter.reasoning_scope(base, &login(8, 1))
+        );
     }
 }

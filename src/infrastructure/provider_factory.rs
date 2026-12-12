@@ -989,11 +989,14 @@ fn build_openai_from_config(
     let credential = chat_credential(provider_id, cfg, key)?;
     let profile = StaticChatProfile::new(&discovery_base_url(provider_id, cfg));
 
-    let adapter = Arc::new(
-        OpenAiAdapter::new(variant, credential, cfg.model_id.clone(), profile)
-            .map_err(|e| ProviderError::Other(format!("Failed to create OpenAI adapter: {}", e)))?,
-    );
-    Ok(adapter)
+    let mut adapter = OpenAiAdapter::new(variant, credential, cfg.model_id.clone(), profile)
+        .map_err(|e| ProviderError::Other(format!("Failed to create OpenAI adapter: {}", e)))?;
+    // The dialect of a built-in kind is the entry's, set only where the operator (or
+    // the bundled table) authorized it; the kind alone selects none (22.4).
+    if let Some(dialect) = cfg.effort_dialect {
+        adapter = adapter.with_effort_dialect(dialect);
+    }
+    Ok(Arc::new(adapter))
 }
 
 #[cfg(feature = "openai")]

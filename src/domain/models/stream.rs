@@ -155,32 +155,61 @@ mod shared_value {
 /// Payload key of a reasoning-origin marker.
 const REASONING_ORIGIN_KEY: &str = "reasoningOrigin";
 
+/// The digest that binds a reasoning-origin marker to its destination, its own
+/// response and the thinking text it vouches for.
+fn origin_digest(provider: &str, model: &str, scope: &str, nonce: &str, thinking: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"rustain reasoning-origin v1");
+    for part in [provider, model, scope, nonce, thinking] {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part.as_bytes());
+    }
+    hex::encode(hash.finalize())
+}
+
 impl ProviderReplayItem {
-    /// A marker that the plain thinking of the turn it rides on was produced by
-    /// `provider`/`model` under the credential and endpoint `scope`. It carries no
-    /// thinking: the text stays in the turn, and a Chat adapter echoes it back
-    /// only to a request whose own provider, model and scope are these (22.4).
-    pub fn reasoning_origin(provider: &str, model: &str, scope: &str) -> Self {
+    /// A marker that the plain thinking `thinking` of the response it rides on was
+    /// produced by `provider`/`model` under the credential and endpoint `scope`.
+    /// It carries a digest over the destination, a nonce naming this response and
+    /// the text, never the text itself: the thinking stays in the turn, and a Chat
+    /// adapter echoes it back only to a request of the same origin whose text still
+    /// verifies (22.4). A pair transplanted from another session or edited in place
+    /// no longer matches.
+    pub fn reasoning_origin(provider: &str, model: &str, scope: &str, thinking: &str) -> Self {
+        let nonce = nanoid::nanoid!(21);
+        let digest = origin_digest(provider, model, scope, &nonce, thinking);
         Self {
             provider: provider.to_owned(),
             model: model.to_owned(),
-            payload: std::sync::Arc::new(serde_json::json!({ REASONING_ORIGIN_KEY: true })),
+            payload: std::sync::Arc::new(
+                serde_json::json!({ REASONING_ORIGIN_KEY: true, "nonce": nonce, "digest": digest }),
+            ),
             scope: Some(scope.to_owned()),
         }
     }
 
-    /// Whether this is a reasoning-origin marker.
+    /// Whether this is a reasoning-origin marker (of any destination).
     pub fn is_reasoning_origin(&self) -> bool {
         self.payload.get(REASONING_ORIGIN_KEY) == Some(&serde_json::Value::Bool(true))
     }
 
-    /// Whether this is a marker produced exactly for this destination; an
-    /// unscoped one (or any other) never matches.
-    pub fn is_reasoning_origin_for(&self, provider: &str, model: &str, scope: &str) -> bool {
+    /// Whether this is a marker produced exactly for this destination and still
+    /// verifying `thinking`: an unscoped, edited or transplanted one never matches.
+    pub fn verifies_reasoning_origin(
+        &self,
+        provider: &str,
+        model: &str,
+        scope: &str,
+        thinking: &str,
+    ) -> bool {
+        let text = |key: &str| self.payload.get(key).and_then(serde_json::Value::as_str);
         self.is_reasoning_origin()
             && self.provider == provider
             && self.model == model
             && self.scope.as_deref() == Some(scope)
+            && matches!((text("nonce"), text("digest")), (Some(nonce), Some(digest))
+                if digest == origin_digest(provider, model, scope, nonce, thinking))
     }
 
     /// Encoded payload size in bytes, measured without materialising the JSON.

@@ -938,6 +938,7 @@ mod tests {
                 "deepseek",
                 "deepseek-v4-pro",
                 "scope",
+                "think",
             ),
         });
         let end = last.parts.len();

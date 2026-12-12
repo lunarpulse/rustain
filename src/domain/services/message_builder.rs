@@ -654,7 +654,7 @@ mod tests {
 
     /// The origin marker a Chat producer stamps on a response.
     fn origin() -> ProviderReplayItem {
-        ProviderReplayItem::reasoning_origin("deepseek", "deepseek-v4-pro", "scope")
+        ProviderReplayItem::reasoning_origin("deepseek", "deepseek-v4-pro", "scope", "T")
     }
 
     /// `rows` with the row `id` stamped by its producer: each ProviderReplay-bearing
@@ -800,7 +800,9 @@ mod tests {
         assert_eq!(api.len(), 7);
         assert_eq!(api[1].content, "V");
         assert_eq!(api[1].reasoning_content.as_deref(), Some("T"));
-        assert_eq!(api[1].provider_replay, vec![item("r1"), origin()]);
+        assert_eq!(api[1].provider_replay.len(), 2);
+        assert_eq!(api[1].provider_replay[0], item("r1"));
+        assert!(api[1].provider_replay[1].is_reasoning_origin());
         assert_eq!(
             api[1]
                 .tool_uses
@@ -1196,12 +1198,25 @@ mod thinking_hygiene_tests {
         }
         // The marker rides the replay items the adapter matches against its own origin.
         let stamped = thinking_fixture::marked();
-        assert!(stamped.iter().any(|m| m.provider_replay.iter().any(|i| {
-            i.is_reasoning_origin_for(
-                "deepseek",
-                thinking_fixture::PRODUCER,
-                thinking_fixture::ORIGIN_SCOPE,
-            )
-        })));
+        // ... and each response's marker vouches for exactly the thinking its message
+        // carries (the reducer's text is the stream's text, byte for byte).
+        let carriers: Vec<_> = stamped
+            .iter()
+            .filter_map(|m| m.reasoning_content.as_deref().map(|text| (m, text)))
+            .collect();
+        assert_eq!(carriers.len(), 2);
+        for (message, text) in carriers {
+            assert!(
+                message
+                    .provider_replay
+                    .iter()
+                    .any(|i| i.verifies_reasoning_origin(
+                        "deepseek",
+                        thinking_fixture::PRODUCER,
+                        thinking_fixture::ORIGIN_SCOPE,
+                        text,
+                    ))
+            );
+        }
     }
 }

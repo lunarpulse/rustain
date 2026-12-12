@@ -1183,7 +1183,7 @@ mod tests {
         learning.note_key("https://b", &SecretString::new("key-b".into()));
         let _ = learning.learn(Some(&mine), None, learned(Effort::High));
         assert!(
-            store.lookup_at(&mine, None, 5).is_some(),
+            store.lookup(&mine, None).is_some(),
             "stored under the request's key"
         );
         assert_eq!(store.len(), 1);
@@ -1423,7 +1423,7 @@ mod tests {
             crate::domain::models::reasoning::Adjustment::NotApplicable
         );
         assert_eq!(
-            store.lookup_at(&key, None, 5).map(|f| f.capability),
+            store.lookup(&key, None).map(|f| f.capability),
             Some(ReasoningCapability::NonReasoning)
         );
     }

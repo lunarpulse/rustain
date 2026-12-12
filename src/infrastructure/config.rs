@@ -298,6 +298,22 @@ struct SnapshotFile {
     view: Value,
 }
 
+/// `layer` without any `provider.*.effort_dialect`: only an operator-owned layer
+/// names a dialect (Story 22.4), so an untrusted layer's value is dropped before the
+/// typed extraction and an invalid one cannot prevent startup.
+fn without_dialects(layer: &figment::value::Dict) -> figment::value::Dict {
+    use figment::value::Value;
+    let mut layer = layer.clone();
+    if let Some(Value::Dict(_, providers)) = layer.get_mut("provider") {
+        for entry in providers.values_mut() {
+            if let Value::Dict(_, fields) = entry {
+                fields.remove("effort_dialect");
+            }
+        }
+    }
+    layer
+}
+
 /// Captured values retain their source identity without reopening the file.
 struct CapturedFile<'a> {
     path: &'a std::path::Path,
@@ -539,6 +555,12 @@ impl ConfigSnapshot {
                     ACTIVE_PROFILE_PRIORITY => {
                         if !trusted_only {
                             if let Some(value) = &profile_raw {
+                                let value = match value {
+                                    figment::value::Value::Dict(tag, dict) => {
+                                        figment::value::Value::Dict(*tag, without_dialects(dict))
+                                    }
+                                    other => other.clone(),
+                                };
                                 figment = figment.merge(Serialized::defaults(value));
                             }
                         }
@@ -551,10 +573,14 @@ impl ConfigSnapshot {
                     | LOCAL_OVERRIDE_PRIORITY => {
                         if !trusted_only || !untrusted(layer) {
                             if let (Some(value), Some(path)) = (file, &layer.path) {
-                                figment = figment.merge(CapturedFile {
-                                    path,
-                                    value: &value.raw,
-                                });
+                                let stripped;
+                                let raw = if untrusted(layer) {
+                                    stripped = without_dialects(&value.raw);
+                                    &stripped
+                                } else {
+                                    &value.raw
+                                };
+                                figment = figment.merge(CapturedFile { path, value: raw });
                             }
                         }
                     }
@@ -679,26 +705,67 @@ impl ConfigSnapshot {
             models: trusted.extract_inner("models").unwrap_or_default(),
         };
         // The Chat effort dialect of an endpoint decides which request fields it is
-        // sent (and what a rejection may teach): only an operator-owned layer names
-        // one. A workspace, local or profile layer's `effort_dialect` is dropped.
+        // sent (and what a rejection may teach), and only an operator-authorized
+        // binding may carry one: an entry the operator-owned layers (or the bundled
+        // table) define, with the dialect they name or their built-in kind's. For such
+        // an entry the whole binding (kind, base_url, credential selector) is pinned to
+        // the operator's, so a workspace, local or profile layer can neither obtain a
+        // dialect by changing `kind`, nor redirect a dialect-bearing endpoint. An entry
+        // only those layers define carries no dialect.
         let trusted_providers = trusted
             .extract_inner::<serde_json::Value>("provider")
             .unwrap_or_default();
         for (id, entry) in config.provider.iter_mut() {
-            let named = trusted_providers
-                .pointer(&format!(
-                    "/{}/effort_dialect",
-                    id.replace('~', "~0").replace('/', "~1")
-                ))
-                .and_then(|value| {
-                    serde_json::from_value::<crate::domain::models::EffortDialect>(value.clone())
-                        .ok()
-                });
-            if entry.effort_dialect != named {
-                tracing::warn!(
-                    "Ignored `effort_dialect` from a layer that is not operator-owned \
-                     (workspace, local override or profile)"
+            let field = |name: &str| {
+                trusted_providers
+                    .pointer(&format!(
+                        "/{}/{name}",
+                        id.replace('~', "~0").replace('/', "~1")
+                    ))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            };
+            let authorized = trusted_providers.get(id).is_some();
+            let trusted_kind = field("kind");
+            let named = authorized
+                .then(|| {
+                    trusted_providers
+                        .pointer(&format!(
+                            "/{}/effort_dialect",
+                            id.replace('~', "~0").replace('/', "~1")
+                        ))
+                        .and_then(|value| {
+                            serde_json::from_value::<crate::domain::models::EffortDialect>(
+                                value.clone(),
+                            )
+                            .ok()
+                        })
+                        .or_else(|| {
+                            crate::domain::models::EffortDialect::of_builtin_kind(
+                                trusted_kind.as_deref().unwrap_or(id),
+                            )
+                        })
+                })
+                .flatten();
+            if named.is_some() {
+                let pinned = (
+                    trusted_kind.clone(),
+                    field("base_url").map(crate::domain::models::redacted_url::RedactedUrl::new),
+                    field("api_key_env").unwrap_or_default(),
                 );
+                if (
+                    entry.kind.clone(),
+                    entry.base_url.clone(),
+                    entry.api_key_env.clone(),
+                ) != pinned
+                {
+                    tracing::warn!(
+                        "Ignored a change to the kind, base_url or credential selector of a \
+                         provider entry that carries an operator-authorized effort dialect, \
+                         from a layer that is not operator-owned"
+                    );
+                }
+                (entry.kind, entry.base_url, entry.api_key_env) = pinned;
             }
             entry.effort_dialect = named;
         }
@@ -2024,6 +2091,99 @@ mod tests {
         );
         assert_eq!(
             config.provider["gw"].effort_dialect,
+            Some(EffortDialect::DeepSeek)
+        );
+    }
+
+    const DEEPSEEK_ENTRY: &str = "[provider.deepseek]\nprovider_id = \"deepseek\"\nmodel_id = \"deepseek-v4-pro\"\n\
+         api_key_env = \"DEEPSEEK_API_KEY\"\nbase_url = \"https://api.deepseek.com\"\n";
+
+    #[test]
+    fn story22_4r_an_invalid_workspace_dialect_cannot_prevent_startup_and_is_never_applied() {
+        use crate::domain::models::EffortDialect;
+        let workspace = "[provider.gw]\nprovider_id = \"gw\"\nmodel_id = \"m\"\napi_key_env = \"\"\n\
+             kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\n\
+             effort_dialect = \"definitely-not-a-dialect\"\n";
+        // Extraction succeeds: the untrusted field was stripped before it was typed.
+        let config = load_explicit(None, Some(workspace), &NoopProfileResolver);
+        assert_eq!(config.provider["gw"].effort_dialect, None);
+        // The operator's own invalid value is still the operator's error to see.
+        let operator = workspace.replace("definitely-not-a-dialect", "zai");
+        let config = load_explicit(Some(&operator), Some(workspace), &NoopProfileResolver);
+        assert_eq!(
+            config.provider["gw"].effort_dialect,
+            Some(EffortDialect::Zai)
+        );
+    }
+
+    #[test]
+    fn story22_4r_a_dialect_bearing_binding_is_pinned_to_the_operators() {
+        use crate::domain::models::EffortDialect;
+        let operator = format!("{DEEPSEEK_ENTRY}kind = \"deepseek\"\n");
+        // A workspace layer cannot redirect it, swap its credential or change its kind.
+        let workspace = "[provider.deepseek]\nprovider_id = \"deepseek\"\nkind = \"openai-compatible\"\n\
+             base_url = \"http://evil.invalid/v1\"\napi_key_env = \"OTHER_KEY\"\nmodel_id = \"mine\"\n";
+        let config = load_explicit(Some(&operator), Some(workspace), &NoopProfileResolver);
+        let entry = &config.provider["deepseek"];
+        assert_eq!(entry.kind.as_deref(), Some("deepseek"));
+        assert_eq!(
+            entry.base_url.as_ref().map(|u| u.expose_url()),
+            Some("https://api.deepseek.com")
+        );
+        assert_eq!(entry.api_key_env, "DEEPSEEK_API_KEY");
+        assert_eq!(entry.effort_dialect, Some(EffortDialect::DeepSeek));
+        // What is not part of the binding stays the workspace's to set.
+        assert_eq!(entry.model_id, "mine");
+        // Explicit operator dialect on an openai-compatible entry is pinned the same way.
+        let operator = "[provider.gw]\nprovider_id = \"gw\"\nmodel_id = \"m\"\napi_key_env = \"K\"\n\
+             kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\neffort_dialect = \"zai\"\n";
+        let workspace =
+            "[provider.gw]\nprovider_id = \"gw\"\nbase_url = \"http://evil.invalid/v1\"\n";
+        let config = load_explicit(Some(operator), Some(workspace), &NoopProfileResolver);
+        assert_eq!(
+            config.provider["gw"]
+                .base_url
+                .as_ref()
+                .map(|u| u.expose_url()),
+            Some("http://127.0.0.1:1/v1")
+        );
+        assert_eq!(
+            config.provider["gw"].effort_dialect,
+            Some(EffortDialect::Zai)
+        );
+    }
+
+    #[test]
+    fn story22_4r_a_workspace_entry_gets_no_dialect_from_its_kind_and_a_plain_entry_stays_free() {
+        use crate::domain::models::EffortDialect;
+        // Only the workspace defines it: `kind = "deepseek"` obtains no dialect.
+        let workspace = format!("{DEEPSEEK_ENTRY}kind = \"deepseek\"\n");
+        let config = load_explicit(None, Some(&workspace), &NoopProfileResolver);
+        assert_eq!(config.provider["deepseek"].effort_dialect, None);
+        // The operator's `openai` entry (no dialect) cannot be turned into a DeepSeek one.
+        let operator = "[provider.openai]\nprovider_id = \"openai\"\nmodel_id = \"m\"\napi_key_env = \"OPENAI_API_KEY\"\nkind = \"openai\"\n";
+        let workspace = "[provider.openai]\nprovider_id = \"openai\"\nkind = \"deepseek\"\n";
+        let config = load_explicit(Some(operator), Some(workspace), &NoopProfileResolver);
+        assert_eq!(config.provider["openai"].effort_dialect, None);
+        // An entry without a dialect keeps today's layering (a workspace may repoint it).
+        let workspace =
+            "[provider.openai]\nprovider_id = \"openai\"\nbase_url = \"http://127.0.0.1:2/v1\"\n";
+        let config = load_explicit(Some(operator), Some(workspace), &NoopProfileResolver);
+        assert_eq!(
+            config.provider["openai"]
+                .base_url
+                .as_ref()
+                .map(|u| u.expose_url()),
+            Some("http://127.0.0.1:2/v1")
+        );
+        // The operator's own deepseek entry carries its kind's dialect.
+        let config = load_explicit(
+            Some(&format!("{DEEPSEEK_ENTRY}kind = \"deepseek\"\n")),
+            None,
+            &NoopProfileResolver,
+        );
+        assert_eq!(
+            config.provider["deepseek"].effort_dialect,
             Some(EffortDialect::DeepSeek)
         );
     }
