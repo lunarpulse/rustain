@@ -559,6 +559,20 @@ impl OpenAiAdapter {
         self
     }
 
+    /// The entry carries no authorized dialect: no effort control is sent and no
+    /// negotiation happens, whatever the variant would default to.
+    pub fn without_effort_dialect(mut self) -> Self {
+        self.dialect = Some(ChatReasoning::None);
+        self.learning = Self::init_learning(
+            &self.variant,
+            self.dialect,
+            &self.credential,
+            &*self.profile,
+            self.store.clone(),
+        );
+        self
+    }
+
     /// Name the effort dialect of this endpoint (an `openai-compatible` entry's
     /// `effort_dialect`); the built-in variants keep their own.
     pub fn with_effort_dialect(mut self, dialect: crate::domain::models::EffortDialect) -> Self {
@@ -3126,5 +3140,38 @@ mod negotiation_tests {
             adapter.reasoning_scope(base, &login(7, 1)),
             adapter.reasoning_scope(base, &login(8, 1))
         );
+    }
+
+    #[tokio::test]
+    async fn story22_4r_an_entry_without_an_authorized_dialect_sends_and_negotiates_nothing() {
+        let rejection = ResponseTemplate::new(400).set_body_json(serde_json::json!({"error": {
+            "message": "Unsupported parameter: 'reasoning_effort'", "param": "reasoning_effort"}}));
+        let (server, bodies) = serve(vec![rejection, ok()]).await;
+        let store = Arc::new(LearnedStore::open(None));
+        let adapter = OpenAiAdapter::new(
+            OpenAiCompatibleVariant::Custom {
+                provider_id: "gateway".into(),
+                display_name: "gateway".into(),
+                context_window: None,
+                supports_tools: None,
+            },
+            ChatCredential::Fixed(SecretString::new("test-key".to_string())),
+            "gpt-x".to_string(),
+            StaticChatProfile::new(&format!("{}/v1", server.uri())),
+        )
+        .unwrap()
+        .without_effort_dialect()
+        .with_learned_store(store.clone());
+        assert_eq!(
+            adapter.effort_gate("gpt-x"),
+            Some(Adjustment::NotYetSupported)
+        );
+        // Even a request that carries an effort sends no control and meets no rejection.
+        run(&adapter, Reasoning::Effort(Effort::High))
+            .await
+            .unwrap_err();
+        assert_eq!(bodies.lock().len(), 1, "no negotiation");
+        assert!(bodies.lock()[0].get("reasoning_effort").is_none());
+        assert!(store.is_empty());
     }
 }

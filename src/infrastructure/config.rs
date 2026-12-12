@@ -314,6 +314,19 @@ fn without_dialects(layer: &figment::value::Dict) -> figment::value::Dict {
     layer
 }
 
+/// The same for a profile view held as JSON (the failover remerge reads it typed).
+fn without_dialects_json(view: &Value) -> Value {
+    let mut view = view.clone();
+    if let Some(providers) = view.get_mut("provider").and_then(Value::as_object_mut) {
+        for entry in providers.values_mut() {
+            if let Some(fields) = entry.as_object_mut() {
+                fields.remove("effort_dialect");
+            }
+        }
+    }
+    view
+}
+
 /// Captured values retain their source identity without reopening the file.
 struct CapturedFile<'a> {
     path: &'a std::path::Path,
@@ -687,7 +700,11 @@ impl ConfigSnapshot {
             }
             _ => None,
         };
-        let operator_failover = trusted_failover(&trusted, trusted_profile, &config.provider)?;
+        // The profile's dialects were dropped from the merge above; they are dropped
+        // from this typed remerge too, so an invalid one cannot fail startup here.
+        let failover_profile = trusted_profile.map(without_dialects_json);
+        let operator_failover =
+            trusted_failover(&trusted, failover_profile.as_ref(), &config.provider)?;
         if config.failover != operator_failover {
             tracing::warn!(
                 "Ignored `[failover]` from a layer that is not operator-owned (workspace, local \
@@ -727,7 +744,7 @@ impl ConfigSnapshot {
             };
             let authorized = trusted_providers.get(id).is_some();
             let trusted_kind = field("kind");
-            let named = authorized
+            let binding_dialect = authorized
                 .then(|| {
                     trusted_providers
                         .pointer(&format!(
@@ -747,7 +764,14 @@ impl ConfigSnapshot {
                         })
                 })
                 .flatten();
-            if named.is_some() {
+            // An operator-authorized `openai-compatible` entry with no dialect named
+            // takes the OpenAI enum (what such endpoints always got); that default
+            // pins nothing. An entry no operator layer authorized carries `None`.
+            let named = binding_dialect.or_else(|| {
+                (authorized && trusted_kind.as_deref() == Some("openai-compatible"))
+                    .then_some(crate::domain::models::EffortDialect::OpenAi)
+            });
+            if binding_dialect.is_some() {
                 let pinned = (
                     trusted_kind.clone(),
                     field("base_url").map(crate::domain::models::redacted_url::RedactedUrl::new),
@@ -2189,6 +2213,46 @@ mod tests {
     }
 
     #[test]
+    fn story22_4r_a_profiles_dialects_never_apply_and_never_fail_the_failover_remerge() {
+        let config = load_explicit(None, None, &NamedProfile("coding"));
+        assert_eq!(
+            config.failover.routes.len(),
+            1,
+            "startup and failover survive"
+        );
+        for id in ["a", "b"] {
+            assert_eq!(config.provider[id].effort_dialect, None, "{id}");
+        }
+    }
+
+    #[test]
+    fn story22_4r_an_unauthorized_openai_compatible_entry_has_no_dialect_and_an_authorized_one_the_default()
+     {
+        use crate::domain::models::EffortDialect;
+        let entry = "[provider.gw]\nprovider_id = \"gw\"\nmodel_id = \"m\"\napi_key_env = \"K\"\n\
+             kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\n";
+        // Only the workspace defines it: no authorized dialect at all.
+        let config = load_explicit(None, Some(entry), &NoopProfileResolver);
+        assert_eq!(config.provider["gw"].effort_dialect, None);
+        // The operator defines it without naming one: the OpenAI enum, as always.
+        let config = load_explicit(Some(entry), None, &NoopProfileResolver);
+        assert_eq!(
+            config.provider["gw"].effort_dialect,
+            Some(EffortDialect::OpenAi)
+        );
+        // That default pins nothing: a workspace may still repoint the entry.
+        let moved = "[provider.gw]\nprovider_id = \"gw\"\nbase_url = \"http://127.0.0.1:2/v1\"\n";
+        let config = load_explicit(Some(entry), Some(moved), &NoopProfileResolver);
+        assert_eq!(
+            config.provider["gw"]
+                .base_url
+                .as_ref()
+                .map(|u| u.expose_url()),
+            Some("http://127.0.0.1:2/v1")
+        );
+    }
+
+    #[test]
     fn story22_1a_a_workspace_effort_never_reaches_the_operator_view() {
         use crate::domain::models::{Effort, Reasoning};
         let workspace = "effort = \"max\"\n[models.\"p/m\"]\neffort = [\"max\"]";
@@ -2254,10 +2318,13 @@ mod tests {
     struct NamedProfile(&'static str);
     impl ProfileResolver for NamedProfile {
         fn resolve_active(&self) -> Option<crate::domain::models::ResolvedProfile> {
+            // `a` also carries an INVALID dialect: a profile is not an operator layer for
+            // one, so it is dropped before any typed read (incl. the failover remerge).
             let entry = |id: &str| {
                 serde_json::json!({
                     "provider_id": id, "model_id": "m", "api_key_env": "K",
-                    "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1"
+                    "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1",
+                    "effort_dialect": if id == "a" { "not-a-dialect" } else { "zai" }
                 })
             };
             Some(crate::domain::models::ResolvedProfile {
