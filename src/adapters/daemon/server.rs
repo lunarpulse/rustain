@@ -1401,9 +1401,6 @@ struct ApprovalGate {
     /// Story 24.2: set only when the operator's profile configures a channel
     /// approval recipient. Unset = the gate behaves exactly as before.
     channel_approvals: std::sync::OnceLock<Arc<super::channel_approvals::ChannelApprovals>>,
-    /// Handoff retry spacing and attempts for a request no writer ever took.
-    settle_retry: std::time::Duration,
-    settle_attempts: u32,
     shutdown: CancellationToken,
     replay: watch::Sender<u64>,
     issues: Mutex<ApprovalIssues>,
@@ -1431,23 +1428,11 @@ struct ApprovalIssues {
     /// Sender-consent replies retain their legacy idempotent/no-reply behavior,
     /// even after the card retires. Keep only identity, never its input or card.
     consent_ids: std::collections::HashSet<crate::domain::models::RequestId>,
-    /// Requests whose card was published to a ready writer that was then evicted
-    /// (full queue): retained for reissue per the 19.20c contract. No settlement or
-    /// unattended timer may ever deny a retained request.
-    retained: std::collections::HashSet<crate::domain::models::RequestId>,
-    /// Requests last seen while the registered writer was not yet approval-ready:
-    /// only these get the bounded never-issued settlement. A card whose delivery
-    /// failed on a ready writer (full queue) stays deliberately retained.
-    unready: std::collections::HashSet<crate::domain::models::RequestId>,
-    /// Requests with a bounded never-issued settlement already scheduled.
-    settling: std::collections::HashSet<crate::domain::models::RequestId>,
 }
 
 impl Default for ApprovalGate {
     fn default() -> Self {
         Self {
-            settle_retry: UNISSUED_HANDOFF_RETRY,
-            settle_attempts: UNISSUED_HANDOFF_ATTEMPTS,
             channel_approvals: std::sync::OnceLock::new(),
             tasks: Mutex::new(Vec::new()),
             shutdown: CancellationToken::new(),
@@ -4944,11 +4929,6 @@ async fn issue_tool_approval(
         if gate.shutdown.is_cancelled() || issues.deciding.contains(id) {
             return None;
         }
-        // The snapshot above may be stale. Closing a request (resolve, cancel)
-        // takes this same lock after the runtime removed it, so a request still
-        // pending HERE is closed correctly if it resolves later, and one that is
-        // not pending must leave no issuance state behind.
-        approval.pending_review(id, ReviewScope::AllTools).await?;
         let prior = issues.issued.get(id).copied();
         let Some(writer) = registry.approval_writer() else {
             issues.issued.insert(id.clone(), None);
@@ -4959,10 +4939,8 @@ async fn issue_tool_approval(
         }
         issues.issued.insert(id.clone(), None);
         if !writer.approval_ready {
-            issues.unready.insert(id.clone());
             return None;
         }
-        issues.unready.remove(id);
         writer.id
     };
     let serialized =
@@ -4982,47 +4960,15 @@ async fn issue_tool_approval(
         ),
         input_bytes: Some(serialized.len() as u64),
     };
-    publish_issued_card(approval, registry, gate, id, &chunks, frame, writer_id).await
-}
-
-/// Publish the complete card to `writer_id` under the publication lock. This is
-/// the single point that records ownership: it rechecks, under the same locks,
-/// that no other issuer already published this card to this writer, so a handoff
-/// retry racing a writer-attach replay cannot publish it twice, and a duplicate
-/// can never hit a full queue and remove the writer or clear a complete card's
-/// ownership.
-async fn publish_issued_card(
-    approval: &ApprovalRuntime,
-    registry: &Mutex<ConnRegistry>,
-    gate: &ApprovalGate,
-    id: &crate::domain::models::RequestId,
-    chunks: &[&str],
-    frame: DaemonFrame,
-    writer_id: u64,
-) -> Option<crate::domain::services::approval_runtime::PendingReview> {
     let mut issues = gate.issues.lock().await;
     let mut registry = registry.lock().await;
-    if gate.shutdown.is_cancelled()
-        || issues.deciding.contains(id)
-        || issues.issued.get(id) == Some(&Some(writer_id))
-    {
+    if gate.shutdown.is_cancelled() || issues.deciding.contains(id) {
         return None;
     }
-    // A worker that snapshotted a pending request must not publish a stale card
-    // after it was cancelled or resolved elsewhere: validity is checked under the
-    // publication lock, which close_tool_approval also takes after the runtime
-    // removed the request.
-    approval
-        .pending_review(
-            id,
-            crate::domain::services::approval_runtime::ReviewScope::AllTools,
-        )
-        .await?;
     let writer = registry
         .approval_writer()
         .filter(|writer| writer.id == writer_id && writer.approval_ready)?;
     issues.issued.insert(id.clone(), Some(writer_id));
-    issues.retained.remove(id);
     let tx = writer.tx.clone();
     let terminal_tx = writer.terminal_tx.clone();
     let frames =
@@ -5047,76 +4993,10 @@ async fn publish_issued_card(
             // immediate so another attach can claim the writer slot.
             registry.remove(writer_id);
             issues.issued.insert(id.clone(), None);
-            issues.retained.insert(id.clone());
             break;
         }
     }
     None
-}
-
-/// Issue a pending tool request and dispatch what comes back. With no writer
-/// the request is unattended (channel offer or immediate denial). If a writer is
-/// registered but the card was not delivered (not yet ready, or its attach ack
-/// failed), the request is never-issued: schedule one bounded settlement so it is
-/// handed to a writer that becomes ready or denied within a bound, instead of
-/// pending forever.
-async fn issue_and_dispatch(
-    approval: &Arc<ApprovalRuntime>,
-    registry: &Arc<Mutex<ConnRegistry>>,
-    gate: &Arc<ApprovalGate>,
-    id: &crate::domain::models::RequestId,
-    blocked: &Arc<AtomicUsize>,
-    conversation: &Arc<Mutex<Conversation>>,
-    storage: &Arc<dyn crate::domain::ports::StoragePort>,
-) {
-    use crate::domain::services::approval_runtime::ReviewScope;
-    if let Some(review) = issue_tool_approval(approval, registry, gate, id).await {
-        unattended_or_channel(
-            approval,
-            review,
-            blocked,
-            conversation,
-            storage,
-            registry,
-            gate,
-        )
-        .await;
-        return;
-    }
-    let never_issued = {
-        let mut issues = gate.issues.lock().await;
-        issues.issued.get(id) == Some(&None)
-            && issues.unready.contains(id)
-            && !issues.deciding.contains(id)
-            && !gate.shutdown.is_cancelled()
-            && issues.settling.insert(id.clone())
-    };
-    if !never_issued {
-        return;
-    }
-    let Some(review) = approval.pending_review(id, ReviewScope::AllTools).await else {
-        gate.issues.lock().await.settling.remove(id);
-        return;
-    };
-    let (approval, registry, gate) = (approval.clone(), registry.clone(), gate.clone());
-    let (blocked, conversation, storage) = (blocked.clone(), conversation.clone(), storage.clone());
-    tokio::spawn(async move {
-        let id = review.id.clone();
-        if let Some(review) = settle_unissued(
-            &approval,
-            &registry,
-            &gate,
-            review,
-            gate.settle_retry,
-            gate.settle_attempts,
-        )
-        .await
-        {
-            apply_unattended_tool_policy(&approval, review, &blocked, &conversation, &storage)
-                .await;
-        }
-        gate.issues.lock().await.settling.remove(&id);
-    });
 }
 
 /// An unattended tool request: when the operator configured a channel approval
@@ -5157,7 +5037,6 @@ async fn claim_unattended(
     let registry = registry.lock().await;
     if gate.shutdown.is_cancelled()
         || issues.deciding.contains(id)
-        || issues.retained.contains(id)
         || issues.issued.get(id) != Some(&None)
     {
         return UnattendedClaim::Done;
@@ -5252,8 +5131,8 @@ async fn unattended_or_channel(
                 &registry,
                 &gate,
                 review,
-                gate.settle_retry,
-                gate.settle_attempts,
+                UNISSUED_HANDOFF_RETRY,
+                UNISSUED_HANDOFF_ATTEMPTS,
             )
             .await
             {
@@ -5318,8 +5197,6 @@ async fn close_tool_approval(
 ) {
     let mut issues = gate.issues.lock().await;
     issues.deciding.remove(id);
-    issues.unready.remove(id);
-    issues.retained.remove(id);
     if let Some(Some(conn_id)) = issues.issued.remove(id) {
         let mut registry = registry.lock().await;
         if let Some(conn) = registry.conns.iter().find(|conn| conn.id == conn_id) {
@@ -5376,7 +5253,9 @@ async fn run_approval_gate(
                 }
                 for request in approval.pending_tool_requests(ReviewScope::AllTools).await {
                     if gate.shutdown.is_cancelled() { break; }
-                    issue_and_dispatch(&approval, &registry, &gate, &request.id, &blocked, &conversation, &storage).await;
+                    if let Some(review) = issue_tool_approval(&approval, &registry, &gate, &request.id).await {
+                        unattended_or_channel(&approval, review, &blocked, &conversation, &storage, &registry, &gate).await;
+                    }
                 }
                 #[cfg(any(test, feature = "test-instrumentation"))]
                 gate.replay_completed.add_permits(1);
@@ -5393,16 +5272,20 @@ async fn run_approval_gate(
                 consent_card,
             }) => {
                 if tool != "a2a/sender-consent" {
-                    issue_and_dispatch(
-                        &approval,
-                        &registry,
-                        &gate,
-                        &id,
-                        &blocked,
-                        &conversation,
-                        &storage,
-                    )
-                    .await;
+                    if let Some(review) =
+                        issue_tool_approval(&approval, &registry, &gate, &id).await
+                    {
+                        unattended_or_channel(
+                            &approval,
+                            review,
+                            &blocked,
+                            &conversation,
+                            &storage,
+                            &registry,
+                            &gate,
+                        )
+                        .await;
+                    }
                     continue;
                 }
                 gate.issues.lock().await.consent_ids.insert(id.clone());
@@ -5486,16 +5369,20 @@ async fn run_approval_gate(
                     if gate.shutdown.is_cancelled() {
                         break;
                     }
-                    issue_and_dispatch(
-                        &approval,
-                        &registry,
-                        &gate,
-                        &request.id,
-                        &blocked,
-                        &conversation,
-                        &storage,
-                    )
-                    .await;
+                    if let Some(review) =
+                        issue_tool_approval(&approval, &registry, &gate, &request.id).await
+                    {
+                        unattended_or_channel(
+                            &approval,
+                            review,
+                            &blocked,
+                            &conversation,
+                            &storage,
+                            &registry,
+                            &gate,
+                        )
+                        .await;
+                    }
                 }
                 // Sender consent deliberately retains its existing rescan.
                 for (id, card, risk) in approval.pending_sender_consent().await {
@@ -11445,306 +11332,6 @@ mod tests {
                 .await
                 .is_none()
             );
-        }
-
-        fn ready_writer(id: u64, capacity: usize) -> (Conn, mpsc::Receiver<DaemonFrame>) {
-            use super::{AttachMode, ConnectionTier};
-            let (tx, rx) = mpsc::channel(capacity);
-            (
-                Conn {
-                    id,
-                    tx,
-                    terminal_tx: watch::channel(None).0,
-                    mode: AttachMode::ReadWrite,
-                    tier: ConnectionTier::TrustedLocal,
-                    approval_ready: true,
-                },
-                rx,
-            )
-        }
-
-        fn count_cards(rx: &mut mpsc::Receiver<DaemonFrame>) -> usize {
-            let mut cards = 0;
-            while let Ok(frame) = rx.try_recv() {
-                cards += usize::from(matches!(frame, DaemonFrame::ApprovalRequest { .. }));
-            }
-            cards
-        }
-
-        /// A handoff retry racing a writer-attach replay publishes the card once;
-        /// a duplicate never reaches a full queue to evict the writer or clear a
-        /// complete card's ownership.
-        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn concurrent_issuers_publish_one_card_and_never_evict_the_writer() {
-            use crate::domain::services::approval_runtime::ReviewScope;
-            for _ in 0..50 {
-                let rig = rig(allow()).await;
-                let registry = Arc::new(Mutex::new(ConnRegistry::default()));
-                let gate = Arc::new(ApprovalGate::default());
-                let (writer, mut rx) = ready_writer(1, 64);
-                registry.lock().await.conns.push(writer);
-                let _pending = request(&rig, "Write", ToolRisk::Standard).await;
-                let id = rig
-                    .approval
-                    .pending_tool_requests(ReviewScope::AllTools)
-                    .await[0]
-                    .id
-                    .clone();
-                let mut issuers = Vec::new();
-                for _ in 0..8 {
-                    let (approval, registry, gate, id) = (
-                        rig.approval.clone(),
-                        registry.clone(),
-                        gate.clone(),
-                        id.clone(),
-                    );
-                    issuers.push(tokio::spawn(async move {
-                        issue_tool_approval(&approval, &registry, &gate, &id).await
-                    }));
-                }
-                for issuer in issuers {
-                    let _ = issuer.await.unwrap();
-                }
-                assert_eq!(count_cards(&mut rx), 1, "exactly one complete card");
-                assert_eq!(gate.issues.lock().await.issued.get(&id), Some(&Some(1)));
-                assert!(registry.lock().await.approval_writer().is_some());
-            }
-        }
-
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_duplicate_publication_into_a_full_queue_keeps_writer_and_ownership() {
-            use crate::domain::services::approval_runtime::ReviewScope;
-            let rig = rig(allow()).await;
-            let registry = Arc::new(Mutex::new(ConnRegistry::default()));
-            let gate = Arc::new(ApprovalGate::default());
-            // Room for the first card (3 frames) but not a second.
-            let (writer, mut rx) = ready_writer(1, 4);
-            registry.lock().await.conns.push(writer);
-            let _pending = request(&rig, "Write", ToolRisk::Standard).await;
-            let id = rig
-                .approval
-                .pending_tool_requests(ReviewScope::AllTools)
-                .await[0]
-                .id
-                .clone();
-            assert!(
-                issue_tool_approval(&rig.approval, &registry, &gate, &id)
-                    .await
-                    .is_none()
-            );
-            assert_eq!(gate.issues.lock().await.issued.get(&id), Some(&Some(1)));
-            // The second issuer reaches its publication step with the same writer.
-            let frame = DaemonFrame::ApprovalRequest {
-                request_id: id.clone(),
-                tool: "Write".into(),
-                source: crate::domain::models::tool_call::ApprovalSource::ForegroundTurn {
-                    conversation_id: "c".into(),
-                },
-                risk: ToolRisk::Standard,
-                summary: String::new(),
-                input_bytes: Some(0),
-            };
-            assert!(
-                publish_issued_card(&rig.approval, &registry, &gate, &id, &["{}"], frame, 1)
-                    .await
-                    .is_none()
-            );
-            assert!(
-                registry.lock().await.approval_writer().is_some(),
-                "writer kept"
-            );
-            assert_eq!(
-                gate.issues.lock().await.issued.get(&id),
-                Some(&Some(1)),
-                "ownership of the complete card kept"
-            );
-            assert_eq!(count_cards(&mut rx), 1);
-        }
-
-        /// A writer registered but not ready when the request first arrives, whose
-        /// attach never completes, must not leave the request pending forever.
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_never_ready_writer_does_not_pin_a_first_arriving_request() {
-            use super::{AttachMode, ConnectionTier};
-            let tmp = tempfile::tempdir().unwrap();
-            let storage: Arc<dyn crate::domain::ports::StoragePort> =
-                Arc::new(FileSystemStorage::with_workspace_root(
-                    crate::infrastructure::paths::sessions_dir(tmp.path()),
-                    tmp.path().to_path_buf(),
-                ));
-            std::mem::forget(tmp);
-            let approval = ApprovalRuntime::new(64, Arc::new(NoOpApprovalPersistence));
-            let registry = Arc::new(Mutex::new(ConnRegistry::default()));
-            let (tx, _frames) = mpsc::channel(4);
-            registry.lock().await.conns.push(Conn {
-                id: 1,
-                tx,
-                terminal_tx: watch::channel(None).0,
-                mode: AttachMode::ReadWrite,
-                tier: ConnectionTier::TrustedLocal,
-                approval_ready: false,
-            });
-            let blocked = Arc::new(AtomicUsize::new(0));
-            let mut owner = ApprovalGate::default();
-            owner.settle_retry = Duration::from_millis(5);
-            owner.settle_attempts = 3;
-            let owner = Arc::new(owner);
-            let replay = owner.replay.subscribe();
-            let _gate = tokio::spawn(run_approval_gate(
-                approval.subscribe(),
-                approval.clone(),
-                registry,
-                blocked.clone(),
-                Arc::new(Mutex::new(Conversation::default())),
-                storage,
-                mpsc::unbounded_channel().0,
-                Arc::new(Mutex::new(std::collections::HashMap::new())),
-                owner,
-                replay,
-            ));
-            let rx = approval
-                .request(
-                    crate::domain::models::tool_call::ApprovalSource::ForegroundTurn {
-                        conversation_id: "c".into(),
-                    },
-                    "Write".into(),
-                    serde_json::json!({"file_path": "/w/a.rs"}),
-                    ToolRisk::Standard,
-                    None,
-                    None,
-                )
-                .await
-                .1;
-            let resolved = tokio::time::timeout(Duration::from_secs(10), rx)
-                .await
-                .expect("settled within the bound, not pending forever")
-                .unwrap();
-            assert!(matches!(resolved.outcome, ApprovalOutcome::Reject { .. }));
-        }
-
-        /// A request that a not-ready writer delayed, then a ready writer's card
-        /// evicted on a full queue (retained for reissue, 19.20c), must never be
-        /// denied by the settlement timer that was already running.
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_retained_request_is_never_denied_by_the_running_settlement_timer() {
-            use crate::domain::services::approval_runtime::ReviewScope;
-            let tmp = tempfile::tempdir().unwrap();
-            let storage: Arc<dyn crate::domain::ports::StoragePort> =
-                Arc::new(FileSystemStorage::with_workspace_root(
-                    crate::infrastructure::paths::sessions_dir(tmp.path()),
-                    tmp.path().to_path_buf(),
-                ));
-            std::mem::forget(tmp);
-            let approval = ApprovalRuntime::new(64, Arc::new(NoOpApprovalPersistence));
-            let registry = Arc::new(Mutex::new(ConnRegistry::default()));
-            // A one-slot queue: the first card frame fits, the second does not.
-            let (mut writer, _frames) = ready_writer(1, 1);
-            writer.approval_ready = false;
-            registry.lock().await.conns.push(writer);
-            let blocked = Arc::new(AtomicUsize::new(0));
-            let mut owner = ApprovalGate::default();
-            owner.settle_retry = Duration::from_millis(40);
-            owner.settle_attempts = 4;
-            let owner = Arc::new(owner);
-            let replay = owner.replay.subscribe();
-            let _gate = tokio::spawn(run_approval_gate(
-                approval.subscribe(),
-                approval.clone(),
-                registry.clone(),
-                blocked.clone(),
-                Arc::new(Mutex::new(Conversation::default())),
-                storage,
-                mpsc::unbounded_channel().0,
-                Arc::new(Mutex::new(std::collections::HashMap::new())),
-                owner.clone(),
-                replay,
-            ));
-            let mut rx = approval
-                .request(
-                    crate::domain::models::tool_call::ApprovalSource::ForegroundTurn {
-                        conversation_id: "c".into(),
-                    },
-                    "Write".into(),
-                    serde_json::json!({"file_path": "/w/a.rs"}),
-                    ToolRisk::Standard,
-                    None,
-                    None,
-                )
-                .await
-                .1;
-            // The writer becomes ready: the next issuer publishes into the full
-            // queue, evicting the writer and retaining the request.
-            for conn in registry.lock().await.conns.iter_mut() {
-                conn.approval_ready = true;
-            }
-            owner.replay.send_modify(|generation| *generation += 1);
-            // Well past every settlement attempt (4 x 40 ms) and the force step.
-            tokio::time::sleep(Duration::from_millis(700)).await;
-            assert!(
-                registry.lock().await.approval_writer().is_none(),
-                "the full queue evicted the writer"
-            );
-            assert_eq!(
-                approval
-                    .pending_tool_requests(ReviewScope::AllTools)
-                    .await
-                    .len(),
-                1,
-                "retained, not resolved"
-            );
-            assert!(matches!(
-                rx.try_recv(),
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-            ));
-            assert_eq!(blocked.load(Ordering::SeqCst), 0);
-        }
-
-        /// A worker holding a snapshot of a request that was since cancelled or
-        /// resolved cannot publish a stale card or leave issuance state behind.
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_stale_snapshot_cannot_publish_after_the_request_closed() {
-            use crate::domain::services::approval_runtime::ReviewScope;
-            let rig = rig(allow()).await;
-            let registry = Arc::new(Mutex::new(ConnRegistry::default()));
-            let gate = Arc::new(ApprovalGate::default());
-            let (writer, mut rx) = ready_writer(1, 16);
-            registry.lock().await.conns.push(writer);
-            let _pending = request(&rig, "Write", ToolRisk::Standard).await;
-            let id = rig
-                .approval
-                .pending_tool_requests(ReviewScope::AllTools)
-                .await[0]
-                .id
-                .clone();
-            // The worker's snapshot, then the request is resolved elsewhere.
-            let frame = DaemonFrame::ApprovalRequest {
-                request_id: id.clone(),
-                tool: "Write".into(),
-                source: crate::domain::models::tool_call::ApprovalSource::ForegroundTurn {
-                    conversation_id: "c".into(),
-                },
-                risk: ToolRisk::Standard,
-                summary: String::new(),
-                input_bytes: Some(0),
-            };
-            rig.approval
-                .resolve(&id, ApprovalOutcome::Once, PermissionResolution::Operator)
-                .await;
-            assert!(
-                publish_issued_card(&rig.approval, &registry, &gate, &id, &["{}"], frame, 1)
-                    .await
-                    .is_none()
-            );
-            assert_eq!(count_cards(&mut rx), 0, "no stale card published");
-            assert!(!gate.issues.lock().await.issued.contains_key(&id));
-            // The first-block path is guarded the same way.
-            assert!(
-                issue_tool_approval(&rig.approval, &registry, &gate, &id)
-                    .await
-                    .is_none()
-            );
-            assert!(!gate.issues.lock().await.issued.contains_key(&id));
-            assert_eq!(count_cards(&mut rx), 0);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
