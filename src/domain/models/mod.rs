@@ -169,10 +169,10 @@ pub use config::OperatorEffort;
 pub use config::RuntimeConfig;
 #[allow(unused_imports)]
 pub use config::{
-    AuthHeaderScheme, AutoApprovePolicy, DaemonConfig, EffortDialect, MarkdownConfig, MouseConfig,
-    NotificationTtlSecs, NotificationsConfig, OnboardingConfig, ProviderConfig, ReasoningDisplay,
-    SandboxConfig, SearchConfig, SubTaskFailurePolicy, SubagentIsolation, SubagentsConfig,
-    ToolProgressConfig,
+    AuthHeaderScheme, AutoApprovePolicy, CredentialAuthority, DaemonConfig, EffortDialect,
+    MarkdownConfig, MouseConfig, NotificationTtlSecs, NotificationsConfig, OnboardingConfig,
+    ProviderConfig, ReasoningDisplay, SandboxConfig, SearchConfig, SubTaskFailurePolicy,
+    SubagentIsolation, SubagentsConfig, ToolProgressConfig,
 };
 #[allow(unused_imports)]
 pub use content::{ContentBlockType, ResponseSpan, ResponseSpanBuilder};

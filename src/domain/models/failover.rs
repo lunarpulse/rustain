@@ -389,6 +389,7 @@ mod tests {
             model_filter: vec!["*".into()],
             cache_ttl_seconds: 3600,
             effort_dialect: None,
+            credential_authority: Default::default(),
         }
     }
 

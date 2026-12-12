@@ -26,6 +26,8 @@ pub const MAX_PROFILE_SIZE: usize = 1024 * 1024;
 
 pub struct TomlProfileResolver {
     resolved: ResolvedProfile,
+    /// Every file the active profile and its `extends` chain were read from.
+    source_files: Vec<PathBuf>,
     config_dir: PathBuf,
     preview_warning_emitted: OnceLock<()>,
     /// Story 9.9 (AC2 / ruling A17): whole-file MCP config failures, drained by
@@ -49,6 +51,8 @@ pub struct TomlProfileResolver {
 pub struct FileSystemProfileSource {
     config_dir: PathBuf,
     embedded: EmbeddedProfileSource,
+    /// Files whose content `get` returned, in read order.
+    read: std::cell::RefCell<Vec<PathBuf>>,
 }
 
 impl FileSystemProfileSource {
@@ -56,7 +60,17 @@ impl FileSystemProfileSource {
         Self {
             config_dir,
             embedded: EmbeddedProfileSource,
+            read: std::cell::RefCell::new(Vec::new()),
         }
+    }
+
+    fn record(&self, path: &std::path::Path) {
+        self.read.borrow_mut().push(path.to_path_buf());
+    }
+
+    /// The files a profile load has read so far.
+    fn files_read(&self) -> Vec<PathBuf> {
+        self.read.borrow().clone()
     }
 }
 
@@ -77,6 +91,7 @@ impl LoaderProfileSource for FileSystemProfileSource {
                             content.len()
                         );
                     } else {
+                        self.record(&user_path);
                         return Some(content);
                     }
                 }
@@ -105,6 +120,7 @@ impl LoaderProfileSource for FileSystemProfileSource {
                             content.len()
                         );
                     } else {
+                        self.record(&community_path);
                         return Some(content);
                     }
                 }
@@ -306,6 +322,7 @@ impl TomlProfileResolver {
 
         Ok(Self {
             resolved,
+            source_files: source.files_read(),
             config_dir,
             preview_warning_emitted: OnceLock::new(),
             mcp_config_notices,
@@ -336,6 +353,10 @@ impl TomlProfileResolver {
 impl ProfileResolver for TomlProfileResolver {
     fn resolve_active(&self) -> Option<ResolvedProfile> {
         Some(self.resolved.clone())
+    }
+
+    fn source_files(&self) -> Vec<PathBuf> {
+        self.source_files.clone()
     }
 
     fn list_profiles(&self) -> Vec<ProfileDescriptor> {

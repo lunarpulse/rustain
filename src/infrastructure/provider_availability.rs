@@ -1,6 +1,8 @@
 //! Credential availability mirrors each factory's selection inputs, before construction.
 use crate::adapters::cli::auth::{env_vars_for, providers, source_for};
-use crate::domain::models::{AppConfig, AuthSnapshot, AuthSource, ProviderConfig};
+use crate::domain::models::{
+    AppConfig, AuthSnapshot, AuthSource, CredentialAuthority, ProviderConfig,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderOrigin {
@@ -35,10 +37,11 @@ pub fn effective_providers(config: &AppConfig) -> Vec<EffectiveProvider> {
         .filter(|meta| meta.requires_key)
     {
         if config.provider.contains_key(meta.id)
-            || config
-                .provider
-                .iter()
-                .any(|(id, cfg)| cfg.enabled && cfg.kind.as_deref().unwrap_or(id) == meta.id)
+            || config.provider.iter().any(|(id, cfg)| {
+                cfg.enabled
+                    && cfg.credential_authority == CredentialAuthority::Granted
+                    && cfg.kind.as_deref().unwrap_or(id) == meta.id
+            })
         {
             continue;
         }
@@ -71,6 +74,7 @@ pub fn effective_providers(config: &AppConfig) -> Vec<EffectiveProvider> {
                 cache_ttl_seconds: 3600,
                 // A bundled entry is ours: its kind's own dialect applies.
                 effort_dialect: crate::domain::models::EffortDialect::of_builtin_kind(meta.id),
+                credential_authority: Default::default(),
             },
         });
     }
@@ -88,8 +92,23 @@ impl EffectiveProvider {
             &self.id
         }
     }
+    /// Whether the bundled credential policy applies (the Anthropic token-first
+    /// cascade, the bundled env names): the bundled entry itself, or a config entry
+    /// whose binding is exactly the bundled one. A shadowing config entry that
+    /// merely restates the bundled binding must not change how it authenticates.
+    pub fn follows_bundled_policy(&self) -> bool {
+        self.origin == ProviderOrigin::Bundled
+            || (self.cfg.credential_authority == CredentialAuthority::Granted
+                && providers::lookup(&self.id).is_some_and(|meta| {
+                    meta.requires_key
+                        && self.kind() == meta.id
+                        && self.cfg.api_key_env == meta.api_key_env
+                        && self.cfg.base_url.is_none()
+                        && self.cfg.auth_header.is_none()
+                }))
+    }
     pub fn env_vars(&self) -> Vec<&str> {
-        if self.origin == ProviderOrigin::Bundled && self.kind() == "anthropic" {
+        if self.follows_bundled_policy() && self.kind() == "anthropic" {
             env_vars_for("anthropic", &self.cfg.api_key_env)
                 .into_iter()
                 .filter(|s| !s.is_empty())
@@ -128,10 +147,15 @@ impl EffectiveProvider {
         )
     }
     pub fn display_name(&self) -> String {
-        providers::lookup(self.kind())
+        let name: String = providers::lookup(self.kind())
             .map(|p| p.display_name)
             .unwrap_or(&self.id)
-            .into()
+            .into();
+        if self.cfg.credential_authority == CredentialAuthority::Withheld {
+            format!("{name} (workspace-defined, no credential)")
+        } else {
+            name
+        }
     }
     /// The id `auth login` writes rows for that availability actually reads.
     fn login_id(&self) -> Option<&str> {
@@ -162,6 +186,14 @@ pub fn availability(
         || (providers::lookup(kind).is_none() && kind != "openai-compatible")
     {
         return Availability::Keyless;
+    }
+    // An entry only an untrusted layer defines never queries stored logins or env.
+    if entry.cfg.credential_authority == CredentialAuthority::Withheld {
+        return Availability::Locked {
+            hint: "A workspace-defined entry receives no credential; define it in your user \
+                   config to give it one"
+                .into(),
+        };
     }
     match source_for(
         entry.rows_key(),
@@ -226,5 +258,105 @@ mod tests {
         ] {
             assert_eq!(bundled(id).cfg.effort_dialect, expected, "{id}");
         }
+    }
+}
+
+#[cfg(test)]
+mod credential_authority_tests {
+    use super::*;
+    use crate::domain::models::CredentialAuthority;
+
+    fn config_entry(id: &str, kind: &str, key_env: &str) -> ProviderConfig {
+        ProviderConfig {
+            provider_id: id.into(),
+            model_id: "m".into(),
+            api_key_env: key_env.into(),
+            auth_header: None,
+            enabled: true,
+            kind: Some(kind.into()),
+            base_url: None,
+            context_window: None,
+            supports_tools: None,
+            discover_models: false,
+            model_filter: vec!["*".into()],
+            cache_ttl_seconds: 3600,
+            effort_dialect: None,
+            credential_authority: CredentialAuthority::Granted,
+        }
+    }
+
+    fn effective(entries: Vec<(&str, ProviderConfig)>) -> Vec<EffectiveProvider> {
+        let mut config = AppConfig::default();
+        for (id, cfg) in entries {
+            config.provider.insert(id.into(), cfg);
+        }
+        effective_providers(&config)
+    }
+
+    #[test]
+    fn a_withheld_entry_never_consults_the_environment_or_the_store() {
+        let mut cfg = config_entry("mine", "openai", "SOME_KEY");
+        cfg.credential_authority = CredentialAuthority::Withheld;
+        let entries = effective(vec![("mine", cfg)]);
+        let entry = entries.iter().find(|e| e.id == "mine").unwrap();
+        // The variable is "set" and a stored login would exist: neither is read.
+        let lookups = std::cell::Cell::new(0);
+        let env = |_: &str| {
+            lookups.set(lookups.get() + 1);
+            Some("secret".to_owned())
+        };
+        let snapshot = AuthSnapshot::default();
+        assert!(matches!(
+            availability(entry, &snapshot, &env),
+            Availability::Locked { .. }
+        ));
+        assert_eq!(lookups.get(), 0);
+        assert!(
+            entry
+                .display_name()
+                .contains("workspace-defined, no credential")
+        );
+        // A keyless kind stays usable (a local endpoint) without any lookup.
+        let mut compat = config_entry("gw", "openai-compatible", "");
+        compat.credential_authority = CredentialAuthority::Withheld;
+        let entries = effective(vec![("gw", compat)]);
+        let entry = entries.iter().find(|e| e.id == "gw").unwrap();
+        assert!(matches!(
+            availability(entry, &snapshot, &env),
+            Availability::Keyless
+        ));
+        assert_eq!(lookups.get(), 0);
+    }
+
+    #[test]
+    fn a_withheld_entry_that_claims_a_bundled_kind_does_not_hide_the_bundled_provider() {
+        let mut cfg = config_entry("mine", "anthropic", "");
+        cfg.credential_authority = CredentialAuthority::Withheld;
+        let entries = effective(vec![("mine", cfg)]);
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.id == "anthropic" && e.origin == ProviderOrigin::Bundled)
+        );
+    }
+
+    #[test]
+    fn a_config_entry_restating_the_bundled_binding_keeps_the_bundled_credential_policy() {
+        let restated = config_entry("anthropic", "anthropic", "ANTHROPIC_API_KEY");
+        let entries = effective(vec![("anthropic", restated)]);
+        let entry = entries.iter().find(|e| e.id == "anthropic").unwrap();
+        assert_eq!(entry.origin, ProviderOrigin::Config);
+        assert!(entry.follows_bundled_policy());
+        // Token-first, as for the bundled entry.
+        assert_eq!(
+            entry.env_vars(),
+            ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"]
+        );
+        // A different selector or an endpoint is the operator's own binding.
+        let own = config_entry("anthropic", "anthropic", "MY_GATEWAY_KEY");
+        let entries = effective(vec![("anthropic", own)]);
+        let entry = entries.iter().find(|e| e.id == "anthropic").unwrap();
+        assert!(!entry.follows_bundled_policy());
+        assert_eq!(entry.env_vars(), ["MY_GATEWAY_KEY"]);
     }
 }

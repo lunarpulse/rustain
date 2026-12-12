@@ -44,6 +44,7 @@ pub(super) async fn verify(provider: &str, ctx: &FlowCtx, key: &str) -> Result<b
                 model_filter: vec![],
                 cache_ttl_seconds: 0,
                 effort_dialect: None,
+                credential_authority: Default::default(),
             }
         }
     };

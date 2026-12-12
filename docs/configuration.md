@@ -33,12 +33,25 @@ workspace file, local override or profile cannot change the binding; the change 
 ignored with a warning (the warning never prints the value). Such a layer may
 still set non-binding fields such as `model_id`, `enabled` or `context_window`, and
 may add entries under new ids (for example a local `ollama`-style endpoint). An
-entry only a workspace, local override or unselected profile defines receives no
-ambient credential: its `api_key_env`, `auth_header` and the stored login of any
-other entry are ignored, so define the entry in your user config when it needs a
-key. A profile you selected yourself (`--profile`, `RUSTAIN_PROFILE`, or
-`active_profile` in an operator-owned layer) keeps the entries it defines.
+entry only a workspace, local override or unselected profile defines is
+*workspace-defined*: it receives no credential of any kind (its `api_key_env` and
+`auth_header` are ignored, it never reads a stored login, `auth login` will not send
+a key to it, and its models are not discovered on their own). It is listed in the
+model picker as "workspace-defined, no credential" and is never chosen as your
+default provider; select it yourself when you want it. Define it in your user config
+when it needs a key. A profile you selected yourself (`--profile`,
+`RUSTAIN_PROFILE`, or `active_profile` in an operator-owned layer) keeps the entries
+it defines.
 
+Trust follows the bytes that were read. A config file or profile that lies inside the
+workspace, in a temp directory, behind a symlink into one, or that was replaced after
+it was read (including `--config-file ./x.toml`) is not operator-owned for these
+rules: a bundled provider keeps its bundled destination and an entry defined only
+there becomes workspace-defined. Put operator configuration in your user config
+directory. A malformed or non-string provider value in an untrusted layer is skipped
+with a warning and never stops startup.
+
+## Naming conventions
 
 | Format | Canonical case | Examples |
 |--------|---------------|----------|

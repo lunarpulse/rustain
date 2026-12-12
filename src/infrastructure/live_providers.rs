@@ -78,8 +78,13 @@ pub(crate) fn gate_entry(
             router_message,
         };
     }
-    let built = if entry.origin == ProviderOrigin::Bundled && entry.kind() == "anthropic" {
-        crate::infrastructure::startup::build_anthropic_provider_from_env(app_config)
+    let built = if entry.follows_bundled_policy() && entry.kind() == "anthropic" {
+        let model = if entry.origin == ProviderOrigin::Bundled {
+            app_config.model.as_str()
+        } else {
+            cfg.model_id.as_str()
+        };
+        crate::infrastructure::startup::build_anthropic_provider_from_env(model)
             .map_err(|error| ProviderError::Other(error.to_string()))
     } else {
         provider_factory::build_provider_for_config(id, cfg)
@@ -118,7 +123,10 @@ pub(crate) fn gate_entry(
 /// Whether a built entry's live roster is discovered (`ollama` serves its
 /// configured list only).
 pub(crate) fn discovers(entry: &EffectiveProvider) -> bool {
-    entry.cfg.discover_models && entry.kind() != "ollama"
+    // A workspace-defined endpoint is never contacted on its own at startup.
+    entry.cfg.discover_models
+        && entry.kind() != "ollama"
+        && entry.cfg.credential_authority == crate::domain::models::CredentialAuthority::Granted
 }
 
 /// Registers a gated entry. A built provider leaves the locked lists and starts

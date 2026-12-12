@@ -119,6 +119,7 @@ fn provider_config(kind: &str, base_url: Option<String>) -> ProviderConfig {
         model_filter: vec!["*".into()],
         cache_ttl_seconds: 3600,
         effort_dialect: None,
+        credential_authority: Default::default(),
     }
 }
 

@@ -540,6 +540,7 @@ fn validation_config(server: &MockServer) -> rustain::domain::models::ProviderCo
         model_filter: vec![],
         cache_ttl_seconds: 0,
         effort_dialect: None,
+        credential_authority: Default::default(),
     }
 }
 

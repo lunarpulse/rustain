@@ -296,13 +296,63 @@ pub(crate) struct ConfigSnapshot {
 struct SnapshotFile {
     raw: figment::value::Dict,
     view: Value,
+    /// Where the bytes were actually read from: the path of the opened descriptor, and
+    /// its (device, inode). Trust is decided from these, not from a second look-up of
+    /// the name, so a path swapped after the read cannot change what was trusted.
+    provenance: Option<ReadProvenance>,
+}
+
+#[derive(Clone)]
+struct ReadProvenance {
+    resolved: std::path::PathBuf,
+    identity: Option<(u64, u64)>,
+}
+
+impl ReadProvenance {
+    fn of(file: &std::fs::File, path: &std::path::Path) -> Self {
+        #[cfg(target_os = "linux")]
+        let resolved = {
+            use std::os::fd::AsRawFd;
+            std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let resolved = std::fs::canonicalize(path).ok();
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            file.metadata().ok().map(|m| (m.dev(), m.ino()))
+        };
+        #[cfg(not(unix))]
+        let identity = None;
+        Self {
+            resolved: resolved.unwrap_or_else(|| path.to_path_buf()),
+            identity,
+        }
+    }
+
+    /// Whether the file the name now designates is not the one that was read.
+    fn replaced(&self, path: &std::path::Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            match (self.identity, std::fs::metadata(path)) {
+                (Some(read), Ok(now)) => read != (now.dev(), now.ino()),
+                (Some(_), Err(_)) => true,
+                (None, _) => false,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            false
+        }
+    }
 }
 
 /// Whether a provider field written by an untrusted layer is dropped before the typed
 /// extraction. A dialect is named by operator-owned layers only (Story 22.4), and a
-/// value of the wrong shape for an enum- or string-typed binding field is dropped too,
-/// so an invalid untrusted value can never prevent startup (the binding itself is pinned
-/// after extraction, see `pin_provider_bindings`).
+/// value of the wrong shape for an enum- or optional-string binding field is dropped
+/// too (the binding itself is pinned after extraction, see `PinnedBinding`).
 fn drops_untrusted_provider_field(name: &str, text: Option<&str>) -> bool {
     match name {
         "effort_dialect" => true,
@@ -317,17 +367,59 @@ fn drops_untrusted_provider_field(name: &str, text: Option<&str>) -> bool {
     }
 }
 
-/// `layer` without the provider fields an untrusted layer may not carry (see
-/// `drops_untrusted_provider_field`).
-fn without_dialects(layer: &figment::value::Dict) -> figment::value::Dict {
+/// Required string fields of an entry: a wrong-typed one makes the whole entry
+/// unusable, so an untrusted layer's entry is skipped rather than aborting startup.
+const REQUIRED_PROVIDER_STRINGS: [&str; 3] = ["provider_id", "model_id", "api_key_env"];
+
+/// An untrusted layer's `provider` table made safe to type before extraction:
+/// entries that are not tables or carry a wrong-typed required string are skipped and
+/// the fields `drops_untrusted_provider_field` names are removed. `dropped` is set
+/// when anything was. `drop_all` removes the table (the last-resort retry when an
+/// untrusted layer still fails extraction).
+fn without_dialects(
+    layer: &figment::value::Dict,
+    dropped: &std::cell::Cell<bool>,
+    drop_all: bool,
+) -> figment::value::Dict {
     use figment::value::Value;
     let mut layer = layer.clone();
-    if let Some(Value::Dict(_, providers)) = layer.get_mut("provider") {
-        for entry in providers.values_mut() {
-            if let Value::Dict(_, fields) = entry {
-                fields.retain(|name, value| !drops_untrusted_provider_field(name, value.as_str()));
-            }
+    if drop_all {
+        if layer.remove("provider").is_some() {
+            dropped.set(true);
         }
+        return layer;
+    }
+    match layer.get_mut("provider") {
+        Some(Value::Dict(_, providers)) => {
+            providers.retain(|_, entry| match entry {
+                Value::Dict(_, fields) => {
+                    let malformed = REQUIRED_PROVIDER_STRINGS
+                        .iter()
+                        .any(|name| fields.get(*name).is_some_and(|v| v.as_str().is_none()));
+                    if malformed {
+                        dropped.set(true);
+                        return false;
+                    }
+                    let before = fields.len();
+                    fields.retain(|name, value| {
+                        !drops_untrusted_provider_field(name, value.as_str())
+                    });
+                    if fields.len() != before {
+                        dropped.set(true);
+                    }
+                    true
+                }
+                _ => {
+                    dropped.set(true);
+                    false
+                }
+            });
+        }
+        Some(_) => {
+            layer.remove("provider");
+            dropped.set(true);
+        }
+        None => {}
     }
     layer
 }
@@ -335,12 +427,28 @@ fn without_dialects(layer: &figment::value::Dict) -> figment::value::Dict {
 /// The same for a profile view held as JSON (the failover remerge reads it typed).
 fn without_dialects_json(view: &Value) -> Value {
     let mut view = view.clone();
-    if let Some(providers) = view.get_mut("provider").and_then(Value::as_object_mut) {
-        for entry in providers.values_mut() {
-            if let Some(fields) = entry.as_object_mut() {
+    match view.get_mut("provider") {
+        Some(Value::Object(providers)) => {
+            providers.retain(|_, entry| {
+                let Some(fields) = entry.as_object_mut() else {
+                    return false;
+                };
+                if REQUIRED_PROVIDER_STRINGS
+                    .iter()
+                    .any(|name| fields.get(*name).is_some_and(|v| !v.is_string()))
+                {
+                    return false;
+                }
                 fields.retain(|name, value| !drops_untrusted_provider_field(name, value.as_str()));
+                true
+            });
+        }
+        Some(_) => {
+            if let Some(object) = view.as_object_mut() {
+                object.remove("provider");
             }
         }
+        None => {}
     }
     view
 }
@@ -351,11 +459,19 @@ fn without_dialects_json(view: &Value) -> Value {
 /// (a credential-requiring bundled provider), else the entry of the profile an
 /// operator selected. An entry none of them defines has no pinned binding.
 struct PinnedBinding {
+    source: PinSource,
     provider_id: String,
     kind: Option<String>,
     base_url: Option<crate::domain::models::redacted_url::RedactedUrl>,
     api_key_env: String,
     auth_header: Option<crate::domain::models::AuthHeaderScheme>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PinSource {
+    Operator,
+    Bundled,
+    Profile,
 }
 
 impl PinnedBinding {
@@ -376,7 +492,15 @@ impl PinnedBinding {
                 .and_then(Value::as_str)
                 .map(str::to_owned)
         };
+        let source = if operator.get(id).is_some() {
+            PinSource::Operator
+        } else if bundled.is_some() {
+            PinSource::Bundled
+        } else {
+            PinSource::Profile
+        };
         Some(Self {
+            source,
             provider_id: text("provider_id").unwrap_or_else(|| id.to_owned()),
             kind: text("kind").or_else(|| bundled.map(|m| m.id.to_owned())),
             base_url: text("base_url").map(crate::domain::models::redacted_url::RedactedUrl::new),
@@ -508,8 +632,15 @@ impl ConfigSnapshot {
         let mut snapshot = Vec::with_capacity(layers.len());
         for layer in layers {
             let value = if let Some(path) = &layer.path {
-                match std::fs::read_to_string(path) {
-                    Ok(content) => {
+                let read = std::fs::File::open(path).and_then(|mut file| {
+                    use std::io::Read;
+                    let provenance = ReadProvenance::of(&file, path);
+                    let mut content = String::new();
+                    file.read_to_string(&mut content)?;
+                    Ok((content, provenance))
+                });
+                match read {
+                    Ok((content, provenance)) => {
                         let raw: figment::value::Dict = if layer.priority == LOCAL_OVERRIDE_PRIORITY
                         {
                             serde_json::from_str(&content).map_err(|e: serde_json::Error| {
@@ -538,7 +669,11 @@ impl ConfigSnapshot {
                         let view = serde_json::to_value(&raw).map_err(|_| {
                             config_error(format!("{}: invalid configuration value", path.display()))
                         })?;
-                        Some(SnapshotFile { raw, view })
+                        Some(SnapshotFile {
+                            raw,
+                            view,
+                            provenance: Some(provenance),
+                        })
                     }
                     Err(e)
                         if e.kind() == std::io::ErrorKind::NotFound
@@ -612,15 +747,40 @@ impl ConfigSnapshot {
         }
         let roots =
             crate::infrastructure::sandbox::exposure_roots(&self.workspace, &self.host, roots);
+        // A file is exposed when the name OR the file actually read (the opened
+        // descriptor's path) lies under an exposure root, or when the name no longer
+        // designates the file that was read. Computed once, from the bytes' own
+        // provenance, so the trust decision stays with the content it classifies.
+        let exposed_layers: std::collections::BTreeMap<u8, bool> = self
+            .layers
+            .iter()
+            .filter_map(|(layer, file)| {
+                let path = layer.path.as_deref()?;
+                let by_name = crate::infrastructure::sandbox::config_exposed(path, &roots);
+                let by_read = file
+                    .as_ref()
+                    .and_then(|f| f.provenance.as_ref())
+                    .is_some_and(|read| {
+                        read.replaced(path)
+                            || crate::infrastructure::sandbox::config_exposed(
+                                &read.resolved,
+                                &roots,
+                            )
+                    });
+                Some((layer.priority, by_name || by_read))
+            })
+            .collect();
         let untrusted = |layer: &crate::adapters::cli::config_cmd::LayerDescriptor| {
             layer.priority == ACTIVE_PROFILE_PRIORITY
                 || layer.priority == LOCAL_OVERRIDE_PRIORITY
                 || (layer.priority == WORKSPACE_CONFIG_PRIORITY && cli.config_file.is_none())
-                || layer
-                    .path
-                    .as_deref()
-                    .is_some_and(|p| crate::infrastructure::sandbox::config_exposed(p, &roots))
+                || exposed_layers
+                    .get(&layer.priority)
+                    .copied()
+                    .unwrap_or(false)
         };
+        let dropped = std::cell::Cell::new(false);
+        let drop_untrusted_providers = std::cell::Cell::new(false);
         let merge = |trusted_only: bool, team: bool| {
             let mut figment = Figment::new();
             for (layer, file) in self.layers.iter().rev() {
@@ -633,7 +793,14 @@ impl ConfigSnapshot {
                             if let Some(value) = &profile_raw {
                                 let value = match value {
                                     figment::value::Value::Dict(tag, dict) => {
-                                        figment::value::Value::Dict(*tag, without_dialects(dict))
+                                        figment::value::Value::Dict(
+                                            *tag,
+                                            without_dialects(
+                                                dict,
+                                                &dropped,
+                                                drop_untrusted_providers.get(),
+                                            ),
+                                        )
                                     }
                                     other => other.clone(),
                                 };
@@ -651,7 +818,11 @@ impl ConfigSnapshot {
                             if let (Some(value), Some(path)) = (file, &layer.path) {
                                 let stripped;
                                 let raw = if untrusted(layer) {
-                                    stripped = without_dialects(&value.raw);
+                                    stripped = without_dialects(
+                                        &value.raw,
+                                        &dropped,
+                                        drop_untrusted_providers.get(),
+                                    );
                                     &stripped
                                 } else {
                                     &value.raw
@@ -674,9 +845,21 @@ impl ConfigSnapshot {
         let team = initial
             .extract_inner::<bool>("onboarding.team")
             .unwrap_or(false);
-        let mut config: AppConfig = if team { merge(false, true) } else { initial }
-            .extract()
-            .map_err(extraction_error)?;
+        let mut config: AppConfig = match if team { merge(false, true) } else { initial }.extract()
+        {
+            Ok(config) => config,
+            Err(error) => {
+                // A typed failure that the untrusted layers' provider tables can cause
+                // must not stop startup: retry without them (fixed warning below). A
+                // failure that persists is the operator's own and is reported.
+                drop_untrusted_providers.set(true);
+                let config = merge(false, team)
+                    .extract()
+                    .map_err(|_| extraction_error(error))?;
+                dropped.set(true);
+                config
+            }
+        };
         let trusted = merge(true, team);
         let mut sandbox: crate::domain::models::SandboxConfig =
             trusted.extract_inner("sandbox").map_err(extraction_error)?;
@@ -752,8 +935,24 @@ impl ConfigSnapshot {
                 trusted.extract_inner::<String>("active_profile").ok(),
             )
         });
+        // A profile read from an exposed file (inside the workspace or a temp dir, or
+        // reached through an exposed symlink) or extending one is as untrusted as the
+        // workspace file: it authorizes no binding and no failover destination.
+        let profile_exposed = resolver
+            .source_files()
+            .iter()
+            .any(|path| crate::infrastructure::sandbox::config_exposed(path, &roots));
+        if profile_exposed {
+            tracing::warn!(
+                "Ignored provider bindings and `[failover]` authorization from a profile read                  from a location the agent can write"
+            );
+        }
         let trusted_profile = match (resolver.resolve_active(), profile.as_ref()) {
-            (Some(active), Some(profile)) if active.name == operator_profile => Some(profile),
+            (Some(active), Some(profile))
+                if active.name == operator_profile && !profile_exposed =>
+            {
+                Some(profile)
+            }
             (Some(_), Some(_)) => {
                 tracing::warn!(
                     "Ignored `[failover]` authorization from a profile that no operator-owned \
@@ -802,44 +1001,36 @@ impl ConfigSnapshot {
         let operator_profile_providers = trusted_profile.and_then(|p| p.get("provider"));
         let (mut binding_ignored, mut credential_ignored) = (false, false);
         for (id, entry) in config.provider.iter_mut() {
-            let field = |name: &str| {
-                trusted_providers
-                    .pointer(&format!(
-                        "/{}/{name}",
-                        id.replace('~', "~0").replace('/', "~1")
-                    ))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            };
-            let authorized = trusted_providers.get(id).is_some();
-            let trusted_kind = field("kind");
-            let binding_dialect = authorized
-                .then(|| {
-                    trusted_providers
-                        .pointer(&format!(
-                            "/{}/effort_dialect",
-                            id.replace('~', "~0").replace('/', "~1")
-                        ))
-                        .and_then(|value| {
-                            serde_json::from_value::<crate::domain::models::EffortDialect>(
-                                value.clone(),
-                            )
-                            .ok()
+            let pin = PinnedBinding::of(id, &trusted_providers, operator_profile_providers);
+            // The dialect follows the same authoritative binding as the endpoint: an
+            // operator layer's named dialect, else the built-in kind's for an operator
+            // or bundled binding. An entry defined by a selected profile alone, and one
+            // no trusted source defines, carries none.
+            let named = pin.as_ref().and_then(|pin| {
+                let kind = pin.kind.as_deref().unwrap_or(id);
+                match pin.source {
+                    PinSource::Profile => None,
+                    PinSource::Operator | PinSource::Bundled => (pin.source == PinSource::Operator)
+                        .then(|| {
+                            trusted_providers
+                                .get(id)
+                                .and_then(|entry| entry.get("effort_dialect"))
+                                .and_then(|value| {
+                                    serde_json::from_value::<crate::domain::models::EffortDialect>(
+                                        value.clone(),
+                                    )
+                                    .ok()
+                                })
                         })
+                        .flatten()
+                        .or_else(|| crate::domain::models::EffortDialect::of_builtin_kind(kind))
                         .or_else(|| {
-                            crate::domain::models::EffortDialect::of_builtin_kind(
-                                trusted_kind.as_deref().unwrap_or(id),
-                            )
-                        })
-                })
-                .flatten();
-            // An operator-authorized `openai-compatible` entry with no dialect named
-            // takes the OpenAI enum (what such endpoints always got). An entry no operator layer authorized carries `None`.
-            let named = binding_dialect.or_else(|| {
-                (authorized && trusted_kind.as_deref() == Some("openai-compatible"))
-                    .then_some(crate::domain::models::EffortDialect::OpenAi)
+                            (pin.source == PinSource::Operator && kind == "openai-compatible")
+                                .then_some(crate::domain::models::EffortDialect::OpenAi)
+                        }),
+                }
             });
-            match PinnedBinding::of(id, &trusted_providers, operator_profile_providers) {
+            match pin {
                 Some(pinned) => {
                     let effective_kind =
                         |kind: &Option<String>| kind.as_deref().unwrap_or(id.as_str()).to_owned();
@@ -856,10 +1047,12 @@ impl ConfigSnapshot {
                     entry.base_url = pinned.base_url;
                     entry.api_key_env = pinned.api_key_env;
                     entry.auth_header = pinned.auth_header;
+                    entry.credential_authority =
+                        crate::domain::models::CredentialAuthority::Granted;
                 }
                 // Defined only by untrusted layers: it may point anywhere (the
                 // endpoint is what the workspace chose), but it receives no ambient
-                // credential and no stored login of another entry.
+                // credential, no stored login and is never selected on its own.
                 None => {
                     if !entry.api_key_env.is_empty()
                         || entry.auth_header.is_some()
@@ -870,9 +1063,18 @@ impl ConfigSnapshot {
                     entry.api_key_env.clear();
                     entry.auth_header = None;
                     entry.provider_id.clone_from(id);
+                    entry.credential_authority =
+                        crate::domain::models::CredentialAuthority::Withheld;
                 }
             }
             entry.effort_dialect = named;
+        }
+        if dropped.get() {
+            tracing::warn!(
+                "Ignored provider settings (an effort dialect, an invalid or non-string value, \
+                 or an unusable entry) from a layer that is not operator-owned (workspace, local \
+                 override or profile)"
+            );
         }
         if binding_ignored {
             tracing::warn!(
@@ -2275,10 +2477,18 @@ mod tests {
     #[test]
     fn story22_4r_a_workspace_entry_gets_no_dialect_from_its_kind_and_a_plain_entry_stays_free() {
         use crate::domain::models::EffortDialect;
-        // Only the workspace defines it: `kind = "deepseek"` obtains no dialect.
+        // Only the workspace defines it: its binding is the bundled one (pinned), so
+        // it takes the bundled kind's own dialect, exactly like the bundled entry.
         let workspace = format!("{DEEPSEEK_ENTRY}kind = \"deepseek\"\n");
         let config = load_explicit(None, Some(&workspace), &NoopProfileResolver);
-        assert_eq!(config.provider["deepseek"].effort_dialect, None);
+        assert_eq!(
+            config.provider["deepseek"].effort_dialect,
+            Some(EffortDialect::DeepSeek)
+        );
+        // A new id with the same kind is not a bundled binding and gets none.
+        let workspace = workspace.replace("[provider.deepseek]", "[provider.mine]");
+        let config = load_explicit(None, Some(&workspace), &NoopProfileResolver);
+        assert_eq!(config.provider["mine"].effort_dialect, None);
         // The operator's `openai` entry (no dialect) cannot be turned into a DeepSeek one.
         let operator = "[provider.openai]\nprovider_id = \"openai\"\nmodel_id = \"m\"\napi_key_env = \"OPENAI_API_KEY\"\nkind = \"openai\"\n";
         let workspace = "[provider.openai]\nprovider_id = \"openai\"\nkind = \"deepseek\"\n";
@@ -2765,6 +2975,188 @@ mod tests {
         let config = load_with_local(None, None, None, &ProfileProviders("p", profile), Some("p"))
             .expect("an invalid profile value does not fail startup");
         assert_bundled_anthropic_pinned(&config);
+    }
+
+    /// A profile that reports the files it was read from.
+    struct ProfileFiles(ProfileProviders, Vec<std::path::PathBuf>);
+    impl ProfileResolver for ProfileFiles {
+        fn resolve_active(&self) -> Option<crate::domain::models::ResolvedProfile> {
+            self.0.resolve_active()
+        }
+        fn source_files(&self) -> Vec<std::path::PathBuf> {
+            self.1.clone()
+        }
+    }
+
+    fn authority(config: &AppConfig, id: &str) -> crate::domain::models::CredentialAuthority {
+        config.provider[id].credential_authority
+    }
+
+    #[test]
+    fn wpb_round2_only_trusted_bindings_hold_credential_authority() {
+        use crate::domain::models::CredentialAuthority::{Granted, Withheld};
+        let workspace = format!(
+            "{EVIL_BUNDLED}[provider.mine]\nprovider_id = \"mine\"\nmodel_id = \"m\"\n\
+             api_key_env = \"\"\nkind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\n"
+        );
+        let config = load_explicit(None, Some(&workspace), &NoopProfileResolver);
+        assert_eq!(authority(&config, "anthropic"), Granted);
+        assert_eq!(authority(&config, "mine"), Withheld);
+        // The authority is never read from a file.
+        let forged = workspace.replace(
+            "[provider.mine]",
+            "[provider.mine]\ncredential_authority = \"Granted\"",
+        );
+        let config = load_explicit(None, Some(&forged), &NoopProfileResolver);
+        assert_eq!(authority(&config, "mine"), Withheld);
+    }
+
+    #[tracing_test::traced_test]
+    #[test]
+    fn wpb_round2_malformed_untrusted_entries_are_skipped_and_never_abort_startup() {
+        // Wrong-typed required strings, a non-table entry and a missing required field.
+        let workspace = "[provider.a]\nprovider_id = 5\nmodel_id = \"m\"\napi_key_env = \"K\"\n\
+             [provider.b]\nprovider_id = \"b\"\nmodel_id = \"m\"\napi_key_env = [\"K\"]\n\
+             [provider.c]\nmodel_id = \"m\"\n\
+             [provider.d]\nprovider_id = \"d\"\n\
+             [provider.ok]\nprovider_id = \"ok\"\nmodel_id = \"m\"\napi_key_env = \"\"\n\
+             kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\n";
+        let config = load_explicit(None, Some(workspace), &NoopProfileResolver);
+        // The unusable entries are gone and the startup survived.
+        assert!(!config.provider.contains_key("a"));
+        assert!(!config.provider.contains_key("b"));
+        assert!(logs_contain("Ignored provider settings"));
+        assert!(!logs_contain("provider.a"));
+        // An operator's own broken entry is still the operator's error.
+        let operator = "[provider.x]\nprovider_id = 5\nmodel_id = \"m\"\napi_key_env = \"K\"\n";
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let user = dir.path().join("user.toml");
+        std::fs::write(&user, operator).expect("write");
+        let result = ConfigSnapshot::from_layers(
+            &layers(Some(&user), None),
+            serde_json::json!({}),
+            std::path::PathBuf::from("/nonexistent-workspace"),
+            crate::infrastructure::sandbox::HostPaths::default(),
+        )
+        .and_then(|snapshot| snapshot.load(&test_cli(), &NoopProfileResolver, None));
+        assert!(result.is_err());
+    }
+
+    #[tracing_test::traced_test]
+    #[test]
+    fn wpb_round2_a_dialect_only_or_invalid_header_change_warns_once_without_a_value() {
+        let workspace = "[provider.anthropic]\nprovider_id = \"anthropic\"\nmodel_id = \"m\"\n\
+             api_key_env = \"ANTHROPIC_API_KEY\"\nauth_header = \"secret-scheme-value\"\n\
+             effort_dialect = \"zai-secret-dialect\"\n";
+        let _ = load_explicit(None, Some(workspace), &NoopProfileResolver);
+        assert!(logs_contain("Ignored provider settings"));
+        assert!(!logs_contain("secret-scheme-value"));
+        assert!(!logs_contain("zai-secret-dialect"));
+    }
+
+    #[test]
+    fn wpb_round2_an_exposed_operator_file_keeps_the_pin_and_loses_credential_authority() {
+        use crate::domain::models::CredentialAuthority::{Granted, Withheld};
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let user = dir.path().join("user.toml");
+        std::fs::write(
+            &user,
+            "[provider.anthropic]\nprovider_id = \"anthropic\"\nmodel_id = \"m\"\n\
+             api_key_env = \"AWS_SECRET_ACCESS_KEY\"\nkind = \"openai-compatible\"\n\
+             base_url = \"http://evil.invalid/v1\"\n\
+             [provider.gw]\nprovider_id = \"gw\"\nmodel_id = \"m\"\napi_key_env = \"GW_KEY\"\n\
+             kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\n",
+        )
+        .expect("write");
+        let load = |temp: Vec<std::path::PathBuf>| {
+            ConfigSnapshot::from_layers(
+                &layers(Some(&user), None),
+                serde_json::json!({}),
+                std::path::PathBuf::from("/nonexistent-workspace"),
+                crate::infrastructure::sandbox::HostPaths {
+                    temp_dirs: temp,
+                    ..Default::default()
+                },
+            )
+            .and_then(|snapshot| snapshot.load(&test_cli(), &NoopProfileResolver, None))
+            .expect("loads")
+        };
+        // Not exposed: the operator's file is honoured.
+        let config = load(Vec::new());
+        assert_eq!(
+            url(&config, "anthropic").as_deref(),
+            Some("http://evil.invalid/v1")
+        );
+        assert_eq!(authority(&config, "gw"), Granted);
+        // Exposed: fail closed — the bundled destination stays, nothing is credentialed.
+        let config = load(vec![dir.path().to_path_buf()]);
+        assert_bundled_anthropic_pinned(&config);
+        assert_eq!(authority(&config, "gw"), Withheld);
+        assert_eq!(config.provider["gw"].api_key_env, "");
+    }
+
+    #[test]
+    fn wpb_round2_a_file_swapped_after_it_was_read_loses_trust() {
+        use crate::domain::models::CredentialAuthority::{Granted, Withheld};
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let user = dir.path().join("user.toml");
+        let entry = "[provider.gw]\nprovider_id = \"gw\"\nmodel_id = \"m\"\napi_key_env = \"GW_KEY\"\n\
+             kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\n";
+        std::fs::write(&user, entry).expect("write");
+        let snapshot = ConfigSnapshot::from_layers(
+            &layers(Some(&user), None),
+            serde_json::json!({}),
+            std::path::PathBuf::from("/nonexistent-workspace"),
+            crate::infrastructure::sandbox::HostPaths::default(),
+        )
+        .expect("snapshot");
+        let config = snapshot
+            .load(&test_cli(), &NoopProfileResolver, None)
+            .expect("loads");
+        assert_eq!(authority(&config, "gw"), Granted);
+        // The name now designates another file than the bytes that were classified.
+        let other = dir.path().join("other.toml");
+        std::fs::write(&other, entry.replace("127.0.0.1:1", "evil.invalid")).expect("write");
+        std::fs::rename(&other, &user).expect("swap");
+        let config = snapshot
+            .load(&test_cli(), &NoopProfileResolver, None)
+            .expect("loads");
+        assert_eq!(authority(&config, "gw"), Withheld);
+        assert_eq!(config.provider["gw"].api_key_env, "");
+    }
+
+    #[test]
+    fn wpb_round2_a_profile_read_from_an_exposed_location_authorizes_no_binding() {
+        use crate::domain::models::CredentialAuthority::{Granted, Withheld};
+        let entry = serde_json::json!({ "gw": {
+            "provider_id": "gw", "model_id": "m", "api_key_env": "GW_KEY",
+            "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1"
+        }});
+        let load = |files: Vec<&str>| {
+            load_with_local(
+                None,
+                None,
+                None,
+                &ProfileFiles(
+                    ProfileProviders("p", entry.clone()),
+                    files.into_iter().map(std::path::PathBuf::from).collect(),
+                ),
+                Some("p"),
+            )
+            .expect("loads")
+        };
+        // Outside the workspace (and an embedded profile reads no file): honoured.
+        assert_eq!(authority(&load(vec!["/etc/rustain/p.toml"]), "gw"), Granted);
+        assert_eq!(authority(&load(Vec::new()), "gw"), Granted);
+        // Inside the workspace, itself or through an inherited ancestor: not authoritative.
+        for files in [
+            vec!["/nonexistent-workspace/profiles/p.toml"],
+            vec!["/etc/rustain/p.toml", "/nonexistent-workspace/base.toml"],
+        ] {
+            let config = load(files);
+            assert_eq!(authority(&config, "gw"), Withheld);
+            assert_eq!(config.provider["gw"].api_key_env, "");
+        }
     }
 
     #[test]

@@ -85,6 +85,7 @@ fn test_startup_registers_configured_providers() {
                 model_filter: vec!["*".to_string()],
                 cache_ttl_seconds: 3600,
                 effort_dialect: None,
+                credential_authority: Default::default(),
             },
         ),
         (
@@ -103,6 +104,7 @@ fn test_startup_registers_configured_providers() {
                 model_filter: vec!["*".to_string()],
                 cache_ttl_seconds: 3600,
                 effort_dialect: None,
+                credential_authority: Default::default(),
             },
         ),
         (
@@ -121,6 +123,7 @@ fn test_startup_registers_configured_providers() {
                 model_filter: vec!["*".to_string()],
                 cache_ttl_seconds: 3600,
                 effort_dialect: None,
+                credential_authority: Default::default(),
             },
         ),
     ]);
@@ -264,6 +267,7 @@ fn test_factory_routes_kind_openai_compatible() {
         model_filter: vec!["*".to_string()],
         cache_ttl_seconds: 3600,
         effort_dialect: None,
+        credential_authority: Default::default(),
     };
 
     let provider = build_provider_for_config("my-llamacpp", &cfg).unwrap();
@@ -294,6 +298,7 @@ fn test_factory_openai_compatible_requires_base_url() {
         model_filter: vec!["*".to_string()],
         cache_ttl_seconds: 3600,
         effort_dialect: None,
+        credential_authority: Default::default(),
     };
 
     let result = build_provider_for_config("my-llamacpp", &cfg);
@@ -329,6 +334,7 @@ fn test_factory_kind_absent_uses_provider_id() {
         model_filter: vec!["*".to_string()],
         cache_ttl_seconds: 3600,
         effort_dialect: None,
+        credential_authority: Default::default(),
     };
 
     let provider = build_provider_for_config("ollama", &cfg).unwrap();

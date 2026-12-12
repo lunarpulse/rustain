@@ -66,6 +66,21 @@ impl<'de> Deserialize<'de> for EffortDialect {
     }
 }
 
+/// Whether a provider entry may be given a credential the user holds: an env
+/// variable it names, or a stored login. Set by the configuration loader only,
+/// never read from a file: an entry that only a workspace, local-override or
+/// unselected-profile layer defines is `Withheld`, so it can neither reach a
+/// stored login nor a credential variable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CredentialAuthority {
+    /// Defined or pinned by operator-owned layers, the bundled table or an
+    /// operator-selected profile.
+    #[default]
+    Granted,
+    /// Defined by untrusted layers alone: no credential of any kind.
+    Withheld,
+}
+
 /// Configuration for a single LLM provider.
 ///
 /// `api_key_env` names an environment variable — the adapter reads
@@ -112,6 +127,9 @@ pub struct ProviderConfig {
     /// a built-in kind keeps its own dialect.
     #[serde(default)]
     pub effort_dialect: Option<EffortDialect>,
+    /// Loader-assigned, never serialized: see [`CredentialAuthority`].
+    #[serde(skip)]
+    pub credential_authority: CredentialAuthority,
 }
 
 impl ProviderConfig {

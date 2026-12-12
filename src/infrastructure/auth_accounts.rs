@@ -409,6 +409,7 @@ mod tests {
             model_filter: vec![],
             cache_ttl_seconds: 0,
             effort_dialect: None,
+            credential_authority: Default::default(),
         }
     }
 
