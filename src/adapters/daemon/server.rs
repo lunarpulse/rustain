@@ -1431,6 +1431,10 @@ struct ApprovalIssues {
     /// Sender-consent replies retain their legacy idempotent/no-reply behavior,
     /// even after the card retires. Keep only identity, never its input or card.
     consent_ids: std::collections::HashSet<crate::domain::models::RequestId>,
+    /// Requests last seen while the registered writer was not yet approval-ready:
+    /// only these get the bounded never-issued settlement. A card whose delivery
+    /// failed on a ready writer (full queue) stays deliberately retained.
+    unready: std::collections::HashSet<crate::domain::models::RequestId>,
     /// Requests with a bounded never-issued settlement already scheduled.
     settling: std::collections::HashSet<crate::domain::models::RequestId>,
 }
@@ -4946,8 +4950,10 @@ async fn issue_tool_approval(
         }
         issues.issued.insert(id.clone(), None);
         if !writer.approval_ready {
+            issues.unready.insert(id.clone());
             return None;
         }
+        issues.unready.remove(id);
         writer.id
     };
     let serialized =
@@ -5058,6 +5064,7 @@ async fn issue_and_dispatch(
     let never_issued = {
         let mut issues = gate.issues.lock().await;
         issues.issued.get(id) == Some(&None)
+            && issues.unready.contains(id)
             && !issues.deciding.contains(id)
             && !gate.shutdown.is_cancelled()
             && issues.settling.insert(id.clone())
@@ -5288,6 +5295,7 @@ async fn close_tool_approval(
 ) {
     let mut issues = gate.issues.lock().await;
     issues.deciding.remove(id);
+    issues.unready.remove(id);
     if let Some(Some(conn_id)) = issues.issued.remove(id) {
         let mut registry = registry.lock().await;
         if let Some(conn) = registry.conns.iter().find(|conn| conn.id == conn_id) {
