@@ -485,12 +485,18 @@ impl ChannelApprovalBroker {
             if state.failures.get(from).copied().unwrap_or(0) >= self.policy.max_failures {
                 return ReplyOutcome::Ignored(IgnoreReason::LockedOut);
             }
-            let matched = state
+            // Only a mismatch against an outstanding handle this sender owns is
+            // charged to the lockout; a stale, retired or someone else's handle
+            // gets the same fixed answer without counting.
+            let owned = state
                 .challenges
                 .get(&handle)
-                .is_some_and(|c| c.recipient == *from && ct_eq(&c.code, &code));
+                .filter(|c| c.recipient == *from);
+            let matched = owned.is_some_and(|c| ct_eq(&c.code, &code));
             if !matched {
-                *state.failures.entry(from.clone()).or_default() += 1;
+                if owned.is_some() {
+                    *state.failures.entry(from.clone()).or_default() += 1;
+                }
                 return ReplyOutcome::Ignored(IgnoreReason::NoMatchingChallenge);
             }
             // Consume before the runtime is touched: a replay finds nothing.
@@ -740,12 +746,14 @@ fn bounded_summary(tool: &str, input: &serde_json::Value) -> Option<String> {
         .filter(|c| !matches!(c, '<' | '>' | '&' | '@'))
         .collect();
     let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    // Validate what will actually be DISPLAYED: a target whose first line is
-    // empty renders as a bare `…`, which names nothing.
-    if !cleaned.chars().any(char::is_alphanumeric) {
+    // Validate what will actually be DISPLAYED: the retained slice (after the
+    // cut, before the `…` marker) must name something. An empty first line, a
+    // markup-only path, or a name that starts only after the cut renders as bare
+    // punctuation and is refused.
+    let mut out: String = cleaned.chars().take(SUMMARY_MAX_CHARS).collect();
+    if !out.chars().any(char::is_alphanumeric) {
         return None;
     }
-    let mut out: String = cleaned.chars().take(SUMMARY_MAX_CHARS).collect();
     if cleaned.chars().count() > SUMMARY_MAX_CHARS {
         out.push('…');
     }
@@ -1039,10 +1047,12 @@ mod tests {
         let (rt, broker) = mk(two_allowed().with_max_failures(3));
         let (id, _rx) = pend(&rt, "Write", ToolRisk::Standard).await;
         let c = broker.offer(&id, &alice(), now()).await.unwrap();
+        let handle = code_in(&c.prompt).split_once(' ').unwrap().0.to_owned();
+        // Wrong codes against the sender's own outstanding handle are charged.
         for _ in 0..3 {
             assert_eq!(
                 broker
-                    .handle_reply(&alice(), "!approve 999 RSC-AAAAAAAA", now())
+                    .handle_reply(&alice(), &format!("!approve {handle} RSC-AAAAAAAA"), now())
                     .await,
                 ReplyOutcome::Ignored(IgnoreReason::NoMatchingChallenge)
             );
@@ -1256,6 +1266,64 @@ mod tests {
         let c = broker.offer(&id, &alice(), now()).await.unwrap();
         broker.retire_exposed_codes(&bob(), &format!("fwd: {}", code_in(&c.prompt)), now());
         assert_eq!(broker.outstanding(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_name_that_starts_after_the_display_cut_is_refused() {
+        let (rt, broker) = mk(two_allowed());
+        let path = format!("{}name.rs", "/".repeat(SUMMARY_MAX_CHARS + 5));
+        let (id, _rx) = rt
+            .request(
+                ApprovalSource::ForegroundTurn {
+                    conversation_id: "c".into(),
+                },
+                "Write".into(),
+                serde_json::json!({"file_path": path}),
+                ToolRisk::Standard,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(
+            broker
+                .offer(&id.unwrap(), &alice(), now())
+                .await
+                .unwrap_err(),
+            OfferError::NoSummary
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_or_foreign_handles_never_count_toward_lockout() {
+        let (rt, broker) = mk(two_allowed().with_max_failures(2));
+        let (id, _rx) = pend(&rt, "Write", ToolRisk::Standard).await;
+        let c = broker.offer(&id, &alice(), now()).await.unwrap();
+        let both = code_in(&c.prompt);
+        let (h, code) = both.split_once(' ').unwrap();
+        // Many exact replies to handles that do not exist (retired/stale): fixed
+        // answer, no charge.
+        for n in 100..110 {
+            assert_eq!(
+                broker
+                    .handle_reply(&alice(), &format!("!approve {n} {code}"), now())
+                    .await,
+                ReplyOutcome::Ignored(IgnoreReason::NoMatchingChallenge)
+            );
+        }
+        // Bob replying to Alice's handle is not charged to either of them.
+        for _ in 0..5 {
+            assert_eq!(
+                broker
+                    .handle_reply(&bob(), &format!("!approve {h} {code}"), now())
+                    .await,
+                ReplyOutcome::Ignored(IgnoreReason::NoMatchingChallenge)
+            );
+        }
+        // Alice still works: she was never locked out.
+        let out = broker
+            .handle_reply(&alice(), &format!("!approve {h} {code}"), now())
+            .await;
+        assert!(matches!(out, ReplyOutcome::Decided(_)), "{out:?}");
     }
 
     #[tokio::test]
