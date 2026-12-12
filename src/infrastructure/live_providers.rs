@@ -284,6 +284,11 @@ impl LiveProviders {
             let mut discovery = Vec::clone(&self.discovery.load());
             let mut catalogue = Vec::clone(&self.catalogue.load());
             for (entry, gated) in &mut gated {
+                self.registry.set_withheld(
+                    &entry.id,
+                    entry.cfg.credential_authority
+                        == crate::domain::models::CredentialAuthority::Withheld,
+                );
                 apply_gated(&self.registry, &self.router, &entry.id, gated);
                 let (entry, gated) = (&*entry, &*gated);
                 match gated {
@@ -393,6 +398,9 @@ impl crate::domain::ports::ProviderInfoPort for LiveProviders {
     }
     fn list_providers(&self) -> Vec<crate::domain::models::provider::ProviderDescriptor> {
         self.registry.list_providers()
+    }
+    fn is_workspace_defined(&self, provider_id: &str) -> bool {
+        self.registry.is_withheld(provider_id)
     }
     fn list_models_by_provider(
         &self,

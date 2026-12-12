@@ -60,6 +60,12 @@ pub trait ProviderInfoPort: Send + Sync {
         None
     }
 
+    /// Whether the provider is defined only by a workspace-level layer (no
+    /// credential authority): never a fallback, bare-id or automatic target.
+    fn is_workspace_defined(&self, _provider_id: &str) -> bool {
+        false
+    }
+
     /// Get a clone-able handle to a specific provider's `StreamingProvider`
     /// impl. Used for spawn-bearing handlers (health-check, compaction) that
     /// pass the provider into a spawned task at the dispatch site.

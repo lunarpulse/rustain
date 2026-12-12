@@ -133,6 +133,11 @@ pub fn discovery_fingerprint(
     use crate::adapters::model_catalog_cache::{ScopeCredential, credential_scope};
     use crate::domain::services::key_cascade::SelectionMaterial;
     let context = discovery_scope_context(rows_key, cfg, provider);
+    // A workspace-defined entry has no credential: its scope is keyless, and neither the
+    // adapter nor the store is asked.
+    if cfg.credential_authority == crate::domain::models::CredentialAuthority::Withheld {
+        return credential_scope(&context, ScopeCredential::Keyless);
+    }
     if let Some(scope) = provider.discovery_credential_fingerprint(&context) {
         return scope;
     }

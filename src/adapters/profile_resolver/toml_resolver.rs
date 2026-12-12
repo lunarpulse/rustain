@@ -64,6 +64,27 @@ impl FileSystemProfileSource {
         }
     }
 
+    /// Read through ONE descriptor and record, with the name, the path of the file that
+    /// descriptor really is (symlinks resolved at open time), so an exposure decision
+    /// is made on what was read and not on a later look-up of the name.
+    fn read_opened(&self, path: &std::path::Path) -> std::io::Result<String> {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path)?;
+        #[cfg(target_os = "linux")]
+        let resolved = {
+            use std::os::fd::AsRawFd;
+            std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let resolved = std::fs::canonicalize(path).ok();
+        let mut content = String::new();
+        file.read_to_string(&mut content)?;
+        if let Some(resolved) = resolved {
+            self.record(&resolved);
+        }
+        Ok(content)
+    }
+
     fn record(&self, path: &std::path::Path) {
         self.read.borrow_mut().push(path.to_path_buf());
     }
@@ -82,7 +103,7 @@ impl LoaderProfileSource for FileSystemProfileSource {
 
         let user_path = self.config_dir.join(format!("{name}.toml"));
         if user_path.exists() {
-            match std::fs::read_to_string(&user_path) {
+            match self.read_opened(&user_path) {
                 Ok(content) => {
                     if content.len() > MAX_PROFILE_SIZE {
                         tracing::warn!(
@@ -111,7 +132,7 @@ impl LoaderProfileSource for FileSystemProfileSource {
             .join("community")
             .join(format!("{name}.toml"));
         if community_path.exists() {
-            match std::fs::read_to_string(&community_path) {
+            match self.read_opened(&community_path) {
                 Ok(content) => {
                     if content.len() > MAX_PROFILE_SIZE {
                         tracing::warn!(
@@ -580,6 +601,35 @@ mod tests {
         let tmpdir = make_tempdir();
         let result = TomlProfileResolver::new("nonexistent", tmpdir.path().to_path_buf());
         assert!(result.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_files_name_the_file_the_descriptor_really_opened_and_the_whole_extends_chain() {
+        let profiles = make_tempdir();
+        let elsewhere = make_tempdir();
+        let toml = "name = \"custom-coding\"\nextends = \"inherited\"\n[persona]\n\
+                    adapter = \"personal-assistant\"\n[memory]\nadapter = \"daily-log\"\n\
+                    [session]\nadapter = \"workspace\"\n[tools]\nadapter = \"builtin-full\"\n";
+        let real = elsewhere.path().join("real.toml");
+        std::fs::write(&real, toml).unwrap();
+        std::os::unix::fs::symlink(&real, profiles.path().join("custom-coding.toml")).unwrap();
+        // The inherited ancestor is a plain file in the profiles directory.
+        std::fs::write(
+            profiles.path().join("inherited.toml"),
+            "name = \"inherited\"\nextends = \"base\"\n[persona]\nadapter = \"personal-assistant\"\n",
+        )
+        .unwrap();
+        let resolver =
+            TomlProfileResolver::new("custom-coding", profiles.path().to_path_buf()).unwrap();
+        let files = resolver.source_files();
+        let real = std::fs::canonicalize(&real).unwrap();
+        assert!(files.contains(&real), "the symlink target is reported");
+        assert!(files.contains(&profiles.path().join("inherited.toml")));
+        // An embedded profile reads no file.
+        let embedded =
+            TomlProfileResolver::new("coding", make_tempdir().path().to_path_buf()).unwrap();
+        assert!(embedded.source_files().is_empty());
     }
 
     #[test]

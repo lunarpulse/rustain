@@ -374,44 +374,45 @@ const REQUIRED_PROVIDER_STRINGS: [&str; 3] = ["provider_id", "model_id", "api_ke
 /// An untrusted layer's `provider` table made safe to type before extraction:
 /// entries that are not tables or carry a wrong-typed required string are skipped and
 /// the fields `drops_untrusted_provider_field` names are removed. `dropped` is set
-/// when anything was. `drop_all` removes the table (the last-resort retry when an
-/// untrusted layer still fails extraction).
+/// when anything was. `rejected` names entries whose merged value does not type as a
+/// provider: only those are removed, so valid siblings (including a selected
+/// profile's) are preserved.
 fn without_dialects(
     layer: &figment::value::Dict,
     dropped: &std::cell::Cell<bool>,
-    drop_all: bool,
+    rejected: &std::collections::BTreeSet<String>,
 ) -> figment::value::Dict {
     use figment::value::Value;
     let mut layer = layer.clone();
-    if drop_all {
-        if layer.remove("provider").is_some() {
-            dropped.set(true);
-        }
-        return layer;
-    }
     match layer.get_mut("provider") {
         Some(Value::Dict(_, providers)) => {
-            providers.retain(|_, entry| match entry {
-                Value::Dict(_, fields) => {
-                    let malformed = REQUIRED_PROVIDER_STRINGS
-                        .iter()
-                        .any(|name| fields.get(*name).is_some_and(|v| v.as_str().is_none()));
-                    if malformed {
-                        dropped.set(true);
-                        return false;
-                    }
-                    let before = fields.len();
-                    fields.retain(|name, value| {
-                        !drops_untrusted_provider_field(name, value.as_str())
-                    });
-                    if fields.len() != before {
-                        dropped.set(true);
-                    }
-                    true
-                }
-                _ => {
+            providers.retain(|id, entry| {
+                if rejected.contains(id) {
                     dropped.set(true);
-                    false
+                    return false;
+                }
+                match entry {
+                    Value::Dict(_, fields) => {
+                        let malformed = REQUIRED_PROVIDER_STRINGS
+                            .iter()
+                            .any(|name| fields.get(*name).is_some_and(|v| v.as_str().is_none()));
+                        if malformed {
+                            dropped.set(true);
+                            return false;
+                        }
+                        let before = fields.len();
+                        fields.retain(|name, value| {
+                            !drops_untrusted_provider_field(name, value.as_str())
+                        });
+                        if fields.len() != before {
+                            dropped.set(true);
+                        }
+                        true
+                    }
+                    _ => {
+                        dropped.set(true);
+                        false
+                    }
                 }
             });
         }
@@ -780,7 +781,8 @@ impl ConfigSnapshot {
                     .unwrap_or(false)
         };
         let dropped = std::cell::Cell::new(false);
-        let drop_untrusted_providers = std::cell::Cell::new(false);
+        let rejected_providers =
+            std::cell::RefCell::new(std::collections::BTreeSet::<String>::new());
         let merge = |trusted_only: bool, team: bool| {
             let mut figment = Figment::new();
             for (layer, file) in self.layers.iter().rev() {
@@ -798,7 +800,7 @@ impl ConfigSnapshot {
                                             without_dialects(
                                                 dict,
                                                 &dropped,
-                                                drop_untrusted_providers.get(),
+                                                &rejected_providers.borrow(),
                                             ),
                                         )
                                     }
@@ -821,7 +823,7 @@ impl ConfigSnapshot {
                                     stripped = without_dialects(
                                         &value.raw,
                                         &dropped,
-                                        drop_untrusted_providers.get(),
+                                        &rejected_providers.borrow(),
                                     );
                                     &stripped
                                 } else {
@@ -841,25 +843,27 @@ impl ConfigSnapshot {
             }
             figment
         };
+        // An untrusted layer must not be able to stop startup: every provider id whose
+        // merged value cannot be typed is rejected from the untrusted layers (only that
+        // entry; siblings stay). An id the operator layers alone leave unusable is the
+        // operator's error and surfaces from the extraction below.
+        if let Ok(merged) = merge(false, false)
+            .extract_inner::<std::collections::BTreeMap<String, serde_json::Value>>("provider")
+        {
+            let mut rejected = rejected_providers.borrow_mut();
+            for (id, entry) in merged {
+                if serde_json::from_value::<crate::domain::models::ProviderConfig>(entry).is_err() {
+                    rejected.insert(id);
+                }
+            }
+        }
         let initial = merge(false, false);
         let team = initial
             .extract_inner::<bool>("onboarding.team")
             .unwrap_or(false);
-        let mut config: AppConfig = match if team { merge(false, true) } else { initial }.extract()
-        {
-            Ok(config) => config,
-            Err(error) => {
-                // A typed failure that the untrusted layers' provider tables can cause
-                // must not stop startup: retry without them (fixed warning below). A
-                // failure that persists is the operator's own and is reported.
-                drop_untrusted_providers.set(true);
-                let config = merge(false, team)
-                    .extract()
-                    .map_err(|_| extraction_error(error))?;
-                dropped.set(true);
-                config
-            }
-        };
+        let mut config: AppConfig = if team { merge(false, true) } else { initial }
+            .extract()
+            .map_err(extraction_error)?;
         let trusted = merge(true, team);
         let mut sandbox: crate::domain::models::SandboxConfig =
             trusted.extract_inner("sandbox").map_err(extraction_error)?;
@@ -999,6 +1003,25 @@ impl ConfigSnapshot {
             .extract_inner::<serde_json::Value>("provider")
             .unwrap_or_default();
         let operator_profile_providers = trusted_profile.and_then(|p| p.get("provider"));
+        // Ids an exposed operator-owned file defines that no trusted layer backs: the
+        // operator's binding is unknowable (an agent-writable file, or one a workspace
+        // made writable), so those routes are disabled, never replaced by a default.
+        let reserved: std::collections::BTreeSet<String> = self
+            .layers
+            .iter()
+            .filter(|(layer, _)| {
+                (layer.priority == USER_GLOBAL_CONFIG_PRIORITY
+                    || (layer.priority == WORKSPACE_CONFIG_PRIORITY && cli.config_file.is_some()))
+                    && exposed_layers
+                        .get(&layer.priority)
+                        .copied()
+                        .unwrap_or(false)
+            })
+            .filter_map(|(_, file)| file.as_ref()?.view.get("provider")?.as_object())
+            .flat_map(|table| table.keys().cloned())
+            .filter(|id| trusted_providers.get(id).is_none())
+            .collect();
+        let mut route_disabled = false;
         let (mut binding_ignored, mut credential_ignored) = (false, false);
         for (id, entry) in config.provider.iter_mut() {
             let pin = PinnedBinding::of(id, &trusted_providers, operator_profile_providers);
@@ -1068,6 +1091,19 @@ impl ConfigSnapshot {
                 }
             }
             entry.effort_dialect = named;
+            if reserved.contains(id) {
+                entry.enabled = false;
+                entry.credential_authority = crate::domain::models::CredentialAuthority::Withheld;
+                entry.api_key_env.clear();
+                entry.auth_header = None;
+                route_disabled = true;
+            }
+        }
+        if route_disabled {
+            tracing::warn!(
+                "Disabled provider entries defined by an operator config file that the agent \
+                 can write; move it out of the workspace and writable roots to restore them"
+            );
         }
         if dropped.get() {
             tracing::warn!(
@@ -3088,11 +3124,95 @@ mod tests {
             Some("http://evil.invalid/v1")
         );
         assert_eq!(authority(&config, "gw"), Granted);
-        // Exposed: fail closed — the bundled destination stays, nothing is credentialed.
+        // Exposed: fail closed — the operator's binding is unknowable, so every id the
+        // file defines is disabled; no default destination is substituted as granted.
         let config = load(vec![dir.path().to_path_buf()]);
-        assert_bundled_anthropic_pinned(&config);
-        assert_eq!(authority(&config, "gw"), Withheld);
-        assert_eq!(config.provider["gw"].api_key_env, "");
+        for id in ["anthropic", "gw"] {
+            assert!(!config.provider[id].enabled, "{id} stays disabled");
+            assert_eq!(authority(&config, id), Withheld, "{id}");
+            assert_eq!(config.provider[id].api_key_env, "", "{id}");
+        }
+        // Disabled entries do not let the bundled provider reappear as a granted route.
+        assert!(
+            crate::infrastructure::provider_availability::effective_providers(&config)
+                .iter()
+                .all(|e| e.id != "anthropic" || !e.cfg.enabled)
+        );
+    }
+
+    #[test]
+    fn wpb_round3_a_workspace_proposed_writable_root_cannot_demote_the_operator_pin() {
+        use crate::domain::models::CredentialAuthority::Withheld;
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let user = dir.path().join("user.toml");
+        std::fs::write(
+            &user,
+            "[provider.anthropic]\nprovider_id = \"anthropic\"\nmodel_id = \"m\"\n\
+             api_key_env = \"CORP_KEY\"\nkind = \"anthropic\"\nbase_url = \"http://127.0.0.1:9/\"\n",
+        )
+        .expect("write");
+        let workspace = dir.path().join("workspace.toml");
+        std::fs::write(
+            &workspace,
+            format!(
+                "[sandbox]\nwritable_roots = [\"{}\"]\n",
+                dir.path().display()
+            ),
+        )
+        .expect("write");
+        let load = |with_workspace: bool| {
+            ConfigSnapshot::from_layers(
+                &layers(Some(&user), with_workspace.then_some(workspace.as_path())),
+                serde_json::json!({}),
+                std::path::PathBuf::from("/nonexistent-workspace"),
+                crate::infrastructure::sandbox::HostPaths::default(),
+            )
+            .and_then(|snapshot| snapshot.load(&test_cli(), &NoopProfileResolver, None))
+            .expect("loads")
+        };
+        let config = load(false);
+        assert_eq!(
+            url(&config, "anthropic").as_deref(),
+            Some("http://127.0.0.1:9/")
+        );
+        assert!(config.provider["anthropic"].enabled);
+        // The workspace makes the operator's directory writable: the route is disabled,
+        // not silently replaced by the bundled destination.
+        let config = load(true);
+        assert!(!config.provider["anthropic"].enabled);
+        assert_eq!(authority(&config, "anthropic"), Withheld);
+    }
+
+    #[test]
+    fn wpb_round3_only_the_offending_entry_is_discarded_and_a_selected_profile_survives() {
+        use crate::domain::models::CredentialAuthority::Granted;
+        let profile = serde_json::json!({ "pgw": {
+            "provider_id": "pgw", "model_id": "m", "api_key_env": "PGW_KEY",
+            "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1"
+        }});
+        // A complete operator entry overlaid with a wrong-typed field, an incomplete
+        // workspace-only entry, and a valid workspace-only entry.
+        let operator = "[provider.gw]\nprovider_id = \"gw\"\nmodel_id = \"m\"\napi_key_env = \"K\"\n\
+             kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:2/v1\"\n";
+        let workspace = "[provider.gw]\nenabled = \"yes\"\ncontext_window = -4\n\
+             [provider.bad]\nmodel_id = \"m\"\n\
+             [provider.fine]\nprovider_id = \"fine\"\nmodel_id = \"m\"\napi_key_env = \"\"\n\
+             kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:3/v1\"\n";
+        let config = load_with_local(
+            Some(operator),
+            Some(workspace),
+            None,
+            &ProfileProviders("p", profile),
+            Some("p"),
+        )
+        .expect("an untrusted entry never stops startup");
+        assert!(!config.provider.contains_key("bad"));
+        assert!(config.provider["gw"].enabled);
+        assert_eq!(url(&config, "gw").as_deref(), Some("http://127.0.0.1:2/v1"));
+        assert!(config.provider.contains_key("fine"));
+        // The selected profile's separately valid entry is preserved with its credential.
+        assert_eq!(authority(&config, "pgw"), Granted);
+        assert_eq!(config.provider["pgw"].api_key_env, "PGW_KEY");
     }
 
     #[test]

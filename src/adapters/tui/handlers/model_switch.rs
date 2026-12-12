@@ -387,9 +387,11 @@ pub async fn handle_apply_startup_provider_fallback(
         return HandlerOutcome::Quiet;
     }
 
+    // Only destinations the user (or an operator layer) authorized: a
+    // workspace-defined provider is never a fallback.
     let mut healthy_ids: Vec<String> = providers
         .iter()
-        .filter(|p| p.healthy)
+        .filter(|p| p.healthy && !info.is_workspace_defined(&p.provider_id))
         .map(|p| p.provider_id.clone())
         .collect();
     healthy_ids.sort();
@@ -530,5 +532,72 @@ mod tests {
         // Control: 900 tokens, no cache, fits.
         let state = switch_with_usage(900, None).await;
         assert!(state.model_selector.pending_context_warning.is_none());
+    }
+
+    /// Active `a` is unhealthy; `ws` (workspace-defined) and `ok` are healthy.
+    struct Fallbacks {
+        chosen: std::sync::OnceLock<String>,
+        authorized_healthy: bool,
+    }
+    impl ProviderInfoPort for Fallbacks {
+        fn active_delegate_id(&self) -> String {
+            "a".into()
+        }
+        fn get_model(&self, _: &str, _: &str) -> Option<ModelDescriptor> {
+            None
+        }
+        fn get_model_provider(&self, _: &str, _: Option<&str>) -> Option<String> {
+            None
+        }
+        fn list_providers(&self) -> Vec<ProviderDescriptor> {
+            let provider = |id: &str, healthy: bool| ProviderDescriptor {
+                provider_id: id.into(),
+                healthy,
+                model_count: 1,
+                display_name: id.into(),
+            };
+            vec![
+                provider("a", false),
+                provider("ok", self.authorized_healthy),
+                provider("aaa-ws", true),
+            ]
+        }
+        fn is_workspace_defined(&self, id: &str) -> bool {
+            id == "aaa-ws"
+        }
+        fn list_models_by_provider(&self, _: &str) -> Vec<ModelDescriptor> {
+            vec![]
+        }
+        fn get_provider(&self, _: &str) -> Option<Arc<dyn StreamingProvider>> {
+            None
+        }
+        fn set_active_provider(&self, id: &str) -> Result<(), ProviderError> {
+            let _ = self.chosen.set(id.to_owned());
+            Ok(())
+        }
+        fn now_unix(&self) -> i64 {
+            0
+        }
+        fn today_start_unix_ms(&self) -> i64 {
+            0
+        }
+    }
+
+    #[tokio::test]
+    async fn the_startup_fallback_never_activates_a_workspace_defined_provider() {
+        // `aaa-ws` sorts first and is healthy, but only `ok` is an authorized fallback.
+        let info = Fallbacks {
+            chosen: Default::default(),
+            authorized_healthy: true,
+        };
+        handle_apply_startup_provider_fallback(&mut TuiState::new(80, 24), &info).await;
+        assert_eq!(info.chosen.get().map(String::as_str), Some("ok"));
+        // With no authorized healthy provider the router is left alone.
+        let info = Fallbacks {
+            chosen: Default::default(),
+            authorized_healthy: false,
+        };
+        handle_apply_startup_provider_fallback(&mut TuiState::new(80, 24), &info).await;
+        assert_eq!(info.chosen.get(), None);
     }
 }

@@ -1007,7 +1007,7 @@ pub async fn run() -> Result<()> {
         let provider_layer = init_provider_layer(&app_config);
         let provider_pairs: Vec<(String, Option<Arc<dyn StreamingProvider>>)> = provider_layer
             .registry
-            .iter_provider_arcs()
+            .iter_probeable_arcs()
             .into_iter()
             .map(|(id, provider)| (id, Some(provider)))
             .collect();
@@ -1761,7 +1761,8 @@ pub async fn run() -> Result<()> {
     // Health checks are independent: six configured accounts still cost one timeout.
     let health = futures::future::join_all(
         provider_registry
-            .iter_provider_arcs()
+            // A workspace-defined endpoint is not contacted before the user selects it.
+            .iter_probeable_arcs()
             .into_iter()
             .map(|(id, provider)| async move { (id, provider.health_check().await) }),
     )
@@ -3312,6 +3313,10 @@ pub fn init_provider_layer(app_config: &crate::domain::models::AppConfig) -> Pro
     let mut anthropic_routed = false;
     for entry in entries.into_iter().filter(|entry| entry.cfg.enabled) {
         let gated = gate_entry(&entry, &snapshot, app_config);
+        provider_registry.set_withheld(
+            &entry.id,
+            entry.cfg.credential_authority == CredentialAuthority::Withheld,
+        );
         apply_gated(&provider_registry, &router, &entry.id, &gated);
         match gated {
             Gated::Locked { .. } => {}

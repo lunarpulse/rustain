@@ -43,11 +43,18 @@ when it needs a key. A profile you selected yourself (`--profile`,
 `RUSTAIN_PROFILE`, or `active_profile` in an operator-owned layer) keeps the entries
 it defines.
 
+A workspace-defined provider is also never a fallback or automatic target: the
+startup fallback and ACP session start skip it, a bare model id never resolves to it
+(choose it as `provider/model`), and it is not health-checked, probed by `doctor` or
+discovered until you select it.
+
 Trust follows the bytes that were read. A config file or profile that lies inside the
 workspace, in a temp directory, behind a symlink into one, or that was replaced after
 it was read (including `--config-file ./x.toml`) is not operator-owned for these
-rules: a bundled provider keeps its bundled destination and an entry defined only
-there becomes workspace-defined. Put operator configuration in your user config
+rules: the provider ids that file defines are disabled (a destination you did not
+vouch for is never substituted with a default one), and a warning says so. This also
+happens when a workspace file makes your config directory writable via
+`[sandbox] writable_roots`. Put operator configuration in your user config
 directory. A malformed or non-string provider value in an untrusted layer is skipped
 with a warning and never stops startup.
 

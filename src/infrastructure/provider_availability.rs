@@ -102,6 +102,8 @@ impl EffectiveProvider {
                 && providers::lookup(&self.id).is_some_and(|meta| {
                     meta.requires_key
                         && self.kind() == meta.id
+                        // The operator's stored-row selector is part of the binding.
+                        && self.cfg.provider_id == meta.id
                         && self.cfg.api_key_env == meta.api_key_env
                         && self.cfg.base_url.is_none()
                         && self.cfg.auth_header.is_none()
@@ -358,5 +360,45 @@ mod credential_authority_tests {
         let entry = entries.iter().find(|e| e.id == "anthropic").unwrap();
         assert!(!entry.follows_bundled_policy());
         assert_eq!(entry.env_vars(), ["MY_GATEWAY_KEY"]);
+    }
+
+    #[test]
+    fn an_operators_row_selector_is_part_of_the_bundled_binding() {
+        let mut own = config_entry("anthropic", "anthropic", "ANTHROPIC_API_KEY");
+        own.provider_id = "work-anthropic".into();
+        let entries = effective(vec![("anthropic", own)]);
+        let entry = entries.iter().find(|e| e.id == "anthropic").unwrap();
+        assert!(!entry.follows_bundled_policy());
+        assert_eq!(entry.rows_key(), "work-anthropic");
+    }
+
+    #[test]
+    fn a_withheld_entry_has_a_keyless_scope_and_serves_no_account() {
+        let mut cfg = config_entry("mine", "openai-compatible", "");
+        cfg.credential_authority = CredentialAuthority::Withheld;
+        cfg.base_url = Some("http://127.0.0.1:1/v1".to_owned().into());
+        let provider = crate::adapters::noop::ModelsProvider::new("mine", &["m"]);
+        let withheld =
+            super::super::provider_factory::discovery_fingerprint("mine", &["X"], &cfg, &provider);
+        let keyless = crate::adapters::model_catalog_cache::credential_scope(
+            &super::super::provider_factory::discovery_scope_context("mine", &cfg, &provider),
+            crate::adapters::model_catalog_cache::ScopeCredential::Keyless,
+        );
+        assert_eq!(withheld, keyless);
+        // Accounts are never reported as served by a withheld reader.
+        let mut keyed = cfg.clone();
+        keyed.api_key_env = "X".into();
+        let mut config = AppConfig::default();
+        config.provider.insert("mine".into(), keyed.clone());
+        let env = |name: &str| (name == "X").then(|| "secret".to_owned());
+        let accounts =
+            super::super::auth_accounts::describe(&AuthSnapshot::default(), &config, "mine", &env);
+        assert!(accounts.served.is_none());
+        // Control: the same entry with authority is served by the variable.
+        keyed.credential_authority = CredentialAuthority::Granted;
+        config.provider.insert("mine".into(), keyed);
+        let accounts =
+            super::super::auth_accounts::describe(&AuthSnapshot::default(), &config, "mine", &env);
+        assert!(accounts.served.is_some());
     }
 }

@@ -426,11 +426,18 @@ impl RustainAcpAgent {
         (out, images)
     }
 
+    /// The session's starting model. Models of workspace-defined providers are never
+    /// candidates: only a provider-qualified selection can reach one.
     fn initial_model_selection(
         provider: &Arc<dyn StreamingProvider>,
         model_override: Option<&str>,
+        withheld: &dyn Fn(&str) -> bool,
     ) -> Option<(String, String)> {
-        let models = provider.list_models();
+        let models: Vec<_> = provider
+            .list_models()
+            .into_iter()
+            .filter(|model| !withheld(&model.provider_id))
+            .collect();
         if models.is_empty() {
             return None;
         }
@@ -1407,7 +1414,9 @@ impl RustainAcpAgent {
         // a binding record just to remember a dropdown is rejected; recover
         // from the configured/first model. Set the router if registered.
         let selected =
-            Self::initial_model_selection(&core.provider, self.model_override.as_deref());
+            Self::initial_model_selection(&core.provider, self.model_override.as_deref(), &|id| {
+                core.registry.is_withheld(id)
+            });
         if let Some((provider_id, _)) = selected.as_ref() {
             if core
                 .registry
@@ -1665,7 +1674,9 @@ impl acp::Agent for RustainAcpAgent {
         }
         let storage = core.storage.clone();
         let selected =
-            Self::initial_model_selection(&core.provider, self.model_override.as_deref());
+            Self::initial_model_selection(&core.provider, self.model_override.as_deref(), &|id| {
+                core.registry.is_withheld(id)
+            });
         if let Some((provider_id, _)) = selected.as_ref() {
             if core
                 .registry
@@ -1930,5 +1941,39 @@ mod cwd_tests {
             "replacing the configured symlink must not retarget the pinned policy root"
         );
         assert!(canonical_remote_cwd(original.path(), &pinned).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod withheld_selection_tests {
+    use super::*;
+    use crate::adapters::noop::ModelsProvider;
+    use crate::adapters::provider::ProviderRouter;
+
+    fn router() -> Arc<dyn StreamingProvider> {
+        let router = ProviderRouter::new("z-real".into());
+        // `a-ws` sorts first and is the only one serving `ws-only`.
+        router.register(Arc::new(ModelsProvider::new(
+            "a-ws",
+            &["ws-model", "ws-only"],
+        )));
+        router.register(Arc::new(ModelsProvider::new("z-real", &["real-model"])));
+        Arc::new(router)
+    }
+
+    #[test]
+    fn a_session_never_starts_on_a_workspace_defined_model() {
+        let provider = router();
+        let withheld = |id: &str| id == "a-ws";
+        // No override: the first authorized model, not the workspace-defined one.
+        let (provider_id, _) =
+            RustainAcpAgent::initial_model_selection(&provider, None, &withheld).expect("a model");
+        assert_eq!(provider_id, "z-real");
+        // A bare override naming only a workspace-defined model does not select its provider.
+        let (provider_id, model) =
+            RustainAcpAgent::initial_model_selection(&provider, Some("ws-only"), &withheld)
+                .expect("a selection");
+        assert_ne!(provider_id, "a-ws");
+        assert_eq!(model, "ws-only");
     }
 }
