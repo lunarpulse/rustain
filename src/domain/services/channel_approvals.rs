@@ -482,6 +482,9 @@ impl ChannelApprovalBroker {
         };
         let request = {
             let mut state = self.state();
+            // Expired challenges are not outstanding: drop them before deciding
+            // what a mismatch is charged against.
+            state.prune_expired(now);
             if state.failures.get(from).copied().unwrap_or(0) >= self.policy.max_failures {
                 return ReplyOutcome::Ignored(IgnoreReason::LockedOut);
             }
@@ -987,7 +990,8 @@ mod tests {
             broker
                 .handle_reply(&alice(), &reply, t0 + Duration::from_secs(61))
                 .await,
-            ReplyOutcome::Ignored(IgnoreReason::Expired)
+            // Expired challenges are pruned first, so the answer is the uniform one.
+            ReplyOutcome::Ignored(IgnoreReason::NoMatchingChallenge)
         );
         assert!(still_pending(&rt, &id).await);
     }
@@ -1266,6 +1270,37 @@ mod tests {
         let c = broker.offer(&id, &alice(), now()).await.unwrap();
         broker.retire_exposed_codes(&bob(), &format!("fwd: {}", code_in(&c.prompt)), now());
         assert_eq!(broker.outstanding(), 1);
+    }
+
+    #[tokio::test]
+    async fn mismatches_against_an_expired_handle_are_not_charged() {
+        let t0 = now();
+        let (rt, broker) = mk(two_allowed()
+            .with_ttl(Duration::from_secs(60))
+            .with_max_failures(2));
+        let (id, _rx) = pend(&rt, "Write", ToolRisk::Standard).await;
+        let c = broker.offer(&id, &alice(), t0).await.unwrap();
+        let handle = code_in(&c.prompt).split_once(' ').unwrap().0.to_owned();
+        let later = t0 + Duration::from_secs(61);
+        // The challenge has expired: wrong codes against its handle are stale.
+        for _ in 0..5 {
+            assert_eq!(
+                broker
+                    .handle_reply(&alice(), &format!("!approve {handle} RSC-AAAAAAAA"), later)
+                    .await,
+                ReplyOutcome::Ignored(IgnoreReason::NoMatchingChallenge)
+            );
+        }
+        // A fresh challenge is still answerable: no lockout accrued.
+        let fresh = broker.offer(&id, &alice(), later).await.unwrap();
+        let out = broker
+            .handle_reply(
+                &alice(),
+                &format!("!approve {}", code_in(&fresh.prompt)),
+                later,
+            )
+            .await;
+        assert!(matches!(out, ReplyOutcome::Decided(_)), "{out:?}");
     }
 
     #[tokio::test]

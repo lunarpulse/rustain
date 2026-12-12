@@ -1431,6 +1431,10 @@ struct ApprovalIssues {
     /// Sender-consent replies retain their legacy idempotent/no-reply behavior,
     /// even after the card retires. Keep only identity, never its input or card.
     consent_ids: std::collections::HashSet<crate::domain::models::RequestId>,
+    /// Requests whose card was published to a ready writer that was then evicted
+    /// (full queue): retained for reissue per the 19.20c contract. No settlement or
+    /// unattended timer may ever deny a retained request.
+    retained: std::collections::HashSet<crate::domain::models::RequestId>,
     /// Requests last seen while the registered writer was not yet approval-ready:
     /// only these get the bounded never-issued settlement. A card whose delivery
     /// failed on a ready writer (full queue) stays deliberately retained.
@@ -4940,6 +4944,11 @@ async fn issue_tool_approval(
         if gate.shutdown.is_cancelled() || issues.deciding.contains(id) {
             return None;
         }
+        // The snapshot above may be stale. Closing a request (resolve, cancel)
+        // takes this same lock after the runtime removed it, so a request still
+        // pending HERE is closed correctly if it resolves later, and one that is
+        // not pending must leave no issuance state behind.
+        approval.pending_review(id, ReviewScope::AllTools).await?;
         let prior = issues.issued.get(id).copied();
         let Some(writer) = registry.approval_writer() else {
             issues.issued.insert(id.clone(), None);
@@ -4973,7 +4982,7 @@ async fn issue_tool_approval(
         ),
         input_bytes: Some(serialized.len() as u64),
     };
-    publish_issued_card(registry, gate, id, &chunks, frame, writer_id).await
+    publish_issued_card(approval, registry, gate, id, &chunks, frame, writer_id).await
 }
 
 /// Publish the complete card to `writer_id` under the publication lock. This is
@@ -4983,6 +4992,7 @@ async fn issue_tool_approval(
 /// can never hit a full queue and remove the writer or clear a complete card's
 /// ownership.
 async fn publish_issued_card(
+    approval: &ApprovalRuntime,
     registry: &Mutex<ConnRegistry>,
     gate: &ApprovalGate,
     id: &crate::domain::models::RequestId,
@@ -4998,10 +5008,21 @@ async fn publish_issued_card(
     {
         return None;
     }
+    // A worker that snapshotted a pending request must not publish a stale card
+    // after it was cancelled or resolved elsewhere: validity is checked under the
+    // publication lock, which close_tool_approval also takes after the runtime
+    // removed the request.
+    approval
+        .pending_review(
+            id,
+            crate::domain::services::approval_runtime::ReviewScope::AllTools,
+        )
+        .await?;
     let writer = registry
         .approval_writer()
         .filter(|writer| writer.id == writer_id && writer.approval_ready)?;
     issues.issued.insert(id.clone(), Some(writer_id));
+    issues.retained.remove(id);
     let tx = writer.tx.clone();
     let terminal_tx = writer.terminal_tx.clone();
     let frames =
@@ -5026,6 +5047,7 @@ async fn publish_issued_card(
             // immediate so another attach can claim the writer slot.
             registry.remove(writer_id);
             issues.issued.insert(id.clone(), None);
+            issues.retained.insert(id.clone());
             break;
         }
     }
@@ -5135,6 +5157,7 @@ async fn claim_unattended(
     let registry = registry.lock().await;
     if gate.shutdown.is_cancelled()
         || issues.deciding.contains(id)
+        || issues.retained.contains(id)
         || issues.issued.get(id) != Some(&None)
     {
         return UnattendedClaim::Done;
@@ -5296,6 +5319,7 @@ async fn close_tool_approval(
     let mut issues = gate.issues.lock().await;
     issues.deciding.remove(id);
     issues.unready.remove(id);
+    issues.retained.remove(id);
     if let Some(Some(conn_id)) = issues.issued.remove(id) {
         let mut registry = registry.lock().await;
         if let Some(conn) = registry.conns.iter().find(|conn| conn.id == conn_id) {
@@ -11521,7 +11545,7 @@ mod tests {
                 input_bytes: Some(0),
             };
             assert!(
-                publish_issued_card(&registry, &gate, &id, &["{}"], frame, 1)
+                publish_issued_card(&rig.approval, &registry, &gate, &id, &["{}"], frame, 1)
                     .await
                     .is_none()
             );
@@ -11596,6 +11620,131 @@ mod tests {
                 .expect("settled within the bound, not pending forever")
                 .unwrap();
             assert!(matches!(resolved.outcome, ApprovalOutcome::Reject { .. }));
+        }
+
+        /// A request that a not-ready writer delayed, then a ready writer's card
+        /// evicted on a full queue (retained for reissue, 19.20c), must never be
+        /// denied by the settlement timer that was already running.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_retained_request_is_never_denied_by_the_running_settlement_timer() {
+            use crate::domain::services::approval_runtime::ReviewScope;
+            let tmp = tempfile::tempdir().unwrap();
+            let storage: Arc<dyn crate::domain::ports::StoragePort> =
+                Arc::new(FileSystemStorage::with_workspace_root(
+                    crate::infrastructure::paths::sessions_dir(tmp.path()),
+                    tmp.path().to_path_buf(),
+                ));
+            std::mem::forget(tmp);
+            let approval = ApprovalRuntime::new(64, Arc::new(NoOpApprovalPersistence));
+            let registry = Arc::new(Mutex::new(ConnRegistry::default()));
+            // A one-slot queue: the first card frame fits, the second does not.
+            let (mut writer, _frames) = ready_writer(1, 1);
+            writer.approval_ready = false;
+            registry.lock().await.conns.push(writer);
+            let blocked = Arc::new(AtomicUsize::new(0));
+            let mut owner = ApprovalGate::default();
+            owner.settle_retry = Duration::from_millis(40);
+            owner.settle_attempts = 4;
+            let owner = Arc::new(owner);
+            let replay = owner.replay.subscribe();
+            let _gate = tokio::spawn(run_approval_gate(
+                approval.subscribe(),
+                approval.clone(),
+                registry.clone(),
+                blocked.clone(),
+                Arc::new(Mutex::new(Conversation::default())),
+                storage,
+                mpsc::unbounded_channel().0,
+                Arc::new(Mutex::new(std::collections::HashMap::new())),
+                owner.clone(),
+                replay,
+            ));
+            let mut rx = approval
+                .request(
+                    crate::domain::models::tool_call::ApprovalSource::ForegroundTurn {
+                        conversation_id: "c".into(),
+                    },
+                    "Write".into(),
+                    serde_json::json!({"file_path": "/w/a.rs"}),
+                    ToolRisk::Standard,
+                    None,
+                    None,
+                )
+                .await
+                .1;
+            // The writer becomes ready: the next issuer publishes into the full
+            // queue, evicting the writer and retaining the request.
+            for conn in registry.lock().await.conns.iter_mut() {
+                conn.approval_ready = true;
+            }
+            owner.replay.send_modify(|generation| *generation += 1);
+            // Well past every settlement attempt (4 x 40 ms) and the force step.
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            assert!(
+                registry.lock().await.approval_writer().is_none(),
+                "the full queue evicted the writer"
+            );
+            assert_eq!(
+                approval
+                    .pending_tool_requests(ReviewScope::AllTools)
+                    .await
+                    .len(),
+                1,
+                "retained, not resolved"
+            );
+            assert!(matches!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            assert_eq!(blocked.load(Ordering::SeqCst), 0);
+        }
+
+        /// A worker holding a snapshot of a request that was since cancelled or
+        /// resolved cannot publish a stale card or leave issuance state behind.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_stale_snapshot_cannot_publish_after_the_request_closed() {
+            use crate::domain::services::approval_runtime::ReviewScope;
+            let rig = rig(allow()).await;
+            let registry = Arc::new(Mutex::new(ConnRegistry::default()));
+            let gate = Arc::new(ApprovalGate::default());
+            let (writer, mut rx) = ready_writer(1, 16);
+            registry.lock().await.conns.push(writer);
+            let _pending = request(&rig, "Write", ToolRisk::Standard).await;
+            let id = rig
+                .approval
+                .pending_tool_requests(ReviewScope::AllTools)
+                .await[0]
+                .id
+                .clone();
+            // The worker's snapshot, then the request is resolved elsewhere.
+            let frame = DaemonFrame::ApprovalRequest {
+                request_id: id.clone(),
+                tool: "Write".into(),
+                source: crate::domain::models::tool_call::ApprovalSource::ForegroundTurn {
+                    conversation_id: "c".into(),
+                },
+                risk: ToolRisk::Standard,
+                summary: String::new(),
+                input_bytes: Some(0),
+            };
+            rig.approval
+                .resolve(&id, ApprovalOutcome::Once, PermissionResolution::Operator)
+                .await;
+            assert!(
+                publish_issued_card(&rig.approval, &registry, &gate, &id, &["{}"], frame, 1)
+                    .await
+                    .is_none()
+            );
+            assert_eq!(count_cards(&mut rx), 0, "no stale card published");
+            assert!(!gate.issues.lock().await.issued.contains_key(&id));
+            // The first-block path is guarded the same way.
+            assert!(
+                issue_tool_approval(&rig.approval, &registry, &gate, &id)
+                    .await
+                    .is_none()
+            );
+            assert!(!gate.issues.lock().await.issued.contains_key(&id));
+            assert_eq!(count_cards(&mut rx), 0);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
