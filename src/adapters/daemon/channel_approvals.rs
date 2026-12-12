@@ -182,18 +182,31 @@ impl ChannelApprovals {
 
 #[async_trait::async_trait]
 impl ChannelReplyRouter for ChannelApprovals {
-    async fn route(&self, from: ChannelKind, sender: Option<&str>, text: &str) -> Option<String> {
-        // The syntax is reserved even with no broker yet (nothing offered, or the
-        // daemon just restarted) and for origins that could not be authenticated:
-        // such a message is consumed with the same fixed answer, never forwarded.
-        let reserved = classify_decision(text) != DecisionShape::Ordinary;
-        let (Some(sender), Some(broker)) = (sender, self.current_broker()) else {
+    async fn route(
+        &self,
+        from: ChannelKind,
+        sender: &str,
+        authentic: bool,
+        text: &str,
+    ) -> Option<String> {
+        // Reserved syntax and any text carrying an approval code token is
+        // consumed with one fixed answer: with no broker yet, after a restart,
+        // from an unauthentic origin, and whether or not a code is live.
+        let shape = classify_decision(text);
+        let reserved = shape != DecisionShape::Ordinary;
+        let Some(broker) = self.current_broker() else {
             return reserved.then(|| NOT_PENDING_REPLY.to_owned());
         };
-        match broker
-            .handle_reply(&ChannelIdentity::new(from, sender), text, Instant::now())
-            .await
-        {
+        let identity = ChannelIdentity::new(from, sender);
+        if !authentic {
+            // Forwarded/via-bot/etc: never acts, but an exposed live code is
+            // still retired and the message never reaches the model.
+            if reserved {
+                broker.retire_exposed_codes(&identity, text, Instant::now());
+            }
+            return reserved.then(|| NOT_PENDING_REPLY.to_owned());
+        }
+        match broker.handle_reply(&identity, text, Instant::now()).await {
             ReplyOutcome::Passthrough => None,
             ReplyOutcome::Decided(record) => Some(
                 if record.approved {
@@ -255,7 +268,7 @@ pub(crate) mod test_support {
 
     /// `approve|deny` tail of a delivered prompt: `HANDLE CODE`.
     pub(crate) fn reply_tail(prompt: &str) -> String {
-        let at = prompt.find("`approve ").unwrap() + "`approve ".len();
+        let at = prompt.find("`!approve ").unwrap() + "`!approve ".len();
         let tail = &prompt[at..];
         tail[..tail.find('`').unwrap()].to_owned()
     }
@@ -350,13 +363,13 @@ mod tests {
         .unwrap();
         // Nothing offered yet (or the daemon just restarted): still reserved.
         for text in [
-            "approve 1 ABCD2345",
-            "> approve 1 ABCD2345",
-            "[system] deny 7 ABCD2345 thanks",
+            "!approve 1 RSC-ABCD2345",
+            "> !approve 1 RSC-ABCD2345",
+            "[system] !deny 7 RSC-ABCD2345 thanks",
         ] {
             assert_eq!(
                 approvals
-                    .route(ChannelKind::Slack, Some("U111AAAA"), text)
+                    .route(ChannelKind::Slack, "U111AAAA", true, text)
                     .await
                     .as_deref(),
                 Some(NOT_PENDING_REPLY),
@@ -364,7 +377,7 @@ mod tests {
             );
             assert_eq!(
                 approvals
-                    .route(ChannelKind::Telegram, None, text)
+                    .route(ChannelKind::Telegram, "101", false, text)
                     .await
                     .as_deref(),
                 Some(NOT_PENDING_REPLY)
@@ -374,7 +387,7 @@ mod tests {
         for text in ["hello", "please approve this", "I approve of 3 changes"] {
             assert_eq!(
                 approvals
-                    .route(ChannelKind::Slack, Some("U111AAAA"), text)
+                    .route(ChannelKind::Slack, "U111AAAA", true, text)
                     .await,
                 None
             );

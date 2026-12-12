@@ -528,7 +528,8 @@ async fn run_session(
                     if let Some(reply) = router
                         .route(
                             ChannelKind::Slack,
-                            Some(&message.user),
+                            &message.user,
+                            true,
                             &message.original_text,
                         )
                         .await

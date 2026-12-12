@@ -264,6 +264,36 @@ use pidfile::{DaemonPidFile, GuardOutcome};
 #[cfg(unix)]
 const RECORD_LOCAL_TRACES_ARG: &str = "--record-local-traces";
 
+/// Env var that carries the parent's TRUSTED channel-approval recipient
+/// selection to the detached child, which re-loads config without the parent's
+/// `-c/--config-file`. [`CARRIED_DISABLED`] is an explicit disablement; absent means
+/// "no carried selection". Operator-owned like `RUSTAIN_PROFILE`: a workspace
+/// file cannot set a process environment.
+pub(crate) const CHANNEL_APPROVAL_RECIPIENT_ENV: &str = "RUSTAIN_DAEMON_CHANNEL_APPROVAL_RECIPIENT";
+
+/// The carried value that means "channel approvals are disabled" (an empty value
+/// cannot be used: environment readers here trim and drop empties).
+pub(crate) const CARRIED_DISABLED: &str = "-";
+
+/// What `daemon start` puts in the child's environment: the recipient the parent
+/// resolved from its operator layers, or empty for "disabled".
+#[cfg(unix)]
+pub(crate) fn carried_recipient(config: &AppConfig) -> String {
+    config
+        .operator_channel_approval_recipient
+        .clone()
+        .unwrap_or_else(|| CARRIED_DISABLED.to_owned())
+}
+
+/// In the detached child (`daemon __run`) the carried selection replaces whatever
+/// the child's own config load resolved, including turning it off.
+pub(crate) fn apply_carried_recipient(config: &mut AppConfig, carried: Option<String>) {
+    if let Some(value) = carried {
+        config.operator_channel_approval_recipient =
+            (value != CARRIED_DISABLED && !value.trim().is_empty()).then_some(value);
+    }
+}
+
 /// The detached child's argv (without the program path).
 #[cfg(unix)]
 fn detached_child_args(
@@ -351,6 +381,9 @@ async fn run_daemon_start(
     // recycled foreign PID won't echo it, so `stop`/the guard won't mistake it for
     // ours (D-1). The child writes this same nonce into its PID file.
     cmd.env(pidfile::DAEMON_NONCE_ENV, pidfile::generate_nonce());
+    // The child re-loads config without this launch's `-c/--config-file`; carry the
+    // trusted recipient selection (or its explicit disablement) so it cannot revert.
+    cmd.env(CHANNEL_APPROVAL_RECIPIENT_ENV, carried_recipient(&config));
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::from(log));
     cmd.stderr(Stdio::from(log_err));
@@ -2252,5 +2285,44 @@ mod local_trace_launch_tests {
             .expect_err("recording must be refused outside start/__run");
             assert!(error.downcast_ref::<DaemonRefusal>().is_some(), "{error}");
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod carried_recipient_tests {
+    use super::*;
+
+    fn config(recipient: Option<&str>) -> AppConfig {
+        let mut config = AppConfig::default();
+        config.operator_channel_approval_recipient = recipient.map(str::to_owned);
+        config
+    }
+
+    /// The detached child re-loads config without the parent's `-c`, so its own
+    /// load may name a different (global) recipient A. The carried value wins:
+    /// B stays B, and an explicit disablement stays disabled.
+    #[test]
+    fn the_detached_child_keeps_the_parents_selection_including_disablement() {
+        // Parent selected B; the child's own load says A.
+        let mut child = config(Some("U0AAAAAAA"));
+        apply_carried_recipient(
+            &mut child,
+            Some(carried_recipient(&config(Some("U0BBBBBBB")))),
+        );
+        assert_eq!(
+            child.operator_channel_approval_recipient.as_deref(),
+            Some("U0BBBBBBB")
+        );
+        // Parent disabled it; the child's own load would enable A.
+        let mut child = config(Some("U0AAAAAAA"));
+        apply_carried_recipient(&mut child, Some(carried_recipient(&config(None))));
+        assert_eq!(child.operator_channel_approval_recipient, None);
+        // Nothing carried (a manual `daemon __run`): the child's own load stands.
+        let mut child = config(Some("U0AAAAAAA"));
+        apply_carried_recipient(&mut child, None);
+        assert_eq!(
+            child.operator_channel_approval_recipient.as_deref(),
+            Some("U0AAAAAAA")
+        );
     }
 }

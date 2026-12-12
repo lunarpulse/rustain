@@ -9,17 +9,21 @@
 pub trait ChannelReplyRouter: Send + Sync {
     /// `text` MUST be the original message exactly as the channel delivered it,
     /// before any model-input sanitization (which strips markers, truncates and
-    /// normalizes). `sender` is the authenticated origin; `None` means the
-    /// adapter could not establish it (forwarded, via-bot, non-private, bot),
-    /// in which case reserved decision syntax is consumed without acting.
+    /// normalizes). `sender` is the admitted chat identity (allow-listed by the
+    /// adapter); `authentic` says whether the adapter could establish that this
+    /// message was originally authored by that identity (it is `false` for
+    /// forwarded, via-bot, non-private or bot-authored messages). `authentic` is
+    /// the ONLY thing that lets a message act; an unauthentic message is still
+    /// attributed to `sender` so exposed codes can be redacted and retired.
     ///
-    /// `Some(reply)`: the message used the reserved decision syntax (or leaked a
-    /// live code) and is consumed: send `reply` back and do NOT forward it as a
-    /// turn. `None`: not an approval message; handle it normally.
+    /// `Some(reply)`: the message used the reserved decision syntax or carried an
+    /// approval code token and is consumed: send `reply` back and do NOT forward
+    /// it as a turn. `None`: not an approval message; handle it normally.
     async fn route(
         &self,
         from: crate::domain::models::ChannelKind,
-        sender: Option<&str>,
+        sender: &str,
+        authentic: bool,
         text: &str,
     ) -> Option<String>;
 }

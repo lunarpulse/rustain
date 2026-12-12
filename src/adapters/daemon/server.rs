@@ -5005,37 +5005,92 @@ async fn issue_tool_approval(
 /// if the recipient cannot be reached or the challenge lapses unanswered.
 /// Without a configured recipient, or when the broker refuses (Elevated, no
 /// summary, caps), this is exactly [`apply_unattended_tool_policy`].
+/// Outcome of trying to claim a request for the unattended denial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnattendedClaim {
+    /// Claimed and marked `deciding`: the caller denies it.
+    Claimed,
+    /// Not ours to deny: resolved, cancelled, shutting down, a decision in
+    /// flight, or already issued to a writer (issued cards are deliberately
+    /// retained until their writer decides).
+    Done,
+    /// Never issued to anyone, but an approval writer is registered: hand off to
+    /// it (or retry) rather than deny.
+    WriterPresent,
+}
+
 /// Claim a still-pending request for the unattended denial. Holds the same two
 /// locks, in the same order, as [`issue_tool_approval`], so issuance to a writer
-/// and this claim are mutually exclusive: the claim fails if any approval writer
-/// is registered, if a decision is in flight, or if the request was ever issued
-/// to a writer. A successful claim marks the request `deciding`, which makes any
-/// later issuance a no-op; the resolve that follows retires the mark.
+/// and this claim are mutually exclusive. A successful claim marks the request
+/// `deciding`, which makes any later issuance a no-op; the resolve that follows
+/// retires the mark. `force_over_unissued_writer` lets the final attempt deny a
+/// request that a registered writer never took.
 async fn claim_unattended(
     approval: &ApprovalRuntime,
     registry: &Mutex<ConnRegistry>,
     gate: &ApprovalGate,
     id: &crate::domain::models::RequestId,
-) -> bool {
+    force_over_unissued_writer: bool,
+) -> UnattendedClaim {
     use crate::domain::services::approval_runtime::ReviewScope;
     let mut issues = gate.issues.lock().await;
     let registry = registry.lock().await;
     if gate.shutdown.is_cancelled()
         || issues.deciding.contains(id)
-        || registry.approval_writer().is_some()
         || issues.issued.get(id) != Some(&None)
     {
-        return false;
+        return UnattendedClaim::Done;
     }
     if approval
         .pending_review(id, ReviewScope::AllTools)
         .await
         .is_none()
     {
-        return false;
+        return UnattendedClaim::Done;
+    }
+    if registry.approval_writer().is_some() && !force_over_unissued_writer {
+        return UnattendedClaim::WriterPresent;
     }
     issues.deciding.insert(id.clone());
-    true
+    UnattendedClaim::Claimed
+}
+
+/// Delay between handoff retries for a never-issued request.
+const UNISSUED_HANDOFF_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+/// Handoff attempts before a request no writer ever took is denied.
+const UNISSUED_HANDOFF_ATTEMPTS: u32 = 6;
+
+/// Settle an unanswered request after its channel challenge lapsed (or could not
+/// be delivered): deny it unless a writer owns it. If a writer is registered but
+/// never took it (for example its attach acknowledgement failed after
+/// registration), retry the handoff, and deny after the last attempt, so a
+/// never-issued request cannot stay pending forever. Issued cards are retained.
+async fn settle_unissued(
+    approval: &Arc<ApprovalRuntime>,
+    registry: &Arc<Mutex<ConnRegistry>>,
+    gate: &Arc<ApprovalGate>,
+    review: crate::domain::services::approval_runtime::PendingReview,
+    retry: std::time::Duration,
+    attempts: u32,
+) -> Option<crate::domain::services::approval_runtime::PendingReview> {
+    let id = review.id.clone();
+    for attempt in 0..=attempts {
+        let last = attempt == attempts;
+        match claim_unattended(approval, registry, gate, &id, last).await {
+            UnattendedClaim::Claimed => return Some(review),
+            UnattendedClaim::Done => return None,
+            UnattendedClaim::WriterPresent => {
+                // Try to hand the card to the registered writer now; whether or
+                // not that sticks, the next claim sees the real state.
+                let _ = issue_tool_approval(approval, registry, gate, &id).await;
+                tokio::select! {
+                    () = gate.shutdown.cancelled() => return None,
+                    () = tokio::time::sleep(retry) => {}
+                }
+            }
+        }
+    }
+    None
 }
 
 async fn unattended_or_channel(
@@ -5070,10 +5125,17 @@ async fn unattended_or_channel(
                 }
             }
             offered.broker.withdraw(&id);
-            // Nobody decided. Deny only if the request is still pending AND no
-            // writer owns it, claimed atomically under the same locks writer
-            // issuance uses, so a writer that attaches now is never raced.
-            if claim_unattended(&approval, &registry, &gate, &id).await {
+            // Nobody decided: settle it (deny unless a writer owns it).
+            if let Some(review) = settle_unissued(
+                &approval,
+                &registry,
+                &gate,
+                review,
+                UNISSUED_HANDOFF_RETRY,
+                UNISSUED_HANDOFF_ATTEMPTS,
+            )
+            .await
+            {
                 apply_unattended_tool_policy(&approval, review, &blocked, &conversation, &storage)
                     .await;
             }
@@ -10922,8 +10984,9 @@ mod tests {
                 rig.approvals
                     .route(
                         ChannelKind::Slack,
-                        Some("U999ZZZZ"),
-                        &format!("approve {tail}")
+                        "U999ZZZZ",
+                        true,
+                        &format!("!approve {tail}")
                     )
                     .await
                     .as_deref(),
@@ -10931,7 +10994,7 @@ mod tests {
             );
             assert_eq!(
                 rig.approvals
-                    .route(ChannelKind::Slack, Some(RECIPIENT), "hello")
+                    .route(ChannelKind::Slack, RECIPIENT, true, "hello")
                     .await,
                 None
             );
@@ -10943,8 +11006,9 @@ mod tests {
                 .approvals
                 .route(
                     ChannelKind::Slack,
-                    Some(RECIPIENT),
-                    &format!("approve {tail}"),
+                    RECIPIENT,
+                    true,
+                    &format!("!approve {tail}"),
                 )
                 .await;
             assert_eq!(reply.as_deref(), Some("Recorded: approved once."));
@@ -10978,8 +11042,9 @@ mod tests {
                 rig.approvals
                     .route(
                         ChannelKind::Slack,
-                        Some(RECIPIENT),
-                        &format!("approve {tail}")
+                        RECIPIENT,
+                        true,
+                        &format!("!approve {tail}")
                     )
                     .await
                     .as_deref(),
@@ -11000,7 +11065,8 @@ mod tests {
                 rig.approvals
                     .route(
                         ChannelKind::Slack,
-                        Some(RECIPIENT),
+                        RECIPIENT,
+                        true,
                         &format!("sure, {code} please")
                     )
                     .await
@@ -11011,6 +11077,62 @@ mod tests {
                 rx.try_recv(),
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty)
             ));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn forwarded_text_carrying_the_live_code_is_consumed_and_retires_it() {
+            let rig = rig(allow()).await;
+            let mut rx = request(&rig, "Write", ToolRisk::Standard).await;
+            let tail = prompt_tail(&rig).await;
+            // The chat identity is attributed, but `authentic = false` never acts.
+            assert_eq!(
+                rig.approvals
+                    .route(
+                        ChannelKind::Slack,
+                        RECIPIENT,
+                        false,
+                        &format!("look at this: {tail}")
+                    )
+                    .await
+                    .as_deref(),
+                Some(NOT_PENDING_REPLY)
+            );
+            assert_eq!(
+                rig.approvals
+                    .route(
+                        ChannelKind::Slack,
+                        RECIPIENT,
+                        false,
+                        &format!("!approve {tail}")
+                    )
+                    .await
+                    .as_deref(),
+                Some(NOT_PENDING_REPLY)
+            );
+            // The exposed code is retired: not even the real recipient can use it.
+            assert_eq!(
+                rig.approvals
+                    .route(
+                        ChannelKind::Slack,
+                        RECIPIENT,
+                        true,
+                        &format!("!approve {tail}")
+                    )
+                    .await
+                    .as_deref(),
+                Some(NOT_PENDING_REPLY)
+            );
+            assert!(matches!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            // Ordinary unauthentic text passes through untouched.
+            assert_eq!(
+                rig.approvals
+                    .route(ChannelKind::Slack, RECIPIENT, false, "just chatting")
+                    .await,
+                None
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11043,7 +11165,10 @@ mod tests {
                 .id
                 .clone();
             // Not yet issued as unattended: nothing to claim.
-            assert!(!claim_unattended(&rig.approval, &registry, &gate, &id).await);
+            assert_eq!(
+                claim_unattended(&rig.approval, &registry, &gate, &id, false).await,
+                UnattendedClaim::Done
+            );
             gate.issues.lock().await.issued.insert(id.clone(), None);
             let mut claims = Vec::new();
             for _ in 0..16 {
@@ -11054,7 +11179,8 @@ mod tests {
                     id.clone(),
                 );
                 claims.push(tokio::spawn(async move {
-                    claim_unattended(&approval, &registry, &gate, &id).await
+                    claim_unattended(&approval, &registry, &gate, &id, false).await
+                        == UnattendedClaim::Claimed
                 }));
             }
             let mut winners = 0;
@@ -11084,7 +11210,10 @@ mod tests {
                 .await
                 .issued
                 .insert(owned_id.clone(), Some(7));
-            assert!(!claim_unattended(&rig.approval, &registry, &gate, &owned_id).await);
+            assert_eq!(
+                claim_unattended(&rig.approval, &registry, &gate, &owned_id, true).await,
+                UnattendedClaim::Done
+            );
             // A request a writer is deciding is never claimed.
             gate.issues
                 .lock()
@@ -11092,7 +11221,10 @@ mod tests {
                 .issued
                 .insert(owned_id.clone(), None);
             gate.issues.lock().await.deciding.insert(owned_id.clone());
-            assert!(!claim_unattended(&rig.approval, &registry, &gate, &owned_id).await);
+            assert_eq!(
+                claim_unattended(&rig.approval, &registry, &gate, &owned_id, true).await,
+                UnattendedClaim::Done
+            );
             // A request resolved elsewhere is never claimed.
             gate.issues.lock().await.deciding.remove(&owned_id);
             rig.approval
@@ -11102,8 +11234,104 @@ mod tests {
                     PermissionResolution::Operator,
                 )
                 .await;
-            assert!(!claim_unattended(&rig.approval, &registry, &gate, &owned_id).await);
+            assert_eq!(
+                claim_unattended(&rig.approval, &registry, &gate, &owned_id, true).await,
+                UnattendedClaim::Done
+            );
             drop(owned);
+        }
+
+        /// A writer registered at expiry that never takes the request (its attach
+        /// acknowledgement failed after registration) must not leave it pending
+        /// forever; one that owns the card keeps it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_registered_writer_that_never_takes_a_request_does_not_pin_it_forever() {
+            use super::{AttachMode, Conn, ConnectionTier};
+            let rig = rig(allow()).await;
+            let registry = Arc::new(Mutex::new(ConnRegistry::default()));
+            let gate = Arc::new(ApprovalGate::default());
+            let _rx = request(&rig, "Write", ToolRisk::Standard).await;
+            let id = rig
+                .approval
+                .pending_tool_requests(
+                    crate::domain::services::approval_runtime::ReviewScope::AllTools,
+                )
+                .await[0]
+                .id
+                .clone();
+            let review = rig
+                .approval
+                .pending_review(
+                    &id,
+                    crate::domain::services::approval_runtime::ReviewScope::AllTools,
+                )
+                .await
+                .unwrap();
+            gate.issues.lock().await.issued.insert(id.clone(), None);
+            // A trusted-local writer is registered but never becomes approval-ready.
+            let (tx, _rx_frames) = mpsc::channel(4);
+            registry.lock().await.conns.push(Conn {
+                id: 1,
+                tx,
+                terminal_tx: watch::channel(None).0,
+                mode: AttachMode::ReadWrite,
+                tier: ConnectionTier::TrustedLocal,
+                approval_ready: false,
+            });
+            assert_eq!(
+                claim_unattended(&rig.approval, &registry, &gate, &id, false).await,
+                UnattendedClaim::WriterPresent
+            );
+            let settled = settle_unissued(
+                &rig.approval,
+                &registry,
+                &gate,
+                review,
+                Duration::from_millis(5),
+                3,
+            )
+            .await;
+            assert!(
+                settled.is_some(),
+                "denied after bounded retries, not pinned"
+            );
+            // Issued cards are retained: a request a writer owns is never settled.
+            let _rx2 = request(&rig, "Edit", ToolRisk::Standard).await;
+            let owned = rig
+                .approval
+                .pending_tool_requests(
+                    crate::domain::services::approval_runtime::ReviewScope::AllTools,
+                )
+                .await
+                .into_iter()
+                .find(|p| p.id != id)
+                .unwrap()
+                .id;
+            let owned_review = rig
+                .approval
+                .pending_review(
+                    &owned,
+                    crate::domain::services::approval_runtime::ReviewScope::AllTools,
+                )
+                .await
+                .unwrap();
+            gate.issues
+                .lock()
+                .await
+                .issued
+                .insert(owned.clone(), Some(1));
+            assert!(
+                settle_unissued(
+                    &rig.approval,
+                    &registry,
+                    &gate,
+                    owned_review,
+                    Duration::from_millis(5),
+                    3,
+                )
+                .await
+                .is_none()
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11131,8 +11359,9 @@ mod tests {
                 rig.approvals
                     .route(
                         ChannelKind::Slack,
-                        Some(RECIPIENT),
-                        &format!("approve {tail}")
+                        RECIPIENT,
+                        true,
+                        &format!("!approve {tail}")
                     )
                     .await
                     .as_deref(),
