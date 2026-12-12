@@ -143,6 +143,7 @@ fn entry(rows: &str, kind: &str, base: &str) -> ProviderConfig {
         cache_ttl_seconds: 3600,
         effort_dialect: None,
         credential_authority: Default::default(),
+        selection_authority: Default::default(),
     }
 }
 async fn roster(server: &MockServer, credential: &str, id: &str) {

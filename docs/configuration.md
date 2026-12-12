@@ -30,9 +30,11 @@ the *binding* of a provider (`kind`, `base_url`, `provider_id`, `api_key_env`,
 user config, `--config-file`, environment and `-c`. For a bundled provider
 (`anthropic`, `openai`, `openrouter`, ...) or an entry those layers define, a
 workspace file, local override or profile cannot change the binding; the change is
-ignored with a warning (the warning never prints the value). Such a layer may
-still set non-binding fields such as `model_id`, `enabled` or `context_window`, and
-may add entries under new ids (for example a local `ollama`-style endpoint). An
+ignored with a warning (the warning never prints the value). A workspace, local override or unselected profile that merely *mentions* a bundled
+id (no operator entry for it) is ignored entirely: it neither shadows the bundled
+provider nor changes which provider is the default. On an entry your layers do define,
+such a layer may still set non-binding fields such as `model_id`, `enabled` or
+`context_window`, and may add entries under new ids (for example a local `ollama`-style endpoint). An
 entry only a workspace, local override or unselected profile defines is
 *workspace-defined*: it receives no credential of any kind (its `api_key_env` and
 `auth_header` are ignored, it never reads a stored login, `auth login` will not send
@@ -51,8 +53,14 @@ discovered until you select it.
 Trust follows the bytes that were read. A config file or profile that lies inside the
 workspace, in a temp directory, behind a symlink into one, or that was replaced after
 it was read (including `--config-file ./x.toml`) is not operator-owned for these
-rules: the provider ids that file defines are disabled (a destination you did not
-vouch for is never substituted with a default one), and a warning says so. This also
+rules: the provider ids that file defines are disabled for routing (a destination you did
+not vouch for is never substituted with a default one, and the id and its kind stay
+claimed so the bundled provider does not take its place), whatever the other layers
+contain and whether or not the entry parses, and a warning says so. Only a trusted
+entry that itself names both a destination and a credential policy
+(`api_key_env`) lifts that; a partial one, such as a model set with `-c`, does not.
+A profile whose files cannot be tied to the descriptors that were read (any platform
+without descriptor paths) authorizes no binding. This also
 happens when a workspace file makes your config directory writable via
 `[sandbox] writable_roots`. Put operator configuration in your user config
 directory. A malformed or non-string provider value in an untrusted layer is skipped

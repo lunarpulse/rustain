@@ -179,6 +179,7 @@ async fn k5_locked_entries_never_discover() {
             cache_ttl_seconds: 3600,
             effort_dialect: None,
             credential_authority: Default::default(),
+            selection_authority: Default::default(),
         },
     );
     let layer = init_provider_layer(&cfg);

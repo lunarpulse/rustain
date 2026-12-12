@@ -286,8 +286,8 @@ impl LiveProviders {
             for (entry, gated) in &mut gated {
                 self.registry.set_withheld(
                     &entry.id,
-                    entry.cfg.credential_authority
-                        == crate::domain::models::CredentialAuthority::Withheld,
+                    entry.cfg.selection_authority
+                        != crate::domain::models::SelectionAuthority::Granted,
                 );
                 apply_gated(&self.registry, &self.router, &entry.id, gated);
                 let (entry, gated) = (&*entry, &*gated);

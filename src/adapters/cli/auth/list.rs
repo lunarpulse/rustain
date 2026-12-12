@@ -497,6 +497,7 @@ mod tests {
             cache_ttl_seconds: 3600,
             effort_dialect: None,
             credential_authority: Default::default(),
+            selection_authority: Default::default(),
         }
     }
 
@@ -959,6 +960,7 @@ api_key_env = "DEEPSEEK_API_KEY"
                 cache_ttl_seconds: 3600,
                 effort_dialect: None,
                 credential_authority: Default::default(),
+                selection_authority: Default::default(),
             },
         );
         let rows = build_list_rows(

@@ -558,6 +558,7 @@ async fn plain_model_filter_applies_to_the_merged_roster() {
             cache_ttl_seconds: 3600,
             effort_dialect: None,
             credential_authority: Default::default(),
+            selection_authority: Default::default(),
         },
     );
     let layer = init_provider_layer(&cfg);
@@ -693,6 +694,7 @@ async fn k1_alias_entries_keep_separate_cache_keys() {
         cache_ttl_seconds: 3600,
         effort_dialect: None,
         credential_authority: Default::default(),
+        selection_authority: Default::default(),
     };
     let mut cfg = AppConfig {
         model: MODEL.into(),

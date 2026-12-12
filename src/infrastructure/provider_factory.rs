@@ -1157,6 +1157,7 @@ mod tests {
             cache_ttl_seconds: 3600,
             effort_dialect: None,
             credential_authority: Default::default(),
+            selection_authority: Default::default(),
         }
     }
 
@@ -1305,6 +1306,7 @@ mod tests {
                 cache_ttl_seconds: 3600,
                 effort_dialect: dialect,
                 credential_authority: Default::default(),
+                selection_authority: Default::default(),
             };
             let provider = build_provider_for_config("gw", &cfg).expect("built");
             let mut opts = options("m");

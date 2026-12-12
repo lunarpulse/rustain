@@ -16,6 +16,12 @@ pub trait ProfileResolver: Send + Sync {
     fn source_files(&self) -> Vec<std::path::PathBuf> {
         Vec::new()
     }
+    /// Whether `source_files` is complete and bound to the descriptors that were read.
+    /// `false` (a platform without descriptor paths, or a failed lookup) makes the
+    /// profile fail closed: it authorizes no provider binding.
+    fn source_verified(&self) -> bool {
+        true
+    }
     fn list_profiles(&self) -> Vec<ProfileDescriptor> {
         Vec::new()
     }

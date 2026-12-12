@@ -50,6 +50,7 @@ pub(crate) fn entry(server: &MockServer, id: &str, kind: &str, env: &str) -> Pro
         cache_ttl_seconds: 3600,
         effort_dialect: None,
         credential_authority: Default::default(),
+        selection_authority: Default::default(),
     }
 }
 /// The `[provider.openai]` entry.

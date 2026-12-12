@@ -1,7 +1,7 @@
 //! Credential availability mirrors each factory's selection inputs, before construction.
 use crate::adapters::cli::auth::{env_vars_for, providers, source_for};
 use crate::domain::models::{
-    AppConfig, AuthSnapshot, AuthSource, CredentialAuthority, ProviderConfig,
+    AppConfig, AuthSnapshot, AuthSource, CredentialAuthority, ProviderConfig, SelectionAuthority,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,8 +38,10 @@ pub fn effective_providers(config: &AppConfig) -> Vec<EffectiveProvider> {
     {
         if config.provider.contains_key(meta.id)
             || config.provider.iter().any(|(id, cfg)| {
-                cfg.enabled
-                    && cfg.credential_authority == CredentialAuthority::Granted
+                // A reserved entry (its operator binding was lost) keeps claiming its
+                // kind, so the bundled provider does not take over its traffic.
+                ((cfg.enabled && cfg.credential_authority == CredentialAuthority::Granted)
+                    || cfg.selection_authority == SelectionAuthority::Reserved)
                     && cfg.kind.as_deref().unwrap_or(id) == meta.id
             })
         {
@@ -75,6 +77,7 @@ pub fn effective_providers(config: &AppConfig) -> Vec<EffectiveProvider> {
                 // A bundled entry is ours: its kind's own dialect applies.
                 effort_dialect: crate::domain::models::EffortDialect::of_builtin_kind(meta.id),
                 credential_authority: Default::default(),
+                selection_authority: Default::default(),
             },
         });
     }
@@ -284,6 +287,7 @@ mod credential_authority_tests {
             cache_ttl_seconds: 3600,
             effort_dialect: None,
             credential_authority: CredentialAuthority::Granted,
+            selection_authority: Default::default(),
         }
     }
 

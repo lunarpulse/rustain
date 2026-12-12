@@ -28,6 +28,8 @@ pub struct TomlProfileResolver {
     resolved: ResolvedProfile,
     /// Every file the active profile and its `extends` chain were read from.
     source_files: Vec<PathBuf>,
+    /// Whether every profile file's identity was learned from its opened descriptor.
+    source_verified: bool,
     config_dir: PathBuf,
     preview_warning_emitted: OnceLock<()>,
     /// Story 9.9 (AC2 / ruling A17): whole-file MCP config failures, drained by
@@ -53,6 +55,8 @@ pub struct FileSystemProfileSource {
     embedded: EmbeddedProfileSource,
     /// Files whose content `get` returned, in read order.
     read: std::cell::RefCell<Vec<PathBuf>>,
+    /// Set when a file was read without learning which file the descriptor really was.
+    unverified: std::cell::Cell<bool>,
 }
 
 impl FileSystemProfileSource {
@@ -61,6 +65,7 @@ impl FileSystemProfileSource {
             config_dir,
             embedded: EmbeddedProfileSource,
             read: std::cell::RefCell::new(Vec::new()),
+            unverified: std::cell::Cell::new(false),
         }
     }
 
@@ -75,18 +80,25 @@ impl FileSystemProfileSource {
             use std::os::fd::AsRawFd;
             std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
         };
+        // No descriptor path off Linux: the profile cannot be verified and fails closed.
         #[cfg(not(target_os = "linux"))]
-        let resolved = std::fs::canonicalize(path).ok();
+        let resolved: Option<PathBuf> = None;
         let mut content = String::new();
         file.read_to_string(&mut content)?;
-        if let Some(resolved) = resolved {
-            self.record(&resolved);
+        match resolved {
+            Some(resolved) => self.record(&resolved),
+            None => self.unverified.set(true),
         }
         Ok(content)
     }
 
     fn record(&self, path: &std::path::Path) {
         self.read.borrow_mut().push(path.to_path_buf());
+    }
+
+    /// Whether every file read was bound to its descriptor.
+    fn verified(&self) -> bool {
+        !self.unverified.get()
     }
 
     /// The files a profile load has read so far.
@@ -344,6 +356,7 @@ impl TomlProfileResolver {
         Ok(Self {
             resolved,
             source_files: source.files_read(),
+            source_verified: source.verified(),
             config_dir,
             preview_warning_emitted: OnceLock::new(),
             mcp_config_notices,
@@ -378,6 +391,10 @@ impl ProfileResolver for TomlProfileResolver {
 
     fn source_files(&self) -> Vec<PathBuf> {
         self.source_files.clone()
+    }
+
+    fn source_verified(&self) -> bool {
+        self.source_verified
     }
 
     fn list_profiles(&self) -> Vec<ProfileDescriptor> {

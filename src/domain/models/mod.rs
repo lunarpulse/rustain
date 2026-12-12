@@ -171,8 +171,8 @@ pub use config::RuntimeConfig;
 pub use config::{
     AuthHeaderScheme, AutoApprovePolicy, CredentialAuthority, DaemonConfig, EffortDialect,
     MarkdownConfig, MouseConfig, NotificationTtlSecs, NotificationsConfig, OnboardingConfig,
-    ProviderConfig, ReasoningDisplay, SandboxConfig, SearchConfig, SubTaskFailurePolicy,
-    SubagentIsolation, SubagentsConfig, ToolProgressConfig,
+    ProviderConfig, ReasoningDisplay, SandboxConfig, SearchConfig, SelectionAuthority,
+    SubTaskFailurePolicy, SubagentIsolation, SubagentsConfig, ToolProgressConfig,
 };
 #[allow(unused_imports)]
 pub use content::{ContentBlockType, ResponseSpan, ResponseSpanBuilder};

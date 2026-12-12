@@ -81,6 +81,26 @@ pub enum CredentialAuthority {
     Withheld,
 }
 
+/// Whether the loader lets a provider entry be picked on the user's behalf, kept
+/// apart from [`CredentialAuthority`] (whether its credential may be used). Never
+/// read from a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SelectionAuthority {
+    /// May be the default provider of an interactive, headless or daemon session:
+    /// defined by the operator layers, an operator-selected profile, or the bundled
+    /// table itself.
+    #[default]
+    Granted,
+    /// Selectable only explicitly: a workspace-defined entry, or a workspace MENTION
+    /// of a bundled id (whose bundled binding keeps its credential authority but
+    /// whose mention cannot reorder the defaults).
+    Withheld,
+    /// The operator's binding for this id was lost (its file is writable by the
+    /// agent): the id is disabled for routing whatever the other layers contain, and
+    /// it still claims its id and kind so the bundled provider does not take its place.
+    Reserved,
+}
+
 /// Configuration for a single LLM provider.
 ///
 /// `api_key_env` names an environment variable — the adapter reads
@@ -130,6 +150,9 @@ pub struct ProviderConfig {
     /// Loader-assigned, never serialized: see [`CredentialAuthority`].
     #[serde(skip)]
     pub credential_authority: CredentialAuthority,
+    /// Loader-assigned, never serialized: see [`SelectionAuthority`].
+    #[serde(skip)]
+    pub selection_authority: SelectionAuthority,
 }
 
 impl ProviderConfig {

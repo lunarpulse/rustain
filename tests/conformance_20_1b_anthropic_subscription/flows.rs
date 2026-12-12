@@ -541,6 +541,7 @@ fn validation_config(server: &MockServer) -> rustain::domain::models::ProviderCo
         cache_ttl_seconds: 0,
         effort_dialect: None,
         credential_authority: Default::default(),
+        selection_authority: Default::default(),
     }
 }
 

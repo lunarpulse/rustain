@@ -3273,7 +3273,7 @@ pub struct ProviderLayer {
 }
 
 pub fn init_provider_layer(app_config: &crate::domain::models::AppConfig) -> ProviderLayer {
-    use crate::domain::models::CredentialAuthority;
+    use crate::domain::models::SelectionAuthority;
     use crate::infrastructure::live_providers::{Gated, apply_gated, discovers, gate_entry};
     use crate::infrastructure::provider_availability::{
         Availability, ProviderOrigin, availability, effective_providers,
@@ -3290,7 +3290,7 @@ pub fn init_provider_layer(app_config: &crate::domain::models::AppConfig) -> Pro
         .find(|entry| {
             entry.origin == ProviderOrigin::Config
                 && entry.cfg.enabled
-                && entry.cfg.credential_authority == CredentialAuthority::Granted
+                && entry.cfg.selection_authority == SelectionAuthority::Granted
                 && matches!(
                     availability(
                         entry,
@@ -3315,7 +3315,7 @@ pub fn init_provider_layer(app_config: &crate::domain::models::AppConfig) -> Pro
         let gated = gate_entry(&entry, &snapshot, app_config);
         provider_registry.set_withheld(
             &entry.id,
-            entry.cfg.credential_authority == CredentialAuthority::Withheld,
+            entry.cfg.selection_authority != SelectionAuthority::Granted,
         );
         apply_gated(&provider_registry, &router, &entry.id, &gated);
         match gated {
@@ -3323,7 +3323,7 @@ pub fn init_provider_layer(app_config: &crate::domain::models::AppConfig) -> Pro
             Gated::Built { provider, target } => {
                 // A workspace-defined entry is selectable, never selected for the user.
                 if entry.origin == ProviderOrigin::Config
-                    && entry.cfg.credential_authority == CredentialAuthority::Granted
+                    && entry.cfg.selection_authority == SelectionAuthority::Granted
                     && first_config.is_none()
                 {
                     first_config = Some(provider.provider_id());

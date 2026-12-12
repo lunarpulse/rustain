@@ -321,6 +321,7 @@ fn p0_3c_provider_ctor_count_armed() {
         cache_ttl_seconds: 3600,
         effort_dialect: None,
         credential_authority: Default::default(),
+        selection_authority: Default::default(),
     };
 
     unsafe { std::env::set_var("NONEXISTENT_API_KEY_FOR_TEST", "sk-test-fake") };

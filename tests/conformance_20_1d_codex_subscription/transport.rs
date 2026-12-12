@@ -100,6 +100,7 @@ fn config() -> ProviderConfig {
         cache_ttl_seconds: 3600,
         effort_dialect: None,
         credential_authority: Default::default(),
+        selection_authority: Default::default(),
     }
 }
 fn options(id: &str) -> CompletionOptions {
