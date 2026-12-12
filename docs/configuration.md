@@ -564,7 +564,9 @@ How the value is used depends on what rustain knows about the model:
 
   `zai` sends `thinking: {type: enabled|disabled}` and `dashscope` sends
   `enable_thinking: true|false`; neither has tiers, so any tier means "on". Without
-  `effort_dialect` such an endpoint takes the OpenAI enum as before. Google's
+  `effort_dialect`, an `openai-compatible` entry defined in an operator-owned layer takes
+  the OpenAI enum as before; an entry only a workspace, local override or profile
+  defines is sent no effort control and never negotiates one. Google's
   OpenAI-compatible endpoint and Copilot's Claude models are not supported yet:
   nothing is sent and the run reports it.
 

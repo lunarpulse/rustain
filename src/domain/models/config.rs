@@ -32,6 +32,18 @@ pub enum EffortDialect {
 }
 
 impl EffortDialect {
+    /// The dialect the kind of an operator-authorized entry carries by itself: the
+    /// built-in `deepseek` and `moonshot` kinds. It is attached only where the
+    /// operator (or the bundled table) authorizes the entry; a kind named by any
+    /// other layer carries none.
+    pub fn of_builtin_kind(kind: &str) -> Option<Self> {
+        match kind {
+            "deepseek" => Some(Self::DeepSeek),
+            "moonshot" => Some(Self::Moonshot),
+            _ => None,
+        }
+    }
+
     /// The spellings, for the error message.
     pub const VALUES: &'static str = "openai, deepseek, zai, dashscope, moonshot";
 }

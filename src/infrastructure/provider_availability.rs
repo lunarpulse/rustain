@@ -69,7 +69,8 @@ pub fn effective_providers(config: &AppConfig) -> Vec<EffectiveProvider> {
                 discover_models: true,
                 model_filter: vec!["*".into()],
                 cache_ttl_seconds: 3600,
-                effort_dialect: None,
+                // A bundled entry is ours: its kind's own dialect applies.
+                effort_dialect: crate::domain::models::EffortDialect::of_builtin_kind(meta.id),
             },
         });
     }
@@ -213,5 +214,17 @@ mod tests {
             oauth.sign_in_hint(),
             "Set XAI_OAUTH_TOKEN or run `rustain auth login xai-oauth`"
         );
+    }
+
+    #[test]
+    fn story22_4r_bundled_deepseek_and_moonshot_carry_their_dialect_and_others_none() {
+        use crate::domain::models::EffortDialect;
+        for (id, expected) in [
+            ("deepseek", Some(EffortDialect::DeepSeek)),
+            ("moonshot", Some(EffortDialect::Moonshot)),
+            ("openai", None),
+        ] {
+            assert_eq!(bundled(id).cfg.effort_dialect, expected, "{id}");
+        }
     }
 }

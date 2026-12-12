@@ -17,8 +17,13 @@ pub(crate) const ANSWER_1: &str = "answer-one";
 pub(crate) const ANSWER_2: &str = "answer-two";
 
 /// The origin marker a DeepSeek Chat producer stamps on each response of the fixture.
-pub(crate) fn origin() -> crate::domain::models::ProviderReplayItem {
-    crate::domain::models::ProviderReplayItem::reasoning_origin("deepseek", PRODUCER, ORIGIN_SCOPE)
+pub(crate) fn origin(thinking: &str) -> crate::domain::models::ProviderReplayItem {
+    crate::domain::models::ProviderReplayItem::reasoning_origin(
+        "deepseek",
+        PRODUCER,
+        ORIGIN_SCOPE,
+        thinking,
+    )
 }
 
 /// The scope the fixture's producer ran under.
@@ -55,7 +60,7 @@ fn reduced(stamped: bool) -> Conversation {
                 .collect()
         }
     };
-    let marker = || StreamChunk::ProviderReplay { item: origin() };
+    let marker = |text: &str| StreamChunk::ProviderReplay { item: origin(text) };
     for chunk in stamp(vec![
         thinking(THINK_1),
         text(ANSWER_1),
@@ -64,7 +69,7 @@ fn reduced(stamped: bool) -> Conversation {
             name: "read".into(),
             input: serde_json::json!({"p": 1}),
         },
-        marker(),
+        marker(THINK_1),
         StreamChunk::TurnComplete {
             stop_reason: StopReason::ToolUse,
         },
@@ -78,7 +83,7 @@ fn reduced(stamped: bool) -> Conversation {
         },
         thinking(THINK_2),
         text(ANSWER_2),
-        marker(),
+        marker(THINK_2),
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
         },

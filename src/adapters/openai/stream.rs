@@ -40,15 +40,6 @@ pub(super) fn error_member_parts(
     }
 }
 
-/// At most 200 characters of an event payload for the log: the WHOLE payload is
-/// made safe by `scrub` (normalised, credentials removed) and only then cut,
-/// once, to 200 characters. Nothing is cut before scrubbing: a removable prefix
-/// could otherwise push part of a credential across an early cut. Only a
-/// malformed frame reaches this.
-pub(super) fn log_excerpt(data: &str, scrub: impl Fn(&str) -> String) -> String {
-    scrub(data).chars().take(200).collect()
-}
-
 #[cfg(test)]
 thread_local! {
     /// Frames that needed the second (generic) parse.
@@ -119,7 +110,7 @@ impl OpenAiStreamTransformer {
         let called = !tools.is_empty();
         for (_, tool) in tools {
             let input = serde_json::from_str(&tool.arguments_json).unwrap_or_else(|e| {
-                tracing::warn!("Failed to parse tool arguments JSON: {}", e);
+                tracing::warn!(category = ?e.classify(), "Failed to parse tool arguments JSON");
                 serde_json::Value::Object(serde_json::Map::new())
             });
             chunks.push(StreamChunk::ToolUse {
@@ -214,13 +205,11 @@ impl OpenAiStreamTransformer {
                 if let Some(error) = self.error_event(frame, value.as_ref().and_then(error_parts)) {
                     return vec![error];
                 }
+                // Category and position only: the frame is the provider's text.
                 tracing::warn!(
-                    "Failed to parse OpenAI SSE event data: {} — raw: {}",
-                    e,
-                    log_excerpt(&frame.data, |text| match &self.errors {
-                        Some(errors) => errors.scrub(text),
-                        None => display_safe(text),
-                    })
+                    category = ?e.classify(),
+                    column = e.column(),
+                    "Failed to parse OpenAI SSE event data"
                 );
                 return vec![];
             }
@@ -1017,20 +1006,6 @@ mod tests {
         assert!(run(&[r#"{"choices":["#]).is_empty(), "malformed: nothing");
     }
 
-    #[test]
-    fn the_log_excerpt_is_bounded_scrubbed_and_never_a_cut_credential() {
-        let payload = format!("\u{1b}[2J\u{7}é€{}", "ü".repeat(10_000));
-        let excerpt = log_excerpt(&payload, display_safe);
-        assert_eq!(excerpt.chars().count(), 200);
-        assert!(!excerpt.chars().any(char::is_control), "{excerpt:?}");
-        assert_eq!(log_excerpt("short", display_safe), "short");
-        // The credential is removed from the whole head before the 200 cut.
-        let payload = format!("{} {TOKEN} tail", "a".repeat(190));
-        let hide = |text: &str| text.replace(TOKEN, "[redacted]");
-        let excerpt = log_excerpt(&payload, hide);
-        assert!(!excerpt.contains("SECRET"), "{excerpt}");
-    }
-
     fn error_text(data: &str, event: &str) -> Vec<String> {
         let mut t = OpenAiStreamTransformer::new();
         t.transform(&SseFrame {
@@ -1146,7 +1121,8 @@ mod tests {
         }
     }
 
-    /// CP2-R3: the parse WARN carries the scrubbed excerpt, never the bearer.
+    /// CP2-R3, 22.4: the parse WARN is a fixed summary: no part of the frame, so
+    /// never the bearer.
     #[tracing_test::traced_test]
     #[test]
     fn the_parse_warning_never_logs_the_bearer() {
@@ -1155,7 +1131,8 @@ mod tests {
         assert!(t.transform(&data_frame(&split)).is_empty());
         assert!(logs_contain("Failed to parse OpenAI SSE event data"));
         assert!(!logs_contain(TOKEN));
-        assert!(logs_contain("[redacted]"));
+        assert!(!logs_contain(&TOKEN[..6]), "no part of the frame is logged");
+        assert!(logs_contain("category"));
     }
 
     /// CP2-R8: removable ANSI prefixes push the credential across any early
@@ -1178,10 +1155,6 @@ mod tests {
             !logs_contain("SECRET"),
             "a credential fragment reached the log"
         );
-        // Directly: the credential starts at character 4,090.
-        let payload = format!("{}{}{TOKEN}", "\u{1b}[0m".repeat(1000), "x".repeat(90));
-        let hide = |text: &str| display_safe(text).replace(TOKEN, "[redacted]");
-        assert!(!log_excerpt(&payload, hide).contains("SECRET"));
     }
 
     /// CP2-R10: an empty or whitespace-only string `error` (a sentinel some

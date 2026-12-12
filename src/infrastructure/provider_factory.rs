@@ -989,11 +989,14 @@ fn build_openai_from_config(
     let credential = chat_credential(provider_id, cfg, key)?;
     let profile = StaticChatProfile::new(&discovery_base_url(provider_id, cfg));
 
-    let adapter = Arc::new(
-        OpenAiAdapter::new(variant, credential, cfg.model_id.clone(), profile)
-            .map_err(|e| ProviderError::Other(format!("Failed to create OpenAI adapter: {}", e)))?,
-    );
-    Ok(adapter)
+    let mut adapter = OpenAiAdapter::new(variant, credential, cfg.model_id.clone(), profile)
+        .map_err(|e| ProviderError::Other(format!("Failed to create OpenAI adapter: {}", e)))?;
+    // The dialect of a built-in kind is the entry's, set only where the operator (or
+    // the bundled table) authorized it; the kind alone selects none (22.4).
+    if let Some(dialect) = cfg.effort_dialect {
+        adapter = adapter.with_effort_dialect(dialect);
+    }
+    Ok(Arc::new(adapter))
 }
 
 #[cfg(feature = "openai")]
@@ -1027,10 +1030,14 @@ fn build_openai_compatible_from_config(
         StaticChatProfile::new(&base_url),
     )
     .map_err(|e| ProviderError::Other(format!("Failed to create OpenAI adapter: {}", e)))?;
-    // The operator names the dialect of an endpoint rustain cannot recognise (22.4).
-    if let Some(dialect) = cfg.effort_dialect {
-        adapter = adapter.with_effort_dialect(dialect);
-    }
+    // The dialect of an endpoint rustain cannot recognise is the operator's to name
+    // (22.4); the config loader gives an operator-authorized entry its default (the
+    // OpenAI enum) and an entry no operator layer authorized none: such an endpoint
+    // is sent no effort control and never negotiates one.
+    adapter = match cfg.effort_dialect {
+        Some(dialect) => adapter.with_effort_dialect(dialect),
+        None => adapter.without_effort_dialect(),
+    };
     Ok(Arc::new(adapter))
 }
 
@@ -1235,7 +1242,11 @@ mod tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         for (dialect, expected) in [
-            (None, serde_json::json!({"reasoning_effort": "high"})),
+            (None, serde_json::json!({})),
+            (
+                Some(EffortDialect::OpenAi),
+                serde_json::json!({"reasoning_effort": "high"}),
+            ),
             (
                 Some(EffortDialect::Zai),
                 serde_json::json!({"thinking": {"type": "enabled"}}),
