@@ -1424,6 +1424,16 @@ pub async fn run() -> Result<()> {
         // (CLI > env > config), not the config file's value.
         let mut app_config = app_config;
         app_config.active_profile = effective_name;
+        if matches!(action, DaemonAction::Run) {
+            // The detached child of `daemon start` carries the parent's trusted
+            // channel-approval recipient selection (see the daemon module).
+            crate::adapters::daemon::apply_carried_recipient(
+                &mut app_config,
+                crate::infrastructure::utils::env_var_trimmed(
+                    crate::adapters::daemon::CHANNEL_APPROVAL_RECIPIENT_ENV,
+                ),
+            );
+        }
         let a2a_peers = active_a2a_roster(resolved_profile);
         // 18.9b-a review patch — refuse only the actions that BOOT a daemon
         // (AC3(a) demands refusing start). Gating every DaemonAction left a

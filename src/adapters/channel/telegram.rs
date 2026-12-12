@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use teloxide::Bot;
 use teloxide::payloads::{GetUpdatesSetters, SendMessageSetters};
@@ -204,6 +204,7 @@ async fn run_long_poll_loop(
     // With approvals wired, ordinary turns go through one bounded, ordered
     // worker so the poll loop keeps reading while a turn waits for a decision.
     // Without a router the original inline path is unchanged.
+    let overflow = Arc::new(OverflowNotice::new());
     let queue = router.get().is_some().then(|| {
         let (tx, rx) = mpsc::channel(TURN_QUEUE_CAPACITY);
         tokio::spawn(run_turn_worker(
@@ -247,10 +248,14 @@ async fn run_long_poll_loop(
                                 // another user) reaches the router with no sender, so
                                 // decision syntax in it is consumed without acting.
                                 if let Some(router) = router.get() {
-                                    let sender = message_is_authentic(&message, chat_id)
-                                        .then(|| chat_id.to_string());
+                                    let authentic = message_is_authentic(&message, chat_id);
                                     if let Some(reply) = router
-                                        .route(ChannelKind::Telegram, sender.as_deref(), text)
+                                        .route(
+                                            ChannelKind::Telegram,
+                                            &chat_id.to_string(),
+                                            authentic,
+                                            text,
+                                        )
                                         .await
                                     {
                                         if let Err(e) = split_and_send_response(&bot, ChatId(chat_id), &reply).await {
@@ -269,10 +274,15 @@ async fn run_long_poll_loop(
                                 if let Some(queue) = &queue {
                                     // Non-blocking admission: the poll loop never waits on a
                                     // turn, and a full queue drops with a notice.
-                                    if admit_turn(queue, chat_id, sanitized) == Admission::Full {
-                                        let bot = bot.clone();
+                                    if admit_turn(queue, chat_id, sanitized) == Admission::Full
+                                        && overflow.try_begin(Instant::now())
+                                    {
+                                        // One coalesced, rate-limited notice with at most
+                                        // one send in flight, however many messages drop.
+                                        let (bot, overflow) = (bot.clone(), overflow.clone());
                                         tokio::spawn(async move {
                                             let _ = split_and_send_response(&bot, ChatId(chat_id), QUEUE_FULL_REPLY).await;
+                                            overflow.finish(Instant::now());
                                         });
                                     }
                                     continue;
@@ -318,6 +328,50 @@ async fn run_long_poll_loop(
 const TURN_QUEUE_CAPACITY: usize = 8;
 const QUEUE_FULL_REPLY: &str =
     "Too many messages are waiting; this one was dropped. Try again shortly.";
+
+/// Minimum spacing between queue-full notices.
+const OVERFLOW_NOTICE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Coalesces queue-overflow drops into one notice: at most one send in flight
+/// and at most one per [`OVERFLOW_NOTICE_INTERVAL`]; every other drop is silent.
+struct OverflowNotice {
+    base: Instant,
+    in_flight: std::sync::atomic::AtomicBool,
+    /// Milliseconds since `base` plus one at the last finished notice; 0 = never.
+    last_ms: std::sync::atomic::AtomicU64,
+}
+
+impl OverflowNotice {
+    fn new() -> Self {
+        Self {
+            base: Instant::now(),
+            in_flight: std::sync::atomic::AtomicBool::new(false),
+            last_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn stamp(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.base).as_millis() as u64 + 1
+    }
+
+    /// `true` when the caller may send the one notice now.
+    fn try_begin(&self, now: Instant) -> bool {
+        let last = self.last_ms.load(Ordering::Acquire);
+        if last != 0
+            && self.stamp(now).saturating_sub(last) < OVERFLOW_NOTICE_INTERVAL.as_millis() as u64
+        {
+            return false;
+        }
+        self.in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn finish(&self, now: Instant) {
+        self.last_ms.store(self.stamp(now), Ordering::Release);
+        self.in_flight.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Admission {
@@ -746,16 +800,19 @@ mod tests {
         async fn route(
             &self,
             from: ChannelKind,
-            sender: Option<&str>,
+            sender: &str,
+            authentic: bool,
             text: &str,
         ) -> Option<String> {
             assert_eq!(from, ChannelKind::Telegram);
-            // Unauthenticated origins reach the router with no sender and the
-            // decision syntax is consumed without acting.
-            text.starts_with("approve ").then(|| match sender {
-                Some("101") => "routed reply".to_owned(),
-                None => "not authentic".to_owned(),
-                other => panic!("unexpected sender {other:?}"),
+            // The chat identity is always attributed; only `authentic` acts.
+            assert_eq!(sender, "101");
+            text.contains("RSC-").then(|| {
+                if authentic {
+                    "routed reply".to_owned()
+                } else {
+                    "not authentic".to_owned()
+                }
             })
         }
     }
@@ -811,19 +868,19 @@ mod tests {
                     let chat = serde_json::json!({"id": 101, "type": "private", "first_name": "F"});
                     serde_json::json!([
                         {"update_id": 1, "message": {"message_id": 10, "date": 1,
-                            "chat": chat, "from": user, "text": "approve 1 ABCD2345"}},
+                            "chat": chat, "from": user, "text": "!approve 1 RSC-ABCD2345"}},
                         {"update_id": 2, "message": {"message_id": 11, "date": 1,
-                            "chat": chat, "from": user, "text": "approve 1 ABCD2345",
+                            "chat": chat, "from": user, "text": "!approve 1 RSC-ABCD2345",
                             "forward_origin": {"type": "user", "date": 1,
                                 "sender_user": {"id": 5, "is_bot": false, "first_name": "X"}}}},
                         {"update_id": 3, "message": {"message_id": 12, "date": 1,
-                            "chat": chat, "from": user, "text": "approve 1 ABCD2345",
+                            "chat": chat, "from": user, "text": "!approve 1 RSC-ABCD2345",
                             "via_bot": {"id": 9, "is_bot": true, "first_name": "B"}}},
                         {"update_id": 4, "message": {"message_id": 13, "date": 1,
                             "chat": chat, "from": {"id": 101, "is_bot": true, "first_name": "B"},
-                            "text": "approve 1 ABCD2345"}},
+                            "text": "!approve 1 RSC-ABCD2345"}},
                         {"update_id": 5, "message": {"message_id": 14, "date": 1,
-                            "chat": chat, "text": "approve 1 ABCD2345"}}
+                            "chat": chat, "text": "!approve 1 RSC-ABCD2345"}}
                     ])
                 } else {
                     serde_json::json!([])
@@ -872,6 +929,23 @@ mod tests {
             "{bodies:?}"
         );
         assert!(rx.try_recv().is_err(), "consumed messages are not turns");
+    }
+
+    #[test]
+    fn overflow_notices_coalesce_to_one_in_flight_and_one_per_interval() {
+        let notice = OverflowNotice::new();
+        let t0 = Instant::now();
+        assert!(notice.try_begin(t0));
+        // A flood while the first is still in flight sends nothing more.
+        for _ in 0..1000 {
+            assert!(!notice.try_begin(t0));
+        }
+        notice.finish(t0);
+        // Rate limited after it completes ...
+        assert!(!notice.try_begin(t0 + Duration::from_secs(1)));
+        assert!(!notice.try_begin(t0 + OVERFLOW_NOTICE_INTERVAL - Duration::from_millis(5)));
+        // ... and available again once the interval has passed.
+        assert!(notice.try_begin(t0 + OVERFLOW_NOTICE_INTERVAL + Duration::from_secs(1)));
     }
 
     #[test]

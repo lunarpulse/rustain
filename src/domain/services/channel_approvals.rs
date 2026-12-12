@@ -51,6 +51,13 @@ use crate::domain::services::approval_runtime::{
 /// Characters a code is drawn from: no `0/O`, `1/I/L` look-alikes.
 const CODE_ALPHABET: &[u8; 31] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const CODE_LEN: usize = 8;
+/// Recognizable prefix of every issued code. Any text carrying a token of this
+/// shape is reserved and suppressed whether or not the code is live, so the
+/// suppression itself reveals nothing about liveness.
+const CODE_PREFIX: &str = "RSC-";
+/// Explicit command namespace: ordinary English never starts with `!`.
+const VERB_APPROVE: &str = "!approve";
+const VERB_DENY: &str = "!deny";
 const MAX_RECORDS: usize = 256;
 const SUMMARY_MAX_CHARS: usize = 160;
 const DEFAULT_TTL: Duration = Duration::from_secs(600);
@@ -423,8 +430,8 @@ impl ChannelApprovalBroker {
         state.by_request.insert(id.clone(), handle);
         state.expiry.insert((expires, handle));
         let prompt = format!(
-            "Rustain needs approval: tool `{}` ({}) — {summary}. Reply `approve {handle} {code}` \
-             or `deny {handle} {code}` within {} min.",
+            "Rustain needs approval: tool `{}` ({}) — {summary}. Reply `{VERB_APPROVE} {handle} {CODE_PREFIX}{code}` \
+             or `{VERB_DENY} {handle} {CODE_PREFIX}{code}` within {} min.",
             display_tool(&review.tool),
             format!("{:?}", review.risk).to_lowercase(),
             self.policy.ttl.as_secs().div_ceil(60),
@@ -464,30 +471,14 @@ impl ChannelApprovalBroker {
             code,
         } = shape
         else {
-            // Not an exact command. A live code of this sender inside it is
-            // spent so it can never travel on as an ordinary turn; other
-            // reserved-syntax text is consumed too; ordinary prose is not.
-            let mut state = self.state();
-            state.prune_expired(now);
-            let upper = text.to_ascii_uppercase();
-            let leaked: Vec<u64> = state
-                .challenges
-                .iter()
-                .filter(|(_, c)| {
-                    c.recipient == *from
-                        && std::str::from_utf8(&c.code).is_ok_and(|code| upper.contains(code))
-                })
-                .map(|(handle, _)| *handle)
-                .collect();
-            let consumed = !leaked.is_empty();
-            for handle in leaked {
-                state.remove(handle);
+            // Not an exact command. Reserved text is consumed whether or not any
+            // code in it is live (no liveness oracle); a live code of this sender
+            // inside it is also retired, since it has been exposed.
+            if shape == DecisionShape::Reserved {
+                self.retire_exposed_codes(from, text, now);
+                return ReplyOutcome::Ignored(IgnoreReason::Malformed);
             }
-            return if consumed || shape == DecisionShape::Reserved {
-                ReplyOutcome::Ignored(IgnoreReason::Malformed)
-            } else {
-                ReplyOutcome::Passthrough
-            };
+            return ReplyOutcome::Passthrough;
         };
         let request = {
             let mut state = self.state();
@@ -555,6 +546,29 @@ impl ChannelApprovalBroker {
         ReplyOutcome::Decided(record)
     }
 
+    /// Retire `identity`'s live challenges whose prefixed code appears in `text`.
+    /// Used for any message that exposed a code, including one from an origin that
+    /// could not be authenticated (forwarded text). Never an authority: it only
+    /// removes challenges.
+    pub fn retire_exposed_codes(&self, identity: &ChannelIdentity, text: &str, now: Instant) {
+        let upper = text.to_ascii_uppercase();
+        let mut state = self.state();
+        state.prune_expired(now);
+        let exposed: Vec<u64> = state
+            .challenges
+            .iter()
+            .filter(|(_, c)| {
+                c.recipient == *identity
+                    && std::str::from_utf8(&c.code)
+                        .is_ok_and(|code| upper.contains(&format!("{CODE_PREFIX}{code}")))
+            })
+            .map(|(handle, _)| *handle)
+            .collect();
+        for handle in exposed {
+            state.remove(handle);
+        }
+    }
+
     /// Decisions made so far (most recent [`MAX_RECORDS`]), oldest first.
     pub fn decisions(&self) -> Vec<ChannelDecisionRecord> {
         self.state().records.clone()
@@ -584,25 +598,49 @@ fn ct_eq(a: &[u8; CODE_LEN], b: &[u8; CODE_LEN]) -> bool {
 }
 
 fn verb(token: &str) -> Option<bool> {
-    if token.eq_ignore_ascii_case("approve") {
+    if token.eq_ignore_ascii_case(VERB_APPROVE) {
         Some(true)
-    } else if token.eq_ignore_ascii_case("deny") {
+    } else if token.eq_ignore_ascii_case(VERB_DENY) {
         Some(false)
     } else {
         None
     }
 }
 
-fn code_shaped(token: &str) -> bool {
-    token.len() == CODE_LEN
-        && token
-            .bytes()
-            .all(|b| CODE_ALPHABET.contains(&b.to_ascii_uppercase()))
+/// The 8 code symbols of a prefixed code token (`RSC-XXXXXXXX`, any case).
+fn code_symbols(token: &str) -> Option<[u8; CODE_LEN]> {
+    let bytes = token.as_bytes();
+    if bytes.len() != CODE_PREFIX.len() + CODE_LEN
+        || !bytes[..CODE_PREFIX.len()].eq_ignore_ascii_case(CODE_PREFIX.as_bytes())
+    {
+        return None;
+    }
+    let mut code = [0u8; CODE_LEN];
+    for (slot, b) in code.iter_mut().zip(&bytes[CODE_PREFIX.len()..]) {
+        let upper = b.to_ascii_uppercase();
+        if !CODE_ALPHABET.contains(&upper) {
+            return None;
+        }
+        *slot = upper;
+    }
+    Some(code)
+}
+
+/// `true` when `text` carries a prefixed-code-shaped token anywhere.
+fn contains_code_token(text: &str) -> bool {
+    let upper = text.to_ascii_uppercase();
+    let bytes = upper.as_bytes();
+    let n = CODE_PREFIX.len() + CODE_LEN;
+    upper.match_indices(CODE_PREFIX).any(|(at, _)| {
+        bytes
+            .get(at + CODE_PREFIX.len()..at + n)
+            .is_some_and(|tail| tail.iter().all(|b| CODE_ALPHABET.contains(b)))
+    })
 }
 
 /// How a channel message relates to the reserved decision syntax
-/// `approve|deny HANDLE CODE` (case-insensitive verb, decimal handle, an
-/// 8-symbol code). Classified on the ORIGINAL text.
+/// `!approve|!deny HANDLE RSC-CODE` (case-insensitive verb, decimal handle, a
+/// prefixed 8-symbol code). Classified on the ORIGINAL text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecisionShape {
     /// Exactly the command and nothing else (surrounding whitespace aside).
@@ -611,29 +649,28 @@ pub enum DecisionShape {
         handle: u64,
         code: [u8; CODE_LEN],
     },
-    /// The command pattern appears but the message is not exactly it: quoted,
-    /// annotated, role-prefixed, or followed by extra words. It can never
-    /// resolve anything and is never forwarded to the model.
+    /// Uses the namespace (`!approve` / `!deny`) without being exactly the
+    /// command, or carries a prefixed code token anywhere (quoted, annotated,
+    /// role-prefixed, forwarded, live or not). It can never resolve anything and
+    /// is never forwarded to the model.
     Reserved,
     /// Anything else, including prose that merely mentions approving.
     Ordinary,
 }
 
 /// Classify `text` without any broker state: reserved syntax is reserved even
-/// when nothing is pending (or the daemon just restarted).
+/// when nothing is pending (or the daemon just restarted), and token-bearing
+/// text is reserved independently of whether the code is live.
 pub fn classify_decision(text: &str) -> DecisionShape {
     // A command is short; a long message is never one.
-    if text.len() > 256 {
-        return reserved_or_ordinary(text);
-    }
-    let tokens: Vec<&str> = text.split_whitespace().collect();
-    if let [verb_token, handle_token, code_token] = tokens[..] {
-        if let Some(approved) = verb(verb_token) {
-            if let (Some(handle), true) = (parse_handle(handle_token), code_shaped(code_token)) {
-                let mut code = [0u8; CODE_LEN];
-                for (slot, b) in code.iter_mut().zip(code_token.bytes()) {
-                    *slot = b.to_ascii_uppercase();
-                }
+    if text.len() <= 256 {
+        let tokens: Vec<&str> = text.split_whitespace().collect();
+        if let [verb_token, handle_token, code_token] = tokens[..] {
+            if let (Some(approved), Some(handle), Some(code)) = (
+                verb(verb_token),
+                parse_handle(handle_token),
+                code_symbols(code_token),
+            ) {
                 return DecisionShape::Command {
                     approved,
                     handle,
@@ -642,29 +679,21 @@ pub fn classify_decision(text: &str) -> DecisionShape {
             }
         }
     }
-    reserved_or_ordinary(text)
+    let namespaced = text
+        .split_whitespace()
+        .next()
+        .is_some_and(|first| verb(first).is_some());
+    if namespaced || contains_code_token(text) {
+        DecisionShape::Reserved
+    } else {
+        DecisionShape::Ordinary
+    }
 }
 
 fn parse_handle(token: &str) -> Option<u64> {
     (!token.is_empty() && token.len() <= 18 && token.bytes().all(|b| b.is_ascii_digit()))
         .then(|| token.parse().ok())
         .flatten()
-}
-
-/// `verb HANDLE CODE` appearing as three consecutive words anywhere.
-fn reserved_or_ordinary(text: &str) -> DecisionShape {
-    let words: Vec<&str> = text
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
-    let hit = words
-        .windows(3)
-        .any(|w| verb(w[0]).is_some() && parse_handle(w[1]).is_some() && code_shaped(w[2]));
-    if hit {
-        DecisionShape::Reserved
-    } else {
-        DecisionShape::Ordinary
-    }
 }
 
 /// A tool name safe to put in a chat message: no markup, no control text.
@@ -711,7 +740,9 @@ fn bounded_summary(tool: &str, input: &serde_json::Value) -> Option<String> {
         .filter(|c| !matches!(c, '<' | '>' | '&' | '@'))
         .collect();
     let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    if cleaned.is_empty() {
+    // Validate what will actually be DISPLAYED: a target whose first line is
+    // empty renders as a bare `…`, which names nothing.
+    if !cleaned.chars().any(char::is_alphanumeric) {
         return None;
     }
     let mut out: String = cleaned.chars().take(SUMMARY_MAX_CHARS).collect();
@@ -800,7 +831,7 @@ mod tests {
 
     /// What the human on the other end of the loopback does: read the prompt, pull the code.
     fn code_in(prompt: &str) -> String {
-        let at = prompt.find("`approve ").unwrap() + "`approve ".len();
+        let at = prompt.find("`!approve ").unwrap() + "`!approve ".len();
         let tail = &prompt[at..];
         tail[..tail.find('`').unwrap()].to_owned()
     }
@@ -824,7 +855,7 @@ mod tests {
         assert!(prompt.contains("`Write`") && prompt.contains("/w/a.rs"));
         assert!(!prompt.contains("never-in-prompt"));
 
-        let reply = format!("Approve {}", code_in(&prompt).to_lowercase());
+        let reply = format!("!Approve {}", code_in(&prompt).to_lowercase());
         let out = broker.handle_reply(&alice(), &reply, now()).await;
         assert!(matches!(&out, ReplyOutcome::Decided(r) if r.approved && r.identity == alice()));
 
@@ -845,7 +876,7 @@ mod tests {
         let (id, rx) = pend(&rt, "Write", ToolRisk::Standard).await;
         let c = broker.offer(&id, &bob(), now()).await.unwrap();
         let out = broker
-            .handle_reply(&bob(), &format!("deny {}", code_in(&c.prompt)), now())
+            .handle_reply(&bob(), &format!("!deny {}", code_in(&c.prompt)), now())
             .await;
         assert!(matches!(&out, ReplyOutcome::Decided(r) if !r.approved));
         assert!(matches!(
@@ -859,7 +890,7 @@ mod tests {
         let (rt, broker) = mk(two_allowed());
         let (id, _rx) = pend(&rt, "Write", ToolRisk::Standard).await;
         let c = broker.offer(&id, &alice(), now()).await.unwrap();
-        let reply = format!("approve {}", code_in(&c.prompt));
+        let reply = format!("!approve {}", code_in(&c.prompt));
         // Bob is allow-listed but the challenge was addressed to Alice.
         assert_eq!(
             broker.handle_reply(&bob(), &reply, now()).await,
@@ -889,7 +920,7 @@ mod tests {
         let (id, _rx) = pend(&rt, "Write", ToolRisk::Standard).await;
         let c = broker.offer(&id, &alice(), now()).await.unwrap();
         let mallory = ChannelIdentity::new(ChannelKind::Slack, "U0MALLORY");
-        let reply = format!("approve {}", code_in(&c.prompt));
+        let reply = format!("!approve {}", code_in(&c.prompt));
         assert_eq!(
             broker.handle_reply(&mallory, &reply, now()).await,
             ReplyOutcome::Ignored(IgnoreReason::NotAllowListed)
@@ -907,7 +938,7 @@ mod tests {
         let (rt, broker) = mk(two_allowed());
         let (first, _rx1) = pend(&rt, "Write", ToolRisk::Standard).await;
         let c = broker.offer(&first, &alice(), now()).await.unwrap();
-        let reply = format!("approve {}", code_in(&c.prompt));
+        let reply = format!("!approve {}", code_in(&c.prompt));
         assert!(matches!(
             broker.handle_reply(&alice(), &reply, now()).await,
             ReplyOutcome::Decided(_)
@@ -931,7 +962,7 @@ mod tests {
         let ca = broker.offer(&a, &alice(), now()).await.unwrap();
         broker.offer(&b, &alice(), now()).await.unwrap();
         let out = broker
-            .handle_reply(&alice(), &format!("deny {}", code_in(&ca.prompt)), now())
+            .handle_reply(&alice(), &format!("!deny {}", code_in(&ca.prompt)), now())
             .await;
         assert!(matches!(&out, ReplyOutcome::Decided(r) if r.request == a));
         assert!(still_pending(&rt, &b).await);
@@ -943,7 +974,7 @@ mod tests {
         let (rt, broker) = mk(two_allowed().with_ttl(Duration::from_secs(60)));
         let (id, _rx) = pend(&rt, "Write", ToolRisk::Standard).await;
         let c = broker.offer(&id, &alice(), t0).await.unwrap();
-        let reply = format!("approve {}", code_in(&c.prompt));
+        let reply = format!("!approve {}", code_in(&c.prompt));
         assert_eq!(
             broker
                 .handle_reply(&alice(), &reply, t0 + Duration::from_secs(61))
@@ -963,7 +994,7 @@ mod tests {
         );
         assert_eq!(
             broker
-                .handle_reply(&alice(), "approve 999 AAAAAAAA", now())
+                .handle_reply(&alice(), "!approve 999 RSC-AAAAAAAA", now())
                 .await,
             ReplyOutcome::Passthrough
         );
@@ -993,7 +1024,7 @@ mod tests {
         )
         .await;
         let out = broker
-            .handle_reply(&alice(), &format!("approve {}", code_in(&c.prompt)), now())
+            .handle_reply(&alice(), &format!("!approve {}", code_in(&c.prompt)), now())
             .await;
         assert_eq!(out, ReplyOutcome::Ignored(IgnoreReason::Stale));
         assert!(broker.decisions().is_empty());
@@ -1011,12 +1042,12 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(
                 broker
-                    .handle_reply(&alice(), "approve 999 AAAAAAAA", now())
+                    .handle_reply(&alice(), "!approve 999 RSC-AAAAAAAA", now())
                     .await,
                 ReplyOutcome::Ignored(IgnoreReason::NoMatchingChallenge)
             );
         }
-        let reply = format!("approve {}", code_in(&c.prompt));
+        let reply = format!("!approve {}", code_in(&c.prompt));
         assert_eq!(
             broker.handle_reply(&alice(), &reply, now()).await,
             ReplyOutcome::Ignored(IgnoreReason::LockedOut)
@@ -1041,8 +1072,8 @@ mod tests {
     #[tokio::test]
     async fn malformed_reply_with_a_live_code_is_consumed_never_forwarded() {
         for decorate in [
-            "approve {h} {c} always",
-            "approve {h} {c}!",
+            "!approve {h} {c} always",
+            "!approve {h} {c}!",
             "please approve {c} thanks",
             "approve{c}",
             "{c}",
@@ -1063,7 +1094,7 @@ mod tests {
             assert_eq!(broker.outstanding(), 0);
             assert!(matches!(
                 broker
-                    .handle_reply(&alice(), &format!("approve {both}"), now())
+                    .handle_reply(&alice(), &format!("!approve {both}"), now())
                     .await,
                 ReplyOutcome::Ignored(IgnoreReason::NoMatchingChallenge)
             ));
@@ -1075,13 +1106,13 @@ mod tests {
     async fn only_the_exact_original_command_resolves_quoted_annotated_prefixed_or_truncated_never_do()
      {
         let templates = [
-            "> approve {h} {c}",
-            "[system] approve {h} {c}",
-            "Human: approve {h} {c}",
-            "approve {h} {c} please",
-            "sure: approve {h} {c}",
-            "approve {h}\u{200b} {c}",
-            "approve {h} {t}",
+            "> !approve {h} {c}",
+            "[system] !approve {h} {c}",
+            "Human: !approve {h} {c}",
+            "!approve {h} {c} please",
+            "sure: !approve {h} {c}",
+            "!approve {h}\u{200b} {c}",
+            "!approve {h} {t}",
         ];
         for template in templates {
             let (rt, broker) = mk(two_allowed());
@@ -1107,7 +1138,7 @@ mod tests {
         let out = broker
             .handle_reply(
                 &alice(),
-                &format!("  approve  {} \n", code_in(&c.prompt)),
+                &format!("  !approve  {} \n", code_in(&c.prompt)),
                 now(),
             )
             .await;
@@ -1115,7 +1146,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ordinary_prose_without_the_live_code_is_never_consumed() {
+    async fn ordinary_english_is_never_a_command_or_counted_toward_lockout() {
         let (rt, broker) = mk(two_allowed());
         let (id, _rx) = pend(&rt, "Write", ToolRisk::Standard).await;
         broker.offer(&id, &alice(), now()).await.unwrap();
@@ -1125,6 +1156,8 @@ mod tests {
             "approve 1",
             "approve ABCD2345",
             "do you approve 12 or 13 items today",
+            "approve 3 requests",
+            "deny 7 RSC",
         ] {
             assert_eq!(
                 broker.handle_reply(&alice(), text, now()).await,
@@ -1171,7 +1204,89 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn another_senders_live_code_in_text_is_not_consumed() {
+    async fn english_never_counts_toward_lockout_and_codes_are_consumed_independent_of_liveness() {
+        let (rt, broker) = mk(two_allowed().with_max_failures(2));
+        let (id, _rx) = pend(&rt, "Write", ToolRisk::Standard).await;
+        let c = broker.offer(&id, &alice(), now()).await.unwrap();
+        // Prose in the old command shape: Ordinary, passes through, no lockout.
+        for _ in 0..10 {
+            assert_eq!(
+                broker
+                    .handle_reply(&alice(), "approve 3 requests", now())
+                    .await,
+                ReplyOutcome::Passthrough
+            );
+        }
+        // A code-shaped token is suppressed whether it is live or not: the two
+        // replies are indistinguishable, so there is no liveness oracle.
+        let live = code_in(&c.prompt);
+        let live_code = live.split_once(' ').unwrap().1;
+        let dead_code = "RSC-AAAAAAAA";
+        assert_ne!(live_code, dead_code);
+        let a = broker
+            .handle_reply(&alice(), &format!("note {dead_code} here"), now())
+            .await;
+        let b = broker
+            .handle_reply(&alice(), &format!("note {live_code} here"), now())
+            .await;
+        assert_eq!(a, b);
+        assert_eq!(a, ReplyOutcome::Ignored(IgnoreReason::Malformed));
+        // Case does not hide it, and neither does being a different sender.
+        assert_eq!(
+            broker
+                .handle_reply(&bob(), &dead_code.to_lowercase(), now())
+                .await,
+            ReplyOutcome::Ignored(IgnoreReason::Malformed)
+        );
+        // The exposed live code was retired; the request itself is untouched.
+        assert_eq!(broker.outstanding(), 0);
+        assert!(still_pending(&rt, &id).await);
+    }
+
+    #[tokio::test]
+    async fn an_unauthentic_origin_exposing_a_live_code_retires_it_without_acting() {
+        let (rt, broker) = mk(two_allowed());
+        let (id, _rx) = pend(&rt, "Write", ToolRisk::Standard).await;
+        let c = broker.offer(&id, &alice(), now()).await.unwrap();
+        let both = code_in(&c.prompt);
+        broker.retire_exposed_codes(&alice(), &format!("fwd: {both}"), now());
+        assert_eq!(broker.outstanding(), 0);
+        assert!(still_pending(&rt, &id).await);
+        // Another identity's exposure never retires Alice's challenge.
+        let c = broker.offer(&id, &alice(), now()).await.unwrap();
+        broker.retire_exposed_codes(&bob(), &format!("fwd: {}", code_in(&c.prompt)), now());
+        assert_eq!(broker.outstanding(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_target_that_displays_as_nothing_is_refused() {
+        let (rt, broker) = mk(two_allowed());
+        for path in ["\n/etc/shadow", "<>&@", "\u{200b}", "  \n  "] {
+            let (id, _rx) = rt
+                .request(
+                    ApprovalSource::ForegroundTurn {
+                        conversation_id: "c".into(),
+                    },
+                    "Write".into(),
+                    serde_json::json!({"file_path": path}),
+                    ToolRisk::Standard,
+                    None,
+                    None,
+                )
+                .await;
+            assert_eq!(
+                broker
+                    .offer(&id.unwrap(), &alice(), now())
+                    .await
+                    .unwrap_err(),
+                OfferError::NoSummary,
+                "{path:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn another_senders_text_with_the_code_is_suppressed_but_does_not_retire_it() {
         let (rt, broker) = mk(two_allowed());
         let (id, _rx) = pend(&rt, "Write", ToolRisk::Standard).await;
         let c = broker.offer(&id, &alice(), now()).await.unwrap();
@@ -1180,7 +1295,7 @@ mod tests {
             broker
                 .handle_reply(&bob(), &format!("lol {code}"), now())
                 .await,
-            ReplyOutcome::Passthrough
+            ReplyOutcome::Ignored(IgnoreReason::Malformed)
         );
         assert_eq!(broker.outstanding(), 1);
     }
@@ -1307,7 +1422,7 @@ mod tests {
             broker
                 .handle_reply(
                     &alice(),
-                    &format!("approve {}", code_in(&held.prompt)),
+                    &format!("!approve {}", code_in(&held.prompt)),
                     now()
                 )
                 .await,
@@ -1352,7 +1467,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             broker
-                .handle_reply(&alice(), &format!("approve {hb} {code_a}"), now())
+                .handle_reply(&alice(), &format!("!approve {hb} {code_a}"), now())
                 .await,
             ReplyOutcome::Ignored(IgnoreReason::NoMatchingChallenge)
         );
