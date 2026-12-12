@@ -329,43 +329,74 @@ async fn append_owned(
     .map_err(|e| crate::domain::errors::StorageError::IoError(format!("usage receipt task: {e}")))?
 }
 
-static PENDING_RECEIPTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Outstanding receipt appends per runtime: a runtime waits only for its own, so
+/// independent runtimes sharing a process (tests) never wait on each other.
+static PENDING_RECEIPTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<tokio::runtime::Id, usize>>,
+> = std::sync::LazyLock::new(Default::default);
 static RECEIPTS_IDLE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+fn pending_receipts(runtime: tokio::runtime::Id) -> usize {
+    PENDING_RECEIPTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&runtime)
+        .copied()
+        .unwrap_or(0)
+}
 
 /// One receipt append that outlives the turn task that started it (a detached
 /// settlement, or an append whose awaiting turn was aborted). Counted from the
 /// moment it is created until its task ends.
-struct PendingReceipt;
+struct PendingReceipt(Option<tokio::runtime::Id>);
 
 impl PendingReceipt {
     fn new() -> Self {
-        PENDING_RECEIPTS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        Self
+        let runtime = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
+        if let Some(id) = runtime {
+            *PENDING_RECEIPTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(id)
+                .or_insert(0) += 1;
+        }
+        Self(runtime)
     }
 }
 
 impl Drop for PendingReceipt {
     fn drop(&mut self) {
-        if PENDING_RECEIPTS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
-            RECEIPTS_IDLE.notify_waiters();
+        let Some(id) = self.0 else { return };
+        let mut pending = PENDING_RECEIPTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = pending.get_mut(&id) {
+            *count -= 1;
+            if *count == 0 {
+                pending.remove(&id);
+                drop(pending);
+                RECEIPTS_IDLE.notify_waiters();
+            }
         }
     }
 }
 
-/// Wait, at most `limit`, until every outstanding receipt append has finished.
-/// Quit and shutdown call this so an interrupted foreground call's row is not
-/// lost to process exit. Returns whether all of them finished.
+/// Wait, at most `limit`, until every outstanding receipt append of the calling
+/// runtime has finished. Quit and shutdown call this so an interrupted
+/// foreground call's row is not lost to process exit. Returns whether all of
+/// them finished.
 pub(super) async fn await_receipt_settlements(limit: std::time::Duration) -> bool {
+    let runtime = tokio::runtime::Handle::current().id();
     let deadline = tokio::time::Instant::now() + limit;
     loop {
         let notified = RECEIPTS_IDLE.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if PENDING_RECEIPTS.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        if pending_receipts(runtime) == 0 {
             return true;
         }
         if tokio::time::timeout_at(deadline, notified).await.is_err() {
-            return PENDING_RECEIPTS.load(std::sync::atomic::Ordering::Acquire) == 0;
+            return pending_receipts(runtime) == 0;
         }
     }
 }

@@ -793,6 +793,10 @@ async fn finish_turn(
                     // The caller hard-exits next, so wait for the drop to finish.
                     turn.abort();
                     let _ = turn.await;
+                    // The aborted call's drop hands its unknown-usage receipt to a
+                    // detached append; the exit must not outrun it.
+                    crate::infrastructure::runtime::tui_turn_lifecycle::await_outstanding_receipts()
+                        .await;
                 }
             }
         }

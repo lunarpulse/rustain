@@ -1741,8 +1741,11 @@ async fn ask_usage_reports_calls_completed_before_a_failure() {
 
 /// A call that reports usage and then fails mid-stream is still counted, and
 /// `ask` does not wait for a provider stream that never ends: it waits the
-/// drain grace (2 s of virtual time) for its turn task, then gives up with no
-/// ledger row for the call that never closed.
+/// drain grace (2 s of virtual time) for its turn task, then gives up on the
+/// stream. The admitted call that never closed still owes the ledger a row:
+/// the aborted turn's drop writes one with `Unknown` provenance and zero
+/// counters (the 100 reported input tokens were display-only, never proved),
+/// and `ask` waits for that append before it exits.
 #[tokio::test(start_paused = true)]
 async fn ask_usage_counts_a_call_that_fails_after_reporting_usage() {
     let provider = Arc::new(ScriptedProvider::never_ending(vec![vec![
@@ -1767,7 +1770,21 @@ async fn ask_usage_counts_a_call_that_fails_after_reporting_usage() {
         waited >= std::time::Duration::from_secs(2) && waited < std::time::Duration::from_secs(3),
         "ask waits the 2 s drain grace, got {waited:?}"
     );
-    assert!(entries.is_empty(), "a stream that never closes has no row");
+    assert_eq!(
+        entries.len(),
+        1,
+        "the admitted call that never closed owes exactly one row"
+    );
+    assert_eq!(
+        entries[0].provenance,
+        Some(rustain::domain::models::UsageProvenance::Unknown),
+        "its usage was never proved"
+    );
+    assert_eq!(
+        (entries[0].usage.tokens_in, entries[0].usage.tokens_out),
+        (0, 0),
+        "an unproved row carries no counted tokens, so nothing double-counts the call_usage line"
+    );
     let events = parse_ndjson(&out);
 
     let calls: Vec<&serde_json::Value> = events
