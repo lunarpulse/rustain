@@ -82,7 +82,12 @@ class _NativeTUI(harness.RustainTUI):
             assert self.child.isalive(), "native TUI exited unexpectedly"
             return
         except pexpect.EOF:
-            pytest.fail("native TUI exited before the expected screen")
+            self.child.close()  # reap: records exitstatus / signalstatus
+            pytest.fail(
+                "native TUI exited before the expected screen "
+                f"(exit={self.child.exitstatus}, signal={self.child.signalstatus})\n"
+                "last screen:\n" + "\n".join(self._screen.display)
+            )
         self._stream.feed(data)
         self.screens.write(json.dumps({"screen": "\n".join(self._screen.display)}) + "\n")
         self.screens.flush()
@@ -678,6 +683,10 @@ def test_shortcut_truth_local_and_attached_80x24(monkeypatch):
         manifest["result"] = "PASS"
     except BaseException:
         manifest["result"] = "FAIL"
+        # The daemon's own output is the only record of why an attached client lost it.
+        daemon_log = evidence / "daemon.stdout.txt"
+        if daemon_log.exists():
+            print("daemon output (tail):\n" + daemon_log.read_text(errors="replace")[-4000:], flush=True)
         (evidence / "failure.txt").write_text(traceback.format_exc())
         raise
     finally:
