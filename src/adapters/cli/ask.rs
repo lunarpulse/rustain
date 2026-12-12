@@ -787,7 +787,13 @@ async fn finish_turn(
                 biased;
                 _ = interrupt.cancelled() => { let _ = turn.await; }
                 _ = &mut turn => {}
-                _ = tokio::time::sleep(TURN_DRAIN_GRACE) => turn.abort(),
+                _ = tokio::time::sleep(TURN_DRAIN_GRACE) => {
+                    // Dropping the aborted future runs its destructors (an open
+                    // span's trace row, a ledger receipt) on a runtime worker.
+                    // The caller hard-exits next, so wait for the drop to finish.
+                    turn.abort();
+                    let _ = turn.await;
+                }
             }
         }
     }
@@ -2033,6 +2039,42 @@ async fn read_limited_stdin(cap: usize) -> Result<String> {
 #[cfg(test)]
 mod exit_order_tests {
     use super::*;
+
+    /// Sets the flag from its destructor, after a blocking write-like delay.
+    struct SlowDrop(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for SlowDrop {
+        fn drop(&mut self) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_aborted_after_the_drain_grace_finishes_its_destructors_before_the_exit() {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = SlowDrop(dropped.clone());
+        let turn = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        let (_tx, call_usage_rx) = tokio::sync::mpsc::unbounded_channel();
+        let exit = finish_turn(
+            ExitCode::FAILURE,
+            CancellationToken::new(),
+            call_usage_rx,
+            Some(turn),
+            false,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(exit, ExitCode::FAILURE);
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "the process would exit with the aborted turn's span/receipt drop still running"
+        );
+    }
 
     /// Records whether the token was already cancelled when the write came.
     struct ObservingWriter {
