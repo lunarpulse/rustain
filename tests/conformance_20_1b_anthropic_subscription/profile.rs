@@ -164,7 +164,7 @@ fn options() -> CompletionOptions {
 #[serial]
 async fn k10_custom_env_defaults_to_api_key_and_explicit_scheme_wins() {
     let server = MockServer::start().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let _env = Env::set(&[
         ("RUSTAIN_DATA_DIR", Some(dir.path().to_str().unwrap())),
         ("GW_TOKEN", Some("gateway-key")),
@@ -203,7 +203,7 @@ async fn k10_custom_env_defaults_to_api_key_and_explicit_scheme_wins() {
 #[serial]
 async fn k09_two_factory_adapters_share_one_stale_refresh_flight() {
     let server = MockServer::start().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let _env = Env::set(&[
         ("RUSTAIN_DATA_DIR", Some(dir.path().to_str().unwrap())),
         ("RUSTAIN_TEST_AUTH_ORIGIN", Some(&server.uri())),
@@ -253,7 +253,7 @@ async fn k09_two_factory_adapters_share_one_stale_refresh_flight() {
 async fn k10_cc_env_explicit_override_and_stored_oauth_origin_guard() {
     let official = MockServer::start().await;
     let gateway = MockServer::start().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let _env = Env::set(&[
         ("RUSTAIN_DATA_DIR", Some(dir.path().to_str().unwrap())),
         ("RUSTAIN_TEST_AUTH_ORIGIN", Some(&official.uri())),
@@ -337,7 +337,7 @@ async fn k10_cc_env_explicit_override_and_stored_oauth_origin_guard() {
 #[serial]
 async fn k11_all_entrypoints_full_profile_and_profile_only_stream_strip() {
     let server = MockServer::start().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let _env = Env::set(&[
         ("RUSTAIN_DATA_DIR", Some(dir.path().to_str().unwrap())),
         ("RUSTAIN_TEST_AUTH_ORIGIN", Some(&server.uri())),
@@ -458,7 +458,7 @@ async fn k11_all_entrypoints_full_profile_and_profile_only_stream_strip() {
 #[serial]
 async fn k12_independent_literal_raw_body_and_attestation() {
     let server = MockServer::start().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let _env = Env::set(&[
         ("RUSTAIN_DATA_DIR", Some(dir.path().to_str().unwrap())),
         ("RUSTAIN_TEST_AUTH_ORIGIN", Some(&server.uri())),
@@ -487,7 +487,7 @@ async fn k12_independent_literal_raw_body_and_attestation() {
 async fn env_subscription_gateway_cache_and_plain_api_key_bytes() {
     let server = MockServer::start().await;
     let official = MockServer::start().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let _env = Env::set(&[
         ("RUSTAIN_DATA_DIR", Some(dir.path().to_str().unwrap())),
         ("RUSTAIN_TEST_AUTH_ORIGIN", Some(&official.uri())),
@@ -566,7 +566,7 @@ async fn env_subscription_gateway_cache_and_plain_api_key_bytes() {
 #[serial]
 async fn install_id_persists_0600_and_env_version_pin_is_read_each_request() {
     let server = MockServer::start().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let _env = Env::set(&[
         ("RUSTAIN_DATA_DIR", Some(dir.path().to_str().unwrap())),
         ("RUSTAIN_TEST_AUTH_ORIGIN", Some(&server.uri())),
@@ -650,7 +650,7 @@ async fn install_id_persists_0600_and_env_version_pin_is_read_each_request() {
 #[serial]
 async fn billing_utf16_and_already_profiled_system_use_production_serializer() {
     let server = MockServer::start().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let _env = Env::set(&[
         ("RUSTAIN_DATA_DIR", Some(dir.path().to_str().unwrap())),
         ("ANTHROPIC_API_KEY", Some("sk-ant-oat-env")),
@@ -716,7 +716,7 @@ async fn billing_utf16_and_already_profiled_system_use_production_serializer() {
 #[test]
 #[serial]
 fn config_validate_prints_migration_warning_and_honors_explicit_header() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     // The entry arrives through the operator-owned environment layer: a config file in a
     // temp directory is exposed to the agent, so its credential selector is not honoured.
     for (env, explicit, expected) in [
@@ -728,7 +728,15 @@ fn config_validate_prints_migration_warning_and_honors_explicit_header() {
         command
             .args(["config", "validate", "--json"])
             .env("HOME", dir.path())
-            .env("RUSTAIN_CONFIG_DIR", dir.path())
+            .env("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = dir.path();
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
+            })
             .env("RUSTAIN_DATA_DIR", dir.path())
             .env("RUSTAIN_PROVIDER__GATEWAY__PROVIDER_ID", "gateway")
             .env("RUSTAIN_PROVIDER__GATEWAY__KIND", "anthropic")

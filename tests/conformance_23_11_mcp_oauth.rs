@@ -186,7 +186,15 @@ impl Env {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", &self.home)
-            .env("RUSTAIN_CONFIG_DIR", &self.config)
+            .env("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = &self.config;
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
+            })
             .env("RUSTAIN_DATA_DIR", &self.data)
             .env("RUSTAIN_LOG_PATH", self.home.join("test.log"))
             .current_dir(&self.workspace)
@@ -210,7 +218,15 @@ impl Env {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", &self.home)
-            .env("RUSTAIN_CONFIG_DIR", &self.config)
+            .env("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = &self.config;
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
+            })
             .env("RUSTAIN_DATA_DIR", &self.data)
             .env("RUSTAIN_LOG_PATH", self.home.join("test.log"))
             .env("TERM", "dumb")
@@ -1180,7 +1196,15 @@ async fn binary_stdio_children_cannot_read_the_grants_and_are_not_launched_witho
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", &env.home)
-            .env("RUSTAIN_CONFIG_DIR", &env.config)
+            .env("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = &env.config;
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
+            })
             .env("RUSTAIN_DATA_DIR", &env.data)
             .env("RUSTAIN_LOG_PATH", env.home.join("test.log"))
             .current_dir(&env.workspace)

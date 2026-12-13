@@ -412,7 +412,7 @@ fn current_fixture_pins_every_projected_variant_and_both_persisted_directions() 
 
 #[tokio::test]
 async fn the_export_regenerates_byte_identically_after_deletion_and_corruption() {
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir_in(env!("HOME")).unwrap();
     let service = TransparencyService::new(
         Arc::new(FixtureReader(current_fixture_entries())),
         workspace.path().to_path_buf(),
@@ -463,7 +463,7 @@ async fn the_export_regenerates_byte_identically_after_deletion_and_corruption()
 
 #[tokio::test]
 async fn the_export_lands_under_the_paths_module_and_is_owner_only() {
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir_in(env!("HOME")).unwrap();
     let service = TransparencyService::new(
         Arc::new(FixtureReader(current_fixture_entries())),
         workspace.path().to_path_buf(),
@@ -494,10 +494,10 @@ async fn cli_export_never_touches_the_seen_boundary() {
         SeenBoundary, SeenLoad, SeenStore, VisitCommit,
     };
 
-    let workspace = tempfile::tempdir().unwrap();
-    let home = tempfile::tempdir().unwrap();
-    let data = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir_in(env!("HOME")).unwrap();
+    let home = tempfile::tempdir_in(env!("HOME")).unwrap();
+    let data = tempfile::tempdir_in(env!("HOME")).unwrap();
+    let config = tempfile::tempdir_in(env!("HOME")).unwrap();
     let journal = NodeJournal::open_workspace(workspace.path()).await.unwrap();
     let fixture = current_fixture_entries();
     let mut entries = Vec::new();
@@ -547,7 +547,15 @@ async fn cli_export_never_touches_the_seen_boundary() {
         .env_clear()
         .env("HOME", home.path())
         .env("RUSTAIN_DATA_DIR", data.path())
-        .env("RUSTAIN_CONFIG_DIR", config.path())
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = config.path();
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .args(["team", "log", "--export"])
         .output()
         .expect("run the real CLI");
@@ -600,7 +608,7 @@ async fn a_sequence_gap_is_reported_as_a_structural_divergence() {
         "a removed line breaks `seq` contiguity and must be reported: {findings:?}"
     );
 
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir_in(env!("HOME")).unwrap();
     let service = TransparencyService::new(
         Arc::new(FixtureReader(entries)),
         workspace.path().to_path_buf(),
@@ -673,7 +681,7 @@ fn a_hostile_record_already_on_disk_is_neutralized_on_read() {
 
 #[tokio::test]
 async fn the_export_bytes_carry_no_control_sequences() {
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir_in(env!("HOME")).unwrap();
     let hostile = JournalEntry::new(
         1,
         JournalRecord::Room(RoomEvent::RemoteEnvelopeRejected {

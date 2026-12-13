@@ -277,19 +277,27 @@ async fn next_response_for_id(
 #[tokio::test]
 async fn acp_subprocess_binds_no_listen_socket() {
     let bin = env!("CARGO_BIN_EXE_rustain");
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let data = tempfile::tempdir_in(env!("HOME")).expect("data tempdir");
     let workspace_path = std::fs::canonicalize(workspace.path()).unwrap();
     let data_path = std::fs::canonicalize(data.path()).unwrap();
     assert!(!data_path.starts_with(&workspace_path) && !workspace_path.starts_with(&data_path));
-    let cfg = tempfile::tempdir().expect("config tempdir");
+    let cfg = tempfile::tempdir_in(env!("HOME")).expect("config tempdir");
 
     let mut cmd = Command::new(bin);
     cmd.arg("acp")
         .current_dir(workspace.path())
         // Isolation dirs live on the CHILD env only — parallel-safe.
         .env("RUSTAIN_DATA_DIR", data.path())
-        .env("RUSTAIN_CONFIG_DIR", cfg.path())
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = cfg.path();
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .env("RUSTAIN_LOG", "error")
         // Strip inherited provider credentials so build_cli_core registers no
         // provider and session/prompt fast-fails instead of a live API call.
@@ -467,15 +475,23 @@ async fn acp_subprocess_binds_no_listen_socket() {
 #[tokio::test]
 async fn acp_subprocess_handshake_is_bounded_against_a_non_serving_binary() {
     let bin = env!("CARGO_BIN_EXE_rustain");
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
-    let data = tempfile::tempdir().expect("data tempdir");
-    let cfg = tempfile::tempdir().expect("config tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
+    let data = tempfile::tempdir_in(env!("HOME")).expect("data tempdir");
+    let cfg = tempfile::tempdir_in(env!("HOME")).expect("config tempdir");
 
     let mut cmd = Command::new(bin);
     cmd.arg("acp")
         .current_dir(workspace.path())
         .env("RUSTAIN_DATA_DIR", data.path())
-        .env("RUSTAIN_CONFIG_DIR", cfg.path())
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = cfg.path();
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .env("RUSTAIN_LOG", "error")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("ANTHROPIC_AUTH_TOKEN")

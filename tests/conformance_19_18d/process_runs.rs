@@ -253,7 +253,15 @@ impl Run {
             .env("XDG_CONFIG_HOME", self.home.path().join("xdg-config"))
             .env("XDG_DATA_HOME", self.home.path().join("xdg-data"))
             .env("RUSTAIN_DATA_DIR", self.data_dir.path())
-            .env("RUSTAIN_CONFIG_DIR", self.config_dir.path())
+            .env("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = self.config_dir.path();
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
+            })
             .env("RUSTAIN_LOG_PATH", self.data_dir.path().join("rustain.log"))
             .env("RUST_LOG", "rustain=info")
             .stdin(Stdio::null())

@@ -558,7 +558,22 @@ pub async fn run() -> Result<()> {
         // name (`--profile` → `RUSTAIN_PROFILE` → stored `active_profile` →
         // `coding`), taken before init writes anything — never the `coding`
         // fallback a missing name resolved to above.
-        return crate::adapters::cli::init::run_init(&effective_name, &reload).await;
+        // The channel step reads profiles as data, leniently; signing in serves a
+        // session, so the selected (or default) profile must resolve STRICTLY first.
+        let sign_in_allowed =
+            crate::adapters::profile_resolver::toml_resolver::TomlProfileResolver::resolves_strictly(
+                &effective_name,
+                profiles_dir.clone(),
+            );
+        return match crate::adapters::cli::init::run_init(&effective_name, sign_in_allowed, &reload)
+            .await
+        {
+            Err(error) if error.to_string() == crate::adapters::cli::init::PROFILE_UNRESOLVED => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+            other => other,
+        };
     }
     // Story 13.3b — Completions subcommand intercept. Sync (no .await), no provider needed.
     if let Some(Command::Completions { shell, bin_name }) = cli.command {

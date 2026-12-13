@@ -25,7 +25,15 @@ fn daemon_cmd(workspace: &Path, data: &Path, config: &Path) -> Command {
     let mut c = Command::cargo_bin("rustain").expect("cargo bin rustain");
     c.current_dir(workspace)
         .env("RUSTAIN_DATA_DIR", data)
-        .env("RUSTAIN_CONFIG_DIR", config);
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = config;
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        });
     c
 }
 
@@ -212,7 +220,15 @@ async fn daemon_composition_starts_a2a_agent_card_discovery_for_configured_peers
     let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("rustain"))
         .current_dir(d.ws.path())
         .env("RUSTAIN_DATA_DIR", d.data.path())
-        .env("RUSTAIN_CONFIG_DIR", d.cfg.path())
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = d.cfg.path();
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .env("RUSTAIN_LOG_PATH", log_dir.join("rustain.log"))
         .args(["daemon", "start", "--foreground"])
         .stdout(std::process::Stdio::null())
@@ -306,7 +322,15 @@ async fn daemon_root_loads_the_item_capability_key_and_never_rewrites_a_bad_one(
         let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("rustain"))
             .current_dir(d.ws.path())
             .env("RUSTAIN_DATA_DIR", d.data.path())
-            .env("RUSTAIN_CONFIG_DIR", d.cfg.path())
+            .env("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = d.cfg.path();
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
+            })
             .env("RUSTAIN_LOG_PATH", log_dir.join("rustain.log"))
             .args(["daemon", "start", "--foreground"])
             .stdout(std::process::Stdio::null())
@@ -404,7 +428,15 @@ async fn base_profile_daemon_with_peers_upgrades_toolset_and_discloses() {
     let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("rustain"))
         .current_dir(d.ws.path())
         .env("RUSTAIN_DATA_DIR", d.data.path())
-        .env("RUSTAIN_CONFIG_DIR", d.cfg.path())
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = d.cfg.path();
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .env("RUSTAIN_LOG_PATH", log_dir.join("rustain.log"))
         .args(["daemon", "start", "--foreground", "--profile", "base"])
         .stdout(std::process::Stdio::null())

@@ -48,11 +48,14 @@ implicit, default-location files may be missing. A profile file that exists but 
 be read (a dangling symlink, bad permissions) is an error too, never replaced by the
 built-in profile of the same name; the profile you selected is resolved strictly
 (only a genuinely missing file moves on to the next source; permission errors, an
-oversized or non-UTF-8 file refuse the load). `RUSTAIN_CONFIG_DIR` naming a directory
-that does not exist is an error (exit 2) and is never created; the default location is
-still created on first run (a named directory that exists but holds no `config.toml` is
-accepted, so fresh CI and container setups start with the bundled providers; keep a
-`config.toml` there when your gateway must be required). A bind mount that shows your config directory under a
+oversized or non-UTF-8 file refuse the load). Every profile of the chain you selected (the profile and each
+profile it `extends`) is resolved this way. `RUSTAIN_CONFIG_DIR` must name an existing
+directory that holds a `config.toml` (an empty file is fine): a missing directory, or one
+without `config.toml`, is an error (exit 2) and is never created, so a mistyped or emptied
+path cannot start on the bundled providers. The default location is still created on
+first run. `rustain init` reads profiles as data for its channel step, but it only offers
+to sign in once the profile you selected (or the default) resolves strictly; otherwise it
+stops with a fixed error (exit 2) before any credential prompt. A bind mount that shows your config directory under a
 writable root counts as exposure on Linux (decided from the mount table; if the table
 cannot be read the file is treated as exposed); other platforms have no mount check
 (residual WPB-10). A profile you named that

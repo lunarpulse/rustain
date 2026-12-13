@@ -37,7 +37,15 @@ impl Fixture {
             .args(args)
             .current_dir(self.ws())
             .env("RUSTAIN_DATA_DIR", self.data.path())
-            .env("RUSTAIN_CONFIG_DIR", self.config.path())
+            .env("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = self.config.path();
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
+            })
             .env("HOME", self.config.path())
             .env("RUSTAIN_LOG_PATH", self.config.path().join("cli.log"))
             .output()
@@ -389,7 +397,15 @@ async fn k05_real_default_daemon_names_a2a_build_refusal() {
         .args(["--profile", "coding", "daemon", "start", "--foreground"])
         .current_dir(fixture.ws())
         .env("RUSTAIN_DATA_DIR", fixture.data.path())
-        .env("RUSTAIN_CONFIG_DIR", fixture.config.path())
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = fixture.config.path();
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .env("HOME", fixture.config.path())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

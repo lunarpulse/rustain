@@ -32,8 +32,8 @@ pub fn data_dir() -> Result<PathBuf> {
 }
 
 /// The fixed message when `RUSTAIN_CONFIG_DIR` names a directory that does not exist.
-pub(crate) const EXPLICIT_CONFIG_DIR_MISSING: &str =
-    "RUSTAIN_CONFIG_DIR names a directory that does not exist; create it or fix the path";
+pub(crate) const EXPLICIT_CONFIG_DIR_MISSING: &str = "RUSTAIN_CONFIG_DIR must name an existing \
+     directory that holds a config.toml; create it or fix the path";
 
 /// Resolve the `~/.config/rustain/` config directory, creating it if it doesn't exist.
 /// Override with `RUSTAIN_CONFIG_DIR` env var for testing/CI.
@@ -41,10 +41,10 @@ pub fn config_dir() -> Result<PathBuf> {
     if let Ok(dir) = std::env::var("RUSTAIN_CONFIG_DIR") {
         // CONFORMANCE_EXCEPTION: bootstrapping path resolution
         let path = PathBuf::from(dir);
-        // A directory the operator NAMED is never created on their behalf: a mistyped
-        // path must not turn into an empty config (and, with it, the bundled providers).
-        // Only the default location is created on first run.
-        if !path.is_dir() {
+        // A directory the operator NAMED is never created on their behalf and must hold a
+        // config.toml: a mistyped or emptied path must not turn into no config (and, with
+        // it, the bundled providers). Only the default location is created on first run.
+        if !path.is_dir() || std::fs::metadata(path.join("config.toml")).is_err() {
             anyhow::bail!(EXPLICIT_CONFIG_DIR_MISSING);
         }
         return Ok(path);

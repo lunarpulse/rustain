@@ -57,9 +57,10 @@ pub struct FileSystemProfileSource {
     read: std::cell::RefCell<Vec<PathBuf>>,
     /// Set when a file was read without learning which file the descriptor really was.
     unverified: std::cell::Cell<bool>,
-    /// The profile the operator selected, resolved strictly (see `get`); `None` for
-    /// `init` and for anything that only reads profiles as data.
-    selected: Option<String>,
+    /// Strict resolution (the default and the only mode for loading a profile that
+    /// serves a session): only a genuine NotFound lets the lookup move to the next
+    /// source. `lenient` (init's channel step, which reads profiles as data) falls back.
+    strict: bool,
     /// Set when a profile file is PRESENT (a dangling symlink included) but cannot be
     /// read: the built-in profile of the same name must never stand in for it.
     unreadable: std::cell::Cell<bool>,
@@ -73,13 +74,14 @@ impl FileSystemProfileSource {
             read: std::cell::RefCell::new(Vec::new()),
             unverified: std::cell::Cell::new(false),
             unreadable: std::cell::Cell::new(false),
-            selected: None,
+            strict: true,
         }
     }
 
-    /// Resolve `name`, the operator's selection, strictly.
-    fn strict_for(mut self, name: &str) -> Self {
-        self.selected = Some(name.to_owned());
+    /// Reading profiles as DATA (init's channel step): unreadable or oversized files
+    /// are skipped. Never use this for a profile that serves a session.
+    pub fn lenient(mut self) -> Self {
+        self.strict = false;
         self
     }
 
@@ -127,11 +129,12 @@ impl LoaderProfileSource for FileSystemProfileSource {
             return None;
         }
 
-        // The profile the operator selected is resolved strictly: only a genuine NotFound
-        // lets the lookup move to the next source; anything else (permission denied, a
-        // dangling link, an unreadable or non-UTF-8 or oversized file) refuses the load
-        // rather than substituting the built-in profile of the same name.
-        let strict = self.selected.as_deref() == Some(name);
+        // Every profile of a loaded chain (the selected one and each `extends` ancestor) is
+        // resolved strictly: only a genuine NotFound lets the lookup move to the next
+        // source; anything else (permission denied, a dangling link, an unreadable, non-UTF-8
+        // or oversized file) refuses the load rather than substituting the built-in profile
+        // of the same name.
+        let strict = self.strict;
         let candidates = [
             (self.config_dir.join(format!("{name}.toml")), "profile"),
             (
@@ -145,7 +148,9 @@ impl LoaderProfileSource for FileSystemProfileSource {
             match std::fs::symlink_metadata(&path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => {
-                    self.unreadable.set(true);
+                    if strict {
+                        self.unreadable.set(true);
+                    }
                     tracing::warn!("Cannot inspect {what} at {:?}: {e}", path);
                     continue;
                 }
@@ -167,7 +172,9 @@ impl LoaderProfileSource for FileSystemProfileSource {
                     return Some(content);
                 }
                 Err(e) => {
-                    self.unreadable.set(true);
+                    if strict {
+                        self.unreadable.set(true);
+                    }
                     tracing::warn!(
                         "Failed to read {what} at {:?}: {e}. Falling back to embedded catalog.",
                         path
@@ -227,7 +234,14 @@ fn register_profile_credential_names(resolved: &ResolvedProfile) {
 
 impl TomlProfileResolver {
     pub fn new(active_name: &str, config_dir: PathBuf) -> Result<Self, ProfileError> {
-        Self::build(active_name, config_dir, false)
+        Self::build(active_name, config_dir, false, false)
+    }
+
+    /// Whether `active_name` resolves with STRICT file lookup (only a genuine NotFound
+    /// moves to the next source). `init` uses it before offering to sign in: the channel
+    /// feature check is not part of it (init keeps such a profile), file trust is.
+    pub fn resolves_strictly(active_name: &str, config_dir: PathBuf) -> bool {
+        Self::build(active_name, config_dir, true, false).is_ok()
     }
 
     /// Story C-12 (AC1): the resolver `rustain init` starts with. A channel
@@ -236,19 +250,20 @@ impl TomlProfileResolver {
     /// error is fatal exactly as in [`Self::new`], which startup uses for every
     /// other command, the daemon included.
     pub fn new_for_init(active_name: &str, config_dir: PathBuf) -> Result<Self, ProfileError> {
-        Self::build(active_name, config_dir, true)
+        Self::build(active_name, config_dir, true, true)
     }
 
     fn build(
         active_name: &str,
         config_dir: PathBuf,
         tolerate_uncompiled_channel: bool,
+        lenient_files: bool,
     ) -> Result<Self, ProfileError> {
         let source = FileSystemProfileSource::new(config_dir.clone());
-        let source = if tolerate_uncompiled_channel {
-            source
+        let source = if lenient_files {
+            source.lenient()
         } else {
-            source.strict_for(active_name)
+            source
         };
         let catalog = AdapterCatalog;
         let loader = ProfileLoader::new(&catalog, &source);
@@ -688,19 +703,37 @@ mod tests {
             std::fs::set_permissions(locked.path(), std::fs::Permissions::from_mode(0o700))
                 .unwrap();
         }
-        // A name the operator never selected keeps today's lenient lookup: oversized falls
-        // back to the built-in profile.
+        // Every profile of the chain is strict: the embedded `coding` extends `base`, and an
+        // oversized, non-UTF-8 or dangling USER `base` refuses the load.
+        for write in [
+            &(|path: &std::path::Path| {
+                std::fs::write(
+                    path,
+                    format!("name = \"base\"\n#{}\n", "x".repeat(MAX_PROFILE_SIZE)),
+                )
+                .unwrap()
+            }) as &dyn Fn(&std::path::Path),
+            &|path: &std::path::Path| std::fs::write(path, [0xff, 0xfe]).unwrap(),
+            #[cfg(unix)]
+            &|path: &std::path::Path| {
+                std::os::unix::fs::symlink("/nonexistent/base.toml", path).unwrap()
+            },
+        ] {
+            let dir = make_tempdir();
+            write(&dir.path().join("base.toml"));
+            assert!(TomlProfileResolver::new("coding", dir.path().to_path_buf()).is_err());
+        }
+        // Reading profiles as DATA (init's channel step) keeps the lenient lookup:
+        // oversized falls back to the built-in profile.
         let dir = make_tempdir();
         std::fs::write(
             dir.path().join("coding.toml"),
             format!("name = \"coding\"\n#{}\n", "x".repeat(MAX_PROFILE_SIZE)),
         )
         .unwrap();
-        assert!(
-            FileSystemProfileSource::new(dir.path().to_path_buf())
-                .get("coding")
-                .is_some()
-        );
+        let lenient = FileSystemProfileSource::new(dir.path().to_path_buf()).lenient();
+        assert!(lenient.get("coding").is_some() && !lenient.unreadable.get());
+        assert!(TomlProfileResolver::new_for_init("coding", dir.path().to_path_buf()).is_ok());
     }
 
     #[cfg(unix)]

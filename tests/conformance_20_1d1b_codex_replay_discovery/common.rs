@@ -74,7 +74,15 @@ impl World {
                 std::env::remove_var(k);
             }
             std::env::set_var("RUSTAIN_DATA_DIR", dir.path());
-            std::env::set_var("RUSTAIN_CONFIG_DIR", dir.path());
+            std::env::set_var("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = dir.path();
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
+            });
             std::env::set_var("RUSTAIN_TEST_AUTH_ORIGIN", server.uri());
             std::env::set_var("RUSTAIN_TEST_AUTH_CALLBACK_PORT", "0");
             std::env::set_var("RUSTAIN_TEST_RESPONSES_RETRY_SCALE", "0");

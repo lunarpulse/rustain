@@ -471,7 +471,15 @@ impl Env {
             .env("NO_COLOR", "1")
             .env("NO_PROXY", "*")
             .env("no_proxy", "*")
-            .env("RUSTAIN_CONFIG_DIR", &self.config_dir)
+            .env("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = &self.config_dir;
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
+            })
             .env("RUSTAIN_DATA_DIR", &self.data_dir)
             .env("RUSTAIN_LOG_PATH", &self.log_path)
             .env("ANTHROPIC_API_KEY", STUB_API_KEY)

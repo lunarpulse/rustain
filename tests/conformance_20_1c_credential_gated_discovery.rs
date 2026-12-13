@@ -33,7 +33,7 @@ struct World {
 }
 impl World {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
         let saved = KEYS
             .iter()
             .map(|name| (*name, std::env::var_os(name)))
@@ -44,7 +44,15 @@ impl World {
                 std::env::remove_var(name);
             }
             std::env::set_var("RUSTAIN_DATA_DIR", dir.path());
-            std::env::set_var("RUSTAIN_CONFIG_DIR", dir.path());
+            std::env::set_var("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = dir.path();
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
+            });
             std::env::set_var("RUSTAIN_MODELS_DEV_URL", "http://127.0.0.1:1");
         }
         Self { dir, saved }
@@ -849,11 +857,27 @@ fn auth_binary_env(
     extra_env: &[(&str, &str)],
 ) -> std::process::Output {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rustain"));
+    // The config file (in the world dir) must not be inside the workspace.
+    let scratch = world.dir.path().join("ws");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let cwd = if cwd == world.dir.path() {
+        scratch.as_path()
+    } else {
+        cwd
+    };
     command
         .current_dir(cwd)
         .args(["auth", action, "--json"])
         .env("RUSTAIN_DATA_DIR", world.dir.path())
-        .env("RUSTAIN_CONFIG_DIR", world.dir.path())
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = world.dir.path();
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .env("RUSTAIN_MODELS_DEV_URL", "http://127.0.0.1:1");
     for name in KEYS.iter().filter(|name| !name.starts_with("RUSTAIN_")) {
         command.env_remove(name);
@@ -867,8 +891,8 @@ fn auth_binary_env(
 #[serial]
 fn k04_k08_any_cwd_and_corrupt_store_keep_env_status_without_leaking_file_bytes() {
     let world = World::new();
-    let first = tempfile::tempdir().unwrap();
-    let second = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir_in(env!("HOME")).unwrap();
+    let second = tempfile::tempdir_in(env!("HOME")).unwrap();
     std::fs::create_dir(first.path().join(".rustain")).unwrap();
     std::fs::write(
         first.path().join(".rustain/config.toml"),
@@ -1308,7 +1332,7 @@ async fn acp_composition_fetches_live_while_one_shot_cli_only_seeds() {
     let server = MockServer::start().await;
     models(&server, 200, json!([{"id":"headless-account-model"}])).await;
     let cfg = remote_config("openai", format!("{}/v1", server.uri()));
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir_in(env!("HOME")).unwrap();
     let data = tempfile::tempdir_in(env!("HOME")).unwrap();
     let workspace_path = std::fs::canonicalize(workspace.path()).unwrap();
     let data_path = std::fs::canonicalize(data.path()).unwrap();

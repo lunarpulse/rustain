@@ -13,9 +13,12 @@ struct World {
 
 impl World {
     fn new() -> Self {
+        let config = tempfile::tempdir_in(env!("HOME")).unwrap();
+        // A named config directory must hold a config.toml.
+        std::fs::write(config.path().join("config.toml"), "").unwrap();
         Self {
             // Operator state lives under the real home; the workspace under /tmp.
-            config: tempfile::tempdir_in(env!("HOME")).unwrap(),
+            config,
             data: tempfile::tempdir_in(env!("HOME")).unwrap(),
             workspace: tempfile::tempdir().unwrap(),
         }
@@ -101,7 +104,7 @@ fn a_mistyped_config_dir_exits_2_and_is_never_created() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     assert!(
-        stderr(&output).contains("does not exist"),
+        stderr(&output).contains("must name an existing"),
         "{}",
         stderr(&output)
     );
@@ -147,4 +150,18 @@ fn an_unreadable_explicit_config_file_exits_2() {
     ]);
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     assert!(stderr(&output).contains(MISSING), "{}", stderr(&output));
+}
+
+#[test]
+fn an_existing_but_empty_config_dir_exits_2_too() {
+    let world = World::new();
+    std::fs::remove_file(world.config.path().join("config.toml")).unwrap();
+    let output = world.run(&["config", "validate"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("holds a config.toml"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!world.config.path().join("config.toml").exists());
 }

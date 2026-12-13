@@ -327,7 +327,7 @@ async fn acp_session_new_forwards_mcp_servers_to_core_factory() {
     use rustain::adapters::acp::run::serve_acp_with_core_factory;
     use rustain::domain::models::{AppConfig, McpServerSpec, McpTransport};
 
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let ws_for_factory = workspace.path().to_path_buf();
     let observed: Rc<RefCell<Vec<Vec<McpServerSpec>>>> = Rc::new(RefCell::new(Vec::new()));
     let observed_for_factory = observed.clone();
@@ -539,7 +539,7 @@ async fn acp_initialize_advertises_auth_methods_without_secret_leaks() {
     use rustain::infrastructure::composition::AcpCore;
     use rustain::infrastructure::subagent::NodeTree;
 
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let ws_for_factory = workspace.path().to_path_buf();
     let (server_incoming, mut client_write) = tokio::io::duplex(8 * 1024);
     let (mut client_read, server_outgoing) = tokio::io::duplex(8 * 1024);
@@ -701,7 +701,7 @@ async fn acp_authenticate_checks_credential_presence() {
     });
 
     let run_case = |rows: Vec<StoredCredential>| async move {
-        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
         let ws_for_factory = workspace.path().to_path_buf();
         let (server_incoming, mut client_write) = tokio::io::duplex(8 * 1024);
         let (mut client_read, server_outgoing) = tokio::io::duplex(8 * 1024);
@@ -819,7 +819,7 @@ async fn acp_authenticate_checks_credential_presence() {
 async fn acp_authenticate_unreadable_store_uses_environment_and_auth_required() {
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-    let home = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir_in(env!("HOME")).unwrap();
     std::fs::write(
         home.path().join("auth.json"),
         r#"{"providers":"ACP-CORRUPT-SECRET-CANARY""#,
@@ -829,9 +829,22 @@ async fn acp_authenticate_unreadable_store_uses_environment_and_auth_required() 
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rustain"));
         command
             .arg("acp")
-            .current_dir(home.path())
+            .current_dir({
+                // The config file (in `home`) must not be inside the workspace.
+                let workspace = home.path().join("ws");
+                std::fs::create_dir_all(&workspace).unwrap();
+                workspace
+            })
             .env("RUSTAIN_DATA_DIR", home.path())
-            .env("RUSTAIN_CONFIG_DIR", home.path())
+            .env("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = home.path();
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
+            })
             .env("RUSTAIN_MODELS_DEV_URL", "http://127.0.0.1:1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -907,7 +920,7 @@ async fn acp_initialize_then_prompt_matches_golden_transcript() {
     #[cfg(feature = "test-instrumentation")]
     use std::sync::atomic::Ordering;
 
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let ws_for_factory = workspace.path().to_path_buf();
 
     // In-memory duplex transport — NO network listener is bound.
@@ -1107,7 +1120,7 @@ async fn acp_eof_teardown_deregisters_self_rooted_session_node() {
     use rustain::domain::models::AppConfig;
     use rustain::infrastructure::subagent::NodeTree;
 
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let ws_for_factory = workspace.path().to_path_buf();
     let allowed_workspace = workspace.path().to_path_buf();
 
@@ -1428,7 +1441,7 @@ async fn drive_acp_permission_case(option_id: &str) -> (usize, usize) {
 
     #[cfg(feature = "test-instrumentation")]
     let _run_turn_guard = ACP_RUN_TURN_TEST_LOCK.lock().await;
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let ws_for_factory = workspace.path().to_path_buf();
     let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let executions_for_factory = executions.clone();
@@ -1715,7 +1728,7 @@ async fn drive_permission_lifecycle(case: PermissionLifecycle) {
     let _run_turn_guard = ACP_RUN_TURN_TEST_LOCK.lock().await;
     #[cfg(feature = "test-instrumentation")]
     let mut bridge_probe = rustain::adapters::acp::run::permission_test_probe::subscribe_bridge();
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir_in(env!("HOME")).unwrap();
     let ws = workspace.path().to_path_buf();
     let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let approval = ApprovalRuntime::new(64, Arc::new(NoOpApprovalPersistence));
@@ -2020,7 +2033,7 @@ async fn acp_session_accepts_consecutive_prompt_turns_without_invalid_params() {
     use rustain::adapters::acp::run::serve_acp_with_core_factory;
     use rustain::domain::models::AppConfig;
 
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let ws_for_factory = workspace.path().to_path_buf();
     let (server_incoming, mut client_write) = tokio::io::duplex(16 * 1024);
     let (mut client_read, server_outgoing) = tokio::io::duplex(16 * 1024);
@@ -2279,7 +2292,7 @@ async fn acp_cancel_mid_turn_returns_stop_reason_cancelled() {
     #[cfg(feature = "test-instrumentation")]
     let _run_turn_guard = ACP_RUN_TURN_TEST_LOCK.lock().await;
 
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let ws_for_factory = workspace.path().to_path_buf();
 
     let (server_incoming, mut client_write) = tokio::io::duplex(16 * 1024);
@@ -2508,7 +2521,7 @@ async fn acp_and_ask_produce_equivalent_stream_output() {
     let _run_turn_guard = ACP_RUN_TURN_TEST_LOCK.lock().await;
 
     // ── (a) ACP path: collect agent_message_chunk text from session/update. ──
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let ws_for_factory = workspace.path().to_path_buf();
     let (server_incoming, mut client_write) = tokio::io::duplex(16 * 1024);
     let (mut client_read, server_outgoing) = tokio::io::duplex(16 * 1024);
@@ -2584,7 +2597,7 @@ async fn acp_and_ask_produce_equivalent_stream_output() {
 
     // ── (b) Direct path: drive run_turn (the ask/daemon seam) with the same
     //        scripted provider and collect StreamChunk::Text from event_rx. ──
-    let workspace_b = tempfile::tempdir().expect("workspace B tempdir");
+    let workspace_b = tempfile::tempdir_in(env!("HOME")).expect("workspace B tempdir");
     let direct_text = run_direct_turn_collect_text(workspace_b.path()).await;
 
     // ── Equivalence: both paths produced the same assistant text. ──
@@ -2636,7 +2649,7 @@ async fn acp_session_node_spawned_at_reflects_mock_clock() {
     #[cfg(feature = "test-instrumentation")]
     let _run_turn_guard = ACP_RUN_TURN_TEST_LOCK.lock().await;
 
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let ws_for_factory = workspace.path().to_path_buf();
     let allowed_workspace = workspace.path().to_path_buf();
     let (server_incoming, mut client_write) = tokio::io::duplex(16 * 1024);
@@ -2898,7 +2911,7 @@ async fn acp_consecutive_turns_accumulate_conversation_history() {
     const TURN1_PROMPT: &str = "alpha first turn";
     const TURN2_PROMPT: &str = "bravo second turn";
 
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let ws_for_factory = workspace.path().to_path_buf();
     let (observed_tx, mut observed_rx) =
         mpsc::unbounded_channel::<Vec<rustain::domain::models::Message>>();
@@ -3075,7 +3088,7 @@ async fn acp_init_builtin_expands_before_provider_turn() {
     #[cfg(feature = "test-instrumentation")]
     let _run_turn_guard = ACP_RUN_TURN_TEST_LOCK.lock().await;
 
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let ws_for_factory = workspace.path().to_path_buf();
     let (observed_tx, mut observed_rx) =
         mpsc::unbounded_channel::<Vec<rustain::domain::models::Message>>();
@@ -3198,7 +3211,7 @@ async fn acp_image_content_reaches_provider_message() {
     const IMAGE_DATA: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
     const IMAGE_MIME: &str = "image/png";
 
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let ws_for_factory = workspace.path().to_path_buf();
     let (observed_tx, mut observed_rx) =
         mpsc::unbounded_channel::<Vec<rustain::domain::models::Message>>();
@@ -3342,7 +3355,7 @@ async fn drive_acp_capture_approval_source() -> rustain::domain::models::tool_ca
     #[cfg(feature = "test-instrumentation")]
     let _run_turn_guard = ACP_RUN_TURN_TEST_LOCK.lock().await;
 
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let ws_for_factory = workspace.path().to_path_buf();
     let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let executions_for_factory = executions.clone();
@@ -3556,7 +3569,7 @@ async fn acp_kill_reload_preserves_assistant_turns() {
     #[cfg(feature = "test-instrumentation")]
     let _run_turn_guard = ACP_RUN_TURN_TEST_LOCK.lock().await;
 
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let ws = workspace.path().to_path_buf();
 
     // Read JSON-RPC lines from a BufReader until the result for `id` arrives
@@ -3835,7 +3848,7 @@ async fn acp_load_unknown_session_id_is_resource_not_found() {
     use rustain::adapters::acp::run::serve_acp_with_core_factory;
     use rustain::domain::models::AppConfig;
 
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let ws = workspace.path().to_path_buf();
     let (server_incoming, mut client_write) = tokio::io::duplex(8 * 1024);
     let (mut client_read, server_outgoing) = tokio::io::duplex(8 * 1024);
@@ -3925,7 +3938,7 @@ async fn acp_list_sessions_returns_persisted_session() {
     // exactly; hold the same lock every prompting test holds.
     #[cfg(feature = "test-instrumentation")]
     let _run_turn_guard = ACP_RUN_TURN_TEST_LOCK.lock().await;
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let ws = workspace.path().to_path_buf();
     let (server_incoming, mut client_write) = tokio::io::duplex(8 * 1024);
     let (mut client_read, server_outgoing) = tokio::io::duplex(8 * 1024);
@@ -4084,7 +4097,7 @@ async fn acp_list_paginates_same_second_sessions_without_duplicates_or_missing()
     use rustain::adapters::filesystem::FileSystemStorage;
     use rustain::domain::models::{AppConfig, Conversation};
 
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let ws = workspace.path().to_path_buf();
 
     // Seed 26 conversations with an IDENTICAL `updated_at`. Same-second rows
@@ -4253,7 +4266,7 @@ async fn acp_list_malformed_cursor_returns_error_not_page_one() {
     use rustain::adapters::filesystem::FileSystemStorage;
     use rustain::domain::models::{AppConfig, Conversation};
 
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let ws = workspace.path().to_path_buf();
     // Seed a couple of rows so page 1 is non-empty — a silent reset would
     // return them; the correct behavior is an error with no result.
@@ -4371,7 +4384,7 @@ async fn acp_close_unknown_session_id_is_resource_not_found() {
     use rustain::adapters::acp::run::serve_acp_with_core_factory;
     use rustain::domain::models::AppConfig;
 
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let ws = workspace.path().to_path_buf();
     let (server_incoming, mut client_write) = tokio::io::duplex(8 * 1024);
     let (mut client_read, server_outgoing) = tokio::io::duplex(8 * 1024);
@@ -4535,7 +4548,7 @@ async fn acp_session_id_resolution_is_exact_not_prefix_or_substring() {
     use rustain::adapters::filesystem::FileSystemStorage;
     use rustain::domain::models::{AppConfig, Conversation};
 
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let ws = workspace.path().to_path_buf();
 
     // A distinctive, mixed-case conversation id (sanitize-safe: [a-zA-Z0-9_-]).
@@ -4742,7 +4755,7 @@ async fn acp_prompt_image_block_reaches_provider_as_exact_attachment() {
     #[cfg(feature = "test-instrumentation")]
     let _run_turn_guard = ACP_RUN_TURN_TEST_LOCK.lock().await;
 
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let ws_for_factory = workspace.path().to_path_buf();
     let (observed_tx, mut observed_rx) =
         mpsc::unbounded_channel::<Vec<rustain::domain::models::Message>>();
@@ -5201,7 +5214,7 @@ mod acp_notice_carrier {
             ("", Ending::Panic, true, vec!["Warning: queued-marker"]),
             ("", Ending::Normal, true, vec!["Warning: queued-marker"]),
         ] {
-            let ws = tempfile::tempdir().unwrap();
+            let ws = tempfile::tempdir_in(env!("HOME")).unwrap();
             let p = provider(text, ending, false);
             let (id, live) = run(ws.path(), p.clone(), queued, None).await;
             let store = make_core(ws.path()).storage;
@@ -5303,7 +5316,7 @@ mod acp_notice_carrier {
         let _guard = ACP_RUN_TURN_TEST_LOCK.lock().await;
         let mut histories = Vec::new();
         for queued in [false, true] {
-            let ws = tempfile::tempdir().unwrap();
+            let ws = tempfile::tempdir_in(env!("HOME")).unwrap();
             let p = provider("", Ending::EmptyToolUse, false);
             let (id, live) = run(ws.path(), p.clone(), queued, None).await;
             assert_eq!(
@@ -5361,7 +5374,7 @@ mod acp_notice_carrier {
     async fn unicode_live_order_survives_fresh_load_and_mirror_cycles() {
         #[cfg(feature = "test-instrumentation")]
         let _guard = ACP_RUN_TURN_TEST_LOCK.lock().await;
-        let ws = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir_in(env!("HOME")).unwrap();
         let p = provider("Aé", Ending::Error("trailing-marker"), true);
         let (id, live) = run(ws.path(), p.clone(), true, None).await;
         let expected = [
@@ -5463,7 +5476,7 @@ async fn eval3_acp_writes_one_ledger_row_per_prompt_keyed_by_the_acp_session() {
     const REPLY: &str = "EVAL3-ACP-CANARY-REPLY";
 
     let data = tempfile::tempdir_in(env!("HOME")).unwrap();
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let original = std::env::var_os("RUSTAIN_DATA_DIR");
     // SAFETY: `#[serial]`; the prior value is restored on drop.
     unsafe { std::env::set_var("RUSTAIN_DATA_DIR", data.path()) };
@@ -5674,7 +5687,7 @@ async fn fr41_acp_turn_lists_only_the_trusted_skill_through_build_acp_core() {
     }
 
     let data = tempfile::tempdir_in(env!("HOME")).unwrap();
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let original = std::env::var_os("RUSTAIN_DATA_DIR");
     // SAFETY: `#[serial]`; the prior value is restored on drop.
     unsafe { std::env::set_var("RUSTAIN_DATA_DIR", data.path()) };
@@ -5920,7 +5933,7 @@ async fn acp_final_save_is_refused_when_another_writer_was_accepted_during_the_t
     use rustain::domain::models::AppConfig;
     use rustain::domain::ports::StoragePort;
 
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let ws_for_factory = workspace.path().to_path_buf();
     let (server_incoming, mut client_write) = tokio::io::duplex(8 * 1024);
     let (mut client_read, server_outgoing) = tokio::io::duplex(8 * 1024);
@@ -6054,7 +6067,7 @@ async fn acp_session_open_sweeps_only_the_request_cwd_root() {
     use rustain::adapters::filesystem::FileSystemStorage;
     use rustain::domain::models::AppConfig;
 
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let ws = std::fs::canonicalize(workspace.path()).unwrap();
     let sub = ws.join("sub");
     std::fs::create_dir_all(&sub).unwrap();

@@ -217,7 +217,7 @@ impl OAuthRefreshPort for GatedRefresh {
 
 #[tokio::test]
 async fn k01_v1_read_is_nonwriting_and_first_upsert_migrates_all_rows() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let path = tmp.path().join("auth.json");
     let original = br#"{"version":1,"providers":{"zeta":{"type":"api_key","api_key":"V1-ZETA-LITERAL","last_validated":null},"alpha":{"type":"api_key","api_key":"V1-ALPHA-LITERAL","last_validated":"2026-01-01T00:00:00Z"}}}"#;
     std::fs::write(&path, original).unwrap();
@@ -265,7 +265,7 @@ async fn k01_v1_read_is_nonwriting_and_first_upsert_migrates_all_rows() {
 #[tokio::test]
 #[serial]
 async fn k02_m01_env_beats_migrated_v1_through_production_resolver() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let env = EnvRestore::capture(&["RUSTAIN_DATA_DIR", "STORY20_AUTH_KEY"]);
     env.set("RUSTAIN_DATA_DIR", tmp.path());
     env.set("STORY20_AUTH_KEY", "MIGRATION-ENV-WINNER");
@@ -288,7 +288,7 @@ async fn k02_m01_env_beats_migrated_v1_through_production_resolver() {
 #[tokio::test]
 #[serial]
 async fn k03_m02_unknown_rows_round_trip_verbatim_and_never_serve() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let env = EnvRestore::capture(&["RUSTAIN_DATA_DIR", "STORY20_AUTH_KEY"]);
     env.set("RUSTAIN_DATA_DIR", tmp.path());
     env.remove("STORY20_AUTH_KEY");
@@ -332,7 +332,7 @@ async fn k03_m02_unknown_rows_round_trip_verbatim_and_never_serve() {
 /// M03: the body is otherwise valid v2, so only the version guard protects it.
 #[tokio::test]
 async fn k04_m03_future_version_is_rejected_without_rewrite() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let path = tmp.path().join("auth.json");
     let body = br#"{"version":3,"next_id":2,"providers":{"future":[{"id":1,"rev":1,"origin":"stored","disabled_cause":null,"type":"api_key","api_key":"FUTURE-KEY-LITERAL","last_validated":null}]}}"#;
     std::fs::write(&path, body).unwrap();
@@ -363,7 +363,7 @@ async fn k04_m03_future_version_is_rejected_without_rewrite() {
 /// M04: raw disk data is the positive control for all masked model surfaces.
 #[tokio::test]
 async fn k05_m04_oauth_models_mask_both_tokens_but_disk_retains_them() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let path = tmp.path().join("auth.json");
     let store = FileAuthStore::at(&path);
     let credential = oauth("MASKING-ACCESS-CANARY", FRESH, Some("masking"));
@@ -447,7 +447,7 @@ async fn k06_m05_stage_order_and_anthropic_dual_env_are_literal() {
         ),
     ];
     for (runtime_present, has_oauth, has_login, has_env, source, token) in cases {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
         let path = tmp.path().join("auth.json");
         let mut rows = vec![key_row(3, "STORED-STAGE-LITERAL", "stored", None)];
         if has_login {
@@ -486,7 +486,7 @@ async fn k06_m05_stage_order_and_anthropic_dual_env_are_literal() {
         );
         assert_eq!(port.calls.load(Ordering::SeqCst), 0);
     }
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let store = Arc::new(FileAuthStore::at(tmp.path().join("auth.json")));
     let resolver = resolver(store, Arc::new(Probe::new(Ok(refreshed()))));
     let lookup = |name: &str| {
@@ -520,7 +520,7 @@ async fn k06_m05_stage_order_and_anthropic_dual_env_are_literal() {
 #[tokio::test]
 #[serial]
 async fn k07_m06_disabled_rows_fall_through_in_sync_and_async_front_doors() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let env = EnvRestore::capture(&["RUSTAIN_DATA_DIR", "STORY20_AUTH_KEY"]);
     env.set("RUSTAIN_DATA_DIR", tmp.path());
     env.set("STORY20_AUTH_KEY", "ENABLED-ENV-LITERAL");
@@ -572,7 +572,7 @@ async fn k08_m07_refresh_skew_boundary_is_strict() {
         (NOW + 60_000, 1, "REFRESHED-ACCESS-LITERAL"),
         (NOW + 60_001, 0, "BOUNDARY-ORIGINAL-LITERAL"),
     ] {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
         let store = Arc::new(FileAuthStore::at(tmp.path().join("auth.json")));
         store
             .upsert(
@@ -600,7 +600,7 @@ async fn k08_m07_refresh_skew_boundary_is_strict() {
 /// M08: the current-thread arrived/yield gate is structural, never time-based.
 #[tokio::test(flavor = "current_thread")]
 async fn k09_m08_eight_concurrent_resolves_are_one_refresh_flight() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let store = Arc::new(FileAuthStore::at(tmp.path().join("auth.json")));
     store
         .upsert(
@@ -649,7 +649,7 @@ async fn k09_m08_eight_concurrent_resolves_are_one_refresh_flight() {
 #[tokio::test]
 async fn k10_m09_definitive_and_transient_have_distinct_persistence_and_fallback() {
     for definitive in [true, false] {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
         let store = Arc::new(FileAuthStore::at(tmp.path().join("auth.json")));
         let id = store
             .upsert(
@@ -745,7 +745,7 @@ impl OAuthRefreshPort for PeerRotation {
 /// M10: rotation happens through a second real store before a definitive failure.
 #[tokio::test]
 async fn k11_m10_definitive_failure_adopts_peer_rotation_instead_of_disabling() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let path = tmp.path().join("auth.json");
     let store = Arc::new(FileAuthStore::at(&path));
     let id = store
@@ -786,13 +786,26 @@ fn auth_command(tmp: &Path, verb: &str) -> assert_cmd::Command {
     let mut command = assert_cmd::Command::cargo_bin("rustain").unwrap();
     command
         .args(["auth", verb, "--json"])
-        .current_dir(tmp)
+        .current_dir({
+            // The config file (in `tmp`) must not be inside the workspace.
+            let workspace = tmp.join("ws");
+            std::fs::create_dir_all(&workspace).unwrap();
+            workspace
+        })
         .env("RUSTAIN_DATA_DIR", tmp)
         .env("RUSTAIN_CONFIG_DIR", {
-            // An explicitly named config directory must already exist.
-            let dir = tmp.join("config");
-            std::fs::create_dir_all(&dir).unwrap();
-            dir
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = {
+                // An explicitly named config directory must already exist.
+                let dir = tmp.join("config");
+                std::fs::create_dir_all(&dir).unwrap();
+                dir
+            };
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
         })
         .env("HOME", tmp)
         .env_remove("RUSTAIN_CONFIG");
@@ -857,7 +870,7 @@ async fn k12_m12_binary_status_list_and_construction_share_six_fixture_cascade()
         ("disabled", None, Some("disabled"), false),
         ("absent", None, None, false),
     ] {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
         let path = tmp.path().join("auth.json");
         let mut rows = Vec::new();
         if matches!(case, "oauth" | "login" | "env" | "stored") {
@@ -927,7 +940,7 @@ async fn k12_m12_binary_status_list_and_construction_share_six_fixture_cascade()
 #[tokio::test]
 #[serial]
 async fn k12_stale_only_status_and_anthropic_construction_are_available() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let env = EnvRestore::capture(&[
         "RUSTAIN_DATA_DIR",
         "ANTHROPIC_API_KEY",
@@ -969,13 +982,25 @@ async fn k12_stale_only_status_and_anthropic_construction_are_available() {
     let mut human = assert_cmd::Command::cargo_bin("rustain").unwrap();
     human
         .args(["auth", "status"])
-        .current_dir(tmp.path())
+        .current_dir({
+            let workspace = tmp.path().join("ws");
+            std::fs::create_dir_all(&workspace).unwrap();
+            workspace
+        })
         .env("RUSTAIN_DATA_DIR", tmp.path())
         .env("RUSTAIN_CONFIG_DIR", {
-            // An explicitly named config directory must already exist.
-            let dir = tmp.path().join("config");
-            std::fs::create_dir_all(&dir).unwrap();
-            dir
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = {
+                // An explicitly named config directory must already exist.
+                let dir = tmp.path().join("config");
+                std::fs::create_dir_all(&dir).unwrap();
+                dir
+            };
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
         });
     for name in PROVIDER_ENV {
         human.env_remove(name);
@@ -995,7 +1020,7 @@ async fn k12_stale_only_status_and_anthropic_construction_are_available() {
 /// M11: omitted rotation retains the old refresh, identity fallback is per-field.
 #[tokio::test]
 async fn k13_m11_missing_refresh_is_retained_and_identity_merges_per_field() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let store = Arc::new(FileAuthStore::at(tmp.path().join("auth.json")));
     let credential = Credential::OAuth(OAuthCredential {
         access: "MERGE-OLD-ACCESS".into(),
@@ -1041,7 +1066,7 @@ async fn k13_m11_missing_refresh_is_retained_and_identity_merges_per_field() {
 async fn atomic_write_is_0600_replaces_inode_and_cleans_stale_tmp() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let path = tmp.path().join("auth.json");
     let store = FileAuthStore::at(&path);
     store
@@ -1088,7 +1113,7 @@ async fn atomic_write_is_0600_replaces_inode_and_cleans_stale_tmp() {
 #[cfg(unix)]
 #[test]
 fn flock_two_independent_writers_preserve_every_read_modify_write() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let path = tmp.path().join("auth.json");
     let start = Arc::new(std::sync::Barrier::new(2));
     let mut writers = Vec::new();
@@ -1162,7 +1187,7 @@ fn flock_two_independent_writers_preserve_every_read_modify_write() {
 
 #[tokio::test]
 async fn oauth_upsert_matches_first_present_identity_and_never_matches_none() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let store = FileAuthStore::at(tmp.path().join("auth.json"));
     assert_eq!(
         identity(Some("a"), Some("e"), Some("p"))
@@ -1319,7 +1344,7 @@ async fn oauth_upsert_matches_first_present_identity_and_never_matches_none() {
 /// a distinct key appends; only the same key's tombstones are purged.
 #[tokio::test]
 async fn api_key_upsert_matches_equal_bytes_across_origins_and_purges_their_tombstones() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let path = tmp.path().join("auth.json");
     fixture(
         &path,
@@ -1395,7 +1420,7 @@ async fn api_key_upsert_matches_equal_bytes_across_origins_and_purges_their_tomb
 
 #[tokio::test]
 async fn oauth_upsert_purges_only_matching_nonnull_identity_tombstones() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let store = FileAuthStore::at(tmp.path().join("auth.json"));
     let same = store
         .upsert(
@@ -1490,7 +1515,7 @@ fn disk_state(path: &Path) -> (Vec<u8>, std::time::SystemTime) {
 
 #[tokio::test]
 async fn cas_stale_is_nonwriting_and_applied_increments_rev_once() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let path = tmp.path().join("auth.json");
     let store = FileAuthStore::at(&path);
     let id = store
@@ -1596,7 +1621,7 @@ async fn cas_stale_is_nonwriting_and_applied_increments_rev_once() {
 
 #[tokio::test]
 async fn remove_absent_skips_write_and_remove_provider_deletes_all_its_rows() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let path = tmp.path().join("auth.json");
     let store = FileAuthStore::at(&path);
     store.remove("missing").await.unwrap();
@@ -1668,7 +1693,7 @@ impl OAuthRefreshPort for NeverRefresh {
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn refresh_ten_second_timeout_is_transient_and_keeps_row() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let store = Arc::new(FileAuthStore::at(tmp.path().join("auth.json")));
     store
         .upsert(
@@ -1711,7 +1736,7 @@ async fn refresh_ten_second_timeout_is_transient_and_keeps_row() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn refresh_loop_row_gone_after_waiting_for_lock_is_skipped() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let path = tmp.path().join("auth.json");
     let store = Arc::new(FileAuthStore::at(&path));
     store
@@ -1786,7 +1811,7 @@ impl OAuthRefreshPort for StalePeerRefresh {
 
 #[tokio::test(flavor = "current_thread")]
 async fn refresh_loop_waiter_refreshes_peer_still_stale_revision_once() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let path = tmp.path().join("auth.json");
     let store = Arc::new(FileAuthStore::at(&path));
     let id = store
@@ -1861,7 +1886,7 @@ async fn refresh_loop_waiter_refreshes_peer_still_stale_revision_once() {
 
 #[tokio::test]
 async fn refresh_loop_attempts_each_stale_row_at_most_once_then_uses_next_stage() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let store = Arc::new(FileAuthStore::at(tmp.path().join("auth.json")));
     store
         .upsert(
@@ -1908,7 +1933,7 @@ async fn refresh_loop_attempts_each_stale_row_at_most_once_then_uses_next_stage(
 
 #[tokio::test]
 async fn refresh_success_losing_cas_adopts_fresh_peer_instead_of_overwriting() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let path = tmp.path().join("auth.json");
     let store = Arc::new(FileAuthStore::at(&path));
     let id = store
@@ -1947,7 +1972,7 @@ async fn refresh_success_losing_cas_adopts_fresh_peer_instead_of_overwriting() {
 
 #[tokio::test]
 async fn refresh_success_losing_cas_to_stale_peer_is_retryable_not_overwritten() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let path = tmp.path().join("auth.json");
     let store = Arc::new(FileAuthStore::at(&path));
     let id = store
@@ -1994,7 +2019,7 @@ async fn sync_construction_skips_stale_rows_individually_before_env_and_stored_k
         ("stored", Some("SYNC-STORED-FALLBACK")),
         ("stale-only", None),
     ] {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
         env.set("RUSTAIN_DATA_DIR", tmp.path());
         env.remove("STORY20_AUTH_KEY");
         let path = tmp.path().join("auth.json");
@@ -2031,7 +2056,7 @@ async fn sync_construction_skips_stale_rows_individually_before_env_and_stored_k
 #[tokio::test]
 #[serial]
 async fn w1_empty_data_dir_uses_default_home_not_current_directory() {
-    let home = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir_in(env!("HOME")).unwrap();
     let env = EnvRestore::capture(&["RUSTAIN_DATA_DIR", "HOME"]);
     env.set("RUSTAIN_DATA_DIR", "");
     env.set("HOME", home.path());
@@ -2072,7 +2097,7 @@ async fn w1_empty_data_dir_uses_default_home_not_current_directory() {
 
 #[tokio::test]
 async fn oauth_upsert_replaces_first_enabled_match_in_file_order() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let path = tmp.path().join("auth.json");
     let mut rows = vec![
         oauth_row(1, "FIRST-MATCH-TOMBSTONE", FRESH, Some("disabled")),
@@ -2119,7 +2144,7 @@ async fn oauth_upsert_replaces_first_enabled_match_in_file_order() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn refresh_loop_row_disabled_while_waiting_for_lock_is_skipped() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let path = tmp.path().join("auth.json");
     let store = Arc::new(FileAuthStore::at(&path));
     let id = store
@@ -2185,7 +2210,7 @@ async fn refresh_loop_row_disabled_while_waiting_for_lock_is_skipped() {
 
 #[tokio::test]
 async fn definitive_failure_does_not_disable_peer_still_stale_revision() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let path = tmp.path().join("auth.json");
     let store = Arc::new(FileAuthStore::at(&path));
     let id = store
@@ -2232,7 +2257,7 @@ async fn definitive_failure_does_not_disable_peer_still_stale_revision() {
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn refresh_lease_held_by_peer_store_defers_refresh_and_adopts_its_rotation() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let path = tmp.path().join("auth.json");
     let store = Arc::new(FileAuthStore::at(&path));
     let id = store
@@ -2283,7 +2308,7 @@ async fn refresh_lease_held_by_peer_store_defers_refresh_and_adopts_its_rotation
 /// not one bounded attempt per waiter in turn. A later call is a new flight.
 #[tokio::test(flavor = "current_thread")]
 async fn queued_callers_share_a_transient_exchange_instead_of_repeating_it() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let store = Arc::new(FileAuthStore::at(tmp.path().join("auth.json")));
     store
         .upsert(
@@ -2333,7 +2358,7 @@ async fn queued_callers_share_a_transient_exchange_instead_of_repeating_it() {
 /// including an id held by an unknown-type row.
 #[tokio::test]
 async fn next_id_never_reissues_an_id_already_in_the_file() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let path = tmp.path().join("auth.json");
     for (counter, expected) in [(None, 10), (Some(0), 10), (Some(3), 10), (Some(12), 12)] {
         let mut body = json!({
@@ -2363,7 +2388,7 @@ async fn next_id_never_reissues_an_id_already_in_the_file() {
 /// v1 kept `last_validated` opaque: an unparseable stamp drops only the stamp.
 #[tokio::test]
 async fn v1_unparseable_last_validated_keeps_the_key() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let path = tmp.path().join("auth.json");
     std::fs::write(
         &path,
@@ -2383,7 +2408,7 @@ async fn v1_unparseable_last_validated_keeps_the_key() {
 /// and a future version is judged before its body shape.
 #[tokio::test]
 async fn parse_errors_omit_values_and_future_versions_are_judged_first() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let path = tmp.path().join("auth.json");
     for body in [
         r#"{"version":2,"next_id":1,"providers":{"anthropic":"sk-PARSE-LEAK-CANARY"}}"#,

@@ -100,7 +100,15 @@ impl World {
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join("xdg-config"))
             .env("XDG_DATA_HOME", self.home.join("xdg-data"))
-            .env("RUSTAIN_CONFIG_DIR", &self.config)
+            .env("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = &self.config;
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
+            })
             .env("RUSTAIN_DATA_DIR", self.home.join("data"))
             .env(
                 "RUSTAIN_LOG_PATH",
@@ -320,6 +328,21 @@ impl Pty {
     }
 
     /// Decline the provider sign-in and require a clean exit.
+    /// The selected profile does not resolve strictly: init ends with the fixed error
+    /// (status 2) and never offers a credential prompt.
+    fn expect_no_sign_in_offered(mut self) -> String {
+        if self.done.recv_timeout(DEADLINE).is_err() {
+            let _ = self.child.kill();
+            panic!("init did not exit; transcript:\n{}", self.transcript());
+        }
+        let status = self.child.wait().unwrap();
+        let text = self.transcript();
+        assert_eq!(status.code(), Some(2), "{status:?}: {text}");
+        assert!(text.contains("sign-in was not offered"), "{text}");
+        assert!(!text.contains("Sign in to a model provider now?"), "{text}");
+        text
+    }
+
     fn decline_sign_in(mut self) -> String {
         self.expect("Sign in to a model provider now? [y/n] ");
         self.send("n");
@@ -655,7 +678,8 @@ fn personal_assistant_derivative_keeps_scheduler_none() {
     assert!(preset.preview);
 
     let mut pty = world.pty(&["--profile", "personal-assistant", "init"]);
-    answer_setup(&mut pty, None);
+    // (A named config directory must hold a config.toml, so even this setup is an overwrite.)
+    answer_setup(&mut pty, Some(true));
     pty.expect("Selection [3]: ");
     pty.send("1");
     pty.expect("Use new profile 'personal-assistant-channel' for this channel? [y/N] ");
@@ -916,7 +940,13 @@ fn refused_destinations_are_explained_before_any_prompt() {
         pty.expect(&format!("Messaging channel (optional) — profile: {name}"));
         pty.expect(refusal);
         pty.expect("rustain init completed!");
-        let transcript = pty.decline_sign_in();
+        // A selected profile that cannot be resolved strictly (missing, or a file the
+        // loader refuses) never reaches a credential prompt.
+        let transcript = if ["ghost", "coding"].contains(&name) {
+            pty.expect_no_sign_in_offered()
+        } else {
+            pty.decline_sign_in()
+        };
         let step = &transcript[transcript.find("Messaging channel (optional)").unwrap()..];
         assert!(!step.contains("Selection [3]"), "{name}: {transcript}");
         if name == "legacy" {

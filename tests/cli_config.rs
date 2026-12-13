@@ -924,6 +924,10 @@ impl ScratchEnv {
         ] {
             let path = root.join(sub);
             std::fs::create_dir_all(&path).unwrap();
+            if key == "RUSTAIN_CONFIG_DIR" {
+                // A named config directory must hold a config.toml.
+                std::fs::write(path.join("config.toml"), "").unwrap();
+            }
             saved.push((key.into(), std::env::var_os(key)));
             unsafe { std::env::set_var(key, &path) };
         }

@@ -81,7 +81,15 @@ mod interrupt {
                 .arg("acp")
                 .current_dir(workspace.path())
                 .env("RUSTAIN_DATA_DIR", data.path())
-                .env("RUSTAIN_CONFIG_DIR", config.path())
+                .env("RUSTAIN_CONFIG_DIR", {
+                    // An explicitly named config directory must exist and hold a config.toml.
+                    let __dir = config.path();
+                    std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                    if !__dir.join("config.toml").exists() {
+                        std::fs::write(__dir.join("config.toml"), "").unwrap();
+                    }
+                    __dir
+                })
                 .env_remove("ANTHROPIC_API_KEY")
                 .env_remove("OPENAI_API_KEY")
                 .stdin(Stdio::piped())
@@ -204,7 +212,15 @@ mod interrupt {
             ])
             .current_dir(cwd)
             .env("RUSTAIN_DATA_DIR", acp.data.path())
-            .env("RUSTAIN_CONFIG_DIR", acp._config.path())
+            .env("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = acp._config.path();
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
+            })
             .output()
             .await
             .expect("run session upgrade-store");

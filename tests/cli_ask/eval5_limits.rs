@@ -97,10 +97,18 @@ impl Eval5Ask {
             .env(
             "RUSTAIN_CONFIG_DIR",
             {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = {
                 // An explicitly named config directory must already exist.
                 let dir = root.join("config");
                 std::fs::create_dir_all(&dir).unwrap();
                 dir
+            };
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
             },
         )
             .env("RUSTAIN_DATA_DIR", self.data.path())
@@ -922,10 +930,18 @@ async fn assert_stop_reaps_bash(signal: Option<i32>, limited: bool, blocked_outp
         .env(
             "RUSTAIN_CONFIG_DIR",
             {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = {
                 // An explicitly named config directory must already exist.
                 let dir = root.join("config");
                 std::fs::create_dir_all(&dir).unwrap();
                 dir
+            };
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
             },
         )
         .env("RUSTAIN_DATA_DIR", fixture.data.path())
@@ -1116,10 +1132,18 @@ async fn r3_03_interrupt_does_not_wait_for_stalled_provider() {
         .env(
             "RUSTAIN_CONFIG_DIR",
             {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = {
                 // An explicitly named config directory must already exist.
                 let dir = root.join("config");
                 std::fs::create_dir_all(&dir).unwrap();
                 dir
+            };
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
             },
         )
         .env("RUSTAIN_DATA_DIR", fixture.data.path())
@@ -1194,10 +1218,18 @@ async fn assert_blocked_render_stops() {
         .env(
             "RUSTAIN_CONFIG_DIR",
             {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = {
                 // An explicitly named config directory must already exist.
                 let dir = root.join("config");
                 std::fs::create_dir_all(&dir).unwrap();
                 dir
+            };
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
             },
         )
         .env("RUSTAIN_DATA_DIR", fixture.data.path())
@@ -1267,10 +1299,18 @@ async fn r3_02_a_provider_error_body_never_reaches_stderr() {
         .env(
             "RUSTAIN_CONFIG_DIR",
             {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = {
                 // An explicitly named config directory must already exist.
                 let dir = root.join("config");
                 std::fs::create_dir_all(&dir).unwrap();
                 dir
+            };
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
             },
         )
         .env("RUSTAIN_DATA_DIR", fixture.data.path())
