@@ -1,7 +1,7 @@
 //! P0 integration tests for `rustain config show/edit/path/validate` (Story 13.2a).
 //!
 //! 8 P0 gates — every "assert absence" carries a positive control proving it's live.
-//! All config fixtures use `tempfile::tempdir()` (13.1c /tmp-leak lesson).
+//! Config fixtures live under the real home: an operator config under a temp dir is agent-writable and refused.
 //!
 //! Tests that manipulate env vars are marked with `#[serial]` from `serial_test`
 //! so they do not race under parallel execution.
@@ -169,7 +169,7 @@ fn p0_1b_api_key_env_name_shown_value_never_resolved() {
 #[tokio::test]
 #[serial]
 async fn p0_1c_config_show_error_does_not_leak_secret() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let config_path = dir.path().join("config.toml");
     // Put the type mismatch at the ROOT level (before any table) so extraction fails.
     std::fs::write(
@@ -213,7 +213,7 @@ base_url = "https://user:SECRET-TOK@api.example.com/v1"
 #[test]
 #[serial]
 fn p0_2a_config_show_zero_env_var_trimmed_calls() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let config_path = dir.path().join("config.toml");
     std::fs::write(&config_path, "[provider]\n").unwrap();
 
@@ -259,7 +259,7 @@ fn p0_2b_resolve_editor_increments_env_var_trimmed_counter() {
 #[serial]
 async fn p0_3a_config_validate_valid_no_provider_constructed() {
     use rustain::infrastructure::provider_factory::PROVIDER_CTOR_COUNT;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let config_path = dir.path().join("config.toml");
     std::fs::write(&config_path, "model = \"test\"\n").unwrap();
 
@@ -283,7 +283,7 @@ async fn p0_3a_config_validate_valid_no_provider_constructed() {
 #[tokio::test]
 #[serial]
 async fn p0_3b_config_validate_malformed_returns_error() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let config_path = dir.path().join("config.toml");
     std::fs::write(
         &config_path,
@@ -347,7 +347,7 @@ fn p0_3c_provider_ctor_count_armed() {
 #[tokio::test]
 #[serial]
 async fn p0_3d_config_validate_json_shape() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let config_path = dir.path().join("config.toml");
     std::fs::write(&config_path, "model = \"test\"\n").unwrap();
 
@@ -392,7 +392,7 @@ fn p0_4a_config_path_seven_layers_ordered() {
 /// P0-4b: --config-file override is reflected in layer descriptor.
 #[test]
 fn p0_4b_config_file_override_reflected_in_layers() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let custom_path = dir.path().join("custom.toml");
     std::fs::write(&custom_path, "").unwrap();
 
@@ -500,7 +500,7 @@ fn p0_5a_editor_resolution_platform_default() {
 #[tokio::test]
 #[serial]
 async fn p0_5b_run_config_edit_invokes_editor_on_resolved_path() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let config_path = dir.path().join(".rustain").join("config.toml");
     let marker_path = dir.path().join("editor-was-here");
 
@@ -568,7 +568,7 @@ async fn p0_5b_run_config_edit_invokes_editor_on_resolved_path() {
 #[tokio::test]
 #[serial]
 async fn p0_5c_config_edit_global_target_differs() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let workspace_path = dir.path().join(".rustain").join("config.toml");
 
     let editor_script = dir.path().join("noop-editor.sh");
@@ -821,7 +821,7 @@ fn config_display_renders_default_config() {
 #[tokio::test]
 #[serial]
 async fn config_show_json_end_to_end_parses() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let config_path = dir.path().join("config.toml");
     std::fs::write(&config_path, "model = \"test-model\"\n").unwrap();
 
@@ -847,7 +847,7 @@ async fn config_show_json_end_to_end_parses() {
 async fn config_show_strips_mcp_server_url_userinfo() {
     use rustain::domain::models::mcp_server_spec::{McpServerSource, McpServerSpec, McpTransport};
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let config_path = dir.path().join("config.toml");
     std::fs::write(&config_path, "model = \"test-model\"\n").unwrap();
 
@@ -950,7 +950,7 @@ impl Drop for ScratchEnv {
 fn story21_7_retired_layout_keys_are_ignored_and_every_other_key_loads() {
     // A26: HOME, XDG, config and data directories are this test's own tempdirs and every
     // inherited RUSTAIN_* setting is cleared for its duration (restored on drop; `#[serial]`).
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let _env = ScratchEnv::enter(dir.path());
     let config_path = dir.path().join("config.toml");
     std::fs::write(

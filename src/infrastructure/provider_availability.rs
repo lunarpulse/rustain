@@ -34,13 +34,7 @@ pub fn effective_providers(config: &AppConfig) -> Vec<EffectiveProvider> {
         .iter()
         .filter(|meta| meta.requires_key)
     {
-        // A reserved id or kind (its operator source is writable by the agent) is never
-        // replaced by the bundled provider of that name.
         if config.provider.contains_key(meta.id)
-            || config.reserved_providers.contains(meta.id)
-            // The operator's intended profile could not be established: no bundled
-            // provider is substituted for what it may have claimed.
-            || config.reserved_providers.contains("*")
             || config
                 .provider
                 .iter()

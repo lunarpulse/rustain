@@ -386,17 +386,18 @@ pub async fn run() -> Result<()> {
     // Pass 1: bootstrap config with NoopProfileResolver to discover active_profile name
     let noop = crate::adapters::profile_resolver::noop::NoopProfileResolver;
     let config_snapshot = config::ConfigSnapshot::capture(&cli)?;
-    let bootstrap_config = config_snapshot.load(&cli, &noop, cli_config_overrides.as_ref())?;
+    let bootstrap_config =
+        exit_on_exposed_source(config_snapshot.load(&cli, &noop, cli_config_overrides.as_ref()))?;
 
     // Resolve effective active profile name (CLI > env > config > default "coding")
     let config_dir = paths::config_dir().unwrap_or_else(|_| std::path::PathBuf::from(".rustain"));
     let profiles_dir = config_dir.join("profiles");
 
-    // The operator-intended profile: only operator sources choose (an untrusted
-    // `active_profile` is dropped); an exposed selector file is still read for the name.
-    let (effective_name, operator_named) =
-        config::operator_profile_choice(&cli, cli_config_overrides.as_ref())?;
-    let _ = &bootstrap_config;
+    // Only operator sources choose a profile (an untrusted `active_profile` is dropped).
+    let effective_name =
+        crate::infrastructure::profile_resolution::effective_profile_name(&cli, &bootstrap_config);
+    let operator_named =
+        effective_name != crate::domain::models::AppConfig::default().active_profile;
 
     // Pass 2: construct TomlProfileResolver, load full config with profile overrides at layer 6
     //
@@ -470,7 +471,11 @@ pub async fn run() -> Result<()> {
         }
     };
 
-    let app_config = config_snapshot.load(&cli, &toml_resolver, cli_config_overrides.as_ref())?;
+    let app_config = exit_on_exposed_source(config_snapshot.load(
+        &cli,
+        &toml_resolver,
+        cli_config_overrides.as_ref(),
+    ))?;
 
     // Story 9.4 — validate tools.exposure BEFORE AgentCore composition
     if let Err(e) = validate_tools_exposure(&app_config.tools.exposure) {
@@ -3695,4 +3700,19 @@ async fn dispatch_export(
             Err(SubcommandExit(SubcommandExit::GENERIC).into())
         }
     }
+}
+
+/// An operator-owned config file or profile the agent can write is refused: exit 2 with
+/// the one fixed message, never a partial load.
+fn exit_on_exposed_source(
+    loaded: Result<crate::domain::models::AppConfig, crate::domain::errors::DomainError>,
+) -> Result<crate::domain::models::AppConfig, crate::domain::errors::DomainError> {
+    use crate::domain::errors::{ConfigError, DomainError};
+    if let Err(DomainError::Config(ConfigError::Extract { reason })) = &loaded {
+        if reason == config::EXPOSED_SOURCE_MESSAGE {
+            eprintln!("{reason}");
+            std::process::exit(2);
+        }
+    }
+    loaded
 }

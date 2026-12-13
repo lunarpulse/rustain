@@ -1004,12 +1004,6 @@ pub struct AppConfig {
     /// workspace-chosen profile. `None` = channel approvals are off.
     #[serde(skip)]
     pub operator_channel_approval_recipient: Option<String>,
-    /// Provider ids and kinds an operator-owned source claimed but whose file the agent
-    /// can write (or whose provenance cannot be verified): disabled for routing, and
-    /// the bundled provider of a reserved id or kind never takes the place. Loader-set,
-    /// never read from a file.
-    #[serde(skip)]
-    pub reserved_providers: std::collections::BTreeSet<String>,
 }
 
 /// Effort settings from operator-owned configuration layers.
@@ -1232,7 +1226,6 @@ impl Default for AppConfig {
             effort: Default::default(),
             models: Default::default(),
             operator_effort: Default::default(),
-            reserved_providers: Default::default(),
             operator_channel_approval_recipient: None,
         }
     }

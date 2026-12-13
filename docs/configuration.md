@@ -26,31 +26,26 @@ priority override.
 
 A `[provider.*]` entry sends your prompts and your credential to its `base_url`, so
 providers come only from the bundled table and from operator-owned sources: your user
-config file, `-c`, the environment, and a profile you selected yourself (`--profile`,
-`RUSTAIN_PROFILE`, or `active_profile` in an operator-owned layer). **Define providers
-in your user config or env.** The whole `[provider]` table of any other layer (a
-workspace file, a local override, an unselected profile, or any config file or profile
-that lies where the agent can write) is ignored, whatever it says, with a warning that
-never prints values: a workspace cannot add, change, disable or even mention a
-provider, including a local endpoint.
+config file, an explicit `--config-file`, `-c`, the environment, and the profile you
+selected (`--profile`, `RUSTAIN_PROFILE`, or `active_profile` in an operator-owned
+layer, else the default). **Define providers in your user config or env.** The
+`[provider]` and `[failover]` tables and `active_profile` of any other layer (the
+workspace file or a local override) are ignored, whatever they say, with a warning that
+never prints values: a workspace cannot add, change, disable or mention a provider
+(local endpoints included), alter failover, or choose your profile.
 
-If an operator config file or the profile you selected is itself agent-writable (inside
-the workspace or a temp directory, behind a symlink into one, replaced after it was
-read, or whose location cannot be verified, which is every profile off Linux), the
-provider ids and kinds it claimed are **reserved**: disabled for routing, never
-replaced by the bundled provider of that id or kind, never a failover destination (a
-`[failover]` route to one is rejected at load). Only a trusted entry from another
-source that names both a `base_url` and an `api_key_env` lifts a reservation; a model
-alone, or `kind` plus `api_key_env` without the origin, does not. Keep operator
-configuration in your user config directory. `auth login` refuses a reserved provider
-before it asks for a key. A workspace or local `[failover]` table is ignored like
-`[provider]`, and a workspace or local `active_profile` is always ignored: only
-you choose a profile (`--profile`, `RUSTAIN_PROFILE`, user config, environment or `-c`),
-else the default. A profile you named that cannot be found is an error, never a silent
-fall back to the default profile; if the file naming it is agent-writable, or the loaded
-profile is not the one you named, the claims of the profile you intended are reserved
-(or, when they cannot be established, no bundled provider is used) rather than replaced
-by a public provider.
+**Config files and profiles must live outside the workspace.** A config file or profile
+that the agent can write (inside the workspace or a temp directory, behind a symlink
+into one, replaced after it was read, or a profile whose location cannot be verified,
+which is every file profile off Linux) is refused: startup exits 2 with "A config file
+or profile is inside the workspace or a temp directory ... use a path outside it".
+Nothing in it is read. A writable-root request from a workspace or local layer that
+would cover your config or profile directory is ignored with a warning (the sandbox
+never honours writable roots from those layers), while a writable root you propose in
+your own config that covers your config directory is refused. A profile you named that
+cannot be found is an error, never a silent fall back to the default profile.
+`auth login` uses the same provider table the runtime resolves, and a `[failover]`
+route must name an enabled provider in it or the load is rejected.
 
 ## Naming conventions
 

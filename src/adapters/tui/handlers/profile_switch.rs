@@ -514,11 +514,10 @@ pub fn refresh_trusted_policy(
     )
     .map_err(|e| e.to_string())
     .and_then(|resolver| {
-        crate::infrastructure::config::load_for_switched_profile(
+        crate::infrastructure::config::try_load_with_config_overrides(
             cli,
             &resolver,
             cli_config_overrides,
-            profile_name,
         )
         .map_err(|e| e.to_string())
     });

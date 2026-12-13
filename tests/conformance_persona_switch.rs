@@ -177,7 +177,7 @@ impl Fixture {
     /// `profiles`: `(name, toml)`; `personas`: `(file, body)`; `active` composes
     /// the startup `AgentCore` exactly as startup does (`AgentCore::compose`).
     fn new(profiles: &[(&str, String)], personas: &[(&str, &str)], active: &str) -> Self {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(env!("HOME")).unwrap();
         let workspace = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("profiles")).unwrap();
         std::fs::create_dir_all(root.path().join("personas")).unwrap();

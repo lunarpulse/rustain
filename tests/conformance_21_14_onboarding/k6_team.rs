@@ -28,7 +28,7 @@ fn load_in(
     env: Value,
     overrides: &[&str],
 ) -> AppConfig {
-    let dir = tempfile::tempdir().expect("scratch dir");
+    let dir = tempfile::tempdir_in(env!("HOME")).expect("scratch dir");
     let file = |name: &str, body: Option<&str>| {
         body.map(|body| {
             let path = dir.path().join(name);

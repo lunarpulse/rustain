@@ -69,10 +69,20 @@ pub fn handle_config_reload_with_two_pass(ctx: ReloadContext<'_>) -> HandlerOutc
         &noop,
         cli_config_overrides,
     );
-    let _ = &bootstrap;
-    let (effective_name, operator_named) =
-        crate::infrastructure::config::operator_profile_choice(ctx.cli, cli_config_overrides)
-            .unwrap_or_else(|_| ("coding".to_string(), false));
+    let effective_name = ctx
+        .cli
+        .profile
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| crate::infrastructure::utils::env_var_trimmed("RUSTAIN_PROFILE"))
+        .unwrap_or_else(|| {
+            bootstrap
+                .as_ref()
+                .map(|c| c.active_profile.clone())
+                .unwrap_or_else(|_| "coding".to_string())
+        });
+    let operator_named =
+        effective_name != crate::domain::models::AppConfig::default().active_profile;
 
     // Pass 2: construct new TomlProfileResolver and reload
     // Story C-2 (AD-14): the config root the process was composed with, so a
@@ -345,7 +355,9 @@ mod tests {
         let agent_core_arc = Arc::new(AgentCore::test_noop());
         let compose_snapshot_arc = Arc::new(crate::infrastructure::composition::ComposeContext {
             workspace_path: std::path::PathBuf::from("."),
-            config_dir: std::path::PathBuf::new(),
+            // An absolute directory with no profiles (a relative one would resolve inside
+            // the workspace, which operator profiles may not).
+            config_dir: std::path::PathBuf::from("/nonexistent-config-dir"),
             project_context: crate::domain::models::project_context::ProjectContext::empty(),
             storage: Arc::new(crate::adapters::noop::NoOpStorage)
                 as Arc<dyn crate::domain::ports::StoragePort>,

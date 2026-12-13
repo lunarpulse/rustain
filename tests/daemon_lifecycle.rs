@@ -39,7 +39,7 @@ fn dirs() -> Dirs {
     Dirs {
         ws: tempfile::tempdir().unwrap(),
         data: tempfile::tempdir_in(env!("HOME")).unwrap(),
-        cfg: tempfile::tempdir().unwrap(),
+        cfg: tempfile::tempdir_in(env!("HOME")).unwrap(),
     }
 }
 

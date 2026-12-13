@@ -12,7 +12,8 @@ fn rustain_cmd() -> Command {
 }
 
 fn setup_temp_config_dir() -> (tempfile::TempDir, PathBuf) {
-    let temp = tempfile::tempdir().unwrap();
+    // Operator config lives outside every temp dir (those are agent-writable).
+    let temp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let config_dir = temp.path().join(".rustain");
     std::fs::create_dir_all(&config_dir).unwrap();
     // Write a minimal config.toml so startup doesn't fail on missing config.

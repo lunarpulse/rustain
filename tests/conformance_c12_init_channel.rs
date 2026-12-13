@@ -47,7 +47,8 @@ struct World {
 
 impl World {
     fn new() -> Self {
-        let tmp = tempfile::TempDir::new().unwrap();
+        // Operator config and profiles live outside every temp dir (agent-writable).
+        let tmp = tempfile::TempDir::new_in(env!("HOME")).unwrap();
         let home = tmp.path().join("home");
         let config = home.join("config");
         let workspace = tmp.path().join("workspace");
