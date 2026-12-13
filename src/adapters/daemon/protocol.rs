@@ -593,6 +593,9 @@ pub enum EffortOutcome {
     /// The writer's change was committed to the conversation (and saved); it applies from
     /// the next interactive turn.
     Applied { view: EffortView },
+    /// The change is live in the daemon but could not be saved: it applies to the next turn and
+    /// is lost if the daemon restarts.
+    AppliedUnsaved { view: EffortView },
     /// Nothing changed.
     Refused { reason: EffortRefusal },
 }

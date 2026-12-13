@@ -94,11 +94,13 @@ impl AttachServer {
                     conversation.updated_at = crate::domain::models::session_meta::now_unix();
                     conversation.clone()
                 };
-                if let Err(error) = self.core.storage.save_conversation(&snapshot).await {
-                    tracing::warn!(%error, "daemon: persisting the conversation effort failed");
-                }
-                EffortOutcome::Applied {
-                    view: self.effort_view(Some(effort)).await,
+                let view = self.effort_view(Some(effort)).await;
+                match self.core.storage.save_conversation(&snapshot).await {
+                    Ok(_) => EffortOutcome::Applied { view },
+                    Err(error) => {
+                        tracing::warn!(%error, "daemon: persisting the conversation effort failed");
+                        EffortOutcome::AppliedUnsaved { view }
+                    }
                 }
             }
         };

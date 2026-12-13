@@ -935,6 +935,11 @@ pub async fn run_turn_recorded(
                         crate::domain::models::failover::REFUSAL_NOTICE_PREFIX
                     ),
                 );
+                if let Some(mailbox) = steering.as_ref()
+                    && steer_text.take().is_some()
+                {
+                    mailbox.unsent();
+                }
                 return;
             }
         }
@@ -1027,6 +1032,12 @@ pub async fn run_turn_recorded(
                         tail.content.push_str(&text);
                     }
                     mailbox.sent();
+                }
+                // Taken but not applied (cancelled before dispatch): settled, never silent.
+                if let Some(mailbox) = steering.as_ref()
+                    && steer_text.take().is_some()
+                {
+                    mailbox.unsent();
                 }
                 admitted = true;
                 unsettled.armed = true;

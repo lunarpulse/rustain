@@ -74,7 +74,8 @@ pub fn child_effort(parent: Reasoning, definition: Option<Reasoning>) -> Option<
         }
     }
     let chosen = match definition {
-        Some(own) if own.is_default() || rank(own) <= rank(parent) => own,
+        // `default` counts as `medium`: it cannot lift a child above an explicit lower ceiling.
+        Some(own) if rank(own) <= rank(parent) => own,
         _ => parent,
     };
     (!chosen.is_default()).then_some(chosen)
@@ -788,6 +789,15 @@ mod tests {
         );
         assert_eq!(
             child_effort(high, Some(Reasoning::Off)),
+            Some(Reasoning::Off)
+        );
+        assert_eq!(
+            child_effort(low, Some(Reasoning::ModelDefault)),
+            Some(low),
+            "`default` is not a way past an explicit low ceiling"
+        );
+        assert_eq!(
+            child_effort(Reasoning::Off, Some(Reasoning::ModelDefault)),
             Some(Reasoning::Off)
         );
     }

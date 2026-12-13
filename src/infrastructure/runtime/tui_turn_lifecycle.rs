@@ -203,6 +203,24 @@ impl SteeringMailbox {
         );
     }
 
+    /// A taken payload that left before any request carried it (a pre-dispatch exit) is
+    /// disclosed as not sent, like a pending one the slot dropped.
+    pub(super) fn unsent(&self) {
+        let ordinal = self.slot().taken;
+        if let SteerSink::Remote(settled) = &self.inner.sink {
+            let _ = settled.send(SteerSettled::NotSent { ordinal });
+            return;
+        }
+        self.notice(
+            crate::domain::models::NoticeLevel::Advisory,
+            &if ordinal <= 1 {
+                "Steering was not sent".to_string()
+            } else {
+                format!("Steering ({ordinal}) was not sent")
+            },
+        );
+    }
+
     /// Retire the slot; an accepted-but-never-admitted payload is dropped and disclosed.
     pub(crate) fn close(&self) {
         let dropped = {
@@ -970,6 +988,18 @@ mod steering_ordinal_tests {
         mailbox.offer("c".into(), 2).unwrap();
         mailbox.close();
         assert_eq!(message(rx.try_recv().unwrap()), "Steering (2) was not sent");
+    }
+
+    /// Story 23.9: a taken text that never reached a request is settled as not sent, once.
+    #[test]
+    fn story23_9_a_taken_text_that_never_dispatched_is_settled_not_sent() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mailbox = SteeringMailbox::remote("c1".into(), tx);
+        mailbox.offer("x".into(), 4).unwrap();
+        assert!(mailbox.take().is_some());
+        mailbox.unsent();
+        assert_eq!(rx.try_recv().unwrap(), SteerSettled::NotSent { ordinal: 4 });
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

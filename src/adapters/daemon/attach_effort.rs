@@ -73,6 +73,13 @@ pub(crate) fn outcome_text(outcome: &EffortOutcome) -> (bool, String) {
             false,
             format!("Effort set for the next turn: {}.", view_text(view)),
         ),
+        EffortOutcome::AppliedUnsaved { view } => (
+            true,
+            format!(
+                "Effort set for the next turn, but NOT saved (lost on a daemon restart): {}.",
+                view_text(view)
+            ),
+        ),
         EffortOutcome::Refused { reason } => (true, reason.to_string()),
     }
 }
@@ -115,6 +122,8 @@ mod tests {
             levels: vec![Reasoning::ModelDefault, Reasoning::Effort(Effort::Medium)],
             known: false,
         };
+        let (flagged, text) = outcome_text(&EffortOutcome::AppliedUnsaved { view: view.clone() });
+        assert!(flagged && text.contains("NOT saved"), "{text}");
         let (refused, text) = outcome_text(&EffortOutcome::Applied { view });
         assert!(!refused);
         assert!(text.contains("requested high (this conversation)") && text.contains("medium"));
