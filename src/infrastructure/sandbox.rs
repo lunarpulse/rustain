@@ -535,6 +535,40 @@ pub enum SandboxResolveError {
     InvalidAdapter(String),
     #[error("cannot authorize workspace file operations: {reason}")]
     WorkspaceAuthority { reason: String },
+    #[error(
+        "a write-capable session here could write the per-user hook registration location \
+         (its writable roots contain your configuration directory). Run from a project \
+         directory that does not contain it, narrow [sandbox].writable_roots, or use plan mode."
+    )]
+    HookRegistrationExposed,
+}
+
+/// The one place hooks can be registered (Story 23.2a), when the platform has one.
+fn hook_registration_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|base| base.join("rustain").join("hooks.toml"))
+}
+
+/// Story 23.2a: a session whose tool commands can write the registration location (the file or
+/// any directory above it, up to the root) could plant a hook that a later, unrelated session
+/// would trust, even while no hook exists yet. Write-capable sessions with such a root are
+/// refused here, at the one construction point every surface shares, with one fixed message;
+/// plan-mode (read-only) sessions and a sandbox configured off are unaffected. Scoped to the
+/// registration location only.
+fn refuse_exposed_registration(
+    registration: Option<&Path>,
+    mode: PermissionMode,
+    scope: &SandboxScope,
+) -> Result<(), SandboxResolveError> {
+    match registration {
+        Some(path)
+            if !scope.off
+                && mode != PermissionMode::Plan
+                && config_exposed(path, &scope.writable_roots) =>
+        {
+            Err(SandboxResolveError::HookRegistrationExposed)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Resolve `[sandbox]` for `workspace` and `mode` against the probed host
@@ -586,6 +620,8 @@ pub fn resolve_sandbox(
         network: config.network,
         off: false,
     };
+
+    refuse_exposed_registration(hook_registration_path().as_deref(), mode, &scope)?;
 
     let unavailable =
         |reason: String| -> Result<(Arc<dyn SandboxManager>, SandboxStatus), SandboxResolveError> {
@@ -1748,5 +1784,50 @@ mod tests {
         assert!(!out.join("f").exists());
         assert!(bash(format!("echo x > '{}/f'", ws.path().display())).await);
         assert!(ws.path().join("f").exists());
+    }
+
+    #[test]
+    fn write_capable_sessions_exposing_the_hook_registration_location_are_refused() {
+        let scope = |roots: &[&str]| SandboxScope {
+            writable_roots: roots.iter().map(PathBuf::from).collect(),
+            network: true,
+            off: false,
+        };
+        let home = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(home.path()).unwrap();
+        let registration = home.join(".config/rustain/hooks.toml");
+        let project = home.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let (home_s, project_s) = (home.to_str().unwrap(), project.to_str().unwrap());
+        let check = |mode, roots: &[&str]| {
+            refuse_exposed_registration(Some(&registration), mode, &scope(roots))
+        };
+        // The registration file is absent here, and a root containing the home directory (so
+        // the configuration directory and its parents) is still refused for a writer.
+        assert!(!registration.exists());
+        assert!(matches!(
+            check(PermissionMode::Normal, &[home_s]),
+            Err(SandboxResolveError::HookRegistrationExposed)
+        ));
+        assert!(matches!(
+            check(PermissionMode::Yolo, &[project_s, home_s]),
+            Err(SandboxResolveError::HookRegistrationExposed)
+        ));
+        // A project below home that does not contain the configuration directory is accepted.
+        assert!(check(PermissionMode::Normal, &[project_s]).is_ok());
+        // Read-only sessions continue; so does a sandbox configured off (nothing to refuse).
+        assert!(check(PermissionMode::Plan, &[home_s]).is_ok());
+        assert!(
+            refuse_exposed_registration(
+                Some(&registration),
+                PermissionMode::Normal,
+                &SandboxScope::off()
+            )
+            .is_ok()
+        );
+        // No platform location, nothing to protect.
+        assert!(
+            refuse_exposed_registration(None, PermissionMode::Normal, &scope(&[home_s])).is_ok()
+        );
     }
 }

@@ -179,6 +179,7 @@ pub fn resolve_for_host(
     _workspace: &Path,
     _sandbox: Arc<dyn SandboxManager>,
     _trusted_files: &[PathBuf],
+    _writable_roots: &[PathBuf],
 ) -> Result<Option<Arc<dyn HookRunner>>, HooksUnsupported> {
     // Only a proven NotFound is absence; any other answer is surfaced.
     let Some(path) = dirs::config_dir().map(|base| base.join("rustain").join("hooks.toml")) else {
