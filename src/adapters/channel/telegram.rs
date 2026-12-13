@@ -356,15 +356,24 @@ impl OverflowNotice {
 
     /// `true` when the caller may send the one notice now.
     fn try_begin(&self, now: Instant) -> bool {
+        // Take the single in-flight slot FIRST: `finish` stores the timestamp
+        // before releasing the slot, so once we hold it the timestamp we read is
+        // the latest and the interval cannot be skipped by a racing finish.
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
         let last = self.last_ms.load(Ordering::Acquire);
         if last != 0
             && self.stamp(now).saturating_sub(last) < OVERFLOW_NOTICE_INTERVAL.as_millis() as u64
         {
+            self.in_flight.store(false, Ordering::Release);
             return false;
         }
-        self.in_flight
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        true
     }
 
     fn finish(&self, now: Instant) {
@@ -946,6 +955,28 @@ mod tests {
         assert!(!notice.try_begin(t0 + OVERFLOW_NOTICE_INTERVAL - Duration::from_millis(5)));
         // ... and available again once the interval has passed.
         assert!(notice.try_begin(t0 + OVERFLOW_NOTICE_INTERVAL + Duration::from_secs(1)));
+    }
+
+    /// Concurrent `try_begin` against a racing `finish` never yields two
+    /// notices inside one interval.
+    #[test]
+    fn the_overflow_interval_cannot_be_skipped_by_a_racing_finish() {
+        for _ in 0..200 {
+            let notice = Arc::new(OverflowNotice::new());
+            let t0 = Instant::now();
+            assert!(notice.try_begin(t0));
+            let racer = {
+                let notice = notice.clone();
+                std::thread::spawn(move || {
+                    (0..50)
+                        .filter(|_| notice.try_begin(t0 + Duration::from_secs(1)))
+                        .count()
+                })
+            };
+            notice.finish(t0);
+            let begun = racer.join().unwrap();
+            assert_eq!(begun, 0, "the 60 s interval was skipped");
+        }
     }
 
     #[test]
