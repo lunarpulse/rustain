@@ -989,16 +989,24 @@ fn attached_composer_key_with_team_requests(
             state.input_scroll_offset = 0;
             notifications::info(state, NoticeSource::Login, ATTACHED_SIGN_IN);
         }
-        // `/effort` has no daemon frame yet (Story 22.5): refused, never a model turn.
+        // `/effort [value]` (Story 22.5): inspect or ask the daemon to change the
+        // conversation's effort; never a model turn. What it shows is the daemon's answer.
         KeyCode::Enter if attached_effort_command(&state.input_buffer) => {
+            let args =
+                crate::domain::services::slash_command::parse_slash_command(&state.input_buffer)
+                    .and_then(|(_, args)| args)
+                    .map(str::to_owned);
             state.input_buffer.clear();
             state.cursor_position = 0;
             state.input_scroll_offset = 0;
-            notifications::info(
-                state,
-                NoticeSource::Model,
-                crate::adapters::tui::keymap::table::ATTACHED_EFFORT,
-            );
+            match crate::adapters::daemon::attach_effort::effort_line(args.as_deref(), read_only) {
+                crate::adapters::daemon::attach_effort::EffortLine::Frame(frame) => {
+                    let _ = frame_tx.send(frame);
+                }
+                crate::adapters::daemon::attach_effort::EffortLine::Refused(text) => {
+                    notifications::info(state, NoticeSource::Model, text);
+                }
+            }
         }
         // `/logout` and `/accounts` likewise; a CLI account change reaches the
         // daemon's built providers on their next request.
@@ -2396,6 +2404,16 @@ pub async fn run_attached(
                         earlier.append(&mut conversation.messages);
                         conversation.messages = earlier;
                         conversation.turns.splice(0..0, adopted.turns);
+                        state.needs_redraw = true;
+                    }
+                    Ok(Some(DaemonFrame::EffortResult { outcome, .. })) => {
+                        let (refused, text) =
+                            crate::adapters::daemon::attach_effort::outcome_text(&outcome);
+                        if refused {
+                            notifications::warning(&mut state, NoticeSource::Model, text);
+                        } else {
+                            notifications::info(&mut state, NoticeSource::Model, text);
+                        }
                         state.needs_redraw = true;
                     }
                     Ok(Some(frame @ (DaemonFrame::FrameTooLarge { .. }
@@ -7502,6 +7520,7 @@ mod tests {
             peer_row_revision: 0,
             recipient_context_ids: Vec::new(),
             withheld_tool_inputs: Vec::new(),
+            effort: None,
         }
     }
 
@@ -9270,15 +9289,48 @@ mod tests {
         );
     }
 
-    /// Story 22.2: `/effort` has no daemon frame until Story 22.5; the attached client refuses it
-    /// locally with the registry's one sentence, sends no frame and starts no model turn.
+    /// Story 22.5: the attached `/effort` is a daemon request, never a model turn. Bare it
+    /// inspects (read-only included); a value sets from the writer only and sends nothing
+    /// from a read-only attachment; nonsense sends nothing.
     #[test]
-    fn story22_2_attached_effort_command_is_a_typed_refusal() {
-        assert_attached_auth_commands(
-            &["effort"],
-            NoticeSource::Model,
-            crate::adapters::tui::keymap::table::ATTACHED_EFFORT,
+    fn story22_5_attached_effort_command_asks_the_daemon_and_never_runs_a_turn() {
+        use crossterm::event::KeyCode;
+        let run = |line: &str, read_only: bool| {
+            let mut state = TuiState::new(80, 24);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            state.input_buffer = line.into();
+            state.cursor_position = line.chars().count();
+            let outcome = attached_composer_key(KeyCode::Enter, read_only, &mut state, &tx);
+            assert!(matches!(outcome, ComposerOutcome::Handled), "{line}");
+            assert!(state.input_buffer.is_empty());
+            let mut frames = Vec::new();
+            while let Ok(frame) = rx.try_recv() {
+                frames.push(frame);
+            }
+            frames
+        };
+        for read_only in [false, true] {
+            let frames = run("/effort", read_only);
+            assert!(
+                matches!(frames[..], [ClientFrame::InspectEffort { .. }]),
+                "{read_only}"
+            );
+        }
+        let frames = run("/effort high", false);
+        assert!(matches!(
+            frames[..],
+            [ClientFrame::SetEffort {
+                effort: crate::domain::models::reasoning::Reasoning::Effort(
+                    crate::domain::models::reasoning::Effort::High
+                ),
+                ..
+            }]
+        ));
+        assert!(
+            run("/effort high", true).is_empty(),
+            "read-only never sends a set"
         );
+        assert!(run("/effort ludicrous", false).is_empty());
     }
 
     /// Account commands use the same grammar for writable and read-only composers.

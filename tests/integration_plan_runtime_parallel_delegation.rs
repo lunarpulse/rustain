@@ -133,6 +133,7 @@ async fn diamond_delegation_requests_both_after_task1() {
             allowed_tools: None,
             exclude_tools: None,
             isolated: false,
+            effort: None,
         },
         AgentDef {
             name: "test-writer".to_string(),
@@ -142,6 +143,7 @@ async fn diamond_delegation_requests_both_after_task1() {
             allowed_tools: None,
             exclude_tools: None,
             isolated: false,
+            effort: None,
         },
     ];
 

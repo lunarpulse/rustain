@@ -504,6 +504,19 @@ Any other value is refused with the list of valid ones.
 
 `rustain ask --effort <value>` overrides the config value for that run.
 
+**Across hosts (Story 22.5).** An ACP session lists a `thought_level` option beside its
+`model` option: the selected model's known levels, refreshed when the model changes, and
+a value the model does not offer is refused. The choice belongs to that session. In a
+daemon attach, `/effort` shows and `/effort <value>` sets the daemon conversation's
+effort (writable attachment only; see [the daemon](daemon.md#wire-protocol)); it applies
+to the next interactive turn only, never to channel, cron or peer turns. A delegated
+child (`task` and fan-out) asks for the effort its parent turn requested, resolved
+against the child's own model, so a model without that tier adjusts for the child alone.
+An agent file may set `effort: <value>` in its frontmatter; it can lower or match the
+parent's request but never raise it (where the parent follows the provider default it may
+not ask for more than `medium`), because agent files can come from the workspace. An
+unknown value is ignored.
+
 How the value is used depends on what rustain knows about the model:
 
 - **Reasoning model with listed tiers.** A tier the model does not offer is

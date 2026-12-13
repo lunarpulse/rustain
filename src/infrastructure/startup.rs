@@ -2733,7 +2733,8 @@ pub async fn run() -> Result<()> {
                 root_authority.clone(),
             )
             .with_isolation(workspace_path.clone(), isolation_provider, tools_factory)
-            .with_ledger(usage_ledger.clone());
+            .with_ledger(usage_ledger.clone())
+            .with_effort_config(Arc::new(app_config.clone()));
             // Story 23.7 (AC5): per-child allowances apply only when configured.
             let child_budget = crate::infrastructure::subagent::ChildBudgetPolicy::new(
                 app_config.subagents.child_token_limit,

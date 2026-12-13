@@ -56,6 +56,30 @@ impl fmt::Display for Effort {
 /// The valid spellings, for error messages.
 pub const REASONING_VALUES: &str = "default, off, minimal, low, medium, high, xhigh, max";
 
+/// The effort a delegated child asks for (Story 22.5): the parent turn's requested value, or the
+/// agent definition's own when it asks for no more. A definition may come from the workspace, so
+/// it can only lower or match the parent's request; where the parent follows the provider default
+/// it may not ask for more than `medium`. `None` means the provider default (nothing sent).
+#[must_use]
+pub fn child_effort(parent: Reasoning, definition: Option<Reasoning>) -> Option<Reasoning> {
+    fn rank(value: Reasoning) -> u8 {
+        match value {
+            Reasoning::Off => 0,
+            Reasoning::Effort(Effort::Minimal) => 1,
+            Reasoning::Effort(Effort::Low) => 2,
+            Reasoning::ModelDefault | Reasoning::Effort(Effort::Medium) => 3,
+            Reasoning::Effort(Effort::High) => 4,
+            Reasoning::Effort(Effort::Xhigh) => 5,
+            Reasoning::Effort(Effort::Max) => 6,
+        }
+    }
+    let chosen = match definition {
+        Some(own) if own.is_default() || rank(own) <= rank(parent) => own,
+        _ => parent,
+    };
+    (!chosen.is_default()).then_some(chosen)
+}
+
 /// What a stored (config or session) value that is no effort says: fixed text, never the
 /// stored value, so a hand-edited file cannot put its own bytes into a diagnostic.
 pub const INVALID_VALUE: &str = "not a valid effort value";
@@ -727,5 +751,44 @@ mod tests {
         };
         assert_eq!(silent.apply(catalogue), catalogue);
         assert_eq!(silent.apply(None), None);
+    }
+
+    /// Story 22.5: a definition can lower or match the parent's request, never raise it, and a
+    /// parent on the provider default keeps a definition at `medium` or below.
+    #[test]
+    fn story22_5_a_definition_never_raises_the_parents_request() {
+        let high = Reasoning::Effort(Effort::High);
+        let low = Reasoning::Effort(Effort::Low);
+        let max = Reasoning::Effort(Effort::Max);
+        assert_eq!(child_effort(high, None), Some(high), "inherits");
+        assert_eq!(
+            child_effort(Reasoning::ModelDefault, None),
+            None,
+            "default stays invisible"
+        );
+        assert_eq!(child_effort(high, Some(low)), Some(low), "lowers");
+        assert_eq!(child_effort(high, Some(high)), Some(high));
+        assert_eq!(
+            child_effort(low, Some(max)),
+            Some(low),
+            "a workspace file cannot raise it"
+        );
+        assert_eq!(child_effort(Reasoning::ModelDefault, Some(max)), None);
+        assert_eq!(
+            child_effort(
+                Reasoning::ModelDefault,
+                Some(Reasoning::Effort(Effort::Medium))
+            ),
+            Some(Reasoning::Effort(Effort::Medium))
+        );
+        assert_eq!(
+            child_effort(high, Some(Reasoning::ModelDefault)),
+            None,
+            "may ask for the default"
+        );
+        assert_eq!(
+            child_effort(high, Some(Reasoning::Off)),
+            Some(Reasoning::Off)
+        );
     }
 }

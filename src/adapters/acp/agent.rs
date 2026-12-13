@@ -135,6 +135,9 @@ pub(crate) struct SessionState {
     owner: mpsc::Sender<Op>,
     pub core: SessionCore,
     pub selected: Option<(String, String)>,
+    /// Story 22.5: the effort this session chose (`None` follows the configured
+    /// default). In memory; a restored session starts from its stored conversation.
+    pub effort: Option<crate::domain::models::reasoning::Reasoning>,
 }
 
 pub(crate) type SharedSessions = Rc<RefCell<HashMap<String, SessionState>>>;
@@ -447,6 +450,31 @@ impl RustainAcpAgent {
             .map(|model| (model.provider_id.clone(), model.model_id.clone()))
     }
 
+    /// The model option plus, when a model is selected, its `thought_level` option.
+    fn session_config_options(
+        &self,
+        provider: &Arc<dyn StreamingProvider>,
+        selected: Option<(&str, &str)>,
+        effort: Option<crate::domain::models::reasoning::Reasoning>,
+    ) -> Option<Vec<acp::SessionConfigOption>> {
+        let mut options = Self::model_config_options(provider, selected)?;
+        let model = selected.map(|(_, model)| model.to_owned()).or_else(|| {
+            provider
+                .list_models()
+                .first()
+                .map(|model| model.model_id.clone())
+        });
+        if let Some(model) = model {
+            options.push(super::translate::thought_level_option(
+                &self.app_config,
+                provider,
+                &model,
+                effort,
+            ));
+        }
+        Some(options)
+    }
+
     fn model_config_options(
         provider: &Arc<dyn StreamingProvider>,
         selected: Option<(&str, &str)>,
@@ -708,6 +736,7 @@ impl RustainAcpAgent {
             router,
             skill_exposure,
             persona,
+            session_effort,
         ) = {
             let sessions = self.sessions.borrow();
             let state = sessions
@@ -731,6 +760,7 @@ impl RustainAcpAgent {
                 state.core.router.clone(),
                 state.core.skill_exposure.clone(),
                 state.core.persona.clone(),
+                state.effort,
             )
         };
 
@@ -885,7 +915,10 @@ impl RustainAcpAgent {
                 activation_set.as_ref().unwrap_or(&empty_set),
                 &cwd,
             );
-        let effort = crate::domain::services::turn_reasoning::resolve_turn_reasoning(
+        // Story 22.5: the session's own choice (the `thought_level` option) over the default.
+        let requested_effort = session_effort.unwrap_or(self.app_config.effort);
+        let effort = crate::domain::services::turn_reasoning::resolve_requested(
+            requested_effort,
             &self.app_config,
             pinned.as_ref().unwrap_or(&provider).as_ref(),
             &resolved.model,
@@ -937,50 +970,53 @@ impl RustainAcpAgent {
         let mut approval_rx = approval.subscribe();
         let turn_handle = tokio::spawn(crate::adapters::stop_signal::CHILD_CLEANUP.scope(
             self.child_cleanup.clone(),
-            turn::run_turn_recorded(
-                provider,
-                messages,
-                options,
-                event_tx,
-                security,
-                tools.clone(),
-                tool_scheduler.clone(),
-                conversation.id.clone(),
-                storage.clone(),
-                conversation.capture(),
-                activation_set,
-                // Story 19.28 AC5 / A16 item 1 — proven-correct `None`, stated
-                // rather than left silent. Measured at implementation and
-                // re-measured at the 2026-09-13 code review: `grep -n
-                // "ActiveAgent\|agent_snapshot\|active_agent" adapters/acp/agent.rs`
-                // returns ZERO hits — this surface constructs no `ActiveAgent` and
-                // exposes no field through which a client could supply one, so
-                // there is no restriction to thread. ⛔ Not an oversight — the
-                // absence is structural. Load-bearing-ness is proved by mutant
-                // AC5(b), not by this comment: a fabricated `Some([Read])` here
-                // turns this surface's existing suite RED.
-                None,
-                turn_cancel.clone(),
-                ledger,
-                resolved,
-                None,
-                0,
-                None,
-                session_key.clone(),
-                TurnOrigin::Acp {
-                    session_id: session_key.clone(),
-                },
-                // Story 18.4a scope boundary, ⚑ stated rather than left silent: the
-                // ACP surface holds **no** `ContextPort` reference at all, so no
-                // peer-origin context can enter an ACP turn and there is no bundle
-                // to derive a taint bit from. ⛔ Not an oversight — peer context
-                // injects on the local operator's interactive turn and nowhere
-                // else, which is what FR151 asks for.
-                false,
-                Some(skill_activator),
-                None,
-                recording,
-                route,
+            turn::REQUESTED_EFFORT.scope(
+                requested_effort,
+                turn::run_turn_recorded(
+                    provider,
+                    messages,
+                    options,
+                    event_tx,
+                    security,
+                    tools.clone(),
+                    tool_scheduler.clone(),
+                    conversation.id.clone(),
+                    storage.clone(),
+                    conversation.capture(),
+                    activation_set,
+                    // Story 19.28 AC5 / A16 item 1 — proven-correct `None`, stated
+                    // rather than left silent. Measured at implementation and
+                    // re-measured at the 2026-09-13 code review: `grep -n
+                    // "ActiveAgent\|agent_snapshot\|active_agent" adapters/acp/agent.rs`
+                    // returns ZERO hits — this surface constructs no `ActiveAgent` and
+                    // exposes no field through which a client could supply one, so
+                    // there is no restriction to thread. ⛔ Not an oversight — the
+                    // absence is structural. Load-bearing-ness is proved by mutant
+                    // AC5(b), not by this comment: a fabricated `Some([Read])` here
+                    // turns this surface's existing suite RED.
+                    None,
+                    turn_cancel.clone(),
+                    ledger,
+                    resolved,
+                    None,
+                    0,
+                    None,
+                    session_key.clone(),
+                    TurnOrigin::Acp {
+                        session_id: session_key.clone(),
+                    },
+                    // Story 18.4a scope boundary, ⚑ stated rather than left silent: the
+                    // ACP surface holds **no** `ContextPort` reference at all, so no
+                    // peer-origin context can enter an ACP turn and there is no bundle
+                    // to derive a taint bit from. ⛔ Not an oversight — peer context
+                    // injects on the local operator's interactive turn and nowhere
+                    // else, which is what FR151 asks for.
+                    false,
+                    Some(skill_activator),
+                    None,
+                    recording,
+                    route,
+                ),
             ),
         ));
         drop(tools);
@@ -1418,11 +1454,13 @@ impl RustainAcpAgent {
                 let _ = core.router.set_active(provider_id);
             }
         }
-        let config_options = Self::model_config_options(
+        let effort = conversation.effort;
+        let config_options = self.session_config_options(
             &core.provider,
             selected
                 .as_ref()
                 .map(|(provider_id, model_id)| (provider_id.as_str(), model_id.as_str())),
+            effort,
         );
 
         // Capture replay data BEFORE moving `core` into the live map.
@@ -1467,6 +1505,7 @@ impl RustainAcpAgent {
                 owner,
                 core,
                 selected,
+                effort,
             },
         );
         if let Some(admission) = &mut admission {
@@ -1676,11 +1715,12 @@ impl acp::Agent for RustainAcpAgent {
                 let _ = core.router.set_active(provider_id);
             }
         }
-        let config_options = Self::model_config_options(
+        let config_options = self.session_config_options(
             &core.provider,
             selected
                 .as_ref()
                 .map(|(provider_id, model_id)| (provider_id.as_str(), model_id.as_str())),
+            None,
         );
         let skill_activator = core.skill_activator.clone();
         self.sessions.borrow_mut().insert(
@@ -1692,6 +1732,7 @@ impl acp::Agent for RustainAcpAgent {
                 owner: admission.owner.clone(),
                 core,
                 selected,
+                effort: None,
             },
         );
         admission.committed = true;
@@ -1751,11 +1792,55 @@ impl acp::Agent for RustainAcpAgent {
         &self,
         args: acp::SetSessionConfigOptionRequest,
     ) -> Result<acp::SetSessionConfigOptionResponse, acp::Error> {
+        let requested = args.value.0.as_ref();
+        if args.config_id.0.as_ref() == "thought_level" {
+            // Story 22.5: only a value the selected model offers (D9); anything else is invalid.
+            let mut sessions = self.sessions.borrow_mut();
+            let state = sessions
+                .get_mut(args.session_id.0.as_ref())
+                .ok_or_else(acp::Error::invalid_params)?;
+            let value: crate::domain::models::reasoning::Reasoning = requested
+                .parse()
+                .map_err(|_| acp::Error::invalid_params())?;
+            let model = state
+                .selected
+                .as_ref()
+                .map(|(_, model)| model.clone())
+                .or_else(|| {
+                    state
+                        .core
+                        .provider
+                        .list_models()
+                        .first()
+                        .map(|model| model.model_id.clone())
+                })
+                .ok_or_else(acp::Error::invalid_params)?;
+            let delegate = state.core.provider.delegate(None);
+            let serving: &dyn StreamingProvider =
+                delegate.as_deref().unwrap_or(state.core.provider.as_ref());
+            let offered = crate::domain::services::turn_reasoning::effort_options(
+                &self.app_config,
+                serving,
+                &model,
+            );
+            if !offered.levels.contains(&value) {
+                return Err(acp::Error::invalid_params());
+            }
+            state.effort = Some(value);
+            let selected = state.selected.clone();
+            let config_options = self
+                .session_config_options(
+                    &state.core.provider,
+                    selected.as_ref().map(|(p, m)| (p.as_str(), m.as_str())),
+                    state.effort,
+                )
+                .ok_or_else(acp::Error::invalid_params)?;
+            return Ok(acp::SetSessionConfigOptionResponse::new(config_options));
+        }
         if args.config_id.0.as_ref() != "model" {
             return Err(acp::Error::invalid_params());
         }
 
-        let requested = args.value.0.as_ref();
         let Some((provider_id, model_id)) = requested.split_once(':') else {
             return Err(acp::Error::invalid_params());
         };
@@ -1783,9 +1868,13 @@ impl acp::Agent for RustainAcpAgent {
             .map_err(|_| acp::Error::invalid_params())?;
 
         state.selected = Some((provider_id.to_string(), model_id.to_string()));
-        let config_options =
-            Self::model_config_options(&state.core.provider, Some((provider_id, model_id)))
-                .ok_or_else(acp::Error::invalid_params)?;
+        let config_options = self
+            .session_config_options(
+                &state.core.provider,
+                Some((provider_id, model_id)),
+                state.effort,
+            )
+            .ok_or_else(acp::Error::invalid_params)?;
 
         Ok(acp::SetSessionConfigOptionResponse::new(config_options))
     }

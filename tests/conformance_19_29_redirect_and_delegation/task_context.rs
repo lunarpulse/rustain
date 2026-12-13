@@ -37,6 +37,7 @@ fn invocation<'a>(
         skill_restriction: None,
         parent_ctx_tokens,
         parent_trace,
+        parent_effort: Default::default(),
     }
 }
 

@@ -257,6 +257,18 @@ impl PlainApprovals {
             }
             return Ok(None);
         }
+        if let Some(("effort", args)) = parse_slash_command(&line) {
+            return Ok(
+                match super::attach_effort::effort_line(args, !self.writer) {
+                    super::attach_effort::EffortLine::Frame(frame) => Some(frame),
+                    super::attach_effort::EffortLine::Refused(text) => {
+                        writeln!(output, "{text}")?;
+                        output.flush()?;
+                        None
+                    }
+                },
+            );
+        }
         if let Some((name, _)) = parse_slash_command(&line)
             && builtin_commands::attached_unavailable(name)
         {
@@ -517,6 +529,9 @@ where
                     } => print_frame_json(&result)?,
                     result @ DaemonFrame::RecipientActionResult { .. } => {
                         print_frame_json(&result)?
+                    }
+                    DaemonFrame::EffortResult { outcome, .. } => {
+                        println!("{}", super::attach_effort::outcome_text(&outcome).1);
                     }
                     DaemonFrame::Detached => return Ok::<(), anyhow::Error>(()),
                     DaemonFrame::Error(e) => eprintln!("\n[daemon error] {e}"),
@@ -966,6 +981,7 @@ mod exact_approval_tests {
                 tool_call_id: "tool".into(),
                 withheld: ToolInputWithheld::PeerTier,
             }],
+            effort: None,
         }
     }
 

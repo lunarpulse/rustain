@@ -58,6 +58,7 @@ mod assistant_turn;
 use assistant_turn::{AssistantTurnBuffer, PendingChannelReply};
 mod channel_link;
 mod cron_completion;
+mod effort;
 mod frame_decode;
 mod inbound_turn;
 use inbound_turn::{InboundTurnContext, spawn_turn_collector};
@@ -591,6 +592,7 @@ impl TeamSendTestHooks {
             | DaemonFrame::TeamProposalClosed { .. }
             | DaemonFrame::ActiveTurn { .. }
             | DaemonFrame::InterruptResult { .. }
+            | DaemonFrame::EffortResult { .. }
             | DaemonFrame::PeerAccepted { .. }
             | DaemonFrame::PeerShareResult { .. }
             | DaemonFrame::RecipientActionResult { .. }
@@ -2496,6 +2498,8 @@ impl AttachServer {
                     Vec::new()
                 },
                 withheld_tool_inputs: Vec::new(),
+                // Story 22.5: the operator's own choice reaches trusted-local attachments only.
+                effort: if trusted_local { conv.effort } else { None },
             }
         };
         drop(row_guard);
@@ -2774,11 +2778,16 @@ impl AttachServer {
                     self.answer_interrupt(conn_id, &interrupt_reply, generation)
                         .await;
                 }
+                Ok(Some(ClientFrame::InspectEffort { request })) => {
+                    self.answer_inspect_effort(tier, &interrupt_reply, request)
+                        .await;
+                }
                 Ok(Some(frame)) => {
                     if let Some((turns, _worker)) = &operator_turns
                         && matches!(
                             &frame,
                             ClientFrame::UserMessage { .. }
+                                | ClientFrame::SetEffort { .. }
                                 | ClientFrame::HistoryRequest { .. }
                                 | ClientFrame::InspectRecipientContext
                                 | ClientFrame::SetRecipientContext { .. }
@@ -3671,7 +3680,11 @@ impl AttachServer {
         conn_id: u64,
     ) -> bool {
         match frame {
-            ClientFrame::InterruptTurn { .. } => {}
+            ClientFrame::InterruptTurn { .. } | ClientFrame::InspectEffort { .. } => {}
+            ClientFrame::SetEffort { request, effort } => {
+                self.apply_set_effort(conn_id, mode, tier, request, effort)
+                    .await;
+            }
             ClientFrame::Detach => {
                 self.send_to(conn_id, DaemonFrame::Detached).await;
                 return true;

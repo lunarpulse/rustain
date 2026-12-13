@@ -222,6 +222,10 @@ fn child_spec(
             .map(crate::domain::models::SkillToolRestriction::into_inherited),
         model_route: None,
         agent_definition: None,
+        effort: crate::domain::models::reasoning::child_effort(
+            crate::domain::models::reasoning::Reasoning::ModelDefault,
+            agent_def.effort,
+        ),
     }
 }
 
@@ -245,6 +249,7 @@ mod tests {
             exclude_tools: excluded.map(|v| v.iter().map(|s| s.to_string()).collect()),
             model: model.map(|s| s.to_string()),
             isolated: false,
+            effort: None,
         }
     }
 

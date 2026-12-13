@@ -32,6 +32,9 @@ pub struct ToolInvocation<'a> {
     pub parent_ctx_tokens: u32,
     /// Story Q-6 AC3: the originating turn's trace, `None` when it has none.
     pub parent_trace: Option<&'a super::trace_context::TraceContext>,
+    /// Story 22.5: the effort the originating turn requested (not its effective value), for a
+    /// delegated child to resolve against its own model. `ModelDefault` when there is none.
+    pub parent_effort: super::reasoning::Reasoning,
 }
 
 /// The trusted per-call context a turn hands the scheduler for the calls of one
@@ -42,6 +45,7 @@ pub struct ToolInvocation<'a> {
 pub struct TaskCallContext {
     pub parent_ctx_tokens: u32,
     pub parent_trace: Option<super::trace_context::TraceContext>,
+    pub parent_effort: super::reasoning::Reasoning,
 }
 
 /// Tracking info for an in-progress or completed tool call.

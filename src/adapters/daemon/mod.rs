@@ -25,6 +25,8 @@ mod attach_audience;
 #[cfg(unix)]
 pub(crate) mod attach_client;
 #[cfg(unix)]
+pub(crate) mod attach_effort;
+#[cfg(unix)]
 pub(crate) mod channel_approvals;
 #[cfg(unix)]
 pub(crate) mod consent;

@@ -330,6 +330,43 @@ pub fn stream_chunk_to_session_update(
     }
 }
 
+/// The `thought_level` session option (Story 22.5): the selected model's known levels (D9) as the
+/// choices, the session's own choice (else the configured default) as the current value. Values
+/// are the config spellings; a model nobody knows is offered the provisional levels, marked so.
+pub fn thought_level_option(
+    config: &crate::domain::models::AppConfig,
+    provider: &std::sync::Arc<dyn crate::domain::ports::StreamingProvider>,
+    model_id: &str,
+    effort: Option<crate::domain::models::reasoning::Reasoning>,
+) -> acp::SessionConfigOption {
+    let delegate = provider.delegate(None);
+    let serving: &dyn crate::domain::ports::StreamingProvider =
+        delegate.as_deref().unwrap_or(provider.as_ref());
+    let offered =
+        crate::domain::services::turn_reasoning::effort_options(config, serving, model_id);
+    let current = effort.unwrap_or(config.effort);
+    let mut options: Vec<acp::SessionConfigSelectOption> = offered
+        .levels
+        .iter()
+        .map(|level| {
+            let label = if offered.known {
+                level.as_str().to_owned()
+            } else {
+                format!("{} (unverified)", level.as_str())
+            };
+            acp::SessionConfigSelectOption::new(level.as_str(), label)
+        })
+        .collect();
+    if !offered.levels.contains(&current) {
+        options.push(acp::SessionConfigSelectOption::new(
+            current.as_str(),
+            current.as_str(),
+        ));
+    }
+    acp::SessionConfigOption::select("thought_level", "Thought level", current.as_str(), options)
+        .category(acp::SessionConfigOptionCategory::ThoughtLevel)
+}
+
 /// Map a persisted conversation message to the `session/update` notifications
 /// that replay it to a reconnecting client (AC2 `session/load` history replay).
 ///
@@ -1608,5 +1645,61 @@ mod tests {
         ordered.content_blocks.push(notice("bad", 99));
         let updates = kinds(message_to_replay_updates(&ordered, Path::new("/repo")));
         assert_eq!(updates, ["message:abcdbad"]);
+    }
+
+    /// Story 22.5: the `thought_level` option lists the model's known levels with the session's
+    /// choice current, and a model nobody knows gets the provisional levels marked unverified.
+    #[test]
+    fn story22_5_thought_level_lists_the_models_known_levels() {
+        use crate::domain::models::reasoning::{
+            CapabilitySource, Effort, EffortSet, Reasoning, ReasoningCapability, ReasoningFact,
+            ReasoningSupport,
+        };
+        use crate::domain::services::turn_reasoning::test_support::provider;
+        let config = crate::domain::models::AppConfig::default();
+        let fact = ReasoningFact::new(
+            ReasoningCapability::Reasoning(ReasoningSupport {
+                efforts: EffortSet::of([Effort::Low, Effort::High]),
+                default: None,
+                can_disable: true,
+                mechanism: None,
+            }),
+            CapabilitySource::Bundled,
+        );
+        let values = |option: &acp::SessionConfigOption| {
+            let acp::SessionConfigKind::Select(select) = &option.kind else {
+                panic!("a select");
+            };
+            let acp::SessionConfigSelectOptions::Ungrouped(options) = &select.options else {
+                panic!("ungrouped");
+            };
+            (
+                select.current_value.0.to_string(),
+                options
+                    .iter()
+                    .map(|o| o.value.0.to_string())
+                    .collect::<Vec<_>>(),
+                options.iter().map(|o| o.name.clone()).collect::<Vec<_>>(),
+            )
+        };
+        let known = provider("prov", "m", None, Some(fact));
+        let option = super::thought_level_option(&config, &known, "m", Some(Reasoning::Off));
+        assert_eq!(
+            option.category,
+            Some(acp::SessionConfigOptionCategory::ThoughtLevel)
+        );
+        assert_eq!(option.id.0.as_ref(), "thought_level");
+        let (current, levels, _) = values(&option);
+        assert_eq!(current, "off");
+        assert_eq!(levels, ["default", "off", "low", "high"]);
+        let unknown = provider("prov", "m", None, None);
+        let (current, levels, names) =
+            values(&super::thought_level_option(&config, &unknown, "m", None));
+        assert_eq!(current, "default");
+        assert_eq!(levels, ["default", "low", "medium", "high"]);
+        assert!(
+            names.iter().all(|name| name.ends_with("(unverified)")),
+            "{names:?}"
+        );
     }
 }

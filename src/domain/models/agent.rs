@@ -22,6 +22,9 @@ pub struct AgentDef {
     /// clone. `false` by default; set `isolated: true` in an agent file's
     /// frontmatter to opt a specific agent into isolation (the R1 trigger).
     pub isolated: bool,
+    /// Story 22.5: the effort this agent's children ask for, capped by the delegating turn's
+    /// request (see `reasoning::child_effort`). `effort: <value>` in the agent file's frontmatter.
+    pub effort: Option<super::reasoning::Reasoning>,
 }
 
 /// The active agent's dispatch-time restriction, including the declared-item
@@ -232,6 +235,7 @@ impl AgentDef {
             exclude_tools: None,
             model: None,
             isolated: false,
+            effort: None,
         }
     }
 }

@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::adapters::rap::AgentSigner;
+use crate::domain::models::reasoning::Reasoning;
 use crate::domain::models::tool_call::{ApprovalSource, RequestId};
 use crate::domain::models::{
     AgentEnvelope, ApprovalOutcome, ChannelKind, ChatMessage, Ed25519Sig, ImageAttachment,
@@ -147,6 +148,10 @@ pub struct AttachSnapshot {
     /// connection did not receive, and why. Their `input` key is absent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub withheld_tool_inputs: Vec<WithheldToolInput>,
+    /// Story 22.5: the effort this conversation itself asked for; absent while it
+    /// follows the configured default, and always absent for peer attachments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Reasoning>,
 }
 
 /// Story 19.20c `A6` — the typed, host-minted reason a projected tool event or
@@ -530,6 +535,68 @@ pub enum InterruptOutcome {
     Refused { reason: InterruptRefusal },
 }
 
+/// Story 22.5 — what the daemon knows about the conversation's effort, for an
+/// attached client to show. `effective`, `note` and `levels` describe the model the
+/// next interactive turn will use and exist only once the daemon has built its turn
+/// runtime; an attachment can never cause that build.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EffortView {
+    /// What the next interactive turn asks for.
+    pub requested: Reasoning,
+    /// `true` when the conversation chose it; `false` when it follows the operator's
+    /// configured default.
+    pub own: bool,
+    /// What that request resolves to for the next turn's model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective: Option<Reasoning>,
+    /// The adjustment, in the words the local panel uses, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The values the model offers (D9), `default` first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub levels: Vec<Reasoning>,
+    /// `false` when no layer knows the model's tiers and `levels` is a guess.
+    #[serde(default)]
+    pub known: bool,
+}
+
+/// Why the daemon refused a [`ClientFrame::SetEffort`]. A refusal changes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EffortRefusal {
+    /// This connection is not the registered trusted-local writer.
+    NotWriter,
+    /// This attachment was granted read-only: it may inspect, never change.
+    ReadOnly,
+    /// Peer attachments neither read nor change the operator's effort.
+    PeerTier,
+}
+
+impl std::fmt::Display for EffortRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotWriter => "effort refused: only the attached writer can change it",
+            Self::ReadOnly => "effort refused: this attachment is read-only (it can inspect)",
+            Self::PeerTier => "effort refused: peer attachments cannot read or change it",
+        })
+    }
+}
+
+/// The daemon's answer to one [`ClientFrame::InspectEffort`] or
+/// [`ClientFrame::SetEffort`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EffortOutcome {
+    /// The answer to an inspection.
+    Current { view: EffortView },
+    /// The writer's change was committed to the conversation (and saved); it applies from
+    /// the next interactive turn.
+    Applied { view: EffortView },
+    /// Nothing changed.
+    Refused { reason: EffortRefusal },
+}
+
 /// Human-decided verdict on a received story list, recorded as a reply turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -753,6 +820,15 @@ pub enum ClientFrame {
     /// never queued behind the operator FIFO. Only the current trusted-local
     /// read-write writer can cancel anything.
     InterruptTurn { generation: TurnGeneration },
+    /// Story 22.5 — read the conversation's effort. Answered in the reader with
+    /// [`DaemonFrame::EffortResult`] to this connection only; any trusted-local
+    /// attachment may ask, read-only included. Never builds the turn runtime.
+    InspectEffort { request: u32 },
+    /// Story 22.5 — change the conversation's effort. The registered trusted-local
+    /// read-write writer only; it rides the operator FIFO so it orders with that
+    /// writer's own messages. The writer commits on the acknowledgement
+    /// ([`EffortOutcome::Applied`]), never before.
+    SetEffort { request: u32, effort: Reasoning },
     /// Detach cleanly (the turn continues daemon-side — AC4).
     Detach,
 }
@@ -1129,6 +1205,12 @@ pub enum DaemonFrame {
     InterruptResult {
         generation: TurnGeneration,
         outcome: InterruptOutcome,
+    },
+    /// Story 22.5 — the answer to one [`ClientFrame::InspectEffort`] or
+    /// [`ClientFrame::SetEffort`], to the asking connection only.
+    EffortResult {
+        request: u32,
+        outcome: EffortOutcome,
     },
     /// Acknowledge a clean [`ClientFrame::Detach`].
     Detached,
@@ -1568,6 +1650,11 @@ mod tests {
             ClientFrame::InterruptTurn {
                 generation: TurnGeneration(7),
             },
+            ClientFrame::InspectEffort { request: 4 },
+            ClientFrame::SetEffort {
+                request: 5,
+                effort: Reasoning::Off,
+            },
             ClientFrame::Detach,
         ]
     }
@@ -1595,6 +1682,9 @@ mod tests {
                         tool_call_id: "t-1".into(),
                         withheld: ToolInputWithheld::PeerTier,
                     }],
+                    effort: Some(Reasoning::Effort(
+                        crate::domain::models::reasoning::Effort::High,
+                    )),
                 },
             },
             DaemonFrame::Event(RawEvent {
@@ -1940,6 +2030,27 @@ mod tests {
                 generation: TurnGeneration(7),
                 outcome: InterruptOutcome::Refused {
                     reason: InterruptRefusal::Stale,
+                },
+            },
+            DaemonFrame::EffortResult {
+                request: 5,
+                outcome: EffortOutcome::Applied {
+                    view: EffortView {
+                        requested: Reasoning::Effort(crate::domain::models::reasoning::Effort::Low),
+                        own: true,
+                        effective: Some(Reasoning::Effort(
+                            crate::domain::models::reasoning::Effort::Low,
+                        )),
+                        note: Some("adjusted".into()),
+                        levels: vec![Reasoning::ModelDefault, Reasoning::Off],
+                        known: true,
+                    },
+                },
+            },
+            DaemonFrame::EffortResult {
+                request: 6,
+                outcome: EffortOutcome::Refused {
+                    reason: EffortRefusal::ReadOnly,
                 },
             },
             DaemonFrame::Detached,

@@ -43,6 +43,13 @@ tokio::task_local! {
     pub(super) static DESTINATIONS: Vec<Option<DestinationRequest>>;
 }
 
+tokio::task_local! {
+    /// Story 22.5: the effort the driver snapshotted for this turn (the requested value, before
+    /// per-model resolution), scoped around the turn by its driver. Each `task` call carries it
+    /// to its child, which resolves it against its own model. Absent means the provider default.
+    pub static REQUESTED_EFFORT: crate::domain::models::reasoning::Reasoning;
+}
+
 /// Execute a turn: stream completion, execute tools, loop until EndTurn.
 ///
 /// The agentic loop:
@@ -1504,6 +1511,9 @@ pub async fn run_turn_recorded(
                         let task_context = crate::domain::models::TaskCallContext {
                             parent_ctx_tokens,
                             parent_trace: tool_parent_trace.clone(),
+                            parent_effort: REQUESTED_EFFORT
+                                .try_with(|effort| *effort)
+                                .unwrap_or_default(),
                         };
 
                         let indexed: Vec<(usize, ToolCallInfo)> =

@@ -558,6 +558,7 @@ impl ToolScheduler {
             skill_restriction: skill_restriction.as_ref(),
             parent_ctx_tokens: task_context.parent_ctx_tokens,
             parent_trace: task_context.parent_trace.as_ref(),
+            parent_effort: task_context.parent_effort,
         };
         let progress_tx = tokio::select! {
             tx = self.progress_tx.read() => tx.clone(),
@@ -979,6 +980,7 @@ mod tests {
                 )
                 .unwrap(),
             ),
+            ..Default::default()
         };
         let run = |id: &'static str, conversation: &'static str, ctx| {
             let scheduler = scheduler.clone();

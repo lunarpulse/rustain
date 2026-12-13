@@ -930,6 +930,22 @@ loop into one typed turn, so thinking sits where it happened and is folded by de
 (`[markdown] reasoning`). Thinking reaches attachments exactly as before: this adds no
 new audience. The ACP agent replays the same order on `session/load`.
 
+Story 22.5 (protocol 17): the daemon conversation's effort. An attached client reads it
+with `InspectEffort { request }` (any trusted-local attachment, read-only mirrors
+included; a peer is refused) and the registered trusted-local read-write writer changes it
+with `SetEffort { request, effort }`. The answer is `EffortResult { request, outcome }` to
+the asking connection only: `current` or `applied` with a view (`requested`, whether the
+conversation chose it, and, once the daemon has built its turn runtime, the value that
+resolves to for the next turn's model, the adjustment note and the levels that model
+offers), or `refused` with `notWriter`, `readOnly` or `peerTier`. Asking never builds the
+runtime, so a mirror cannot start provider or MCP work. A change is saved with the
+conversation, applies from the next interactive terminal turn (a running turn keeps its
+snapshot) and never to a channel, cron or peer turn, which keep resolving from operator
+configuration. The snapshot carries the conversation's own choice to trusted-local
+attachments. `/effort` shows it and `/effort <value>` sets it in `daemon attach` and
+`daemon attach --plain`; the writer's client shows the change only after the daemon
+acknowledges it. The `Ctrl+X f` chord and the effort panel stay local.
+
 Protocol v16 (Story 21.2 A4): the attached stop capability. The daemon gives
 every ordinary turn a server-minted `TurnGeneration`; a terminal-origin turn
 retains its existing cancellation token for its lifetime in the active-turn slot

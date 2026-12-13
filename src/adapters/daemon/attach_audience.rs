@@ -58,6 +58,7 @@ pub(super) fn frame_variant_name(frame: &DaemonFrame) -> &'static str {
         DaemonFrame::SenderConsentRevoked { .. } => "SenderConsentRevoked",
         DaemonFrame::ActiveTurn { .. } => "ActiveTurn",
         DaemonFrame::InterruptResult { .. } => "InterruptResult",
+        DaemonFrame::EffortResult { .. } => "EffortResult",
         DaemonFrame::Detached => "Detached",
         DaemonFrame::Error(_) => "Error",
     }

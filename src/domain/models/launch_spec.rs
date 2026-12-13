@@ -72,6 +72,11 @@ pub struct AgentLaunchSpec {
     /// to preserve legacy launch serialization byte-for-byte.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_definition: Option<String>,
+    /// Story 22.5: the effort this child requests, resolved against ITS OWN model when it runs
+    /// (the parent's requested value, or a definition's that asks for no more). `None` is the
+    /// provider default. Omitted when absent to preserve legacy launch serialization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<crate::domain::models::reasoning::Reasoning>,
 }
 
 #[cfg(test)]
@@ -92,6 +97,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         }
     }
 

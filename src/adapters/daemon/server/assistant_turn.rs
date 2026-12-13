@@ -926,6 +926,7 @@ mod tests {
                 peer_row_revision: 0,
                 recipient_context_ids: vec![],
                 withheld_tool_inputs: vec![],
+                effort: None,
             },
         };
         let wire = serde_json::to_vec(&frame).unwrap();
