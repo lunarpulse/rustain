@@ -36,9 +36,28 @@ pub fn resolve_for_host(
     workspace: &Path,
     sandbox: Arc<dyn SandboxManager>,
     trusted_files: &[PathBuf],
+    writable_roots: &[PathBuf],
+) -> Result<Option<Arc<dyn HookRunner>>, crate::adapters::hooks::HooksError> {
+    resolve_at(
+        crate::adapters::hooks::platform_hooks_path(),
+        workspace,
+        sandbox,
+        trusted_files,
+        writable_roots,
+    )
+}
+
+/// [`resolve_for_host`] with the platform location injected.
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+fn resolve_at(
+    location: Result<PathBuf, crate::adapters::hooks::SourceError>,
+    workspace: &Path,
+    sandbox: Arc<dyn SandboxManager>,
+    trusted_files: &[PathBuf],
+    writable_roots: &[PathBuf],
 ) -> Result<Option<Arc<dyn HookRunner>>, crate::adapters::hooks::HooksError> {
     use crate::adapters::hooks::{ConfinedHookRunner, HooksError, SourceProblem, TrustGuard};
-    let path = match crate::adapters::hooks::platform_hooks_path() {
+    let path = match location {
         Ok(path) => path,
         // A host with no per-user configuration location has nowhere an operator could have
         // registered a hook: that is not a new startup failure for it. It is said once, and no
@@ -55,13 +74,102 @@ pub fn resolve_for_host(
     let guard = TrustGuard {
         workspace: workspace.clone(),
         protected: protected.clone(),
+        writable: writable_roots.to_vec(),
     };
+    // A registration location the session's own tool commands can write is not an operator's:
+    // a model could have planted it. Present and exposed: refused unread. Absent and exposed:
+    // nothing is loaded (and nothing planted is ever trusted by a host that sees the exposure).
+    if super::sandbox::config_exposed(&path, writable_roots) {
+        return if std::fs::symlink_metadata(&path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            Ok(None)
+        } else {
+            Err(HooksError::Setup(
+                "hook registration refused: its location can be written by tool commands of this session"
+                    .into(),
+            ))
+        };
+    }
     let Some(registry) = crate::adapters::hooks::load_registry(&path, &guard)? else {
         return Ok(None);
     };
     let runner = ConfinedHookRunner::new(registry, sandbox, workspace, protected)
         .map_err(|_| HooksError::Setup("hooks: the workspace could not be inspected".into()))?;
     Ok(Some(Arc::new(runner)))
+}
+
+#[cfg(all(test, target_os = "linux", feature = "sandbox"))]
+mod tests {
+    use super::*;
+    use crate::adapters::hooks::{SourceError, SourceProblem};
+
+    fn sandbox() -> Arc<dyn SandboxManager> {
+        Arc::new(crate::adapters::sandbox::NoOpSandbox)
+    }
+
+    #[test]
+    fn a_host_with_no_config_location_runs_no_hook_and_does_not_fail_but_other_errors_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let unknown = SourceError {
+            path: None,
+            problem: SourceProblem::UnknownConfigBase,
+        };
+        assert!(
+            resolve_at(Err(unknown), dir.path(), sandbox(), &[], &[])
+                .unwrap()
+                .is_none()
+        );
+        // Any other unprovable source stays an error, never absence.
+        let broken = SourceError {
+            path: Some(dir.path().join("hooks.toml")),
+            problem: SourceProblem::Redirected,
+        };
+        assert!(resolve_at(Err(broken), dir.path(), sandbox(), &[], &[]).is_err());
+        // Control: a genuinely missing registration at a real location is none.
+        let missing = dir.path().join("nope/hooks.toml");
+        assert!(
+            resolve_at(Ok(missing), dir.path(), sandbox(), &[], &[])
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_registration_location_the_sessions_tools_can_write_is_never_loaded() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = base.join("hooks.toml");
+        let roots = [base.clone()];
+        // Absent and exposed: nothing to load, nothing trusted.
+        assert!(
+            resolve_at(Ok(file.clone()), &base, sandbox(), &[], &roots)
+                .unwrap()
+                .is_none()
+        );
+        // A (planted) file inside a writable root is refused unread, with a fixed message.
+        std::fs::write(&file, "[on_stop]\ncommand = \"/bin/sh\"\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let Err(error) = resolve_at(Ok(file.clone()), &base, sandbox(), &[], &roots) else {
+            panic!("exposed registration must be refused");
+        };
+        assert!(
+            error.to_string().contains("written by tool commands"),
+            "{error}"
+        );
+        assert!(
+            !error.to_string().contains("/bin/sh"),
+            "no content echo: {error}"
+        );
+        // Control: the same file with no exposing root is parsed (and fails on its own merits).
+        let control = resolve_at(Ok(file), &base, sandbox(), &[], &[]);
+        assert!(
+            !matches!(&control, Err(error) if error.to_string().contains("written by tool commands")),
+            "not refused for exposure without an exposing root"
+        );
+    }
 }
 
 /// A build without the Linux enforcing sandbox cannot confine a hook: a registration it
@@ -72,13 +180,13 @@ pub fn resolve_for_host(
     _sandbox: Arc<dyn SandboxManager>,
     _trusted_files: &[PathBuf],
 ) -> Result<Option<Arc<dyn HookRunner>>, HooksUnsupported> {
-    let registered = dirs::config_dir()
-        .map(|base| base.join("rustain").join("hooks.toml"))
-        .is_some_and(|path| std::fs::symlink_metadata(path).is_ok());
-    if registered {
-        Err(HooksUnsupported)
-    } else {
-        Ok(None)
+    // Only a proven NotFound is absence; any other answer is surfaced.
+    let Some(path) = dirs::config_dir().map(|base| base.join("rustain").join("hooks.toml")) else {
+        return Ok(None);
+    };
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => Err(HooksUnsupported),
     }
 }
 

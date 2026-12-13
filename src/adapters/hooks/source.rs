@@ -207,7 +207,16 @@ pub fn read_source(path: &Path) -> Result<Option<String>, SourceError> {
                 match component {
                     Component::RootDir | Component::CurDir => {}
                     Component::Normal(name) => inserted.push((name.to_os_string(), true)),
-                    _ => return Err(fail(SourceProblem::Redirected)),
+                    _ => {
+                        // A `..` in a link target: the descriptor walk cannot follow it, but
+                        // an absent registration must stay absence. Ask the resolver only
+                        // whether something is there; anything present is refused unread.
+                        return match std::fs::symlink_metadata(path) {
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                            Err(_) => Err(fail(SourceProblem::Inaccessible)),
+                            Ok(_) => Err(fail(SourceProblem::Redirected)),
+                        };
+                    }
                 }
             }
             if inserted.is_empty() {

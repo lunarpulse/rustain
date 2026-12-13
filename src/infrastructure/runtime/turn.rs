@@ -1461,6 +1461,22 @@ async fn run_turn_body(
                         restricted,
                     )
                 });
+                // Once a repair started, only a settled pass releases the end: a check that is
+                // no longer admitted (peer taint from a repair-time fetch, Plan mode) is a
+                // non-success and is not run.
+                if repaired
+                    && !matches!(
+                        admission(),
+                        crate::domain::models::hooks::HookAdmission::Eligible
+                    )
+                {
+                    let _ = event_tx.send(AppEvent::SystemNotice { // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.2b AC4 — the turn producer's own channel carries its single stop-check notice
+                        conversation_id: Some(conversation_id.clone()),
+                        level: NoticeLevel::Error,
+                        message: "The end-of-turn check could not be run again after the repair (the turn's authority changed); the turn is not reported as completed.".to_owned(),
+                    });
+                    return;
+                }
                 let outcome = runner
                     .run(crate::domain::models::hooks::HookRequest {
                         phase: crate::domain::models::hooks::HookPhase::OnStop,
@@ -1471,9 +1487,8 @@ async fn run_turn_body(
                     .await;
                 use crate::domain::models::hooks::HookOutcome;
                 match outcome {
-                    HookOutcome::Passed
-                    | HookOutcome::NotConfigured
-                    | HookOutcome::NotApplicable(_) => {}
+                    HookOutcome::Passed => {}
+                    HookOutcome::NotConfigured | HookOutcome::NotApplicable(_) if !repaired => {}
                     // A settled, trusted failed assertion: one repair request per original turn.
                     HookOutcome::QualityFailed(evidence) if !repaired => {
                         repaired = true;

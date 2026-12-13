@@ -119,6 +119,9 @@ pub struct TrustGuard {
     /// and credential locations (canonical or lexical). No executable or read grant may
     /// overlap them, by path or by object identity.
     pub protected: Vec<PathBuf>,
+    /// The roots the session's tool commands can write (canonical). No executable, grant or
+    /// dependency may be exposed through any of them: a tool could replace it.
+    pub writable: Vec<PathBuf>,
 }
 
 impl TrustGuard {
@@ -128,7 +131,9 @@ impl TrustGuard {
                 || other.starts_with(path)
                 || crate::infrastructure::sandbox::shares_object(other, path)
         };
-        !path.starts_with(&self.workspace) && !self.protected.iter().any(overlaps)
+        !path.starts_with(&self.workspace)
+            && !self.protected.iter().any(overlaps)
+            && !self.writable.iter().any(overlaps)
     }
 }
 

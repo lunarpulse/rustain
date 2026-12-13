@@ -603,7 +603,23 @@ impl ToolScheduler {
                             .await;
                         match outcome {
                             HookOutcome::Passed => pre_passed = true,
-                            HookOutcome::NotConfigured | HookOutcome::NotApplicable(_) => break,
+                            HookOutcome::NotConfigured => break,
+                            // Eligible when read here, not applicable at the spawn instant:
+                            // the authority changed while the check was prepared, so the
+                            // approved call is not dispatched on the older decision.
+                            HookOutcome::NotApplicable(_) => {
+                                return self.terminal(
+                                    &conversation_id,
+                                    ToolCall::Error {
+                                        id,
+                                        request: req,
+                                        error:
+                                            "The turn's authority changed while the before-tool \
+                                                check was prepared, so the call was not run"
+                                                .into(),
+                                    },
+                                );
+                            }
                             HookOutcome::Cancelled => {
                                 return self.terminal(
                                     &conversation_id,
@@ -1982,5 +1998,28 @@ mod tests {
         );
         assert_eq!(peak(Scripted::new(&[HookPhase::BeforeTool])).await, 1);
         assert_eq!(peak(Scripted::new(&[HookPhase::AfterTool])).await, 1);
+    }
+
+    #[tokio::test]
+    async fn authority_lost_while_the_check_was_prepared_does_not_dispatch_the_call() {
+        let runner = Scripted::with(
+            &[HookPhase::BeforeTool],
+            (
+                HookPhase::BeforeTool,
+                HookOutcome::NotApplicable(crate::domain::models::hooks::HookIneligible::PlanMode),
+            ),
+            |_| {},
+        );
+        let (scheduler, tools, _) = hooked(PermissionMode::Yolo, runner);
+        let (call, _) = one(
+            &scheduler,
+            request("t1"),
+            user(),
+            LOCAL,
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(call, ToolCall::Error { .. }), "{call:?}");
+        assert_eq!(tools.executed.load(Ordering::SeqCst), 0);
     }
 }

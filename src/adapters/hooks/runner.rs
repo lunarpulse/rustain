@@ -288,10 +288,16 @@ impl Owned {
         // The group is signalled while the leader is still unreaped (an unreaped leader
         // keeps the group id from being recycled), then the leader is reaped.
         kill_group(pid);
-        let status = match tokio::time::timeout(SETTLE_STEP, child.wait()).await {
-            Ok(Ok(status)) => Some(status),
-            _ => None,
-        };
+        // A leader that does not reap at once (it is still pinning the group) is signalled and
+        // waited for again before the group is probed: a zombie keeps the group alive.
+        let mut status = None;
+        for _ in 0..3 {
+            if let Ok(Ok(done)) = tokio::time::timeout(SETTLE_STEP, child.wait()).await {
+                status = Some(done);
+                break;
+            }
+            kill_group(pid);
+        }
         let group_gone = wait_group_gone(pid, SETTLE_STEP).await;
         let output = drains.join(SETTLE_STEP).await;
         let verdict = verdict_read.map(read_verdict);
@@ -427,6 +433,9 @@ fn prepare_blocking(
         (None, None)
     };
     let verdict_fd = verdict_write.as_ref().map(AsRawFd::as_raw_fd);
+    // RLIMIT_NPROC counts every process of the user, so the bound is "what the user runs now
+    // plus a margin": a fork bomb is stopped without starving the check on a busy host.
+    let process_cap = user_process_count().map_or(65_536, |count| count + 1024);
     // SAFETY: runs after fork, before exec. CLOSE_RANGE_CLOEXEC marks every descriptor above
     // stderr close-on-exec (leaving Rust's exec-error pipe usable until exec), so no file,
     // socket or launch handle rustain inherited survives into the check or its descendants.
@@ -437,6 +446,23 @@ fn prepare_blocking(
         command.pre_exec(move || {
             if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 4u32) != 0 {
                 return Err(std::io::Error::last_os_error());
+            }
+            // Per-check resource bounds (the filter lets a process change only its own limits,
+            // and this runs before it is installed): no core files, bounded address space, file
+            // size and process count. Disk quota is not enforceable here (a residual risk).
+            for (resource, limit) in [
+                (libc::RLIMIT_CORE, 0u64),
+                (libc::RLIMIT_AS, 8 << 30),
+                (libc::RLIMIT_FSIZE, 1 << 30),
+                (libc::RLIMIT_NPROC, process_cap),
+            ] {
+                let limit = libc::rlimit {
+                    rlim_cur: limit as libc::rlim_t,
+                    rlim_max: limit as libc::rlim_t,
+                };
+                if libc::setrlimit(resource, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
             }
             if let Some(fd) = verdict_fd {
                 if fd == 3 {
@@ -455,6 +481,18 @@ fn prepare_blocking(
         verdict_read,
         verdict_write,
     })
+}
+
+/// Scheduling entities (processes and threads) on the host right now, from `/proc/loadavg`:
+/// an upper bound of what the user's `RLIMIT_NPROC` counts.
+fn user_process_count() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/loadavg").ok()?;
+    text.split_whitespace()
+        .nth(3)?
+        .split('/')
+        .nth(1)?
+        .parse()
+        .ok()
 }
 
 /// A private pipe: the read end is non-blocking and stays with the runner; both ends are

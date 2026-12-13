@@ -162,6 +162,7 @@ fn guard(t: &Tree) -> TrustGuard {
     TrustGuard {
         workspace: t.ws.clone(),
         protected: vec![t.base.join("protected")],
+        writable: Vec::new(),
     }
 }
 
@@ -625,6 +626,7 @@ async fn the_workspace_must_be_the_object_the_sandbox_holds() {
         &TrustGuard {
             workspace: other.clone(),
             protected: Vec::new(),
+            writable: Vec::new(),
         },
     )
     .unwrap();
@@ -930,4 +932,57 @@ async fn a_launch_the_confinement_denies_is_a_start_failure_and_leaves_nothing_b
         .stop_and_join()
         .await
         .expect("a failed launch still joins");
+}
+
+#[test]
+fn a_link_with_a_parent_component_never_turns_absence_into_an_error() {
+    let t = tree();
+    private_dir(&t.base.join("sub"));
+    private_dir(&t.base.join("elsewhere"));
+    std::os::unix::fs::symlink("../elsewhere", t.base.join("sub/cfg")).unwrap();
+    // Nothing registered behind the relative link: still absence (the default path).
+    assert_eq!(
+        read_source(&t.base.join("sub/cfg/rustain/hooks.toml")),
+        Ok(None)
+    );
+    // Something present behind it is refused, never read.
+    private_dir(&t.base.join("elsewhere/rustain"));
+    write_mode(&t.base.join("elsewhere/rustain/hooks.toml"), b"x", 0o600);
+    assert_eq!(
+        read_source(&t.base.join("sub/cfg/rustain/hooks.toml"))
+            .unwrap_err()
+            .problem,
+        SourceProblem::Redirected
+    );
+}
+
+#[test]
+fn an_executable_exposed_through_a_tool_writable_root_is_untrusted() {
+    let t = tree();
+    let cache = t.base.join("cache");
+    private_dir(&cache);
+    let program = cache.join("check");
+    write_mode(&program, b"\x7fELF", 0o700);
+    let mut g = guard(&t);
+    let text = format!("[on_stop]\ncommand = \"{}\"\n", program.display());
+    assert!(
+        HookRegistry::parse(&text, &g).is_ok(),
+        "control: not exposed"
+    );
+    g.writable = vec![cache];
+    assert!(HookRegistry::parse(&text, &g).is_err());
+}
+
+#[tokio::test]
+async fn a_check_runs_with_resource_limits() {
+    let t = tree();
+    let Some(sandbox) = enforcing("a_check_runs_with_resource_limits", &t.ws) else {
+        return;
+    };
+    let script = "[ \"$(ulimit -c)\" = 0 ] && [ \"$(ulimit -v)\" != unlimited ] && \
+                  [ \"$(ulimit -f)\" != unlimited ] && [ \"$(ulimit -u)\" != unlimited ] \
+                  && echo bounded > limits.txt";
+    let runner = runner_for(&t, script, sandbox);
+    assert_eq!(run(&runner).await, HookOutcome::Passed);
+    assert!(t.ws.join("limits.txt").exists());
 }

@@ -2125,6 +2125,7 @@ pub async fn run_ask_recorded(
         &workspace,
         sandbox_manager,
         &sandbox.provenance.trusted_files,
+        &sandbox.scope.writable_roots,
     ) {
         Ok(hooks) => hooks,
         Err(error) => {

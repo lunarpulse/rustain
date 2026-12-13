@@ -695,3 +695,17 @@ async fn an_empty_first_response_is_neither_sent_nor_reloaded_as_an_empty_assist
         "reload drops it exactly as the live history did"
     );
 }
+
+#[tokio::test]
+async fn after_a_repair_only_an_explicit_pass_releases_the_end() {
+    // Peer taint from a repair-time fetch makes the check inapplicable: that is not a pass.
+    let rig = Rig::new();
+    let provider = Replies::new(&["first", "second"]);
+    let gate = Gate::new(vec![
+        failed("assertion failed"),
+        HookOutcome::NotApplicable(rustain::domain::models::hooks::HookIneligible::PeerTainted),
+    ]);
+    let run = rig.ask(provider.clone(), gate, make_opts("q")).await;
+    assert_ne!(run.exit, ExitCode::SUCCESS, "{}", run.stdout);
+    assert_eq!(provider.calls(), 2);
+}
