@@ -233,7 +233,7 @@ def test_markdown_structure_and_stage_links_at_80x24(monkeypatch):
             ("b-screen", {"TERM": "xterm-256color", "TERM_PROGRAM": "", "TMUX": "", "STY": "21-12"}),
         ]
         for name, expected in cases:
-            with tempfile.TemporaryDirectory(prefix=f"r21-12-{name}-") as root, \
+            with tempfile.TemporaryDirectory(prefix=f"r21-12-{name}-", dir=os.path.expanduser("~")) as root, \
                     tempfile.TemporaryDirectory(
                         prefix=".r2112-", dir=harness.PROTECTED_DATA_PARENT) as data:
                 # D-44: the trusted session store lives outside the workspace and /tmp.

@@ -341,7 +341,7 @@ def _exercise(binary, evidence, root, monkeypatch):
             env = {name: "" for name in cleared}
             env.update(HOME=str(root / "home"), XDG_CONFIG_HOME=str(root / "home" / "xdg-config"),
                        XDG_DATA_HOME=str(root / "home" / "xdg-data"), XDG_CACHE_HOME=str(root / "home" / "xdg-cache"),
-                       RUSTAIN_CONFIG_DIR=str(ws / ".rustain"), RUSTAIN_DATA_DIR=str(data),
+                       RUSTAIN_CONFIG_DIR=harness.operator_config_copy(ws / ".rustain"), RUSTAIN_DATA_DIR=str(data),
                        RUSTAIN_LOG_PATH=str(evidence / f"{tag}.runtime.log"), RUST_LOG="debug",
                        ANTHROPIC_API_KEY=KEY, ANTHROPIC_AUTH_TOKEN="", ANTHROPIC_BASE_URL=origin,
                        RUSTAIN_MODELS_DEV_URL=origin, NO_PROXY="*", no_proxy="*", TERM="xterm-256color")
@@ -677,7 +677,7 @@ def test_shortcut_truth_local_and_attached_80x24(monkeypatch):
                 "started_at": datetime.now(timezone.utc).isoformat(), "result": "RUNNING"}
     try:
         # Short root: the daemon socket path must fit sockaddr_un.
-        with tempfile.TemporaryDirectory(prefix="r212-", dir="/tmp") as root:
+        with tempfile.TemporaryDirectory(prefix="r212-", dir=os.path.expanduser("~")) as root:
             _exercise(binary, evidence, Path(root), monkeypatch)
         assert hashlib.sha256(binary.read_bytes()).hexdigest() == digest
         manifest["result"] = "PASS"

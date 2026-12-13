@@ -128,7 +128,7 @@ def build_binary():
 def test_leg_a_room_tab_at_80x24(monkeypatch):
     monkeypatch.setattr(harness, "TERM_COLS", 80)
     monkeypatch.setattr(harness, "TERM_ROWS", 24)
-    with tempfile.TemporaryDirectory(prefix="21-7-a-") as root:
+    with tempfile.TemporaryDirectory(prefix="21-7-a-", dir=os.path.expanduser("~")) as root:
         root = Path(root)
         workspace = root / "workspace"
         config = workspace / ".rustain"
@@ -179,7 +179,7 @@ def test_leg_e_history_window_at_80x24(monkeypatch):
     on the Stage and the frame gone. Hermetic."""
     monkeypatch.setattr(harness, "TERM_COLS", 80)
     monkeypatch.setattr(harness, "TERM_ROWS", 24)
-    with tempfile.TemporaryDirectory(prefix="21-7-e-") as root:
+    with tempfile.TemporaryDirectory(prefix="21-7-e-", dir=os.path.expanduser("~")) as root:
         root = Path(root)
         workspace = root / "workspace"
         sessions = workspace / ".claude" / "sessions"

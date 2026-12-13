@@ -129,7 +129,7 @@ def _settle_no_tour(tui, polls=30):
 def test_leg_a_tour_offer_steps_and_persistence_at_80x24(monkeypatch):
     monkeypatch.setattr(harness, "TERM_COLS", 80)
     monkeypatch.setattr(harness, "TERM_ROWS", 24)
-    with tempfile.TemporaryDirectory(prefix="21-14-a-") as root:
+    with tempfile.TemporaryDirectory(prefix="21-14-a-", dir=os.path.expanduser("~")) as root:
         root = Path(root)
         workspace = root / "workspace"
         workspace.mkdir()
@@ -163,7 +163,7 @@ def test_leg_a_tour_offer_steps_and_persistence_at_80x24(monkeypatch):
             tui.wait_until(help_ok, "the help frame", timeout=10)
             tui.send(ESC)
             tui.wait_until(complete_ok, "the completion toast", timeout=10)
-        state = workspace / ".rustain" / "state.toml"
+        state = tui.config_dir / "state.toml"
         text = state.read_text(encoding="utf-8")
         assert re.search(r"^tour_done = true$", text, re.M), text
         assert re.search(r"^session_count = 1$", text, re.M), text
@@ -180,7 +180,7 @@ def test_leg_a_tour_offer_steps_and_persistence_at_80x24(monkeypatch):
                         extra_args=OFFER_ARGS) as again:
             _settle_no_tour(again)
         # Negative leg: a default start has no offer and the strip row is the idle hint.
-        with tempfile.TemporaryDirectory(prefix="21-14-a-neg-") as neg_root:
+        with tempfile.TemporaryDirectory(prefix="21-14-a-neg-", dir=os.path.expanduser("~")) as neg_root:
             with RustainTUI(fresh=True, build=False, workspace=Path(neg_root), env_overrides=env) as plain:
                 screen = _settle_no_tour(plain)
                 assert IDLE_HINT.search(harness.strip_row(screen)), screen

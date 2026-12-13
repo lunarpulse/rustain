@@ -204,7 +204,7 @@ def test_standalone_reminder_discovers_clears_and_survives_restart(tmp_path, stu
     binary, _ = _resolve_binary()
     env = _load_env()
     env.update(scene_env)
-    env["RUSTAIN_CONFIG_DIR"] = str(workspace / ".rustain")
+    env["RUSTAIN_CONFIG_DIR"] = harness.operator_config_copy(workspace / ".rustain")
     env["RUSTAIN_DATA_DIR"] = str(workspace / ".rustain_data")
     _append(journal, _rejection("cli observer"))
     subprocess.run(
@@ -235,7 +235,7 @@ def test_attached_slash_log_is_local_and_reachable_read_only(tmp_path, stub, sce
     scene_env = {**scene_env, "RUSTAIN_DATA_DIR": str(data_dir)}
     binary, _ = _resolve_binary()
     env = _load_env()
-    env["RUSTAIN_CONFIG_DIR"] = str(workspace / ".rustain")
+    env["RUSTAIN_CONFIG_DIR"] = harness.operator_config_copy(workspace / ".rustain")
     env["RUSTAIN_LOG_PATH"] = str(workspace / "daemon-run.log")
     env.update(scene_env)
     started = subprocess.run(

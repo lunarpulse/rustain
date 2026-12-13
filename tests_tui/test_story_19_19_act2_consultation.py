@@ -231,7 +231,7 @@ def test_act2_consultation_adr_fanout(columns, monkeypatch):
     assert binary_name, "Act 2 requires an explicitly built A2A binary, not a fallback or skip"
     binary = Path(binary_name).resolve()
     assert binary.is_file(), binary
-    root = Path(tempfile.mkdtemp(dir="/tmp", prefix=f"r19-act2-{columns}-"))
+    root = Path(tempfile.mkdtemp(dir=os.path.expanduser("~"), prefix=f"r19-act2-{columns}-"))
     # Protected session storage (D-44) refuses data roots inside any writable root
     # (workspace, /tmp, $TMPDIR); keep every persona's data in a private home dir.
     data_root = Path(tempfile.mkdtemp(prefix=".rustain_rc_data_", dir=Path.home()))

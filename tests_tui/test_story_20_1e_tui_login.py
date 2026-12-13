@@ -347,7 +347,7 @@ def test_tui_login_bloom_and_browser_cancel_80x24(monkeypatch):
         assert binary.is_file() and "debug" in binary.parts and "release" not in binary.parts, binary
         manifest.update(binary=str(binary), binary_sha256=_sha256(binary))
         (evidence / "run.json").write_text(json.dumps(manifest, indent=2) + "\n")
-        with tempfile.TemporaryDirectory(prefix="r20-1e-") as root, \
+        with tempfile.TemporaryDirectory(prefix="r20-1e-", dir=os.path.expanduser("~")) as root, \
                 tempfile.TemporaryDirectory(
                     prefix=".r201e-", dir=harness.PROTECTED_DATA_PARENT) as data:
             # D-44: the trusted session store lives outside the workspace and /tmp.

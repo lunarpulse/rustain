@@ -244,7 +244,7 @@ def test_redirect_under_a_command_pattern_is_refused_80x24(monkeypatch):
         identity.write_text(json.dumps(manifest, indent=2) + "\n")
         # HOME outside /tmp: a sandbox writable root (/tmp) that contains HOME
         # makes writes unbounded, and YOLO is refused (Story 23.1).
-        with tempfile.TemporaryDirectory(prefix="s19-29-", dir="/tmp") as scratch, \
+        with tempfile.TemporaryDirectory(prefix="s19-29-", dir=os.path.expanduser("~")) as scratch, \
                 tempfile.TemporaryDirectory(prefix="s19-29-home-", dir="/var/tmp") as home, \
                 tempfile.TemporaryDirectory(
                     prefix=".r1929-", dir=harness.PROTECTED_DATA_PARENT) as data:

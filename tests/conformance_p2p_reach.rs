@@ -195,7 +195,7 @@ struct Sender {
 /// will pin.
 fn sender() -> Sender {
     let workspace = tempfile::tempdir().expect("sender workspace");
-    let data_dir = tempfile::tempdir().expect("sender data dir");
+    let data_dir = tempfile::tempdir_in(env!("HOME")).expect("sender data dir");
     let out = run_rustain(&workspace, &data_dir, &["peer", "invite"]);
     assert!(out.status.success(), "peer invite failed: {}", out.stderr);
     let blob = out
@@ -814,6 +814,12 @@ fn exactly_one_production_caller_reaches_send_to() {
         .position(|name| name.ends_with("adapters/daemon/server/frame_decode.rs"))
         .expect("the decode helper answers through `AttachServer::send_to`");
     callers.remove(decode_helper);
+    // The daemon's effort handler answers through the same unrelated local frame writer.
+    let effort = callers
+        .iter()
+        .position(|name| name.ends_with("adapters/daemon/server/effort.rs"))
+        .expect("the effort handler answers through `AttachServer::send_to`");
+    callers.remove(effort);
     assert_eq!(
         callers,
         vec!["src/infrastructure/runtime/peer_bridge.rs".to_owned()],

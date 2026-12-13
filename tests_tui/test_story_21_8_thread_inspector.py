@@ -565,7 +565,7 @@ def test_leg_a_attached(tmp_path, stub, scene_env, monkeypatch):
     data_dir = Path(data_tmp.name)
     scene_env = {**scene_env, "RUSTAIN_DATA_DIR": str(data_dir)}
     env = _load_env()
-    env["RUSTAIN_CONFIG_DIR"] = str(workspace / ".rustain")
+    env["RUSTAIN_CONFIG_DIR"] = harness.operator_config_copy(workspace / ".rustain")
     env["RUSTAIN_LOG_PATH"] = str(workspace / "daemon-run.log")
     env.update(scene_env)
     started = subprocess.run(

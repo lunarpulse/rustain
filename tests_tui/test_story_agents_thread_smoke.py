@@ -380,7 +380,7 @@ def test_agents_open_thread_and_follow_up_80x24(monkeypatch):
         assert binary.is_file() and "release" not in binary.parts, binary
         manifest.update(binary=str(binary), binary_sha256=sha256_file(binary))
         identity.write_text(json.dumps(manifest, indent=2) + "\n")
-        with tempfile.TemporaryDirectory(prefix="ragents-thread-", dir="/tmp") as root:
+        with tempfile.TemporaryDirectory(prefix="ragents-thread-", dir=os.path.expanduser("~")) as root:
             _exercise(binary, evidence, Path(root), monkeypatch)
         assert sha256_file(binary) == manifest["binary_sha256"], "binary changed during smoke"
         manifest["result"] = "PASS"

@@ -440,7 +440,7 @@ def test_ephemeral_rows_cancel_quit_and_restart_80x24(monkeypatch):
     manifest = {"binary": str(binary), "sha256": digest, "viewport": [80, 24],
                 "started_at": datetime.now(timezone.utc).isoformat(), "result": "RUNNING"}
     try:
-        with tempfile.TemporaryDirectory(prefix="r20-9a-") as root, \
+        with tempfile.TemporaryDirectory(prefix="r20-9a-", dir=os.path.expanduser("~")) as root, \
                 tempfile.TemporaryDirectory(
                     prefix=".r209a-", dir=harness.PROTECTED_DATA_PARENT) as data:
             # D-44: the trusted session store lives outside the workspace and /tmp;

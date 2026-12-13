@@ -232,6 +232,23 @@ def _reset_tui_state(request):
 
 
 @pytest.fixture
+def tmp_path():
+    """A scratch directory under the runner's home, not /tmp.
+
+    The product refuses operator configuration (the per-user config directory under a
+    test's isolated HOME, a config file) that lies where the agent's tools can write, and
+    ``/tmp`` is such a root: a scratch HOME or config dir there ends startup with exit 2.
+    """
+    import shutil
+
+    path = Path(tempfile.mkdtemp(prefix=".rustain_tui_test_", dir=Path.home()))
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+@pytest.fixture
 def workspace(tmp_path):
     """Provide a temporary workspace directory (no TUI, for unit-style helpers)."""
     return tmp_path

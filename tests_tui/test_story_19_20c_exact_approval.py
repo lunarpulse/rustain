@@ -121,7 +121,7 @@ def _world(tmp_path, tool, invocation, evidence):
         _scene(scene, tool, invocation)
         stub = stack.enter_context(SceneStub(scene, tmp_path / "requests.jsonl"))
         env = {**os.environ, **stub.env("operator", home),
-               "RUSTAIN_CONFIG_DIR": str(ws / ".rustain"),
+               "RUSTAIN_CONFIG_DIR": harness.operator_config_copy(ws / ".rustain"),
                "RUSTAIN_DATA_DIR": str(tmp_path / "data"),
                "RUSTAIN_LOG_PATH": str(tmp_path / "runtime.log")}
         evidence.text("input.json", json.dumps(invocation, ensure_ascii=False, indent=2))
@@ -431,7 +431,7 @@ def test_delegation_exact_review(tmp_path, monkeypatch, viewport, attached):
         endpoint = f"http://127.0.0.1:{port}"
         log_path = tmp_path / "peer.log"
         log = stack.enter_context(log_path.open("w"))
-        peer_env = {**env, "RUSTAIN_CONFIG_DIR": str(peer / ".rustain"),
+        peer_env = {**env, "RUSTAIN_CONFIG_DIR": harness.operator_config_copy(peer / ".rustain"),
                     "RUSTAIN_DATA_DIR": str(tmp_path / "peer-data"),
                     "ANTHROPIC_API_KEY": "peer-must-not-execute"}
         proc = subprocess.Popen([os.environ["RUSTAIN_TUI_BINARY"], f"--serve-a2a=127.0.0.1:{port}",

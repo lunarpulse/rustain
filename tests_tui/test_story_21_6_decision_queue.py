@@ -179,7 +179,7 @@ def _b_world(stack, root, evidence, name, scene=PERMISSION_SCENE):
         prefix=".r216-", dir=harness.PROTECTED_DATA_PARENT)))
     env = {**os.environ, **stub.env("operator", home),
            "XDG_CONFIG_HOME": str(home / "config"), "XDG_DATA_HOME": str(home / "data"),
-           "RUSTAIN_CONFIG_DIR": str(ws / ".rustain"),
+           "RUSTAIN_CONFIG_DIR": harness.operator_config_copy(ws / ".rustain"),
            "RUSTAIN_DATA_DIR": str(data),
            "RUSTAIN_LOG_PATH": str(evidence / f"{name}-runtime.log")}
     return ws, env, gate, stub
@@ -211,7 +211,7 @@ def test_leg_b_permission_both_hosts_80x24(monkeypatch):
                 "viewport": [WIDTH, HEIGHT], "leg": "B",
                 "started_at": datetime.now(timezone.utc).isoformat(), "result": "RUNNING"}
     try:
-        with tempfile.TemporaryDirectory(prefix="r216b-", dir="/tmp") as directory, ExitStack() as stack:
+        with tempfile.TemporaryDirectory(prefix="r216b-", dir=os.path.expanduser("~")) as directory, ExitStack() as stack:
             root = Path(directory)
             ws, env, gate, stub = _b_world(stack, root, evidence, "local")
             local = _b_launch(stack, ws, env, evidence, "local", False)
@@ -506,7 +506,7 @@ def test_leg_c_question_compose_80x24(monkeypatch):
                 "viewport": [WIDTH, HEIGHT], "leg": "C",
                 "started_at": datetime.now(timezone.utc).isoformat(), "result": "RUNNING"}
     try:
-        with tempfile.TemporaryDirectory(prefix="r216c-", dir="/tmp") as directory, ExitStack() as stack:
+        with tempfile.TemporaryDirectory(prefix="r216c-", dir=os.path.expanduser("~")) as directory, ExitStack() as stack:
             root = Path(directory)
             ws, env, gate, stub = _b_world(stack, root, evidence, "local", QUESTION_SCENE)
             tui = _b_launch(stack, ws, env, evidence, "local", False)
@@ -736,7 +736,7 @@ def test_leg_e_team_proposal_80x24(tmp_path, monkeypatch):
             ]}, "recipient": {"turns": []}}}))
         with ExitStack() as stack:
             # A daemon socket path must stay under the 108-byte limit: short data dirs.
-            short = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="r216e-", dir="/tmp")))
+            short = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="r216e-", dir=os.path.expanduser("~"))))
             stub = stack.enter_context(SceneStub(scene, evidence / "requests.jsonl"))
             observer = _ObservedHttp()
             stack.callback(observer.close)
@@ -775,7 +775,7 @@ def test_leg_e_team_proposal_80x24(tmp_path, monkeypatch):
             (sender / ".rustain/a2a.json").write_text(json.dumps(
                 {"agents": {"lena-po": {"url": f"http://127.0.0.1:{observer.port}/"}}}))
             env = {**os.environ, **stub.env("sender", sender_home),
-                   "RUSTAIN_CONFIG_DIR": str(sender / ".rustain"),
+                   "RUSTAIN_CONFIG_DIR": harness.operator_config_copy(sender / ".rustain"),
                    "RUSTAIN_DATA_DIR": str(short / "s")}
             tui = _b_launch(stack, sender, env, evidence, "sender", False)
 

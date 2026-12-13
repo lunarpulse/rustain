@@ -816,7 +816,7 @@ def _bb2a_leg(tui):
 @pytest.mark.parametrize("evidence_override", (None, "external-evidence"))
 def test_scratch_paths_are_portable_and_socket_bounded(monkeypatch, evidence_override):
     """Filesystem-only controls: no binary resolution, server, socket or TUI."""
-    with tempfile.TemporaryDirectory(prefix="r214-paths-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="r214-paths-", dir=os.path.expanduser("~")) as directory:
         root = Path(directory)
         home = root / "nondeveloper-home"
         home.mkdir()
@@ -918,7 +918,9 @@ def _run_modal_stack_smoke():
             stack.callback(close_server)
             scratch.mkdir(parents=True, exist_ok=True)
             root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="r214-", dir=scratch)))
-            (root / "home").mkdir()
+            # HOME holds the per-user config dir: outside /tmp and the workspace.
+            home = Path(stack.enter_context(tempfile.TemporaryDirectory(
+                prefix=".r214-home-", dir=harness.PROTECTED_DATA_PARENT)))
             origin = f"http://127.0.0.1:{server.server_port}"
             def environment(tag, ws, data):
                 config = ws / ".rustain"; config.mkdir(parents=True)
@@ -928,8 +930,8 @@ def _run_modal_stack_smoke():
                                  '\n[pricing."claude-sonnet-4-6"]\ninput_per_million = 3.0\noutput_per_million = 15.0\n')
                 (ws / ".env").write_text(""); (config / "config.toml").write_text(settings)
                 return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8", "TERM": "xterm-256color",
-                        "HOME": str(root / "home"), "XDG_CONFIG_HOME": str(root / "config"), "XDG_DATA_HOME": str(root / "xdg-data"),
-                        "XDG_CACHE_HOME": str(root / "cache"), "RUSTAIN_CONFIG_DIR": str(config), "RUSTAIN_DATA_DIR": str(data),
+                        "HOME": str(home), "XDG_CONFIG_HOME": str(home / "config"), "XDG_DATA_HOME": str(home / "xdg-data"),
+                        "XDG_CACHE_HOME": str(root / "cache"), "RUSTAIN_CONFIG_DIR": harness.operator_config_copy(config), "RUSTAIN_DATA_DIR": str(data),
                         "RUSTAIN_LOG_PATH": str(evidence / f"{tag}.runtime.log"), "RUST_LOG": "debug",
                         "ANTHROPIC_API_KEY": KEY, "ANTHROPIC_BASE_URL": origin, "RUSTAIN_MODELS_DEV_URL": origin, "NO_PROXY": "*"}
             for tag in ("local", "attached"):
