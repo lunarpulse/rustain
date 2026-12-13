@@ -90,7 +90,7 @@ impl FileSystemProfileSource {
     /// is made on what was read and not on a later look-up of the name.
     fn read_opened(&self, path: &std::path::Path) -> std::io::Result<String> {
         use std::io::Read;
-        let mut file = std::fs::File::open(path)?;
+        let mut file = crate::infrastructure::config::open_regular(path)?;
         #[cfg(target_os = "linux")]
         let resolved = {
             use std::os::fd::AsRawFd;
@@ -100,7 +100,10 @@ impl FileSystemProfileSource {
         #[cfg(not(target_os = "linux"))]
         let resolved: Option<PathBuf> = None;
         let mut content = String::new();
-        file.read_to_string(&mut content)?;
+        // Never more than the size limit plus one byte (to tell oversized apart).
+        (&mut file)
+            .take(MAX_PROFILE_SIZE as u64 + 1)
+            .read_to_string(&mut content)?;
         match resolved {
             Some(resolved) => self.record(&resolved),
             None => self.unverified.set(true),

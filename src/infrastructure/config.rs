@@ -470,6 +470,46 @@ fn trusted_failover(
 }
 
 /// The one fixed refusal for an operator-owned config source the agent can write.
+/// The most a config or profile file may hold; a larger one is refused, never read whole.
+pub(crate) const MAX_CONFIG_FILE_BYTES: u64 = 1 << 20;
+
+/// Open `path` for DATA without ever blocking: `O_NONBLOCK` lets a FIFO open with no
+/// writer, and the opened descriptor must be a regular file (a device such as
+/// `/dev/zero`, a FIFO, a socket or a directory is `InvalidInput`). Symlinks are followed:
+/// operators stow their files; what they point at is judged by the descriptor.
+pub(crate) fn open_regular(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Read at most [`MAX_CONFIG_FILE_BYTES`] of an opened file; more is `InvalidInput`.
+pub(crate) fn read_capped(file: &mut std::fs::File) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut content = String::new();
+    file.take(MAX_CONFIG_FILE_BYTES + 1)
+        .read_to_string(&mut content)?;
+    if content.len() as u64 > MAX_CONFIG_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "larger than the 1 MiB limit",
+        ));
+    }
+    Ok(content)
+}
+
 pub(crate) const MISSING_SOURCE_MESSAGE: &str = "The config file named with --config-file could \
      not be opened; refusing to continue without it";
 
@@ -496,7 +536,7 @@ impl ConfigSnapshot {
         // A file the operator NAMED must open: any failure (missing, permission denied)
         // is the one fixed error, classified here before it can look like an absent layer.
         if let Some(path) = &cli.config_file {
-            if std::fs::File::open(path).is_err() {
+            if open_regular(path).is_err() {
                 return Err(config_error(MISSING_SOURCE_MESSAGE));
             }
         }
@@ -505,11 +545,12 @@ impl ConfigSnapshot {
         let env = Figment::from(Env::prefixed("RUSTAIN_").split("__"))
             .extract::<Value>()
             .map_err(config_error)?;
-        Self::from_layers(
+        Self::from_layers_with(
             &layers,
             env,
             workspace,
             crate::infrastructure::sandbox::HostPaths::detect(),
+            cli.config_file.as_deref(),
         )
     }
 
@@ -519,14 +560,25 @@ impl ConfigSnapshot {
         workspace: std::path::PathBuf,
         host: crate::infrastructure::sandbox::HostPaths,
     ) -> Result<Self, DomainError> {
+        Self::from_layers_with(layers, env, workspace, host, None)
+    }
+
+    /// `explicit` is the operator's `--config-file`: the one workspace-priority path that
+    /// is not agent-controlled, so a non-regular or oversized file there is an error
+    /// where the workspace's own files are skipped.
+    fn from_layers_with(
+        layers: &[crate::adapters::cli::config_cmd::LayerDescriptor],
+        env: Value,
+        workspace: std::path::PathBuf,
+        host: crate::infrastructure::sandbox::HostPaths,
+        explicit: Option<&std::path::Path>,
+    ) -> Result<Self, DomainError> {
         let mut snapshot = Vec::with_capacity(layers.len());
         for layer in layers {
             let value = if let Some(path) = &layer.path {
-                let read = std::fs::File::open(path).and_then(|mut file| {
-                    use std::io::Read;
+                let read = open_regular(path).and_then(|mut file| {
                     let provenance = ReadProvenance::of(&file, path);
-                    let mut content = String::new();
-                    file.read_to_string(&mut content)?;
+                    let content = read_capped(&mut file)?;
                     Ok((content, provenance))
                 });
                 match read {
@@ -570,6 +622,22 @@ impl ConfigSnapshot {
                             && std::fs::symlink_metadata(path)
                                 .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
                     {
+                        None
+                    }
+                    // A file the agent controls (local override, the workspace's own config)
+                    // that is not a regular file, or is oversized, is skipped: it must
+                    // neither hang nor exhaust startup. An operator-named source is an error.
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::InvalidInput
+                            && (layer.priority == LOCAL_OVERRIDE_PRIORITY
+                                || layer.priority == WORKSPACE_CONFIG_PRIORITY
+                                    && explicit != Some(path.as_path())) =>
+                    {
+                        tracing::warn!(
+                            "Ignoring the workspace config file at {}: it is not a regular \
+                             file or exceeds the size limit",
+                            path.display()
+                        );
                         None
                     }
                     Err(e) => return Err(config_error(format!("{}: {e}", path.display()))),
@@ -2180,6 +2248,81 @@ mod tests {
         )
         .and_then(|snapshot| snapshot.load(&test_cli(), resolver, None))
         .expect("the layers load")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_or_device_layer_never_hangs_or_exhausts_startup() {
+        use std::os::unix::fs::symlink;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let dir = tempfile::tempdir().expect("scratch dir");
+            let fifo = dir.path().join("fifo");
+            let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            let zero = dir.path().join("zero");
+            symlink("/dev/zero", &zero).unwrap();
+            let regular = dir.path().join("regular.toml");
+            std::fs::write(&regular, "model = \"kept\"\n").unwrap();
+            let big = dir.path().join("big.toml");
+            std::fs::write(&big, vec![b'#'; (MAX_CONFIG_FILE_BYTES + 1) as usize]).unwrap();
+            let mut results = Vec::new();
+            // Untrusted layers (workspace priority, not explicit) are skipped.
+            for path in [&fifo, &zero, &big] {
+                results.push(
+                    ConfigSnapshot::from_layers(
+                        &layers(None, Some(path)),
+                        serde_json::json!({}),
+                        std::path::PathBuf::from("/nonexistent-workspace"),
+                        crate::infrastructure::sandbox::HostPaths::default(),
+                    )
+                    .map(|snapshot| snapshot.layers.iter().all(|(_, file)| file.is_none())),
+                );
+            }
+            // The operator's own user config / explicit file is an error, not a skip.
+            for path in [&fifo, &zero, &big] {
+                results.push(
+                    ConfigSnapshot::from_layers(
+                        &layers(Some(path), None),
+                        serde_json::json!({}),
+                        std::path::PathBuf::from("/nonexistent-workspace"),
+                        crate::infrastructure::sandbox::HostPaths::default(),
+                    )
+                    .map(|_| false),
+                );
+                results.push(
+                    ConfigSnapshot::from_layers_with(
+                        &layers(None, Some(path)),
+                        serde_json::json!({}),
+                        std::path::PathBuf::from("/nonexistent-workspace"),
+                        crate::infrastructure::sandbox::HostPaths::default(),
+                        Some(path),
+                    )
+                    .map(|_| false),
+                );
+            }
+            // A regular file is unchanged.
+            results.push(
+                ConfigSnapshot::from_layers(
+                    &layers(None, Some(&regular)),
+                    serde_json::json!({}),
+                    std::path::PathBuf::from("/nonexistent-workspace"),
+                    crate::infrastructure::sandbox::HostPaths::default(),
+                )
+                .map(|snapshot| snapshot.layers.iter().any(|(_, file)| file.is_some())),
+            );
+            let _ = tx.send(results);
+        });
+        let results = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("loading a FIFO or /dev/zero layer must not hang");
+        for skipped in &results[..3] {
+            assert!(matches!(skipped, Ok(true)), "{skipped:?}");
+        }
+        for refused in &results[3..9] {
+            assert!(refused.is_err(), "{refused:?}");
+        }
+        assert!(matches!(results[9], Ok(true)));
     }
 
     #[test]
