@@ -55,7 +55,9 @@ without `config.toml`, is an error (exit 2) and is never created, so a mistyped 
 path cannot start on the bundled providers. The default location is still created on
 first run. `rustain init` reads profiles as data for its channel step, but it only offers
 to sign in once the profile you selected (or the default) resolves strictly; otherwise it
-stops with a fixed error (exit 2) before any credential prompt. A bind mount that shows your config directory under a
+stops with a fixed error (exit 2) before any credential prompt. Operator config and profile files must not be hard-linked: a file with more than one name is refused (exit 2), because another name inside the workspace could edit it in place. Symlinks to a single-link file are fine.
+
+A bind mount that shows your config directory under a
 writable root counts as exposure on Linux (decided from the mount table; if the table
 cannot be read the file is treated as exposed); other platforms have no mount check
 (residual WPB-10). A profile you named that

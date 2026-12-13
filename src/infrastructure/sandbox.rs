@@ -771,6 +771,24 @@ pub(crate) fn exposure_roots(
         .collect()
 }
 
+/// Whether the regular file at `path`, as seen through an opened descriptor, has exactly
+/// one name. Unopenable counts as not single (exposed).
+#[cfg(unix)]
+fn single_link(path: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .and_then(|file| file.metadata())
+        .is_ok_and(|meta| meta.nlink() == 1)
+}
+
+#[cfg(not(unix))]
+fn single_link(_path: &Path) -> bool {
+    true
+}
+
 /// Most symlinks one resolution follows (the kernel's own limit); more, or a loop, is exposed.
 const MAX_LINK_HOPS: usize = 40;
 
@@ -883,8 +901,13 @@ pub(crate) fn config_exposed(path: &Path, roots: &[PathBuf]) -> bool {
                 return true;
             }
         } else {
-            // A file ends the walk; components after it cannot resolve.
-            return !queue.is_empty() || current == Path::new("/") || object_exposed(&next);
+            // A file ends the walk; components after it cannot resolve. A second name
+            // (hard link) for the same inode, possibly inside a writable root, would let
+            // the agent edit it in place, so the OPENED file must have exactly one link.
+            return !queue.is_empty()
+                || current == Path::new("/")
+                || object_exposed(&next)
+                || kind.is_file() && !single_link(&next);
         }
     }
     false
@@ -1309,6 +1332,25 @@ mod tests {
         // A missing file under a clean directory is absent, under an exposed one it is not.
         assert!(!config_exposed(&out.join("clean/none.toml"), &roots));
         assert!(config_exposed(&workspace.path().join("none.toml"), &roots));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_linked_config_file_is_exposed() {
+        let outside = tempfile::tempdir_in(env!("HOME")).unwrap();
+        let workspace = tempfile::tempdir_in(env!("HOME")).unwrap();
+        let roots = vec![workspace.path().to_path_buf()];
+        let out = outside.path().canonicalize().unwrap();
+        let config = out.join("config.toml");
+        std::fs::write(&config, "").unwrap();
+        assert!(!config_exposed(&config, &roots));
+        // A symlink to a single-link file is fine.
+        std::os::unix::fs::symlink(&config, out.join("link.toml")).unwrap();
+        assert!(!config_exposed(&out.join("link.toml"), &roots));
+        // A second name inside the writable root edits the same inode.
+        std::fs::hard_link(&config, workspace.path().join("alias.toml")).unwrap();
+        assert!(config_exposed(&config, &roots));
+        assert!(config_exposed(&out.join("link.toml"), &roots));
     }
 
     #[test]
