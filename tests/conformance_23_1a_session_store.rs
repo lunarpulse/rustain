@@ -14,7 +14,20 @@ fn session(home: &Path, workspace: &Path, args: &[&str]) -> Output {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", home)
-        .env("RUSTAIN_CONFIG_DIR", home.join("config"))
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = {
+                // An explicitly named config directory must already exist.
+                let dir = home.join("config");
+                std::fs::create_dir_all(&dir).unwrap();
+                dir
+            };
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .env("RUSTAIN_DATA_DIR", home.join("data"))
         .current_dir(workspace)
         .args(["--sandbox-adapter", "noop", "session"])
@@ -212,7 +225,20 @@ async fn d44_ask_dry_run_reports_upgrade_required_in_json_without_activating() {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", &home)
-        .env("RUSTAIN_CONFIG_DIR", home.join("config"))
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = {
+                // An explicitly named config directory must already exist.
+                let dir = home.join("config");
+                std::fs::create_dir_all(&dir).unwrap();
+                dir
+            };
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .env("RUSTAIN_DATA_DIR", home.join("data"))
         .env("RUSTAIN_LOG_PATH", home.join("test.log"))
         .current_dir(&workspace)

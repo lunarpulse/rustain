@@ -1,7 +1,7 @@
 //! P0 integration tests for `rustain config show/edit/path/validate` (Story 13.2a).
 //!
 //! 8 P0 gates — every "assert absence" carries a positive control proving it's live.
-//! All config fixtures use `tempfile::tempdir()` (13.1c /tmp-leak lesson).
+//! Config fixtures live under the real home: an operator config under a temp dir is agent-writable and refused.
 //!
 //! Tests that manipulate env vars are marked with `#[serial]` from `serial_test`
 //! so they do not race under parallel execution.
@@ -57,20 +57,27 @@ impl ProfileResolver for TestProfileResolver {
 #[test]
 #[serial]
 fn p0_1a_file_layer_base_url_userinfo_stripped() {
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.toml");
-    std::fs::write(
-        &config_path,
-        r#"[provider.test]
-provider_id = "test"
-model_id = "test-model"
-api_key_env = "ANTHROPIC_API_KEY"
-base_url = "https://user:SECRET-TOK@api.example.com/v1"
-"#,
-    )
-    .unwrap();
+    // The entry reaches the loader through the operator-owned environment layer: a config
+    // file in a temp directory is agent-writable and so does not route providers.
+    let entry = [
+        ("RUSTAIN_PROVIDER__TEST__PROVIDER_ID", "test"),
+        ("RUSTAIN_PROVIDER__TEST__MODEL_ID", "test-model"),
+        ("RUSTAIN_PROVIDER__TEST__API_KEY_ENV", "ANTHROPIC_API_KEY"),
+        (
+            "RUSTAIN_PROVIDER__TEST__BASE_URL",
+            "https://user:SECRET-TOK@api.example.com/v1",
+        ),
+    ];
+    for (name, value) in entry {
+        unsafe { std::env::set_var(name, value) };
+    }
+    let _entry_cleanup = scopeguard::guard((), |_| {
+        for (name, _) in entry {
+            unsafe { std::env::remove_var(name) };
+        }
+    });
 
-    let cli = cli_from(&["rustain", "--config-file", config_path.to_str().unwrap()]);
+    let cli = cli_from(&["rustain"]);
     let noop = rustain::adapters::profile_resolver::noop::NoopProfileResolver;
     let config = rustain::infrastructure::config::try_load(&cli, &noop).unwrap();
     let display = config_cmd::ConfigDisplay::from_config(&config, None);
@@ -102,25 +109,35 @@ base_url = "https://user:SECRET-TOK@api.example.com/v1"
 #[test]
 #[serial]
 fn p0_1b_api_key_env_name_shown_value_never_resolved() {
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.toml");
-    std::fs::write(
-        &config_path,
-        r#"[provider.test]
-provider_id = "test"
-model_id = "test-model"
-api_key_env = "DEADBEEF_TEST_KEY_ENV"
-base_url = "https://api.example.com"
-"#,
-    )
-    .unwrap();
+    // The entry comes from the operator-owned environment layer: a config file in a temp
+    // directory is exposed to the agent, so its credential selector is not honoured.
+    let entry = [
+        ("RUSTAIN_PROVIDER__TEST__PROVIDER_ID", "test"),
+        ("RUSTAIN_PROVIDER__TEST__MODEL_ID", "test-model"),
+        (
+            "RUSTAIN_PROVIDER__TEST__API_KEY_ENV",
+            "DEADBEEF_TEST_KEY_ENV",
+        ),
+        (
+            "RUSTAIN_PROVIDER__TEST__BASE_URL",
+            "https://api.example.com",
+        ),
+    ];
+    for (name, value) in entry {
+        unsafe { std::env::set_var(name, value) };
+    }
+    let _entry_cleanup = scopeguard::guard((), |_| {
+        for (name, _) in entry {
+            unsafe { std::env::remove_var(name) };
+        }
+    });
 
     unsafe { std::env::set_var("DEADBEEF_TEST_KEY_ENV", "DEADBEEF-DO-NOT-LEAK-7F3A") };
     let _cleanup = scopeguard::guard((), |_| unsafe {
         std::env::remove_var("DEADBEEF_TEST_KEY_ENV");
     });
 
-    let cli = cli_from(&["rustain", "--config-file", config_path.to_str().unwrap()]);
+    let cli = cli_from(&["rustain"]);
     let noop = rustain::adapters::profile_resolver::noop::NoopProfileResolver;
     let config = rustain::infrastructure::config::try_load(&cli, &noop).unwrap();
     let display = config_cmd::ConfigDisplay::from_config(&config, None);
@@ -152,7 +169,7 @@ base_url = "https://api.example.com"
 #[tokio::test]
 #[serial]
 async fn p0_1c_config_show_error_does_not_leak_secret() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let config_path = dir.path().join("config.toml");
     // Put the type mismatch at the ROOT level (before any table) so extraction fails.
     std::fs::write(
@@ -196,7 +213,7 @@ base_url = "https://user:SECRET-TOK@api.example.com/v1"
 #[test]
 #[serial]
 fn p0_2a_config_show_zero_env_var_trimmed_calls() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let config_path = dir.path().join("config.toml");
     std::fs::write(&config_path, "[provider]\n").unwrap();
 
@@ -242,7 +259,7 @@ fn p0_2b_resolve_editor_increments_env_var_trimmed_counter() {
 #[serial]
 async fn p0_3a_config_validate_valid_no_provider_constructed() {
     use rustain::infrastructure::provider_factory::PROVIDER_CTOR_COUNT;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let config_path = dir.path().join("config.toml");
     std::fs::write(&config_path, "model = \"test\"\n").unwrap();
 
@@ -266,7 +283,7 @@ async fn p0_3a_config_validate_valid_no_provider_constructed() {
 #[tokio::test]
 #[serial]
 async fn p0_3b_config_validate_malformed_returns_error() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let config_path = dir.path().join("config.toml");
     std::fs::write(
         &config_path,
@@ -330,7 +347,7 @@ fn p0_3c_provider_ctor_count_armed() {
 #[tokio::test]
 #[serial]
 async fn p0_3d_config_validate_json_shape() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let config_path = dir.path().join("config.toml");
     std::fs::write(&config_path, "model = \"test\"\n").unwrap();
 
@@ -375,7 +392,7 @@ fn p0_4a_config_path_seven_layers_ordered() {
 /// P0-4b: --config-file override is reflected in layer descriptor.
 #[test]
 fn p0_4b_config_file_override_reflected_in_layers() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let custom_path = dir.path().join("custom.toml");
     std::fs::write(&custom_path, "").unwrap();
 
@@ -483,7 +500,7 @@ fn p0_5a_editor_resolution_platform_default() {
 #[tokio::test]
 #[serial]
 async fn p0_5b_run_config_edit_invokes_editor_on_resolved_path() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let config_path = dir.path().join(".rustain").join("config.toml");
     let marker_path = dir.path().join("editor-was-here");
 
@@ -551,7 +568,7 @@ async fn p0_5b_run_config_edit_invokes_editor_on_resolved_path() {
 #[tokio::test]
 #[serial]
 async fn p0_5c_config_edit_global_target_differs() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let workspace_path = dir.path().join(".rustain").join("config.toml");
 
     let editor_script = dir.path().join("noop-editor.sh");
@@ -661,30 +678,25 @@ fn p0_7b_config_subcommands_exist() {
 #[test]
 #[serial]
 fn p0_8a_env_injection_base_url_userinfo_stripped() {
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.toml");
-    std::fs::write(
-        &config_path,
-        r#"[provider.envtest]
-provider_id = "envtest"
-model_id = "test-model"
-api_key_env = "TEST_KEY"
-base_url = "https://clean.example.com/v1"
-"#,
-    )
-    .unwrap();
-
-    unsafe {
-        std::env::set_var(
+    let entry = [
+        ("RUSTAIN_PROVIDER__ENVTEST__PROVIDER_ID", "envtest"),
+        ("RUSTAIN_PROVIDER__ENVTEST__MODEL_ID", "test-model"),
+        ("RUSTAIN_PROVIDER__ENVTEST__API_KEY_ENV", "TEST_KEY"),
+        (
             "RUSTAIN_PROVIDER__ENVTEST__BASE_URL",
             "https://user:ENV-SECRET-9X@injected.example.com/v1",
-        );
+        ),
+    ];
+    for (name, value) in entry {
+        unsafe { std::env::set_var(name, value) };
     }
-    let _cleanup = scopeguard::guard((), |_| unsafe {
-        std::env::remove_var("RUSTAIN_PROVIDER__ENVTEST__BASE_URL");
+    let _cleanup = scopeguard::guard((), |_| {
+        for (name, _) in entry {
+            unsafe { std::env::remove_var(name) };
+        }
     });
 
-    let cli = cli_from(&["rustain", "--config-file", config_path.to_str().unwrap()]);
+    let cli = cli_from(&["rustain"]);
     let noop = rustain::adapters::profile_resolver::noop::NoopProfileResolver;
     let config = rustain::infrastructure::config::try_load(&cli, &noop).unwrap();
 
@@ -809,7 +821,7 @@ fn config_display_renders_default_config() {
 #[tokio::test]
 #[serial]
 async fn config_show_json_end_to_end_parses() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let config_path = dir.path().join("config.toml");
     std::fs::write(&config_path, "model = \"test-model\"\n").unwrap();
 
@@ -835,7 +847,7 @@ async fn config_show_json_end_to_end_parses() {
 async fn config_show_strips_mcp_server_url_userinfo() {
     use rustain::domain::models::mcp_server_spec::{McpServerSource, McpServerSpec, McpTransport};
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let config_path = dir.path().join("config.toml");
     std::fs::write(&config_path, "model = \"test-model\"\n").unwrap();
 
@@ -912,6 +924,10 @@ impl ScratchEnv {
         ] {
             let path = root.join(sub);
             std::fs::create_dir_all(&path).unwrap();
+            if key == "RUSTAIN_CONFIG_DIR" {
+                // A named config directory must hold a config.toml.
+                std::fs::write(path.join("config.toml"), "").unwrap();
+            }
             saved.push((key.into(), std::env::var_os(key)));
             unsafe { std::env::set_var(key, &path) };
         }
@@ -938,7 +954,7 @@ impl Drop for ScratchEnv {
 fn story21_7_retired_layout_keys_are_ignored_and_every_other_key_loads() {
     // A26: HOME, XDG, config and data directories are this test's own tempdirs and every
     // inherited RUSTAIN_* setting is cleared for its duration (restored on drop; `#[serial]`).
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
     let _env = ScratchEnv::enter(dir.path());
     let config_path = dir.path().join("config.toml");
     std::fs::write(

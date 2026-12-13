@@ -385,15 +385,19 @@ pub async fn run() -> Result<()> {
     //
     // Pass 1: bootstrap config with NoopProfileResolver to discover active_profile name
     let noop = crate::adapters::profile_resolver::noop::NoopProfileResolver;
-    let config_snapshot = config::ConfigSnapshot::capture(&cli)?;
-    let bootstrap_config = config_snapshot.load(&cli, &noop, cli_config_overrides.as_ref())?;
+    let config_snapshot = exit_on_exposed_source(config::ConfigSnapshot::capture(&cli))?;
+    let bootstrap_config =
+        exit_on_exposed_source(config_snapshot.load(&cli, &noop, cli_config_overrides.as_ref()))?;
 
     // Resolve effective active profile name (CLI > env > config > default "coding")
     let config_dir = paths::config_dir().unwrap_or_else(|_| std::path::PathBuf::from(".rustain"));
     let profiles_dir = config_dir.join("profiles");
 
+    // Only operator sources choose a profile (an untrusted `active_profile` is dropped).
     let effective_name =
         crate::infrastructure::profile_resolution::effective_profile_name(&cli, &bootstrap_config);
+    let operator_named =
+        effective_name != crate::domain::models::AppConfig::default().active_profile;
 
     // Pass 2: construct TomlProfileResolver, load full config with profile overrides at layer 6
     //
@@ -418,30 +422,35 @@ pub async fn run() -> Result<()> {
         Vec<String>,
     ) = match resolve(&effective_name, profiles_dir.clone()) {
         Ok(r) => (r, Vec::new()),
+        Err(crate::domain::errors::ProfileError::ProfileNotFound { .. })
+            if operator_named && !matches!(cli.command, Some(Command::Init)) =>
+        {
+            // (`init` reads the profile as data and keeps its own fallback.)
+            // An operator-named profile that is missing is never replaced: its claims are
+            // unknown, so falling back would let a bundled provider stand in for them.
+            eprintln!(
+                "The profile selected by your configuration was not found; refusing to fall \
+                 back to the default profile."
+            );
+            std::process::exit(2);
+        }
         Err(crate::domain::errors::ProfileError::ProfileNotFound {
             name,
             search_paths: _,
         }) => {
             // AC-6 fallback: profile not found -> fall back to coding + emit warning
             tracing::warn!("Profile '{}' not found; falling back to 'coding'", name);
-            let fallback =
-                match crate::adapters::profile_resolver::toml_resolver::TomlProfileResolver::new(
-                    "coding",
-                    profiles_dir.clone(),
-                ) {
-                    Ok(r) => r,
-                    Err(fallback_err) => {
-                        tracing::error!(
-                            "Critical: coding profile fallback failed: {}",
-                            fallback_err
-                        );
-                        eprintln!(
-                            "Critical: built-in 'coding' profile failed to load: {}",
-                            fallback_err
-                        );
-                        std::process::exit(2);
-                    }
-                };
+            let fallback = match resolve("coding", profiles_dir.clone()) {
+                Ok(r) => r,
+                Err(fallback_err) => {
+                    tracing::error!("Critical: coding profile fallback failed: {}", fallback_err);
+                    eprintln!(
+                        "Critical: built-in 'coding' profile failed to load: {}",
+                        fallback_err
+                    );
+                    std::process::exit(2);
+                }
+            };
             let notices = vec![format!(
                 "Profile '{}' not found in any search path; falling back to 'coding'",
                 name
@@ -455,7 +464,11 @@ pub async fn run() -> Result<()> {
         }
     };
 
-    let app_config = config_snapshot.load(&cli, &toml_resolver, cli_config_overrides.as_ref())?;
+    let app_config = exit_on_exposed_source(config_snapshot.load(
+        &cli,
+        &toml_resolver,
+        cli_config_overrides.as_ref(),
+    ))?;
 
     // Story 9.4 — validate tools.exposure BEFORE AgentCore composition
     if let Err(e) = validate_tools_exposure(&app_config.tools.exposure) {
@@ -545,7 +558,22 @@ pub async fn run() -> Result<()> {
         // name (`--profile` → `RUSTAIN_PROFILE` → stored `active_profile` →
         // `coding`), taken before init writes anything — never the `coding`
         // fallback a missing name resolved to above.
-        return crate::adapters::cli::init::run_init(&effective_name, &reload).await;
+        // The channel step reads profiles as data, leniently; signing in serves a
+        // session, so the selected (or default) profile must resolve STRICTLY first.
+        let sign_in_allowed =
+            crate::adapters::profile_resolver::toml_resolver::TomlProfileResolver::resolves_strictly(
+                &effective_name,
+                profiles_dir.clone(),
+            );
+        return match crate::adapters::cli::init::run_init(&effective_name, sign_in_allowed, &reload)
+            .await
+        {
+            Err(error) if error.to_string() == crate::adapters::cli::init::PROFILE_UNRESOLVED => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+            other => other,
+        };
     }
     // Story 13.3b — Completions subcommand intercept. Sync (no .await), no provider needed.
     if let Some(Command::Completions { shell, bin_name }) = cli.command {
@@ -3681,4 +3709,19 @@ async fn dispatch_export(
             Err(SubcommandExit(SubcommandExit::GENERIC).into())
         }
     }
+}
+
+/// An operator-owned config file or profile the agent can write is refused: exit 2 with
+/// the one fixed message, never a partial load.
+fn exit_on_exposed_source<T>(
+    loaded: Result<T, crate::domain::errors::DomainError>,
+) -> Result<T, crate::domain::errors::DomainError> {
+    use crate::domain::errors::{ConfigError, DomainError};
+    if let Err(DomainError::Config(ConfigError::Extract { reason })) = &loaded {
+        if config::FATAL_SOURCE_MESSAGES.contains(&reason.as_str()) {
+            eprintln!("{reason}");
+            std::process::exit(2);
+        }
+    }
+    loaded
 }

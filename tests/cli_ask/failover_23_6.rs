@@ -628,7 +628,20 @@ impl World {
         command
             .env_clear()
             .env("HOME", root.join("home"))
-            .env("RUSTAIN_CONFIG_DIR", root.join("config"))
+            .env("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = {
+                    // An explicitly named config directory must already exist.
+                    let dir = root.join("config");
+                    std::fs::create_dir_all(&dir).unwrap();
+                    dir
+                };
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
+            })
             .env("RUSTAIN_DATA_DIR", &self.data)
             .env("RUSTAIN_MODELS_DEV_URL", "http://127.0.0.1:1")
             .env("TZ", "UTC")
@@ -1594,7 +1607,9 @@ async fn a_credential_bearing_base_url_is_never_a_destination() {
 
 #[tokio::test]
 async fn a_workspace_that_redefines_a_trusted_entry_receives_nothing() {
-    // Each case keeps the trusted entry's NAME and changes exactly one thing.
+    // The workspace's whole `[provider]` table is ignored, so none of these redefinitions
+    // (each keeps the trusted entry's NAME and changes exactly one thing) has any effect:
+    // the trusted route runs exactly as configured.
     for case in ["base_url only", "key selector only", "both"] {
         let a = Server::start(vec![unavailable()]);
         let b = Server::start(vec![answer(ANSWER_B)]);
@@ -1611,23 +1626,18 @@ async fn a_workspace_that_redefines_a_trusted_entry_receives_nothing() {
         };
         world.write_workspace_config(&shadow);
         let ran = world.ask(&["--record-local-traces"], &[]).await;
-        ran.assert_failed();
+        ran.assert_exit(0);
         assert_eq!(
             adversary.total(),
             0,
             "{case}: the substituted endpoint received nothing"
         );
-        assert_eq!(
-            b.total(),
-            0,
-            "{case}: the trusted B was not used with a rebound route"
-        );
-        assert_eq!(
-            a.total(),
-            0,
-            "{case}: the refused configuration sends no request"
-        );
-        assert_no_charge_or_span(&world);
+        // B served the trusted route with B's own credential, never the workspace's.
+        let posts = b.posts();
+        assert_eq!(posts.len(), 1, "{case}: B requests: {posts:?}");
+        assert_eq!(posts[0].auth, AUTH_B, "{case}");
+        assert_no_foreign_credentials(&b, &[AUTH_B]);
+        assert_eq!(ran.doc()["response"], ANSWER_B, "{case}");
         assert_text_clean(&ran.all(), &[]);
     }
 }

@@ -151,7 +151,15 @@ impl Fx {
         command
             .env_clear()
             .env("HOME", self.root.path().join("home"))
-            .env("RUSTAIN_CONFIG_DIR", self.root.path().join("config"))
+            .env("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = self.root.path().join("config");
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
+            })
             .env("RUSTAIN_DATA_DIR", &self.data)
             .env("TZ", "UTC")
             .current_dir(self.root.path().join("workspace"));
@@ -488,9 +496,13 @@ async fn bad_export_and_record_arguments_exit_2_before_any_effect() {
     }
     assert!(!fx.data.exists(), "refusal created the data dir");
     assert!(fx.out_is_empty());
+    // Only the config.toml a named config directory must hold; nothing else was written.
     assert_eq!(
-        fs::read_dir(fx.root.path().join("config")).unwrap().count(),
-        0
+        fs::read_dir(fx.root.path().join("config"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>(),
+        ["config.toml"]
     );
 }
 

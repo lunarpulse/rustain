@@ -22,6 +22,49 @@ application startup and `rustain config show`. Its `config.toml` is used from
 every working directory; a workspace configuration remains an explicit higher
 priority override.
 
+### Providers are operator-owned
+
+A `[provider.*]` entry sends your prompts and your credential to its `base_url`, so
+providers come only from the bundled table and from operator-owned sources: your user
+config file, an explicit `--config-file`, `-c`, the environment, and the profile you
+selected (`--profile`, `RUSTAIN_PROFILE`, or `active_profile` in an operator-owned
+layer, else the default). **Define providers in your user config or env.** The
+`[provider]` and `[failover]` tables and `active_profile` of any other layer (the
+workspace file or a local override) are ignored, whatever they say, with a warning that
+never prints values: a workspace cannot add, change, disable or mention a provider
+(local endpoints included), alter failover, or choose your profile.
+
+**Config files and profiles must live outside the workspace.** A config file or profile
+that the agent can write (inside the workspace or a temp directory, behind a symlink
+into one, replaced after it was read, or a profile whose location cannot be verified,
+which is every file profile off Linux) is refused: startup exits 2 with "A config file
+or profile is inside the workspace or a temp directory ... use a path outside it".
+None of its settings are applied. A writable-root request from a workspace or local layer that
+would cover your config or profile directory is ignored with a warning (the sandbox
+never honours writable roots from those layers), while a writable root you propose in
+your own config that covers your config directory is refused. A config file you named with `--config-file` that cannot be opened (a typo, a moved
+file, an unexpanded `~`) is the same error, exit 2, never an absent layer; only the
+implicit, default-location files may be missing. A profile file that exists but cannot
+be read (a dangling symlink, bad permissions) is an error too, never replaced by the
+built-in profile of the same name; the profile you selected is resolved strictly
+(only a genuinely missing file moves on to the next source; permission errors, an
+oversized or non-UTF-8 file refuse the load). Every profile of the chain you selected (the profile and each
+profile it `extends`) is resolved this way. `RUSTAIN_CONFIG_DIR` must name an existing
+directory that holds a `config.toml` (an empty file is fine): a missing directory, or one
+without `config.toml`, is an error (exit 2) and is never created, so a mistyped or emptied
+path cannot start on the bundled providers. The default location is still created on
+first run. `rustain init` reads profiles as data for its channel step, but it only offers
+to sign in once the profile you selected (or the default) resolves strictly; otherwise it
+stops with a fixed error (exit 2) before any credential prompt. Operator config and profile files must not be hard-linked: a file with more than one name is refused (exit 2), because another name inside the workspace could edit it in place. Symlinks to a single-link file are fine.
+
+A bind mount that shows your config directory under a
+writable root counts as exposure on Linux (decided from the mount table; if the table
+cannot be read the file is treated as exposed); other platforms have no mount check
+(residual WPB-10). A profile you named that
+cannot be found is an error, never a silent fall back to the default profile.
+`auth login` uses the same provider table the runtime resolves, and a `[failover]`
+route must name an enabled provider in it or the load is rejected.
+
 ## Naming conventions
 
 | Format | Canonical case | Examples |
@@ -121,13 +164,7 @@ skipped, so one torn line can omit one call's spend.
 ```toml
 # <workspace>/.rustain/config.toml
 log_level = "trace"
-
-[provider.openai]
-provider_id = "openai"
-kind = "openai"
-model_id = "gpt-5.5"
-api_key_env = "OPENAI_API_KEY"
-enabled = true
+# A `[provider.*]` table here is ignored: define providers in your user config or env.
 ```
 
 ```sh

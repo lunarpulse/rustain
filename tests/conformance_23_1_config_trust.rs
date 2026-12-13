@@ -342,7 +342,8 @@ fn present_invalid_config_is_an_error_and_missing_optional_file_is_valid() {
 }
 
 #[test]
-fn exposed_user_file_can_tighten_but_not_supply_writable_roots() {
+fn an_exposed_user_file_is_refused_and_a_workspace_cannot_supply_writable_roots() {
+    // An operator file under a temp dir is agent-writable: it is refused outright.
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let path = dir.path().join("config.toml");
     std::fs::write(
@@ -351,24 +352,16 @@ fn exposed_user_file_can_tighten_but_not_supply_writable_roots() {
     )
     .unwrap();
     let cli = Cli::parse_from(["rustain"]);
-    let config = load_from_explicit_layers(
+    let error = load_from_explicit_layers(
         &cli,
         &explicit_user_layer(path.clone()),
         &NoopProfileResolver,
         None,
         &json!({}),
     )
-    .unwrap();
-    assert_eq!(config.sandbox.adapter, "landlock");
-    assert!(!config.sandbox.network);
-    assert!(config.sandbox.writable_roots.is_empty());
+    .expect_err("an agent-writable operator file is refused");
     assert!(
-        config
-            .sandbox
-            .provenance
-            .ignored
-            .iter()
-            .any(|notice| notice.contains("writable_roots"))
+        error.to_string().contains("use a path outside it"),
+        "{error}"
     );
-    assert!(!config.sandbox.provenance.trusted_files.contains(&path));
 }

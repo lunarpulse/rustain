@@ -81,6 +81,9 @@ mod conformance_auth_cli;
 #[path = "../conformance_c12_init_channel.rs"]
 mod conformance_c12_init_channel;
 
+#[path = "../conformance_config_exposure.rs"]
+mod conformance_config_exposure;
+
 #[path = "../conformance_catalog_cli.rs"]
 mod conformance_catalog_cli;
 

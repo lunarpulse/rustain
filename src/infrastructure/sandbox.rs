@@ -771,37 +771,248 @@ pub(crate) fn exposure_roots(
         .collect()
 }
 
-/// Check both the resolved object and every pathname entry: a writable
-/// directory can replace a symlink even when its target is elsewhere.
+/// Whether the regular file at `path`, as seen through an opened descriptor, has exactly
+/// one name. Unopenable counts as not single (exposed).
+#[cfg(unix)]
+fn single_link(path: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .and_then(|file| file.metadata())
+        .is_ok_and(|meta| meta.nlink() == 1)
+}
+
+#[cfg(not(unix))]
+fn single_link(_path: &Path) -> bool {
+    true
+}
+
+/// Most symlinks one resolution follows (the kernel's own limit); more, or a loop, is exposed.
+const MAX_LINK_HOPS: usize = 40;
+
+/// Whether a config source is exposed to the agent.
+///
+/// The path is resolved PHYSICALLY, the classic `realpath` walk: a component queue starts
+/// at `/` (the working directory first, for a relative path); `.` is skipped; `..` moves
+/// to the physical parent of the directory the walk stands in (that directory is already
+/// link-free, so popping is correct); a symlink is read and its target components are
+/// pushed IN FRONT of the remaining queue (an absolute target restarts at `/`).
+///
+/// The decision is made on what the walk visits: every physical directory it stands in
+/// (so the directory containing each link and the one containing the final file) must
+/// not be exposed, which also means no link of the chain can be replaced by the agent;
+/// the final object gets the same by-path / inode / mount-alias check. A component that
+/// cannot be inspected, a loop, or more than [`MAX_LINK_HOPS`] links is exposed. Only a
+/// genuinely missing component ends the walk as "absent" (the directories before it are
+/// still checked: the agent could create it there).
 pub(crate) fn config_exposed(path: &Path, roots: &[PathBuf]) -> bool {
-    let absolute;
-    let path = if path.is_absolute() {
-        path
-    } else {
+    use std::ffi::OsString;
+    use std::path::Component;
+
+    let roots: Vec<PathBuf> = roots.iter().map(|root| exposure_path(root)).collect();
+    let root_inodes: Vec<Option<(u64, u64)>> = roots.iter().map(|root| inode_of(root)).collect();
+    #[cfg(target_os = "linux")]
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok();
+    let object_exposed = |object: &Path| -> bool {
+        if object == Path::new("/") {
+            return false;
+        }
+        let inode = inode_of(object);
+        let by_path = roots.iter().zip(&root_inodes).any(|(root, root_inode)| {
+            object.starts_with(root) || root_inode.is_some() && inode == *root_inode
+        });
+        #[cfg(target_os = "linux")]
+        let aliased = mountinfo
+            .as_deref()
+            .is_none_or(|table| alias_in_mountinfo(table, &exposure_path(object), &roots));
+        #[cfg(not(target_os = "linux"))]
+        let aliased = false;
+        by_path || aliased
+    };
+
+    let split = |path: &Path| -> Vec<OsString> {
+        path.components()
+            .filter_map(|component| match component {
+                Component::Normal(name) => Some(name.to_owned()),
+                Component::ParentDir => Some("..".into()),
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => None,
+            })
+            .collect()
+    };
+    let mut queue: std::collections::VecDeque<OsString> = std::collections::VecDeque::new();
+    if !path.is_absolute() {
         let Ok(cwd) = std::env::current_dir() else {
             return true;
         };
-        absolute = cwd.join(path);
-        &absolute
+        queue.extend(split(&cwd));
+    }
+    queue.extend(split(path));
+    let mut current = PathBuf::from("/");
+    let mut links = 0usize;
+    while let Some(component) = queue.pop_front() {
+        if component == ".." {
+            current.pop();
+            if object_exposed(&current) {
+                return true;
+            }
+            continue;
+        }
+        let next = current.join(&component);
+        let meta = match std::fs::symlink_metadata(&next) {
+            Ok(meta) => meta,
+            // Genuinely absent: the agent could create it where the walk stands, which
+            // the directories checked so far already cover.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Where the missing remainder would be created (nothing below exists, so
+                // `..` is lexical from here on) must not lie under a writable root either.
+                let mut absent = next;
+                for part in queue {
+                    if part == ".." {
+                        absent.pop();
+                    } else {
+                        absent.push(part);
+                    }
+                }
+                return object_exposed(&absent);
+            }
+            Err(_) => return true,
+        };
+        let kind = meta.file_type();
+        if kind.is_symlink() {
+            links += 1;
+            // A link directly in `/` is not something an operator config should rely on.
+            if links > MAX_LINK_HOPS || current == Path::new("/") {
+                return true;
+            }
+            let Ok(target) = std::fs::read_link(&next) else {
+                return true;
+            };
+            if target.is_absolute() {
+                current = PathBuf::from("/");
+            }
+            for part in split(&target).into_iter().rev() {
+                queue.push_front(part);
+            }
+        } else if kind.is_dir() {
+            current = next;
+            if object_exposed(&current) {
+                return true;
+            }
+        } else {
+            // A file ends the walk; components after it cannot resolve. A second name
+            // (hard link) for the same inode, possibly inside a writable root, would let
+            // the agent edit it in place, so the OPENED file must have exactly one link.
+            return !queue.is_empty()
+                || current == Path::new("/")
+                || object_exposed(&next)
+                || kind.is_file() && !single_link(&next);
+        }
+    }
+    false
+}
+
+/// A bind mount can show an operator directory under a writable root through a path
+/// that shares no prefix with it. On Linux the mount table decides: the file is exposed
+/// when a mount of the SAME device whose mount point lies at or under a writable root
+/// also backs the file's path within that device. If the table cannot be read the file
+/// is treated as exposed (fail closed). Other platforms have no such check yet (WPB-10).
+#[cfg(target_os = "linux")]
+fn mount_alias_exposed(path: &Path, roots: &[PathBuf]) -> bool {
+    let Ok(table) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return true;
     };
-    let target = exposure_path(path);
-    let mut entries = vec![target, exposure_path(path.parent().unwrap_or(path))];
-    let mut current = Some(path);
-    while let Some(entry) = current {
-        if std::fs::symlink_metadata(entry).is_ok_and(|m| m.file_type().is_symlink()) {
-            if let Some(parent) = entry.parent() {
-                entries.push(exposure_path(parent));
+    let roots: Vec<PathBuf> = roots.iter().map(|root| exposure_path(root)).collect();
+    alias_in_mountinfo(&table, &exposure_path(path), &roots)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mount_alias_exposed(_path: &Path, _roots: &[PathBuf]) -> bool {
+    false
+}
+
+/// The pure part of [`mount_alias_exposed`], over `mountinfo` text and canonical paths.
+///
+/// A path can be reached by several pathnames (bind mounts). `path` is first located
+/// within its device (`root` + remainder, mountinfo fields 4 and 5); then:
+/// 1. every mount of that device that exposes the location translates it to a pathname
+///    (`point` + remainder), and the file is exposed if one lies below a writable root
+///    (a root above the mount point, at it, or INSIDE the mounted tree);
+/// 2. every writable root is located within its own device the same way, and the file
+///    is exposed if its device location lies below one (a root under a different
+///    pathname than the file's).
+///
+/// A table that cannot be parsed, or no mount holding `path`, counts as exposed.
+fn alias_in_mountinfo(table: &str, path: &Path, roots: &[PathBuf]) -> bool {
+    struct Mount {
+        device: String,
+        root: PathBuf,
+        point: PathBuf,
+    }
+    // `\040`-style octal escapes keep spaces out of the whitespace-separated fields.
+    let unescape = |field: &str| {
+        let mut out = String::new();
+        let mut chars = field.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                let digits: String = (0..3)
+                    .filter_map(|_| chars.next_if(char::is_ascii_digit))
+                    .collect();
+                if let Ok(code) = u8::from_str_radix(&digits, 8) {
+                    out.push(code as char);
+                    continue;
+                }
+                out.push_str(&digits);
+            } else {
+                out.push(c);
             }
         }
-        current = entry.parent().filter(|parent| *parent != entry);
+        PathBuf::from(out)
+    };
+    let mut mounts = Vec::new();
+    for line in table.lines().filter(|line| !line.trim().is_empty()) {
+        let mut fields = line.split_whitespace();
+        let (Some(device), Some(root), Some(point)) = (fields.nth(2), fields.next(), fields.next())
+        else {
+            return true;
+        };
+        mounts.push(Mount {
+            device: device.to_owned(),
+            root: unescape(root),
+            point: unescape(point),
+        });
     }
+    // The mount that holds `of` (the longest mount point above it) and its location
+    // within that mount's device.
+    let locate = |of: &Path| {
+        mounts
+            .iter()
+            .filter(|mount| of.starts_with(&mount.point))
+            .max_by_key(|mount| mount.point.components().count())
+            .map(|mount| {
+                let rest = of
+                    .strip_prefix(&mount.point)
+                    .unwrap_or_else(|_| Path::new(""));
+                (mount.device.clone(), mount.root.join(rest))
+            })
+    };
+    let Some((device, within)) = locate(path) else {
+        return true;
+    };
+    // 1. Every pathname this location has, below a writable root?
+    for mount in mounts.iter().filter(|mount| mount.device == device) {
+        if let Ok(rest) = within.strip_prefix(&mount.root) {
+            let translated = mount.point.join(rest);
+            if roots.iter().any(|root| translated.starts_with(root)) {
+                return true;
+            }
+        }
+    }
+    // 2. Every writable root's own location in this device, above the file's?
     roots.iter().any(|root| {
-        let root = exposure_path(root);
-        let root_inode = inode_of(&root);
-        entries.iter().any(|entry| {
-            entry == Path::new("/")
-                || entry.starts_with(&root)
-                || root_inode.is_some() && inode_of(entry) == root_inode
+        locate(root).is_some_and(|(root_device, root_within)| {
+            root_device == device && within.starts_with(&root_within)
         })
     })
 }
@@ -1025,6 +1236,202 @@ pub(crate) async fn apply_permission_mode(
 
 #[cfg(test)]
 mod tests {
+    const ROOT_MOUNT: &str = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n";
+
+    #[cfg(unix)]
+    #[test]
+    fn config_sources_are_resolved_hop_by_hop() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir_in(env!("HOME")).unwrap();
+        let workspace = tempfile::tempdir_in(env!("HOME")).unwrap();
+        let roots = vec![workspace.path().to_path_buf()];
+        let out = outside.path();
+        std::fs::write(out.join("real.toml"), "").unwrap();
+
+        // Both endpoints outside the writable root, the middle link inside it: the agent
+        // chooses where the operator's link ends.
+        let middle = workspace.path().join("mid");
+        symlink(out.join("real.toml"), &middle).unwrap();
+        symlink(&middle, out.join("entry")).unwrap();
+        assert!(config_exposed(&out.join("entry"), &roots));
+
+        // A plain chain wholly outside the writable roots is accepted (absolute + relative).
+        symlink(out.join("real.toml"), out.join("hop2")).unwrap();
+        symlink("hop2", out.join("hop1")).unwrap();
+        assert!(!config_exposed(&out.join("hop1"), &roots));
+
+        // A loop and an over-long chain are exposed.
+        symlink(out.join("loop-b"), out.join("loop-a")).unwrap();
+        symlink(out.join("loop-a"), out.join("loop-b")).unwrap();
+        assert!(config_exposed(&out.join("loop-a"), &roots));
+        let mut previous = out.join("real.toml");
+        for index in 0..=MAX_LINK_HOPS + 1 {
+            let link = out.join(format!("chain-{index}"));
+            symlink(&previous, &link).unwrap();
+            previous = link;
+        }
+        assert!(config_exposed(&previous, &roots));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_sources_are_walked_physically() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir_in(env!("HOME")).unwrap();
+        let workspace = tempfile::tempdir_in(env!("HOME")).unwrap();
+        let roots = vec![workspace.path().to_path_buf()];
+        let out = outside.path().canonicalize().unwrap();
+
+        // (a) a regular file under an outside directory link that resolves through a
+        // workspace-controlled link to another outside directory.
+        let real = out.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("config.toml"), "").unwrap();
+        let middle = workspace.path().join("dirlink");
+        symlink(&real, &middle).unwrap();
+        symlink(&middle, out.join("entry-dir")).unwrap();
+        assert!(config_exposed(&out.join("entry-dir/config.toml"), &roots));
+
+        // (b) `..` after a symlinked component is PHYSICAL: `via/../config.toml` is the
+        // parent of the link's target, not of the link.
+        let clean = out.join("clean");
+        let nested = clean.join("a/b");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(clean.join("a/config.toml"), "").unwrap();
+        symlink(&nested, out.join("via")).unwrap();
+        assert!(!config_exposed(&out.join("via/../config.toml"), &roots));
+        // The same shape whose target's parent is inside the writable root is exposed
+        // although the pathname itself never mentions the workspace.
+        let exposed_nested = workspace.path().join("x/y");
+        std::fs::create_dir_all(&exposed_nested).unwrap();
+        symlink(&exposed_nested, out.join("via-ws")).unwrap();
+        assert!(config_exposed(&out.join("via-ws/../config.toml"), &roots));
+
+        // (c) a relative link resolves against the directory that holds it.
+        symlink("real/config.toml", out.join("rel-file")).unwrap();
+        assert!(!config_exposed(&out.join("rel-file"), &roots));
+        symlink("../outside-escape", workspace.path().join("rel")).unwrap();
+        assert!(config_exposed(&workspace.path().join("rel"), &roots));
+
+        // (d) stow-style operator links wholly outside the writable roots are accepted.
+        let stow = out.join("stow");
+        std::fs::create_dir_all(stow.join("pkg")).unwrap();
+        std::fs::write(stow.join("pkg/config.toml"), "").unwrap();
+        symlink(stow.join("pkg"), out.join("abs-dir")).unwrap();
+        symlink("stow/pkg", out.join("rel-dir")).unwrap();
+        symlink(stow.join("pkg/config.toml"), out.join("abs-file")).unwrap();
+        symlink("stow/pkg/config.toml", out.join("rel-file2")).unwrap();
+        for entry in [
+            "abs-dir/config.toml",
+            "rel-dir/config.toml",
+            "abs-file",
+            "rel-file2",
+        ] {
+            assert!(!config_exposed(&out.join(entry), &roots), "{entry}");
+        }
+        // A missing file under a clean directory is absent, under an exposed one it is not.
+        assert!(!config_exposed(&out.join("clean/none.toml"), &roots));
+        assert!(config_exposed(&workspace.path().join("none.toml"), &roots));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_linked_config_file_is_exposed() {
+        let outside = tempfile::tempdir_in(env!("HOME")).unwrap();
+        let workspace = tempfile::tempdir_in(env!("HOME")).unwrap();
+        let roots = vec![workspace.path().to_path_buf()];
+        let out = outside.path().canonicalize().unwrap();
+        let config = out.join("config.toml");
+        std::fs::write(&config, "").unwrap();
+        assert!(!config_exposed(&config, &roots));
+        // A symlink to a single-link file is fine.
+        std::os::unix::fs::symlink(&config, out.join("link.toml")).unwrap();
+        assert!(!config_exposed(&out.join("link.toml"), &roots));
+        // A second name inside the writable root edits the same inode.
+        std::fs::hard_link(&config, workspace.path().join("alias.toml")).unwrap();
+        assert!(config_exposed(&config, &roots));
+        assert!(config_exposed(&out.join("link.toml"), &roots));
+    }
+
+    #[test]
+    fn mount_aliases_are_translated_in_both_directions_and_a_bad_table_is_exposed() {
+        let file = Path::new("/home/u/.config/rustain/config.toml");
+        // A writable root INSIDE a bind-mounted tree: the operator's config directory is
+        // bound at /srv/cfg and the root is /srv/cfg/rustain.
+        let bound =
+            format!("{ROOT_MOUNT}2 1 8:1 /home/u/.config /srv/cfg rw - ext4 /dev/sda1 rw\n");
+        assert!(alias_in_mountinfo(
+            &bound,
+            file,
+            &[PathBuf::from("/srv/cfg/rustain")]
+        ));
+        // The same root, deeper than anything the file is in, is not an alias.
+        assert!(!alias_in_mountinfo(
+            &bound,
+            file,
+            &[PathBuf::from("/srv/cfg/other")]
+        ));
+        // A root that is a different pathname of a directory ABOVE the file in the
+        // device (a bind of /home/u at /ws/home, root /ws/home/.config).
+        let above = format!("{ROOT_MOUNT}2 1 8:1 /home/u /ws/home rw - ext4 /dev/sda1 rw\n");
+        assert!(alias_in_mountinfo(
+            &above,
+            file,
+            &[PathBuf::from("/ws/home/.config")]
+        ));
+        assert!(!alias_in_mountinfo(
+            &above,
+            file,
+            &[PathBuf::from("/ws/home/.cache")]
+        ));
+        // A root above the bind point (the other direction).
+        assert!(alias_in_mountinfo(&bound, file, &[PathBuf::from("/srv")]));
+        // Unparseable table lines, or no mount that holds the file at all: exposed.
+        assert!(alias_in_mountinfo(
+            "garbage\n",
+            file,
+            &[PathBuf::from("/ws")]
+        ));
+        assert!(alias_in_mountinfo("", file, &[PathBuf::from("/ws")]));
+    }
+
+    #[test]
+    fn a_bind_mount_of_an_operator_directory_under_a_writable_root_is_an_alias() {
+        let file = Path::new("/home/u/.config/rustain/config.toml");
+        let roots = [PathBuf::from("/ws")];
+        // No bind mount: the paths alone decide (and do not overlap).
+        assert!(!alias_in_mountinfo(ROOT_MOUNT, file, &roots));
+        // The operator's config directory is bind-mounted into the workspace.
+        let bound = format!("{ROOT_MOUNT}2 1 8:1 /home/u/.config /ws/cfg rw - ext4 /dev/sda1 rw\n");
+        assert!(alias_in_mountinfo(&bound, file, &roots));
+        // The same bind of a sibling directory does not alias the file.
+        let other = format!("{ROOT_MOUNT}2 1 8:1 /home/u/other /ws/cfg rw - ext4 /dev/sda1 rw\n");
+        assert!(!alias_in_mountinfo(&other, file, &roots));
+        // A bind of another device, or one outside every writable root, does not either.
+        let foreign =
+            format!("{ROOT_MOUNT}2 1 8:2 /home/u/.config /ws/cfg rw - ext4 /dev/sdb1 rw\n");
+        assert!(!alias_in_mountinfo(&foreign, file, &roots));
+        let outside =
+            format!("{ROOT_MOUNT}2 1 8:1 /home/u/.config /srv/cfg rw - ext4 /dev/sda1 rw\n");
+        assert!(!alias_in_mountinfo(&outside, file, &roots));
+        // A writable root that is itself a bind of an ancestor of the file.
+        let ancestor = format!("{ROOT_MOUNT}2 1 8:1 /home/u /ws rw - ext4 /dev/sda1 rw\n");
+        assert!(alias_in_mountinfo(&ancestor, file, &roots));
+        // Escaped spaces in mount points are decoded.
+        let spaced =
+            format!("{ROOT_MOUNT}2 1 8:1 /home/u/.config /ws/my\\040cfg rw - ext4 /dev/sda1 rw\n");
+        assert!(alias_in_mountinfo(&spaced, file, &roots));
+        // A file on a separate mount is located by that mount's own root.
+        let home_fs = format!(
+            "{ROOT_MOUNT}3 1 8:3 /@home /home rw - btrfs /dev/sdc rw\n4 1 8:3 /@home/u/.config /ws/c rw - btrfs /dev/sdc rw\n"
+        );
+        assert!(alias_in_mountinfo(&home_fs, file, &roots));
+        let home_other = format!(
+            "{ROOT_MOUNT}3 1 8:3 /@home /home rw - btrfs /dev/sdc rw\n4 1 8:3 /@srv /ws/c rw - btrfs /dev/sdc rw\n"
+        );
+        assert!(!alias_in_mountinfo(&home_other, file, &roots));
+    }
+
     use super::*;
 
     #[test]

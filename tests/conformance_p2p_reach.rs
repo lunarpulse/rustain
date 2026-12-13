@@ -230,7 +230,15 @@ fn run_rustain(
         .args(args)
         .current_dir(workspace.path())
         .env("RUSTAIN_DATA_DIR", data_dir.path())
-        .env("RUSTAIN_CONFIG_DIR", data_dir.path())
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = data_dir.path();
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .env("NO_COLOR", "1")
         .output()
         .expect("run the rustain binary");
@@ -410,7 +418,15 @@ async fn two_successive_ping_invocations_are_both_accepted() {
                     .args(["peer", "ping", "b"])
                     .current_dir(&workspace)
                     .env("RUSTAIN_DATA_DIR", &data_dir)
-                    .env("RUSTAIN_CONFIG_DIR", &data_dir)
+                    .env("RUSTAIN_CONFIG_DIR", {
+                        // An explicitly named config directory must exist and hold a config.toml.
+                        let __dir = &data_dir;
+                        std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                        if !__dir.join("config.toml").exists() {
+                            std::fs::write(__dir.join("config.toml"), "").unwrap();
+                        }
+                        __dir
+                    })
                     .env("NO_COLOR", "1")
                     .output()
                     .expect("run peer ping")

@@ -24,11 +24,17 @@ const NOT_A_TERMINAL: &str = "rustain init requires an interactive terminal. Wit
 /// is the startup configuration loader. `requested_profile` is startup's
 /// profile name (`--profile` → `RUSTAIN_PROFILE` → stored `active_profile` →
 /// `coding`), the one the Messaging channel step edits.
+/// Returned (after the channel step, before any credential prompt) when the selected or
+/// default profile does not resolve strictly: init never offers to sign in then.
+pub const PROFILE_UNRESOLVED: &str = "The selected profile could not be resolved; sign-in was not \
+     offered. Fix the profile, then run init again.";
+
 pub async fn run_init(
     requested_profile: &str,
+    sign_in_allowed: bool,
     reload: &dyn Fn() -> std::result::Result<AppConfig, DomainError>,
 ) -> Result<()> {
-    run_init_with_paths(None, None, requested_profile, reload).await
+    run_init_with_paths(None, None, requested_profile, sign_in_allowed, reload).await
 }
 
 /// Testable init implementation that accepts optional path overrides.
@@ -36,6 +42,7 @@ pub async fn run_init_with_paths(
     config_dir_override: Option<PathBuf>,
     workspace_override: Option<PathBuf>,
     requested_profile: &str,
+    sign_in_allowed: bool,
     reload: &dyn Fn() -> std::result::Result<AppConfig, DomainError>,
 ) -> Result<()> {
     let stdin = std::io::stdin();
@@ -63,6 +70,9 @@ pub async fn run_init_with_paths(
             &mut input,
             &mut output,
         )?;
+    }
+    if !sign_in_allowed {
+        anyhow::bail!(PROFILE_UNRESOLVED);
     }
     let tty = TtyFlags {
         stdin: true,

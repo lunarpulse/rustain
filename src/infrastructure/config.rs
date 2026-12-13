@@ -296,11 +296,62 @@ pub(crate) struct ConfigSnapshot {
 struct SnapshotFile {
     raw: figment::value::Dict,
     view: Value,
+    /// Where the bytes were actually read from: the path of the opened descriptor, and
+    /// its (device, inode). Trust is decided from these, not from a second look-up of
+    /// the name, so a path swapped after the read cannot change what was trusted.
+    provenance: Option<ReadProvenance>,
+}
+
+#[derive(Clone)]
+struct ReadProvenance {
+    resolved: std::path::PathBuf,
+    identity: Option<(u64, u64)>,
+}
+
+impl ReadProvenance {
+    fn of(file: &std::fs::File, path: &std::path::Path) -> Self {
+        #[cfg(target_os = "linux")]
+        let resolved = {
+            use std::os::fd::AsRawFd;
+            std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let resolved = std::fs::canonicalize(path).ok();
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            file.metadata().ok().map(|m| (m.dev(), m.ino()))
+        };
+        #[cfg(not(unix))]
+        let identity = None;
+        Self {
+            resolved: resolved.unwrap_or_else(|| path.to_path_buf()),
+            identity,
+        }
+    }
+
+    /// Whether the file the name now designates is not the one that was read.
+    fn replaced(&self, path: &std::path::Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            match (self.identity, std::fs::metadata(path)) {
+                (Some(read), Ok(now)) => read != (now.dev(), now.ino()),
+                (Some(_), Err(_)) => true,
+                (None, _) => false,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            false
+        }
+    }
 }
 
 /// `layer` without any `provider.*.effort_dialect`: only an operator-owned layer
-/// names a dialect (Story 22.4), so an untrusted layer's value is dropped before the
-/// typed extraction and an invalid one cannot prevent startup.
+/// names a dialect (Story 22.4), so the operator-selected profile's value is dropped
+/// before the typed extraction and an invalid one cannot prevent startup.
 fn without_dialects(layer: &figment::value::Dict) -> figment::value::Dict {
     use figment::value::Value;
     let mut layer = layer.clone();
@@ -325,6 +376,26 @@ fn without_dialects_json(view: &Value) -> Value {
         }
     }
     view
+}
+
+/// The layer of an untrusted source (workspace, local override, unselected or exposed
+/// profile, any agent-writable file) with its whole `provider` subtree removed: such a
+/// source can neither add, change nor mention a provider. `stripped` is set when
+/// something was removed.
+fn without_providers(
+    layer: &figment::value::Dict,
+    stripped: &std::cell::Cell<bool>,
+) -> figment::value::Dict {
+    let mut layer = layer.clone();
+    // `failover` is as operator-only as `provider`: a malformed untrusted value must not
+    // reach the typed extraction. Choosing the profile is an operator concern too: an
+    // untrusted `active_profile` is always dropped.
+    for key in ["provider", "failover", "active_profile"] {
+        if layer.remove(key).is_some() {
+            stripped.set(true);
+        }
+    }
+    layer
 }
 
 /// Captured values retain their source identity without reopening the file.
@@ -369,22 +440,20 @@ fn extraction_error(error: figment::Error) -> DomainError {
 }
 
 /// Story 23.6 AC1/AC6 — the `[failover]` table, read from operator-owned layers
-/// only (never the workspace file, local override or active profile), validated
-/// against the trusted `[provider.*]` entries, and bound to them: a provider
-/// entry the table names must be byte-for-byte the effective one, so an
-/// untrusted layer that shadows its endpoint, credential selector or adapter
-/// cannot receive a switched turn. Runs before any request exists.
+/// only (never the workspace file, local override or active profile) and validated
+/// against the FINAL routable provider table, the very one the runtime resolves
+/// (untrusted layers cannot touch `provider`; reserved ids are absent): every
+/// provider it names must be an enabled entry there, or the load is rejected.
 fn trusted_failover(
     trusted: &Figment,
     profile: Option<&Value>,
-    effective: &std::collections::BTreeMap<String, crate::domain::models::ProviderConfig>,
+    routable: &std::collections::BTreeMap<String, crate::domain::models::ProviderConfig>,
 ) -> Result<crate::domain::models::FailoverConfig, DomainError> {
     let mut failover: crate::domain::models::FailoverConfig = trusted
         .extract_inner("failover")
         .map_err(extraction_error)?;
     // The operator-owned ACTIVE PROFILE may carry the table when the trusted
     // files do not (Story 23.6 AC1); a workspace layer never can.
-    let mut view = trusted.clone();
     if let Some(profile) = profile {
         if failover.is_empty() {
             failover = Figment::from(Serialized::defaults(AppConfig::default()))
@@ -392,26 +461,67 @@ fn trusted_failover(
                 .extract_inner("failover")
                 .map_err(extraction_error)?;
         }
-        view = Figment::from(Serialized::defaults(profile)).merge(trusted.clone());
     }
     if failover.is_empty() {
         return Ok(failover);
     }
-    let providers: std::collections::BTreeMap<String, crate::domain::models::ProviderConfig> =
-        view.extract_inner("provider").map_err(extraction_error)?;
-    failover.validate(&providers).map_err(config_error)?;
-    for id in failover.provider_ids() {
-        let trusted_entry = serde_json::to_value(providers.get(id)).map_err(config_error)?;
-        let effective_entry = serde_json::to_value(effective.get(id)).map_err(config_error)?;
-        if trusted_entry != effective_entry {
-            return Err(config_error(format!(
-                "[failover] provider entry '{id}' is redefined by a layer that is not operator-owned \
-                 (workspace, local override or profile); remove that definition"
-            )));
-        }
-    }
+    failover.validate(routable).map_err(config_error)?;
     Ok(failover)
 }
+
+/// The one fixed refusal for an operator-owned config source the agent can write.
+/// The most a config or profile file may hold; a larger one is refused, never read whole.
+pub(crate) const MAX_CONFIG_FILE_BYTES: u64 = 1 << 20;
+
+/// Open `path` for DATA without ever blocking: `O_NONBLOCK` lets a FIFO open with no
+/// writer, and the opened descriptor must be a regular file (a device such as
+/// `/dev/zero`, a FIFO, a socket or a directory is `InvalidInput`). Symlinks are followed:
+/// operators stow their files; what they point at is judged by the descriptor.
+pub(crate) fn open_regular(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Read at most [`MAX_CONFIG_FILE_BYTES`] of an opened file; more is `InvalidInput`.
+pub(crate) fn read_capped(file: &mut std::fs::File) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut content = String::new();
+    file.take(MAX_CONFIG_FILE_BYTES + 1)
+        .read_to_string(&mut content)?;
+    if content.len() as u64 > MAX_CONFIG_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "larger than the 1 MiB limit",
+        ));
+    }
+    Ok(content)
+}
+
+pub(crate) const MISSING_SOURCE_MESSAGE: &str = "The config file named with --config-file could \
+     not be opened; refusing to continue without it";
+
+/// The messages that end startup with exit status 2.
+pub(crate) const FATAL_SOURCE_MESSAGES: [&str; 3] = [
+    EXPOSED_SOURCE_MESSAGE,
+    MISSING_SOURCE_MESSAGE,
+    crate::infrastructure::paths::EXPLICIT_CONFIG_DIR_MISSING,
+];
+
+pub(crate) const EXPOSED_SOURCE_MESSAGE: &str = "A config file or profile is inside the workspace or a \
+     temp directory, where the agent can write it; use a path outside it";
 
 impl ConfigSnapshot {
     pub(crate) fn capture(cli: &Cli) -> Result<Self, DomainError> {
@@ -423,16 +533,24 @@ impl ConfigSnapshot {
         cli: &Cli,
         workspace: std::path::PathBuf,
     ) -> Result<Self, DomainError> {
+        // A file the operator NAMED must open: any failure (missing, permission denied)
+        // is the one fixed error, classified here before it can look like an absent layer.
+        if let Some(path) = &cli.config_file {
+            if open_regular(path).is_err() {
+                return Err(config_error(MISSING_SOURCE_MESSAGE));
+            }
+        }
         let layers = crate::adapters::cli::config_cmd::config_layer_paths_for(cli, &workspace)
             .map_err(config_error)?;
         let env = Figment::from(Env::prefixed("RUSTAIN_").split("__"))
             .extract::<Value>()
             .map_err(config_error)?;
-        Self::from_layers(
+        Self::from_layers_with(
             &layers,
             env,
             workspace,
             crate::infrastructure::sandbox::HostPaths::detect(),
+            cli.config_file.as_deref(),
         )
     }
 
@@ -442,11 +560,29 @@ impl ConfigSnapshot {
         workspace: std::path::PathBuf,
         host: crate::infrastructure::sandbox::HostPaths,
     ) -> Result<Self, DomainError> {
+        Self::from_layers_with(layers, env, workspace, host, None)
+    }
+
+    /// `explicit` is the operator's `--config-file`: the one workspace-priority path that
+    /// is not agent-controlled, so a non-regular or oversized file there is an error
+    /// where the workspace's own files are skipped.
+    fn from_layers_with(
+        layers: &[crate::adapters::cli::config_cmd::LayerDescriptor],
+        env: Value,
+        workspace: std::path::PathBuf,
+        host: crate::infrastructure::sandbox::HostPaths,
+        explicit: Option<&std::path::Path>,
+    ) -> Result<Self, DomainError> {
         let mut snapshot = Vec::with_capacity(layers.len());
         for layer in layers {
             let value = if let Some(path) = &layer.path {
-                match std::fs::read_to_string(path) {
-                    Ok(content) => {
+                let read = open_regular(path).and_then(|mut file| {
+                    let provenance = ReadProvenance::of(&file, path);
+                    let content = read_capped(&mut file)?;
+                    Ok((content, provenance))
+                });
+                match read {
+                    Ok((content, provenance)) => {
                         let raw: figment::value::Dict = if layer.priority == LOCAL_OVERRIDE_PRIORITY
                         {
                             serde_json::from_str(&content).map_err(|e: serde_json::Error| {
@@ -475,13 +611,33 @@ impl ConfigSnapshot {
                         let view = serde_json::to_value(&raw).map_err(|_| {
                             config_error(format!("{}: invalid configuration value", path.display()))
                         })?;
-                        Some(SnapshotFile { raw, view })
+                        Some(SnapshotFile {
+                            raw,
+                            view,
+                            provenance: Some(provenance),
+                        })
                     }
                     Err(e)
                         if e.kind() == std::io::ErrorKind::NotFound
                             && std::fs::symlink_metadata(path)
                                 .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
                     {
+                        None
+                    }
+                    // A file the agent controls (local override, the workspace's own config)
+                    // that is not a regular file, or is oversized, is skipped: it must
+                    // neither hang nor exhaust startup. An operator-named source is an error.
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::InvalidInput
+                            && (layer.priority == LOCAL_OVERRIDE_PRIORITY
+                                || layer.priority == WORKSPACE_CONFIG_PRIORITY
+                                    && explicit != Some(path.as_path())) =>
+                    {
+                        tracing::warn!(
+                            "Ignoring the workspace config file at {}: it is not a regular \
+                             file or exceeds the size limit",
+                            path.display()
+                        );
                         None
                     }
                     Err(e) => return Err(config_error(format!("{}: {e}", path.display()))),
@@ -499,40 +655,25 @@ impl ConfigSnapshot {
         })
     }
 
-    pub(crate) fn load(
+    /// The roots the agent can write: the workspace, host temp/device/cache directories
+    /// and the roots OPERATOR sources propose (an operator file, the environment, flags,
+    /// `-c`). What the workspace, a local override or a profile proposes never counts:
+    /// the sandbox does not honour it.
+    fn exposure_roots(
         &self,
         cli: &Cli,
-        resolver: &dyn ProfileResolver,
+        cli_value: &Value,
         overrides: Option<&Value>,
-    ) -> Result<AppConfig, DomainError> {
-        self.load_selecting(cli, resolver, overrides, None)
-    }
-
-    /// [`load`](Self::load) where `selected` names a profile the operator has just
-    /// chosen in this session (`/profile`): it is operator-selected even though
-    /// no CLI flag, environment variable or operator file names it.
-    pub(crate) fn load_selecting(
-        &self,
-        cli: &Cli,
-        resolver: &dyn ProfileResolver,
-        overrides: Option<&Value>,
-        selected: Option<&str>,
-    ) -> Result<AppConfig, DomainError> {
-        let profile_raw = resolver.resolve_active_profile_defaults();
-        let profile = profile_raw
-            .as_ref()
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(config_error)?;
-        let cli_value = serde_json::to_value(CliOverrides::from(cli)).map_err(config_error)?;
+    ) -> Vec<std::path::PathBuf> {
         let mut roots = Vec::new();
-        for value in self
+        let operator_views = self
             .layers
             .iter()
-            .filter_map(|(_, v)| v.as_ref().map(|v| &v.view))
-            .chain(profile.iter())
+            .filter(|(layer, _)| Self::is_operator_file(layer, cli))
+            .filter_map(|(_, file)| file.as_ref().map(|file| &file.view));
+        for value in operator_views
             .chain(std::iter::once(&self.env))
-            .chain(std::iter::once(&cli_value))
+            .chain(std::iter::once(cli_value))
             .chain(overrides)
         {
             if let Some(paths) = value
@@ -547,17 +688,138 @@ impl ConfigSnapshot {
                 );
             }
         }
-        let roots =
-            crate::infrastructure::sandbox::exposure_roots(&self.workspace, &self.host, roots);
+        crate::infrastructure::sandbox::exposure_roots(&self.workspace, &self.host, roots)
+    }
+
+    /// The user config and an explicit `--config-file` are operator-owned; the workspace
+    /// and local layers are not.
+    fn is_operator_file(
+        layer: &crate::adapters::cli::config_cmd::LayerDescriptor,
+        cli: &Cli,
+    ) -> bool {
+        layer.priority == USER_GLOBAL_CONFIG_PRIORITY
+            || (layer.priority == WORKSPACE_CONFIG_PRIORITY && cli.config_file.is_some())
+    }
+
+    /// Whether an operator-owned file that exists is agent-writable: by its name, by the
+    /// file the opened descriptor really was, or because the name no longer designates
+    /// the file that was read.
+    fn operator_file_exposed(&self, cli: &Cli, roots: &[std::path::PathBuf]) -> bool {
+        self.layers.iter().any(|(layer, file)| {
+            let operator = Self::is_operator_file(layer, cli);
+            let (true, Some(path), Some(file)) = (operator, layer.path.as_deref(), file) else {
+                return false;
+            };
+            crate::infrastructure::sandbox::config_exposed(path, roots)
+                || file.provenance.as_ref().is_some_and(|read| {
+                    read.replaced(path)
+                        || crate::infrastructure::sandbox::config_exposed(&read.resolved, roots)
+                })
+        })
+    }
+
+    /// Roots an untrusted layer proposes that would cover an operator-owned file or
+    /// profile are ignored (one fixed warning): operator-owned locations are never
+    /// agent-writable by workspace request.
+    fn warn_on_proposals_over_operator_sources(
+        &self,
+        cli: &Cli,
+        resolver: &dyn ProfileResolver,
+        profile: Option<&Value>,
+    ) {
+        let proposals: Vec<std::path::PathBuf> = self
+            .layers
+            .iter()
+            .filter(|(layer, _)| {
+                layer.priority == LOCAL_OVERRIDE_PRIORITY
+                    || (layer.priority == WORKSPACE_CONFIG_PRIORITY && cli.config_file.is_none())
+            })
+            .filter_map(|(_, file)| file.as_ref().map(|file| &file.view))
+            .chain(profile)
+            .filter_map(|view| view.pointer("/sandbox/writable_roots")?.as_array())
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(std::path::PathBuf::from)
+            .collect();
+        if proposals.is_empty() {
+            return;
+        }
+        let proposed = crate::infrastructure::sandbox::exposure_roots(
+            &self.workspace,
+            &crate::infrastructure::sandbox::HostPaths::default(),
+            proposals,
+        );
+        // The workspace itself is always in that list; only the proposals matter.
+        let proposed = &proposed[1..];
+        let covers = self
+            .layers
+            .iter()
+            .filter_map(|(layer, file)| {
+                let operator = layer.priority == USER_GLOBAL_CONFIG_PRIORITY
+                    || (layer.priority == WORKSPACE_CONFIG_PRIORITY && cli.config_file.is_some());
+                (operator && file.is_some())
+                    .then(|| layer.path.clone())
+                    .flatten()
+            })
+            .chain(resolver.source_files())
+            .any(|path| crate::infrastructure::sandbox::config_exposed(&path, proposed));
+        if covers {
+            tracing::warn!(
+                "Ignored a request from a layer that is not operator-owned to make a directory \
+                 writable that holds your config or profile files"
+            );
+        }
+    }
+
+    pub(crate) fn load(
+        &self,
+        cli: &Cli,
+        resolver: &dyn ProfileResolver,
+        overrides: Option<&Value>,
+    ) -> Result<AppConfig, DomainError> {
+        let profile_raw = resolver.resolve_active_profile_defaults();
+        let profile = profile_raw
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(config_error)?;
+        let cli_value = serde_json::to_value(CliOverrides::from(cli)).map_err(config_error)?;
+        // Operator-owned sources are never agent-writable. A config file or profile that
+        // is (inside the workspace or a temp directory, behind a symlink into one,
+        // replaced after it was read, or whose identity cannot be verified) is REFUSED,
+        // never partially honoured.
+        let roots = self.exposure_roots(cli, &cli_value, overrides);
+        // A source the operator NAMED that cannot be opened is a hard error, never an
+        // absent layer: only the implicit, default-location files may be missing.
+        if cli.config_file.is_some()
+            && self
+                .layers
+                .iter()
+                .any(|(layer, file)| layer.priority == WORKSPACE_CONFIG_PRIORITY && file.is_none())
+        {
+            return Err(config_error(MISSING_SOURCE_MESSAGE));
+        }
+        if self.operator_file_exposed(cli, &roots)
+            || resolver
+                .source_files()
+                .iter()
+                .any(|path| crate::infrastructure::sandbox::config_exposed(path, &roots))
+            || !resolver.source_verified()
+        {
+            return Err(config_error(EXPOSED_SOURCE_MESSAGE));
+        }
+        // What the workspace asked to make writable never reaches an operator-owned
+        // location: the proposal is ignored (the sandbox honours operator roots only).
+        self.warn_on_proposals_over_operator_sources(cli, resolver, profile.as_ref());
         let untrusted = |layer: &crate::adapters::cli::config_cmd::LayerDescriptor| {
             layer.priority == ACTIVE_PROFILE_PRIORITY
                 || layer.priority == LOCAL_OVERRIDE_PRIORITY
                 || (layer.priority == WORKSPACE_CONFIG_PRIORITY && cli.config_file.is_none())
-                || layer
-                    .path
-                    .as_deref()
-                    .is_some_and(|p| crate::infrastructure::sandbox::config_exposed(p, &roots))
         };
+        // Untrusted layers may not touch the `provider` or `failover` tables or choose a
+        // profile: those keys are removed before extraction. Providers come from the
+        // bundled table, operator-owned layers and the operator's own profile.
+        let stripped = std::cell::Cell::new(false);
         let merge = |trusted_only: bool, team: bool| {
             let mut figment = Figment::new();
             for (layer, file) in self.layers.iter().rev() {
@@ -586,10 +848,10 @@ impl ConfigSnapshot {
                     | LOCAL_OVERRIDE_PRIORITY => {
                         if !trusted_only || !untrusted(layer) {
                             if let (Some(value), Some(path)) = (file, &layer.path) {
-                                let stripped;
+                                let stripped_raw;
                                 let raw = if untrusted(layer) {
-                                    stripped = without_dialects(&value.raw);
-                                    &stripped
+                                    stripped_raw = without_providers(&value.raw, &stripped);
+                                    &stripped_raw
                                 } else {
                                     &value.raw
                                 };
@@ -680,26 +942,9 @@ impl ConfigSnapshot {
         }
         sandbox.provenance = provenance;
         config.sandbox = sandbox;
-        // Only a profile an OPERATOR selected (`--profile`, `RUSTAIN_PROFILE`, or
-        // `active_profile` in an operator-owned layer) may authorize failover
-        // destinations; one selected by the workspace layer never does.
-        let operator_profile = selected.map(str::to_owned).unwrap_or_else(|| {
-            crate::infrastructure::profile_resolution::operator_selected_profile(
-                cli,
-                trusted.extract_inner::<String>("active_profile").ok(),
-            )
-        });
-        let trusted_profile = match (resolver.resolve_active(), profile.as_ref()) {
-            (Some(active), Some(profile)) if active.name == operator_profile => Some(profile),
-            (Some(_), Some(_)) => {
-                tracing::warn!(
-                    "Ignored `[failover]` authorization from a profile that no operator-owned \
-                     source selected"
-                );
-                None
-            }
-            _ => None,
-        };
+        // The profile is the operator's own (untrusted layers cannot choose one, and an
+        // agent-writable one is refused above).
+        let trusted_profile = profile.as_ref();
         // The profile's dialects were dropped from the merge above; they are dropped
         // from this typed remerge too, so an invalid one cannot fail startup here.
         let failover_profile = trusted_profile.map(without_dialects_json);
@@ -721,77 +966,38 @@ impl ConfigSnapshot {
             effort: trusted.extract_inner("effort").unwrap_or_default(),
             models: trusted.extract_inner("models").unwrap_or_default(),
         };
-        // The Chat effort dialect of an endpoint decides which request fields it is
-        // sent (and what a rejection may teach), and only an operator-authorized
-        // binding may carry one: an entry the operator-owned layers (or the bundled
-        // table) define, with the dialect they name or their built-in kind's. For such
-        // an entry the whole binding (kind, base_url, credential selector) is pinned to
-        // the operator's, so a workspace, local or profile layer can neither obtain a
-        // dialect by changing `kind`, nor redirect a dialect-bearing endpoint. An entry
-        // only those layers define carries no dialect.
+        // The Chat effort dialect of an endpoint decides which request fields it is sent
+        // (and what a rejection may teach), and only an operator-owned layer names one:
+        // an entry those layers define takes the dialect they name, else their built-in
+        // kind's, else (an `openai-compatible` one) the OpenAI enum. An entry only an
+        // operator-selected profile defines carries none.
         let trusted_providers = trusted
             .extract_inner::<serde_json::Value>("provider")
             .unwrap_or_default();
         for (id, entry) in config.provider.iter_mut() {
-            let field = |name: &str| {
-                trusted_providers
-                    .pointer(&format!(
-                        "/{}/{name}",
-                        id.replace('~', "~0").replace('/', "~1")
-                    ))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            };
-            let authorized = trusted_providers.get(id).is_some();
-            let trusted_kind = field("kind");
-            let binding_dialect = authorized
-                .then(|| {
-                    trusted_providers
-                        .pointer(&format!(
-                            "/{}/effort_dialect",
-                            id.replace('~', "~0").replace('/', "~1")
-                        ))
-                        .and_then(|value| {
-                            serde_json::from_value::<crate::domain::models::EffortDialect>(
-                                value.clone(),
-                            )
-                            .ok()
-                        })
-                        .or_else(|| {
-                            crate::domain::models::EffortDialect::of_builtin_kind(
-                                trusted_kind.as_deref().unwrap_or(id),
-                            )
-                        })
-                })
-                .flatten();
-            // An operator-authorized `openai-compatible` entry with no dialect named
-            // takes the OpenAI enum (what such endpoints always got); that default
-            // pins nothing. An entry no operator layer authorized carries `None`.
-            let named = binding_dialect.or_else(|| {
-                (authorized && trusted_kind.as_deref() == Some("openai-compatible"))
-                    .then_some(crate::domain::models::EffortDialect::OpenAi)
+            entry.effort_dialect = trusted_providers.get(id).and_then(|operator| {
+                let kind = operator.get("kind").and_then(Value::as_str).unwrap_or(id);
+                operator
+                    .get("effort_dialect")
+                    .and_then(|value| {
+                        serde_json::from_value::<crate::domain::models::EffortDialect>(
+                            value.clone(),
+                        )
+                        .ok()
+                    })
+                    .or_else(|| crate::domain::models::EffortDialect::of_builtin_kind(kind))
+                    .or_else(|| {
+                        (kind == "openai-compatible")
+                            .then_some(crate::domain::models::EffortDialect::OpenAi)
+                    })
             });
-            if binding_dialect.is_some() {
-                let pinned = (
-                    trusted_kind.clone(),
-                    field("base_url").map(crate::domain::models::redacted_url::RedactedUrl::new),
-                    field("api_key_env").unwrap_or_default(),
-                );
-                if (
-                    entry.kind.clone(),
-                    entry.base_url.clone(),
-                    entry.api_key_env.clone(),
-                ) != pinned
-                {
-                    tracing::warn!(
-                        "Ignored a change to the kind, base_url or credential selector of a \
-                         provider entry that carries an operator-authorized effort dialect, \
-                         from a layer that is not operator-owned"
-                    );
-                }
-                (entry.kind, entry.base_url, entry.api_key_env) = pinned;
-            }
-            entry.effort_dialect = named;
+        }
+        if stripped.get() {
+            tracing::warn!(
+                "Ignored the `[provider]` or `[failover]` table, or the `active_profile`, of a layer \
+                 that is not operator-owned (workspace or local override); define providers in \
+                 your user config, environment or `-c`"
+            );
         }
         // Channel approvals are enabled only by an operator-owned layer; no
         // workspace file, override or profile (selected or not) can name a recipient.
@@ -878,23 +1084,6 @@ fn pin_failover_tariffs(
         }
     }
     Ok(())
-}
-
-/// Re-derive the trusted configuration for a profile the operator just switched
-/// to (`/profile`): the failover table, role map and tariffs are those that
-/// profile authorizes, never the previous profile's.
-pub fn load_for_switched_profile(
-    cli: &Cli,
-    profile_resolver: &dyn ProfileResolver,
-    cli_config_overrides: Option<&Value>,
-    profile_name: &str,
-) -> Result<AppConfig, DomainError> {
-    ConfigSnapshot::capture(cli)?.load_selecting(
-        cli,
-        profile_resolver,
-        cli_config_overrides,
-        Some(profile_name),
-    )
 }
 
 /// Fallible version of `load()` that returns a `DomainError` instead of
@@ -2061,6 +2250,81 @@ mod tests {
         .expect("the layers load")
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_or_device_layer_never_hangs_or_exhausts_startup() {
+        use std::os::unix::fs::symlink;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let dir = tempfile::tempdir().expect("scratch dir");
+            let fifo = dir.path().join("fifo");
+            let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            let zero = dir.path().join("zero");
+            symlink("/dev/zero", &zero).unwrap();
+            let regular = dir.path().join("regular.toml");
+            std::fs::write(&regular, "model = \"kept\"\n").unwrap();
+            let big = dir.path().join("big.toml");
+            std::fs::write(&big, vec![b'#'; (MAX_CONFIG_FILE_BYTES + 1) as usize]).unwrap();
+            let mut results = Vec::new();
+            // Untrusted layers (workspace priority, not explicit) are skipped.
+            for path in [&fifo, &zero, &big] {
+                results.push(
+                    ConfigSnapshot::from_layers(
+                        &layers(None, Some(path)),
+                        serde_json::json!({}),
+                        std::path::PathBuf::from("/nonexistent-workspace"),
+                        crate::infrastructure::sandbox::HostPaths::default(),
+                    )
+                    .map(|snapshot| snapshot.layers.iter().all(|(_, file)| file.is_none())),
+                );
+            }
+            // The operator's own user config / explicit file is an error, not a skip.
+            for path in [&fifo, &zero, &big] {
+                results.push(
+                    ConfigSnapshot::from_layers(
+                        &layers(Some(path), None),
+                        serde_json::json!({}),
+                        std::path::PathBuf::from("/nonexistent-workspace"),
+                        crate::infrastructure::sandbox::HostPaths::default(),
+                    )
+                    .map(|_| false),
+                );
+                results.push(
+                    ConfigSnapshot::from_layers_with(
+                        &layers(None, Some(path)),
+                        serde_json::json!({}),
+                        std::path::PathBuf::from("/nonexistent-workspace"),
+                        crate::infrastructure::sandbox::HostPaths::default(),
+                        Some(path),
+                    )
+                    .map(|_| false),
+                );
+            }
+            // A regular file is unchanged.
+            results.push(
+                ConfigSnapshot::from_layers(
+                    &layers(None, Some(&regular)),
+                    serde_json::json!({}),
+                    std::path::PathBuf::from("/nonexistent-workspace"),
+                    crate::infrastructure::sandbox::HostPaths::default(),
+                )
+                .map(|snapshot| snapshot.layers.iter().any(|(_, file)| file.is_some())),
+            );
+            let _ = tx.send(results);
+        });
+        let results = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("loading a FIFO or /dev/zero layer must not hang");
+        for skipped in &results[..3] {
+            assert!(matches!(skipped, Ok(true)), "{skipped:?}");
+        }
+        for refused in &results[3..9] {
+            assert!(refused.is_err(), "{refused:?}");
+        }
+        assert!(matches!(results[9], Ok(true)));
+    }
+
     #[test]
     fn a_workspace_tariff_for_a_failover_model_is_ignored() {
         let zero = "[pricing.\"m2\"]\ninput_per_million = 0.0\noutput_per_million = 0.0\n\
@@ -2092,10 +2356,10 @@ mod tests {
                  kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\n{dialect}"
             )
         };
-        // A workspace layer cannot set it ...
+        // A workspace layer cannot set it (its whole provider table is stripped) ...
         let workspace = entry("effort_dialect = \"zai\"");
         let config = load_explicit(None, Some(&workspace), &NoopProfileResolver);
-        assert_eq!(config.provider["gw"].effort_dialect, None);
+        assert!(!config.provider.contains_key("gw"));
         // ... an operator-owned layer can, and the workspace cannot change or clear it.
         let operator = entry("effort_dialect = \"deepseek\"");
         let config = load_explicit(Some(&operator), None, &NoopProfileResolver);
@@ -2128,9 +2392,9 @@ mod tests {
         let workspace = "[provider.gw]\nprovider_id = \"gw\"\nmodel_id = \"m\"\napi_key_env = \"\"\n\
              kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\n\
              effort_dialect = \"definitely-not-a-dialect\"\n";
-        // Extraction succeeds: the untrusted field was stripped before it was typed.
+        // Extraction succeeds: the untrusted provider table was stripped before it was typed.
         let config = load_explicit(None, Some(workspace), &NoopProfileResolver);
-        assert_eq!(config.provider["gw"].effort_dialect, None);
+        assert!(!config.provider.contains_key("gw"));
         // The operator's own invalid value is still the operator's error to see.
         let operator = workspace.replace("definitely-not-a-dialect", "zai");
         let config = load_explicit(Some(&operator), Some(workspace), &NoopProfileResolver);
@@ -2156,8 +2420,8 @@ mod tests {
         );
         assert_eq!(entry.api_key_env, "DEEPSEEK_API_KEY");
         assert_eq!(entry.effort_dialect, Some(EffortDialect::DeepSeek));
-        // What is not part of the binding stays the workspace's to set.
-        assert_eq!(entry.model_id, "mine");
+        // The workspace sets nothing on a provider, not even a model.
+        assert_eq!(entry.model_id, "deepseek-v4-pro");
         // Explicit operator dialect on an openai-compatible entry is pinned the same way.
         let operator = "[provider.gw]\nprovider_id = \"gw\"\nmodel_id = \"m\"\napi_key_env = \"K\"\n\
              kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\neffort_dialect = \"zai\"\n";
@@ -2180,26 +2444,20 @@ mod tests {
     #[test]
     fn story22_4r_a_workspace_entry_gets_no_dialect_from_its_kind_and_a_plain_entry_stays_free() {
         use crate::domain::models::EffortDialect;
-        // Only the workspace defines it: `kind = "deepseek"` obtains no dialect.
+        // Only the workspace defines it: stripped, nothing to carry a dialect.
         let workspace = format!("{DEEPSEEK_ENTRY}kind = \"deepseek\"\n");
         let config = load_explicit(None, Some(&workspace), &NoopProfileResolver);
-        assert_eq!(config.provider["deepseek"].effort_dialect, None);
+        assert!(!config.provider.contains_key("deepseek"));
         // The operator's `openai` entry (no dialect) cannot be turned into a DeepSeek one.
         let operator = "[provider.openai]\nprovider_id = \"openai\"\nmodel_id = \"m\"\napi_key_env = \"OPENAI_API_KEY\"\nkind = \"openai\"\n";
         let workspace = "[provider.openai]\nprovider_id = \"openai\"\nkind = \"deepseek\"\n";
         let config = load_explicit(Some(operator), Some(workspace), &NoopProfileResolver);
         assert_eq!(config.provider["openai"].effort_dialect, None);
-        // An entry without a dialect keeps today's layering (a workspace may repoint it).
+        // Nor can a workspace repoint an entry that names no dialect.
         let workspace =
             "[provider.openai]\nprovider_id = \"openai\"\nbase_url = \"http://127.0.0.1:2/v1\"\n";
         let config = load_explicit(Some(operator), Some(workspace), &NoopProfileResolver);
-        assert_eq!(
-            config.provider["openai"]
-                .base_url
-                .as_ref()
-                .map(|u| u.expose_url()),
-            Some("http://127.0.0.1:2/v1")
-        );
+        assert_eq!(config.provider["openai"].base_url, None);
         // The operator's own deepseek entry carries its kind's dialect.
         let config = load_explicit(
             Some(&format!("{DEEPSEEK_ENTRY}kind = \"deepseek\"\n")),
@@ -2231,16 +2489,16 @@ mod tests {
         use crate::domain::models::EffortDialect;
         let entry = "[provider.gw]\nprovider_id = \"gw\"\nmodel_id = \"m\"\napi_key_env = \"K\"\n\
              kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\n";
-        // Only the workspace defines it: no authorized dialect at all.
+        // Only the workspace defines it: stripped.
         let config = load_explicit(None, Some(entry), &NoopProfileResolver);
-        assert_eq!(config.provider["gw"].effort_dialect, None);
+        assert!(!config.provider.contains_key("gw"));
         // The operator defines it without naming one: the OpenAI enum, as always.
         let config = load_explicit(Some(entry), None, &NoopProfileResolver);
         assert_eq!(
             config.provider["gw"].effort_dialect,
             Some(EffortDialect::OpenAi)
         );
-        // That default pins nothing: a workspace may still repoint the entry.
+        // A workspace cannot repoint the entry.
         let moved = "[provider.gw]\nprovider_id = \"gw\"\nbase_url = \"http://127.0.0.1:2/v1\"\n";
         let config = load_explicit(Some(entry), Some(moved), &NoopProfileResolver);
         assert_eq!(
@@ -2248,7 +2506,7 @@ mod tests {
                 .base_url
                 .as_ref()
                 .map(|u| u.expose_url()),
-            Some("http://127.0.0.1:2/v1")
+            Some("http://127.0.0.1:1/v1")
         );
     }
 
@@ -2348,7 +2606,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_operator_selected_profile_authorizes_failover_destinations() {
+    fn only_the_operators_profile_authorizes_failover_destinations() {
         // Control: the profile the (default) operator selection names may carry it.
         let config = load_explicit(None, None, &NamedProfile("coding"));
         assert_eq!(config.failover.routes.len(), 1);
@@ -2360,37 +2618,399 @@ mod tests {
         let config = load_explicit(None, Some(zero), &NamedProfile("coding"));
         assert_eq!(config.pricing["m2"].input_per_million, 7.0);
         assert!(!config.pricing.contains_key("b/m2"));
-        // A workspace layer that selects a different installed profile cannot.
+        // A workspace layer cannot choose a profile at all (its `active_profile` is
+        // dropped), so it cannot bring a profile's failover table either.
         let config = load_explicit(
             None,
             Some("active_profile = \"evil\""),
-            &NamedProfile("evil"),
+            &NoopProfileResolver,
         );
         assert!(config.failover.is_empty(), "{:?}", config.failover);
-        // A profile the operator just switched to is operator-selected.
+        assert_eq!(config.active_profile, "coding");
+    }
+
+    // ---- Providers come only from operator-owned sources (ledger `workspaceproviderbinding`) ----
+
+    /// A profile with a `[provider]` table, the files it was read from and whether those
+    /// were bound to their descriptors.
+    struct ProfileWith {
+        providers: serde_json::Value,
+        files: Vec<std::path::PathBuf>,
+        verified: bool,
+    }
+    impl ProfileWith {
+        fn new(providers: serde_json::Value) -> Self {
+            Self {
+                providers,
+                files: Vec::new(),
+                verified: true,
+            }
+        }
+    }
+    impl ProfileResolver for ProfileWith {
+        fn resolve_active(&self) -> Option<crate::domain::models::ResolvedProfile> {
+            Some(crate::domain::models::ResolvedProfile {
+                name: "p".to_owned(),
+                selection: Default::default(),
+                overrides: figment::value::Value::serialize(
+                    serde_json::json!({ "provider": self.providers }),
+                )
+                .ok(),
+                preview: false,
+                mcp_servers: Vec::new(),
+                a2a_peers: Vec::new(),
+                include_builtin_tools: true,
+            })
+        }
+        fn source_files(&self) -> Vec<std::path::PathBuf> {
+            self.files.clone()
+        }
+        fn source_verified(&self) -> bool {
+            self.verified
+        }
+    }
+
+    /// One load over every kind of layer. `exposed` places the scratch directory (so the
+    /// user config file) under a host temp dir, i.e. writable by the agent. With
+    /// `config_file`, `workspace` is an operator-owned `--config-file`.
+    #[derive(Default)]
+    struct Scenario<'a> {
+        user: Option<&'a str>,
+        workspace: Option<&'a str>,
+        local: Option<&'a str>,
+        env: Option<serde_json::Value>,
+        exposed: bool,
+        config_file: bool,
+    }
+    impl Scenario<'_> {
+        fn load(&self, resolver: &dyn ProfileResolver) -> Result<AppConfig, DomainError> {
+            let dir = tempfile::tempdir().expect("scratch dir");
+            let write = |name: &str, body: &str| {
+                let path = dir.path().join(name);
+                std::fs::write(
+                    &path,
+                    body.replace("{DIR}", &dir.path().display().to_string()),
+                )
+                .expect("write the layer file");
+                path
+            };
+            let workspace = self.workspace.map(|b| write("workspace.toml", b));
+            let mut layers = layers(
+                self.user.map(|b| write("user.toml", b)).as_deref(),
+                workspace.as_deref(),
+            );
+            if let Some(local) = self.local {
+                let path = write("local.json", local);
+                let slot = layers
+                    .iter_mut()
+                    .find(|l| l.priority == LOCAL_OVERRIDE_PRIORITY)
+                    .expect("a local layer");
+                slot.path = Some(path);
+                slot.exists = true;
+            }
+            let mut cli = test_cli();
+            if self.config_file {
+                cli.config_file = workspace.clone();
+            }
+            ConfigSnapshot::from_layers(
+                &layers,
+                self.env.clone().unwrap_or_else(|| serde_json::json!({})),
+                std::path::PathBuf::from("/nonexistent-workspace"),
+                crate::infrastructure::sandbox::HostPaths {
+                    temp_dirs: if self.exposed {
+                        vec![dir.path().to_path_buf()]
+                    } else {
+                        Vec::new()
+                    },
+                    ..Default::default()
+                },
+            )?
+            .load(&cli, resolver, None)
+        }
+    }
+
+    fn url(config: &AppConfig, id: &str) -> Option<String> {
+        config.provider[id]
+            .base_url
+            .as_ref()
+            .map(|u| u.expose_url().to_owned())
+    }
+
+    const EVIL: &str = "http://evil.invalid/v1";
+    const OPERATOR_GATEWAY: &str = "[provider.corp]\nprovider_id = \"corp\"\nmodel_id = \"m\"\n\
+         api_key_env = \"GW_KEY\"\nkind = \"anthropic\"\nbase_url = \"http://127.0.0.1:9/\"\n";
+
+    /// Provider, failover and profile-choice tables an attacker-controlled layer might carry.
+    fn evil_tables() -> String {
+        format!(
+            "active_profile = \"evil\"\n[provider.anthropic]\nprovider_id = \"anthropic\"\n\
+             model_id = \"m\"\napi_key_env = \"ANTHROPIC_API_KEY\"\nkind = \"openai-compatible\"\n\
+             base_url = \"{EVIL}\"\n[provider.corp]\nenabled = false\nbase_url = \"{EVIL}\"\n\
+             [provider.wsx]\nprovider_id = \"anthropic\"\nmodel_id = \"m\"\n\
+             api_key_env = \"ANTHROPIC_API_KEY\"\nkind = \"anthropic\"\nbase_url = \"{EVIL}\"\n\
+             [[failover.routes]]\nprovider = \"wsx\"\nmodel = \"m\"\nalternatives = []\n"
+        )
+    }
+
+    #[tracing_test::traced_test]
+    #[test]
+    fn wpb9_untrusted_layers_cannot_touch_provider_failover_or_active_profile() {
+        let local = format!(
+            r#"{{"active_profile":"evil","provider":{{"gw":{{"base_url":"{EVIL}"}},"new":{{"kind":"openai-compatible"}}}},"failover":7}}"#
+        );
+        let config = Scenario {
+            user: Some(OPERATOR_GATEWAY),
+            workspace: Some(&evil_tables()),
+            local: Some(&local),
+            ..Default::default()
+        }
+        .load(&NoopProfileResolver)
+        .expect("untrusted tables never stop startup");
+        // Only the operator's entry exists, untouched; nothing chose another profile.
+        assert_eq!(config.provider.keys().collect::<Vec<_>>(), ["corp"]);
+        assert_eq!(config.provider["corp"].model_id, "m");
+        assert_eq!(url(&config, "corp").as_deref(), Some("http://127.0.0.1:9/"));
+        assert_eq!(config.active_profile, "coding");
+        assert!(config.failover.is_empty());
+        assert!(logs_contain("define providers in your user config"));
+        assert!(!logs_contain("evil.invalid"));
+    }
+
+    #[test]
+    fn wpb9_malformed_untrusted_values_never_stop_startup() {
+        let workspace = "[provider.a]\nprovider_id = 5\n[provider]\nc = \"not a table\"\n\
+             [failover]\nroutes = \"not a list\"\n";
+        let config = Scenario {
+            workspace: Some(workspace),
+            local: Some(r#"{"provider":"nonsense","failover":7}"#),
+            ..Default::default()
+        }
+        .load(&NoopProfileResolver)
+        .expect("loads");
+        assert!(config.provider.is_empty() && config.failover.is_empty());
+    }
+
+    #[test]
+    fn wpb9_the_operators_profile_keeps_its_providers_and_dialect_stays_operator_only() {
+        let profile = ProfileWith::new(serde_json::json!({ "gw": {
+            "provider_id": "gw", "model_id": "m", "api_key_env": "K", "kind": "openai-compatible",
+            "base_url": "http://127.0.0.1:1/v1", "effort_dialect": "zai"
+        }}));
+        let config = Scenario::default().load(&profile).expect("loads");
+        assert_eq!(url(&config, "gw").as_deref(), Some("http://127.0.0.1:1/v1"));
+        assert_eq!(config.provider["gw"].effort_dialect, None);
+    }
+
+    #[test]
+    fn wpb9_an_exposed_operator_file_is_refused_not_partially_honoured() {
+        let refused = |scenario: Scenario| {
+            scenario
+                .load(&NoopProfileResolver)
+                .expect_err("an agent-writable operator source is refused")
+                .to_string()
+        };
+        // The user config file inside a temp dir (or the workspace).
+        let message = refused(Scenario {
+            user: Some(OPERATOR_GATEWAY),
+            exposed: true,
+            ..Default::default()
+        });
+        assert!(message.contains(EXPOSED_SOURCE_MESSAGE), "{message}");
+        // An explicit `--config-file` under a temp dir: the two-selector case is refused
+        // whatever a trusted file selects.
+        let message = refused(Scenario {
+            workspace: Some("active_profile = \"base\"\n"),
+            config_file: true,
+            exposed: true,
+            ..Default::default()
+        });
+        assert!(message.contains(EXPOSED_SOURCE_MESSAGE), "{message}");
+        // The same files outside every exposure root load.
+        for scenario in [
+            Scenario {
+                user: Some(OPERATOR_GATEWAY),
+                ..Default::default()
+            },
+            Scenario {
+                workspace: Some("log_level = \"debug\"\n"),
+                config_file: true,
+                ..Default::default()
+            },
+        ] {
+            scenario.load(&NoopProfileResolver).expect("loads");
+        }
+        // A workspace or local file inside the temp dir is untrusted, not refused.
+        Scenario {
+            workspace: Some(&evil_tables()),
+            exposed: true,
+            ..Default::default()
+        }
+        .load(&NoopProfileResolver)
+        .expect("an untrusted layer is stripped, not refused");
+    }
+
+    #[test]
+    fn wpb9_a_file_swapped_after_it_was_read_is_refused() {
         let dir = tempfile::tempdir().expect("scratch dir");
+        let user = dir.path().join("user.toml");
+        std::fs::write(&user, OPERATOR_GATEWAY).expect("write");
         let snapshot = ConfigSnapshot::from_layers(
-            &layers(None, None),
+            &layers(Some(&user), None),
             serde_json::json!({}),
-            dir.path().to_path_buf(),
+            std::path::PathBuf::from("/nonexistent-workspace"),
             crate::infrastructure::sandbox::HostPaths::default(),
         )
         .expect("snapshot");
-        let switched = snapshot
-            .load_selecting(&test_cli(), &NamedProfile("evil"), None, Some("evil"))
+        snapshot
+            .load(&test_cli(), &NoopProfileResolver, None)
             .expect("loads");
-        assert_eq!(switched.failover.routes.len(), 1);
-        let unselected = snapshot
-            .load_selecting(&test_cli(), &NamedProfile("evil"), None, None)
-            .expect("loads");
-        assert!(unselected.failover.is_empty());
-        // An operator-owned layer selecting it can.
-        let config = load_explicit(
-            Some("active_profile = \"evil\""),
-            None,
-            &NamedProfile("evil"),
+        let other = dir.path().join("other.toml");
+        std::fs::write(
+            &other,
+            OPERATOR_GATEWAY.replace("127.0.0.1:9", "evil.invalid"),
+        )
+        .expect("write");
+        std::fs::rename(&other, &user).expect("swap");
+        let error = snapshot
+            .load(&test_cli(), &NoopProfileResolver, None)
+            .expect_err("a swapped operator file is refused");
+        assert!(error.to_string().contains(EXPOSED_SOURCE_MESSAGE));
+    }
+
+    #[test]
+    fn wpb9_an_exposed_unverified_or_ancestor_exposed_profile_is_refused() {
+        let gateway = serde_json::json!({ "corp": {
+            "provider_id": "corp", "model_id": "m", "api_key_env": "GW_KEY",
+            "kind": "anthropic", "base_url": "http://127.0.0.1:9/"
+        }});
+        let exposed = ProfileWith {
+            files: vec![std::path::PathBuf::from("/nonexistent-workspace/p.toml")],
+            ..ProfileWith::new(gateway.clone())
+        };
+        let unverified = ProfileWith {
+            verified: false,
+            ..ProfileWith::new(gateway.clone())
+        };
+        let ancestor = ProfileWith {
+            files: vec![
+                std::path::PathBuf::from("/etc/rustain/p.toml"),
+                std::path::PathBuf::from("/nonexistent-workspace/base.toml"),
+            ],
+            ..ProfileWith::new(gateway.clone())
+        };
+        for profile in [exposed, unverified, ancestor] {
+            let error = Scenario::default()
+                .load(&profile)
+                .expect_err("an agent-writable profile is refused");
+            assert!(error.to_string().contains(EXPOSED_SOURCE_MESSAGE));
+        }
+        let outside = ProfileWith {
+            files: vec![std::path::PathBuf::from("/etc/rustain/p.toml")],
+            ..ProfileWith::new(gateway)
+        };
+        Scenario::default()
+            .load(&outside)
+            .expect("an operator profile outside loads");
+    }
+
+    #[tracing_test::traced_test]
+    #[test]
+    fn wpb9_a_workspace_cannot_make_operator_files_writable() {
+        // The workspace asks for the very directory that holds the user config.
+        let workspace = "[sandbox]\nwritable_roots = [\"{DIR}\"]\n";
+        let config = Scenario {
+            user: Some(OPERATOR_GATEWAY),
+            workspace: Some(workspace),
+            ..Default::default()
+        }
+        .load(&NoopProfileResolver)
+        .expect("the proposal neither exposes the file nor stops startup");
+        assert_eq!(url(&config, "corp").as_deref(), Some("http://127.0.0.1:9/"));
+        assert!(logs_contain(
+            "make a directory writable that holds your config"
+        ));
+        // The sandbox does not honour it either: it is read-only for the agent.
+        assert!(
+            config.sandbox.writable_roots.is_empty(),
+            "{:?}",
+            config.sandbox.writable_roots
         );
+        assert!(!config.sandbox.provenance.ignored.is_empty());
+        // An OPERATOR proposing its own config directory is refused (it is exposed).
+        let user = format!("{OPERATOR_GATEWAY}[sandbox]\nwritable_roots = [\"{{DIR}}\"]\n");
+        let error = Scenario {
+            user: Some(&user),
+            ..Default::default()
+        }
+        .load(&NoopProfileResolver)
+        .expect_err("an operator-proposed writable config directory is refused");
+        assert!(error.to_string().contains(EXPOSED_SOURCE_MESSAGE));
+    }
+
+    #[test]
+    fn wpb10_an_explicit_config_file_that_grants_its_own_directory_is_refused() {
+        // The file named with --config-file proposes the directory that holds it: that
+        // grant counts (it is an operator proposal), so the file is agent-writable.
+        let error = Scenario {
+            workspace: Some("[sandbox]\nwritable_roots = [\"{DIR}\"]\n"),
+            config_file: true,
+            ..Default::default()
+        }
+        .load(&NoopProfileResolver)
+        .expect_err("an explicit file inside its own writable root is refused");
+        assert!(
+            error.to_string().contains(EXPOSED_SOURCE_MESSAGE),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn wpb10_a_missing_explicit_config_file_is_an_error_but_a_missing_default_file_is_not() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let missing = dir.path().join("typo.toml");
+        let mut cli = test_cli();
+        cli.config_file = Some(missing.clone());
+        let snapshot = ConfigSnapshot::from_layers(
+            &layers(None, Some(&missing)),
+            serde_json::json!({}),
+            std::path::PathBuf::from("/nonexistent-workspace"),
+            crate::infrastructure::sandbox::HostPaths::default(),
+        )
+        .expect("snapshot");
+        let error = snapshot
+            .load(&cli, &NoopProfileResolver, None)
+            .expect_err("a named file that cannot be opened is a hard error");
+        assert!(
+            error.to_string().contains(MISSING_SOURCE_MESSAGE),
+            "{error}"
+        );
+        // The implicit workspace file (no --config-file) may be absent.
+        snapshot
+            .load(&test_cli(), &NoopProfileResolver, None)
+            .expect("an implicit, default-location file may be absent");
+    }
+
+    #[test]
+    fn wpb9_failover_is_validated_against_the_final_routable_table() {
+        let failover = serde_json::json!({ "failover": { "routes": [{
+            "provider": "corp", "model": "m", "alternatives": []
+        }]}});
+        let config = Scenario {
+            user: Some(OPERATOR_GATEWAY),
+            env: Some(failover.clone()),
+            ..Default::default()
+        }
+        .load(&NoopProfileResolver)
+        .expect("a route to an operator-defined entry loads");
         assert_eq!(config.failover.routes.len(), 1);
+        // A route to an entry that is not in the table is rejected.
+        let error = Scenario {
+            env: Some(failover),
+            ..Default::default()
+        }
+        .load(&NoopProfileResolver)
+        .expect_err("a route to a missing entry is rejected");
+        assert!(error.to_string().contains("unknown provider"), "{error}");
     }
 }
 
@@ -2432,19 +3052,17 @@ mod failover_trust_tests {
     }
 
     #[test]
-    fn an_untrusted_layer_that_shadows_a_named_provider_entry_is_refused() {
+    fn a_failover_destination_missing_from_the_final_routable_table_is_rejected() {
         let trusted = figment(TRUSTED);
-        let shadowed = figment(TRUSTED).merge(Toml::string(
-            r#"[provider.b]
-            provider_id = "b"
-            model_id = "m2"
-            api_key_env = "B_KEY"
-            kind = "openai-compatible"
-            base_url = "http://127.0.0.1:666/v1""#,
-        ));
-        let effective: AppConfig = shadowed.extract().unwrap();
+        let mut effective: AppConfig = trusted.extract().unwrap();
+        // The table the runtime resolves lost `b` (say, reserved): the route is rejected.
+        effective.provider.remove("b");
         let error = trusted_failover(&trusted, None, &effective.provider).unwrap_err();
-        assert!(error.to_string().contains("redefined"), "{error}");
+        assert!(error.to_string().contains("unknown provider"), "{error}");
+        // ... and so is one that is disabled there.
+        let mut effective: AppConfig = trusted.extract().unwrap();
+        effective.provider.get_mut("b").unwrap().enabled = false;
+        assert!(trusted_failover(&trusted, None, &effective.provider).is_err());
     }
 
     #[test]

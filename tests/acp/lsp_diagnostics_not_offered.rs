@@ -88,7 +88,15 @@ async fn acp_does_not_advertise_diagnostics_even_with_a_trusted_registration() {
         .arg("acp")
         .env_clear()
         .env("HOME", root.path().join("home"))
-        .env("RUSTAIN_CONFIG_DIR", &cfg)
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = &cfg;
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .env("RUSTAIN_DATA_DIR", data.path())
         .env("TZ", "UTC")
         .current_dir(&workspace)

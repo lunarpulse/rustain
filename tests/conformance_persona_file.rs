@@ -62,7 +62,7 @@ fn resolve_blocks(
     name: &str,
     blocks: &[(&str, &str)],
 ) -> Result<rustain::domain::models::ResolvedProfile, String> {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let profiles = tmp.path().join("profiles");
     write_profile(&profiles, name, &full_profile(name, blocks));
     resolve(&profiles, name)
@@ -257,7 +257,7 @@ fn ac1_positive_controls_tools_context_channels_config_resolve() {
 #[test]
 fn ac1_persona_config_is_validated_through_extends_chain() {
     // A child that inherits a parent's bad persona config is refused too.
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let profiles = tmp.path().join("profiles");
     write_profile(
         &profiles,
@@ -284,7 +284,7 @@ fn ac1_persona_config_is_validated_through_extends_chain() {
 
 #[test]
 fn ac1_extends_child_persona_without_config_drops_parent_file() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let profiles = tmp.path().join("profiles");
     write_profile(
         &profiles,
@@ -319,7 +319,7 @@ fn ac1_extends_child_persona_without_config_drops_parent_file() {
 
 #[test]
 fn ac1_extends_child_without_persona_inherits_parent_file() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let profiles = tmp.path().join("profiles");
     write_profile(
         &profiles,
@@ -354,7 +354,7 @@ struct Sandbox {
 
 impl Sandbox {
     fn new() -> Self {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
         let root = tmp.path().to_path_buf();
         let s = Sandbox {
             config: root.join("config"),
@@ -375,7 +375,15 @@ impl Sandbox {
 
     fn run(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_rustain"))
-            .env("RUSTAIN_CONFIG_DIR", &self.config)
+            .env("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = &self.config;
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
+            })
             .env("RUSTAIN_DATA_DIR", &self.data)
             .env("HOME", &self.home)
             .current_dir(&self.work)
@@ -673,7 +681,7 @@ mod new_api {
     }
 
     fn personas_dir_with(file: &str, body: &str) -> tempfile::TempDir {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir_in(env!("HOME")).unwrap();
         let path = tmp.path().join(file);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, body).unwrap();
@@ -717,7 +725,7 @@ mod new_api {
 
     #[test]
     fn personal_assistant_without_file_is_the_embedded_text() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
         let out = prompt("personal-assistant", None, dir.path());
         assert_eq!(out, PA_TEXT);
         assert!(!out.contains(CLAUDE_CANARY));
@@ -734,7 +742,7 @@ mod new_api {
 
     #[test]
     fn byte_identity_pins_without_a_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
         assert_eq!(
             prompt("coding", None, dir.path()),
             claude_md_context().assembled_prompt()
@@ -744,7 +752,7 @@ mod new_api {
 
     #[test]
     fn missing_file_with_coding_fails_closed_naming_the_path() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
         let ctx = claude_md_context();
         let err = match compose_persona(&reference("coding", Some("absent.md")), &ctx, dir.path()) {
             Ok(_) => panic!("a missing persona file must be an error"),
@@ -826,7 +834,7 @@ mod new_api {
 
     #[tokio::test]
     async fn agent_core_compose_reads_the_file_from_config_dir_personas() {
-        let config_dir = tempfile::tempdir().unwrap();
+        let config_dir = tempfile::tempdir_in(env!("HOME")).unwrap();
         let personas = config_dir.path().join("personas");
         std::fs::create_dir_all(&personas).unwrap();
         std::fs::write(personas.join("devops.md"), "TUI-BODY\n").unwrap();
@@ -852,7 +860,7 @@ mod new_api {
 
     #[tokio::test]
     async fn agent_core_compose_fails_closed_when_the_file_is_missing() {
-        let config_dir = tempfile::tempdir().unwrap();
+        let config_dir = tempfile::tempdir_in(env!("HOME")).unwrap();
         let ctx = compose_ctx(config_dir.path());
         let sel = selection(reference("coding", Some("absent.md")));
         let err = match AgentCore::compose("p", &sel, &ctx) {

@@ -224,7 +224,15 @@ impl Acp {
             .args(["--model", PRIMARY_MODEL, "acp"])
             .env_clear()
             .env("HOME", fx.root.path().join("home"))
-            .env("RUSTAIN_CONFIG_DIR", fx.root.path().join("config"))
+            .env("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = fx.root.path().join("config");
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
+            })
             .env("RUSTAIN_DATA_DIR", fx.data.path())
             .env("RUSTAIN_LOG", "error")
             .env("TZ", "UTC")

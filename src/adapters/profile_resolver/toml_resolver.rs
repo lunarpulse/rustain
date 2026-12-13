@@ -26,6 +26,10 @@ pub const MAX_PROFILE_SIZE: usize = 1024 * 1024;
 
 pub struct TomlProfileResolver {
     resolved: ResolvedProfile,
+    /// Every file the active profile and its `extends` chain were read from.
+    source_files: Vec<PathBuf>,
+    /// Whether every profile file's identity was learned from its opened descriptor.
+    source_verified: bool,
     config_dir: PathBuf,
     preview_warning_emitted: OnceLock<()>,
     /// Story 9.9 (AC2 / ruling A17): whole-file MCP config failures, drained by
@@ -49,6 +53,17 @@ pub struct TomlProfileResolver {
 pub struct FileSystemProfileSource {
     config_dir: PathBuf,
     embedded: EmbeddedProfileSource,
+    /// Files whose content `get` returned, in read order.
+    read: std::cell::RefCell<Vec<PathBuf>>,
+    /// Set when a file was read without learning which file the descriptor really was.
+    unverified: std::cell::Cell<bool>,
+    /// Strict resolution (the default and the only mode for loading a profile that
+    /// serves a session): only a genuine NotFound lets the lookup move to the next
+    /// source. `lenient` (init's channel step, which reads profiles as data) falls back.
+    strict: bool,
+    /// Set when a profile file is PRESENT (a dangling symlink included) but cannot be
+    /// read: the built-in profile of the same name must never stand in for it.
+    unreadable: std::cell::Cell<bool>,
 }
 
 impl FileSystemProfileSource {
@@ -56,7 +71,72 @@ impl FileSystemProfileSource {
         Self {
             config_dir,
             embedded: EmbeddedProfileSource,
+            read: std::cell::RefCell::new(Vec::new()),
+            unverified: std::cell::Cell::new(false),
+            unreadable: std::cell::Cell::new(false),
+            strict: true,
         }
+    }
+
+    /// Reading profiles as DATA (init's channel step): unreadable or oversized files
+    /// are skipped. Never use this for a profile that serves a session.
+    pub fn lenient(mut self) -> Self {
+        self.strict = false;
+        self
+    }
+
+    /// Read through ONE descriptor and record, with the name, the path of the file that
+    /// descriptor really is (symlinks resolved at open time), so an exposure decision
+    /// is made on what was read and not on a later look-up of the name.
+    fn read_opened(&self, path: &std::path::Path) -> std::io::Result<String> {
+        use std::io::Read;
+        let mut file = crate::infrastructure::config::open_regular(path)?;
+        #[cfg(target_os = "linux")]
+        let resolved = {
+            use std::os::fd::AsRawFd;
+            std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+        };
+        // No descriptor path off Linux: the profile cannot be verified and fails closed.
+        #[cfg(not(target_os = "linux"))]
+        let resolved: Option<PathBuf> = None;
+        let mut content = String::new();
+        // Never more than the size limit plus one byte (to tell oversized apart).
+        (&mut file)
+            .take(MAX_PROFILE_SIZE as u64 + 1)
+            .read_to_string(&mut content)?;
+        match resolved {
+            Some(resolved) => self.record(&resolved),
+            None => self.unverified.set(true),
+        }
+        Ok(content)
+    }
+
+    fn record(&self, path: &std::path::Path) {
+        self.read.borrow_mut().push(path.to_path_buf());
+    }
+
+    /// Whether every file read was bound to its descriptor.
+    fn verified(&self) -> bool {
+        !self.unverified.get()
+    }
+
+    /// The files a profile load has read so far.
+    fn files_read(&self) -> Vec<PathBuf> {
+        self.read.borrow().clone()
+    }
+}
+
+impl FileSystemProfileSource {
+    /// Whether the directory holding `leaf` (or the config directory above it) exists as a
+    /// link or entry that cannot be resolved. Only a component that is genuinely NotFound
+    /// by `symlink_metadata` (no link there) counts as absent.
+    fn chain_unresolvable(&self, leaf: &std::path::Path) -> bool {
+        let unresolvable = |dir: &std::path::Path| match std::fs::symlink_metadata(dir) {
+            Ok(meta) if meta.file_type().is_symlink() => std::fs::metadata(dir).is_err(),
+            Ok(_) => false,
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        };
+        leaf.parent().is_some_and(unresolvable) || unresolvable(&self.config_dir)
     }
 }
 
@@ -66,53 +146,64 @@ impl LoaderProfileSource for FileSystemProfileSource {
             return None;
         }
 
-        let user_path = self.config_dir.join(format!("{name}.toml"));
-        if user_path.exists() {
-            match std::fs::read_to_string(&user_path) {
-                Ok(content) => {
-                    if content.len() > MAX_PROFILE_SIZE {
-                        tracing::warn!(
-                            "Profile at {:?} exceeds 1 MB limit ({} bytes), falling back to embedded",
-                            user_path,
-                            content.len()
-                        );
-                    } else {
-                        return Some(content);
+        // Every profile of a loaded chain (the selected one and each `extends` ancestor) is
+        // resolved strictly: only a genuine NotFound lets the lookup move to the next
+        // source; anything else (permission denied, a dangling link, an unreadable, non-UTF-8
+        // or oversized file) refuses the load rather than substituting the built-in profile
+        // of the same name.
+        let strict = self.strict;
+        let candidates = [
+            (self.config_dir.join(format!("{name}.toml")), "profile"),
+            (
+                self.config_dir
+                    .join("community")
+                    .join(format!("{name}.toml")),
+                "community profile",
+            ),
+        ];
+        for (path, what) in candidates {
+            match std::fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // NotFound only means "no such profile" when the directory chain
+                    // above it is genuinely absent or resolves: a dangling link (or an
+                    // unreadable component) there hides a file this load must refuse.
+                    if strict && self.chain_unresolvable(&path) {
+                        self.unreadable.set(true);
+                        tracing::warn!("The directory of {what} at {:?} does not resolve", path);
                     }
+                    continue;
                 }
                 Err(e) => {
+                    if strict {
+                        self.unreadable.set(true);
+                    }
+                    tracing::warn!("Cannot inspect {what} at {:?}: {e}", path);
+                    continue;
+                }
+                Ok(_) => {}
+            }
+            match self.read_opened(&path) {
+                Ok(content) if content.len() > MAX_PROFILE_SIZE => {
+                    if strict {
+                        self.unreadable.set(true);
+                    }
                     tracing::warn!(
-                        "Failed to read profile at {:?}: {}. Falling back to embedded catalog.",
-                        user_path,
-                        e
+                        "{what} at {:?} exceeds 1 MB limit ({} bytes), falling back to embedded",
+                        path,
+                        content.len()
                     );
                 }
-            }
-        }
-
-        // 2. Community dir fallback (Story 8.6b)
-        let community_path = self
-            .config_dir
-            .join("community")
-            .join(format!("{name}.toml"));
-        if community_path.exists() {
-            match std::fs::read_to_string(&community_path) {
                 Ok(content) => {
-                    if content.len() > MAX_PROFILE_SIZE {
-                        tracing::warn!(
-                            "Community profile at {:?} exceeds 1 MB limit ({} bytes), falling back to embedded",
-                            community_path,
-                            content.len()
-                        );
-                    } else {
-                        return Some(content);
-                    }
+                    self.record(&path);
+                    return Some(content);
                 }
                 Err(e) => {
+                    if strict {
+                        self.unreadable.set(true);
+                    }
                     tracing::warn!(
-                        "Failed to read community profile at {:?}: {}. Falling back to embedded catalog.",
-                        community_path,
-                        e
+                        "Failed to read {what} at {:?}: {e}. Falling back to embedded catalog.",
+                        path
                     );
                 }
             }
@@ -169,7 +260,14 @@ fn register_profile_credential_names(resolved: &ResolvedProfile) {
 
 impl TomlProfileResolver {
     pub fn new(active_name: &str, config_dir: PathBuf) -> Result<Self, ProfileError> {
-        Self::build(active_name, config_dir, false)
+        Self::build(active_name, config_dir, false, false)
+    }
+
+    /// Whether `active_name` resolves with STRICT file lookup (only a genuine NotFound
+    /// moves to the next source). `init` uses it before offering to sign in: the channel
+    /// feature check is not part of it (init keeps such a profile), file trust is.
+    pub fn resolves_strictly(active_name: &str, config_dir: PathBuf) -> bool {
+        Self::build(active_name, config_dir, true, false).is_ok()
     }
 
     /// Story C-12 (AC1): the resolver `rustain init` starts with. A channel
@@ -178,15 +276,21 @@ impl TomlProfileResolver {
     /// error is fatal exactly as in [`Self::new`], which startup uses for every
     /// other command, the daemon included.
     pub fn new_for_init(active_name: &str, config_dir: PathBuf) -> Result<Self, ProfileError> {
-        Self::build(active_name, config_dir, true)
+        Self::build(active_name, config_dir, true, true)
     }
 
     fn build(
         active_name: &str,
         config_dir: PathBuf,
         tolerate_uncompiled_channel: bool,
+        lenient_files: bool,
     ) -> Result<Self, ProfileError> {
         let source = FileSystemProfileSource::new(config_dir.clone());
+        let source = if lenient_files {
+            source.lenient()
+        } else {
+            source
+        };
         let catalog = AdapterCatalog;
         let loader = ProfileLoader::new(&catalog, &source);
         let mut resolved = if tolerate_uncompiled_channel {
@@ -194,6 +298,16 @@ impl TomlProfileResolver {
         } else {
             loader.load(active_name)?
         };
+        // A profile file that is present but unreadable (a dangling symlink, bad
+        // permissions) is an error, never a quiet fall back to the built-in profile.
+        if source.unreadable.get() {
+            return Err(ProfileError::Parse {
+                path: config_dir.join(format!("{active_name}.toml")),
+                reason: "a profile file exists but cannot be read; refusing to substitute the \
+                         built-in profile"
+                    .to_owned(),
+            });
+        }
 
         // Story 17.4a: A2A config is parsed even without the feature so a
         // configured peer can fail loud instead of disappearing.
@@ -306,6 +420,8 @@ impl TomlProfileResolver {
 
         Ok(Self {
             resolved,
+            source_files: source.files_read(),
+            source_verified: source.verified(),
             config_dir,
             preview_warning_emitted: OnceLock::new(),
             mcp_config_notices,
@@ -336,6 +452,14 @@ impl TomlProfileResolver {
 impl ProfileResolver for TomlProfileResolver {
     fn resolve_active(&self) -> Option<ResolvedProfile> {
         Some(self.resolved.clone())
+    }
+
+    fn source_files(&self) -> Vec<PathBuf> {
+        self.source_files.clone()
+    }
+
+    fn source_verified(&self) -> bool {
+        self.source_verified
     }
 
     fn list_profiles(&self) -> Vec<ProfileDescriptor> {
@@ -559,6 +683,157 @@ mod tests {
         let tmpdir = make_tempdir();
         let result = TomlProfileResolver::new("nonexistent", tmpdir.path().to_path_buf());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_selected_profile_that_is_unreadable_oversized_or_not_utf8_is_never_replaced_by_the_builtin()
+     {
+        // Control: the built-in `coding` loads from an empty directory.
+        assert!(TomlProfileResolver::new("coding", make_tempdir().path().to_path_buf()).is_ok());
+        let refused = |write: &dyn Fn(&std::path::Path)| {
+            let dir = make_tempdir();
+            write(&dir.path().join("coding.toml"));
+            TomlProfileResolver::new("coding", dir.path().to_path_buf()).is_err()
+        };
+        // Not UTF-8.
+        assert!(refused(
+            &|path| std::fs::write(path, [0xff, 0xfe, 0x00]).unwrap()
+        ));
+        // Over the size limit (the selected name is resolved strictly).
+        assert!(refused(&|path| {
+            std::fs::write(
+                path,
+                format!("name = \"coding\"\n#{}\n", "x".repeat(MAX_PROFILE_SIZE)),
+            )
+            .unwrap()
+        }));
+        // Unreadable (permissions); skipped for a user who ignores them.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = make_tempdir();
+            let path = dir.path().join("coding.toml");
+            std::fs::write(&path, "name = \"coding\"\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o0)).unwrap();
+            if std::fs::File::open(&path).is_err() {
+                assert!(TomlProfileResolver::new("coding", dir.path().to_path_buf()).is_err());
+            }
+            // An unsearchable profiles directory is an error, not "absent".
+            let locked = make_tempdir();
+            std::fs::set_permissions(locked.path(), std::fs::Permissions::from_mode(0o0)).unwrap();
+            if std::fs::symlink_metadata(locked.path().join("coding.toml"))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+            {
+                assert!(TomlProfileResolver::new("coding", locked.path().to_path_buf()).is_err());
+            }
+            std::fs::set_permissions(locked.path(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        // Every profile of the chain is strict: the embedded `coding` extends `base`, and an
+        // oversized, non-UTF-8 or dangling USER `base` refuses the load.
+        for write in [
+            &(|path: &std::path::Path| {
+                std::fs::write(
+                    path,
+                    format!("name = \"base\"\n#{}\n", "x".repeat(MAX_PROFILE_SIZE)),
+                )
+                .unwrap()
+            }) as &dyn Fn(&std::path::Path),
+            &|path: &std::path::Path| std::fs::write(path, [0xff, 0xfe]).unwrap(),
+            #[cfg(unix)]
+            &|path: &std::path::Path| {
+                std::os::unix::fs::symlink("/nonexistent/base.toml", path).unwrap()
+            },
+        ] {
+            let dir = make_tempdir();
+            write(&dir.path().join("base.toml"));
+            assert!(TomlProfileResolver::new("coding", dir.path().to_path_buf()).is_err());
+        }
+        // Reading profiles as DATA (init's channel step) keeps the lenient lookup:
+        // oversized falls back to the built-in profile.
+        let dir = make_tempdir();
+        std::fs::write(
+            dir.path().join("coding.toml"),
+            format!("name = \"coding\"\n#{}\n", "x".repeat(MAX_PROFILE_SIZE)),
+        )
+        .unwrap();
+        let lenient = FileSystemProfileSource::new(dir.path().to_path_buf()).lenient();
+        assert!(lenient.get("coding").is_some() && !lenient.unreadable.get());
+        assert!(TomlProfileResolver::new_for_init("coding", dir.path().to_path_buf()).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unresolvable_profiles_directory_is_refused_but_a_fresh_install_starts() {
+        // A fresh install (no profile directory entries at all) still resolves built-ins.
+        let fresh = make_tempdir();
+        assert!(TomlProfileResolver::new("coding", fresh.path().to_path_buf()).is_ok());
+
+        // A dangling `community` directory link hides community profiles: refuse.
+        let dangling = make_tempdir();
+        std::os::unix::fs::symlink("/nonexistent/community", dangling.path().join("community"))
+            .unwrap();
+        assert!(TomlProfileResolver::new("coding", dangling.path().to_path_buf()).is_err());
+
+        // A file where the `community` directory should be (ENOTDIR).
+        let file = make_tempdir();
+        std::fs::write(file.path().join("community"), "x").unwrap();
+        assert!(TomlProfileResolver::new("coding", file.path().to_path_buf()).is_err());
+
+        // A dangling link as the profiles (config) directory itself.
+        let parent = make_tempdir();
+        let link = parent.path().join("profiles");
+        std::os::unix::fs::symlink("/nonexistent/profiles", &link).unwrap();
+        assert!(TomlProfileResolver::new("coding", link).is_err());
+
+        // A resolving directory link is fine.
+        let real = make_tempdir();
+        let good = parent.path().join("good");
+        std::os::unix::fs::symlink(real.path(), &good).unwrap();
+        assert!(TomlProfileResolver::new("coding", good).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_profile_symlink_never_falls_through_to_the_builtin_profile() {
+        let dir = make_tempdir();
+        // Control: no file at all uses the built-in `coding`.
+        assert!(TomlProfileResolver::new("coding", dir.path().to_path_buf()).is_ok());
+        std::os::unix::fs::symlink("/nonexistent/target.toml", dir.path().join("coding.toml"))
+            .unwrap();
+        let error = TomlProfileResolver::new("coding", dir.path().to_path_buf())
+            .err()
+            .expect("a present but unreadable profile is refused");
+        assert!(error.to_string().contains("cannot be read"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_files_name_the_file_the_descriptor_really_opened_and_the_whole_extends_chain() {
+        let profiles = make_tempdir();
+        let elsewhere = make_tempdir();
+        let toml = "name = \"custom-coding\"\nextends = \"inherited\"\n[persona]\n\
+                    adapter = \"personal-assistant\"\n[memory]\nadapter = \"daily-log\"\n\
+                    [session]\nadapter = \"workspace\"\n[tools]\nadapter = \"builtin-full\"\n";
+        let real = elsewhere.path().join("real.toml");
+        std::fs::write(&real, toml).unwrap();
+        std::os::unix::fs::symlink(&real, profiles.path().join("custom-coding.toml")).unwrap();
+        // The inherited ancestor is a plain file in the profiles directory.
+        std::fs::write(
+            profiles.path().join("inherited.toml"),
+            "name = \"inherited\"\nextends = \"base\"\n[persona]\nadapter = \"personal-assistant\"\n",
+        )
+        .unwrap();
+        let resolver =
+            TomlProfileResolver::new("custom-coding", profiles.path().to_path_buf()).unwrap();
+        let files = resolver.source_files();
+        let real = std::fs::canonicalize(&real).unwrap();
+        assert!(files.contains(&real), "the symlink target is reported");
+        assert!(files.contains(&profiles.path().join("inherited.toml")));
+        // An embedded profile reads no file.
+        let embedded =
+            TomlProfileResolver::new("coding", make_tempdir().path().to_path_buf()).unwrap();
+        assert!(embedded.source_files().is_empty());
     }
 
     #[test]

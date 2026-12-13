@@ -163,7 +163,7 @@ impl From<std::io::Error> for SaveError {
 /// Resolve `requested` the way startup and the daemon do and decide where a
 /// channel edit for it may go. Reads only; never writes.
 pub fn inspect(profiles_dir: &Path, requested: &str) -> Target {
-    let source = FileSystemProfileSource::new(profiles_dir.to_path_buf());
+    let source = FileSystemProfileSource::new(profiles_dir.to_path_buf()).lenient();
     let loaded =
         ProfileLoader::new(&AdapterCatalog, &source).load_ignoring_channel_feature(requested);
     let current = loaded.as_ref().map_or(CurrentChannel::Terminal, |profile| {
