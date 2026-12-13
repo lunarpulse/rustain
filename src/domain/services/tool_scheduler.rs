@@ -20,6 +20,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::domain::events::ToolProgressEvent;
+use crate::domain::models::hooks::{HookAdmission, HookOutcome, HookPhase, HookRequest};
 use crate::domain::models::tool_call::{
     ApprovalSource, ToolCall, ToolCallRequest, ToolCallResult, ToolCallTransition,
 };
@@ -78,6 +79,9 @@ pub struct ToolScheduler {
     /// Installed once by a host that explicitly resolved the operator's registration;
     /// every other scheduler leaves it empty and no hook can run through it.
     hooks: std::sync::OnceLock<Arc<dyn crate::domain::ports::HookRunner>>,
+    /// Operator-facing notices from hook phases (a failed `after_tool` report), drained by the
+    /// turn after each batch. Reported beside the tool result, never inside it.
+    hook_notes: std::sync::Mutex<Vec<String>>,
     #[cfg(any(test, feature = "test-instrumentation"))]
     approval_resume_change: RwLock<Option<ApprovalResumeChange>>,
 }
@@ -108,6 +112,7 @@ impl ToolScheduler {
             progress_tx: RwLock::new(None),
             publish_results: std::sync::atomic::AtomicBool::new(true),
             hooks: std::sync::OnceLock::new(),
+            hook_notes: std::sync::Mutex::new(Vec::new()),
             #[cfg(any(test, feature = "test-instrumentation"))]
             approval_resume_change: RwLock::new(None),
         })
@@ -150,6 +155,11 @@ impl ToolScheduler {
     /// The turn's hook runner, if the host installed one.
     pub(crate) fn hooks(&self) -> Option<&Arc<dyn crate::domain::ports::HookRunner>> {
         self.hooks.get()
+    }
+
+    /// Notices the hook phases left since the last call.
+    pub(crate) fn take_hook_notes(&self) -> Vec<String> {
+        std::mem::take(&mut *self.hook_notes.lock().unwrap())
     }
 
     pub async fn set_progress_tx(&self, tx: Option<mpsc::UnboundedSender<ToolProgressEvent>>) {
@@ -266,9 +276,15 @@ impl ToolScheduler {
         bound: Option<ToolExecutionBound<'_>>,
         task_context: crate::domain::models::TaskCallContext,
     ) -> Vec<ToolCall> {
-        let all_parallel = batch
-            .iter()
-            .all(|req| self.tools.is_parallel_safe(&req.tool_name));
+        // Only a batch with an applicable tool hook is serialized; every other batch keeps the
+        // scheduler's parallel-safe fast path.
+        let tool_hooks = self.hooks.get().is_some_and(|hooks| {
+            hooks.is_registered(HookPhase::BeforeTool) || hooks.is_registered(HookPhase::AfterTool)
+        });
+        let all_parallel = !tool_hooks
+            && batch
+                .iter()
+                .all(|req| self.tools.is_parallel_safe(&req.tool_name));
         let skill_owned = skill_restriction.cloned();
         let agent_owned = agent_restriction.cloned();
 
@@ -555,6 +571,83 @@ impl ToolScheduler {
             }
         };
 
+        // Story 23.2b: the operator's before-tool check, after policy and approval (neither
+        // authorizes the other). It guards one approved call: a check that does not pass ends
+        // the call with one terminal error — no `Executing`, no invocation, no after-tool check.
+        // The admission facts are re-read after every wait the check itself introduces, so a mode,
+        // taint or restriction change that arrived meanwhile wins over an earlier decision.
+        let tool_hooks = self.hooks.get().cloned();
+        let hook_admission: Arc<dyn Fn() -> HookAdmission + Send + Sync> = {
+            let security = Arc::clone(&self.security);
+            let restricted = skill_restriction.is_some() || agent_restriction.is_some();
+            let tainted = provenance == crate::domain::models::ProvenanceTag::SelfOriginated;
+            Arc::new(move || {
+                HookAdmission::evaluate(security.current_mode(), route, tainted, restricted)
+            })
+        };
+        if let Some(runner) = tool_hooks
+            .as_ref()
+            .filter(|runner| runner.is_registered(HookPhase::BeforeTool))
+        {
+            let mut pre_passed = false;
+            loop {
+                match (hook_admission(), pre_passed) {
+                    (HookAdmission::Eligible, false) => {
+                        let outcome = runner
+                            .run(HookRequest {
+                                phase: HookPhase::BeforeTool,
+                                cancel: cancel.clone(),
+                                deadline: bound.and_then(|bound| bound.deadline),
+                                admission: Arc::clone(&hook_admission),
+                            })
+                            .await;
+                        match outcome {
+                            HookOutcome::Passed => pre_passed = true,
+                            HookOutcome::NotConfigured | HookOutcome::NotApplicable(_) => break,
+                            HookOutcome::Cancelled => {
+                                return self.terminal(
+                                    &conversation_id,
+                                    ToolCall::Cancelled {
+                                        id,
+                                        request: req,
+                                        reason: "cancelled-during-before-tool-check".into(),
+                                    },
+                                );
+                            }
+                            blocked => {
+                                return self.terminal(
+                                    &conversation_id,
+                                    ToolCall::Error {
+                                        id,
+                                        request: req,
+                                        error: format!(
+                                            "Blocked by the operator's before-tool check: {}",
+                                            blocked.reason()
+                                        ),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    (HookAdmission::Eligible, true) | (HookAdmission::Ineligible(_), false) => {
+                        break;
+                    }
+                    (HookAdmission::Ineligible(_), true) => {
+                        return self.terminal(
+                            &conversation_id,
+                            ToolCall::Error {
+                                id,
+                                request: req,
+                                error: "The turn's authority changed while the before-tool check \
+                                        ran, so the call was not run"
+                                    .into(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
         // Phase 4: Executing
         let started_ms = chrono::Utc::now().timestamp_millis();
         let call = ToolCall::Executing {
@@ -665,6 +758,36 @@ impl ToolScheduler {
                     reason: "cancelled-during-publication".into(),
                 },
             );
+        }
+
+        // Story 23.2b: the operator's after-tool check reports on a real, settled invocation
+        // (a tool-reported error included), once. A failure is reported beside the result and
+        // never alters it, its error, its attachments or its effects.
+        if let Some(runner) = tool_hooks
+            .as_ref()
+            .filter(|runner| runner.is_registered(HookPhase::AfterTool))
+            && !cancel.is_cancelled()
+            && !matches!(exec, Err(crate::domain::errors::ToolError::Cancelled))
+        {
+            let outcome = runner
+                .run(HookRequest {
+                    phase: HookPhase::AfterTool,
+                    cancel: cancel.clone(),
+                    deadline: bound.and_then(|bound| bound.deadline),
+                    admission: Arc::clone(&hook_admission),
+                })
+                .await;
+            if !matches!(
+                outcome,
+                HookOutcome::Passed | HookOutcome::NotConfigured | HookOutcome::NotApplicable(_)
+            ) {
+                self.hook_notes.lock().unwrap().push(format!(
+                    "{}the after-tool check for {} did not pass: {}",
+                    crate::domain::models::hooks::NOTICE_PREFIX,
+                    req.tool_name,
+                    outcome.reason()
+                ));
+            }
         }
 
         // Phase 5: Terminal
@@ -1313,5 +1436,551 @@ mod tests {
         cancel.cancel();
         let terminal = task.await.unwrap();
         assert!(matches!(terminal.as_slice(), [ToolCall::Cancelled { .. }]));
+    }
+
+    // ---- Story 23.2b: the operator's tool-call hook phases ---------------------------------
+
+    use crate::domain::models::PermissionMode;
+    use crate::domain::models::hooks::{HookEvidence, HookFailure};
+    use crate::domain::ports::HookUnsettled;
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A runner whose settled outcomes are scripted per phase (a port double: the real
+    /// confined runner is proved against the kernel in `adapters::hooks`). Records every phase
+    /// it was asked to run and may run a side effect at that moment.
+    struct Scripted {
+        phases: Vec<HookPhase>,
+        outcomes: Mutex<HashMap<HookPhase, VecDeque<HookOutcome>>>,
+        calls: Mutex<Vec<HookPhase>>,
+        on_run: Box<dyn Fn(HookPhase) + Send + Sync>,
+    }
+
+    impl Scripted {
+        fn new(phases: &[HookPhase]) -> Arc<Self> {
+            Arc::new(Self {
+                phases: phases.to_vec(),
+                outcomes: Mutex::new(HashMap::new()),
+                calls: Mutex::new(Vec::new()),
+                on_run: Box::new(|_| {}),
+            })
+        }
+
+        fn with(
+            phases: &[HookPhase],
+            outcome: (HookPhase, HookOutcome),
+            on_run: impl Fn(HookPhase) + Send + Sync + 'static,
+        ) -> Arc<Self> {
+            let runner = Arc::new(Self {
+                phases: phases.to_vec(),
+                outcomes: Mutex::new(HashMap::new()),
+                calls: Mutex::new(Vec::new()),
+                on_run: Box::new(on_run),
+            });
+            runner
+                .outcomes
+                .lock()
+                .unwrap()
+                .entry(outcome.0)
+                .or_default()
+                .push_back(outcome.1);
+            runner
+        }
+
+        fn calls(&self) -> Vec<HookPhase> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl crate::domain::ports::HookRunner for Scripted {
+        fn is_registered(&self, phase: HookPhase) -> bool {
+            self.phases.contains(&phase)
+        }
+        async fn run(&self, request: HookRequest) -> HookOutcome {
+            self.calls.lock().unwrap().push(request.phase);
+            // The admission facts at the spawn instant, as the real runner reads them.
+            if let HookAdmission::Ineligible(why) = (request.admission)() {
+                return HookOutcome::NotApplicable(why);
+            }
+            (self.on_run)(request.phase);
+            self.outcomes
+                .lock()
+                .unwrap()
+                .get_mut(&request.phase)
+                .and_then(VecDeque::pop_front)
+                .unwrap_or(HookOutcome::Passed)
+        }
+        async fn stop_and_join(&self) -> Result<(), HookUnsettled> {
+            Ok(())
+        }
+    }
+
+    /// A security double whose mode can change while a check runs.
+    struct LiveMode(Mutex<PermissionMode>);
+
+    #[async_trait]
+    impl SecurityPort for LiveMode {
+        fn current_mode(&self) -> PermissionMode {
+            *self.0.lock().unwrap()
+        }
+        fn check_blocklist(
+            &self,
+            _command: &str,
+        ) -> Result<(), crate::domain::errors::PermissionError> {
+            Ok(())
+        }
+        fn check_workspace_access(
+            &self,
+            _path: &std::path::Path,
+            _op: crate::domain::models::FileOperation,
+        ) -> Result<crate::domain::models::PathAccessType, crate::domain::errors::PermissionError>
+        {
+            Ok(crate::domain::models::PathAccessType::Workspace)
+        }
+        fn set_mode(&self, mode: PermissionMode) {
+            *self.0.lock().unwrap() = mode;
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Behavior {
+        Succeeds,
+        ReportsAnError,
+        Fails,
+        Cancels,
+    }
+
+    /// Counts invocations and the most that ever ran at once.
+    struct Probe {
+        executed: AtomicUsize,
+        active: AtomicUsize,
+        max_active: AtomicUsize,
+        behavior: Mutex<Behavior>,
+    }
+
+    impl Probe {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                executed: AtomicUsize::new(0),
+                active: AtomicUsize::new(0),
+                max_active: AtomicUsize::new(0),
+                behavior: Mutex::new(Behavior::Succeeds),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl ToolSetPort for Probe {
+        fn available_tools(&self) -> Vec<ToolDefinition> {
+            MockToolSet {
+                parallel_safe: true,
+                delay_ms: 0,
+            }
+            .available_tools()
+        }
+        async fn execute(
+            &self,
+            _: &str,
+            _: serde_json::Value,
+            _: CancellationToken,
+        ) -> Result<ToolResult, ToolError> {
+            self.executed.fetch_add(1, Ordering::SeqCst);
+            let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            let behavior = *self.behavior.lock().unwrap();
+            match behavior {
+                Behavior::Succeeds | Behavior::ReportsAnError => Ok(ToolResult {
+                    tool_use_id: String::new(),
+                    content: if matches!(behavior, Behavior::ReportsAnError) {
+                        "tool-reported".into()
+                    } else {
+                        "ok".into()
+                    },
+                    is_error: matches!(behavior, Behavior::ReportsAnError),
+                    images: vec![],
+                }),
+                Behavior::Fails => Err(ToolError::ExecutionFailed("boom".into())),
+                Behavior::Cancels => Err(ToolError::Cancelled),
+            }
+        }
+    }
+
+    fn hooked(
+        mode: PermissionMode,
+        runner: Arc<Scripted>,
+    ) -> (Arc<ToolScheduler>, Arc<Probe>, Arc<LiveMode>) {
+        let security = Arc::new(LiveMode(Mutex::new(mode)));
+        let tools = Probe::new();
+        let scheduler = ToolScheduler::new(
+            security.clone(),
+            tools.clone(),
+            ApprovalRuntime::new(16, Arc::new(crate::adapters::noop::NoOpApprovalPersistence)),
+            16,
+        );
+        scheduler.install_hooks(runner);
+        (scheduler, tools, security)
+    }
+
+    fn request(id: &str) -> ToolCallRequest {
+        ToolCallRequest {
+            id: id.into(),
+            tool_name: "Read".into(),
+            input: serde_json::json!({"file_path": "/tmp/hook-probe.txt"}),
+        }
+    }
+
+    async fn one(
+        scheduler: &Arc<ToolScheduler>,
+        req: ToolCallRequest,
+        provenance: crate::domain::models::ProvenanceTag,
+        route: Option<crate::domain::models::turn::TurnRoute>,
+        cancel: CancellationToken,
+    ) -> (ToolCall, Vec<ToolCall>) {
+        let mut rx = scheduler.subscribe();
+        let call = scheduler
+            .clone()
+            .run_one(
+                ApprovalSource::ForegroundTurn {
+                    conversation_id: "c1".into(),
+                },
+                req,
+                cancel,
+                None,
+                None,
+                provenance,
+                route,
+                None,
+                crate::domain::models::TaskCallContext::default(),
+            )
+            .await;
+        let mut transitions = Vec::new();
+        while let Ok(t) = rx.try_recv() {
+            transitions.push(t.call);
+        }
+        (call, transitions)
+    }
+
+    const LOCAL: Option<crate::domain::models::turn::TurnRoute> =
+        Some(crate::domain::models::turn::TurnRoute::Interactive);
+
+    fn user() -> crate::domain::models::ProvenanceTag {
+        crate::domain::models::ProvenanceTag::UserOriginated
+    }
+
+    #[tokio::test]
+    async fn a_before_check_that_does_not_pass_ends_the_call_with_one_terminal_and_no_effect() {
+        let evidence = HookEvidence::default();
+        for outcome in [
+            HookOutcome::QualityFailed(evidence),
+            HookOutcome::InfrastructureFailed(HookFailure::DeadlineExceeded),
+            HookOutcome::Refused(crate::domain::models::hooks::HookRefusal::ExecutableChanged),
+        ] {
+            let runner = Scripted::with(
+                &[HookPhase::BeforeTool, HookPhase::AfterTool],
+                (HookPhase::BeforeTool, outcome.clone()),
+                |_| {},
+            );
+            let (scheduler, tools, _) = hooked(PermissionMode::Yolo, runner.clone());
+            let (call, transitions) = one(
+                &scheduler,
+                request("t1"),
+                user(),
+                LOCAL,
+                CancellationToken::new(),
+            )
+            .await;
+            let ToolCall::Error { error, .. } = &call else {
+                panic!("{outcome:?}: {call:?}");
+            };
+            assert!(error.contains("before-tool check"), "{error}");
+            assert_eq!(
+                tools.executed.load(Ordering::SeqCst),
+                0,
+                "{outcome:?}: no invocation"
+            );
+            assert_eq!(
+                runner.calls(),
+                [HookPhase::BeforeTool],
+                "{outcome:?}: no post"
+            );
+            assert!(
+                !transitions
+                    .iter()
+                    .any(|t| matches!(t, ToolCall::Executing { .. })),
+                "{outcome:?}: no Executing"
+            );
+            assert_eq!(
+                transitions.iter().filter(|t| t.is_terminal()).count(),
+                1,
+                "{outcome:?}: one terminal"
+            );
+        }
+        // A cancellation during the check is one cancelled terminal, still no effect.
+        let runner = Scripted::with(
+            &[HookPhase::BeforeTool],
+            (HookPhase::BeforeTool, HookOutcome::Cancelled),
+            |_| {},
+        );
+        let (scheduler, tools, _) = hooked(PermissionMode::Yolo, runner);
+        let (call, _) = one(
+            &scheduler,
+            request("t1"),
+            user(),
+            LOCAL,
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(call, ToolCall::Cancelled { .. }), "{call:?}");
+        assert_eq!(tools.executed.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_passing_before_check_admits_one_invocation_and_the_after_check_runs_once() {
+        for behavior in [
+            Behavior::Succeeds,
+            Behavior::ReportsAnError,
+            Behavior::Fails,
+        ] {
+            let runner = Scripted::new(&[HookPhase::BeforeTool, HookPhase::AfterTool]);
+            let (scheduler, tools, _) = hooked(PermissionMode::Yolo, runner.clone());
+            *tools.behavior.lock().unwrap() = behavior;
+            let (_, _) = one(
+                &scheduler,
+                request("t1"),
+                user(),
+                LOCAL,
+                CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(tools.executed.load(Ordering::SeqCst), 1, "{behavior:?}");
+            assert_eq!(
+                runner.calls(),
+                [HookPhase::BeforeTool, HookPhase::AfterTool],
+                "{behavior:?}: pre once, post once, in order"
+            );
+        }
+        // A cancelled invocation is not a settled invocation: no report.
+        let runner = Scripted::new(&[HookPhase::AfterTool]);
+        let (scheduler, tools, _) = hooked(PermissionMode::Yolo, runner.clone());
+        *tools.behavior.lock().unwrap() = Behavior::Cancels;
+        let (_, _) = one(
+            &scheduler,
+            request("t1"),
+            user(),
+            LOCAL,
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(runner.calls().is_empty(), "no post for a cancelled call");
+    }
+
+    #[tokio::test]
+    async fn a_failing_after_check_is_reported_beside_the_result_and_never_alters_it() {
+        let control = {
+            let (scheduler, _, _) = hooked(PermissionMode::Yolo, Scripted::new(&[]));
+            one(
+                &scheduler,
+                request("t1"),
+                user(),
+                LOCAL,
+                CancellationToken::new(),
+            )
+            .await
+            .0
+        };
+        let runner = Scripted::with(
+            &[HookPhase::AfterTool],
+            (
+                HookPhase::AfterTool,
+                HookOutcome::InfrastructureFailed(HookFailure::UnclassifiedExit {
+                    code: 7,
+                    diagnostic: "post broke".into(),
+                }),
+            ),
+            |_| {},
+        );
+        let (scheduler, _, _) = hooked(PermissionMode::Yolo, runner);
+        let (call, _) = one(
+            &scheduler,
+            request("t1"),
+            user(),
+            LOCAL,
+            CancellationToken::new(),
+        )
+        .await;
+        let (ToolCall::Success { result: kept, .. }, ToolCall::Success { result: plain, .. }) =
+            (&call, &control)
+        else {
+            panic!("{call:?} / {control:?}");
+        };
+        assert_eq!(kept.output, plain.output);
+        assert_eq!(kept.is_error, plain.is_error);
+        assert_eq!(kept.images, plain.images);
+        let notes = scheduler.take_hook_notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("after-tool check") && notes[0].contains("post broke"),
+            "{notes:?}"
+        );
+        assert!(scheduler.take_hook_notes().is_empty(), "drained once");
+    }
+
+    #[tokio::test]
+    async fn contexts_that_admit_no_hook_run_the_call_exactly_as_without_one() {
+        use crate::domain::models::ProvenanceTag::SelfOriginated;
+        use crate::domain::models::turn::TurnRoute;
+        let cases: [(
+            &str,
+            PermissionMode,
+            crate::domain::models::ProvenanceTag,
+            Option<TurnRoute>,
+        ); 4] = [
+            ("plan mode", PermissionMode::Plan, user(), LOCAL),
+            ("peer-tainted", PermissionMode::Yolo, SelfOriginated, LOCAL),
+            (
+                "remote peer",
+                PermissionMode::Yolo,
+                user(),
+                Some(TurnRoute::RemotePeer),
+            ),
+            (
+                "delegated",
+                PermissionMode::Yolo,
+                user(),
+                Some(TurnRoute::Subagent),
+            ),
+        ];
+        for (name, mode, provenance, route) in cases {
+            let runner = Scripted::with(
+                &[HookPhase::BeforeTool, HookPhase::AfterTool],
+                (
+                    HookPhase::BeforeTool,
+                    HookOutcome::InfrastructureFailed(HookFailure::DeadlineExceeded),
+                ),
+                |_| {},
+            );
+            let (scheduler, tools, _) = hooked(mode, runner.clone());
+            let (call, _) = one(
+                &scheduler,
+                request("t1"),
+                provenance,
+                route,
+                CancellationToken::new(),
+            )
+            .await;
+            assert!(matches!(call, ToolCall::Success { .. }), "{name}: {call:?}");
+            assert_eq!(
+                tools.executed.load(Ordering::SeqCst),
+                1,
+                "{name}: ordinary behaviour kept"
+            );
+            // Not a refusal and not a pass: the before-check is never even asked for.
+            assert!(
+                !runner.calls().contains(&HookPhase::BeforeTool),
+                "{name}: {:?}",
+                runner.calls()
+            );
+            assert!(scheduler.take_hook_notes().is_empty(), "{name}");
+        }
+        // Control for the table: the same failing script blocks an eligible call.
+        let runner = Scripted::with(
+            &[HookPhase::BeforeTool],
+            (
+                HookPhase::BeforeTool,
+                HookOutcome::InfrastructureFailed(HookFailure::DeadlineExceeded),
+            ),
+            |_| {},
+        );
+        let (scheduler, tools, _) = hooked(PermissionMode::Yolo, runner);
+        let (call, _) = one(
+            &scheduler,
+            request("t1"),
+            user(),
+            LOCAL,
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(call, ToolCall::Error { .. }));
+        assert_eq!(tools.executed.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_mode_change_while_the_before_check_ran_blocks_the_dispatch() {
+        let security_slot: Arc<Mutex<Option<Arc<LiveMode>>>> = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&security_slot);
+        let runner = Scripted::with(
+            &[HookPhase::BeforeTool],
+            (HookPhase::BeforeTool, HookOutcome::Passed),
+            move |_| {
+                // The operator switches to Plan while the check is running.
+                if let Some(security) = slot.lock().unwrap().as_ref() {
+                    security.set_mode(PermissionMode::Plan);
+                }
+            },
+        );
+        let (scheduler, tools, security) = hooked(PermissionMode::Yolo, runner);
+        *security_slot.lock().unwrap() = Some(security);
+        let (call, transitions) = one(
+            &scheduler,
+            request("t1"),
+            user(),
+            LOCAL,
+            CancellationToken::new(),
+        )
+        .await;
+        let ToolCall::Error { error, .. } = &call else {
+            panic!("{call:?}");
+        };
+        assert!(error.contains("authority changed"), "{error}");
+        assert_eq!(
+            tools.executed.load(Ordering::SeqCst),
+            0,
+            "passing check, still no dispatch"
+        );
+        assert!(
+            !transitions
+                .iter()
+                .any(|t| matches!(t, ToolCall::Executing { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_batch_with_an_applicable_tool_hook_is_serialized() {
+        async fn peak(runner: Arc<Scripted>) -> usize {
+            let (scheduler, tools, _) = hooked(PermissionMode::Yolo, runner);
+            let batch = (0..3).map(|i| request(&format!("t{i}"))).collect();
+            let done = scheduler
+                .clone()
+                .schedule_with_provenance_and_restriction(
+                    ApprovalSource::ForegroundTurn {
+                        conversation_id: "c1".into(),
+                    },
+                    batch,
+                    CancellationToken::new(),
+                    None,
+                    None,
+                    crate::domain::models::ProvenanceTag::UserOriginated,
+                    LOCAL,
+                )
+                .await;
+            assert_eq!(done.len(), 3);
+            tools.max_active.load(Ordering::SeqCst)
+        }
+        assert_eq!(
+            peak(Scripted::new(&[])).await,
+            3,
+            "ordinary batches stay parallel"
+        );
+        assert_eq!(
+            peak(Scripted::new(&[HookPhase::OnStop])).await,
+            3,
+            "a stop-only registration does not serialize tool batches"
+        );
+        assert_eq!(peak(Scripted::new(&[HookPhase::BeforeTool])).await, 1);
+        assert_eq!(peak(Scripted::new(&[HookPhase::AfterTool])).await, 1);
     }
 }

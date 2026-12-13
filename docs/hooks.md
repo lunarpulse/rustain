@@ -75,8 +75,8 @@ The check and everything it starts run under the enforcing sandbox, or not at al
 is not a switch for an arbitrary interpreter, wrapper or project script.
 
 For `ask`, a check that does not pass means the turn is **not** reported as completed: `ask` prints
-`The end-of-turn check did not pass (<reason>)` and exits non-zero. (Repair of a failed assertion:
-see "Stop gate and one repair".)
+`The end-of-turn check did not pass (<reason>)` and exits non-zero. Only a failed *assertion* of the trusted
+driver can buy one repair (next section); every other non-pass is final.
 
 ## Worked example: the price transform
 
@@ -95,3 +95,52 @@ see "Stop gate and one repair".)
 
 Missing requirements give an actionable refusal; no compiler, package registry or network is needed at
 hook time. This setup is an example, not an executable allowlist.
+
+## Phases and what they do
+
+| Phase | When | Effect of a non-pass |
+|---|---|---|
+| `before_tool` | after policy and approval of a scheduler-managed tool call, before it runs | the call ends with one error result (`Blocked by the operator's before-tool check: ...`); no `Executing`, no invocation, no `after_tool` check |
+| `after_tool` | once after a real, settled invocation (a tool-reported error counts; a cancelled call does not) | reported beside the result on stderr (`Hook: the after-tool check for <tool> did not pass: ...`); the tool result, its error, attachments and effects are never altered |
+| `on_stop` | a genuine end of turn, after the response's usage was settled in the ledger | the turn is not reported as completed; a failed assertion may buy one repair |
+
+- Approval and the check are independent: a declined or denied call runs no check, and a passing check never
+  approves a call. `AskUserQuestion` and other protocol-only inputs have no check.
+- A batch is run one call at a time only when it has an applicable `before_tool`/`after_tool` check; other batches keep
+  their parallel fast path.
+- A check is admitted only for a locally initiated interactive turn outside Plan mode (`--dry-run` is Plan mode),
+  with no skill or agent tool restriction and no peer-derived material in the turn's context. That is checked
+  again at the instant the check would start; if the mode changed while the `before_tool` check ran, the call
+  does not run. An inapplicable turn simply runs without the check (not a refusal, not a pass).
+- Handoffs (a tool-use stop), a response cut off by the token limit, a disconnect, a cancellation, a spent limit
+  (`--max-turns`, `--max-duration`, `--max-cost`) and a failed usage-ledger append never run the stop check.
+
+## Stop gate and one repair
+
+When the trusted `driver-v1` driver reports a **failed assertion** at the end of a turn:
+
+1. the response so far is folded into the session, followed by a separate user-role entry, labelled
+   *Untrusted output of the operator's end-of-turn check*, holding the driver's bounded report (label, framing
+   and both output streams together are at most 8 KiB). It is data for the model, not an instruction and not a
+   grant;
+2. the fold is saved to the session store; only after the save succeeds is exactly **one** more provider request
+   made. A failed save, an interrupt, a deadline, or a change of Plan mode or other authority in the meantime
+   means no further request and a non-success exit, and nothing partial is left in the stored session;
+3. the request is charged like any other: `--max-turns`, `--max-cost`, the daily budget, accounting,
+   `--max-duration` and cancellation all apply, and the tighter one wins;
+4. the repaired end is checked again; if the assertion fails again the turn ends as not completed (no second
+   repair). Reloading the session (`--session <id>`) reproduces exactly the messages that were sent.
+
+A generic command, a driver that could not reach a verdict, a refused or cancelled check and a time-out are never
+repaired.
+
+## Interrupts and settlement
+
+`ask` does not report an interruption (Ctrl-C), a deadline or the end of a turn until every check of that turn has
+been stopped: the whole process group is killed, the leader reaped, output drained. If that cannot be proved the
+turn fails with a message instead of reporting completion.
+
+## What is not covered yet
+
+Hooks run only for a native `rustain ask` turn. The TUI, the ACP agent and the daemon never run a registered check
+(their behaviour is unchanged), so they offer no repair or per-surface interrupt handling for it.

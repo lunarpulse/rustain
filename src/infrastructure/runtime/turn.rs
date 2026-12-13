@@ -676,7 +676,84 @@ pub async fn run_turn(
 
 /// [`run_turn`] plus an optional local span recorder (Story 23.8 AC2). `None`
 /// does no trace work at all.
+///
+/// Story 23.2b: when the turn's scheduler carries an operator hook runner, every owned hook
+/// process is stopped and joined before the turn returns, so no terminal, interruption or
+/// deadline is observed while a check of this turn is still running. A runner that cannot prove
+/// its cleanup makes the turn a failure, never a quiet success.
 pub async fn run_turn_recorded(
+    provider: Arc<dyn StreamingProvider>,
+    messages: Vec<Message>,
+    options: CompletionOptions,
+    event_tx: mpsc::UnboundedSender<AppEvent>,
+    security: Arc<dyn SecurityPort>,
+    tools: Arc<dyn ToolSetPort>,
+    tool_scheduler: Arc<ToolScheduler>,
+    conversation_id: String,
+    storage: Arc<dyn StoragePort>,
+    conversation_snapshot: crate::domain::models::Conversation,
+    activation_set: Option<crate::domain::models::SkillActivationSet>,
+    agent_restriction: Option<crate::domain::models::AgentToolRestriction>,
+    turn_cancel: CancellationToken,
+    ledger: Arc<dyn UsageLedgerPort>,
+    resolved: ResolvedModel,
+    step_kind: Option<StepKind>,
+    parent_ctx_tokens: u32,
+    parent_trace: Option<crate::domain::models::TraceContext>,
+    session_id: String,
+    turn_origin: TurnOrigin,
+    context_tainted: bool,
+    skill_activator: Option<Arc<crate::adapters::skill_activation::SkillActivator>>,
+    ask_execution: Option<AskExecution>,
+    recording: Option<TraceRecorder>,
+    failover: TurnRoute,
+) {
+    let hooks = tool_scheduler.hooks().cloned();
+    let notices = event_tx.clone();
+    let notice_conversation = conversation_id.clone();
+    run_turn_body(
+        provider,
+        messages,
+        options,
+        event_tx,
+        security,
+        tools,
+        tool_scheduler,
+        conversation_id,
+        storage,
+        conversation_snapshot,
+        activation_set,
+        agent_restriction,
+        turn_cancel,
+        ledger,
+        resolved,
+        step_kind,
+        parent_ctx_tokens,
+        parent_trace,
+        session_id,
+        turn_origin,
+        context_tainted,
+        skill_activator,
+        ask_execution,
+        recording,
+        failover,
+    )
+    .await;
+    if let Some(runner) = hooks
+        && let Err(unsettled) = runner.stop_and_join().await
+    {
+        let _ = notices.send(AppEvent::SystemNotice { // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.2b AC6 — the turn producer's own channel carries its single hook-cleanup failure notice
+            conversation_id: Some(notice_conversation),
+            level: NoticeLevel::Error,
+            message: format!(
+                "{} hook check(s) could not be proved stopped; the turn is not reported as completed.",
+                unsettled.outstanding
+            ),
+        });
+    }
+}
+
+async fn run_turn_body(
     provider: Arc<dyn StreamingProvider>,
     mut messages: Vec<Message>,
     mut options: CompletionOptions,
@@ -800,6 +877,8 @@ pub async fn run_turn_recorded(
         .hooks()
         .filter(|runner| runner.is_registered(crate::domain::models::hooks::HookPhase::OnStop))
         .cloned();
+    // The one repair a failed assertion may buy per original turn (Story 23.2b).
+    let mut repaired = false;
     let mut iteration = 0;
     // One monotonically advancing cursor per turn: a switch stays selected for
     // every later operation of this turn and is never carried to another turn.
@@ -1370,40 +1449,116 @@ pub async fn run_turn_recorded(
                         })
                         .is_some();
                 let live_security = Arc::clone(&security);
-                let route = turn_origin.route();
+                let route = Some(turn_origin.route());
                 let tainted = context_tainted;
+                let admission: Arc<
+                    dyn Fn() -> crate::domain::models::hooks::HookAdmission + Send + Sync,
+                > = Arc::new(move || {
+                    crate::domain::models::hooks::HookAdmission::evaluate(
+                        live_security.current_mode(),
+                        route,
+                        tainted,
+                        restricted,
+                    )
+                });
                 let outcome = runner
                     .run(crate::domain::models::hooks::HookRequest {
                         phase: crate::domain::models::hooks::HookPhase::OnStop,
                         cancel: turn_cancel.clone(),
                         deadline,
-                        admission: Arc::new(move || {
-                            crate::domain::models::hooks::HookAdmission::evaluate(
-                                live_security.current_mode(),
-                                route,
-                                tainted,
-                                restricted,
-                            )
-                        }),
+                        admission: Arc::clone(&admission),
                     })
                     .await;
                 use crate::domain::models::hooks::HookOutcome;
-                if !matches!(
-                    outcome,
+                match outcome {
                     HookOutcome::Passed
-                        | HookOutcome::NotConfigured
-                        | HookOutcome::NotApplicable(_)
-                ) {
-                    // Not a success and not repaired: the held end is discarded.
-                    let _ = event_tx.send(AppEvent::SystemNotice { // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.2a AC5 — the turn producer's own channel carries its single stop-check notice
-                        conversation_id: Some(conversation_id.clone()),
-                        level: NoticeLevel::Error,
-                        message: format!(
-                            "The end-of-turn check did not pass ({}); the turn is not reported as completed.",
-                            outcome.reason()
-                        ),
-                    });
-                    return;
+                    | HookOutcome::NotConfigured
+                    | HookOutcome::NotApplicable(_) => {}
+                    // A settled, trusted failed assertion: one repair request per original turn.
+                    HookOutcome::QualityFailed(evidence) if !repaired => {
+                        repaired = true;
+                        let feedback = crate::domain::models::hooks::render_feedback(&evidence);
+                        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                        // Kept on one line each so the ratchet's tag stays beside the send.
+                        #[rustfmt::skip]
+                        let asked = event_tx.send(AppEvent::HookRepair { conversation_id: conversation_id.clone(), feedback: feedback.clone(), ack: ack_tx }); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.2b AC5 — the turn producer's own channel carries the one internal fold request to its history owner
+                        // The next provider request waits for the durable fold; an interrupt,
+                        // a deadline, a failed save or a vanished history owner ends the turn
+                        // without one.
+                        let folded = if asked.is_ok() {
+                            interruptible(deadline, Some(&turn_cancel), ack_rx).await
+                        } else {
+                            Err(Interruption::Cancelled)
+                        };
+                        let proceed = match folded {
+                            Ok(Ok(Ok(()))) => {
+                                // The grant must still be effective immediately before the
+                                // provider call: entering Plan while the fold was saved
+                                // precludes the request even though the save succeeded.
+                                matches!(
+                                    admission(),
+                                    crate::domain::models::hooks::HookAdmission::Eligible
+                                ) && !turn_cancel.is_cancelled()
+                                    && !deadline_elapsed(deadline)
+                            }
+                            _ => false,
+                        };
+                        if !proceed {
+                            if !turn_cancel.is_cancelled() && !deadline_elapsed(deadline) {
+                                let _ = event_tx.send(AppEvent::SystemNotice { // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.2b AC4 — the turn producer's own channel carries its single stop-check notice
+                                    conversation_id: Some(conversation_id.clone()),
+                                    level: NoticeLevel::Error,
+                                    message: "The end-of-turn check failed and the repair could not proceed (the history could not be saved or the turn's authority changed); the turn is not reported as completed.".to_owned(),
+                                });
+                            }
+                            if let Some(execution) = &mut ask_execution {
+                                execution.stopped_before_work();
+                            }
+                            return;
+                        }
+                        // The fold is durable: the same history the owner saved goes to the
+                        // provider, in the same order.
+                        // An empty response is no assistant message: neither the provider nor
+                        // a reload (which drops it by the builder's rule) sees one.
+                        let text = std::mem::take(&mut accumulated_text);
+                        let thinking = std::mem::take(&mut accumulated_thinking);
+                        let replay = std::mem::take(&mut accumulated_replay);
+                        if !(text.is_empty() && thinking.is_empty()) {
+                            messages.push(Message {
+                                role: MessageRole::Assistant,
+                                content: text,
+                                images: vec![],
+                                tool_results: vec![],
+                                tool_uses: vec![],
+                                context_prefix: None,
+                                reasoning_content: (!thinking.is_empty()).then_some(thinking),
+                                provider_replay: replay,
+                            });
+                        }
+                        messages.push(Message {
+                            role: MessageRole::User,
+                            content: feedback,
+                            images: vec![],
+                            tool_results: vec![],
+                            tool_uses: vec![],
+                            context_prefix: None,
+                            reasoning_content: None,
+                            provider_replay: vec![],
+                        });
+                        continue;
+                    }
+                    other => {
+                        // Not a success and not repaired: the held end is discarded.
+                        let _ = event_tx.send(AppEvent::SystemNotice { // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.2a AC5 — the turn producer's own channel carries its single stop-check notice
+                            conversation_id: Some(conversation_id.clone()),
+                            level: NoticeLevel::Error,
+                            message: format!(
+                                "The end-of-turn check did not pass ({}); the turn is not reported as completed.",
+                                other.reason()
+                            ),
+                        });
+                        return;
+                    }
                 }
             }
             let released = AppEvent::ProviderChunk {
@@ -1788,6 +1943,10 @@ pub async fn run_turn_recorded(
                             };
                             if tool_interrupted() {
                                 return false;
+                            }
+                            for note in tool_scheduler.take_hook_notes() {
+                                #[rustfmt::skip]
+                                let _ = event_tx.send(AppEvent::SystemNotice { conversation_id: Some(conversation_id.clone()), level: NoticeLevel::Warning, message: note }); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.2b AC1 — the turn producer's own channel carries the operator-facing report of a failed after-tool check beside the tool result
                             }
                             if terminal.iter().any(|call| {
                                 matches!(

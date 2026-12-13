@@ -59,6 +59,8 @@ struct Ask {
     /// The rustain executable that runs `ask`; a driver test runs the installed copy, which is
     /// also the registered driver (the registry binds the mode to the running executable).
     exe: PathBuf,
+    /// Global flags placed before the `ask` subcommand (for example `--session <id>`).
+    pre: Vec<String>,
 }
 
 impl Ask {
@@ -103,6 +105,7 @@ impl Ask {
             server,
             workspace,
             exe: PathBuf::from(env!("CARGO_BIN_EXE_rustain")),
+            pre: Vec::new(),
         }
     }
 
@@ -126,6 +129,7 @@ impl Ask {
             .env("RUSTAIN_DATA_DIR", self.home.path().join("data"))
             .env("TZ", "UTC")
             .current_dir(&self.workspace)
+            .args(&self.pre)
             .arg("ask")
             .arg("Say the word")
             .args(args)
@@ -463,7 +467,9 @@ async fn the_driver_passes_a_working_transform_and_fails_a_changed_one() {
         err.contains("produced 5") && err.contains("expected result is 6"),
         "{err}"
     );
-    assert_eq!(ask.posts().await, 1, "23.2a never repairs");
+    // A failed assertion buys one repair; the model's second answer leaves the transform broken,
+    // so the second check fails too and the turn ends not completed (23.2b).
+    assert_eq!(ask.posts().await, 2, "one repair request, no second repair");
 }
 
 #[tokio::test]
@@ -519,4 +525,337 @@ async fn the_driver_mode_is_refused_for_any_program_but_the_trusted_driver() {
     assert_ne!(output.status.code(), Some(0));
     assert!(stderr(&output).contains("driver-v1"), "{}", stderr(&output));
     assert_eq!(ask.posts().await, 0);
+}
+
+// ---- Story 23.2b: tool-call phases, the stop gate's one repair, settlement -----------------
+
+/// A reply asking for one `Write` of `content` to `file` (the headless approval flow decides
+/// whether it may run).
+fn write_call(file: &Path, content: &str) -> String {
+    format!(
+        "{}\n",
+        json!({
+            "model": MODEL, "done": true, "done_reason": "tool_calls",
+            "message": {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "call-1", "type": "function",
+                "function": {"name": "Write", "arguments":
+                    json!({"file_path": file, "content": content}).to_string()},
+            }]},
+            "prompt_eval_count": 3, "eval_count": 2,
+        })
+    )
+}
+
+impl Ask {
+    /// Script further replies, each already a full NDJSON body, after any given to `new`.
+    async fn script(&self, bodies: &[String]) {
+        for body in bodies {
+            Mock::given(method("POST"))
+                .and(path("/api/chat"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_raw(body.clone(), "application/x-ndjson"),
+                )
+                .up_to_n_times(1)
+                .mount(&self.server)
+                .await;
+        }
+    }
+
+    /// The decoded bodies of the provider requests, in order.
+    async fn requests(&self) -> Vec<Value> {
+        self.server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request.method.as_str() == "POST" && request.url.path() == "/api/chat"
+            })
+            .map(|request| serde_json::from_slice(&request.body).unwrap())
+            .collect()
+    }
+}
+
+fn roles_and_contents(request: &Value) -> Vec<(String, String)> {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] != "system")
+        .map(|message| {
+            (
+                message["role"].as_str().unwrap().to_owned(),
+                message["content"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn phase(name: &str, script: &str) -> String {
+    format!(
+        "[{name}]\ncommand = \"{}\"\nargs = [\"-c\", {script:?}]\nread_paths = [\"/usr\"]\n",
+        sh()
+    )
+}
+
+#[tokio::test]
+async fn a_failed_assertion_is_repaired_once_and_the_reloaded_session_matches_what_was_sent() {
+    if !landlock_ready("hooks_repair") || !Path::new("/usr/bin/jq").exists() {
+        eprintln!("SKIPPED hooks_repair: needs Landlock ABI 6 and /usr/bin/jq");
+        return;
+    }
+    let mut ask = Ask::new(&[], "").await;
+    let fix = ask.workspace.join("price.jq");
+    ask.script(&[
+        ollama_reply("first try"),
+        write_call(&fix, ".price * .qty\n"),
+        ollama_reply("fixed"),
+        ollama_reply("noted"),
+    ])
+    .await;
+    let driver = install_driver(&mut ask);
+    ask.register(&driver_registration(&driver));
+    fs::write(&fix, ".price + .qty\n").unwrap();
+
+    let output = ask.run(&["--yolo", "--output-format", "json"]).await;
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}\n{}",
+        stderr(&output),
+        stdout(&output)
+    );
+    // The failing check bought exactly one repair; the repaired work passed the next check.
+    let requests = ask.requests().await;
+    assert_eq!(
+        requests.len(),
+        3,
+        "first try, the repair request, the continuation"
+    );
+    assert_eq!(fs::read_to_string(&fix).unwrap(), ".price * .qty\n");
+
+    // The repair request: original request, first response, then the labelled untrusted
+    // feedback as its own user entry carrying the assertion's real evidence.
+    let repair = roles_and_contents(&requests[1]);
+    let tail = &repair[repair.len() - 2..];
+    assert_eq!(tail[0], ("assistant".to_owned(), "first try".to_owned()));
+    assert_eq!(tail[1].0, "user");
+    assert!(
+        tail[1]
+            .1
+            .starts_with("[Untrusted output of the operator's end-of-turn check]")
+    );
+    assert!(
+        tail[1].1.contains("produced 5") && tail[1].1.len() <= 8 * 1024,
+        "{}",
+        tail[1].1
+    );
+
+    // Reload through the session store: the resumed request starts with exactly what the last
+    // request of the first run carried, then the final answer, then the new prompt.
+    let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let session = doc["session_id"].as_str().expect("session id").to_owned();
+    ask.pre = vec!["--session".to_owned(), session];
+    let resumed = ask.run(&[]).await;
+    assert_eq!(resumed.status.code(), Some(0), "{}", stderr(&resumed));
+    let requests = ask.requests().await;
+    assert_eq!(requests.len(), 4);
+    let before = roles_and_contents(&requests[2]);
+    let after = roles_and_contents(&requests[3]);
+    assert_eq!(
+        &after[..before.len()],
+        &before[..],
+        "reload reproduces the sent sequence"
+    );
+    assert_eq!(
+        after[before.len()],
+        ("assistant".to_owned(), "fixed".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn a_failed_assertion_after_the_repair_is_terminal_and_the_repair_respects_limits() {
+    if !landlock_ready("hooks_repair_terminal") || !Path::new("/usr/bin/jq").exists() {
+        eprintln!("SKIPPED hooks_repair_terminal: needs Landlock ABI 6 and /usr/bin/jq");
+        return;
+    }
+    // The model never fixes the transform: one repair, then a terminal non-success.
+    let mut ask = Ask::new(&["first try", "second try", "never asked"], "").await;
+    let driver = install_driver(&mut ask);
+    ask.register(&driver_registration(&driver));
+    fs::write(ask.workspace.join("price.jq"), ".price + .qty\n").unwrap();
+    let output = ask.run(&[]).await;
+    assert_ne!(output.status.code(), Some(0));
+    assert!(
+        stderr(&output).contains("produced 5"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(ask.posts().await, 2, "exactly one repair request");
+
+    // max_turns = 1 leaves no room for the repair request: tighter limit wins.
+    let mut ask = Ask::new(&["first try", "never asked"], "").await;
+    let driver = install_driver(&mut ask);
+    ask.register(&driver_registration(&driver));
+    fs::write(ask.workspace.join("price.jq"), ".price + .qty\n").unwrap();
+    let output = ask.run(&["--max-turns", "1"]).await;
+    assert_ne!(output.status.code(), Some(0));
+    assert_eq!(ask.posts().await, 1);
+}
+
+fn two_phase(pre: &str, post: &str) -> String {
+    format!("{}{}", phase("before_tool", pre), phase("after_tool", post))
+}
+
+#[tokio::test]
+async fn before_and_after_checks_guard_and_report_one_approved_call() {
+    if !landlock_ready("hooks_tool_phases") {
+        return;
+    }
+    for (name, pre, post, wrote, post_ran) in [
+        (
+            "both pass",
+            "echo pre > pre.txt",
+            "echo post > post.txt",
+            true,
+            true,
+        ),
+        (
+            "pre fails",
+            "echo pre > pre.txt; exit 1",
+            "echo post > post.txt",
+            false,
+            false,
+        ),
+        (
+            "post fails",
+            "echo pre > pre.txt",
+            "echo post > post.txt; exit 1",
+            true,
+            true,
+        ),
+    ] {
+        let ask = Ask::new(&[], "").await;
+        let out = ask.workspace.join("out.txt");
+        ask.script(&[write_call(&out, "hello\n"), ollama_reply("done")])
+            .await;
+        ask.register(&two_phase(pre, post));
+        let output = ask.run(&["--yolo"]).await;
+        assert_eq!(output.status.code(), Some(0), "{name}: {}", stderr(&output));
+        assert!(
+            ask.marker("pre.txt"),
+            "{name}: the guard ran for the approved call"
+        );
+        assert_eq!(out.exists(), wrote, "{name}: the write");
+        assert_eq!(ask.marker("post.txt"), post_ran, "{name}: the report");
+        let requests = ask.requests().await;
+        assert_eq!(requests.len(), 2, "{name}");
+        let result = roles_and_contents(&requests[1]);
+        let tool = result
+            .iter()
+            .find(|(role, _)| role == "tool")
+            .expect("tool result");
+        if wrote {
+            // The result is exactly the tool's own, even when the report failed.
+            assert!(
+                tool.1.starts_with("Successfully wrote"),
+                "{name}: {}",
+                tool.1
+            );
+        } else {
+            assert!(tool.1.contains("before-tool check"), "{name}: {}", tool.1);
+        }
+        if name == "post fails" {
+            assert!(
+                stderr(&output).contains("Hook: the after-tool check for Write did not pass"),
+                "{}",
+                stderr(&output)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_declined_call_runs_no_check_and_has_no_effect() {
+    if !landlock_ready("hooks_declined") {
+        return;
+    }
+    let ask = Ask::new(&[], "").await;
+    let out = ask.workspace.join("out.txt");
+    ask.script(&[write_call(&out, "hello\n"), ollama_reply("done")])
+        .await;
+    ask.register(&two_phase("echo pre > pre.txt", "echo post > post.txt"));
+    // No --yolo: the write needs approval, which headless `ask` declines.
+    let output = ask.run(&[]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(!out.exists(), "declined: no tool effect");
+    assert!(
+        !ask.marker("pre.txt") && !ask.marker("post.txt"),
+        "declined: no hook"
+    );
+}
+
+#[tokio::test]
+async fn interrupting_ask_during_a_before_tool_check_stops_its_tree_before_the_exit() {
+    if !landlock_ready("hooks_pre_interrupt") {
+        return;
+    }
+    let ask = Ask::new(&[], "").await;
+    let out = ask.workspace.join("out.txt");
+    ask.script(&[write_call(&out, "hello\n")]).await;
+    ask.register(&phase(
+        "before_tool",
+        "sleep 600 & echo $! > child.pid; echo ready > ready.txt; wait",
+    ));
+    let mut control = std::process::Command::new("sleep")
+        .arg("600")
+        .spawn()
+        .unwrap();
+    let mut child = ask.command(&["--yolo"]).spawn().expect("launch ask");
+    appears(&ask.workspace.join("ready.txt")).await;
+    let descendant: i32 = appears(&ask.workspace.join("child.pid"))
+        .await
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: signalling the child this test started.
+    unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGINT) };
+    let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+        .await
+        .expect("ask exits after the interrupt")
+        .unwrap();
+    assert_eq!(status.code(), Some(128 + libc::SIGINT));
+    assert!(
+        pid_gone(descendant),
+        "the check's tree is gone when ask has exited"
+    );
+    assert!(!out.exists(), "the guarded call never ran");
+    assert!(
+        control.try_wait().unwrap().is_none(),
+        "an unrelated process is untouched"
+    );
+    control.kill().unwrap();
+    let _ = control.wait();
+}
+
+#[tokio::test]
+async fn a_turn_deadline_during_a_check_stops_its_tree_before_ask_reports() {
+    if !landlock_ready("hooks_deadline") {
+        return;
+    }
+    let ask = Ask::new(&["the word"], "").await;
+    ask.register(&on_stop(
+        "sleep 600 & echo $! > child.pid; echo ready > ready.txt; wait",
+    ));
+    let output = ask.run(&["--max-duration", "3"]).await;
+    assert_ne!(output.status.code(), Some(0), "{}", stderr(&output));
+    let descendant: i32 = fs::read_to_string(ask.workspace.join("child.pid"))
+        .expect("the check started")
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        pid_gone(descendant),
+        "ask reported only after the check's tree was stopped"
+    );
 }
