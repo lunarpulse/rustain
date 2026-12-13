@@ -2782,3 +2782,4 @@ async fn channel_empty_failed_and_incomplete_turns_are_distinct() {
 
 mod effort_tests;
 mod slack_wire_tests;
+mod steer_tests;

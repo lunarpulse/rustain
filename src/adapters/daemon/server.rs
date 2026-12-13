@@ -593,6 +593,7 @@ impl TeamSendTestHooks {
             | DaemonFrame::ActiveTurn { .. }
             | DaemonFrame::InterruptResult { .. }
             | DaemonFrame::EffortResult { .. }
+            | DaemonFrame::SteerOutcome { .. }
             | DaemonFrame::PeerAccepted { .. }
             | DaemonFrame::PeerShareResult { .. }
             | DaemonFrame::RecipientActionResult { .. }
@@ -913,6 +914,8 @@ impl ConnRegistry {
 
     fn remove(&mut self, id: u64) {
         self.conns.retain(|c| c.id != id);
+        // Story 23.9: a turn's steering belongs to the connection that started it.
+        self.active_turn.origin_gone(id);
     }
 }
 
@@ -2764,6 +2767,8 @@ impl AttachServer {
         // Reader loop. Peer envelopes are verified against the SERVER-WIDE
         // replay window held on `self` (shared across connections).
         let mut terminal_shutdown = false;
+        // Story 23.9: the highest `Steer` request number this connection has used.
+        let mut steer_floor: u32 = 0;
         loop {
             let next_frame = tokio::select! {
                 biased;
@@ -2777,6 +2782,21 @@ impl AttachServer {
                 Ok(Some(ClientFrame::InterruptTurn { generation })) => {
                     self.answer_interrupt(conn_id, &interrupt_reply, generation)
                         .await;
+                }
+                Ok(Some(ClientFrame::Steer {
+                    request,
+                    generation,
+                    text,
+                })) => {
+                    self.answer_steer(
+                        conn_id,
+                        &interrupt_reply,
+                        &mut steer_floor,
+                        request,
+                        generation,
+                        text,
+                    )
+                    .await;
                 }
                 Ok(Some(ClientFrame::InspectEffort { request })) => {
                     self.answer_inspect_effort(tier, &interrupt_reply, request)
@@ -3680,7 +3700,9 @@ impl AttachServer {
         conn_id: u64,
     ) -> bool {
         match frame {
-            ClientFrame::InterruptTurn { .. } | ClientFrame::InspectEffort { .. } => {}
+            ClientFrame::InterruptTurn { .. }
+            | ClientFrame::InspectEffort { .. }
+            | ClientFrame::Steer { .. } => {}
             ClientFrame::SetEffort { request, effort } => {
                 self.apply_set_effort(conn_id, mode, tier, request, effort)
                     .await;
@@ -3700,7 +3722,10 @@ impl AttachServer {
                 // tier and mode it was admitted with). Never from channel, cron,
                 // peer or replayed work, and never from anything in the frame.
                 let recording = self.direct_operator_recording(tier, mode);
-                self.drive_user_turn(text, recording).await;
+                // Story 23.9: the connection that starts a terminal turn is the only one
+                // that may steer it.
+                self.drive_user_turn_from(text, recording, Some(conn_id))
+                    .await;
             }
             ClientFrame::ApprovalResponse {
                 request_id,

@@ -600,7 +600,9 @@ fn apply_notice_frame(
             "⚠ read-only — the daemon refused your input (another client holds write). Detach the other client to take over.",
         ),
         DaemonFrame::Error(e) => super::error_notices::daemon_reported_error(state, &e),
-        DaemonFrame::ActiveTurn { .. } | DaemonFrame::InterruptResult { .. } => {
+        DaemonFrame::ActiveTurn { .. }
+        | DaemonFrame::InterruptResult { .. }
+        | DaemonFrame::SteerOutcome { .. } => {
             if let Some(notice) = interrupt.apply(frame) {
                 notifications::notify(
                     state,
@@ -2419,6 +2421,7 @@ pub async fn run_attached(
                     Ok(Some(frame @ (DaemonFrame::FrameTooLarge { .. }
                         | DaemonFrame::Error(_)
                         | DaemonFrame::ActiveTurn { .. }
+                        | DaemonFrame::SteerOutcome { .. }
                         | DaemonFrame::InterruptResult { .. }))) => {
                         apply_notice_frame(&mut state, &mut attached_interrupt, &frame);
                     }
@@ -2488,6 +2491,9 @@ pub async fn run_attached(
                     // AttachAck/History are not expected post-handshake; ignore.
                     Ok(Some(_)) => {}
                     Ok(None) => {
+                        if let Some(notice) = attached_interrupt.unconfirmed_notice() {
+                            notifications::warning(&mut state, NoticeSource::Attached, notice.text);
+                        }
                         notifications::warning(&mut state, NoticeSource::Daemon, DAEMON_CLOSED);
                         break Ok(());
                     }

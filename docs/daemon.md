@@ -946,6 +946,26 @@ attachments. `/effort` shows it and `/effort <value>` sets it in `daemon attach`
 `daemon attach --plain`; the writer's client shows the change only after the daemon
 acknowledges it. The `Ctrl+X f` chord and the effort panel stay local.
 
+Story 23.9 (protocol 17): `/steer <text>` in `daemon attach` and `daemon attach --plain`
+steers the turn that attachment started, exactly as the local TUI's `/steer` does for its
+own turn. The client sends `Steer { request, generation, text }` and the daemon answers
+`SteerOutcome { request, outcome }` to that connection only: `queued` while the tool still
+runs, then `sent` once the text has joined an admitted provider request (after the tool
+result, that request alone), or `notSent` if the turn ended, was stopped or the attachment
+left first; or `refused` at once with `notWriter`, `readOnly`, `peerTier`, `noActiveTurn`,
+`stale`, `wrongOrigin`, `empty`, `tooLong` (over 32 KiB), `occupied` (one text may wait),
+`closing` or `duplicateRequest`. Authority is the daemon's: the connection must be the live
+trusted-local read-write writer **and** the one that sent the `UserMessage` that began the
+turn, so a successor writer that is shown a predecessor's turn cannot steer it; the
+generation is only a stale-target fence. Request numbers rise strictly within a connection
+and a used number is refused forever, so a replayed frame cannot refill the slot. The check
+and the offer are one step under the connection registry, in the reader and outside the
+operator queue, so a steer is not stuck behind the turn it names. Nothing carries the text
+except the one provider request: not an outcome, another attachment, the journal, history
+or a log. If the socket closes after `queued`, the client reports delivery unconfirmed;
+reconnecting or restarting never resends. Headless `ask`, ACP, peers and channels have no
+steering route.
+
 Protocol v16 (Story 21.2 A4): the attached stop capability. The daemon gives
 every ordinary turn a server-minted `TurnGeneration`; a terminal-origin turn
 retains its existing cancellation token for its lifetime in the active-turn slot

@@ -379,6 +379,33 @@ impl DaemonTurnRuntime {
         turn_cancel: CancellationToken,
         recording: Option<TraceRecorder>,
     ) -> tokio::task::JoinHandle<()> {
+        self.drive_turn_steerable(
+            text,
+            origin,
+            conversation,
+            domain_tx,
+            turn_origin,
+            turn_cancel,
+            recording,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::drive_turn_recorded`] for a terminal turn that owns a steering mailbox
+    /// (Story 23.9). The mailbox is scoped around this turn's producer task alone, so only
+    /// its outermost provider loop can claim it (23.14's once-only admission).
+    pub(crate) async fn drive_turn_steerable(
+        &self,
+        text: String,
+        origin: ChannelKind,
+        conversation: &mut Conversation,
+        domain_tx: &mpsc::UnboundedSender<AppEvent>,
+        turn_origin: TurnOrigin,
+        turn_cancel: CancellationToken,
+        recording: Option<TraceRecorder>,
+        steering: Option<crate::infrastructure::runtime::tui_turn_lifecycle::SteeringMailbox>,
+    ) -> tokio::task::JoinHandle<()> {
         let interactive_operator =
             matches!(&turn_origin, TurnOrigin::Interactive) && origin == ChannelKind::Terminal;
         let user_turn_id = generate_message_id();
@@ -418,6 +445,7 @@ impl DaemonTurnRuntime {
             turn_cancel,
             context_tainted,
             recording,
+            steering,
         )
     }
 
@@ -621,6 +649,7 @@ impl DaemonTurnRuntime {
             turn_cancel,
             context_tainted,
             None,
+            None,
         )
     }
 
@@ -635,6 +664,7 @@ impl DaemonTurnRuntime {
         turn_cancel: CancellationToken,
         context_tainted: bool,
         recording: Option<TraceRecorder>,
+        steering: Option<crate::infrastructure::runtime::tui_turn_lifecycle::SteeringMailbox>,
     ) -> tokio::task::JoinHandle<()> {
         // System prompt (persona; no per-turn skill activation headless).
         // `None` catalog: a daemon turn has no skill source (DF-FR41-DAEMON-ASK-NO-SKILL-SOURCE).
@@ -738,50 +768,56 @@ impl DaemonTurnRuntime {
             );
             // No daily-limit enforcement here: never admit a replacement under a limit.
             let route = if limited_daily { route.pinned() } else { route };
-            turn::REQUESTED_EFFORT
-                .scope(
-                    requested,
-                    turn::run_turn_recorded(
-                        provider,
-                        messages,
-                        options,
-                        domain_tx,
-                        security,
-                        tools,
-                        tool_scheduler,
-                        conversation_id,
-                        storage,
-                        conversation,
-                        None,
-                        // Story 19.28 AC5 / A16 item 1 — proven-correct `None`, stated
-                        // rather than left silent. Measured at implementation and
-                        // re-measured at the 2026-09-13 code review: `grep -n
-                        // "ActiveAgent\|agent_snapshot\|active_agent"
-                        // adapters/daemon/runtime.rs` returns ZERO hits — a daemon turn
-                        // carries no custom-agent context and the wire protocol has no
-                        // field to carry one, so there is no restriction to thread.
-                        // ⛔ Not an oversight — the absence is structural.
-                        // Load-bearing-ness is proved by mutant AC5(b), not by this comment.
-                        None,
-                        turn_cancel,
-                        usage_ledger,
-                        resolved,
-                        None,
-                        0,
-                        None,
-                        session_id,
-                        turn_origin,
-                        context_tainted,
-                        None,
-                        None,
-                        // 23-8: the per-turn local-trace authority. `Some` only for a turn
-                        // the server granted from a direct trusted-local `UserMessage` on
-                        // an explicitly enabled daemon; every other path is `None`.
-                        recording,
-                        route,
-                    ),
-                )
-                .await
+            let run = turn::REQUESTED_EFFORT.scope(
+                requested,
+                turn::run_turn_recorded(
+                    provider,
+                    messages,
+                    options,
+                    domain_tx,
+                    security,
+                    tools,
+                    tool_scheduler,
+                    conversation_id,
+                    storage,
+                    conversation,
+                    None,
+                    // Story 19.28 AC5 / A16 item 1 — proven-correct `None`, stated
+                    // rather than left silent. Measured at implementation and
+                    // re-measured at the 2026-09-13 code review: `grep -n
+                    // "ActiveAgent\|agent_snapshot\|active_agent"
+                    // adapters/daemon/runtime.rs` returns ZERO hits — a daemon turn
+                    // carries no custom-agent context and the wire protocol has no
+                    // field to carry one, so there is no restriction to thread.
+                    // ⛔ Not an oversight — the absence is structural.
+                    // Load-bearing-ness is proved by mutant AC5(b), not by this comment.
+                    None,
+                    turn_cancel,
+                    usage_ledger,
+                    resolved,
+                    None,
+                    0,
+                    None,
+                    session_id,
+                    turn_origin,
+                    context_tainted,
+                    None,
+                    None,
+                    // 23-8: the per-turn local-trace authority. `Some` only for a turn
+                    // the server granted from a direct trusted-local `UserMessage` on
+                    // an explicitly enabled daemon; every other path is `None`.
+                    recording,
+                    route,
+                ),
+            );
+            match steering {
+                Some(mailbox) => {
+                    crate::infrastructure::runtime::tui_turn_lifecycle::STEERING
+                        .scope(mailbox, run)
+                        .await
+                }
+                None => run.await,
+            }
         })
     }
 }

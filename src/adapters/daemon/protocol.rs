@@ -597,6 +597,68 @@ pub enum EffortOutcome {
     Refused { reason: EffortRefusal },
 }
 
+/// Why a [`ClientFrame::Steer`] was not queued (Story 23.9). Every refusal leaves the live
+/// turn, its mailbox and any text already pending untouched, and carries no client bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SteerRefusal {
+    /// This connection is not the registered trusted-local writer.
+    NotWriter,
+    /// This attachment was granted read-only.
+    ReadOnly,
+    /// Peer attachments never steer the operator's work.
+    PeerTier,
+    /// No terminal turn is running.
+    NoActiveTurn,
+    /// The named turn already ended; a different turn may be running.
+    Stale,
+    /// The running turn was not started by this connection (a predecessor's, or not terminal-origin).
+    WrongOrigin,
+    /// The text is empty.
+    Empty,
+    /// The text is over the 32 KiB limit.
+    TooLong,
+    /// A steering text is already waiting for this turn.
+    Occupied,
+    /// The turn is being cancelled or settling.
+    Closing,
+    /// A request number at or below the connection's last: never reused, before or after use.
+    DuplicateRequest,
+}
+
+impl std::fmt::Display for SteerRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotWriter => "Steering refused: only the attached writer can steer",
+            Self::ReadOnly => "Steering needs this writable attachment",
+            Self::PeerTier => "Steering refused: peer attachments cannot steer the operator's turn",
+            Self::NoActiveTurn => "No active turn to steer.",
+            Self::Stale => "Steering refused: that turn already ended",
+            Self::WrongOrigin => {
+                "Steering refused: the running turn did not start at this terminal"
+            }
+            Self::Empty => "Steering needs some text.",
+            Self::TooLong => "Steering text is too long.",
+            Self::Occupied => "A steering message is already waiting for this turn.",
+            Self::Closing => "This turn can no longer be steered.",
+            Self::DuplicateRequest => "Steering refused: that request number was already used",
+        })
+    }
+}
+
+/// The daemon's answers to one [`ClientFrame::Steer`], all to the originating connection
+/// alone and never carrying the text: `Queued` or `Refused` at once, then at most one of
+/// `Sent` (the text joined an admitted provider request) or `NotSent` (discarded before
+/// admission). If the socket breaks first, delivery is unconfirmed, never assumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SteerOutcome {
+    Queued,
+    Sent,
+    NotSent,
+    Refused { reason: SteerRefusal },
+}
+
 /// Human-decided verdict on a received story list, recorded as a reply turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -824,6 +886,16 @@ pub enum ClientFrame {
     /// [`DaemonFrame::EffortResult`] to this connection only; any trusted-local
     /// attachment may ask, read-only included. Never builds the turn runtime.
     InspectEffort { request: u32 },
+    /// Story 23.9 — add `text` to the running terminal turn at its next provider request.
+    /// `generation` names the turn (a stale-target fence); authority is the daemon's: the
+    /// connection must be the live trusted-local writer that STARTED that turn. `request`
+    /// must exceed every request number this connection used. Answered in the reader,
+    /// outside the operator FIFO, with [`DaemonFrame::SteerOutcome`].
+    Steer {
+        request: u32,
+        generation: TurnGeneration,
+        text: String,
+    },
     /// Story 22.5 — change the conversation's effort. The registered trusted-local
     /// read-write writer only; it rides the operator FIFO so it orders with that
     /// writer's own messages. The writer commits on the acknowledgement
@@ -1212,6 +1284,8 @@ pub enum DaemonFrame {
         request: u32,
         outcome: EffortOutcome,
     },
+    /// Story 23.9 — the honest answer to one [`ClientFrame::Steer`], to its connection only.
+    SteerOutcome { request: u32, outcome: SteerOutcome },
     /// Acknowledge a clean [`ClientFrame::Detach`].
     Detached,
     /// A protocol-level error (e.g. version mismatch, read-only write attempt).
@@ -1651,6 +1725,11 @@ mod tests {
                 generation: TurnGeneration(7),
             },
             ClientFrame::InspectEffort { request: 4 },
+            ClientFrame::Steer {
+                request: 8,
+                generation: TurnGeneration(7),
+                text: "use the other file".into(),
+            },
             ClientFrame::SetEffort {
                 request: 5,
                 effort: Reasoning::Off,
@@ -2032,6 +2111,16 @@ mod tests {
                     reason: InterruptRefusal::Stale,
                 },
             },
+            DaemonFrame::SteerOutcome {
+                request: 8,
+                outcome: SteerOutcome::Refused {
+                    reason: SteerRefusal::Occupied,
+                },
+            },
+            DaemonFrame::SteerOutcome {
+                request: 8,
+                outcome: SteerOutcome::Sent,
+            },
             DaemonFrame::EffortResult {
                 request: 5,
                 outcome: EffortOutcome::Applied {
@@ -2253,6 +2342,59 @@ mod selection_version_tests {
                 "outcome": {"refused": {"reason": "peerTier"}}
             }})
         );
+    }
+
+    /// Protocol 17: the shapes of the new frames are pinned (a v17 peer on the other side reads
+    /// exactly these), including that no steering outcome carries the text.
+    #[test]
+    fn proto17_new_frames_have_the_pinned_wire_shape() {
+        let steer = ClientFrame::Steer {
+            request: 2,
+            generation: TurnGeneration(9),
+            text: "t".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&steer).unwrap(),
+            serde_json::json!({"steer": {"request": 2, "generation": 9, "text": "t"}})
+        );
+        let outcome = DaemonFrame::SteerOutcome {
+            request: 2,
+            outcome: SteerOutcome::Refused {
+                reason: SteerRefusal::WrongOrigin,
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&outcome).unwrap(),
+            serde_json::json!({"steerOutcome": {"request": 2, "outcome": {"refused": {"reason": "wrongOrigin"}}}})
+        );
+        assert_eq!(
+            serde_json::to_value(DaemonFrame::SteerOutcome {
+                request: 1,
+                outcome: SteerOutcome::Queued
+            })
+            .unwrap(),
+            serde_json::json!({"steerOutcome": {"request": 1, "outcome": "queued"}})
+        );
+        let set = ClientFrame::SetEffort {
+            request: 3,
+            effort: Reasoning::Effort(crate::domain::models::reasoning::Effort::High),
+        };
+        assert_eq!(
+            serde_json::to_value(&set).unwrap(),
+            serde_json::json!({"setEffort": {"request": 3, "effort": "high"}})
+        );
+        assert_eq!(
+            serde_json::to_value(ClientFrame::InspectEffort { request: 4 }).unwrap(),
+            serde_json::json!({"inspectEffort": {"request": 4}})
+        );
+        // An absent snapshot effort adds no key: a default snapshot is byte-identical to v16's.
+        let v16_snapshot = serde_json::json!({
+            "conversationId": "c", "transcript": [], "permissionMode": "normal",
+            "channels": [], "blockedActionsWaiting": 0
+        });
+        let snapshot: AttachSnapshot = serde_json::from_value(v16_snapshot).unwrap();
+        assert_eq!(snapshot.effort, None);
+        assert!(!serde_json::to_string(&snapshot).unwrap().contains("effort"));
     }
 
     #[test]
