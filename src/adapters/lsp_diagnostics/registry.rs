@@ -18,12 +18,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
-use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-use std::os::unix::ffi::OsStrExt as _;
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+
+pub(super) use crate::adapters::trusted_fs::{TrustedObject, executable_digest};
+use crate::adapters::trusted_fs::{
+    Untrusted, open_at, open_trusted_object, owner_ok, walk_to_parent,
+};
 
 /// The registration file's name inside the user's configuration directory.
 pub const REGISTRY_FILE: &str = "lsp-servers.toml";
@@ -70,17 +74,6 @@ pub(super) enum Initialization {
     RustProject,
 }
 
-/// A validated object: its canonical path and the identity found there.
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct TrustedObject {
-    pub path: PathBuf,
-    pub dev: u64,
-    pub ino: u64,
-    /// SHA-256 of an executable's content at validation, re-verified immediately before
-    /// exec (the program is exec'd by path, so identity and content are pinned instead).
-    pub digest: Option<[u8; 32]>,
-}
-
 /// One validated registration.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Registration {
@@ -116,6 +109,12 @@ pub(super) enum RegistryError {
     Invalid,
 }
 
+impl From<Untrusted> for RegistryError {
+    fn from(_: Untrusted) -> Self {
+        Self::Untrusted
+    }
+}
+
 /// Paths a registration may not name, from trusted host state.
 #[derive(Debug, Clone, Default)]
 pub(super) struct TrustGuard {
@@ -142,24 +141,6 @@ pub(super) struct Registry {
     by_extension: BTreeMap<String, usize>,
 }
 
-fn effective_uid() -> u32 {
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    unsafe { libc::geteuid() }
-}
-
-/// Owned by the user (or root, for system programs) and not writable by group or others.
-fn owner_ok(meta: &std::fs::Metadata, allow_root: bool) -> bool {
-    let uid = effective_uid();
-    (meta.uid() == uid || (allow_root && meta.uid() == 0)) && meta.mode() & 0o022 == 0
-}
-
-/// A directory nobody else can swap an entry in: owned by the user or root and not
-/// writable by others, or a root-owned sticky directory (`/tmp`), where only an entry's
-/// owner may rename or remove it.
-fn trusted_directory(meta: &std::fs::Metadata) -> bool {
-    owner_ok(meta, true) || (meta.uid() == 0 && meta.mode() & 0o1000 != 0)
-}
-
 fn valid_token(text: &str, extra: &[char]) -> bool {
     !text.is_empty()
         && text.len() <= 64
@@ -170,81 +151,6 @@ fn valid_token(text: &str, extra: &[char]) -> bool {
 
 fn valid_text(text: &str) -> bool {
     text.len() <= MAX_FIELD_BYTES && !text.contains('\0')
-}
-
-fn open_at(parent: i32, name: &std::ffi::CStr, flags: i32) -> std::io::Result<OwnedFd> {
-    // SAFETY: `name` is NUL-terminated and `parent` is a descriptor this function's
-    // caller owns for the duration of the call.
-    let fd = unsafe { libc::openat(parent, name.as_ptr(), flags | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `fd` was just returned by `openat` and nothing else owns it.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-/// Walk the canonical path from `/` with descriptors, refusing a symlink anywhere and
-/// any ancestor another user could replace an entry in. Returns the descriptor of the
-/// final object's parent directory and the object's name: every later open is relative
-/// to that descriptor, so nothing is looked up by pathname after the checks.
-fn walk_to_parent(canonical: &Path) -> Result<(OwnedFd, std::ffi::CString), RegistryError> {
-    let untrusted = |_| RegistryError::Untrusted;
-    let mut current = open_at(
-        libc::AT_FDCWD,
-        c"/",
-        libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
-    )
-    .map_err(untrusted)?;
-    let mut names = Vec::new();
-    for component in canonical.components() {
-        match component {
-            Component::RootDir => {}
-            Component::Normal(name) => names.push(name),
-            _ => return Err(RegistryError::Untrusted),
-        }
-    }
-    let (leaf, ancestors) = names.split_last().ok_or(RegistryError::Untrusted)?;
-    for name in ancestors {
-        let c_name =
-            std::ffi::CString::new(name.as_bytes()).map_err(|_| RegistryError::Untrusted)?;
-        let next = open_at(
-            current.as_raw_fd(),
-            &c_name,
-            libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY,
-        )
-        .map_err(untrusted)?;
-        let meta = std::fs::File::from(next.try_clone().map_err(untrusted)?)
-            .metadata()
-            .map_err(untrusted)?;
-        if !trusted_directory(&meta) {
-            return Err(RegistryError::Untrusted);
-        }
-        current = next;
-    }
-    let leaf = std::ffi::CString::new(leaf.as_bytes()).map_err(|_| RegistryError::Untrusted)?;
-    Ok((current, leaf))
-}
-
-/// Identity and metadata of the object at `canonical`, taken from the descriptor opened
-/// through [`walk_to_parent`], not from a second lookup.
-fn open_trusted_object(
-    canonical: &Path,
-) -> Result<(TrustedObject, std::fs::Metadata), RegistryError> {
-    let untrusted = |_| RegistryError::Untrusted;
-    let (parent, leaf) = walk_to_parent(canonical)?;
-    let object =
-        open_at(parent.as_raw_fd(), &leaf, libc::O_PATH | libc::O_NOFOLLOW).map_err(untrusted)?;
-    let meta = std::fs::File::from(object).metadata().map_err(untrusted)?;
-    if meta.file_type().is_symlink() {
-        return Err(RegistryError::Untrusted);
-    }
-    let object = TrustedObject {
-        path: canonical.to_path_buf(),
-        dev: meta.dev(),
-        ino: meta.ino(),
-        digest: None,
-    };
-    Ok((object, meta))
 }
 
 impl Registry {
@@ -409,37 +315,6 @@ fn validate_entry(entry: &ServerEntry, guard: &TrustGuard) -> Result<Registratio
         sysroot,
         needs_project_setup,
     })
-}
-
-/// SHA-256 of the executable, read through the parent-descriptor walk and checked against the
-/// recorded device and inode. Used at validation and again immediately before exec.
-pub(super) fn executable_digest(object: &TrustedObject) -> Result<[u8; 32], RegistryError> {
-    use sha2::{Digest as _, Sha256};
-    let (parent, leaf) = walk_to_parent(&object.path)?;
-    let mut file = std::fs::File::from(
-        open_at(
-            parent.as_raw_fd(),
-            &leaf,
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-        )
-        .map_err(|_| RegistryError::Untrusted)?,
-    );
-    let meta = file.metadata().map_err(|_| RegistryError::Untrusted)?;
-    if !meta.is_file() || meta.dev() != object.dev || meta.ino() != object.ino {
-        return Err(RegistryError::Untrusted);
-    }
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|_| RegistryError::Untrusted)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(hasher.finalize().into())
 }
 
 #[cfg(test)]

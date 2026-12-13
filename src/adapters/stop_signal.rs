@@ -53,6 +53,11 @@ impl ChildCleanupBarrier {
         self.inner.stopped.clone()
     }
 
+    /// Owners that have registered and not yet released their permit.
+    pub(crate) fn outstanding(&self) -> usize {
+        self.inner.admission.lock().unwrap().owners
+    }
+
     /// Close admission before cancellation, then wait only for registered owners.
     pub(crate) async fn close_and_wait(&self) {
         {

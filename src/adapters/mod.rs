@@ -23,6 +23,8 @@ pub mod daily_log_memory;
 pub mod effort_store;
 pub mod file_scanner;
 pub mod filesystem;
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+pub mod hooks;
 pub mod importers;
 pub mod install_id;
 #[cfg(feature = "p2p")]
@@ -54,6 +56,8 @@ pub mod provider;
 pub mod rap;
 pub mod reasoning_catalog;
 pub mod relay_config;
+#[cfg(target_os = "linux")]
+pub(crate) mod trusted_fs;
 // Story 18.4c-b — the embedded `iroh-relay` server behind `rustain relay serve`
 // (FR159). Feature-gated: the server tree is ~15 crates and stays out of a
 // default build. The CLI surface and the unit renderer are NOT gated (they must

@@ -376,6 +376,7 @@ async fn serve_connection(mut socket: TcpStream, state: Arc<StubState>) {
 pub struct Env {
     _root: tempfile::TempDir,
     _data_root: tempfile::TempDir,
+    _home_root: tempfile::TempDir,
     pub workspace: PathBuf,
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
@@ -397,6 +398,12 @@ impl Env {
             .prefix("c2-")
             .tempdir_in(super::data_root_parent::data_root_parent())
             .expect("data root under home");
+        // HOME holds the per-user configuration directory, so it must not lie inside a root the
+        // session's tools can write (`/tmp`, the workspace): such a session is refused.
+        let home_root = tempfile::Builder::new()
+            .prefix("c2-")
+            .tempdir_in(super::data_root_parent::data_root_parent())
+            .expect("home root under home");
         let make = |name: &str| {
             let dir = base.join(name);
             std::fs::create_dir_all(&dir).expect("create env dir");
@@ -414,10 +421,14 @@ impl Env {
             workspace: make("ws"),
             config_dir,
             data_dir,
-            home: make("home"),
+            home: home_root
+                .path()
+                .canonicalize()
+                .expect("canonical home root"),
             log_path: base.join("product.log"),
             _root: root,
             _data_root: data_root,
+            _home_root: home_root,
             stub_url: stub.url().to_owned(),
             extra_env: Vec::new(),
         }

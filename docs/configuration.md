@@ -870,3 +870,10 @@ session store, offload oversized tool results; every other build ignores the tab
 more than `offload_threshold_bytes` bytes is kept under the session and the model receives a
 bounded excerpt plus a reference for the `ReadToolOutput` tool; exactly that many bytes stay
 inline. A value below 256 stops startup. See [sessions.md](sessions.md#oversized-tool-output).
+
+## Quality-check hooks (`hooks.toml`, not part of the layers above)
+
+Hooks are registered in one place only, the platform per-user file `~/.config/rustain/hooks.toml`
+(`$XDG_CONFIG_HOME/rustain/hooks.toml`). They are **not** a config layer: a workspace, `RUSTAIN_CONFIG_DIR`,
+`--config-file`, a profile, `-c`/`--set` or the environment can neither register nor alter one, and with no
+file nothing runs. See [hooks.md](hooks.md).

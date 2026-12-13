@@ -37,6 +37,8 @@ mod d24b_scratch_sweep;
 mod effort_22_1a;
 #[path = "cli_ask/failover_23_6.rs"]
 mod failover_23_6;
+#[path = "cli_ask/hooks_23_2b.rs"]
+mod hooks_23_2b;
 #[path = "cli_ask/tool_output_offload.rs"]
 mod tool_output_offload;
 

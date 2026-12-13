@@ -911,11 +911,53 @@ pub async fn run_ask_core(
         crate::adapters::stop_signal::ChildCleanupBarrier::default(),
         None,
         None,
+        None,
     )
     .await
 }
 
+/// The ask turn plus the operator's hook runner for it (Story 23.2a). The runner is
+/// stopped and joined before the exit status is returned, whichever way the turn ended: a
+/// hook is never left running behind a reported result.
 async fn run_ask_core_with_interrupt(
+    provider: Arc<dyn StreamingProvider>,
+    core: CliCore,
+    opts: AskOpts,
+    app_config: &AppConfig,
+    workspace: &std::path::Path,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    interrupt: CancellationToken,
+    children: crate::adapters::stop_signal::ChildCleanupBarrier,
+    activate: Option<crate::infrastructure::composition::SessionStoreActivation>,
+    recording: Option<TraceRecorder>,
+    hooks: Option<Arc<dyn crate::domain::ports::HookRunner>>,
+) -> ExitCode {
+    if let Some(runner) = &hooks {
+        core.tool_scheduler.install_hooks(Arc::clone(runner));
+    }
+    let code = ask_core_body(
+        provider, core, opts, app_config, workspace, out, err, interrupt, children, activate,
+        recording,
+    )
+    .await;
+    let Some(runner) = hooks else {
+        return code;
+    };
+    match runner.stop_and_join().await {
+        Ok(()) => code,
+        Err(unsettled) => {
+            let _ = writeln!(
+                err,
+                "Error: {} hook check(s) could not be proved stopped; the turn is not reported as completed",
+                unsettled.outstanding
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn ask_core_body(
     provider: Arc<dyn StreamingProvider>,
     core: CliCore,
     opts: AskOpts,
@@ -943,6 +985,9 @@ async fn run_ask_core_with_interrupt(
         ledger,
         persona,
     } = core;
+    // An operator hook runner guards this turn (Story 23.2b): a turn that ends in anything but a
+    // checked, genuine end is never reported as success.
+    let gated = tool_scheduler.hooks().is_some();
 
     let limited = ask_limits_configured(opts.limits, app_config);
 
@@ -1285,6 +1330,8 @@ async fn run_ask_core_with_interrupt(
     let mut renderer = AskRenderer::new(output_format, limited, out);
     let mut pending_boundary: Option<CallBoundary> = None;
     let mut producer_failed = false;
+    // The history owner folded a repair: the end that follows must be a checked, genuine one.
+    let mut repair_folded = false;
     // If the caller drops this future, cancel before dropping the tap or
     // releasing any queued acknowledgement; the producer owns settlement.
     let _cancel_on_drop = limited.then(|| drain_cancel.clone().drop_guard());
@@ -1374,6 +1421,68 @@ async fn run_ask_core_with_interrupt(
             }
         };
         let Some(event) = event else { break };
+        // Story 23.2b: the turn's end-of-turn check failed an assertion and asks this history
+        // owner to fold the response so far and the labelled feedback, durably, before its one
+        // repair request. The fold is staged: it enters the live history only if the save
+        // succeeds, so a failed or interrupted save leaves no partial assistant/feedback pair.
+        let event = match event {
+            AppEvent::HookRepair { feedback, ack, .. } => {
+                if !turn_complete {
+                    spans.push(ContentBlockType::ResponseSpan(span.finish()));
+                }
+                let mut staged = conversation.clone();
+                let mut blocks = provider_replay.clone();
+                blocks.extend(spans.iter().cloned());
+                let now = now_unix();
+                let row = |role, content: String, blocks, tool_calls, stop_reason| ChatMessage {
+                    id: generate_message_id(),
+                    role,
+                    content,
+                    content_blocks: blocks,
+                    tool_calls,
+                    created_at: now,
+                    token_count: None,
+                    stop_reason,
+                    images: vec![],
+                    synthetic: false,
+                    origin: crate::domain::models::ChannelKind::Terminal,
+                    authorship: crate::domain::models::Authorship::HumanWritten,
+                    send_authorization: crate::domain::models::SendAuthorization::Unknown,
+                    retracted_at_ms: None,
+                    history_source: Default::default(),
+                };
+                staged.messages.push(row(
+                    MessageRole::Assistant,
+                    assistant_text.clone(),
+                    blocks,
+                    tool_calls.clone(),
+                    Some(StopReason::EndTurn),
+                ));
+                // Model-facing context the system synthesized: a separate user-role entry,
+                // marked synthetic, never part of the assistant's own message.
+                let mut feedback_row = row(MessageRole::User, feedback, vec![], vec![], None);
+                feedback_row.synthetic = true;
+                staged.messages.push(feedback_row);
+                staged.updated_at = now;
+                let saved = tokio::select! {
+                    biased;
+                    _ = drain_cancel.cancelled() => Err(()),
+                    saved = storage.save_conversation(&staged) => saved.map_err(|_| ()),
+                };
+                if saved.is_ok() {
+                    repair_folded = true;
+                    conversation = staged;
+                    assistant_text.clear();
+                    last_block_start = 0;
+                    tool_calls.clear();
+                    spans.clear();
+                    provider_replay.clear();
+                }
+                let _ = ack.send(saved);
+                continue;
+            }
+            other => other,
+        };
         match &event {
             AppEvent::ProviderChunk { chunk, .. } => match chunk {
                 StreamChunk::Text { content, .. } => {
@@ -1555,9 +1664,13 @@ async fn run_ask_core_with_interrupt(
                     }
                     turn_error = Some(parsed);
                     break;
-                } else if crate::domain::models::failover::is_failover_notice(message) {
+                } else if crate::domain::models::failover::is_failover_notice(message)
+                    || message.starts_with(crate::domain::models::hooks::NOTICE_PREFIX)
+                {
                     // Story 23.6 AC8: one body-free notice on the diagnostics channel,
                     // never on answer stdout, before any replacement answer content.
+                    // Story 23.2b: an operator hook report (a failed after-tool check) rides
+                    // the same channel, beside the tool result it concerns.
                     let _ = writeln!(err, "{message}");
                 }
             }
@@ -1668,6 +1781,27 @@ async fn run_ask_core_with_interrupt(
         } else {
             "turn did not complete"
         };
+        begin_exit(&drain_cancel, err, format_args!("Error: {message}"));
+        let _ = renderer.emit_error(message, opts.dry_run);
+        return finish_turn(
+            ExitCode::FAILURE,
+            drain_cancel,
+            call_usage_rx,
+            turn_task,
+            limited,
+            &interrupt,
+        )
+        .await;
+    }
+
+    // Story 23.2b (AC4): under a hook runner, a bare `Cancelled` stop is never a success, and a
+    // turn that went through a repair is reported complete only by a genuine end that the stop
+    // check passed (a truncated or cancelled repaired response is not one).
+    if ask_stop.is_none()
+        && ((gated && matches!(turn_stop_reason, StopReason::Cancelled))
+            || (repair_folded && !matches!(turn_stop_reason, StopReason::EndTurn)))
+    {
+        let message = "turn did not end with a checked, completed response";
         begin_exit(&drain_cancel, err, format_args!("Error: {message}"));
         let _ = renderer.emit_error(message, opts.dry_run);
         return finish_turn(
@@ -1959,7 +2093,7 @@ pub async fn run_ask_recorded(
 
     let effective_session = if force_new { None } else { session_id };
 
-    let (core, sandbox, activate) =
+    let (core, sandbox, activate, sandbox_manager) =
         match crate::infrastructure::composition::build_cli_core_deferred(
             &app_config,
             &workspace,
@@ -1983,6 +2117,21 @@ pub async fn run_ask_recorded(
     // Story 23.1 AC8 — one stderr line with the sandbox status before the
     // first provider request; stdout keeps the selected format.
     eprintln!("{}", sandbox.notice().text);
+
+    // Story 23.2a: the operator's hooks, default-off. Absent registration means no hooks; a
+    // registration that cannot be proved trustworthy or confined stops the run before any
+    // provider request, with its diagnostic.
+    let hooks = match crate::infrastructure::hooks::resolve_for_host(
+        &workspace,
+        sandbox_manager,
+        &sandbox.provenance.trusted_files,
+        &sandbox.scope.writable_roots,
+    ) {
+        Ok(hooks) => hooks,
+        Err(error) => {
+            exit_with_cli_error(resolved_output_format, limited, &error.to_string(), dry_run)
+        }
+    };
 
     let provider = core.provider.clone();
 
@@ -2014,6 +2163,7 @@ pub async fn run_ask_recorded(
             children,
             Some(activate),
             recording,
+            hooks,
         ))
     })
     .await?;

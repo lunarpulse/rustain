@@ -413,6 +413,7 @@ impl ResolvedSandbox {
         let checkout = std::fs::canonicalize(checkout).map_err(|e| failed(e.to_string()))?;
         let protected: Vec<PathBuf> = protected.iter().map(|p| canonical_or_lexical(p)).collect();
         let roots = child_writable_roots(&self.session.scope.writable_roots, &checkout, &protected);
+        admit_write_capability(&roots).map_err(|e| failed(e.to_string()))?;
         let inner = self
             .manager
             .for_child(&roots, Some(&checkout))
@@ -535,6 +536,50 @@ pub enum SandboxResolveError {
     InvalidAdapter(String),
     #[error("cannot authorize workspace file operations: {reason}")]
     WorkspaceAuthority { reason: String },
+    #[error(
+        "a write-capable session here could write the per-user hook registration location \
+         (its writable roots contain your configuration directory). Run from a project \
+         directory that does not contain it, narrow [sandbox].writable_roots, or use plan mode."
+    )]
+    HookRegistrationExposed,
+}
+
+/// The one place hooks can be registered (Story 23.2a), when the platform has one.
+fn hook_registration_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|base| base.join("rustain").join("hooks.toml"))
+}
+
+/// Whether any of `roots` can reach the hook registration location `path`: the one shared
+/// physical-path exposure walk ([`config_exposed`]) judges the path by every lexical entry, every
+/// directory and link the walk stands in or resolves through, the final (possibly absent)
+/// object, (device, inode) and mount aliases. There is no hooks-specific path logic.
+pub(crate) fn registration_exposed(path: &Path, roots: &[PathBuf]) -> bool {
+    config_exposed(path, roots)
+}
+
+/// Story 23.2a: THE admission of write capability. A session whose tool commands can write the
+/// hook registration location (the file or any directory above it) could plant a hook that a
+/// later, unrelated session would trust, even while no hook exists yet. Every point that creates
+/// or widens write capability calls this with the roots it grants: session start
+/// ([`resolve_sandbox`], whatever the initial mode, so a later Plan to Normal/AutoEdit switch, a
+/// plan approval and the stdio-MCP workspace-write ceiling all derive from an admitted scope), a
+/// permission-mode change that re-derives the write policy ([`apply_permission_mode`]), and a
+/// child checkout's write set (`for_child_checkout`, which serves subagent, task, cron and A2A
+/// children). Scoped to the registration location only.
+pub(crate) fn admit_write_capability(roots: &[PathBuf]) -> Result<(), SandboxResolveError> {
+    admit_write_capability_for(hook_registration_path().as_deref(), roots)
+}
+
+fn admit_write_capability_for(
+    registration: Option<&Path>,
+    roots: &[PathBuf],
+) -> Result<(), SandboxResolveError> {
+    match registration {
+        Some(path) if registration_exposed(path, roots) => {
+            Err(SandboxResolveError::HookRegistrationExposed)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Resolve `[sandbox]` for `workspace` and `mode` against the probed host
@@ -586,6 +631,10 @@ pub fn resolve_sandbox(
         network: config.network,
         off: false,
     };
+
+    if !scope.off {
+        admit_write_capability(&scope.writable_roots)?;
+    }
 
     let unavailable =
         |reason: String| -> Result<(Arc<dyn SandboxManager>, SandboxStatus), SandboxResolveError> {
@@ -1219,6 +1268,17 @@ pub(crate) async fn apply_permission_mode(
             conversation_id: None,
             level: notice.level,
             message: notice.text,
+        });
+        return false;
+    }
+    if mode != PermissionMode::Plan
+        && !sandbox.scope.off
+        && let Err(error) = admit_write_capability(&sandbox.scope.writable_roots)
+    {
+        let _ = event_bus.emit_domain(crate::domain::events::AppEvent::SystemNotice {
+            conversation_id: None,
+            level: crate::domain::models::NoticeLevel::Error,
+            message: error.to_string(),
         });
         return false;
     }
@@ -2155,5 +2215,98 @@ mod tests {
         assert!(!out.join("f").exists());
         assert!(bash(format!("echo x > '{}/f'", ws.path().display())).await);
         assert!(ws.path().join("f").exists());
+    }
+
+    #[test]
+    fn write_capability_exposing_the_hook_registration_location_is_never_admitted() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(home.path()).unwrap();
+        let registration = home.join(".config/rustain/hooks.toml");
+        let project = home.join("project");
+        let config = home.join(".config");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        let roots = |paths: &[&Path]| paths.iter().map(|p| p.to_path_buf()).collect::<Vec<_>>();
+        let admit =
+            |paths: &[&Path]| admit_write_capability_for(Some(&registration), &roots(paths));
+        // The file and `.config/rustain` are absent; a root holding the home directory, the
+        // config directory or `/` is refused whatever mode the session starts in.
+        assert!(!registration.exists());
+        for exposed in [&home, &config, &PathBuf::from("/")] {
+            assert!(
+                matches!(
+                    admit(&[exposed]),
+                    Err(SandboxResolveError::HookRegistrationExposed)
+                ),
+                "{exposed:?}"
+            );
+        }
+        assert!(matches!(
+            admit(&[&project, &home]),
+            Err(SandboxResolveError::HookRegistrationExposed)
+        ));
+        // A project below home that does not contain the configuration directory is accepted.
+        assert!(admit(&[&project]).is_ok());
+        // Identity, not spelling: a root that *is* an ancestor under another name (a bind mount
+        // is the same device and inode; a link resolves to it) is exposed, though it matches
+        // neither the registration nor its immediate parent (`.config/rustain` is absent).
+        let alias = home.join("elsewhere");
+        symlink(&config, &alias).unwrap();
+        assert!(matches!(
+            admit(&[&alias]),
+            Err(SandboxResolveError::HookRegistrationExposed)
+        ));
+        // The registration directory is a link to a dotfiles tree and nothing is registered: a
+        // session rooted at `.config` can still replace that link with a directory of its own
+        // (the leaf is absent beneath a resolving link), so it is refused.
+        let dotfiles = home.join("dotfiles/rustain");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        symlink(&dotfiles, config.join("rustain")).unwrap();
+        assert!(!dotfiles.join("hooks.toml").exists());
+        assert!(matches!(
+            admit(&[&config]),
+            Err(SandboxResolveError::HookRegistrationExposed)
+        ));
+        // Control: a root that holds neither the link, its directory nor the real tree.
+        assert!(admit(&[&project]).is_ok());
+        // No platform location: nothing to protect.
+        assert!(admit_write_capability_for(None, &roots(&[&home])).is_ok());
+    }
+
+    #[test]
+    fn a_session_exposing_the_registration_is_refused_at_start_in_every_mode() {
+        // The real registration location of this host, never written: only the root decides.
+        let Some(config) = dirs::config_dir() else {
+            return;
+        };
+        let Some(home) = config
+            .parent()
+            .map(Path::to_path_buf)
+            .filter(|p| p.is_dir())
+        else {
+            return;
+        };
+        let probe = SandboxProbe {
+            landlock: LandlockProbe::Unavailable {
+                reason: "test".into(),
+            },
+            host: HostPaths::default(),
+            inject_not_enforced: false,
+        };
+        // A workspace that contains the configuration directory: starting in Plan (a plan
+        // approval would later grant writes) or in a writing mode is refused alike, and the
+        // stdio-MCP workspace-write ceiling is derived from the same refused scope.
+        for mode in [
+            PermissionMode::Plan,
+            PermissionMode::Normal,
+            PermissionMode::Yolo,
+        ] {
+            let refused = resolve_sandbox(&AppConfig::default(), &home, mode, &probe);
+            assert!(
+                matches!(refused, Err(SandboxResolveError::HookRegistrationExposed)),
+                "{mode:?}"
+            );
+        }
     }
 }

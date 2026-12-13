@@ -110,6 +110,17 @@ pub enum AppEvent {
         question: String,
         response_tx: tokio::sync::oneshot::Sender<String>,
     },
+    /// Story 23.2b: the turn's operator-registered end-of-turn check reported a failed assertion
+    /// and the turn asks its history owner to fold the response so far and the labelled,
+    /// untrusted `feedback` as a separate user entry, durably, *before* the one repair request.
+    /// `ack` is answered `Ok` only after the fold is saved; dropping it or answering `Err`
+    /// ends the turn without a further provider call. Never an answer, a tool result or a
+    /// final event; only a host that installed a hook runner on the turn's scheduler emits it.
+    HookRepair {
+        conversation_id: ConversationId,
+        feedback: String,
+        ack: crate::domain::models::hooks::RepairAck,
+    },
     /// Crash recovery prompt — display recovery FeedbackBlock on startup.
     RecoveryPrompt {
         conversation_id: ConversationId,

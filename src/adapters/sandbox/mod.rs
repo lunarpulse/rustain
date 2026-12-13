@@ -13,7 +13,7 @@ pub use noop::NoOpSandbox;
 pub mod landlock;
 #[cfg(all(target_os = "linux", feature = "sandbox"))]
 pub use landlock::LandlockSandbox;
-#[cfg(all(target_os = "linux", feature = "lsp-diagnostics"))]
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
 pub(crate) mod seccomp;
 
 use serde::{Deserialize, Serialize};

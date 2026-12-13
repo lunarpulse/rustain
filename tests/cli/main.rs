@@ -30,6 +30,9 @@ mod cli_team_consent;
 #[path = "../cli_version.rs"]
 mod cli_version;
 
+#[path = "../hooks_23_2.rs"]
+mod hooks_23_2;
+
 #[path = "../conformance_20_1a_auth_store_v2.rs"]
 mod conformance_20_1a_auth_store_v2;
 

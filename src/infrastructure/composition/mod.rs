@@ -1905,7 +1905,7 @@ pub fn build_cli_core_with_sandbox(
     persona: Arc<dyn PersonaPort>,
     probe: &crate::infrastructure::sandbox::SandboxProbe,
 ) -> Result<(CliCore, crate::domain::models::sandbox::SandboxSession), AdapterCompositionError> {
-    let (core, session, activate) =
+    let (core, session, activate, _) =
         build_cli_core_deferred(app_config, workspace, yolo, persona, probe)?;
     activate().map_err(session_store_error)?;
     Ok((core, session))
@@ -1922,6 +1922,8 @@ pub(crate) fn build_cli_core_deferred(
         CliCore,
         crate::domain::models::sandbox::SandboxSession,
         SessionStoreActivation,
+        // The session's enforcing sandbox: what an operator-registered hook is confined by.
+        Arc<dyn crate::domain::ports::SandboxManager>,
     ),
     AdapterCompositionError,
 > {
@@ -2031,6 +2033,7 @@ pub(crate) fn build_cli_core_deferred(
         },
         sandbox.session,
         activate,
+        sandbox.manager,
     ))
 }
 
