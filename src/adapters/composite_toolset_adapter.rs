@@ -102,6 +102,7 @@ struct SubagentCallContext<'a> {
     conversation_id: &'a str,
     parent_ctx_tokens: u32,
     parent_trace: Option<&'a crate::domain::models::TraceContext>,
+    parent_effort: crate::domain::models::reasoning::Reasoning,
     /// The call's scheduler route; only a trusted interactive `task` call opens
     /// a Session Visit capture (candidate, default off).
     #[cfg(feature = "session-visit")]
@@ -113,6 +114,7 @@ impl SubagentCallContext<'_> {
         conversation_id: "",
         parent_ctx_tokens: 0,
         parent_trace: None,
+        parent_effort: crate::domain::models::reasoning::Reasoning::ModelDefault,
         #[cfg(feature = "session-visit")]
         route: None,
     };
@@ -209,6 +211,11 @@ impl CompositeToolsetAdapter {
                 serde_json::json!(ctx.parent_ctx_tokens),
             );
             obj.insert("__parent_trace".into(), serde_json::json!(ctx.parent_trace));
+            // Story 22.5: written here, from the call's own context, on every subagent call.
+            obj.insert(
+                "__parent_effort".into(),
+                serde_json::json!(ctx.parent_effort.as_str()),
+            );
             obj.insert(
                 "__conversation_id".into(),
                 serde_json::json!(ctx.conversation_id),
@@ -1073,6 +1080,7 @@ impl ToolSetPort for CompositeToolsetAdapter {
                         conversation_id: invocation.conversation_id,
                         parent_ctx_tokens: invocation.parent_ctx_tokens,
                         parent_trace: invocation.parent_trace,
+                        parent_effort: invocation.parent_effort,
                         #[cfg(feature = "session-visit")]
                         route: invocation.route,
                     },

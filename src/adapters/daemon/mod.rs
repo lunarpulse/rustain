@@ -25,6 +25,8 @@ mod attach_audience;
 #[cfg(unix)]
 pub(crate) mod attach_client;
 #[cfg(unix)]
+pub(crate) mod attach_effort;
+#[cfg(unix)]
 pub(crate) mod channel_approvals;
 #[cfg(unix)]
 pub(crate) mod consent;
@@ -210,6 +212,7 @@ pub(crate) async fn run_daemon_recorded(
                     crate::infrastructure::runtime::attach_loop::run_attached(
                         &workspace,
                         &config.notifications,
+                        config.markdown.reasoning(),
                     )
                     .await
                 }

@@ -34,8 +34,13 @@
 //! yields, and emits the ordered `Cancelled` terminal chunk, so the normal
 //! event projection and persistence fold run exactly as for any cancelled turn.
 use super::*;
-use crate::adapters::daemon::protocol::{InterruptOutcome, InterruptRefusal, TurnGeneration};
+use crate::adapters::daemon::protocol::{
+    InterruptOutcome, InterruptRefusal, SteerOutcome, SteerRefusal, TurnGeneration,
+};
 use crate::domain::ports::local_trace::TraceRecorder;
+use crate::infrastructure::runtime::tui_turn_lifecycle::{
+    SteerRefusal as OfferRefusal, SteerSettled, SteeringMailbox,
+};
 
 /// What kind of turn holds the slot. Only a terminal-origin turn is
 /// interruptible from an attachment; its token never leaves the slot except
@@ -77,10 +82,19 @@ pub(super) struct SettledTurn {
     pub(super) foreground_writer: bool,
 }
 
+/// Story 23.9: the one-slot steering mailbox of a terminal turn, bound at the turn's
+/// origination to the connection that started it (never to whoever the generation is later
+/// projected to).
+pub(super) struct SteerBinding {
+    pub(super) origin: u64,
+    pub(super) mailbox: SteeringMailbox,
+}
+
 struct ActiveTurn {
     generation: TurnGeneration,
     kind: TurnKind,
     settle: TurnSettle,
+    steer: Option<SteerBinding>,
 }
 
 /// The active-turn slot. Mutated only through [`ConnRegistry`] methods, i.e.
@@ -92,7 +106,11 @@ pub(super) struct ActiveTurnSlot {
 }
 
 impl ActiveTurnSlot {
-    fn begin(&mut self, cancel: Option<&CancellationToken>) -> TurnGeneration {
+    fn begin(
+        &mut self,
+        cancel: Option<&CancellationToken>,
+        steer: Option<SteerBinding>,
+    ) -> TurnGeneration {
         self.minted += 1;
         let generation = TurnGeneration(self.minted);
         let kind = match cancel {
@@ -106,6 +124,8 @@ impl ActiveTurnSlot {
             generation,
             kind,
             settle: TurnSettle::Open,
+            // Only a terminal-origin turn is ever steerable.
+            steer: steer.filter(|_| cancel.is_some()),
         });
         generation
     }
@@ -147,6 +167,10 @@ impl ActiveTurnSlot {
         if current.generation != generation {
             return None;
         }
+        if let Some(steer) = &current.steer {
+            // Settlement retires the slot: an unadmitted text is discarded, never inherited.
+            steer.mailbox.close();
+        }
         let terminal = matches!(current.kind, TurnKind::Terminal { .. });
         let settlement = match current.settle {
             TurnSettle::Open => None,
@@ -155,6 +179,56 @@ impl ActiveTurnSlot {
         };
         self.current = None;
         Some((terminal, settlement))
+    }
+
+    /// Story 23.9: offer `text` to the live terminal turn's one-slot mailbox. The caller has
+    /// already authorized the connection; this checks the turn: named generation, started by
+    /// `origin`, terminal, not interrupted and not retired.
+    fn steer(
+        &mut self,
+        origin: u64,
+        generation: TurnGeneration,
+        text: String,
+        ordinal: u32,
+    ) -> SteerOutcome {
+        let refuse = |reason| SteerOutcome::Refused { reason };
+        let Some(turn) = self.current.as_ref() else {
+            return refuse(SteerRefusal::NoActiveTurn);
+        };
+        if turn.generation != generation {
+            return refuse(SteerRefusal::Stale);
+        }
+        let Some(steer) = turn.steer.as_ref().filter(|steer| steer.origin == origin) else {
+            return refuse(SteerRefusal::WrongOrigin);
+        };
+        if matches!(
+            turn.kind,
+            TurnKind::Terminal {
+                interrupted: true,
+                ..
+            }
+        ) {
+            return refuse(SteerRefusal::Closing);
+        }
+        match steer.mailbox.offer(text, ordinal) {
+            Ok(()) => SteerOutcome::Queued,
+            Err(OfferRefusal::Empty) => refuse(SteerRefusal::Empty),
+            Err(OfferRefusal::TooLong) => refuse(SteerRefusal::TooLong),
+            Err(OfferRefusal::Occupied) => refuse(SteerRefusal::Occupied),
+            Err(OfferRefusal::Closed) => refuse(SteerRefusal::Closing),
+        }
+    }
+
+    /// The connection that started the live turn is gone: its unadmitted text is discarded.
+    pub(super) fn origin_gone(&mut self, conn_id: u64) {
+        if let Some(steer) = self
+            .current
+            .as_ref()
+            .and_then(|turn| turn.steer.as_ref())
+            .filter(|steer| steer.origin == conn_id)
+        {
+            steer.mailbox.close();
+        }
     }
 
     fn terminal_generation(&self) -> Option<TurnGeneration> {
@@ -183,6 +257,9 @@ impl ActiveTurnSlot {
             } => {
                 *interrupted = true;
                 cancel.cancel();
+                if let Some(steer) = &turn.steer {
+                    steer.mailbox.close();
+                }
                 InterruptOutcome::Interrupted
             }
         }
@@ -216,7 +293,17 @@ impl ConnRegistry {
     /// terminal-origin turn: the slot retains that token for the turn's
     /// lifetime and the generation is projected to the writer.
     pub(super) fn begin_turn(&mut self, cancel: Option<&CancellationToken>) -> TurnGeneration {
-        let generation = self.active_turn.begin(cancel);
+        self.begin_turn_bound(cancel, None)
+    }
+
+    /// [`Self::begin_turn`] with the steering mailbox of a terminal turn, bound to the
+    /// connection that started it (Story 23.9).
+    pub(super) fn begin_turn_bound(
+        &mut self,
+        cancel: Option<&CancellationToken>,
+        steer: Option<SteerBinding>,
+    ) -> TurnGeneration {
+        let generation = self.active_turn.begin(cancel, steer);
         if cancel.is_some() {
             self.project_to_writer(DaemonFrame::ActiveTurn {
                 generation: Some(generation),
@@ -262,6 +349,43 @@ impl ConnRegistry {
                 generation: Some(generation),
             });
         }
+    }
+
+    /// The outbound queue of one registered connection.
+    pub(super) fn conn_tx(&self, conn_id: u64) -> Option<mpsc::Sender<DaemonFrame>> {
+        self.conns
+            .iter()
+            .find(|conn| conn.id == conn_id)
+            .map(|conn| conn.tx.clone())
+    }
+
+    /// Story 23.9: authorization and offer in one synchronous step under the registry fence,
+    /// exactly as the interrupt: the connection is the registered, live, trusted-local
+    /// read-write writer, the writer the daemon last granted, and the one that started the
+    /// turn. A writer handoff, removal or turn end lands wholly before or after it.
+    pub(super) fn steer_terminal_turn(
+        &mut self,
+        conn_id: u64,
+        current_writer: u64,
+        generation: TurnGeneration,
+        text: String,
+        ordinal: u32,
+    ) -> SteerOutcome {
+        let refuse = |reason| SteerOutcome::Refused { reason };
+        let Some(conn) = self.conns.iter().find(|conn| conn.id == conn_id) else {
+            return refuse(SteerRefusal::NotWriter);
+        };
+        if conn.tier == ConnectionTier::Peer {
+            return refuse(SteerRefusal::PeerTier);
+        }
+        if conn.mode != AttachMode::ReadWrite {
+            return refuse(SteerRefusal::ReadOnly);
+        }
+        if current_writer != conn_id || self.interrupt_writer().map(|conn| conn.id) != Some(conn_id)
+        {
+            return refuse(SteerRefusal::NotWriter);
+        }
+        self.active_turn.steer(conn_id, generation, text, ordinal)
     }
 
     /// Authorization, generation match and token firing in one synchronous
@@ -362,9 +486,46 @@ impl AttachServer {
         }
     }
 
+    /// Reader-side answer to one [`ClientFrame::Steer`] (Story 23.9): outside the operator
+    /// FIFO and `turn_serial`, to the connection's own queue. `floor` is this connection's
+    /// highest used request number: a number at or below it is refused without touching any
+    /// mailbox, whether or not the earlier one was consumed.
+    pub(super) async fn answer_steer(
+        &self,
+        conn_id: u64,
+        reply: &mpsc::Sender<DaemonFrame>,
+        floor: &mut u32,
+        request: u32,
+        generation: TurnGeneration,
+        text: String,
+    ) {
+        let outcome = if request <= *floor {
+            SteerOutcome::Refused {
+                reason: SteerRefusal::DuplicateRequest,
+            }
+        } else {
+            *floor = request;
+            let mut registry = self.registry.lock().await;
+            let current_writer = self.last_writer_conn_id.load(Ordering::SeqCst);
+            registry.steer_terminal_turn(conn_id, current_writer, generation, text, request)
+        };
+        let _ = reply.try_send(DaemonFrame::SteerOutcome { request, outcome });
+    }
+
     /// Build the runtime (first activity), spawn the approval gate once, drive
     /// the turn. The turn emits to the daemon bus; the forwarder fans out + folds.
     pub(super) async fn drive_user_turn(&self, text: String, recording: Option<TraceRecorder>) {
+        self.drive_user_turn_from(text, recording, None).await;
+    }
+
+    /// [`Self::drive_user_turn`] for a turn started by connection `origin`, the only one that
+    /// may steer it (Story 23.9). `None` (a direct call with no connection) is unsteerable.
+    pub(super) async fn drive_user_turn_from(
+        &self,
+        text: String,
+        recording: Option<TraceRecorder>,
+        origin: Option<u64>,
+    ) {
         if text.trim() == "/clear" {
             let _turn_guard = self.turn_serial.lock().await;
             let _action_guard = self.peer_reply_serial.lock().await;
@@ -401,6 +562,7 @@ impl AttachServer {
                 None,
                 TurnOrigin::Interactive,
                 recording,
+                origin,
             )
             .await;
     }
@@ -413,6 +575,7 @@ impl AttachServer {
                 req.origin,
                 Some(req.response_tx),
                 TurnOrigin::Channel,
+                None,
                 None,
             )
             .await;
@@ -428,20 +591,70 @@ impl AttachServer {
         response_tx: Option<tokio::sync::oneshot::Sender<String>>,
         turn_origin: TurnOrigin,
         recording: Option<TraceRecorder>,
+        steer_origin: Option<u64>,
     ) -> Result<(), String> {
         let turn_guard = self.turn_serial.lock().await;
         let cancel = CancellationToken::new();
         let terminal =
             origin == ChannelKind::Terminal && matches!(turn_origin, TurnOrigin::Interactive);
-        let generation = self
-            .registry
-            .lock()
-            .await
-            .begin_turn(terminal.then_some(&cancel));
+        // Story 23.9: a terminal turn started by a connection gets one steering mailbox,
+        // bound to that connection; its outcomes go to that connection's queue and nowhere else.
+        let mailbox = match steer_origin.filter(|_| terminal) {
+            Some(origin_conn) => {
+                let conversation_id = self.conversation.lock().await.id.clone();
+                let (settled_tx, mut settled_rx) = mpsc::unbounded_channel();
+                let mailbox = SteeringMailbox::remote(conversation_id, settled_tx);
+                let generation = {
+                    let mut registry = self.registry.lock().await;
+                    let origin_tx = registry.conn_tx(origin_conn);
+                    let generation = registry.begin_turn_bound(
+                        Some(&cancel),
+                        Some(SteerBinding {
+                            origin: origin_conn,
+                            mailbox: mailbox.clone(),
+                        }),
+                    );
+                    if let Some(origin_tx) = origin_tx {
+                        tokio::spawn(async move {
+                            while let Some(settled) = settled_rx.recv().await {
+                                let (request, outcome) = match settled {
+                                    SteerSettled::Sent { ordinal } => (ordinal, SteerOutcome::Sent),
+                                    SteerSettled::NotSent { ordinal } => {
+                                        (ordinal, SteerOutcome::NotSent)
+                                    }
+                                };
+                                let _ = origin_tx
+                                    .try_send(DaemonFrame::SteerOutcome { request, outcome });
+                            }
+                        });
+                    }
+                    generation
+                };
+                Some((generation, mailbox))
+            }
+            None => None,
+        };
+        let generation = match &mailbox {
+            Some((generation, _)) => *generation,
+            None => self
+                .registry
+                .lock()
+                .await
+                .begin_turn(terminal.then_some(&cancel)),
+        };
+        let steering = mailbox.map(|(_, mailbox)| mailbox);
         let channel_turn = matches!(turn_origin, TurnOrigin::Channel);
         let interactive_turn = matches!(turn_origin, TurnOrigin::Interactive);
         let result = self
-            .run_serialized_turn(text, origin, response_tx, turn_origin, cancel, recording)
+            .run_serialized_turn(
+                text,
+                origin,
+                response_tx,
+                turn_origin,
+                cancel,
+                recording,
+                steering,
+            )
             .await;
         // The operator fence has already drained every provider chunk, so an
         // admitted run still `Open` here ended without a provider terminal.
@@ -496,6 +709,7 @@ impl AttachServer {
         turn_origin: TurnOrigin,
         cancel: CancellationToken,
         recording: Option<TraceRecorder>,
+        steering: Option<SteeringMailbox>,
     ) -> Result<bool, String> {
         *self.active_channel_origin.lock().await = origin;
         *self.pending_channel_response_tx.lock().await =
@@ -547,7 +761,7 @@ impl AttachServer {
 
         let mut handle = {
             let mut conv = self.conversation.lock().await;
-            rt.drive_turn_recorded(
+            rt.drive_turn_steerable(
                 text,
                 origin,
                 &mut conv,
@@ -555,6 +769,7 @@ impl AttachServer {
                 turn_origin,
                 cancel.clone(),
                 recording,
+                steering,
             )
             .await
         };

@@ -231,6 +231,7 @@ impl World {
             allowed_tools: None,
             exclude_tools: None,
             isolated: false,
+            effort: None,
         };
         self.runtime
             .clone()

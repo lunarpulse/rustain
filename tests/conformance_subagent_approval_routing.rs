@@ -162,6 +162,7 @@ async fn test_in_process_subagent_runner_launch_returns_handle() {
         inherited_skill_restriction: None,
         model_route: None,
         agent_definition: None,
+        effort: None,
     };
 
     let cancel = CancellationToken::new();

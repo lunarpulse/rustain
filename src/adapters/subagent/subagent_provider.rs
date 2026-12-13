@@ -548,6 +548,15 @@ impl SubagentProvider {
         let parent_trace: Option<TraceContext> = input
             .get("__parent_trace")
             .and_then(|v| serde_json::from_value(v.clone()).ok());
+        // Story 22.5: the parent turn's requested effort, written only by the composite adapter.
+        let parent_effort = input
+            .get("__parent_effort")
+            .and_then(|v| v.as_str())
+            .and_then(|v| {
+                v.parse::<crate::domain::models::reasoning::Reasoning>()
+                    .ok()
+            })
+            .unwrap_or_default();
         // Story 19.28 review (P4): the parent restrictions are security-bearing,
         // so a rail that is PRESENT but unreadable must fail closed. `.ok()`
         // silently degraded a malformed payload to `None`, and `None` means
@@ -583,6 +592,7 @@ impl SubagentProvider {
         let _ = input.as_object_mut().map(|m| {
             m.remove("__parent_ctx_tokens");
             m.remove("__parent_trace");
+            m.remove("__parent_effort");
             m.remove("__conversation_id");
         });
 
@@ -772,6 +782,8 @@ impl SubagentProvider {
             parent_trace,
             &parent,
         );
+        spec.effort =
+            crate::domain::models::reasoning::child_effort(parent_effort, agent_def.effort);
         let routed = model_route.is_some();
         if let Some(route) = model_route {
             spec.effective_model.clone_from(&route.targets[0].model);

@@ -137,6 +137,7 @@ async fn integration_delegation_fallback_on_failed_launch() {
         allowed_tools: None,
         exclude_tools: None,
         isolated: false,
+        effort: None,
     };
 
     let emitter = CapturedEvents::new();

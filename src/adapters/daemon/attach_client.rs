@@ -48,7 +48,7 @@ pub(crate) enum OneShotAttachError {
 }
 
 /// Share one challenge/ack exchange between one-shot command clients.
-async fn attach_writer_over<R, W>(
+pub(crate) async fn attach_writer_over<R, W>(
     reader: &mut R,
     writer: &mut W,
     signer: &crate::adapters::rap::AgentSigner,
@@ -112,6 +112,8 @@ struct PlainApproval {
 /// completion/retirement, so it cannot read a partial or already-retired value.
 struct PlainApprovals {
     writer: bool,
+    /// Story 23.9: the live terminal turn's generation and this client's `/steer` numbering.
+    interrupt: crate::infrastructure::runtime::attach_interrupt::AttachedInterrupt,
     requests: HashMap<String, PlainApproval>,
 }
 
@@ -119,6 +121,9 @@ impl PlainApprovals {
     fn new(writer: bool) -> Self {
         Self {
             writer,
+            interrupt: crate::infrastructure::runtime::attach_interrupt::AttachedInterrupt::new(
+                !writer,
+            ),
             requests: HashMap::new(),
         }
     }
@@ -199,6 +204,11 @@ impl PlainApprovals {
                 withheld_tool_inputs,
                 ..
             } => print_withheld_notices(&withheld_tool_inputs, output)?,
+            frame @ (DaemonFrame::ActiveTurn { .. } | DaemonFrame::SteerOutcome { .. }) => {
+                if let Some(notice) = self.interrupt.apply(&frame) {
+                    writeln!(output, "{}", notice.text)?;
+                }
+            }
             other => return Ok(Some(other)),
         }
         output.flush()?;
@@ -256,6 +266,28 @@ impl PlainApprovals {
                 output.flush()?;
             }
             return Ok(None);
+        }
+        if let Some(("steer", text)) = parse_slash_command(&line) {
+            return Ok(match self.interrupt.steer_frame(text) {
+                Ok(frame) => Some(frame),
+                Err(refusal) => {
+                    writeln!(output, "{refusal}")?;
+                    output.flush()?;
+                    None
+                }
+            });
+        }
+        if let Some(("effort", args)) = parse_slash_command(&line) {
+            return Ok(
+                match super::attach_effort::effort_line(args, !self.writer) {
+                    super::attach_effort::EffortLine::Frame(frame) => Some(frame),
+                    super::attach_effort::EffortLine::Refused(text) => {
+                        writeln!(output, "{text}")?;
+                        output.flush()?;
+                        None
+                    }
+                },
+            );
         }
         if let Some((name, _)) = parse_slash_command(&line)
             && builtin_commands::attached_unavailable(name)
@@ -518,6 +550,9 @@ where
                     result @ DaemonFrame::RecipientActionResult { .. } => {
                         print_frame_json(&result)?
                     }
+                    DaemonFrame::EffortResult { outcome, .. } => {
+                        println!("{}", super::attach_effort::outcome_text(&outcome).1);
+                    }
                     DaemonFrame::Detached => return Ok::<(), anyhow::Error>(()),
                     DaemonFrame::Error(e) => eprintln!("\n[daemon error] {e}"),
                     _ => {}
@@ -746,16 +781,16 @@ mod exact_approval_tests {
     #[test]
     fn unavailable_builtin_is_refused_with_the_catalogue_notice_and_never_framed() {
         let state = PlainApprovals::new(true);
-        let (frame, output) = stdin(&state, "/steer fix the bug", None);
+        let (frame, output) = stdin(&state, "/export now", None);
         assert!(frame.is_none());
         assert_eq!(
             output,
             format!(
                 "{}\n",
-                builtin_commands::attached_refusal_notice("steer", PLAIN_DETACH)
+                builtin_commands::attached_refusal_notice("export", PLAIN_DETACH)
             )
         );
-        assert!(output.starts_with("/steer is not available in an attached session."));
+        assert!(output.starts_with("/export is not available in an attached session."));
         assert!(output.contains("Ctrl-D"), "{output}");
         let rich_detach = crate::adapters::tui::keymap::render::leader_follow_up_long(
             crate::adapters::tui::keymap::table::LeaderCmd::Detach,
@@ -966,6 +1001,7 @@ mod exact_approval_tests {
                 tool_call_id: "tool".into(),
                 withheld: ToolInputWithheld::PeerTier,
             }],
+            effort: None,
         }
     }
 

@@ -764,6 +764,7 @@ fn agent(name: &str, description: &str, deny_bash: bool, model: Option<&str>) ->
         exclude_tools: deny_bash.then(|| vec!["Bash".to_owned()]),
         model: model.map(str::to_owned),
         isolated: false,
+        effort: None,
     }
 }
 

@@ -1593,13 +1593,16 @@ enum LocalSlash {
     Quit,
     /// `/notifications`: open S-LOG.
     Notifications,
+    /// `/steer [text]` (Story 23.9): a daemon request for the live terminal turn.
+    Steer(Option<String>),
     /// A known built-in this client does not handle: refused, never model input.
     Unavailable(&'static str),
 }
 
 fn local_slash(text: &str) -> Option<LocalSlash> {
-    let (name, _) = crate::domain::services::slash_command::parse_slash_command(text)?;
+    let (name, args) = crate::domain::services::slash_command::parse_slash_command(text)?;
     match name {
+        "steer" => Some(LocalSlash::Steer(args.map(str::to_owned))),
         "detach" => Some(LocalSlash::Detach),
         "ml" => Some(LocalSlash::Multiline),
         "quit" => Some(LocalSlash::Quit),
@@ -1637,6 +1640,15 @@ fn run_local_slash(ctx: &mut KeyCtx<'_>, local: LocalSlash) -> KeyFlow {
             KeyFlow::Continue
         }
         LocalSlash::Quit => request_quit(ctx),
+        LocalSlash::Steer(text) => {
+            match ctx.interrupt.steer_frame(text.as_deref()) {
+                Ok(frame) => {
+                    let _ = ctx.frame_tx.send(frame);
+                }
+                Err(refusal) => notifications::warning(ctx.state, NoticeSource::Attached, refusal),
+            }
+            KeyFlow::Continue
+        }
         LocalSlash::Unavailable(name) => {
             notifications::info(
                 ctx.state,

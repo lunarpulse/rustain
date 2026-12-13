@@ -175,7 +175,10 @@ pub use config::{
     ToolProgressConfig,
 };
 #[allow(unused_imports)]
-pub use content::{ContentBlockType, ResponseSpan, ResponseSpanBuilder};
+pub use content::{
+    ContentBlockType, MAX_TIMELINE_SEGMENTS, ResponseSpan, ResponseSpanBuilder, SpanSegment,
+    timeline_fits,
+};
 pub use conversation::{
     ChatMessage, Conversation, ConversationSummary, ForkSource, HistorySource, ImageReference,
     PeerRowControl, PeerRowOperation, PeerRowStage, generate_conversation_id, generate_message_id,

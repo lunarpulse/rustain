@@ -49,6 +49,9 @@ pub struct InProcessSubagentRunner {
     ledger: Option<Arc<dyn crate::domain::ports::UsageLedgerPort>>,
     /// Story 23.8: where routed children record one span per admitted attempt.
     trace_recorder: Option<crate::domain::ports::local_trace::TraceRecorder>,
+    /// Story 22.5: the configuration a child's inherited effort resolves under (per-model
+    /// overrides); `None` resolves against catalogue facts alone.
+    effort_config: Option<Arc<crate::domain::models::AppConfig>>,
     /// Story 23.7 (AC7): the runner-wide bound on live child attempts,
     /// shared by every clone and by every launch path (direct capability,
     /// flat and nested waves, parked-run resume).
@@ -121,6 +124,7 @@ impl InProcessSubagentRunner {
             clock: Arc::new(crate::domain::clock::SystemClock::default()),
             ledger: None,
             trace_recorder: None,
+            effort_config: None,
             live_children: crate::infrastructure::subagent::LiveChildLimiter::new(
                 crate::infrastructure::subagent::DEFAULT_GLOBAL_LIVE_CHILDREN,
                 crate::infrastructure::subagent::DEFAULT_PARENT_LIVE_CHILDREN,
@@ -177,6 +181,12 @@ impl InProcessSubagentRunner {
     /// admitted provider attempt to.
     pub fn with_ledger(mut self, ledger: Arc<dyn crate::domain::ports::UsageLedgerPort>) -> Self {
         self.ledger = Some(ledger);
+        self
+    }
+
+    /// Story 22.5: the configuration under which a child resolves the effort it inherits.
+    pub fn with_effort_config(mut self, config: Arc<crate::domain::models::AppConfig>) -> Self {
+        self.effort_config = Some(config);
         self
     }
 
@@ -548,6 +558,7 @@ impl SubagentRunner for InProcessSubagentRunner {
             });
         let ledger_for_spawn = self.ledger.clone();
         let trace_for_spawn = self.trace_recorder.clone();
+        let effort_config_for_spawn = self.effort_config.clone();
         let _handle = tokio::spawn(async move {
             // Declared first, dropped last: the live-child slot spans the
             // child's whole life through workspace teardown.
@@ -582,6 +593,7 @@ impl SubagentRunner for InProcessSubagentRunner {
                 ledger_for_spawn,
                 trace_for_spawn,
                 child_spend,
+                effort_config_for_spawn,
                 #[cfg(feature = "session-visit")]
                 visit,
             ))
@@ -1160,8 +1172,13 @@ async fn run_child(
     ledger: Option<Arc<dyn crate::domain::ports::UsageLedgerPort>>,
     trace_recorder: Option<crate::domain::ports::local_trace::TraceRecorder>,
     child_spend: Option<Arc<crate::infrastructure::subagent::ChildSpend>>,
+    effort_config: Option<Arc<crate::domain::models::AppConfig>>,
     #[cfg(feature = "session-visit")] mut visit: Option<ChildVisit>,
 ) {
+    // Story 22.5: what this child asks for; it is resolved against the child's own model on
+    // every request below, never taken as the parent's effective value.
+    let requested_effort = spec.effort;
+    let effort_fallback = crate::domain::models::AppConfig::default();
     use crate::domain::models::tool_call::ApprovalSource;
     use crate::domain::models::{
         AbandonmentAction, CompletionOptions, Message, MessageRole, StopReason, StreamChunk,
@@ -1958,8 +1975,17 @@ async fn run_child(
             restriction_from_policy(&policy, &all_tool_names, subagent_type.as_str());
         let inherited_skill_restriction = child_state.inherited_skill_restriction.as_ref();
         let filtered_tools = offered_tools(all_tools, &policy, inherited_skill_restriction);
+        let reasoning = requested_effort.map_or_else(Default::default, |requested| {
+            crate::domain::services::turn_reasoning::resolve_requested(
+                requested,
+                effort_config.as_deref().unwrap_or(&effort_fallback),
+                provider.as_ref(),
+                &model,
+            )
+            .effective
+        });
         let mut options = CompletionOptions {
-            reasoning: Default::default(),
+            reasoning,
             session_id: Some(agent_id.as_str().to_owned()),
             model,
             max_tokens: 4096,
@@ -3556,6 +3582,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3703,6 +3730,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3820,6 +3848,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -3935,6 +3964,7 @@ mod tests {
                             inherited_skill_restriction: None,
                             model_route: None,
                             agent_definition: None,
+                            effort: None,
                         },
                         CancellationToken::new(),
                         None,
@@ -3990,6 +4020,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -4030,6 +4061,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -4071,6 +4103,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -4155,6 +4188,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -4233,6 +4267,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -4341,6 +4376,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -4512,6 +4548,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -4557,6 +4594,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -4605,6 +4643,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -4656,6 +4695,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -4732,6 +4772,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -4805,6 +4846,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -4857,6 +4899,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let cancel = CancellationToken::new();
         let handle = runner
@@ -5024,6 +5067,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let handle = runner
             .launch(
@@ -5131,6 +5175,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let cancel = CancellationToken::new();
         let mut handle = runner
@@ -5208,6 +5253,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let result = runner
             .launch(
@@ -5398,6 +5444,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let result = runner
             .launch(
@@ -5464,6 +5511,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let deterministic_id = crate::domain::models::AgentId::from_validated("retry-scope-id");
 
@@ -5574,6 +5622,7 @@ mod tests {
                 inherited_skill_restriction: None,
                 model_route: None,
                 agent_definition: None,
+                effort: None,
             };
             let result = runner
                 .launch(spec, CancellationToken::new(), None, id.clone())
@@ -6106,6 +6155,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         }
     }
 
@@ -6167,6 +6217,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let mut h = runner_a
             .launch(
@@ -6205,6 +6256,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let mut h2 = runner_b
             .launch(
@@ -6265,6 +6317,7 @@ mod tests {
                     inherited_skill_restriction: None,
                     model_route: None,
                     agent_definition: None,
+                    effort: None,
                 },
                 CancellationToken::new(),
                 None,
@@ -6288,6 +6341,7 @@ mod tests {
                     inherited_skill_restriction: None,
                     model_route: None,
                     agent_definition: None,
+                    effort: None,
                 },
                 CancellationToken::new(),
                 Some(&parent),
@@ -6327,6 +6381,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let parent = parent_runner
             .launch(
@@ -6360,6 +6415,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let mut nested = runner
             .launch(
@@ -8819,6 +8875,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
 
         let depth_one = runner
@@ -9038,6 +9095,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let mut handle = runner
             .launch(
@@ -10358,6 +10416,7 @@ mod tests {
             inherited_skill_restriction,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let handle = rig
             .runner
@@ -10432,6 +10491,7 @@ mod tests {
             exclude_tools: None,
             model: None,
             isolated: false,
+            effort: None,
         };
         let exact_policy =
             crate::domain::services::launch_spec_builder::LaunchSpecBuilder::from_task_tool(
@@ -10745,6 +10805,7 @@ mod tests {
             exclude_tools: Some(vec!["Bash".into()]),
             model: None,
             isolated: false,
+            effort: None,
         };
         let task = PlanTask {
             number: 1,
@@ -11043,6 +11104,7 @@ mod tests {
             inherited_skill_restriction: None,
             model_route: None,
             agent_definition: None,
+            effort: None,
         };
         let handle = runner
             .launch(spec, CancellationToken::new(), None, agent_id.clone())

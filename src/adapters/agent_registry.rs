@@ -256,6 +256,18 @@ fn parse_agent_file(path: &Path) -> ScanOutcome {
     let model = frontmatter::extract_field(fm, "model");
     // Story 14.5: opt an agent into scratch-dir isolation via frontmatter
     // (`isolated: true`). Absent / non-"true" → false (the default).
+    // Story 22.5: an unknown value is ignored with a fixed warning, never guessed or echoed.
+    let effort = frontmatter::extract_field(fm, "effort").and_then(|value| {
+        value
+            .parse::<crate::domain::models::reasoning::Reasoning>()
+            .map_err(|_| {
+                tracing::warn!(
+                    "Agent '{}' effort ignored: not a valid effort value",
+                    path.display()
+                );
+            })
+            .ok()
+    });
     let isolated = frontmatter::extract_field(fm, "isolated")
         .map(|v| v == "true")
         .unwrap_or(false);
@@ -280,6 +292,7 @@ fn parse_agent_file(path: &Path) -> ScanOutcome {
         exclude_tools,
         model,
         isolated,
+        effort,
     })
 }
 

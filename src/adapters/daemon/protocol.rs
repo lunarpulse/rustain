@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::adapters::rap::AgentSigner;
+use crate::domain::models::reasoning::Reasoning;
 use crate::domain::models::tool_call::{ApprovalSource, RequestId};
 use crate::domain::models::{
     AgentEnvelope, ApprovalOutcome, ChannelKind, ChatMessage, Ed25519Sig, ImageAttachment,
@@ -53,7 +54,13 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// v15 (Story 19.25): ShareRecipientRetro; PeerRowControl carries the retrospective preview
 /// v16 (Story 21.2 A4): `ActiveTurn` projects the live terminal-turn generation to the
 /// writer; `InterruptTurn` / `InterruptResult` are the attached stop control and its answer
-pub const PROTOCOL_VERSION: u32 = 16;
+/// v17 (D-106, one additive bump, three stories): Story 22.0c — `AttachSnapshot.transcript`
+/// and `History.messages` rows carry a `Timeline` content block (the retained order of a
+/// row's reasoning, text and tool calls, as lengths of text the row already carries);
+/// Story 22.5 — `AttachSnapshot.effort`, `SetEffort` / `InspectEffort` and `EffortResult`;
+/// Story 23.9 — `Steer` and `SteerOutcome`. The version stays exact-match: a v16 peer on
+/// either side is refused with `VersionMismatch` before proof, registration or any grant.
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// Hard cap on a single frame's JSON body (8 MiB). A length prefix larger than
 /// this is rejected before allocation — a garbled or hostile peer cannot force
@@ -141,6 +148,10 @@ pub struct AttachSnapshot {
     /// connection did not receive, and why. Their `input` key is absent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub withheld_tool_inputs: Vec<WithheldToolInput>,
+    /// Story 22.5: the effort this conversation itself asked for; absent while it
+    /// follows the configured default, and always absent for peer attachments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Reasoning>,
 }
 
 /// Story 19.20c `A6` — the typed, host-minted reason a projected tool event or
@@ -524,6 +535,133 @@ pub enum InterruptOutcome {
     Refused { reason: InterruptRefusal },
 }
 
+/// Story 22.5 — what the daemon knows about the conversation's effort, for an
+/// attached client to show. `effective`, `note` and `levels` describe the model the
+/// next interactive turn will use and exist only once the daemon has built its turn
+/// runtime; an attachment can never cause that build.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EffortView {
+    /// What the next interactive turn asks for.
+    pub requested: Reasoning,
+    /// `true` when the conversation chose it; `false` when it follows the operator's
+    /// configured default.
+    pub own: bool,
+    /// What that request resolves to for the next turn's model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective: Option<Reasoning>,
+    /// The adjustment, in the words the local panel uses, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The values the model offers (D9), `default` first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub levels: Vec<Reasoning>,
+    /// `false` when no layer knows the model's tiers and `levels` is a guess.
+    #[serde(default)]
+    pub known: bool,
+}
+
+/// Why the daemon refused a [`ClientFrame::SetEffort`]. A refusal changes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EffortRefusal {
+    /// This connection is not the registered trusted-local writer.
+    NotWriter,
+    /// This attachment was granted read-only: it may inspect, never change.
+    ReadOnly,
+    /// Peer attachments neither read nor change the operator's effort.
+    PeerTier,
+}
+
+impl std::fmt::Display for EffortRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotWriter => "effort refused: only the attached writer can change it",
+            Self::ReadOnly => "effort refused: this attachment is read-only (it can inspect)",
+            Self::PeerTier => "effort refused: peer attachments cannot read or change it",
+        })
+    }
+}
+
+/// The daemon's answer to one [`ClientFrame::InspectEffort`] or
+/// [`ClientFrame::SetEffort`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EffortOutcome {
+    /// The answer to an inspection.
+    Current { view: EffortView },
+    /// The writer's change was committed to the conversation (and saved); it applies from
+    /// the next interactive turn.
+    Applied { view: EffortView },
+    /// The change is live in the daemon but could not be saved: it applies to the next turn and
+    /// is lost if the daemon restarts.
+    AppliedUnsaved { view: EffortView },
+    /// Nothing changed.
+    Refused { reason: EffortRefusal },
+}
+
+/// Why a [`ClientFrame::Steer`] was not queued (Story 23.9). Every refusal leaves the live
+/// turn, its mailbox and any text already pending untouched, and carries no client bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SteerRefusal {
+    /// This connection is not the registered trusted-local writer.
+    NotWriter,
+    /// This attachment was granted read-only.
+    ReadOnly,
+    /// Peer attachments never steer the operator's work.
+    PeerTier,
+    /// No terminal turn is running.
+    NoActiveTurn,
+    /// The named turn already ended; a different turn may be running.
+    Stale,
+    /// The running turn was not started by this connection (a predecessor's, or not terminal-origin).
+    WrongOrigin,
+    /// The text is empty.
+    Empty,
+    /// The text is over the 32 KiB limit.
+    TooLong,
+    /// A steering text is already waiting for this turn.
+    Occupied,
+    /// The turn is being cancelled or settling.
+    Closing,
+    /// A request number at or below the connection's last: never reused, before or after use.
+    DuplicateRequest,
+}
+
+impl std::fmt::Display for SteerRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotWriter => "Steering refused: only the attached writer can steer",
+            Self::ReadOnly => "Steering needs this writable attachment",
+            Self::PeerTier => "Steering refused: peer attachments cannot steer the operator's turn",
+            Self::NoActiveTurn => "No active turn to steer.",
+            Self::Stale => "Steering refused: that turn already ended",
+            Self::WrongOrigin => {
+                "Steering refused: the running turn did not start at this terminal"
+            }
+            Self::Empty => "Steering needs some text.",
+            Self::TooLong => "Steering text is too long.",
+            Self::Occupied => "A steering message is already waiting for this turn.",
+            Self::Closing => "This turn can no longer be steered.",
+            Self::DuplicateRequest => "Steering refused: that request number was already used",
+        })
+    }
+}
+
+/// The daemon's answers to one [`ClientFrame::Steer`], all to the originating connection
+/// alone and never carrying the text: `Queued` or `Refused` at once, then at most one of
+/// `Sent` (the text joined an admitted provider request) or `NotSent` (discarded before
+/// admission). If the socket breaks first, delivery is unconfirmed, never assumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SteerOutcome {
+    Queued,
+    Sent,
+    NotSent,
+    Refused { reason: SteerRefusal },
+}
+
 /// Human-decided verdict on a received story list, recorded as a reply turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -747,6 +885,25 @@ pub enum ClientFrame {
     /// never queued behind the operator FIFO. Only the current trusted-local
     /// read-write writer can cancel anything.
     InterruptTurn { generation: TurnGeneration },
+    /// Story 22.5 — read the conversation's effort. Answered in the reader with
+    /// [`DaemonFrame::EffortResult`] to this connection only; any trusted-local
+    /// attachment may ask, read-only included. Never builds the turn runtime.
+    InspectEffort { request: u32 },
+    /// Story 23.9 — add `text` to the running terminal turn at its next provider request.
+    /// `generation` names the turn (a stale-target fence); authority is the daemon's: the
+    /// connection must be the live trusted-local writer that STARTED that turn. `request`
+    /// must exceed every request number this connection used. Answered in the reader,
+    /// outside the operator FIFO, with [`DaemonFrame::SteerOutcome`].
+    Steer {
+        request: u32,
+        generation: TurnGeneration,
+        text: String,
+    },
+    /// Story 22.5 — change the conversation's effort. The registered trusted-local
+    /// read-write writer only; it rides the operator FIFO so it orders with that
+    /// writer's own messages. The writer commits on the acknowledgement
+    /// ([`EffortOutcome::Applied`]), never before.
+    SetEffort { request: u32, effort: Reasoning },
     /// Detach cleanly (the turn continues daemon-side — AC4).
     Detach,
 }
@@ -1124,6 +1281,14 @@ pub enum DaemonFrame {
         generation: TurnGeneration,
         outcome: InterruptOutcome,
     },
+    /// Story 22.5 — the answer to one [`ClientFrame::InspectEffort`] or
+    /// [`ClientFrame::SetEffort`], to the asking connection only.
+    EffortResult {
+        request: u32,
+        outcome: EffortOutcome,
+    },
+    /// Story 23.9 — the honest answer to one [`ClientFrame::Steer`], to its connection only.
+    SteerOutcome { request: u32, outcome: SteerOutcome },
     /// Acknowledge a clean [`ClientFrame::Detach`].
     Detached,
     /// A protocol-level error (e.g. version mismatch, read-only write attempt).
@@ -1562,6 +1727,16 @@ mod tests {
             ClientFrame::InterruptTurn {
                 generation: TurnGeneration(7),
             },
+            ClientFrame::InspectEffort { request: 4 },
+            ClientFrame::Steer {
+                request: 8,
+                generation: TurnGeneration(7),
+                text: "use the other file".into(),
+            },
+            ClientFrame::SetEffort {
+                request: 5,
+                effort: Reasoning::Off,
+            },
             ClientFrame::Detach,
         ]
     }
@@ -1589,6 +1764,9 @@ mod tests {
                         tool_call_id: "t-1".into(),
                         withheld: ToolInputWithheld::PeerTier,
                     }],
+                    effort: Some(Reasoning::Effort(
+                        crate::domain::models::reasoning::Effort::High,
+                    )),
                 },
             },
             DaemonFrame::Event(RawEvent {
@@ -1936,6 +2114,37 @@ mod tests {
                     reason: InterruptRefusal::Stale,
                 },
             },
+            DaemonFrame::SteerOutcome {
+                request: 8,
+                outcome: SteerOutcome::Refused {
+                    reason: SteerRefusal::Occupied,
+                },
+            },
+            DaemonFrame::SteerOutcome {
+                request: 8,
+                outcome: SteerOutcome::Sent,
+            },
+            DaemonFrame::EffortResult {
+                request: 5,
+                outcome: EffortOutcome::Applied {
+                    view: EffortView {
+                        requested: Reasoning::Effort(crate::domain::models::reasoning::Effort::Low),
+                        own: true,
+                        effective: Some(Reasoning::Effort(
+                            crate::domain::models::reasoning::Effort::Low,
+                        )),
+                        note: Some("adjusted".into()),
+                        levels: vec![Reasoning::ModelDefault, Reasoning::Off],
+                        known: true,
+                    },
+                },
+            },
+            DaemonFrame::EffortResult {
+                request: 6,
+                outcome: EffortOutcome::Refused {
+                    reason: EffortRefusal::ReadOnly,
+                },
+            },
             DaemonFrame::Detached,
             DaemonFrame::Error(ProtocolError::VersionMismatch {
                 daemon: PROTOCOL_VERSION,
@@ -2104,10 +2313,7 @@ mod selection_version_tests {
     use super::*;
     #[test]
     fn story21_2_attached_interrupt_requires_attach_protocol_sixteen() {
-        assert_eq!(
-            PROTOCOL_VERSION, 16,
-            "ActiveTurn/InterruptTurn/InterruptResult are the v16 frames"
-        );
+        const { assert!(PROTOCOL_VERSION >= 16) };
     }
 
     #[test]
@@ -2141,6 +2347,59 @@ mod selection_version_tests {
         );
     }
 
+    /// Protocol 17: the shapes of the new frames are pinned (a v17 peer on the other side reads
+    /// exactly these), including that no steering outcome carries the text.
+    #[test]
+    fn proto17_new_frames_have_the_pinned_wire_shape() {
+        let steer = ClientFrame::Steer {
+            request: 2,
+            generation: TurnGeneration(9),
+            text: "t".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&steer).unwrap(),
+            serde_json::json!({"steer": {"request": 2, "generation": 9, "text": "t"}})
+        );
+        let outcome = DaemonFrame::SteerOutcome {
+            request: 2,
+            outcome: SteerOutcome::Refused {
+                reason: SteerRefusal::WrongOrigin,
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&outcome).unwrap(),
+            serde_json::json!({"steerOutcome": {"request": 2, "outcome": {"refused": {"reason": "wrongOrigin"}}}})
+        );
+        assert_eq!(
+            serde_json::to_value(DaemonFrame::SteerOutcome {
+                request: 1,
+                outcome: SteerOutcome::Queued
+            })
+            .unwrap(),
+            serde_json::json!({"steerOutcome": {"request": 1, "outcome": "queued"}})
+        );
+        let set = ClientFrame::SetEffort {
+            request: 3,
+            effort: Reasoning::Effort(crate::domain::models::reasoning::Effort::High),
+        };
+        assert_eq!(
+            serde_json::to_value(&set).unwrap(),
+            serde_json::json!({"setEffort": {"request": 3, "effort": "high"}})
+        );
+        assert_eq!(
+            serde_json::to_value(ClientFrame::InspectEffort { request: 4 }).unwrap(),
+            serde_json::json!({"inspectEffort": {"request": 4}})
+        );
+        // An absent snapshot effort adds no key: a default snapshot is byte-identical to v16's.
+        let v16_snapshot = serde_json::json!({
+            "conversationId": "c", "transcript": [], "permissionMode": "normal",
+            "channels": [], "blockedActionsWaiting": 0
+        });
+        let snapshot: AttachSnapshot = serde_json::from_value(v16_snapshot).unwrap();
+        assert_eq!(snapshot.effort, None);
+        assert!(!serde_json::to_string(&snapshot).unwrap().contains("effort"));
+    }
+
     #[test]
     fn story19_25_retro_share_frame_decodes_closed_manifest_fields() {
         let raw = serde_json::json!({"shareRecipientRetro":{"item_id":"ri-retro","leave_out":["replyTimes"],"decline":false}});
@@ -2153,7 +2412,7 @@ mod selection_version_tests {
 
     #[test]
     fn story19_23_selection_frame_round_trips_under_the_current_attach_protocol() {
-        assert_eq!(PROTOCOL_VERSION, 16);
+        assert_eq!(PROTOCOL_VERSION, 17);
         let frame = ClientFrame::TeamSend {
             request: "selection".into(),
             recipients: vec![],

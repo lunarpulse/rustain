@@ -57,6 +57,7 @@ fn integration_delegation_decider_suggests_code_reviewer() {
             allowed_tools: None,
             exclude_tools: None,
             isolated: false,
+            effort: None,
         },
         AgentDef {
             name: "doc-writer".to_string(),
@@ -66,6 +67,7 @@ fn integration_delegation_decider_suggests_code_reviewer() {
             allowed_tools: None,
             exclude_tools: None,
             isolated: false,
+            effort: None,
         },
     ];
 
@@ -92,6 +94,7 @@ fn integration_launch_spec_builder_uses_agent_model() {
         allowed_tools: Some(vec!["bash".to_string(), "read".to_string()]),
         exclude_tools: None,
         isolated: false,
+        effort: None,
     };
 
     let spec = LaunchSpecBuilder::from_plan_task(
@@ -119,6 +122,7 @@ fn integration_launch_spec_builder_fallback_model() {
         allowed_tools: None,
         exclude_tools: None,
         isolated: false,
+        effort: None,
     };
 
     let spec = LaunchSpecBuilder::from_plan_task(

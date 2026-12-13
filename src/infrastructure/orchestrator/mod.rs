@@ -440,6 +440,7 @@ fn launch_spec_for(spec: &SpokeSpec) -> AgentLaunchSpec {
         inherited_skill_restriction: None,
         model_route: None,
         agent_definition: spec.agent_definition.clone(),
+        effort: None,
     }
 }
 

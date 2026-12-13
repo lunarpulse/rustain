@@ -58,6 +58,9 @@ struct Probes {
     stream_calls: Arc<AtomicUsize>,
     /// The held tool returns an error as soon as its token is cancelled.
     fail_on_cancel: Arc<AtomicBool>,
+    /// The effort and the messages of every provider request, in call order.
+    reasonings: Arc<parking_lot::Mutex<Vec<crate::domain::models::Reasoning>>>,
+    requests: Arc<parking_lot::Mutex<Vec<Vec<Message>>>>,
 }
 
 impl Probes {
@@ -68,6 +71,8 @@ impl Probes {
             exited: Arc::new(AtomicUsize::new(0)),
             stream_calls: Arc::new(AtomicUsize::new(0)),
             fail_on_cancel: Arc::new(AtomicBool::new(false)),
+            reasonings: Arc::default(),
+            requests: Arc::default(),
         }
     }
 
@@ -102,10 +107,12 @@ struct HeldProvider {
 impl StreamingProvider for HeldProvider {
     async fn stream_completion(
         &self,
-        _messages: Vec<Message>,
-        _options: CompletionOptions,
+        messages: Vec<Message>,
+        options: CompletionOptions,
     ) -> Result<BoxStream<'static, StreamChunk>, ProviderError> {
         use futures::StreamExt;
+        self.probes.reasonings.lock().push(options.reasoning);
+        self.probes.requests.lock().push(messages);
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         self.probes.stream_calls.fetch_add(1, Ordering::SeqCst);
         let step = self.script[call.min(self.script.len() - 1)];
@@ -421,6 +428,10 @@ impl Rig {
             .await
             .unwrap()
             .expect("the turn persisted its conversation")
+    }
+
+    async fn persisted_effort(&self) -> Option<crate::domain::models::Reasoning> {
+        self.persisted().await.effort
     }
 
     fn current_writer(&self) -> u64 {
@@ -2769,4 +2780,6 @@ async fn channel_empty_failed_and_incomplete_turns_are_distinct() {
     }
 }
 
+mod effort_tests;
 mod slack_wire_tests;
+mod steer_tests;

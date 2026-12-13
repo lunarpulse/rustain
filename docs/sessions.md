@@ -199,6 +199,13 @@ prefix, in order among the response's text chunks; consecutive notices retain
 their stored order. `session/resume` restores context without historical updates.
 Notice-only responses survive reload even though they supply no model message.
 
+`session/load` also replays the order a response arrived in (Story 22.0c): its
+reasoning as `agent_thought_chunk`, its answer text as `agent_message_chunk` and each
+tool call with its result, at the positions the saved row records, which is how the
+live stream sent them. A response saved before that order was kept replays its text
+and tool calls as before and shows no thought chunk, since its position was never
+recorded. Notices keep their place against the answer text as above.
+
 Legacy sessions without explicit notice metadata are unchanged: rustain does
 not guess whether warning-like prose was model output. Edited notice offsets
 that are invalid replay the full response text once, then notices in stored order.

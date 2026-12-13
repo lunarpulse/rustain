@@ -20,9 +20,46 @@ use crate::infrastructure::subagent::session_history::SessionHistory;
 const MAX_STEERING_BYTES: usize = 32 * 1024;
 
 tokio::task_local! {
-    /// Scoped around exactly one local producer task; never process-global and
-    /// not inherited by spawned tasks.
-    pub(super) static STEERING: SteeringMailbox;
+    /// Scoped around exactly one producer task (the local TUI's, or the daemon's terminal
+    /// turn, Story 23.9); never process-global and not inherited by spawned tasks.
+    pub(crate) static STEERING: SteeringMailbox;
+}
+
+/// Why a steering offer was not taken. The texts are the local TUI's own, body-free.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SteerRefusal {
+    Empty,
+    TooLong,
+    Closed,
+    Occupied,
+}
+
+impl SteerRefusal {
+    pub(crate) const fn text(self) -> &'static str {
+        match self {
+            Self::Empty => "Steering needs some text.",
+            Self::TooLong => "Steering text is too long.",
+            Self::Closed => "This turn can no longer be steered.",
+            Self::Occupied => "A steering message is already waiting for this turn.",
+        }
+    }
+}
+
+/// What became of a taken or dropped steering text, for a remote (daemon) owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SteerSettled {
+    /// Joined an admitted provider request.
+    Sent { ordinal: u32 },
+    /// Discarded unadmitted (turn ended, cancelled, owner gone).
+    NotSent { ordinal: u32 },
+}
+
+/// Where a mailbox reports `Sent` / `NotSent`.
+enum SteerSink {
+    /// The local TUI's domain channel (weak: the mailbox must not keep it open).
+    Local(mpsc::WeakUnboundedSender<AppEvent>),
+    /// A daemon turn's owner, answered to the originating connection alone.
+    Remote(mpsc::UnboundedSender<SteerSettled>),
 }
 
 struct SteeringSlot {
@@ -35,8 +72,7 @@ struct SteeringSlot {
 
 struct SteeringInner {
     conversation_id: String,
-    /// Weak: the mailbox must not keep the domain channel open.
-    domain_tx: mpsc::WeakUnboundedSender<AppEvent>,
+    sink: SteerSink,
     /// Synchronous lock: microsecond sections reached from sync code (`queue_steering`, `retire`,
     /// `Drop`) and the async admission block, never held across `.await`; a tokio blocking lock
     /// would panic inside the runtime.
@@ -50,16 +86,20 @@ struct SteeringInner {
 
 /// One pending steering slot owned by exactly one live producer.
 #[derive(Clone)]
-pub(super) struct SteeringMailbox {
+pub(crate) struct SteeringMailbox {
     inner: std::sync::Arc<SteeringInner>,
 }
 
 impl SteeringMailbox {
     fn new(conversation_id: String, domain_tx: &mpsc::UnboundedSender<AppEvent>) -> Self {
+        Self::build(conversation_id, SteerSink::Local(domain_tx.downgrade()))
+    }
+
+    fn build(conversation_id: String, sink: SteerSink) -> Self {
         Self {
             inner: std::sync::Arc::new(SteeringInner {
                 conversation_id,
-                domain_tx: domain_tx.downgrade(),
+                sink,
                 slot: parking_lot::Mutex::new(SteeringSlot {
                     pending: None,
                     taken: 0,
@@ -71,12 +111,24 @@ impl SteeringMailbox {
         }
     }
 
+    /// A mailbox whose outcomes go to a daemon turn's owner (Story 23.9) instead of the
+    /// local notice channel.
+    pub(crate) fn remote(
+        conversation_id: String,
+        settled: mpsc::UnboundedSender<SteerSettled>,
+    ) -> Self {
+        Self::build(conversation_id, SteerSink::Remote(settled))
+    }
+
     fn slot(&self) -> parking_lot::MutexGuard<'_, SteeringSlot> {
         self.inner.slot.lock()
     }
 
     fn notice(&self, level: crate::domain::models::NoticeLevel, message: &str) {
-        let Some(domain_tx) = self.inner.domain_tx.upgrade() else {
+        let SteerSink::Local(domain_tx) = &self.inner.sink else {
+            return;
+        };
+        let Some(domain_tx) = domain_tx.upgrade() else {
             return;
         };
         let _ = domain_tx.send(AppEvent::SystemNotice {
@@ -86,19 +138,19 @@ impl SteeringMailbox {
         });
     }
 
-    fn offer(&self, text: String, ordinal: u32) -> Result<(), &'static str> {
+    pub(crate) fn offer(&self, text: String, ordinal: u32) -> Result<(), SteerRefusal> {
         if text.trim().is_empty() {
-            return Err("Steering needs some text.");
+            return Err(SteerRefusal::Empty);
         }
         if text.len() > MAX_STEERING_BYTES {
-            return Err("Steering text is too long.");
+            return Err(SteerRefusal::TooLong);
         }
         let mut slot = self.slot();
         if slot.closed {
-            return Err("This turn can no longer be steered.");
+            return Err(SteerRefusal::Closed);
         }
         if slot.pending.is_some() {
-            return Err("A steering message is already waiting for this turn.");
+            return Err(SteerRefusal::Occupied);
         }
         slot.pending = Some((text, ordinal));
         Ok(())
@@ -137,6 +189,10 @@ impl SteeringMailbox {
     /// Body-free disclosure that a taken payload joined an admitted request.
     pub(super) fn sent(&self) {
         let ordinal = self.slot().taken;
+        if let SteerSink::Remote(settled) = &self.inner.sink {
+            let _ = settled.send(SteerSettled::Sent { ordinal });
+            return;
+        }
         self.notice(
             crate::domain::models::NoticeLevel::Info,
             &if ordinal <= 1 {
@@ -147,14 +203,36 @@ impl SteeringMailbox {
         );
     }
 
+    /// A taken payload that left before any request carried it (a pre-dispatch exit) is
+    /// disclosed as not sent, like a pending one the slot dropped.
+    pub(super) fn unsent(&self) {
+        let ordinal = self.slot().taken;
+        if let SteerSink::Remote(settled) = &self.inner.sink {
+            let _ = settled.send(SteerSettled::NotSent { ordinal });
+            return;
+        }
+        self.notice(
+            crate::domain::models::NoticeLevel::Advisory,
+            &if ordinal <= 1 {
+                "Steering was not sent".to_string()
+            } else {
+                format!("Steering ({ordinal}) was not sent")
+            },
+        );
+    }
+
     /// Retire the slot; an accepted-but-never-admitted payload is dropped and disclosed.
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         let dropped = {
             let mut slot = self.slot();
             slot.closed = true;
             slot.pending.take().map(|(_, ordinal)| ordinal)
         };
         if let Some(ordinal) = dropped {
+            if let SteerSink::Remote(settled) = &self.inner.sink {
+                let _ = settled.send(SteerSettled::NotSent { ordinal });
+                return;
+            }
             self.notice(
                 crate::domain::models::NoticeLevel::Advisory,
                 &if ordinal <= 1 {
@@ -256,7 +334,10 @@ impl TuiTurnLifecycle {
         if producer.cancel.is_cancelled() || producer.failed {
             return Err("This turn is ending and can no longer be steered.");
         }
-        producer.steering.offer(text, ordinal)
+        producer
+            .steering
+            .offer(text, ordinal)
+            .map_err(SteerRefusal::text)
     }
 
     /// The mailbox of exactly this live producer identity, for its task scope.
@@ -907,6 +988,18 @@ mod steering_ordinal_tests {
         mailbox.offer("c".into(), 2).unwrap();
         mailbox.close();
         assert_eq!(message(rx.try_recv().unwrap()), "Steering (2) was not sent");
+    }
+
+    /// Story 23.9: a taken text that never reached a request is settled as not sent, once.
+    #[test]
+    fn story23_9_a_taken_text_that_never_dispatched_is_settled_not_sent() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mailbox = SteeringMailbox::remote("c1".into(), tx);
+        mailbox.offer("x".into(), 4).unwrap();
+        assert!(mailbox.take().is_some());
+        mailbox.unsent();
+        assert_eq!(rx.try_recv().unwrap(), SteerSettled::NotSent { ordinal: 4 });
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

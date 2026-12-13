@@ -334,6 +334,7 @@ fn unrestricted_reviewer() -> AgentDef {
         allowed_tools: None,
         exclude_tools: None,
         isolated: false,
+        effort: None,
     }
 }
 

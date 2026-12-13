@@ -248,9 +248,10 @@ pub fn palette_availability(action: &PaletteAction, c: &AvailCtx) -> Availabilit
     }
 }
 
-/// Attached refusal for effort control: the daemon carries no effort frame yet (Story 22.5).
+/// Attached refusal for the effort chord and panel, which are local (Story 22.2); an attached
+/// session reads and sets the daemon conversation's effort with `/effort [value]` (Story 22.5).
 pub const ATTACHED_EFFORT: &str =
-    "Effort control is not available in attached sessions on this version.";
+    "The effort chord and panel are local. In an attached session use /effort [value].";
 
 fn attached_effort(c: &AvailCtx) -> Availability {
     local_surface(c, ATTACHED_EFFORT)

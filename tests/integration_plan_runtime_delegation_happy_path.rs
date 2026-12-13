@@ -143,6 +143,7 @@ async fn integration_plan_runtime_delegation_happy_path() {
         allowed_tools: None,
         exclude_tools: None,
         isolated: false,
+        effort: None,
     };
 
     let emitter = CapturedEvents::new();

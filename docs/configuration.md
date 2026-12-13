@@ -444,7 +444,14 @@ The value is the lowercase string `"folded"` or `"expanded"`. Any other string
 config is kept; a value that is not a string at all (for example `reasoning =
 3`) is a type error that invalidates the config like any other mistyped key.
 `/config reload` applies a change to every conversation without a restart. An
-attached session always shows its thinking expanded.
+attached session (`rustain daemon attach`) reads the same setting when it starts and
+folds thinking by default, like a local session; it does not follow a later reload.
+The daemon keeps the order of a response's thinking, answer text and tool calls
+(protocol v17), so a client that attaches late or reconnects shows the same rows in the
+same places as one that watched the turn. A response the daemon recorded before that
+order was kept shows as it did before, with its thinking marked "historical order
+unavailable". The daemon records the order, not the clock: a reconnecting client shows
+no thinking duration for a turn it did not watch.
 
 Where the order was retained, a saved, reopened or forked local conversation
 shows the same thinking rows in the same places as it did live. A fork keeps
@@ -496,6 +503,19 @@ the key is absent), `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
 Any other value is refused with the list of valid ones.
 
 `rustain ask --effort <value>` overrides the config value for that run.
+
+**Across hosts (Story 22.5).** An ACP session lists a `thought_level` option beside its
+`model` option: the selected model's known levels, refreshed when the model changes, and
+a value the model does not offer is refused. The choice belongs to that session. In a
+daemon attach, `/effort` shows and `/effort <value>` sets the daemon conversation's
+effort (writable attachment only; see [the daemon](daemon.md#wire-protocol)); it applies
+to the next interactive turn only, never to channel, cron or peer turns. A delegated
+child (`task` and fan-out) asks for the effort its parent turn requested, resolved
+against the child's own model, so a model without that tier adjusts for the child alone.
+An agent file may set `effort: <value>` in its frontmatter; it can lower or match the
+parent's request but never raise it (where the parent follows the provider default it may
+not ask for more than `medium`), because agent files can come from the workspace. An
+unknown value is ignored.
 
 How the value is used depends on what rustain knows about the model:
 

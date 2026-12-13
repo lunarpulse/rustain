@@ -1055,6 +1055,7 @@ async fn test_subagent_provider_discover_round_trip() {
             exclude_tools: None,
             model: None,
             isolated: false,
+            effort: None,
         },
         AgentDef {
             name: "test-writer".into(),
@@ -1064,6 +1065,7 @@ async fn test_subagent_provider_discover_round_trip() {
             exclude_tools: None,
             model: None,
             isolated: false,
+            effort: None,
         },
     ]);
     let agent_registry = Arc::new(tokio::sync::RwLock::new(agent_reg));

@@ -39,9 +39,33 @@ pub fn resolve_operator_reasoning(
     provider: &dyn StreamingProvider,
     model: &str,
 ) -> ResolvedReasoning {
+    resolve_operator_requested(config.operator_effort.effort, config, provider, model)
+}
+
+/// As [`resolve_operator_reasoning`] for an explicit `requested` value (Story 22.5: the
+/// effort an attached writer chose for the daemon's conversation): the per-model
+/// overrides still come from operator-owned layers only.
+pub fn resolve_operator_requested(
+    requested: Reasoning,
+    config: &AppConfig,
+    provider: &dyn StreamingProvider,
+    model: &str,
+) -> ResolvedReasoning {
     let mut operator = config.clone();
     operator.models = config.operator_effort.models.clone();
-    resolve_requested(config.operator_effort.effort, &operator, provider, model)
+    resolve_requested(requested, &operator, provider, model)
+}
+
+/// The values selectable on the operator-owned layers for `model` (Story 22.5): what the
+/// daemon offers an attached client, from the same resolver the local panel uses.
+pub fn operator_effort_options(
+    config: &AppConfig,
+    provider: &dyn StreamingProvider,
+    model: &str,
+) -> EffortOptions {
+    let mut operator = config.clone();
+    operator.models = config.operator_effort.models.clone();
+    effort_options(&operator, provider, model)
 }
 
 /// As [`resolve_turn_reasoning`] for an explicit `requested` value.
@@ -525,5 +549,42 @@ mod tests {
             },
         );
         assert_eq!(resolve_turn_reasoning(&cfg, &third, "m").notice(), None);
+    }
+
+    /// Story 22.5: the same requested value, carried to a child, resolves against the CHILD's
+    /// model and provider: each gets its own adjustment, and the parent's is untouched.
+    #[test]
+    fn story22_5_child_resolves_with_its_own_model() {
+        let high = Reasoning::Effort(Effort::High);
+        let tiers = |efforts: &[Effort]| {
+            ReasoningCapability::Reasoning(ReasoningSupport {
+                efforts: EffortSet::of(efforts.iter().copied()),
+                default: None,
+                can_disable: true,
+                mechanism: None,
+            })
+        };
+        let parent = fake(
+            None,
+            Some(tiers(&[Effort::Low, Effort::Medium, Effort::High])),
+        );
+        let child_small = fake(None, Some(tiers(&[Effort::Low, Effort::Medium])));
+        let child_plain = fake(None, Some(ReasoningCapability::NonReasoning));
+        let cfg = config(Reasoning::ModelDefault);
+        let requested = |provider: &Fake| resolve_requested(high, &cfg, provider, "m");
+        assert_eq!(requested(&parent).effective, high);
+        let small = requested(&child_small);
+        assert_eq!(
+            small.effective,
+            Reasoning::Effort(Effort::Medium),
+            "nearest lower tier"
+        );
+        assert!(small.notice().is_some());
+        assert_eq!(requested(&child_plain).effective, Reasoning::ModelDefault);
+        assert_eq!(
+            requested(&parent).effective,
+            high,
+            "the parent is unchanged"
+        );
     }
 }
