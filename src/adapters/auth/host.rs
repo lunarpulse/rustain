@@ -160,7 +160,10 @@ pub(crate) fn resolve_provider(
         .get(provider)
         .and_then(|config| config.kind.as_deref())
         .unwrap_or(provider);
-    if app.reserved_providers.contains(provider) || app.reserved_providers.contains(kind) {
+    if app.reserved_providers.contains(provider)
+        || app.reserved_providers.contains(kind)
+        || (app.reserved_providers.contains("*") && !app.provider.contains_key(provider))
+    {
         bail!(
             "provider '{provider}' is disabled: the config file or profile that defines it can be \
              written by the agent. Move it to your user config directory."

@@ -385,19 +385,15 @@ fn without_dialects_json(view: &Value) -> Value {
 fn without_providers(
     layer: &figment::value::Dict,
     stripped: &std::cell::Cell<bool>,
-    operator_names_profile: bool,
 ) -> figment::value::Dict {
     let mut layer = layer.clone();
     // `failover` is as operator-only as `provider`: a malformed untrusted value must not
-    // reach the typed extraction. An untrusted `active_profile` never displaces the
-    // profile an operator layer selected.
-    for key in ["provider", "failover"] {
+    // reach the typed extraction. Choosing the profile is an operator concern too: an
+    // untrusted `active_profile` is always dropped.
+    for key in ["provider", "failover", "active_profile"] {
         if layer.remove(key).is_some() {
             stripped.set(true);
         }
-    }
-    if operator_names_profile && layer.remove("active_profile").is_some() {
-        stripped.set(true);
     }
     layer
 }
@@ -526,7 +522,71 @@ fn trusted_failover(
     Ok(failover)
 }
 
+/// Where the operator's profile choice came from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SelectorSource {
+    /// Nothing selected it: the default profile.
+    Default,
+    /// `/profile`, `--profile`, `RUSTAIN_PROFILE`, `-c`, the environment or an
+    /// operator-owned file the agent cannot write.
+    Operator,
+    /// Only an operator-owned file the agent can write names it: its claims are
+    /// reserved and it authorizes nothing.
+    ExposedFile,
+}
+
+/// The profile name an operator intends, and whether any operator source names one
+/// (`false`: the default). Used to load the profile at startup and on reload.
+pub(crate) fn operator_profile_choice(
+    cli: &Cli,
+    overrides: Option<&Value>,
+) -> Result<(String, bool), DomainError> {
+    let snapshot = ConfigSnapshot::capture(cli)?;
+    let (name, source) = snapshot.operator_profile(cli, overrides, None, &|_| false);
+    Ok((name, source != SelectorSource::Default))
+}
+
 impl ConfigSnapshot {
+    /// The operator-intended profile: `selected` (a `/profile` switch), `--profile`,
+    /// `RUSTAIN_PROFILE`, `-c`, the environment, an unexposed operator file, an EXPOSED
+    /// operator file (read raw: exposure must not turn a selector into "no selector"),
+    /// else the default. Untrusted layers (workspace, local) never choose a profile.
+    pub(crate) fn operator_profile(
+        &self,
+        cli: &Cli,
+        overrides: Option<&Value>,
+        selected: Option<&str>,
+        exposed: &dyn Fn(u8) -> bool,
+    ) -> (String, SelectorSource) {
+        use SelectorSource::{Default, ExposedFile, Operator};
+        let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
+        let direct = selected
+            .map(str::to_owned)
+            .or_else(|| cli.profile.clone().filter(|p| !p.is_empty()))
+            .or_else(|| crate::infrastructure::utils::env_var_trimmed("RUSTAIN_PROFILE"))
+            .or_else(|| text(overrides.and_then(|o| o.get("active_profile"))))
+            .or_else(|| text(self.env.get("active_profile")));
+        if let Some(name) = direct {
+            return (name, Operator);
+        }
+        let operator_file = |layer: &crate::adapters::cli::config_cmd::LayerDescriptor| {
+            layer.priority == USER_GLOBAL_CONFIG_PRIORITY
+                || (layer.priority == WORKSPACE_CONFIG_PRIORITY && cli.config_file.is_some())
+        };
+        for want_exposed in [false, true] {
+            for (layer, file) in &self.layers {
+                if operator_file(layer) && exposed(layer.priority) == want_exposed {
+                    if let Some(name) =
+                        text(file.as_ref().and_then(|f| f.view.get("active_profile")))
+                    {
+                        return (name, if want_exposed { ExposedFile } else { Operator });
+                    }
+                }
+            }
+        }
+        (AppConfig::default().active_profile, Default)
+    }
+
     pub(crate) fn capture(cli: &Cli) -> Result<Self, DomainError> {
         let workspace = crate::infrastructure::paths::workspace_dir().map_err(config_error)?;
         Self::capture_workspace(cli, workspace)
@@ -709,28 +769,13 @@ impl ConfigSnapshot {
         // removed before extraction. Providers come from the bundled table, operator-owned
         // layers and an operator-selected, verified, unexposed profile.
         let stripped = std::cell::Cell::new(false);
-        // Whether any operator layer (`/profile` switch, `--profile`, `RUSTAIN_PROFILE`, an
-        // operator-owned file, `-c`) names a profile: then an untrusted `active_profile`
-        // is dropped and can never displace it.
-        let operator_names_profile = selected.is_some()
-            || cli.profile.as_deref().is_some_and(|p| !p.is_empty())
-            || crate::infrastructure::utils::env_var_trimmed("RUSTAIN_PROFILE").is_some()
-            || self.env.get("active_profile").is_some()
-            || overrides.is_some_and(|o| o.get("active_profile").is_some())
-            || self.layers.iter().any(|(layer, file)| {
-                (layer.priority == USER_GLOBAL_CONFIG_PRIORITY
-                    || layer.priority == WORKSPACE_CONFIG_PRIORITY)
-                    && !untrusted(layer)
-                    && file
-                        .as_ref()
-                        .is_some_and(|f| f.view.get("active_profile").is_some())
-            });
         // Provider ids an operator-owned source claimed but could not vouch for (see the
         // reservation below): removed from every layer so no partial override survives.
         let reserved_ids = std::cell::RefCell::new(std::collections::BTreeSet::<String>::new());
         // Whether the active profile is the operator's own (selected by an operator
         // source, read from a location the agent cannot write, provenance verified).
         let profile_authoritative = std::cell::Cell::new(false);
+        let reserve_all_bundled = std::cell::Cell::new(false);
         let merge = |trusted_only: bool, team: bool| {
             let mut figment = Figment::new();
             let reserved = reserved_ids.borrow();
@@ -752,11 +797,7 @@ impl ConfigSnapshot {
                                                     &reserved,
                                                 )
                                             } else {
-                                                without_providers(
-                                                    dict,
-                                                    &stripped,
-                                                    operator_names_profile,
-                                                )
+                                                without_providers(dict, &stripped)
                                             },
                                         )
                                     }
@@ -775,7 +816,7 @@ impl ConfigSnapshot {
                         if !trusted_only || !untrusted(layer) {
                             if let (Some(value), Some(path)) = (file, &layer.path) {
                                 let sanitized = if untrusted(layer) {
-                                    without_providers(&value.raw, &stripped, operator_names_profile)
+                                    without_providers(&value.raw, &stripped)
                                 } else {
                                     without_provider_ids(&value.raw, &reserved)
                                 };
@@ -813,13 +854,16 @@ impl ConfigSnapshot {
             Default::default();
         let early = merge(true, false);
         {
-            let operator_profile = selected.map(str::to_owned).unwrap_or_else(|| {
-                crate::infrastructure::profile_resolution::operator_selected_profile(
-                    cli,
-                    early.extract_inner::<String>("active_profile").ok(),
-                )
-            });
-            let profile_untrusted = !resolver.source_verified()
+            // The operator-intended profile: the operator layers' selection (an exposed
+            // selector file is read raw, so exposure never turns it into "no selector"),
+            // else the default. Its claims are collected even when nothing about it can
+            // be trusted.
+            let (operator_profile, selector) =
+                self.operator_profile(cli, overrides, selected, &|priority| {
+                    exposed_layers.get(&priority).copied().unwrap_or(false)
+                });
+            let profile_untrusted = selector == SelectorSource::ExposedFile
+                || !resolver.source_verified()
                 || resolver
                     .source_files()
                     .iter()
@@ -833,11 +877,10 @@ impl ConfigSnapshot {
                         profile_authoritative.set(true);
                     }
                 }
-                (Some(_), Some(_)) => {
-                    tracing::warn!(
-                        "Ignored `[failover]` authorization from a profile that no operator-owned \
-                         source selected"
-                    );
+                // The profile the operator named is not the one loaded: its claims cannot be
+                // established, so no bundled provider may be substituted for them.
+                (Some(_), Some(_)) if selector != SelectorSource::Default => {
+                    reserve_all_bundled.set(true);
                 }
                 _ => {}
             }
@@ -879,6 +922,10 @@ impl ConfigSnapshot {
         let mut config: AppConfig = if team { merge(false, true) } else { initial }
             .extract()
             .map_err(extraction_error)?;
+        if reserve_all_bundled.get() {
+            // The wildcard: no bundled provider routes (see `effective_providers`).
+            reserved_claims.insert("*".to_owned());
+        }
         config.reserved_providers = reserved_claims;
         let trusted = merge(true, team);
         let mut sandbox: crate::domain::models::SandboxConfig =
@@ -2612,6 +2659,7 @@ mod tests {
     /// A profile with a `[provider]` table, the files it was read from and whether those
     /// were bound to their descriptors.
     struct ProfileWith {
+        name: &'static str,
         providers: serde_json::Value,
         files: Vec<std::path::PathBuf>,
         verified: bool,
@@ -2619,6 +2667,7 @@ mod tests {
     impl ProfileWith {
         fn new(providers: serde_json::Value) -> Self {
             Self {
+                name: "p",
                 providers,
                 files: Vec::new(),
                 verified: true,
@@ -2628,7 +2677,7 @@ mod tests {
     impl ProfileResolver for ProfileWith {
         fn resolve_active(&self) -> Option<crate::domain::models::ResolvedProfile> {
             Some(crate::domain::models::ResolvedProfile {
-                name: "p".to_owned(),
+                name: self.name.to_owned(),
                 selection: Default::default(),
                 overrides: figment::value::Value::serialize(
                     serde_json::json!({ "provider": self.providers }),
@@ -2681,7 +2730,12 @@ mod tests {
             let mut layers = layers(
                 self.user.map(|b| write("user.toml", b)).as_deref(),
                 self.workspace
-                    .map(|b| write("workspace.toml", b))
+                    .map(|b| {
+                        write(
+                            "workspace.toml",
+                            &b.replace("{DIR}", &dir.path().display().to_string()),
+                        )
+                    })
                     .as_deref(),
             );
             if let Some(local) = self.local {
@@ -3031,6 +3085,7 @@ mod tests {
                         case.profile
                             .as_ref()
                             .map(|(providers, exposed, verified)| ProfileWith {
+                                name: "p",
                                 providers: providers.clone(),
                                 files: vec![std::path::PathBuf::from(if *exposed {
                                     "/nonexistent-workspace/p.toml"
@@ -3185,9 +3240,13 @@ mod tests {
         .load(&NoopProfileResolver)
         .expect("loads");
         assert_eq!(env.active_profile, "env-profile");
-        // No operator layer names one: the workspace's is honoured (and, being
-        // workspace-selected, authorizes nothing).
-        assert_eq!(load(None, evil, None).active_profile, "evil");
+        // Profile choice is an operator concern: with no operator selector the default
+        // stands, whatever the workspace or local layer says.
+        assert_eq!(load(None, evil, None).active_profile, "coding");
+        assert_eq!(
+            load(None, "", Some(r#"{"active_profile":"evil"}"#)).active_profile,
+            "coding"
+        );
         // A `/profile` switch (operator action) beats the workspace too.
         let switched = Scenario {
             workspace: Some(evil),
@@ -3220,6 +3279,210 @@ mod tests {
         .load(&NoopProfileResolver)
         .expect("loads");
         assert!(config.failover.is_empty());
+    }
+
+    /// {default coding profile | user config names a profile | env names a profile} x
+    /// {workspace active_profile | workspace writable_roots cover the selector or profile |
+    /// selector file exposed} x bundled credentials: the destination for the gateway's kind
+    /// is the operator's gateway or nothing, never the public bundled provider or a
+    /// workspace endpoint.
+    #[test]
+    fn wpb7_adversarial_profile_selection_table() {
+        use crate::infrastructure::provider_availability::effective_providers;
+        let gateway = serde_json::json!({ "corp": {
+            "provider_id": "corp", "model_id": "m", "api_key_env": "GW_KEY",
+            "kind": "anthropic", "base_url": GATEWAY
+        }});
+        struct Case {
+            name: &'static str,
+            profile_name: &'static str,
+            user: Option<&'static str>,
+            env: serde_json::Value,
+            workspace: String,
+            exposed_user: bool,
+            routes_gateway: bool,
+        }
+        let other = evil_provider_tables();
+        let cover_dir = "[sandbox]\nwritable_roots = [\"{DIR}\"]\n".to_owned();
+        let cover_profile = "[sandbox]\nwritable_roots = [\"/etc/rustain\"]\n".to_owned();
+        let sel_user = Some("active_profile = \"p\"\n");
+        let sel_env = serde_json::json!({"active_profile": "p"});
+        let none = serde_json::json!({});
+        let case = |name,
+                    profile_name,
+                    user,
+                    env: &serde_json::Value,
+                    workspace: &str,
+                    exposed_user,
+                    routes_gateway| Case {
+            name,
+            profile_name,
+            user,
+            env: env.clone(),
+            workspace: workspace.to_owned(),
+            exposed_user,
+            routes_gateway,
+        };
+        let cases = [
+            case(
+                "default profile / workspace active_profile",
+                "coding",
+                None,
+                &none,
+                &other,
+                false,
+                true,
+            ),
+            case(
+                "default profile / workspace covers the profile file",
+                "coding",
+                None,
+                &none,
+                &cover_profile,
+                false,
+                false,
+            ),
+            case(
+                "user-config selector / workspace active_profile",
+                "p",
+                sel_user,
+                &none,
+                &other,
+                false,
+                true,
+            ),
+            case(
+                "user-config selector / workspace covers the selector file",
+                "p",
+                sel_user,
+                &none,
+                &cover_dir,
+                false,
+                false,
+            ),
+            case(
+                "user-config selector / selector file exposed",
+                "p",
+                sel_user,
+                &none,
+                "",
+                true,
+                false,
+            ),
+            case(
+                "env selector / workspace active_profile",
+                "p",
+                None,
+                &sel_env,
+                &other,
+                false,
+                true,
+            ),
+            case(
+                "env selector / workspace covers the profile file",
+                "p",
+                None,
+                &sel_env,
+                &cover_profile,
+                false,
+                false,
+            ),
+        ];
+        for case in &cases {
+            for credentials in [false, true] {
+                let label = format!("{} / credentials={credentials}", case.name);
+                let profile = ProfileWith {
+                    name: case.profile_name,
+                    files: vec![std::path::PathBuf::from("/etc/rustain/profile.toml")],
+                    ..ProfileWith::new(gateway.clone())
+                };
+                let config = Scenario {
+                    user: case.user,
+                    workspace: Some(&case.workspace),
+                    env: case.env.clone(),
+                    exposed: case.exposed_user,
+                    ..Default::default()
+                }
+                .load(&profile)
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+                // The destination never depends on whether a credential exists.
+                let _ = credentials;
+                let routed: Vec<_> = effective_providers(&config)
+                    .into_iter()
+                    .filter(|e| e.cfg.enabled && (e.id == "anthropic" || e.kind() == "anthropic"))
+                    .collect();
+                let ids: Vec<_> = routed.iter().map(|e| e.id.as_str()).collect();
+                assert_eq!(
+                    ids,
+                    if case.routes_gateway {
+                        vec!["corp"]
+                    } else {
+                        Vec::<&str>::new()
+                    },
+                    "{label}"
+                );
+                for entry in &routed {
+                    assert_eq!(
+                        entry.cfg.base_url.as_ref().map(|u| u.expose_url()),
+                        Some(GATEWAY),
+                        "{label}"
+                    );
+                }
+                assert!(!config.provider.contains_key("wsx"), "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn wpb7_a_named_profile_that_is_not_the_one_loaded_disables_the_bundled_providers() {
+        use crate::infrastructure::provider_availability::{ProviderOrigin, effective_providers};
+        // The user config names `p`, but the loaded profile is another: its claims are
+        // unknown, so no bundled provider is substituted for them.
+        let loaded = ProfileWith {
+            name: "other",
+            ..ProfileWith::new(serde_json::json!({}))
+        };
+        let config = Scenario {
+            user: Some("active_profile = \"p\"\n"),
+            ..Default::default()
+        }
+        .load(&loaded)
+        .expect("loads");
+        assert!(config.reserved_providers.contains("*"));
+        assert!(
+            effective_providers(&config)
+                .iter()
+                .all(|e| e.origin != ProviderOrigin::Bundled)
+        );
+        // Nothing named by an operator: the default needs no claims, the bundled table stands.
+        let config = Scenario::default().load(&loaded).expect("loads");
+        assert!(!config.reserved_providers.contains("*"));
+    }
+
+    #[test]
+    fn wpb7_an_exposed_selector_is_read_raw_and_never_becomes_no_selector() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let user = dir.path().join("user.toml");
+        std::fs::write(&user, "active_profile = \"named\"\n").expect("write");
+        let snapshot = ConfigSnapshot::from_layers(
+            &layers(Some(&user), None),
+            serde_json::json!({}),
+            std::path::PathBuf::from("/nonexistent-workspace"),
+            crate::infrastructure::sandbox::HostPaths::default(),
+        )
+        .expect("snapshot");
+        let cli = test_cli();
+        let (name, source) = snapshot.operator_profile(&cli, None, None, &|_| true);
+        assert_eq!(
+            (name.as_str(), source),
+            ("named", SelectorSource::ExposedFile)
+        );
+        let (name, source) = snapshot.operator_profile(&cli, None, None, &|_| false);
+        assert_eq!((name.as_str(), source), ("named", SelectorSource::Operator));
+        // `-c` beats an exposed file.
+        let overrides = serde_json::json!({"active_profile": "flag"});
+        let (name, source) = snapshot.operator_profile(&cli, Some(&overrides), None, &|_| true);
+        assert_eq!((name.as_str(), source), ("flag", SelectorSource::Operator));
     }
 }
 

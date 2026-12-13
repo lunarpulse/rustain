@@ -44,8 +44,13 @@ source that names both a `base_url` and an `api_key_env` lifts a reservation; a 
 alone, or `kind` plus `api_key_env` without the origin, does not. Keep operator
 configuration in your user config directory. `auth login` refuses a reserved provider
 before it asks for a key. A workspace or local `[failover]` table is ignored like
-`[provider]`, and a workspace `active_profile` is ignored whenever you selected a
-profile yourself (flag, environment, user config or `-c`).
+`[provider]`, and a workspace or local `active_profile` is always ignored: only
+you choose a profile (`--profile`, `RUSTAIN_PROFILE`, user config, environment or `-c`),
+else the default. A profile you named that cannot be found is an error, never a silent
+fall back to the default profile; if the file naming it is agent-writable, or the loaded
+profile is not the one you named, the claims of the profile you intended are reserved
+(or, when they cannot be established, no bundled provider is used) rather than replaced
+by a public provider.
 
 ## Naming conventions
 

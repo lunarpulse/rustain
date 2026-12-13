@@ -69,18 +69,10 @@ pub fn handle_config_reload_with_two_pass(ctx: ReloadContext<'_>) -> HandlerOutc
         &noop,
         cli_config_overrides,
     );
-    let effective_name = ctx
-        .cli
-        .profile
-        .clone()
-        .filter(|s| !s.is_empty())
-        .or_else(|| crate::infrastructure::utils::env_var_trimmed("RUSTAIN_PROFILE"))
-        .unwrap_or_else(|| {
-            bootstrap
-                .as_ref()
-                .map(|c| c.active_profile.clone())
-                .unwrap_or_else(|_| "coding".to_string())
-        });
+    let _ = &bootstrap;
+    let (effective_name, operator_named) =
+        crate::infrastructure::config::operator_profile_choice(ctx.cli, cli_config_overrides)
+            .unwrap_or_else(|_| ("coding".to_string(), false));
 
     // Pass 2: construct new TomlProfileResolver and reload
     // Story C-2 (AD-14): the config root the process was composed with, so a
@@ -96,6 +88,17 @@ pub fn handle_config_reload_with_two_pass(ctx: ReloadContext<'_>) -> HandlerOutc
                 ctx.mcp_config_notices
                     .extend(resolver.take_mcp_config_notices());
                 Some(Arc::new(resolver) as Arc<dyn ProfileResolver>)
+            }
+            Err(crate::domain::errors::ProfileError::ProfileNotFound { .. }) if operator_named => {
+                // Never substitute the default profile for one the operator named.
+                return HandlerOutcome::Notify(AppEvent::ConfigReloaded {
+                    success: false,
+                    error: Some(
+                        "The profile selected by your configuration was not found. The previous \
+                         configuration, profile and adapters stay active."
+                            .to_owned(),
+                    ),
+                });
             }
             Err(crate::domain::errors::ProfileError::ProfileNotFound { name, .. }) => {
                 tracing::warn!(

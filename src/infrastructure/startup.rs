@@ -392,8 +392,11 @@ pub async fn run() -> Result<()> {
     let config_dir = paths::config_dir().unwrap_or_else(|_| std::path::PathBuf::from(".rustain"));
     let profiles_dir = config_dir.join("profiles");
 
-    let effective_name =
-        crate::infrastructure::profile_resolution::effective_profile_name(&cli, &bootstrap_config);
+    // The operator-intended profile: only operator sources choose (an untrusted
+    // `active_profile` is dropped); an exposed selector file is still read for the name.
+    let (effective_name, operator_named) =
+        config::operator_profile_choice(&cli, cli_config_overrides.as_ref())?;
+    let _ = &bootstrap_config;
 
     // Pass 2: construct TomlProfileResolver, load full config with profile overrides at layer 6
     //
@@ -418,6 +421,18 @@ pub async fn run() -> Result<()> {
         Vec<String>,
     ) = match resolve(&effective_name, profiles_dir.clone()) {
         Ok(r) => (r, Vec::new()),
+        Err(crate::domain::errors::ProfileError::ProfileNotFound { .. })
+            if operator_named && !matches!(cli.command, Some(Command::Init)) =>
+        {
+            // (`init` reads the profile as data and keeps its own fallback.)
+            // An operator-named profile that is missing is never replaced: its claims are
+            // unknown, so falling back would let a bundled provider stand in for them.
+            eprintln!(
+                "The profile selected by your configuration was not found; refusing to fall \
+                 back to the default profile."
+            );
+            std::process::exit(2);
+        }
         Err(crate::domain::errors::ProfileError::ProfileNotFound {
             name,
             search_paths: _,

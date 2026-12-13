@@ -38,6 +38,9 @@ pub fn effective_providers(config: &AppConfig) -> Vec<EffectiveProvider> {
         // replaced by the bundled provider of that name.
         if config.provider.contains_key(meta.id)
             || config.reserved_providers.contains(meta.id)
+            // The operator's intended profile could not be established: no bundled
+            // provider is substituted for what it may have claimed.
+            || config.reserved_providers.contains("*")
             || config
                 .provider
                 .iter()
