@@ -795,7 +795,7 @@ pub(crate) fn config_exposed(path: &Path, roots: &[PathBuf]) -> bool {
         }
         current = entry.parent().filter(|parent| *parent != entry);
     }
-    roots.iter().any(|root| {
+    let by_path = roots.iter().any(|root| {
         let root = exposure_path(root);
         let root_inode = inode_of(&root);
         entries.iter().any(|entry| {
@@ -803,6 +803,85 @@ pub(crate) fn config_exposed(path: &Path, roots: &[PathBuf]) -> bool {
                 || entry.starts_with(&root)
                 || root_inode.is_some() && inode_of(entry) == root_inode
         })
+    });
+    by_path || mount_alias_exposed(path, roots)
+}
+
+/// A bind mount can show an operator directory under a writable root through a path
+/// that shares no prefix with it. On Linux the mount table decides: the file is exposed
+/// when a mount of the SAME device whose mount point lies at or under a writable root
+/// also backs the file's path within that device. If the table cannot be read the file
+/// is treated as exposed (fail closed). Other platforms have no such check yet (WPB-10).
+#[cfg(target_os = "linux")]
+fn mount_alias_exposed(path: &Path, roots: &[PathBuf]) -> bool {
+    let Ok(table) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return true;
+    };
+    let roots: Vec<PathBuf> = roots.iter().map(|root| exposure_path(root)).collect();
+    alias_in_mountinfo(&table, &exposure_path(path), &roots)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mount_alias_exposed(_path: &Path, _roots: &[PathBuf]) -> bool {
+    false
+}
+
+/// The pure part of [`mount_alias_exposed`], over `mountinfo` text and canonical paths.
+fn alias_in_mountinfo(table: &str, path: &Path, roots: &[PathBuf]) -> bool {
+    struct Mount {
+        device: String,
+        root: PathBuf,
+        point: PathBuf,
+    }
+    // `\040`-style octal escapes keep spaces out of the whitespace-separated fields.
+    let unescape = |field: &str| {
+        let mut out = String::new();
+        let mut chars = field.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                let digits: String = (0..3)
+                    .filter_map(|_| chars.next_if(char::is_ascii_digit))
+                    .collect();
+                if let Ok(code) = u8::from_str_radix(&digits, 8) {
+                    out.push(code as char);
+                    continue;
+                }
+                out.push_str(&digits);
+            } else {
+                out.push(c);
+            }
+        }
+        PathBuf::from(out)
+    };
+    let mounts: Vec<Mount> = table
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (device, root, point) = (fields.nth(2)?, fields.next()?, fields.next()?);
+            Some(Mount {
+                device: device.to_owned(),
+                root: unescape(root),
+                point: unescape(point),
+            })
+        })
+        .collect();
+    // The mount that holds `path` (the longest mount point above it) and the path's own
+    // position within that device.
+    let Some(home) = mounts
+        .iter()
+        .filter(|mount| path.starts_with(&mount.point))
+        .max_by_key(|mount| mount.point.components().count())
+    else {
+        return false;
+    };
+    let within = home.root.join(
+        path.strip_prefix(&home.point)
+            .unwrap_or_else(|_| Path::new("")),
+    );
+    mounts.iter().any(|mount| {
+        mount.device == home.device
+            && within.starts_with(&mount.root)
+            && roots.iter().any(|root| mount.point.starts_with(root))
     })
 }
 
@@ -1025,6 +1104,45 @@ pub(crate) async fn apply_permission_mode(
 
 #[cfg(test)]
 mod tests {
+    const ROOT_MOUNT: &str = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n";
+
+    #[test]
+    fn a_bind_mount_of_an_operator_directory_under_a_writable_root_is_an_alias() {
+        let file = Path::new("/home/u/.config/rustain/config.toml");
+        let roots = [PathBuf::from("/ws")];
+        // No bind mount: the paths alone decide (and do not overlap).
+        assert!(!alias_in_mountinfo(ROOT_MOUNT, file, &roots));
+        // The operator's config directory is bind-mounted into the workspace.
+        let bound = format!("{ROOT_MOUNT}2 1 8:1 /home/u/.config /ws/cfg rw - ext4 /dev/sda1 rw\n");
+        assert!(alias_in_mountinfo(&bound, file, &roots));
+        // The same bind of a sibling directory does not alias the file.
+        let other = format!("{ROOT_MOUNT}2 1 8:1 /home/u/other /ws/cfg rw - ext4 /dev/sda1 rw\n");
+        assert!(!alias_in_mountinfo(&other, file, &roots));
+        // A bind of another device, or one outside every writable root, does not either.
+        let foreign =
+            format!("{ROOT_MOUNT}2 1 8:2 /home/u/.config /ws/cfg rw - ext4 /dev/sdb1 rw\n");
+        assert!(!alias_in_mountinfo(&foreign, file, &roots));
+        let outside =
+            format!("{ROOT_MOUNT}2 1 8:1 /home/u/.config /srv/cfg rw - ext4 /dev/sda1 rw\n");
+        assert!(!alias_in_mountinfo(&outside, file, &roots));
+        // A writable root that is itself a bind of an ancestor of the file.
+        let ancestor = format!("{ROOT_MOUNT}2 1 8:1 /home/u /ws rw - ext4 /dev/sda1 rw\n");
+        assert!(alias_in_mountinfo(&ancestor, file, &roots));
+        // Escaped spaces in mount points are decoded.
+        let spaced =
+            format!("{ROOT_MOUNT}2 1 8:1 /home/u/.config /ws/my\\040cfg rw - ext4 /dev/sda1 rw\n");
+        assert!(alias_in_mountinfo(&spaced, file, &roots));
+        // A file on a separate mount is located by that mount's own root.
+        let home_fs = format!(
+            "{ROOT_MOUNT}3 1 8:3 /@home /home rw - btrfs /dev/sdc rw\n4 1 8:3 /@home/u/.config /ws/c rw - btrfs /dev/sdc rw\n"
+        );
+        assert!(alias_in_mountinfo(&home_fs, file, &roots));
+        let home_other = format!(
+            "{ROOT_MOUNT}3 1 8:3 /@home /home rw - btrfs /dev/sdc rw\n4 1 8:3 /@srv /ws/c rw - btrfs /dev/sdc rw\n"
+        );
+        assert!(!alias_in_mountinfo(&home_other, file, &roots));
+    }
+
     use super::*;
 
     #[test]

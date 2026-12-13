@@ -3709,7 +3709,7 @@ fn exit_on_exposed_source(
 ) -> Result<crate::domain::models::AppConfig, crate::domain::errors::DomainError> {
     use crate::domain::errors::{ConfigError, DomainError};
     if let Err(DomainError::Config(ConfigError::Extract { reason })) = &loaded {
-        if reason == config::EXPOSED_SOURCE_MESSAGE {
+        if config::FATAL_SOURCE_MESSAGES.contains(&reason.as_str()) {
             eprintln!("{reason}");
             std::process::exit(2);
         }

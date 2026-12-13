@@ -39,10 +39,17 @@ that the agent can write (inside the workspace or a temp directory, behind a sym
 into one, replaced after it was read, or a profile whose location cannot be verified,
 which is every file profile off Linux) is refused: startup exits 2 with "A config file
 or profile is inside the workspace or a temp directory ... use a path outside it".
-Nothing in it is read. A writable-root request from a workspace or local layer that
+None of its settings are applied. A writable-root request from a workspace or local layer that
 would cover your config or profile directory is ignored with a warning (the sandbox
 never honours writable roots from those layers), while a writable root you propose in
-your own config that covers your config directory is refused. A profile you named that
+your own config that covers your config directory is refused. A config file you named with `--config-file` that cannot be opened (a typo, a moved
+file, an unexpanded `~`) is the same error, exit 2, never an absent layer; only the
+implicit, default-location files may be missing. A profile file that exists but cannot
+be read (a dangling symlink, bad permissions) is an error too, never replaced by the
+built-in profile of the same name. A bind mount that shows your config directory under a
+writable root counts as exposure on Linux (decided from the mount table; if the table
+cannot be read the file is treated as exposed); other platforms have no mount check
+(residual WPB-10). A profile you named that
 cannot be found is an error, never a silent fall back to the default profile.
 `auth login` uses the same provider table the runtime resolves, and a `[failover]`
 route must name an enabled provider in it or the load is rejected.

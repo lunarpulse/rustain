@@ -400,7 +400,10 @@ impl Fixture {
         extra: &[&str],
         snapshot: &Arc<ComposeContext>,
     ) -> HandlerOutcome {
-        let none_config = self.root().join("no-such-config.toml");
+        // An EMPTY explicit config file switches the workspace layer off (a named file
+        // that does not exist is a hard error).
+        let none_config = self.root().join("empty-config.toml");
+        std::fs::write(&none_config, "").expect("write the empty config");
         let mut args = vec![
             "rustain",
             "--profile",

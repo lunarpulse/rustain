@@ -57,6 +57,9 @@ pub struct FileSystemProfileSource {
     read: std::cell::RefCell<Vec<PathBuf>>,
     /// Set when a file was read without learning which file the descriptor really was.
     unverified: std::cell::Cell<bool>,
+    /// Set when a profile file is PRESENT (a dangling symlink included) but cannot be
+    /// read: the built-in profile of the same name must never stand in for it.
+    unreadable: std::cell::Cell<bool>,
 }
 
 impl FileSystemProfileSource {
@@ -66,6 +69,7 @@ impl FileSystemProfileSource {
             embedded: EmbeddedProfileSource,
             read: std::cell::RefCell::new(Vec::new()),
             unverified: std::cell::Cell::new(false),
+            unreadable: std::cell::Cell::new(false),
         }
     }
 
@@ -96,6 +100,12 @@ impl FileSystemProfileSource {
         self.read.borrow_mut().push(path.to_path_buf());
     }
 
+    /// Whether a directory entry exists at all, a dangling symlink included (`exists()`
+    /// follows links and would call it absent).
+    fn present(path: &std::path::Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok()
+    }
+
     /// Whether every file read was bound to its descriptor.
     fn verified(&self) -> bool {
         !self.unverified.get()
@@ -114,7 +124,7 @@ impl LoaderProfileSource for FileSystemProfileSource {
         }
 
         let user_path = self.config_dir.join(format!("{name}.toml"));
-        if user_path.exists() {
+        if Self::present(&user_path) {
             match self.read_opened(&user_path) {
                 Ok(content) => {
                     if content.len() > MAX_PROFILE_SIZE {
@@ -129,6 +139,7 @@ impl LoaderProfileSource for FileSystemProfileSource {
                     }
                 }
                 Err(e) => {
+                    self.unreadable.set(true);
                     tracing::warn!(
                         "Failed to read profile at {:?}: {}. Falling back to embedded catalog.",
                         user_path,
@@ -143,7 +154,7 @@ impl LoaderProfileSource for FileSystemProfileSource {
             .config_dir
             .join("community")
             .join(format!("{name}.toml"));
-        if community_path.exists() {
+        if Self::present(&community_path) {
             match self.read_opened(&community_path) {
                 Ok(content) => {
                     if content.len() > MAX_PROFILE_SIZE {
@@ -158,6 +169,7 @@ impl LoaderProfileSource for FileSystemProfileSource {
                     }
                 }
                 Err(e) => {
+                    self.unreadable.set(true);
                     tracing::warn!(
                         "Failed to read community profile at {:?}: {}. Falling back to embedded catalog.",
                         community_path,
@@ -243,6 +255,16 @@ impl TomlProfileResolver {
         } else {
             loader.load(active_name)?
         };
+        // A profile file that is present but unreadable (a dangling symlink, bad
+        // permissions) is an error, never a quiet fall back to the built-in profile.
+        if source.unreadable.get() {
+            return Err(ProfileError::Parse {
+                path: config_dir.join(format!("{active_name}.toml")),
+                reason: "a profile file exists but cannot be read; refusing to substitute the \
+                         built-in profile"
+                    .to_owned(),
+            });
+        }
 
         // Story 17.4a: A2A config is parsed even without the feature so a
         // configured peer can fail loud instead of disappearing.
@@ -618,6 +640,20 @@ mod tests {
         let tmpdir = make_tempdir();
         let result = TomlProfileResolver::new("nonexistent", tmpdir.path().to_path_buf());
         assert!(result.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_profile_symlink_never_falls_through_to_the_builtin_profile() {
+        let dir = make_tempdir();
+        // Control: no file at all uses the built-in `coding`.
+        assert!(TomlProfileResolver::new("coding", dir.path().to_path_buf()).is_ok());
+        std::os::unix::fs::symlink("/nonexistent/target.toml", dir.path().join("coding.toml"))
+            .unwrap();
+        let error = TomlProfileResolver::new("coding", dir.path().to_path_buf())
+            .err()
+            .expect("a present but unreadable profile is refused");
+        assert!(error.to_string().contains("cannot be read"), "{error}");
     }
 
     #[cfg(unix)]

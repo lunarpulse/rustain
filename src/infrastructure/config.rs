@@ -470,6 +470,13 @@ fn trusted_failover(
 }
 
 /// The one fixed refusal for an operator-owned config source the agent can write.
+pub(crate) const MISSING_SOURCE_MESSAGE: &str = "The config file named with --config-file could \
+     not be opened; refusing to continue without it";
+
+/// The messages that end startup with exit status 2.
+pub(crate) const FATAL_SOURCE_MESSAGES: [&str; 2] =
+    [EXPOSED_SOURCE_MESSAGE, MISSING_SOURCE_MESSAGE];
+
 pub(crate) const EXPOSED_SOURCE_MESSAGE: &str = "A config file or profile is inside the workspace or a \
      temp directory, where the agent can write it; use a path outside it";
 
@@ -576,6 +583,7 @@ impl ConfigSnapshot {
     /// the sandbox does not honour it.
     fn exposure_roots(
         &self,
+        cli: &Cli,
         cli_value: &Value,
         overrides: Option<&Value>,
     ) -> Vec<std::path::PathBuf> {
@@ -583,7 +591,7 @@ impl ConfigSnapshot {
         let operator_views = self
             .layers
             .iter()
-            .filter(|(layer, _)| Self::is_operator_file(layer, cli_value))
+            .filter(|(layer, _)| Self::is_operator_file(layer, cli))
             .filter_map(|(_, file)| file.as_ref().map(|file| &file.view));
         for value in operator_views
             .chain(std::iter::once(&self.env))
@@ -609,11 +617,10 @@ impl ConfigSnapshot {
     /// and local layers are not.
     fn is_operator_file(
         layer: &crate::adapters::cli::config_cmd::LayerDescriptor,
-        cli_value: &Value,
+        cli: &Cli,
     ) -> bool {
         layer.priority == USER_GLOBAL_CONFIG_PRIORITY
-            || (layer.priority == WORKSPACE_CONFIG_PRIORITY
-                && cli_value.get("config_file").is_some_and(|v| !v.is_null()))
+            || (layer.priority == WORKSPACE_CONFIG_PRIORITY && cli.config_file.is_some())
     }
 
     /// Whether an operator-owned file that exists is agent-writable: by its name, by the
@@ -621,8 +628,7 @@ impl ConfigSnapshot {
     /// the file that was read.
     fn operator_file_exposed(&self, cli: &Cli, roots: &[std::path::PathBuf]) -> bool {
         self.layers.iter().any(|(layer, file)| {
-            let operator = layer.priority == USER_GLOBAL_CONFIG_PRIORITY
-                || (layer.priority == WORKSPACE_CONFIG_PRIORITY && cli.config_file.is_some());
+            let operator = Self::is_operator_file(layer, cli);
             let (true, Some(path), Some(file)) = (operator, layer.path.as_deref(), file) else {
                 return false;
             };
@@ -704,7 +710,17 @@ impl ConfigSnapshot {
         // is (inside the workspace or a temp directory, behind a symlink into one,
         // replaced after it was read, or whose identity cannot be verified) is REFUSED,
         // never partially honoured.
-        let roots = self.exposure_roots(&cli_value, overrides);
+        let roots = self.exposure_roots(cli, &cli_value, overrides);
+        // A source the operator NAMED that cannot be opened is a hard error, never an
+        // absent layer: only the implicit, default-location files may be missing.
+        if cli.config_file.is_some()
+            && self
+                .layers
+                .iter()
+                .any(|(layer, file)| layer.priority == WORKSPACE_CONFIG_PRIORITY && file.is_none())
+        {
+            return Err(config_error(MISSING_SOURCE_MESSAGE));
+        }
         if self.operator_file_exposed(cli, &roots)
             || resolver
                 .source_files()
@@ -2776,6 +2792,49 @@ mod tests {
         .load(&NoopProfileResolver)
         .expect_err("an operator-proposed writable config directory is refused");
         assert!(error.to_string().contains(EXPOSED_SOURCE_MESSAGE));
+    }
+
+    #[test]
+    fn wpb10_an_explicit_config_file_that_grants_its_own_directory_is_refused() {
+        // The file named with --config-file proposes the directory that holds it: that
+        // grant counts (it is an operator proposal), so the file is agent-writable.
+        let error = Scenario {
+            workspace: Some("[sandbox]\nwritable_roots = [\"{DIR}\"]\n"),
+            config_file: true,
+            ..Default::default()
+        }
+        .load(&NoopProfileResolver)
+        .expect_err("an explicit file inside its own writable root is refused");
+        assert!(
+            error.to_string().contains(EXPOSED_SOURCE_MESSAGE),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn wpb10_a_missing_explicit_config_file_is_an_error_but_a_missing_default_file_is_not() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let missing = dir.path().join("typo.toml");
+        let mut cli = test_cli();
+        cli.config_file = Some(missing.clone());
+        let snapshot = ConfigSnapshot::from_layers(
+            &layers(None, Some(&missing)),
+            serde_json::json!({}),
+            std::path::PathBuf::from("/nonexistent-workspace"),
+            crate::infrastructure::sandbox::HostPaths::default(),
+        )
+        .expect("snapshot");
+        let error = snapshot
+            .load(&cli, &NoopProfileResolver, None)
+            .expect_err("a named file that cannot be opened is a hard error");
+        assert!(
+            error.to_string().contains(MISSING_SOURCE_MESSAGE),
+            "{error}"
+        );
+        // The implicit workspace file (no --config-file) may be absent.
+        snapshot
+            .load(&test_cli(), &NoopProfileResolver, None)
+            .expect("an implicit, default-location file may be absent");
     }
 
     #[test]
