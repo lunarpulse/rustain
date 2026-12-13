@@ -771,88 +771,123 @@ pub(crate) fn exposure_roots(
         .collect()
 }
 
-/// Longest operator symlink chain followed hop by hop; more (or a loop) is exposed.
-const MAX_LINK_HOPS: usize = 32;
+/// Most symlinks one resolution follows (the kernel's own limit); more, or a loop, is exposed.
+const MAX_LINK_HOPS: usize = 40;
 
-/// Whether a config source is exposed to the agent. The pathname is resolved HOP BY HOP:
-/// every link of the chain, not only the supplied pathname and the final target, is
-/// checked (its directory, the link itself, and where it points), because a hop inside a
-/// writable root lets the agent choose which file the operator's pathname ends at. A hop
-/// that cannot be read, a loop, or a chain longer than [`MAX_LINK_HOPS`] is exposed.
+/// Whether a config source is exposed to the agent.
+///
+/// The path is resolved PHYSICALLY, the classic `realpath` walk: a component queue starts
+/// at `/` (the working directory first, for a relative path); `.` is skipped; `..` moves
+/// to the physical parent of the directory the walk stands in (that directory is already
+/// link-free, so popping is correct); a symlink is read and its target components are
+/// pushed IN FRONT of the remaining queue (an absolute target restarts at `/`).
+///
+/// The decision is made on what the walk visits: every physical directory it stands in
+/// (so the directory containing each link and the one containing the final file) must
+/// not be exposed, which also means no link of the chain can be replaced by the agent;
+/// the final object gets the same by-path / inode / mount-alias check. A component that
+/// cannot be inspected, a loop, or more than [`MAX_LINK_HOPS`] links is exposed. Only a
+/// genuinely missing component ends the walk as "absent" (the directories before it are
+/// still checked: the agent could create it there).
 pub(crate) fn config_exposed(path: &Path, roots: &[PathBuf]) -> bool {
-    let absolute;
-    let path = if path.is_absolute() {
-        path
-    } else {
+    use std::ffi::OsString;
+    use std::path::Component;
+
+    let roots: Vec<PathBuf> = roots.iter().map(|root| exposure_path(root)).collect();
+    let root_inodes: Vec<Option<(u64, u64)>> = roots.iter().map(|root| inode_of(root)).collect();
+    #[cfg(target_os = "linux")]
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok();
+    let object_exposed = |object: &Path| -> bool {
+        if object == Path::new("/") {
+            return false;
+        }
+        let inode = inode_of(object);
+        let by_path = roots.iter().zip(&root_inodes).any(|(root, root_inode)| {
+            object.starts_with(root) || root_inode.is_some() && inode == *root_inode
+        });
+        #[cfg(target_os = "linux")]
+        let aliased = mountinfo
+            .as_deref()
+            .is_none_or(|table| alias_in_mountinfo(table, &exposure_path(object), &roots));
+        #[cfg(not(target_os = "linux"))]
+        let aliased = false;
+        by_path || aliased
+    };
+
+    let split = |path: &Path| -> Vec<OsString> {
+        path.components()
+            .filter_map(|component| match component {
+                Component::Normal(name) => Some(name.to_owned()),
+                Component::ParentDir => Some("..".into()),
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => None,
+            })
+            .collect()
+    };
+    let mut queue: std::collections::VecDeque<OsString> = std::collections::VecDeque::new();
+    if !path.is_absolute() {
         let Ok(cwd) = std::env::current_dir() else {
             return true;
         };
-        absolute = cwd.join(path);
-        &absolute
-    };
-    let mut hop = path.to_path_buf();
-    for _ in 0..=MAX_LINK_HOPS {
-        if pathname_exposed(&hop, roots) {
-            return true;
+        queue.extend(split(&cwd));
+    }
+    queue.extend(split(path));
+    let mut current = PathBuf::from("/");
+    let mut links = 0usize;
+    while let Some(component) = queue.pop_front() {
+        if component == ".." {
+            current.pop();
+            if object_exposed(&current) {
+                return true;
+            }
+            continue;
         }
-        match std::fs::symlink_metadata(&hop) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let (Ok(link), Some(Ok(base))) = (
-                    std::fs::read_link(&hop),
-                    hop.parent().map(std::fs::canonicalize),
-                ) else {
-                    return true;
-                };
-                let joined = if link.is_absolute() {
-                    link
-                } else {
-                    base.join(link)
-                };
-                // `..` after canonicalising the link's directory is purely lexical.
-                let mut next = PathBuf::new();
-                for component in joined.components() {
-                    match component {
-                        std::path::Component::ParentDir => {
-                            next.pop();
-                        }
-                        std::path::Component::CurDir => {}
-                        other => next.push(other),
+        let next = current.join(&component);
+        let meta = match std::fs::symlink_metadata(&next) {
+            Ok(meta) => meta,
+            // Genuinely absent: the agent could create it where the walk stands, which
+            // the directories checked so far already cover.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Where the missing remainder would be created (nothing below exists, so
+                // `..` is lexical from here on) must not lie under a writable root either.
+                let mut absent = next;
+                for part in queue {
+                    if part == ".." {
+                        absent.pop();
+                    } else {
+                        absent.push(part);
                     }
                 }
-                hop = next;
+                return object_exposed(&absent);
             }
-            Ok(_) => return false,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
             Err(_) => return true,
-        }
-    }
-    true
-}
-
-/// Check both the resolved object and every pathname entry of ONE pathname: a writable
-/// directory can replace a symlink even when its target is elsewhere.
-fn pathname_exposed(path: &Path, roots: &[PathBuf]) -> bool {
-    let target = exposure_path(path);
-    let mut entries = vec![target, exposure_path(path.parent().unwrap_or(path))];
-    let mut current = Some(path);
-    while let Some(entry) = current {
-        if std::fs::symlink_metadata(entry).is_ok_and(|m| m.file_type().is_symlink()) {
-            if let Some(parent) = entry.parent() {
-                entries.push(exposure_path(parent));
+        };
+        let kind = meta.file_type();
+        if kind.is_symlink() {
+            links += 1;
+            // A link directly in `/` is not something an operator config should rely on.
+            if links > MAX_LINK_HOPS || current == Path::new("/") {
+                return true;
             }
+            let Ok(target) = std::fs::read_link(&next) else {
+                return true;
+            };
+            if target.is_absolute() {
+                current = PathBuf::from("/");
+            }
+            for part in split(&target).into_iter().rev() {
+                queue.push_front(part);
+            }
+        } else if kind.is_dir() {
+            current = next;
+            if object_exposed(&current) {
+                return true;
+            }
+        } else {
+            // A file ends the walk; components after it cannot resolve.
+            return !queue.is_empty() || current == Path::new("/") || object_exposed(&next);
         }
-        current = entry.parent().filter(|parent| *parent != entry);
     }
-    let by_path = roots.iter().any(|root| {
-        let root = exposure_path(root);
-        let root_inode = inode_of(&root);
-        entries.iter().any(|entry| {
-            entry == Path::new("/")
-                || entry.starts_with(&root)
-                || root_inode.is_some() && inode_of(entry) == root_inode
-        })
-    });
-    by_path || mount_alias_exposed(path, roots)
+    false
 }
 
 /// A bind mount can show an operator directory under a writable root through a path
@@ -1213,6 +1248,67 @@ mod tests {
             previous = link;
         }
         assert!(config_exposed(&previous, &roots));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_sources_are_walked_physically() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir_in(env!("HOME")).unwrap();
+        let workspace = tempfile::tempdir_in(env!("HOME")).unwrap();
+        let roots = vec![workspace.path().to_path_buf()];
+        let out = outside.path().canonicalize().unwrap();
+
+        // (a) a regular file under an outside directory link that resolves through a
+        // workspace-controlled link to another outside directory.
+        let real = out.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("config.toml"), "").unwrap();
+        let middle = workspace.path().join("dirlink");
+        symlink(&real, &middle).unwrap();
+        symlink(&middle, out.join("entry-dir")).unwrap();
+        assert!(config_exposed(&out.join("entry-dir/config.toml"), &roots));
+
+        // (b) `..` after a symlinked component is PHYSICAL: `via/../config.toml` is the
+        // parent of the link's target, not of the link.
+        let clean = out.join("clean");
+        let nested = clean.join("a/b");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(clean.join("a/config.toml"), "").unwrap();
+        symlink(&nested, out.join("via")).unwrap();
+        assert!(!config_exposed(&out.join("via/../config.toml"), &roots));
+        // The same shape whose target's parent is inside the writable root is exposed
+        // although the pathname itself never mentions the workspace.
+        let exposed_nested = workspace.path().join("x/y");
+        std::fs::create_dir_all(&exposed_nested).unwrap();
+        symlink(&exposed_nested, out.join("via-ws")).unwrap();
+        assert!(config_exposed(&out.join("via-ws/../config.toml"), &roots));
+
+        // (c) a relative link resolves against the directory that holds it.
+        symlink("real/config.toml", out.join("rel-file")).unwrap();
+        assert!(!config_exposed(&out.join("rel-file"), &roots));
+        symlink("../outside-escape", workspace.path().join("rel")).unwrap();
+        assert!(config_exposed(&workspace.path().join("rel"), &roots));
+
+        // (d) stow-style operator links wholly outside the writable roots are accepted.
+        let stow = out.join("stow");
+        std::fs::create_dir_all(stow.join("pkg")).unwrap();
+        std::fs::write(stow.join("pkg/config.toml"), "").unwrap();
+        symlink(stow.join("pkg"), out.join("abs-dir")).unwrap();
+        symlink("stow/pkg", out.join("rel-dir")).unwrap();
+        symlink(stow.join("pkg/config.toml"), out.join("abs-file")).unwrap();
+        symlink("stow/pkg/config.toml", out.join("rel-file2")).unwrap();
+        for entry in [
+            "abs-dir/config.toml",
+            "rel-dir/config.toml",
+            "abs-file",
+            "rel-file2",
+        ] {
+            assert!(!config_exposed(&out.join(entry), &roots), "{entry}");
+        }
+        // A missing file under a clean directory is absent, under an exposed one it is not.
+        assert!(!config_exposed(&out.join("clean/none.toml"), &roots));
+        assert!(config_exposed(&workspace.path().join("none.toml"), &roots));
     }
 
     #[test]
