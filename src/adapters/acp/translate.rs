@@ -340,6 +340,11 @@ pub fn stream_chunk_to_session_update(
 /// tool calls yields several updates. Meta/context items are intentionally
 /// skipped (codex `replay_history` shape).
 pub fn message_to_replay_updates(message: &ChatMessage, cwd: &Path) -> Vec<acp::SessionUpdate> {
+    if message.role == MessageRole::Assistant
+        && let Some(updates) = ordered_replay(message, cwd)
+    {
+        return updates;
+    }
     let mut updates = Vec::new();
     let notices = || {
         message
@@ -398,20 +403,114 @@ pub fn message_to_replay_updates(message: &ChatMessage, cwd: &Path) -> Vec<acp::
     }
 
     for tc in &message.tool_calls {
-        // P8: replay now carries kind + Diff content too, so a reconnecting
-        // client renders prior edit/apply_patch calls the same as the live
-        // stream (Edit-kind + hunk Diffs), not as generic Other/empty.
-        let (content, locations) = tool_call_surface(&tc.name, &tc.input, cwd);
-        updates.push(acp::SessionUpdate::ToolCall(
-            acp::ToolCall::new(tc.id.clone(), tc.name.clone())
-                .kind(tool_call_kind(&tc.name))
-                .status(acp::ToolCallStatus::Completed)
-                .content(content)
-                .locations(locations)
-                .raw_input(tc.input.clone()),
+        updates.extend(tool_call_replay(tc, cwd));
+    }
+    updates
+}
+
+/// One persisted tool call as the updates the live stream sent for it: the call
+/// and, when it has one, its result (Story 22.0c, `session/load`).
+fn tool_call_replay(
+    tc: &crate::domain::models::ToolCallInfo,
+    cwd: &Path,
+) -> Vec<acp::SessionUpdate> {
+    // P8: replay now carries kind + Diff content too, so a reconnecting
+    // client renders prior edit/apply_patch calls the same as the live
+    // stream (Edit-kind + hunk Diffs), not as generic Other/empty.
+    let (content, locations) = tool_call_surface(&tc.name, &tc.input, cwd);
+    let mut updates = vec![acp::SessionUpdate::ToolCall(
+        acp::ToolCall::new(tc.id.clone(), tc.name.clone())
+            .kind(tool_call_kind(&tc.name))
+            .status(acp::ToolCallStatus::Completed)
+            .content(content)
+            .locations(locations)
+            .raw_input(tc.input.clone()),
+    )];
+    if let Some(result) = &tc.result {
+        updates.push(acp::SessionUpdate::ToolCallUpdate(
+            acp::ToolCallUpdate::new(
+                tc.id.clone(),
+                acp::ToolCallUpdateFields::new()
+                    .status(if result.is_error {
+                        acp::ToolCallStatus::Failed
+                    } else {
+                        acp::ToolCallStatus::Completed
+                    })
+                    .content(vec![acp::ToolCallContent::from(result.content.clone())]),
+            ),
         ));
     }
     updates
+}
+
+/// An assistant row replayed in the order its response arrived in (Story 22.0c):
+/// reasoning as `agent_thought_chunk`, answer text as `agent_message_chunk`, each
+/// tool call with its result, at the positions the row's retained order records.
+/// `None` when the row has no fitting order or its notice offsets are unusable;
+/// the caller then replays it flat.
+fn ordered_replay(message: &ChatMessage, cwd: &Path) -> Option<Vec<acp::SessionUpdate>> {
+    use crate::domain::models::SpanSegment;
+    let order = crate::domain::models::turn::stored_timeline(message)?;
+    let reasoning = crate::domain::models::turn::row_reasoning(message);
+    let notices: Vec<(&str, usize)> = message
+        .content_blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlockType::AcpNotice {
+                text,
+                after_text_bytes,
+            } => Some((text.as_str(), *after_text_bytes)),
+            _ => None,
+        })
+        .collect();
+    let mut floor = 0;
+    for (_, offset) in &notices {
+        if *offset < floor
+            || *offset > message.content.len()
+            || !message.content.is_char_boundary(*offset)
+        {
+            return None;
+        }
+        floor = *offset;
+    }
+    let message_chunk = |text: &str| {
+        acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(acp::ContentBlock::from(
+            text.to_owned(),
+        )))
+    };
+    let mut updates = Vec::new();
+    let mut notices = notices.into_iter().peekable();
+    let (mut text_at, mut reasoning_at) = (0usize, 0usize);
+    let mut calls = message.tool_calls.iter();
+    for segment in order {
+        match segment {
+            SpanSegment::Reasoning { bytes } => {
+                let text = &reasoning[reasoning_at..reasoning_at + bytes];
+                reasoning_at += bytes;
+                updates.push(acp::SessionUpdate::AgentThoughtChunk(
+                    acp::ContentChunk::new(acp::ContentBlock::from(text.to_owned())),
+                ));
+            }
+            SpanSegment::Text { bytes } => {
+                let end = text_at + bytes;
+                let mut cursor = text_at;
+                while let Some((notice, offset)) = notices.next_if(|(_, offset)| *offset <= end) {
+                    if offset > cursor {
+                        updates.push(message_chunk(&message.content[cursor..offset]));
+                    }
+                    updates.push(message_chunk(notice));
+                    cursor = offset;
+                }
+                if end > cursor {
+                    updates.push(message_chunk(&message.content[cursor..end]));
+                }
+                text_at = end;
+            }
+            SpanSegment::Call => updates.extend(tool_call_replay(calls.next()?, cwd)),
+        }
+    }
+    updates.extend(notices.map(|(notice, _)| message_chunk(notice)));
+    Some(updates)
 }
 
 /// The complete readable presentation of an exact pending input for ACP
@@ -1310,5 +1409,204 @@ mod tests {
             !matches!(&call.content[0], acp::ToolCallContent::Diff(_)),
             "the parse-failure fallback is raw text, not a spurious half-parsed Diff"
         );
+    }
+
+    /// The kind of a session update, with adjacent runs of the same text kind joined.
+    fn kinds(updates: Vec<acp::SessionUpdate>) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for update in updates {
+            let text_of = |chunk: acp::ContentChunk| match chunk.content {
+                acp::ContentBlock::Text(text) => text.text,
+                _ => panic!("expected text"),
+            };
+            let (kind, body) = match update {
+                acp::SessionUpdate::AgentThoughtChunk(chunk) => ("thought", text_of(chunk)),
+                acp::SessionUpdate::AgentMessageChunk(chunk) => ("message", text_of(chunk)),
+                acp::SessionUpdate::ToolCall(call) => ("call", call.tool_call_id.to_string()),
+                acp::SessionUpdate::ToolCallUpdate(update) => {
+                    ("result", update.tool_call_id.to_string())
+                }
+                other => panic!("unexpected {other:?}"),
+            };
+            match out.last_mut() {
+                Some(last) if kind != "call" && kind != "result" && last.starts_with(kind) => {
+                    last.push_str(&body)
+                }
+                _ => out.push(format!("{kind}:{body}")),
+            }
+        }
+        out
+    }
+
+    /// One stored provider response, built the way `run_prompt` builds it.
+    fn stored_response(chunks: &[StreamChunk], calls: Vec<ToolCallInfo>) -> ChatMessage {
+        let mut span = crate::domain::models::ResponseSpanBuilder::default();
+        let mut content = String::new();
+        for chunk in chunks {
+            match chunk {
+                StreamChunk::Text { content: text, .. } => {
+                    content.push_str(text);
+                    span.text(text);
+                }
+                StreamChunk::Thinking { content: text, .. } => span.reasoning(text),
+                StreamChunk::ToolUse { .. } => span.call(),
+                _ => {}
+            }
+        }
+        let span = span.finish();
+        let mut blocks = vec![];
+        if let Some(reasoning) = &span.reasoning {
+            blocks.push(ContentBlockType::Thinking(reasoning.clone()));
+        }
+        blocks.push(ContentBlockType::ResponseSpan(span));
+        ChatMessage {
+            role: MessageRole::Assistant,
+            content,
+            content_blocks: blocks,
+            tool_calls: calls,
+            ..Default::default()
+        }
+    }
+
+    fn call_info(id: &str, result: Option<(&str, bool)>) -> ToolCallInfo {
+        ToolCallInfo {
+            id: id.into(),
+            name: "read".into(),
+            input: serde_json::json!({ "file_path": "a.rs" }),
+            result: result.map(
+                |(content, is_error)| crate::domain::models::ToolResultInfo {
+                    content: content.into(),
+                    is_error,
+                    diff: Default::default(),
+                    images: vec![],
+                },
+            ),
+            started_at_ms: None,
+            completed_at_ms: None,
+            status: None,
+            provider_id: None,
+        }
+    }
+
+    /// Story 22.0c AC4/AC6 keystone: `session/load` replays the response as the live
+    /// stream sent it — thoughts as `agent_thought_chunk` at their positions between
+    /// message text and tool calls, with each tool call's result.
+    #[test]
+    fn story22_0c_load_replays_thoughts_at_their_positions_with_results() {
+        let thinking = |content: &str| StreamChunk::Thinking {
+            content: content.into(),
+            parent_tool_use_id: None,
+        };
+        let text = |content: &str| StreamChunk::Text {
+            content: content.into(),
+            parent_tool_use_id: None,
+        };
+        let tool = |id: &str| StreamChunk::ToolUse {
+            id: id.into(),
+            name: "read".into(),
+            input: serde_json::json!({ "file_path": "a.rs" }),
+        };
+        let chunks = [
+            thinking("A1"),
+            thinking("A2"),
+            text("X"),
+            thinking("B"),
+            tool("t1"),
+            tool("t2"),
+            text("Y"),
+        ];
+        let message = stored_response(
+            &chunks,
+            vec![
+                call_info("t1", Some(("one", false))),
+                call_info("t2", Some(("boom", true))),
+            ],
+        );
+        let cwd = Path::new("/repo");
+        let live = kinds(
+            chunks
+                .iter()
+                .filter_map(|chunk| stream_chunk_to_session_update(chunk, cwd))
+                .collect(),
+        );
+        let loaded = kinds(message_to_replay_updates(&message, cwd));
+        assert_eq!(
+            loaded,
+            [
+                "thought:A1A2",
+                "message:X",
+                "thought:B",
+                "call:t1",
+                "result:t1",
+                "call:t2",
+                "result:t2",
+                "message:Y",
+            ]
+        );
+        // The live stream has no results yet in this fixture: strip them and the
+        // two agree on every thought, message and call position.
+        let without_results: Vec<_> = loaded
+            .iter()
+            .filter(|kind| !kind.starts_with("result"))
+            .cloned()
+            .collect();
+        assert_eq!(live, without_results);
+        // Failed results replay as failed, successes as completed.
+        let statuses: Vec<_> = message_to_replay_updates(&message, cwd)
+            .into_iter()
+            .filter_map(|update| match update {
+                acp::SessionUpdate::ToolCallUpdate(update) => update.fields.status,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            statuses,
+            [acp::ToolCallStatus::Completed, acp::ToolCallStatus::Failed]
+        );
+    }
+
+    /// A row recorded before the order was kept replays flat, as before, and
+    /// notices keep their place against the answer text in an ordered row.
+    #[test]
+    fn story22_0c_load_keeps_flat_rows_and_places_notices_in_ordered_rows() {
+        let mut flat = ChatMessage {
+            role: MessageRole::Assistant,
+            content: "answer".into(),
+            content_blocks: vec![ContentBlockType::Thinking("hidden".into())],
+            ..Default::default()
+        };
+        assert_eq!(
+            kinds(message_to_replay_updates(&flat, Path::new("/repo"))),
+            ["message:answer"],
+            "no order retained: the old replay, which never invented a position"
+        );
+        flat.content_blocks.clear();
+
+        let mut ordered = stored_response(
+            &[
+                StreamChunk::Thinking {
+                    content: "why".into(),
+                    parent_tool_use_id: None,
+                },
+                StreamChunk::Text {
+                    content: "abcd".into(),
+                    parent_tool_use_id: None,
+                },
+            ],
+            vec![],
+        );
+        ordered.content_blocks.push(notice("warn", 2));
+        assert_eq!(
+            kinds(message_to_replay_updates(&ordered, Path::new("/repo"))),
+            ["thought:why", "message:abwarncd"],
+            "the notice splits the text where it was raised"
+        );
+        // An unusable offset falls back to the flat replay instead of guessing.
+        ordered
+            .content_blocks
+            .retain(|b| !matches!(b, ContentBlockType::AcpNotice { .. }));
+        ordered.content_blocks.push(notice("bad", 99));
+        let updates = kinds(message_to_replay_updates(&ordered, Path::new("/repo")));
+        assert_eq!(updates, ["message:abcdbad"]);
     }
 }

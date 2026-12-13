@@ -53,7 +53,13 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// v15 (Story 19.25): ShareRecipientRetro; PeerRowControl carries the retrospective preview
 /// v16 (Story 21.2 A4): `ActiveTurn` projects the live terminal-turn generation to the
 /// writer; `InterruptTurn` / `InterruptResult` are the attached stop control and its answer
-pub const PROTOCOL_VERSION: u32 = 16;
+/// v17 (D-106, one additive bump, three stories): Story 22.0c — `AttachSnapshot.transcript`
+/// and `History.messages` rows carry a `Timeline` content block (the retained order of a
+/// row's reasoning, text and tool calls, as lengths of text the row already carries);
+/// Story 22.5 — `AttachSnapshot.effort`, `SetEffort` / `InspectEffort` and `EffortResult`;
+/// Story 23.9 — `Steer` and `SteerOutcome`. The version stays exact-match: a v16 peer on
+/// either side is refused with `VersionMismatch` before proof, registration or any grant.
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// Hard cap on a single frame's JSON body (8 MiB). A length prefix larger than
 /// this is rejected before allocation — a garbled or hostile peer cannot force
@@ -2104,10 +2110,7 @@ mod selection_version_tests {
     use super::*;
     #[test]
     fn story21_2_attached_interrupt_requires_attach_protocol_sixteen() {
-        assert_eq!(
-            PROTOCOL_VERSION, 16,
-            "ActiveTurn/InterruptTurn/InterruptResult are the v16 frames"
-        );
+        const { assert!(PROTOCOL_VERSION >= 16) };
     }
 
     #[test]
@@ -2153,7 +2156,7 @@ mod selection_version_tests {
 
     #[test]
     fn story19_23_selection_frame_round_trips_under_the_current_attach_protocol() {
-        assert_eq!(PROTOCOL_VERSION, 16);
+        assert_eq!(PROTOCOL_VERSION, 17);
         let frame = ClientFrame::TeamSend {
             request: "selection".into(),
             recipients: vec![],

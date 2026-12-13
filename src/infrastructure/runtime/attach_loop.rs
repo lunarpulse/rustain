@@ -78,6 +78,10 @@ use crate::infrastructure::runtime::turn_driver::{TurnDriver, TurnViewState, Use
 #[path = "attach_keys.rs"]
 pub(super) mod attach_keys;
 
+// Story 22.0c: ordered typed rows from the daemon's retained arrival order.
+#[path = "attach_loop/timeline.rs"]
+mod timeline;
+
 /// The second [`TurnDriver`] implementation (Story 12.2c, Q3 — shared origination
 /// seam). Where [`LocalTurnDriver`](crate::infrastructure::runtime::turn_driver::LocalTurnDriver)
 /// assembles messages and spawns `run_turn`, `SocketTurnDriver::submit` forwards
@@ -214,7 +218,9 @@ where
 /// `rebuild_messages_mirror` so the messages-only daemon history is never wiped
 /// (see the module-level reconciliation note).
 fn turn_to_chat_message(turn: &Turn) -> ChatMessage {
-    let mut content = String::new();
+    // Story 22.0c (D7/22.0b): the row's text is the answer; reasoning lives in the typed
+    // turn the Stage paints, never in the flat text.
+    let content = turn.prose_text();
     // Carry the display-diff state through, exactly as the two sibling
     // reconstruction paths do (`Conversation::…` and the chat-pane shim).
     //
@@ -236,9 +242,7 @@ fn turn_to_chat_message(turn: &Turn) -> ChatMessage {
     let mut tool_calls = Vec::new();
     for part in &turn.parts {
         match part {
-            TurnPart::Prose { text, .. } | TurnPart::Reasoning { text, .. } => {
-                content.push_str(text);
-            }
+            TurnPart::Prose { .. } | TurnPart::Reasoning { .. } => {}
             TurnPart::ToolInvocation {
                 id,
                 tool,
@@ -528,6 +532,13 @@ fn session_boundary_message() -> ChatMessage {
 /// blocked-actions summary is a store notice ([`blocked_actions_notice`]), never
 /// a transcript row (Story 21.1 AC6).
 pub fn seed_conversation(snapshot: &AttachSnapshot) -> Conversation {
+    seed_conversation_adopting(snapshot).0
+}
+
+/// [`seed_conversation`] and the `(wire, canonical)` tool-call ids of the rows it
+/// backed with typed turns (Story 22.0c), so the caller can carry their withheld
+/// notices over to the ids the Stage paints under.
+fn seed_conversation_adopting(snapshot: &AttachSnapshot) -> (Conversation, Vec<(String, String)>) {
     let mut conv = Conversation {
         id: snapshot.conversation_id.clone(),
         peer_row_revision: snapshot.peer_row_revision,
@@ -535,14 +546,13 @@ pub fn seed_conversation(snapshot: &AttachSnapshot) -> Conversation {
         ..Default::default()
     };
     conv.messages.push(session_boundary_message());
-    for message in &snapshot.transcript {
-        upsert_peer_row(
-            &mut conv,
-            message.clone(),
-            snapshot.peer_row_controls.get(&message.id).cloned(),
-        );
+    let adopted = timeline::adopt(snapshot.transcript.clone());
+    conv.turns = adopted.turns;
+    for message in adopted.rows {
+        let control = snapshot.peer_row_controls.get(&message.id).cloned();
+        upsert_peer_row(&mut conv, message, control);
     }
-    conv
+    (conv, adopted.call_ids)
 }
 
 /// The one-line waiting summary when the daemon denied actions while no client
@@ -659,6 +669,17 @@ struct AttachedToolInputs {
 }
 
 impl AttachedToolInputs {
+    /// Rows backed by a typed turn (Story 22.0c) paint their calls under canonical ids:
+    /// a notice the daemon filed under a wire id follows the call to its new id.
+    fn carry_over(&mut self, ids: &[(String, String)]) {
+        for (wire, render) in ids {
+            if let Some(reason) = self.reasons.get(wire).copied() {
+                self.reasons.insert(render.clone(), reason);
+            }
+            self.render_ids.insert(wire.clone(), render.clone());
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn apply(
         &mut self,
@@ -745,6 +766,9 @@ pub fn apply_client_event(
                 // Append, do NOT rebuild (see module reconciliation note).
                 if !peer_display {
                     conversation.messages.push(turn_to_chat_message(&committed));
+                    // Story 22.0c: the typed turn backs the row, so the Stage paints
+                    // it exactly as it painted the live turn and as a reconnect will.
+                    conversation.turns.push(committed);
                 }
             }
             if let ChunkAction::TurnComplete { .. } = action {
@@ -2106,9 +2130,12 @@ fn paint_attached(
 /// and `Ctrl+C` never detach. The daemon and any in-flight turn keep running
 /// across detach (AC4). `notifications_cfg` is the resolved `[notifications]`
 /// config (Story 21.1 AC1): it sets the TTLs of the attached notice store.
+/// `reasoning` is the resolved `[markdown] reasoning` display (Story 22.0c, D7): the
+/// attached Stage folds thinking by default exactly as the local one does.
 pub async fn run_attached(
     workspace: &Path,
     notifications_cfg: &crate::domain::models::NotificationsConfig,
+    reasoning: crate::domain::models::ReasoningDisplay,
 ) -> Result<()> {
     let socket = crate::infrastructure::paths::daemon_socket_path(workspace)?;
     let stream = UnixStream::connect(&socket).await.with_context(|| {
@@ -2142,8 +2169,8 @@ pub async fn run_attached(
     let driver = SocketTurnDriver::new(frame_tx.clone());
 
     // ── View state (reuses the local render stack) ──
-    let mut attached_tab =
-        crate::domain::models::tab::TabState::from_conversation(0, seed_conversation(&snapshot));
+    let (seeded, adopted_ids) = seed_conversation_adopting(&snapshot);
+    let mut attached_tab = crate::domain::models::tab::TabState::from_conversation(0, seeded);
     let crate::domain::models::tab::TabState {
         conversation,
         streaming,
@@ -2159,6 +2186,7 @@ pub async fn run_attached(
             .collect(),
         ..Default::default()
     };
+    tool_inputs.carry_over(&adopted_ids);
     let clock = Arc::new(SystemClock::default());
     let mut permission_mode = snapshot.permission_mode;
     let attach_info = AttachInfo {
@@ -2208,6 +2236,7 @@ pub async fn run_attached(
         );
     }
     let mut tab_render_state = TabRenderState {
+        reasoning,
         workspace_root: Some(std::sync::Arc::from(workspace)),
         launchpad: Some(
             crate::infrastructure::runtime::launchpad_facts::attached_facts(
@@ -2359,10 +2388,14 @@ pub async fn run_attached(
                         }
                         let existing: std::collections::HashSet<_> =
                             conversation.messages.iter().map(|row| row.id.clone()).collect();
-                        let mut earlier: Vec<_> = messages.into_iter()
+                        let fresh: Vec<_> = messages.into_iter()
                             .filter(|row| !existing.contains(&row.id)).collect();
+                        let adopted = timeline::adopt(fresh);
+                        tool_inputs.carry_over(&adopted.call_ids);
+                        let mut earlier = adopted.rows;
                         earlier.append(&mut conversation.messages);
                         conversation.messages = earlier;
+                        conversation.turns.splice(0..0, adopted.turns);
                         state.needs_redraw = true;
                     }
                     Ok(Some(frame @ (DaemonFrame::FrameTooLarge { .. }
@@ -2482,6 +2515,9 @@ mod channel_link_tests;
 #[cfg(test)]
 #[path = "attach_loop/inspect_hint_tests.rs"]
 mod inspect_hint_tests;
+#[cfg(test)]
+#[path = "attach_loop/proto17_tests.rs"]
+mod proto17_tests;
 
 #[cfg(test)]
 mod tests {
@@ -8947,13 +8983,12 @@ mod tests {
 
     /// K9 — the daemon notice frames reach the store through the helper the
     /// frame loop itself calls; none is a transcript row and the wire is
-    /// unchanged (`PROTOCOL_VERSION == 16`, no frame shape touched).
+    /// unchanged (no frame shape touched by 21-1; the version number is not pinned here).
     #[test]
     fn story21_1_attached_notice_frames_are_store_notices_and_the_wire_is_unchanged() {
         use crate::adapters::daemon::protocol::{
-            InterruptOutcome, InterruptRefusal, PROTOCOL_VERSION, TurnGeneration,
+            InterruptOutcome, InterruptRefusal, TurnGeneration,
         };
-        assert_eq!(PROTOCOL_VERSION, 16, "no attach-protocol change in 21-1");
         let mut state = TuiState::new(80, 24);
         let mut interrupt =
             crate::infrastructure::runtime::attach_interrupt::AttachedInterrupt::new(false);

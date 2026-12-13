@@ -490,6 +490,12 @@ mod tests {
                 reasoning: Some("T".into()),
                 tool_calls: 2,
                 replay: 1,
+                order: vec![
+                    crate::domain::models::SpanSegment::Reasoning { bytes: 1 },
+                    crate::domain::models::SpanSegment::Text { bytes: 1 },
+                    crate::domain::models::SpanSegment::Call,
+                    crate::domain::models::SpanSegment::Call,
+                ],
             }]
         );
         let ids: Vec<_> = rows[0].tool_calls.iter().map(|c| c.wire_id()).collect();
@@ -716,5 +722,349 @@ mod tests {
             reply_rx.await.unwrap(),
             "\n[tool use: echo (id: A)]\nvisible"
         );
+    }
+
+    fn thinking(content: &str) -> StreamChunk {
+        StreamChunk::Thinking {
+            content: content.into(),
+            parent_tool_use_id: None,
+        }
+    }
+
+    /// The nine-part fixture of one tool loop: `A I1 R1 B X I2 R2 C Y`, as the
+    /// provider streamed it.
+    fn tool_loop() -> Vec<StreamChunk> {
+        vec![
+            thinking("A-reasoning"),
+            tool_use("1", "read"),
+            complete(StopReason::ToolUse),
+            tool_result("1", "result-one", vec![]),
+            thinking("B-reasoning"),
+            text("X-answer"),
+            tool_use("2", "grep"),
+            complete(StopReason::ToolUse),
+            tool_result("2", "result-two", vec![]),
+            thinking("C-reasoning"),
+            text("Y-answer"),
+            complete(StopReason::EndTurn),
+        ]
+    }
+
+    /// Story 22.0c AC1: each provider response keeps the order its reasoning,
+    /// text and tool calls arrived in, not one aggregate thinking block; the
+    /// aggregates are unchanged and the order survives a save and reload.
+    #[tokio::test]
+    async fn story22_0c_a_response_keeps_the_order_its_runs_arrived_in() {
+        use crate::domain::models::SpanSegment::{Call, Reasoning, Text};
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, storage) = server(tmp.path());
+        let mut turn = AssistantTurnBuffer::default();
+        fold(
+            &server,
+            &mut turn,
+            vec![
+                thinking("R1"),
+                text("a"),
+                thinking("R2"),
+                text("b"),
+                tool_use("A", "echo"),
+                text("c"),
+                complete(StopReason::ToolUse),
+                tool_result("A", "ok", vec![]),
+                thinking("R3"),
+                text("done"),
+                complete(StopReason::EndTurn),
+            ],
+        )
+        .await;
+        let conversation = server.conversation.lock().await;
+        let rows = &conversation.messages;
+        assert_eq!(rows.len(), 2, "one row per provider response");
+        let first = spans(&rows[0])[0];
+        assert_eq!(
+            first.order,
+            [
+                Reasoning { bytes: 2 },
+                Text { bytes: 1 },
+                Reasoning { bytes: 2 },
+                Text { bytes: 1 },
+                Call,
+                Text { bytes: 1 },
+            ]
+        );
+        assert_eq!(
+            first.reasoning.as_deref(),
+            Some("R1R2"),
+            "aggregate unchanged"
+        );
+        assert_eq!(rows[0].content, "abc");
+        assert_eq!(
+            spans(&rows[1])[0].order,
+            [Reasoning { bytes: 2 }, Text { bytes: 4 }]
+        );
+        let reloaded = storage.load_conversation("buffer").await.unwrap().unwrap();
+        assert_eq!(
+            spans(&reloaded.messages[0])[0].order,
+            first.order,
+            "the order is part of the saved row"
+        );
+    }
+
+    /// Story 22.0c AC2: the row an observer receives carries the order as lengths
+    /// of text it already holds, drops the span, and a withheld proposal call
+    /// leaves no step behind; nothing private or new in text reaches the wire.
+    #[tokio::test]
+    async fn story22_0c_the_observer_row_carries_the_order_and_no_private_text() {
+        use crate::domain::models::SpanSegment::{Call, Reasoning, Text};
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, _storage) = server(tmp.path());
+        let mut turn = AssistantTurnBuffer::default();
+        fold(
+            &server,
+            &mut turn,
+            vec![
+                thinking("think"),
+                tool_use("A", "echo"),
+                tool_use("P", team_proposal::TEAM_PROPOSAL_TOOL_NAME),
+                text("tail"),
+                replay("REPLAY-CANARY"),
+                complete(StopReason::EndTurn),
+            ],
+        )
+        .await;
+        let conversation = server.conversation.lock().await;
+        let row = &conversation.messages[0];
+        let public = crate::infrastructure::runtime::event_bus::public_transcript_message(row);
+        let order = crate::domain::models::turn::projected_timeline(&public)
+            .expect("the observer row keeps its order");
+        assert_eq!(
+            order,
+            [Reasoning { bytes: 5 }, Call, Text { bytes: 4 }],
+            "the proposal call's step is gone with the call"
+        );
+        assert!(
+            !public
+                .content_blocks
+                .iter()
+                .any(|b| matches!(b, ContentBlockType::ResponseSpan(_))),
+            "the span itself stays operator-side"
+        );
+        let wire = serde_json::to_string(&public).unwrap();
+        assert!(!wire.contains("REPLAY-CANARY"), "{wire}");
+        // The only new bytes are the lengths: removing the block removes them all.
+        let mut without = public.clone();
+        without
+            .content_blocks
+            .retain(|b| !matches!(b, ContentBlockType::Timeline(_)));
+        let delta = wire.len() - serde_json::to_string(&without).unwrap().len();
+        assert!(delta < 128, "{delta} bytes of order for a 3-step row");
+        assert_eq!(public.content, "tail");
+    }
+
+    /// Story 22.0c AC3/AC6 keystone: the same stream, folded by the daemon, saved,
+    /// projected to an attach snapshot and decoded as a reconnecting client
+    /// would, paints the same Stage as a client that watched it live and
+    /// committed it — and the thinking is folded off the flat answer text.
+    #[tokio::test]
+    async fn story22_0c_a_reconnect_paints_what_the_live_client_committed() {
+        use crate::adapters::daemon::protocol::{AttachMode, AttachSnapshot, DaemonFrame};
+        use crate::adapters::tui::state::TuiState;
+        use crate::infrastructure::runtime::attach_loop::{apply_client_event, seed_conversation};
+        use crate::infrastructure::runtime::event_bus::{RawEvent, RawEventKind};
+
+        // Live: the events the daemon forwarded, applied through the client's
+        // own reducer and commit.
+        let clock = crate::domain::clock::MockClock::new(std::time::Instant::now());
+        let mut live = Conversation::default();
+        let mut streaming = crate::domain::models::StreamingState::default();
+        let (mut reducer, _) = crate::domain::services::reducer::test_reducer_state(0);
+        let mut state = TuiState::new(100, 40);
+        let mut mode = crate::domain::models::PermissionMode::Normal;
+        for chunk in tool_loop() {
+            apply_client_event(
+                RawEvent {
+                    conversation_id: Some("buffer".into()),
+                    timestamp_ms: 0,
+                    kind: RawEventKind::Provider(chunk),
+                },
+                &mut live,
+                &mut streaming,
+                &mut reducer,
+                &mut state,
+                &mut mode,
+                &clock,
+            );
+        }
+        assert_eq!(live.turns.len(), 1, "the loop commits one typed turn");
+
+        // Reconnect: the daemon persists per response; the attach snapshot is the
+        // public projection, through the wire codec.
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, _storage) = server(tmp.path());
+        let mut turn = AssistantTurnBuffer::default();
+        fold(&server, &mut turn, tool_loop()).await;
+        let transcript: Vec<ChatMessage> = server
+            .conversation
+            .lock()
+            .await
+            .messages
+            .iter()
+            .map(crate::infrastructure::runtime::event_bus::public_transcript_message)
+            .collect();
+        assert_eq!(transcript.len(), 3, "one daemon row per provider response");
+        let frame = DaemonFrame::AttachAck {
+            granted_mode: AttachMode::ReadOnly,
+            snapshot: AttachSnapshot {
+                conversation_id: "buffer".into(),
+                transcript,
+                permission_mode: crate::domain::models::PermissionMode::Normal,
+                channels: vec![],
+                blocked_actions_waiting: 0,
+                pending_consent_cards: 0,
+                retained_approvals: 0,
+                peer_row_controls: Default::default(),
+                peer_row_revision: 0,
+                recipient_context_ids: vec![],
+                withheld_tool_inputs: vec![],
+            },
+        };
+        let wire = serde_json::to_vec(&frame).unwrap();
+        let DaemonFrame::AttachAck { snapshot, .. } = serde_json::from_slice(&wire).unwrap() else {
+            unreachable!()
+        };
+        let reconnected = seed_conversation(&snapshot);
+        assert_eq!(
+            reconnected.turns.len(),
+            1,
+            "the tool loop folds into one typed turn"
+        );
+
+        // The typed parts agree, in order, with every body and pairing.
+        let shape = |turn: &crate::domain::models::Turn| {
+            use crate::domain::models::turn::TurnPart;
+            let mut parts = Vec::new();
+            let mut results = Vec::new();
+            for part in &turn.parts {
+                match part {
+                    TurnPart::Reasoning { text, .. } => parts.push(format!("think:{text}")),
+                    TurnPart::Prose { text, .. } => parts.push(format!("prose:{text}")),
+                    TurnPart::ToolInvocation { tool, id, .. } => {
+                        parts.push(format!("call:{tool}"));
+                        results.push((id.0, None::<String>));
+                    }
+                    TurnPart::ToolResult { refs, output, .. } => {
+                        let slot = results.iter_mut().find(|(id, _)| *id == refs.0).unwrap();
+                        slot.1 = Some(output.content.clone());
+                    }
+                    TurnPart::ProviderReplay { .. } => panic!("replay never reaches a client"),
+                }
+            }
+            (
+                parts,
+                results.into_iter().map(|(_, r)| r).collect::<Vec<_>>(),
+            )
+        };
+        let expected = (
+            vec![
+                "think:A-reasoning",
+                "call:read",
+                "think:B-reasoning",
+                "prose:X-answer",
+                "call:grep",
+                "think:C-reasoning",
+                "prose:Y-answer",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
+            vec![Some("result-one".to_owned()), Some("result-two".to_owned())],
+        );
+        assert_eq!(shape(&live.turns[0]), expected, "live");
+        assert_eq!(shape(&reconnected.turns[0]), expected, "reconnect");
+        // The flat row text is the answer only, on both.
+        for conversation in [&live, &reconnected] {
+            let row = conversation.messages.last().unwrap();
+            assert_eq!(row.content, "X-answerY-answer");
+        }
+
+        // And the Stage paints the same thing.
+        let paint = |conversation: &Conversation| -> String {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 40)).unwrap();
+            let theme = crate::adapters::tui::theme::Theme::dark();
+            // The attached host folds thinking by default, as the local one (D7).
+            let mut tab = crate::adapters::tui::state::TabRenderState {
+                reasoning: crate::domain::models::ReasoningDisplay::Folded,
+                ..Default::default()
+            };
+            let tab_state =
+                crate::domain::models::tab::TabState::from_conversation(0, conversation.clone());
+            terminal
+                .draw(|f| {
+                    crate::adapters::tui::widgets::chat_pane::render_attached(
+                        f,
+                        f.area(),
+                        &tab_state.conversation,
+                        &tab_state.streaming,
+                        &tab_state.view_state,
+                        &theme,
+                        &mut tab,
+                        &Default::default(),
+                        &Default::default(),
+                    );
+                })
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .chunks(100)
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                .map(|row| row.trim_end().to_owned())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        // The client's own session-start row precedes a reconnect, and the wall time of
+        // a thinking run is a fact only a watcher recorded (the daemon keeps order, not
+        // clocks); everything else the Stage paints is equal.
+        let mut reconnected_rows = reconnected.clone();
+        assert!(reconnected_rows.messages.remove(0).synthetic);
+        let watched = paint(&live).replace(" · <0.1s", "");
+        let reloaded = paint(&reconnected_rows);
+        assert_eq!(watched, reloaded, "live and reconnect Stage differ");
+        assert!(
+            watched.contains("X-answer") && watched.contains("Y-answer"),
+            "{watched}"
+        );
+        // Folded by default (D7): the bodies are not on the Stage, the rows are.
+        assert!(watched.contains("Thinking"), "{watched}");
+        assert!(!watched.contains("A-reasoning"), "{watched}");
+    }
+
+    /// Story 22.0c AC5 (D10): the daemon's channel answer never carries thinking,
+    /// however the response interleaves it.
+    #[tokio::test]
+    async fn story22_0c_the_channel_reply_never_carries_thinking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, _storage) = server(tmp.path());
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        *server.pending_channel_response_tx.lock().await = Some(PendingChannelReply {
+            tx: reply_tx,
+            fold: TurnReplyFold::default(),
+        });
+        let mut turn = AssistantTurnBuffer::default();
+        fold(
+            &server,
+            &mut turn,
+            vec![
+                thinking("SECRET-PLAN"),
+                text("hello"),
+                thinking("MORE-SECRET"),
+                complete(StopReason::EndTurn),
+            ],
+        )
+        .await;
+        let reply = reply_rx.await.unwrap();
+        assert_eq!(reply, "hello");
     }
 }

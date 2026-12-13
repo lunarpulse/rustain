@@ -647,9 +647,12 @@ daemon's composition. The daemon process itself is not confined.
 ### Wire protocol
 
 Frames use a `u32` big-endian length prefix and a `serde_json` body. The signed
-attach handshake negotiates **protocol v16**; a client speaking another version
-receives `VersionMismatch` before proof verification, registration or other
-attach side effects.
+attach handshake negotiates **protocol v17**; a client speaking another version
+receives `VersionMismatch` (naming both versions) before proof verification,
+registration or other attach side effects. There is no capability fallback: a v16
+client and a v17 daemon, or the reverse, refuse each other and nothing is granted,
+retried or downgraded. Upgrade the older side (restart the daemon after updating the
+binary).
 Forwarded turn events reuse the existing `RawEvent` projection
 (`ClientEvent = RawEvent`), followed by one daemon attach-audience projection.
 TrustedLocal attachments, including read-only mirrors, retain tool arguments in
@@ -915,6 +918,17 @@ Status reports now disclose when the served thread window may omit a Status
 reply instead of claiming a definite empty/Answer-only status.
 See [Sharing a retrospective](a2a.md#sharing-a-retrospective-story-1925) for the
 fixed received-side manifest, 14-day bounds and transport/privacy limits.
+
+Protocol v17 (D-106, one additive bump carrying three stories). Story 22.0c: a
+snapshot or history row the daemon recorded in order carries a `timeline` content
+block, the order in which that response's reasoning runs, answer text and tool calls
+arrived, as byte lengths of the row's own `content` and `Thinking` text plus the
+position of each tool call. It adds no text, is dropped (the row shows flat) when it
+does not exactly tile the row it arrives on, and never carries the span, replay items
+or counts, which stay with the daemon. The attached client folds the rows of one tool
+loop into one typed turn, so thinking sits where it happened and is folded by default
+(`[markdown] reasoning`). Thinking reaches attachments exactly as before: this adds no
+new audience. The ACP agent replays the same order on `session/load`.
 
 Protocol v16 (Story 21.2 A4): the attached stop capability. The daemon gives
 every ordinary turn a server-minted `TurnGeneration`; a terminal-origin turn

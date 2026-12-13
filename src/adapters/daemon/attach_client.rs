@@ -48,7 +48,7 @@ pub(crate) enum OneShotAttachError {
 }
 
 /// Share one challenge/ack exchange between one-shot command clients.
-async fn attach_writer_over<R, W>(
+pub(crate) async fn attach_writer_over<R, W>(
     reader: &mut R,
     writer: &mut W,
     signer: &crate::adapters::rap::AgentSigner,

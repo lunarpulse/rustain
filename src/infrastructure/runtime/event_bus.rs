@@ -172,6 +172,22 @@ impl EventBus {
 pub(crate) fn public_transcript_message(
     message: &crate::domain::models::ChatMessage,
 ) -> crate::domain::models::ChatMessage {
+    use crate::domain::models::{ContentBlockType, SpanSegment};
+    let is_public_call = |tool: &crate::domain::models::ToolCallInfo| {
+        tool.name != crate::domain::models::team_proposal::TEAM_PROPOSAL_TOOL_NAME
+    };
+    // Story 22.0c: the arrival order of the row's runs, as lengths of the text the
+    // observer already receives; a withheld proposal call leaves no step behind.
+    let timeline = crate::domain::models::turn::stored_timeline(message).map(|order| {
+        let mut stored = message.tool_calls.iter();
+        order
+            .into_iter()
+            .filter(|segment| match segment {
+                SpanSegment::Call => stored.next().is_some_and(is_public_call),
+                _ => true,
+            })
+            .collect::<Vec<_>>()
+    });
     crate::domain::models::ChatMessage {
         id: message.id.clone(),
         role: message.role,
@@ -182,20 +198,20 @@ pub(crate) fn public_transcript_message(
             .filter(|block| {
                 !matches!(
                     block,
-                    crate::domain::models::ContentBlockType::ProviderReplay(_)
-                        | crate::domain::models::ContentBlockType::ResponseSpan(_)
-                        | crate::domain::models::ContentBlockType::EphemeralDisplay
-                        | crate::domain::models::ContentBlockType::AcpNotice { .. }
+                    ContentBlockType::ProviderReplay(_)
+                        | ContentBlockType::ResponseSpan(_)
+                        | ContentBlockType::Timeline(_)
+                        | ContentBlockType::EphemeralDisplay
+                        | ContentBlockType::AcpNotice { .. }
                 )
             })
             .cloned()
+            .chain(timeline.map(ContentBlockType::Timeline))
             .collect(),
         tool_calls: message
             .tool_calls
             .iter()
-            .filter(|tool| {
-                tool.name != crate::domain::models::team_proposal::TEAM_PROPOSAL_TOOL_NAME
-            })
+            .filter(|tool| is_public_call(tool))
             .map(|tool| {
                 let mut tool = tool.clone();
                 tool.provider_id = None;

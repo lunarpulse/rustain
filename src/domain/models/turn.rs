@@ -770,6 +770,137 @@ pub fn migrate_chat_message_to_turn(msg: &ChatMessage) -> Turn {
     turn
 }
 
+/// The reasoning text of a row: its `Thinking` blocks in block order.
+#[must_use]
+pub fn row_reasoning(msg: &ChatMessage) -> String {
+    msg.content_blocks
+        .iter()
+        .filter_map(|block| match block {
+            super::ContentBlockType::Thinking(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The arrival order a daemon-persisted row retained (Story 22.0c): its response
+/// spans' orders in span order, only when they tile the row's own `content`, its
+/// reasoning and its tool calls exactly ([`super::timeline_fits`]). `None` for a
+/// row recorded before the order was kept or whose record does not fit it.
+#[must_use]
+pub fn stored_timeline(msg: &ChatMessage) -> Option<Vec<super::SpanSegment>> {
+    let order: Vec<super::SpanSegment> = msg
+        .content_blocks
+        .iter()
+        .filter_map(|block| match block {
+            super::ContentBlockType::ResponseSpan(span) => Some(span.order.iter().copied()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    super::timeline_fits(
+        &order,
+        &msg.content,
+        &row_reasoning(msg),
+        msg.tool_calls.len(),
+    )
+    .then_some(order)
+}
+
+/// The order an observer's row carries (a [`super::ContentBlockType::Timeline`]
+/// block), only when it still tiles the row as the observer holds it.
+#[must_use]
+pub fn projected_timeline(msg: &ChatMessage) -> Option<&[super::SpanSegment]> {
+    let order = msg.content_blocks.iter().find_map(|block| match block {
+        super::ContentBlockType::Timeline(order) => Some(order.as_slice()),
+        _ => None,
+    })?;
+    super::timeline_fits(
+        order,
+        &msg.content,
+        &row_reasoning(msg),
+        msg.tool_calls.len(),
+    )
+    .then_some(order)
+}
+
+/// One observer row folded into a turn: the wire id of each tool call and the
+/// canonical id its invocation now carries.
+pub struct OrderedTurn {
+    pub turn: Turn,
+    pub call_ids: Vec<(String, String)>,
+}
+
+/// Build one typed turn from the consecutive rows of one tool loop (Story 22.0c):
+/// each row's reasoning runs, text runs and tool calls in the order its timeline
+/// retained, rows in order. `None` unless every row carries a fitting timeline.
+/// This is the typed turn the local reducer would have produced for the same
+/// stream, so a reconnecting client paints the same Stage as one that watched it.
+#[must_use]
+pub fn ordered_turn_from_rows(rows: &[&ChatMessage]) -> Option<OrderedTurn> {
+    let first = rows.first()?;
+    let mut turn = Turn::new(String::new(), first.created_at.saturating_mul(1000));
+    turn.id = if first.id.is_empty() {
+        generate_turn_id()
+    } else {
+        TurnId(first.id.clone())
+    };
+    turn.history_source = first.history_source;
+    turn.stop_reason = rows.last()?.stop_reason.clone();
+    let mut call_ids = Vec::new();
+    for row in rows {
+        if row.role != MessageRole::Assistant {
+            return None;
+        }
+        let order = projected_timeline(row)?;
+        let reasoning = row_reasoning(row);
+        let (mut text_at, mut reasoning_at, mut calls) = (0usize, 0usize, row.tool_calls.iter());
+        for segment in order {
+            match *segment {
+                super::SpanSegment::Text { bytes } => {
+                    let text = row.content[text_at..text_at + bytes].to_owned();
+                    text_at += bytes;
+                    turn.push_part(|id| TurnPart::Prose { id, text });
+                }
+                super::SpanSegment::Reasoning { bytes } => {
+                    let text = reasoning[reasoning_at..reasoning_at + bytes].to_owned();
+                    reasoning_at += bytes;
+                    turn.push_part(|id| TurnPart::Reasoning {
+                        id,
+                        text,
+                        duration_ms: None,
+                        tokens: None,
+                    });
+                }
+                super::SpanSegment::Call => {
+                    let tc = calls.next()?;
+                    let invocation_id = turn.push_part(|id| TurnPart::ToolInvocation {
+                        id,
+                        tool: tc.name.clone(),
+                        args: tc.input.clone(),
+                        status: map_tool_call_status(tc),
+                        started_at: tc.started_at_ms.map(|v| v as i64).unwrap_or(0),
+                        ended_at: tc.completed_at_ms.map(|v| v as i64),
+                    });
+                    call_ids.push((tc.id.clone(), tool_call_id_for(&turn.id, invocation_id)));
+                    if let Some(result) = &tc.result {
+                        turn.push_part(|id| TurnPart::ToolResult {
+                            id,
+                            refs: invocation_id,
+                            output: ToolOutput {
+                                content: result.content.clone(),
+                                is_error: result.is_error,
+                                diff: result.diff.clone(),
+                                images: result.images.clone(),
+                            },
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Some(OrderedTurn { turn, call_ids })
+}
+
 /// Map `ToolCallInfo` fields to `InvocationStatus`.
 ///
 /// Mapping table:

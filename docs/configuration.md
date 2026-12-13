@@ -444,7 +444,14 @@ The value is the lowercase string `"folded"` or `"expanded"`. Any other string
 config is kept; a value that is not a string at all (for example `reasoning =
 3`) is a type error that invalidates the config like any other mistyped key.
 `/config reload` applies a change to every conversation without a restart. An
-attached session always shows its thinking expanded.
+attached session (`rustain daemon attach`) reads the same setting when it starts and
+folds thinking by default, like a local session; it does not follow a later reload.
+The daemon keeps the order of a response's thinking, answer text and tool calls
+(protocol v17), so a client that attaches late or reconnects shows the same rows in the
+same places as one that watched the turn. A response the daemon recorded before that
+order was kept shows as it did before, with its thinking marked "historical order
+unavailable". The daemon records the order, not the clock: a reconnecting client shows
+no thinking duration for a turn it did not watch.
 
 Where the order was retained, a saved, reopened or forked local conversation
 shows the same thinking rows in the same places as it did live. A fork keeps

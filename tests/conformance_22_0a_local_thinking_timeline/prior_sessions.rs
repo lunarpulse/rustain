@@ -44,6 +44,7 @@ fn spans(valid: bool) -> Vec<ResponseSpan> {
             reasoning: Some(LEGACY_THOUGHT.into()),
             tool_calls: 1,
             replay: 0,
+            order: vec![],
         }]
     } else {
         // More calls than the row carries: the one-row fallback applies.
@@ -52,6 +53,7 @@ fn spans(valid: bool) -> Vec<ResponseSpan> {
             reasoning: None,
             tool_calls: 7,
             replay: 0,
+            order: vec![],
         }]
     }
 }

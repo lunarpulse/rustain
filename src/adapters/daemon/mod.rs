@@ -210,6 +210,7 @@ pub(crate) async fn run_daemon_recorded(
                     crate::infrastructure::runtime::attach_loop::run_attached(
                         &workspace,
                         &config.notifications,
+                        config.markdown.reasoning(),
                     )
                     .await
                 }

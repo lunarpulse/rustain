@@ -583,6 +583,7 @@ mod tests {
             reasoning: reasoning.map(str::to_owned),
             tool_calls,
             replay,
+            order: Vec::new(),
         })
     }
 
