@@ -283,7 +283,7 @@ def test_conflict_flag_capture(columns, rows, monkeypatch, conflict_run):
     identity = receipt_dir.name
     extra = os.environ.get("RUSTAIN_CAPTURE_EVIDENCE_DIR")
     export_dir = unlinked_path(Path(extra) / identity, "capture evidence export") if extra else None
-    root = Path(tempfile.mkdtemp(dir=os.path.expanduser("~"), prefix="r21h-"))
+    root = Path(tempfile.mkdtemp(dir="/tmp", prefix="r21h-"))
     # Protected session storage (D-44) refuses data roots inside any writable root
     # (workspace, /tmp, $TMPDIR); keep every persona's data in a private home dir.
     data_root = Path(tempfile.mkdtemp(prefix=".rustain_rc_data_", dir=Path.home()))

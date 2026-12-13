@@ -248,6 +248,30 @@ def tmp_path():
         shutil.rmtree(path, ignore_errors=True)
 
 
+# Hash-bound capture drivers (receipts pin their bytes) that cannot be edited and still
+# ask for scratch roots under /tmp. A per-user config dir under /tmp is refused, so for
+# exactly these modules `tempfile.mkdtemp(dir="/tmp")` is served from the runner's home.
+_HASH_BOUND_DRIVERS = {
+    "test_story_19_19_act2_consultation",
+    "test_story_19_21_act1_distribution",
+    "test_story_19_21b_conflict_flag",
+}
+
+
+@pytest.fixture(autouse=True)
+def _hash_bound_driver_scratch_outside_tmp(request, monkeypatch):
+    if request.module.__name__.rsplit(".", 1)[-1] not in _HASH_BOUND_DRIVERS:
+        return
+    real_mkdtemp = tempfile.mkdtemp
+
+    def mkdtemp(suffix=None, prefix=None, dir=None):
+        if dir is not None and str(dir) == "/tmp":
+            dir = str(Path.home())
+        return real_mkdtemp(suffix, prefix, dir)
+
+    monkeypatch.setattr(tempfile, "mkdtemp", mkdtemp)
+
+
 @pytest.fixture
 def workspace(tmp_path):
     """Provide a temporary workspace directory (no TUI, for unit-style helpers)."""

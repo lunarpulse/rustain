@@ -399,7 +399,7 @@ def test_act1_attached_distribution(columns, rows, monkeypatch):
     if client_binary is not None:
         assert client_binary.is_file(), client_binary
         monkeypatch.setenv("RUSTAIN_TUI_CLIENT_BINARY", str(client_binary))
-    root = Path(tempfile.mkdtemp(dir=os.path.expanduser("~"), prefix=f"r19-21-act1-{columns}-"))
+    root = Path(tempfile.mkdtemp(dir="/tmp", prefix=f"r19-21-act1-{columns}-"))
     identity = f"{columns}x{rows}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}-{uuid.uuid4().hex}"
     evidence_root = Path(os.environ.get(
         "RUSTAIN_CAPTURE_EVIDENCE_DIR",
@@ -718,7 +718,7 @@ def test_act1_daemon_crash_restart(monkeypatch):
     client_name = os.environ.get("RUSTAIN_TUI_CLIENT_BINARY")
     client_binary = Path(client_name).resolve() if client_name else binary
     assert client_binary.is_file(), client_binary
-    root = Path(tempfile.mkdtemp(dir=os.path.expanduser("~"), prefix="r19-21-daemon-restart-"))
+    root = Path(tempfile.mkdtemp(dir="/tmp", prefix="r19-21-daemon-restart-"))
     identity = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}-{uuid.uuid4().hex}"
     evidence_root = Path(os.environ.get(
         "RUSTAIN_CAPTURE_EVIDENCE_DIR",
