@@ -93,20 +93,19 @@ jobs:
         shell: bash
         run: .github/scripts/release-smoke.sh "${ASSET}"
 
-      # C-2b's measured six-feature release exceeded the 38 MiB fit threshold;
-      # the owner-approved D-25 rule therefore applies the 40 MiB ceiling.
-      - name: Size guard (≤ 40 MiB)
+      # 40 MiB (NFR9) is a reference reported per release, not a gate (owner
+      # decision 2026-12-13): exceeding it annotates the run and continues.
+      - name: Size report (40 MiB reference)
         shell: bash
         run: |
           SIZE=$(stat -c%s "${ASSET}" 2>/dev/null || stat -f%z "${ASSET}")
           SIZE_MIB=$((SIZE / 1024 / 1024))
           echo "Binary size: ${SIZE_MIB} MiB (${SIZE} bytes)"
           if [ "$SIZE" -gt "41943040" ]; then
-            echo "ERROR: ${{ matrix.target }} binary exceeds 40 MiB limit (NFR9)"
-            exit 1
+            echo "::warning title=NFR9 size reference::${{ matrix.target }} binary exceeds the 40 MiB reference (${SIZE} bytes); reported, not a gate"
           fi
 
-      - name: Size ratchet
+      - name: Size report
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: .github/scripts/release-size-guard.sh "${ASSET}"
 

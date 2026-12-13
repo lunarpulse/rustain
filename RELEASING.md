@@ -40,11 +40,11 @@ A2A and P2P are off by default for `cargo install`. **Published release assets u
 
 ⛔ **After cutting a tag:** name the actual version at the four federation-feature doc sites — this file, `README.md`, `docs/a2a.md`, `docs/p2p.md`. They state the boundary they can prove (`v0.1.3` and earlier do not carry the features) because the next tag is not derivable from the tree; the tagger is the first person who knows it.
 
-The release pipeline asserts each published binary is **≤ 40 MiB (41,943,040 bytes)** (NFR9, amended by the C-2b measurement). The size check lives in CI, not runtime. The release profile uses LTO, stripping, one codegen unit and abort-on-panic to minimize size.
+The release pipeline measures each published binary and reports it against the **40 MiB (41,943,040 bytes)** reference (NFR9, amended by the C-2b measurement). Since the owner decision of 2026-12-13 the 40 MiB figure is a target reported per release, no longer a gate: exceeding it prints a `::warning::` annotation and the build continues. The size report lives in CI, not runtime. The release profile uses LTO, stripping, one codegen unit and abort-on-panic to minimize size.
 
-The published x86_64 Linux GNU binary packs relative ELF relocations (`DT_RELR`) to stay below NFR9. This needs glibc 2.36 or later, below the published Linux artifact's existing glibc 2.39 requirement. The release and nightly shipped-build jobs opt in; macOS, musl and ordinary source builds keep their existing linker settings.
+The published x86_64 Linux GNU binary packs relative ELF relocations (`DT_RELR`) to keep the binary small (NFR9 reference). This needs glibc 2.36 or later, below the published Linux artifact's existing glibc 2.39 requirement. The release and nightly shipped-build jobs opt in; macOS, musl and ordinary source builds keep their existing linker settings.
 
-At base `1943331f`, locked Linux release measurements were: four features 38,012,720 B; adding Telegram 39,234,072 B (+1,221,352); adding cron 38,165,896 B (+153,176); both 39,386,672 B (+1,373,952). The six-feature size exceeded the 38 MiB fit threshold of 39,321,600 B, triggering the 40 MiB ceiling. The Linux size guard keeps a 1,966,080 B reserve below the ceiling, a 39,976,960 B warning limit 590,288 B above that measurement. A binary over the warning limit passes with a `::warning::` annotation; only the NFR9 ceiling fails the build. The gate measures the landed build. macOS retains only the NFR9 ceiling.
+At base `1943331f`, locked Linux release measurements were: four features 38,012,720 B; adding Telegram 39,234,072 B (+1,221,352); adding cron 38,165,896 B (+153,176); both 39,386,672 B (+1,373,952). The six-feature size exceeded the 38 MiB fit threshold of 39,321,600 B, triggering the 40 MiB ceiling. The Linux size guard keeps a 1,966,080 B reserve below the ceiling, a 39,976,960 B warning limit 590,288 B above that measurement. A binary over the warning limit, or over the 40 MiB reference itself, passes with a `::warning::` annotation (owner decision 2026-12-13: size is reported, not gated). The report measures the landed build; macOS reports only the 40 MiB reference.
 
 The workspace crate stays at `opt-level = 3`; cold dependencies use `z`. The reviewed hot list in `Cargo.toml` keeps level 3 for non-generic work per rendered frame, streamed chunk, TLS record/bulk byte, regex/glob match or signed message. Startup, CLI/config, connection setup and QUIC control are cold; generic monomorphizations in rustain keep its level.
 
@@ -57,7 +57,7 @@ We use [minisign](https://jedisct1.github.io/minisign/) (Ed25519, prehashed `ED`
 **Why minisign over cosign/Sigstore/GPG:**
 - Pure-Rust verify-only client (`minisign-verify`) — tiny, no network at verify time
 - Ed25519, trivial in GitHub Actions
-- Keeps signing overhead small. The shipped release is checked against NFR9's 40 MiB bound; NFR53's < 5 MB per-feature aspiration is currently exceeded by `p2p` and remains owned by `DF-18-7-COMPOSABILITY-REMAINDER`.
+- Keeps signing overhead small. The shipped release is reported against NFR9's 40 MiB reference (not a gate); NFR53's < 5 MB per-feature aspiration is currently exceeded by `p2p` and remains owned by `DF-18-7-COMPOSABILITY-REMAINDER`.
 - Trade-off accepted: long-lived secret key managed via protected-environment custody + rotation ladder, rather than PKI complexity
 
 ### Trust Model
@@ -143,7 +143,7 @@ When rotating the signing key:
 4. The `release.yml` workflow triggers automatically (tags matching `v*`):
    - Builds per-platform binaries (matrix: Linux P0 and macOS P1; Windows P2 is currently excluded); each leg runs `rustup target add` so the target exists for the toolchain pinned in `rust-toolchain.toml`
    - Smokes all seven required release features on the Linux binary (`.github/scripts/release-smoke.sh`), then checks the served AgentCard
-   - Size guard asserts ≤ 40 MiB / 41,943,040 bytes; on Linux, `.github/scripts/release-size-guard.sh` also warns (without failing) when the binary enters the reserved headroom
+   - Size report compares the binary with the 40 MiB / 41,943,040-byte reference and warns (without failing) when it is exceeded; on Linux, `.github/scripts/release-size-guard.sh` also warns when the binary enters the reserved headroom
    - Computes the asset-coverage disclosure (expected targets minus present) for the release body
    - Fails the release if the P0 Linux artifact is missing
    - Stages `dist/install.sh` as `install.sh`, failing if its `DEFAULT_VERSION=` is not the tag's version
@@ -172,14 +172,13 @@ cargo build --release --target "$TARGET" --features self-update,relay-server,a2a
 ASSET="rustain-${VERSION}-${TARGET}"
 cp "target/${TARGET}/release/rustain" "$ASSET"
 
-# 5. Size check (Linux: ceiling plus reserve warning; macOS: ceiling only)
+# 5. Size report (Linux: reference plus reserve warnings; macOS: reference only; never fails)
 if [ "$TARGET" = "x86_64-unknown-linux-gnu" ]; then
     .github/scripts/release-size-guard.sh "$ASSET"
 else
     SIZE=$(stat -f%z "$ASSET")
     if [ "$SIZE" -gt "41943040" ]; then
-        echo "ERROR: ${TARGET} binary exceeds 40 MiB limit (NFR9)"
-        exit 1
+        echo "::warning title=NFR9 size reference::${TARGET} binary exceeds the 40 MiB reference (${SIZE} > 41943040 bytes)"
     fi
 fi
 
@@ -198,7 +197,7 @@ minisign -V -m SHA256SUMS -x SHA256SUMS.minisig -P "$PUBKEY"
 #    (Use GitHub web UI or gh CLI: gh release create "v${VERSION}" ...)
 ```
 
-For macOS targets, repeat steps 3-8 on the appropriate host or cross-compile; step 5 checks only the 40 MiB NFR9 ceiling, not the Linux reserved-headroom ratchet. Minimal/no-default builds, relay-role measurements and the NFR53 amendment remain in `DF-18-7-COMPOSABILITY-REMAINDER`.
+For macOS targets, repeat steps 3-8 on the appropriate host or cross-compile; step 5 reports only the 40 MiB NFR9 reference, not the Linux reserved-headroom ratchet. Minimal/no-default builds, relay-role measurements and the NFR53 amendment remain in `DF-18-7-COMPOSABILITY-REMAINDER`.
 
 ## One-Time Setup (done for v0.1.0)
 

@@ -518,7 +518,7 @@ const RATCHET_SCRIPT: &str = ".github/scripts/release-size-guard.sh";
 
 #[test]
 #[cfg(unix)]
-fn k3_size_guard_warns_on_the_reserved_margin_and_fails_above_nfr9() {
+fn k3_size_guard_only_warns_at_the_reserve_and_the_40_mib_reference() {
     use std::os::unix::fs::PermissionsExt;
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(RATCHET_SCRIPT);
     assert_ne!(
@@ -545,26 +545,38 @@ fn k3_size_guard_warns_on_the_reserved_margin_and_fails_above_nfr9() {
     let dir = tempfile::tempdir().expect("sparse file directory");
     let binary = dir.path().join("binary with spaces");
     let file = std::fs::File::create(&binary).expect("sparse binary");
-    // The reserve only warns (owner decision 2026-11-22); the NFR9 ceiling fails.
-    for (bytes, code, warns) in [
-        (ceiling - margin, 0, false),
-        (ceiling - margin + 1, 0, true),
-        (ceiling, 0, true),
-        (ceiling + 1, 1, false),
+    // The reserve and the 40 MiB reference only warn (owner decisions 2026-11-22
+    // and 2026-12-13): no size fails the guard; (bytes, reserve warning, reference warning).
+    for (bytes, reserve, reference) in [
+        (ceiling - margin, false, false),
+        (ceiling - margin + 1, true, false),
+        (ceiling, true, false),
+        (ceiling + 1, true, true),
     ] {
         file.set_len(bytes).expect("sparse binary length");
         let output = std::process::Command::new(&script)
             .arg(&binary)
             .output()
             .expect("run guard");
-        assert_eq!(output.status.code(), Some(code), "{bytes}: {output:?}");
+        assert_eq!(output.status.code(), Some(0), "{bytes}: {output:?}");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let warning = stdout
-            .lines()
-            .any(|line| line.starts_with("::warning ") && line.contains("RESERVED_HEADROOM_BYTES"));
-        assert_eq!(warning, warns, "{bytes}: {stdout}");
-        assert_eq!(stderr.contains("NFR9"), code == 1, "{bytes}: {stderr}");
+        let warned = |needle: &str| {
+            stdout
+                .lines()
+                .any(|line| line.starts_with("::warning ") && line.contains(needle))
+        };
+        assert_eq!(
+            warned("RESERVED_HEADROOM_BYTES"),
+            reserve,
+            "{bytes}: {stdout}"
+        );
+        assert_eq!(
+            warned("40 MiB reference exceeded"),
+            reference,
+            "{bytes}: {stdout}"
+        );
+        assert!(stderr.is_empty(), "{bytes}: {stderr}");
     }
     // A symlink is measured by its target, not by its own path length.
     let link = dir.path().join("link to binary");
@@ -573,8 +585,9 @@ fn k3_size_guard_warns_on_the_reserved_margin_and_fails_above_nfr9() {
         .arg(&link)
         .output()
         .expect("run guard on symlink");
-    assert_eq!(output.status.code(), Some(1), "symlink: {output:?}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("NFR9"));
+    assert_eq!(output.status.code(), Some(0), "symlink: {output:?}");
+    // The sparse file is last sized above the reference, so the link reports it.
+    assert!(String::from_utf8_lossy(&output.stdout).contains("40 MiB reference exceeded"));
 }
 
 const TLS_STACK_SCRIPT: &str = ".github/scripts/single-tls-stack.sh";
@@ -639,12 +652,12 @@ fn k5_single_tls_stack_check_rejects_missing_ring_or_a_second_stack() {
 
 #[test]
 fn k4_existing_release_builds_run_the_ratchet_before_capture_or_upload() {
-    const RELEASE_RATCHET: &str = "      - name: Size ratchet\n        if: matrix.target == 'x86_64-unknown-linux-gnu'\n        run: .github/scripts/release-size-guard.sh \"${ASSET}\"\n";
+    const RELEASE_RATCHET: &str = "      - name: Size report\n        if: matrix.target == 'x86_64-unknown-linux-gnu'\n        run: .github/scripts/release-size-guard.sh \"${ASSET}\"\n";
     assert!(WORKFLOW.contains(RELEASE_RATCHET));
     assert!(WORKFLOW.find(RELEASE_BUILD).unwrap() < WORKFLOW.find(RELEASE_RATCHET).unwrap());
     assert!(
         WORKFLOW
-            .find("      - name: Size guard (≤ 40 MiB)")
+            .find("      - name: Size report (40 MiB reference)")
             .unwrap()
             < WORKFLOW.find(RELEASE_RATCHET).unwrap()
     );
@@ -663,7 +676,7 @@ fn k4_existing_release_builds_run_the_ratchet_before_capture_or_upload() {
     const BUILD_AND_GUARD: &str = concat!(
         "      - name: Build shipped release set capture binary\n",
         "        run: cargo build --locked --release --features self-update,relay-server,a2a,p2p,telegram,cron,slack\n",
-        "      - name: Size ratchet\n",
+        "      - name: Size report\n",
         "        run: .github/scripts/release-size-guard.sh target/release/rustain\n",
     );
     const TLS_GUARD: &str = concat!(
