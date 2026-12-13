@@ -1007,7 +1007,7 @@ pub async fn run() -> Result<()> {
         let provider_layer = init_provider_layer(&app_config);
         let provider_pairs: Vec<(String, Option<Arc<dyn StreamingProvider>>)> = provider_layer
             .registry
-            .iter_probeable_arcs()
+            .iter_provider_arcs()
             .into_iter()
             .map(|(id, provider)| (id, Some(provider)))
             .collect();
@@ -1761,8 +1761,7 @@ pub async fn run() -> Result<()> {
     // Health checks are independent: six configured accounts still cost one timeout.
     let health = futures::future::join_all(
         provider_registry
-            // A workspace-defined endpoint is not contacted before the user selects it.
-            .iter_probeable_arcs()
+            .iter_provider_arcs()
             .into_iter()
             .map(|(id, provider)| async move { (id, provider.health_check().await) }),
     )
@@ -3273,7 +3272,6 @@ pub struct ProviderLayer {
 }
 
 pub fn init_provider_layer(app_config: &crate::domain::models::AppConfig) -> ProviderLayer {
-    use crate::domain::models::SelectionAuthority;
     use crate::infrastructure::live_providers::{Gated, apply_gated, discovers, gate_entry};
     use crate::infrastructure::provider_availability::{
         Availability, ProviderOrigin, availability, effective_providers,
@@ -3290,7 +3288,6 @@ pub fn init_provider_layer(app_config: &crate::domain::models::AppConfig) -> Pro
         .find(|entry| {
             entry.origin == ProviderOrigin::Config
                 && entry.cfg.enabled
-                && entry.cfg.selection_authority == SelectionAuthority::Granted
                 && matches!(
                     availability(
                         entry,
@@ -3313,19 +3310,11 @@ pub fn init_provider_layer(app_config: &crate::domain::models::AppConfig) -> Pro
     let mut anthropic_routed = false;
     for entry in entries.into_iter().filter(|entry| entry.cfg.enabled) {
         let gated = gate_entry(&entry, &snapshot, app_config);
-        provider_registry.set_withheld(
-            &entry.id,
-            entry.cfg.selection_authority != SelectionAuthority::Granted,
-        );
         apply_gated(&provider_registry, &router, &entry.id, &gated);
         match gated {
             Gated::Locked { .. } => {}
             Gated::Built { provider, target } => {
-                // A workspace-defined entry is selectable, never selected for the user.
-                if entry.origin == ProviderOrigin::Config
-                    && entry.cfg.selection_authority == SelectionAuthority::Granted
-                    && first_config.is_none()
-                {
+                if entry.origin == ProviderOrigin::Config && first_config.is_none() {
                     first_config = Some(provider.provider_id());
                 }
                 anthropic_routed |= provider.provider_id() == "anthropic";
@@ -3368,7 +3357,9 @@ pub fn init_provider_layer(app_config: &crate::domain::models::AppConfig) -> Pro
 /// Auth precedence (CC-compatible): `ANTHROPIC_AUTH_TOKEN` > `ANTHROPIC_API_KEY`.
 /// - `ANTHROPIC_AUTH_TOKEN` → `Authorization: Bearer {token}` (gateways/proxies)
 /// - `ANTHROPIC_API_KEY` → `X-Api-Key: {key}` (direct Anthropic)
-pub(crate) fn build_anthropic_provider_from_env(model: &str) -> Result<Arc<dyn StreamingProvider>> {
+pub(crate) fn build_anthropic_provider_from_env(
+    config: &crate::domain::models::AppConfig,
+) -> Result<Arc<dyn StreamingProvider>> {
     #[cfg(feature = "anthropic")]
     {
         let lookup = crate::infrastructure::utils::env_var_trimmed;
@@ -3419,17 +3410,17 @@ pub(crate) fn build_anthropic_provider_from_env(model: &str) -> Result<Arc<dyn S
         }
         let adapter = crate::adapters::anthropic::AnthropicAdapter::with_credential(
             crate::adapters::anthropic::AnthropicCredential::Resolved(handle),
-            model.to_owned(),
+            config.model.clone(),
             Some(base_url),
         )
         .map_err(|e| anyhow::anyhow!("Failed to create Anthropic adapter: {}", e))?;
-        tracing::info!("Anthropic provider initialized (model: {model})");
+        tracing::info!("Anthropic provider initialized (model: {})", config.model);
         Ok(Arc::new(adapter))
     }
 
     #[cfg(not(feature = "anthropic"))]
     {
-        let _ = model;
+        let _ = config;
         tracing::warn!("No provider feature enabled — using NoOp provider");
         Ok(Arc::new(crate::adapters::noop::NoOpProvider))
     }

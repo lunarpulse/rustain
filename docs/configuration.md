@@ -22,49 +22,27 @@ application startup and `rustain config show`. Its `config.toml` is used from
 every working directory; a workspace configuration remains an explicit higher
 priority override.
 
-### Provider bindings are operator-owned
+### Providers are operator-owned
 
 A `[provider.*]` entry sends your prompts and your credential to its `base_url`, so
-the *binding* of a provider (`kind`, `base_url`, `provider_id`, `api_key_env`,
-`auth_header` and `effort_dialect`) is read from operator-owned layers only: your
-user config, `--config-file`, environment and `-c`. For a bundled provider
-(`anthropic`, `openai`, `openrouter`, ...) or an entry those layers define, a
-workspace file, local override or profile cannot change the binding; the change is
-ignored with a warning (the warning never prints the value). A workspace, local override or unselected profile that merely *mentions* a bundled
-id (no operator entry for it) is ignored entirely: it neither shadows the bundled
-provider nor changes which provider is the default. On an entry your layers do define,
-such a layer may still set non-binding fields such as `model_id`, `enabled` or
-`context_window`, and may add entries under new ids (for example a local `ollama`-style endpoint). An
-entry only a workspace, local override or unselected profile defines is
-*workspace-defined*: it receives no credential of any kind (its `api_key_env` and
-`auth_header` are ignored, it never reads a stored login, `auth login` will not send
-a key to it, and its models are not discovered on their own). It is listed in the
-model picker as "workspace-defined, no credential" and is never chosen as your
-default provider; select it yourself when you want it. Define it in your user config
-when it needs a key. A profile you selected yourself (`--profile`,
-`RUSTAIN_PROFILE`, or `active_profile` in an operator-owned layer) keeps the entries
-it defines.
+providers come only from the bundled table and from operator-owned sources: your user
+config file, `-c`, the environment, and a profile you selected yourself (`--profile`,
+`RUSTAIN_PROFILE`, or `active_profile` in an operator-owned layer). **Define providers
+in your user config or env.** The whole `[provider]` table of any other layer (a
+workspace file, a local override, an unselected profile, or any config file or profile
+that lies where the agent can write) is ignored, whatever it says, with a warning that
+never prints values: a workspace cannot add, change, disable or even mention a
+provider, including a local endpoint.
 
-A workspace-defined provider is also never a fallback or automatic target: the
-startup fallback and ACP session start skip it, a bare model id never resolves to it
-(choose it as `provider/model`), and it is not health-checked, probed by `doctor` or
-discovered until you select it.
-
-Trust follows the bytes that were read. A config file or profile that lies inside the
-workspace, in a temp directory, behind a symlink into one, or that was replaced after
-it was read (including `--config-file ./x.toml`) is not operator-owned for these
-rules: the provider ids that file defines are disabled for routing (a destination you did
-not vouch for is never substituted with a default one, and the id and its kind stay
-claimed so the bundled provider does not take its place), whatever the other layers
-contain and whether or not the entry parses, and a warning says so. Only a trusted
-entry that itself names both a destination and a credential policy
-(`api_key_env`) lifts that; a partial one, such as a model set with `-c`, does not.
-A profile whose files cannot be tied to the descriptors that were read (any platform
-without descriptor paths) authorizes no binding. This also
-happens when a workspace file makes your config directory writable via
-`[sandbox] writable_roots`. Put operator configuration in your user config
-directory. A malformed or non-string provider value in an untrusted layer is skipped
-with a warning and never stops startup.
+If an operator config file or the profile you selected is itself agent-writable (inside
+the workspace or a temp directory, behind a symlink into one, replaced after it was
+read, or whose location cannot be verified, which is every profile off Linux), the
+provider ids and kinds it claimed are **reserved**: disabled for routing, never
+replaced by the bundled provider of that id or kind, never a failover destination (a
+`[failover]` route to one is rejected at load). Only a trusted entry from another
+source that names both a `base_url` and an `api_key_env` lifts a reservation; a model
+alone, or `kind` plus `api_key_env` without the origin, does not. Keep operator
+configuration in your user config directory.
 
 ## Naming conventions
 
@@ -165,13 +143,7 @@ skipped, so one torn line can omit one call's spend.
 ```toml
 # <workspace>/.rustain/config.toml
 log_level = "trace"
-
-[provider.openai]
-provider_id = "openai"
-kind = "openai"
-model_id = "gpt-5.5"
-api_key_env = "OPENAI_API_KEY"
-enabled = true
+# A `[provider.*]` table here is ignored: define providers in your user config or env.
 ```
 
 ```sh

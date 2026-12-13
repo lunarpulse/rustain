@@ -133,11 +133,6 @@ pub fn discovery_fingerprint(
     use crate::adapters::model_catalog_cache::{ScopeCredential, credential_scope};
     use crate::domain::services::key_cascade::SelectionMaterial;
     let context = discovery_scope_context(rows_key, cfg, provider);
-    // A workspace-defined entry has no credential: its scope is keyless, and neither the
-    // adapter nor the store is asked.
-    if cfg.credential_authority == crate::domain::models::CredentialAuthority::Withheld {
-        return credential_scope(&context, ScopeCredential::Keyless);
-    }
     if let Some(scope) = provider.discovery_credential_fingerprint(&context) {
         return scope;
     }
@@ -210,13 +205,6 @@ pub fn build_provider_for_config(
     // Story 23.6 AC6: the RESOLVED endpoint is checked before any client exists;
     // a credential-bearing URL is never a destination and is never echoed.
     reject_unsafe_endpoint(provider_id, cfg)?;
-    // An entry only an untrusted layer defines is never handed a credential: the kinds
-    // that need one cannot be built, and the keyless kinds are built without any lookup.
-    if cfg.credential_authority == crate::domain::models::CredentialAuthority::Withheld
-        && !matches!(kind, "ollama" | "openai-compatible")
-    {
-        return Err(ProviderError::AuthenticationFailed);
-    }
     let adapter: Result<Arc<dyn StreamingProvider>, ProviderError> = match kind {
         "anthropic" => build_anthropic_from_config(cfg, None),
         "openai-codex" => build_codex_from_config(cfg),
@@ -285,10 +273,6 @@ pub fn build_provider_for_config_with_key(
 ) -> Result<Arc<dyn StreamingProvider>, ProviderError> {
     let kind = cfg.kind.as_deref().unwrap_or(provider_id);
     reject_unsafe_endpoint(provider_id, cfg)?;
-    // A candidate key is never validated against (sent to) an endpoint a workspace chose.
-    if cfg.credential_authority == crate::domain::models::CredentialAuthority::Withheld {
-        return Err(ProviderError::AuthenticationFailed);
-    }
     let auth = (!matches!(
         kind,
         "openai-codex" | "xai" | "xai-oauth" | "google-gemini-cli" | "github-copilot"
@@ -938,11 +922,6 @@ fn chat_credential(
             crate::domain::models::SecretString::new(key.to_owned()),
         ));
     }
-    if cfg.credential_authority == crate::domain::models::CredentialAuthority::Withheld {
-        return Ok(ChatCredential::Fixed(
-            crate::domain::models::SecretString::new(String::new()),
-        ));
-    }
     let kind = cfg.kind.as_deref().unwrap_or(provider_id);
     let snapshot = crate::adapters::auth_store::FileAuthStore::snapshot_sync();
     let handle = |env_vars: Vec<String>, policy| {
@@ -1156,8 +1135,6 @@ mod tests {
             model_filter: vec!["*".into()],
             cache_ttl_seconds: 3600,
             effort_dialect: None,
-            credential_authority: Default::default(),
-            selection_authority: Default::default(),
         }
     }
 
@@ -1305,8 +1282,6 @@ mod tests {
                 model_filter: vec!["*".into()],
                 cache_ttl_seconds: 3600,
                 effort_dialect: dialect,
-                credential_authority: Default::default(),
-                selection_authority: Default::default(),
             };
             let provider = build_provider_for_config("gw", &cfg).expect("built");
             let mut opts = options("m");

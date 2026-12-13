@@ -173,8 +173,6 @@ pub(crate) fn resolve_provider(
                 model_filter: vec![],
                 cache_ttl_seconds: 0,
                 effort_dialect: None,
-                credential_authority: Default::default(),
-                selection_authority: Default::default(),
             });
         return Ok((meta.display_name.into(), meta.requires_key, config));
     }

@@ -349,78 +349,18 @@ impl ReadProvenance {
     }
 }
 
-/// Whether a provider field written by an untrusted layer is dropped before the typed
-/// extraction. A dialect is named by operator-owned layers only (Story 22.4), and a
-/// value of the wrong shape for an enum- or optional-string binding field is dropped
-/// too (the binding itself is pinned after extraction, see `PinnedBinding`).
-fn drops_untrusted_provider_field(name: &str, text: Option<&str>) -> bool {
-    match name {
-        "effort_dialect" => true,
-        "kind" | "base_url" => text.is_none(),
-        "auth_header" => text.is_none_or(|text| {
-            serde_json::from_value::<crate::domain::models::AuthHeaderScheme>(Value::String(
-                text.to_owned(),
-            ))
-            .is_err()
-        }),
-        _ => false,
-    }
-}
-
-/// Required string fields of an entry: a wrong-typed one makes the whole entry
-/// unusable, so an untrusted layer's entry is skipped rather than aborting startup.
-const REQUIRED_PROVIDER_STRINGS: [&str; 3] = ["provider_id", "model_id", "api_key_env"];
-
-/// An untrusted layer's `provider` table made safe to type before extraction:
-/// entries that are not tables or carry a wrong-typed required string are skipped and
-/// the fields `drops_untrusted_provider_field` names are removed. `dropped` is set
-/// when anything was. `rejected` names entries whose merged value does not type as a
-/// provider: only those are removed, so valid siblings (including a selected
-/// profile's) are preserved.
-fn without_dialects(
-    layer: &figment::value::Dict,
-    dropped: &std::cell::Cell<bool>,
-    rejected: &std::collections::BTreeSet<String>,
-) -> figment::value::Dict {
+/// `layer` without any `provider.*.effort_dialect`: only an operator-owned layer
+/// names a dialect (Story 22.4), so the operator-selected profile's value is dropped
+/// before the typed extraction and an invalid one cannot prevent startup.
+fn without_dialects(layer: &figment::value::Dict) -> figment::value::Dict {
     use figment::value::Value;
     let mut layer = layer.clone();
-    match layer.get_mut("provider") {
-        Some(Value::Dict(_, providers)) => {
-            providers.retain(|id, entry| {
-                if rejected.contains(id) {
-                    dropped.set(true);
-                    return false;
-                }
-                match entry {
-                    Value::Dict(_, fields) => {
-                        let malformed = REQUIRED_PROVIDER_STRINGS
-                            .iter()
-                            .any(|name| fields.get(*name).is_some_and(|v| v.as_str().is_none()));
-                        if malformed {
-                            dropped.set(true);
-                            return false;
-                        }
-                        let before = fields.len();
-                        fields.retain(|name, value| {
-                            !drops_untrusted_provider_field(name, value.as_str())
-                        });
-                        if fields.len() != before {
-                            dropped.set(true);
-                        }
-                        true
-                    }
-                    _ => {
-                        dropped.set(true);
-                        false
-                    }
-                }
-            });
+    if let Some(Value::Dict(_, providers)) = layer.get_mut("provider") {
+        for entry in providers.values_mut() {
+            if let Value::Dict(_, fields) = entry {
+                fields.remove("effort_dialect");
+            }
         }
-        Some(_) => {
-            layer.remove("provider");
-            dropped.set(true);
-        }
-        None => {}
     }
     layer
 }
@@ -428,113 +368,82 @@ fn without_dialects(
 /// The same for a profile view held as JSON (the failover remerge reads it typed).
 fn without_dialects_json(view: &Value) -> Value {
     let mut view = view.clone();
-    match view.get_mut("provider") {
-        Some(Value::Object(providers)) => {
-            providers.retain(|_, entry| {
-                let Some(fields) = entry.as_object_mut() else {
-                    return false;
-                };
-                if REQUIRED_PROVIDER_STRINGS
-                    .iter()
-                    .any(|name| fields.get(*name).is_some_and(|v| !v.is_string()))
-                {
-                    return false;
-                }
-                fields.retain(|name, value| !drops_untrusted_provider_field(name, value.as_str()));
-                true
-            });
-        }
-        Some(_) => {
-            if let Some(object) = view.as_object_mut() {
-                object.remove("provider");
+    if let Some(providers) = view.get_mut("provider").and_then(Value::as_object_mut) {
+        for entry in providers.values_mut() {
+            if let Some(fields) = entry.as_object_mut() {
+                fields.remove("effort_dialect");
             }
         }
-        None => {}
     }
     view
 }
 
-/// Whether a trusted (operator-owned, unexposed) provider entry independently names a
-/// destination (`base_url`, or a `kind` with its own endpoint) AND a credential policy
-/// (`api_key_env`, possibly empty). Only such an entry can lift a reservation.
+/// The layer of an untrusted source (workspace, local override, unselected or exposed
+/// profile, any agent-writable file) with its whole `provider` subtree removed: such a
+/// source can neither add, change nor mention a provider. `stripped` is set when
+/// something was removed.
+fn without_providers(
+    layer: &figment::value::Dict,
+    stripped: &std::cell::Cell<bool>,
+) -> figment::value::Dict {
+    let mut layer = layer.clone();
+    if layer.remove("provider").is_some() {
+        stripped.set(true);
+    }
+    layer
+}
+
+/// `layer` without the reserved provider ids (a typed partial override of a reserved id
+/// must not reach the extraction).
+fn without_provider_ids(
+    layer: &figment::value::Dict,
+    ids: &std::collections::BTreeSet<String>,
+) -> figment::value::Dict {
+    let mut layer = layer.clone();
+    if let Some(figment::value::Value::Dict(_, providers)) = layer.get_mut("provider") {
+        providers.retain(|id, _| !ids.contains(id));
+    }
+    layer
+}
+
+/// The same for a JSON view (the environment and `-c` layers).
+fn without_provider_ids_json(view: &Value, ids: &std::collections::BTreeSet<String>) -> Value {
+    let mut view = view.clone();
+    if let Some(providers) = view.get_mut("provider").and_then(Value::as_object_mut) {
+        providers.retain(|id, _| !ids.contains(id));
+    }
+    view
+}
+
+/// What a source's `provider` table CLAIMS, read from its raw view whatever the typing,
+/// `enabled` flag or merged fields: provider id -> the kind it names, if any.
+fn provider_claims(view: &Value) -> std::collections::BTreeMap<String, Option<String>> {
+    view.get("provider")
+        .and_then(Value::as_object)
+        .map(|table| {
+            table
+                .iter()
+                .map(|(id, entry)| {
+                    let kind = entry.get("kind").and_then(Value::as_str).map(str::to_owned);
+                    (id.clone(), kind)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether a trusted provider entry independently names BOTH an origin (`base_url`) AND
+/// a credential policy (`api_key_env`, possibly empty): the only thing that lifts a
+/// reservation. A model-only override, or a `kind` plus a credential selector without
+/// the origin, does not (the origin would be the public default and the credential the
+/// gateway's).
 fn trusted_binding_is_complete(entry: Option<&Value>) -> bool {
     let text = |name: &str| {
         entry
             .and_then(|e| e.get(name))
             .is_some_and(Value::is_string)
     };
-    text("api_key_env") && (text("base_url") || text("kind"))
-}
-
-/// Disable `entry` for routing and strip it of every credential and selection right.
-fn reserve(entry: &mut crate::domain::models::ProviderConfig) {
-    entry.enabled = false;
-    entry.credential_authority = crate::domain::models::CredentialAuthority::Withheld;
-    entry.selection_authority = crate::domain::models::SelectionAuthority::Reserved;
-    entry.api_key_env.clear();
-    entry.auth_header = None;
-    entry.effort_dialect = None;
-}
-
-/// The provider binding no workspace, local or profile layer may change: where the
-/// entry's requests go and which credential they carry. Derived from the trusted
-/// sources only, in order: the operator-owned layers' entry, else the bundled table's
-/// (a credential-requiring bundled provider), else the entry of the profile an
-/// operator selected. An entry none of them defines has no pinned binding.
-struct PinnedBinding {
-    source: PinSource,
-    provider_id: String,
-    kind: Option<String>,
-    base_url: Option<crate::domain::models::redacted_url::RedactedUrl>,
-    api_key_env: String,
-    auth_header: Option<crate::domain::models::AuthHeaderScheme>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PinSource {
-    Operator,
-    Bundled,
-    Profile,
-}
-
-impl PinnedBinding {
-    fn of(id: &str, operator: &Value, operator_profile: Option<&Value>) -> Option<Self> {
-        let bundled = crate::adapters::cli::auth::providers::lookup(id).filter(|m| m.requires_key);
-        let entry = operator.get(id).or_else(|| {
-            bundled
-                .is_none()
-                .then(|| operator_profile.and_then(|p| p.get(id)))
-                .flatten()
-        });
-        if entry.is_none() && bundled.is_none() {
-            return None;
-        }
-        let text = |name: &str| {
-            entry
-                .and_then(|e| e.get(name))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        };
-        let source = if operator.get(id).is_some() {
-            PinSource::Operator
-        } else if bundled.is_some() {
-            PinSource::Bundled
-        } else {
-            PinSource::Profile
-        };
-        Some(Self {
-            source,
-            provider_id: text("provider_id").unwrap_or_else(|| id.to_owned()),
-            kind: text("kind").or_else(|| bundled.map(|m| m.id.to_owned())),
-            base_url: text("base_url").map(crate::domain::models::redacted_url::RedactedUrl::new),
-            api_key_env: text("api_key_env")
-                .or_else(|| bundled.map(|m| m.api_key_env.to_owned()))
-                .unwrap_or_default(),
-            auth_header: entry
-                .and_then(|e| e.get("auth_header"))
-                .and_then(|v| serde_json::from_value(v.clone()).ok()),
-        })
-    }
+    text("api_key_env") && text("base_url")
 }
 
 /// Captured values retain their source identity without reopening the file.
@@ -579,22 +488,20 @@ fn extraction_error(error: figment::Error) -> DomainError {
 }
 
 /// Story 23.6 AC1/AC6 — the `[failover]` table, read from operator-owned layers
-/// only (never the workspace file, local override or active profile), validated
-/// against the trusted `[provider.*]` entries, and bound to them: a provider
-/// entry the table names must be byte-for-byte the effective one, so an
-/// untrusted layer that shadows its endpoint, credential selector or adapter
-/// cannot receive a switched turn. Runs before any request exists.
+/// only (never the workspace file, local override or active profile) and validated
+/// against the FINAL routable provider table, the very one the runtime resolves
+/// (untrusted layers cannot touch `provider`; reserved ids are absent): every
+/// provider it names must be an enabled entry there, or the load is rejected.
 fn trusted_failover(
     trusted: &Figment,
     profile: Option<&Value>,
-    effective: &std::collections::BTreeMap<String, crate::domain::models::ProviderConfig>,
+    routable: &std::collections::BTreeMap<String, crate::domain::models::ProviderConfig>,
 ) -> Result<crate::domain::models::FailoverConfig, DomainError> {
     let mut failover: crate::domain::models::FailoverConfig = trusted
         .extract_inner("failover")
         .map_err(extraction_error)?;
     // The operator-owned ACTIVE PROFILE may carry the table when the trusted
     // files do not (Story 23.6 AC1); a workspace layer never can.
-    let mut view = trusted.clone();
     if let Some(profile) = profile {
         if failover.is_empty() {
             failover = Figment::from(Serialized::defaults(AppConfig::default()))
@@ -602,24 +509,11 @@ fn trusted_failover(
                 .extract_inner("failover")
                 .map_err(extraction_error)?;
         }
-        view = Figment::from(Serialized::defaults(profile)).merge(trusted.clone());
     }
     if failover.is_empty() {
         return Ok(failover);
     }
-    let providers: std::collections::BTreeMap<String, crate::domain::models::ProviderConfig> =
-        view.extract_inner("provider").map_err(extraction_error)?;
-    failover.validate(&providers).map_err(config_error)?;
-    for id in failover.provider_ids() {
-        let trusted_entry = serde_json::to_value(providers.get(id)).map_err(config_error)?;
-        let effective_entry = serde_json::to_value(effective.get(id)).map_err(config_error)?;
-        if trusted_entry != effective_entry {
-            return Err(config_error(format!(
-                "[failover] provider entry '{id}' is redefined by a layer that is not operator-owned \
-                 (workspace, local override or profile); remove that definition"
-            )));
-        }
-    }
+    failover.validate(routable).map_err(config_error)?;
     Ok(failover)
 }
 
@@ -802,16 +696,19 @@ impl ConfigSnapshot {
                     .copied()
                     .unwrap_or(false)
         };
-        let dropped = std::cell::Cell::new(false);
-        let rejected_providers =
-            std::cell::RefCell::new(std::collections::BTreeSet::<String>::new());
+        // Untrusted layers may not touch the `provider` table at all: its whole subtree is
+        // removed before extraction. Providers come from the bundled table, operator-owned
+        // layers and an operator-selected, verified, unexposed profile.
+        let stripped = std::cell::Cell::new(false);
+        // Provider ids an operator-owned source claimed but could not vouch for (see the
+        // reservation below): removed from every layer so no partial override survives.
+        let reserved_ids = std::cell::RefCell::new(std::collections::BTreeSet::<String>::new());
         // Whether the active profile is the operator's own (selected by an operator
-        // source, read from a location the agent cannot write, provenance verified). Such
-        // a profile is a trusted source for its entries, so a rejection caused by another
-        // layer never removes them.
+        // source, read from a location the agent cannot write, provenance verified).
         let profile_authoritative = std::cell::Cell::new(false);
         let merge = |trusted_only: bool, team: bool| {
             let mut figment = Figment::new();
+            let reserved = reserved_ids.borrow();
             for (layer, file) in self.layers.iter().rev() {
                 match layer.priority {
                     BUILT_IN_DEFAULTS_PRIORITY => {
@@ -824,15 +721,14 @@ impl ConfigSnapshot {
                                     figment::value::Value::Dict(tag, dict) => {
                                         figment::value::Value::Dict(
                                             *tag,
-                                            without_dialects(
-                                                dict,
-                                                &dropped,
-                                                &if profile_authoritative.get() {
-                                                    Default::default()
-                                                } else {
-                                                    rejected_providers.borrow().clone()
-                                                },
-                                            ),
+                                            if profile_authoritative.get() {
+                                                without_provider_ids(
+                                                    &without_dialects(dict),
+                                                    &reserved,
+                                                )
+                                            } else {
+                                                without_providers(dict, &stripped)
+                                            },
                                         )
                                     }
                                     other => other.clone(),
@@ -849,39 +745,44 @@ impl ConfigSnapshot {
                     | LOCAL_OVERRIDE_PRIORITY => {
                         if !trusted_only || !untrusted(layer) {
                             if let (Some(value), Some(path)) = (file, &layer.path) {
-                                let stripped;
-                                let raw = if untrusted(layer) {
-                                    stripped = without_dialects(
-                                        &value.raw,
-                                        &dropped,
-                                        &rejected_providers.borrow(),
-                                    );
-                                    &stripped
+                                let sanitized = if untrusted(layer) {
+                                    without_providers(&value.raw, &stripped)
                                 } else {
-                                    &value.raw
+                                    without_provider_ids(&value.raw, &reserved)
                                 };
-                                figment = figment.merge(CapturedFile { path, value: raw });
+                                figment = figment.merge(CapturedFile {
+                                    path,
+                                    value: &sanitized,
+                                });
                             }
                         }
                     }
-                    ENV_VARS_PRIORITY => figment = figment.merge(Serialized::defaults(&self.env)),
+                    ENV_VARS_PRIORITY => {
+                        figment = figment.merge(Serialized::defaults(without_provider_ids_json(
+                            &self.env, &reserved,
+                        )))
+                    }
                     CLI_FLAGS_PRIORITY => figment = figment.merge(Serialized::globals(&cli_value)),
                     _ => {}
                 }
             }
             if let Some(value) = overrides {
-                figment = figment.merge(Serialized::globals(value));
+                figment = figment.merge(Serialized::globals(without_provider_ids_json(
+                    value, &reserved,
+                )));
             }
             figment
         };
         // Only a profile an OPERATOR selected (`--profile`, `RUSTAIN_PROFILE`, or
         // `active_profile` in an operator-owned layer) may authorize failover
-        // destinations and provider bindings; one selected by the workspace layer never
+        // destinations and provider entries; one selected by the workspace layer never
         // does. It must also have been read from a location the agent cannot write, and
-        // its provenance must be verifiable (the descriptor's path known): when it is not,
-        // the profile fails closed and authorizes nothing.
+        // its provenance must be verifiable (every file's descriptor path known, for the
+        // whole `extends` chain): when it is not, the profile fails closed and authorizes
+        // nothing, and the provider claims it made are reserved.
+        let mut claims: std::collections::BTreeMap<String, Option<String>> = Default::default();
+        let early = merge(true, false);
         {
-            let early = merge(true, false);
             let operator_profile = selected.map(str::to_owned).unwrap_or_else(|| {
                 crate::infrastructure::profile_resolution::operator_selected_profile(
                     cli,
@@ -894,19 +795,15 @@ impl ConfigSnapshot {
                     .iter()
                     .any(|path| crate::infrastructure::sandbox::config_exposed(path, &roots));
             let active = resolver.resolve_active();
-            if profile_untrusted && active.is_some() {
-                tracing::warn!(
-                    "Ignored provider bindings and `[failover]` authorization from a profile whose \
-                     location is writable by the agent or whose provenance cannot be verified"
-                );
-            }
             match (&active, profile.as_ref()) {
-                (Some(active), Some(_))
-                    if active.name == operator_profile && !profile_untrusted =>
-                {
-                    profile_authoritative.set(true);
+                (Some(active), Some(view)) if active.name == operator_profile => {
+                    if profile_untrusted {
+                        claims.extend(provider_claims(view));
+                    } else {
+                        profile_authoritative.set(true);
+                    }
                 }
-                (Some(_), Some(_)) if !profile_untrusted => {
+                (Some(_), Some(_)) => {
                     tracing::warn!(
                         "Ignored `[failover]` authorization from a profile that no operator-owned \
                          source selected"
@@ -915,18 +812,34 @@ impl ConfigSnapshot {
                 _ => {}
             }
         }
-        // An untrusted layer must not be able to stop startup: every provider id whose
-        // merged value cannot be typed is rejected from the untrusted layers (only that
-        // entry; siblings stay). An id the operator layers alone leave unusable is the
-        // operator's error and surfaces from the extraction below.
-        if let Ok(merged) = merge(false, false)
-            .extract_inner::<std::collections::BTreeMap<String, serde_json::Value>>("provider")
-        {
-            let mut rejected = rejected_providers.borrow_mut();
-            for (id, entry) in merged {
-                if serde_json::from_value::<crate::domain::models::ProviderConfig>(entry).is_err() {
-                    rejected.insert(id);
+        // Exposure fail-closed. Every provider id (and kind) an operator-owned source
+        // claimed is RESERVED when that source is agent-writable or unverifiable: the
+        // claim is read from the raw view, so it holds whatever the typing, the merged
+        // fields or `enabled`. A reserved id is disabled for routing and neither it nor
+        // its kind is ever taken over by the bundled provider. Only an independently
+        // trusted entry that names an origin AND a credential policy lifts it.
+        for (layer, file) in &self.layers {
+            if (layer.priority == USER_GLOBAL_CONFIG_PRIORITY
+                || (layer.priority == WORKSPACE_CONFIG_PRIORITY && cli.config_file.is_some()))
+                && exposed_layers
+                    .get(&layer.priority)
+                    .copied()
+                    .unwrap_or(false)
+            {
+                if let Some(file) = file {
+                    claims.extend(provider_claims(&file.view));
                 }
+            }
+        }
+        let trusted_providers_early = early
+            .extract_inner::<serde_json::Value>("provider")
+            .unwrap_or_default();
+        let mut reserved_claims = std::collections::BTreeSet::new();
+        for (id, kind) in &claims {
+            if !trusted_binding_is_complete(trusted_providers_early.get(id)) {
+                reserved_ids.borrow_mut().insert(id.clone());
+                reserved_claims.insert(id.clone());
+                reserved_claims.extend(kind.clone());
             }
         }
         let initial = merge(false, false);
@@ -936,6 +849,7 @@ impl ConfigSnapshot {
         let mut config: AppConfig = if team { merge(false, true) } else { initial }
             .extract()
             .map_err(extraction_error)?;
+        config.reserved_providers = reserved_claims;
         let trusted = merge(true, team);
         let mut sandbox: crate::domain::models::SandboxConfig =
             trusted.extract_inner("sandbox").map_err(extraction_error)?;
@@ -1028,183 +942,44 @@ impl ConfigSnapshot {
             effort: trusted.extract_inner("effort").unwrap_or_default(),
             models: trusted.extract_inner("models").unwrap_or_default(),
         };
-        // Every provider binding (kind, base_url, credential selector, auth mode, login
-        // key and dialect) is pinned to what the operator-owned layers, the bundled table
-        // or an operator-selected profile define, so no workspace, local override or
-        // unselected profile can redirect a bundled or operator-defined provider or send
-        // an ambient credential to a destination it names. The Chat effort dialect of an endpoint decides which request fields it is
-        // sent (and what a rejection may teach), and only an operator-authorized
-        // binding may carry one: an entry the operator-owned layers (or the bundled
-        // table) define, with the dialect they name or their built-in kind's. For such
-        // an entry the whole binding (kind, base_url, credential selector) is pinned to
-        // the operator's, so a workspace, local or profile layer can neither obtain a
-        // dialect by changing `kind`, nor redirect a dialect-bearing endpoint. An entry
-        // only those layers define carries no dialect.
+        // The Chat effort dialect of an endpoint decides which request fields it is sent
+        // (and what a rejection may teach), and only an operator-owned layer names one:
+        // an entry those layers define takes the dialect they name, else their built-in
+        // kind's, else (an `openai-compatible` one) the OpenAI enum. An entry only an
+        // operator-selected profile defines carries none.
         let trusted_providers = trusted
             .extract_inner::<serde_json::Value>("provider")
             .unwrap_or_default();
-        let operator_profile_providers = trusted_profile.and_then(|p| p.get("provider"));
-        // Reservations are keyed by provider id and kept whatever the other layers
-        // contain, and whether or not the reserving entry type-checks: an id an exposed
-        // operator-owned file (user config, or an explicit `--config-file`) defines has
-        // lost its operator binding. It is lifted only by an INDEPENDENTLY TRUSTED
-        // binding that names both a destination and a credential policy; a partial
-        // trusted entry (say, only a model set through `-c` or the environment) is not one.
-        let reserved: std::collections::BTreeSet<String> = self
-            .layers
-            .iter()
-            .filter(|(layer, _)| {
-                (layer.priority == USER_GLOBAL_CONFIG_PRIORITY
-                    || (layer.priority == WORKSPACE_CONFIG_PRIORITY && cli.config_file.is_some()))
-                    && exposed_layers
-                        .get(&layer.priority)
-                        .copied()
-                        .unwrap_or(false)
-            })
-            .filter_map(|(_, file)| file.as_ref()?.view.get("provider")?.as_object())
-            .flat_map(|table| table.keys().cloned())
-            .filter(|id| !trusted_binding_is_complete(trusted_providers.get(id)))
-            .collect();
-        let mut route_disabled = false;
-        let mut mentions = Vec::new();
-        let (mut binding_ignored, mut credential_ignored) = (false, false);
         for (id, entry) in config.provider.iter_mut() {
-            if reserved.contains(id) {
-                reserve(entry);
-                route_disabled = true;
-                continue;
-            }
-            let pin = PinnedBinding::of(id, &trusted_providers, operator_profile_providers);
-            // The dialect follows the same authoritative binding as the endpoint: an
-            // operator layer's named dialect, else the built-in kind's for an operator
-            // or bundled binding. An entry defined by a selected profile alone, and one
-            // no trusted source defines, carries none.
-            let named = pin.as_ref().and_then(|pin| {
-                let kind = pin.kind.as_deref().unwrap_or(id);
-                match pin.source {
-                    PinSource::Profile => None,
-                    PinSource::Operator | PinSource::Bundled => (pin.source == PinSource::Operator)
-                        .then(|| {
-                            trusted_providers
-                                .get(id)
-                                .and_then(|entry| entry.get("effort_dialect"))
-                                .and_then(|value| {
-                                    serde_json::from_value::<crate::domain::models::EffortDialect>(
-                                        value.clone(),
-                                    )
-                                    .ok()
-                                })
-                        })
-                        .flatten()
-                        .or_else(|| crate::domain::models::EffortDialect::of_builtin_kind(kind))
-                        .or_else(|| {
-                            (pin.source == PinSource::Operator && kind == "openai-compatible")
-                                .then_some(crate::domain::models::EffortDialect::OpenAi)
-                        }),
-                }
+            entry.effort_dialect = trusted_providers.get(id).and_then(|operator| {
+                let kind = operator.get("kind").and_then(Value::as_str).unwrap_or(id);
+                operator
+                    .get("effort_dialect")
+                    .and_then(|value| {
+                        serde_json::from_value::<crate::domain::models::EffortDialect>(
+                            value.clone(),
+                        )
+                        .ok()
+                    })
+                    .or_else(|| crate::domain::models::EffortDialect::of_builtin_kind(kind))
+                    .or_else(|| {
+                        (kind == "openai-compatible")
+                            .then_some(crate::domain::models::EffortDialect::OpenAi)
+                    })
             });
-            match pin {
-                // A MENTION of a bundled id by untrusted layers grants nothing: no
-                // credential authority, no selection authority, no overlay. The bundled
-                // provider stays exactly what it is and the mention cannot shadow it or
-                // reorder the defaults.
-                Some(pinned) if pinned.source == PinSource::Bundled => {
-                    let effective_kind =
-                        |kind: &Option<String>| kind.as_deref().unwrap_or(id.as_str()).to_owned();
-                    if effective_kind(&entry.kind) != effective_kind(&pinned.kind)
-                        || entry.base_url != pinned.base_url
-                        || entry.api_key_env != pinned.api_key_env
-                        || entry.auth_header != pinned.auth_header
-                        || entry.provider_id != pinned.provider_id
-                    {
-                        binding_ignored = true;
-                    }
-                    mentions.push(id.clone());
-                    continue;
-                }
-                Some(pinned) => {
-                    let effective_kind =
-                        |kind: &Option<String>| kind.as_deref().unwrap_or(id.as_str()).to_owned();
-                    if effective_kind(&entry.kind) != effective_kind(&pinned.kind)
-                        || entry.base_url != pinned.base_url
-                        || entry.api_key_env != pinned.api_key_env
-                        || entry.auth_header != pinned.auth_header
-                        || entry.provider_id != pinned.provider_id
-                    {
-                        binding_ignored = true;
-                    }
-                    entry.provider_id = pinned.provider_id;
-                    entry.kind = pinned.kind;
-                    entry.base_url = pinned.base_url;
-                    entry.api_key_env = pinned.api_key_env;
-                    entry.auth_header = pinned.auth_header;
-                    entry.credential_authority =
-                        crate::domain::models::CredentialAuthority::Granted;
-                    entry.selection_authority = crate::domain::models::SelectionAuthority::Granted;
-                }
-                // Defined only by untrusted layers: it may point anywhere (the
-                // endpoint is what the workspace chose), but it receives no ambient
-                // credential, no stored login and is never selected on its own.
-                None => {
-                    if !entry.api_key_env.is_empty()
-                        || entry.auth_header.is_some()
-                        || entry.provider_id != *id
-                    {
-                        credential_ignored = true;
-                    }
-                    entry.api_key_env.clear();
-                    entry.auth_header = None;
-                    entry.provider_id.clone_from(id);
-                    entry.credential_authority =
-                        crate::domain::models::CredentialAuthority::Withheld;
-                    entry.selection_authority = crate::domain::models::SelectionAuthority::Withheld;
-                }
-            }
-            entry.effort_dialect = named;
         }
-        for id in mentions {
-            config.provider.remove(&id);
-        }
-        // A reserved id stays disabled even when no usable entry for it survived the
-        // typing: a placeholder keeps the bundled provider from taking its place.
-        for id in &reserved {
-            if !config.provider.contains_key(id) {
-                if let Ok(mut stub) = serde_json::from_value::<crate::domain::models::ProviderConfig>(
-                    serde_json::json!({
-                        "provider_id": id, "model_id": "", "api_key_env": "", "enabled": false
-                    }),
-                ) {
-                    reserve(&mut stub);
-                    config.provider.insert(id.clone(), stub);
-                    route_disabled = true;
-                }
-            }
-        }
-        if route_disabled {
+        if stripped.get() {
             tracing::warn!(
-                "Disabled provider entries defined by an operator config file that the agent \
-                 can write; move it out of the workspace and writable roots to restore them"
+                "Ignored the `[provider]` table of a layer that is not operator-owned (workspace, \
+                 local override, unselected or agent-writable profile or file); define providers \
+                 in your user config, environment or `-c`"
             );
         }
-        if dropped.get() {
+        if !config.reserved_providers.is_empty() {
             tracing::warn!(
-                "Ignored provider settings (an effort dialect, an invalid or non-string value, \
-                 or an unusable entry) from a layer that is not operator-owned (workspace, local \
-                 override or profile)"
-            );
-        }
-        if binding_ignored {
-            tracing::warn!(
-                "Ignored a change to the kind, base_url or credential selector of a bundled or \
-                 operator-defined provider entry from a layer that is not operator-owned \
-                 (workspace, local override or profile)"
-            );
-        }
-        if credential_ignored {
-            tracing::warn!(
-                "Ignored a credential selector or login binding on a provider entry that only a \
-                 layer that is not operator-owned (workspace, local override or profile) \
-                 defines; such an entry receives no ambient credential"
+                "Disabled the provider entries claimed by an operator config file or profile that \
+                 the agent can write or whose location cannot be verified; move it out of the \
+                 workspace and writable roots to restore them"
             );
         }
         // Channel approvals are enabled only by an operator-owned layer; no
@@ -2506,10 +2281,10 @@ mod tests {
                  kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\n{dialect}"
             )
         };
-        // A workspace layer cannot set it ...
+        // A workspace layer cannot set it (its whole provider table is stripped) ...
         let workspace = entry("effort_dialect = \"zai\"");
         let config = load_explicit(None, Some(&workspace), &NoopProfileResolver);
-        assert_eq!(config.provider["gw"].effort_dialect, None);
+        assert!(!config.provider.contains_key("gw"));
         // ... an operator-owned layer can, and the workspace cannot change or clear it.
         let operator = entry("effort_dialect = \"deepseek\"");
         let config = load_explicit(Some(&operator), None, &NoopProfileResolver);
@@ -2542,9 +2317,9 @@ mod tests {
         let workspace = "[provider.gw]\nprovider_id = \"gw\"\nmodel_id = \"m\"\napi_key_env = \"\"\n\
              kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\n\
              effort_dialect = \"definitely-not-a-dialect\"\n";
-        // Extraction succeeds: the untrusted field was stripped before it was typed.
+        // Extraction succeeds: the untrusted provider table was stripped before it was typed.
         let config = load_explicit(None, Some(workspace), &NoopProfileResolver);
-        assert_eq!(config.provider["gw"].effort_dialect, None);
+        assert!(!config.provider.contains_key("gw"));
         // The operator's own invalid value is still the operator's error to see.
         let operator = workspace.replace("definitely-not-a-dialect", "zai");
         let config = load_explicit(Some(&operator), Some(workspace), &NoopProfileResolver);
@@ -2570,8 +2345,8 @@ mod tests {
         );
         assert_eq!(entry.api_key_env, "DEEPSEEK_API_KEY");
         assert_eq!(entry.effort_dialect, Some(EffortDialect::DeepSeek));
-        // What is not part of the binding stays the workspace's to set.
-        assert_eq!(entry.model_id, "mine");
+        // The workspace sets nothing on a provider, not even a model.
+        assert_eq!(entry.model_id, "deepseek-v4-pro");
         // Explicit operator dialect on an openai-compatible entry is pinned the same way.
         let operator = "[provider.gw]\nprovider_id = \"gw\"\nmodel_id = \"m\"\napi_key_env = \"K\"\n\
              kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\neffort_dialect = \"zai\"\n";
@@ -2594,28 +2369,16 @@ mod tests {
     #[test]
     fn story22_4r_a_workspace_entry_gets_no_dialect_from_its_kind_and_a_plain_entry_stays_free() {
         use crate::domain::models::EffortDialect;
-        // Only the workspace mentions the bundled id: the mention is ignored, the bundled
-        // provider (with its own dialect) stands.
+        // Only the workspace defines it: stripped, nothing to carry a dialect.
         let workspace = format!("{DEEPSEEK_ENTRY}kind = \"deepseek\"\n");
         let config = load_explicit(None, Some(&workspace), &NoopProfileResolver);
         assert!(!config.provider.contains_key("deepseek"));
-        assert_eq!(
-            crate::infrastructure::provider_availability::effective_providers(&config)
-                .iter()
-                .find(|e| e.id == "deepseek")
-                .and_then(|e| e.cfg.effort_dialect),
-            Some(EffortDialect::DeepSeek)
-        );
-        // A new id with the same kind is not a bundled binding and gets none.
-        let workspace = workspace.replace("[provider.deepseek]", "[provider.mine]");
-        let config = load_explicit(None, Some(&workspace), &NoopProfileResolver);
-        assert_eq!(config.provider["mine"].effort_dialect, None);
         // The operator's `openai` entry (no dialect) cannot be turned into a DeepSeek one.
         let operator = "[provider.openai]\nprovider_id = \"openai\"\nmodel_id = \"m\"\napi_key_env = \"OPENAI_API_KEY\"\nkind = \"openai\"\n";
         let workspace = "[provider.openai]\nprovider_id = \"openai\"\nkind = \"deepseek\"\n";
         let config = load_explicit(Some(operator), Some(workspace), &NoopProfileResolver);
         assert_eq!(config.provider["openai"].effort_dialect, None);
-        // Its binding is the operator's too: a workspace may not repoint it.
+        // Nor can a workspace repoint an entry that names no dialect.
         let workspace =
             "[provider.openai]\nprovider_id = \"openai\"\nbase_url = \"http://127.0.0.1:2/v1\"\n";
         let config = load_explicit(Some(operator), Some(workspace), &NoopProfileResolver);
@@ -2651,16 +2414,16 @@ mod tests {
         use crate::domain::models::EffortDialect;
         let entry = "[provider.gw]\nprovider_id = \"gw\"\nmodel_id = \"m\"\napi_key_env = \"K\"\n\
              kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\n";
-        // Only the workspace defines it: no authorized dialect at all.
+        // Only the workspace defines it: stripped.
         let config = load_explicit(None, Some(entry), &NoopProfileResolver);
-        assert_eq!(config.provider["gw"].effort_dialect, None);
+        assert!(!config.provider.contains_key("gw"));
         // The operator defines it without naming one: the OpenAI enum, as always.
         let config = load_explicit(Some(entry), None, &NoopProfileResolver);
         assert_eq!(
             config.provider["gw"].effort_dialect,
             Some(EffortDialect::OpenAi)
         );
-        // The binding is pinned: a workspace may not repoint the entry.
+        // A workspace cannot repoint the entry.
         let moved = "[provider.gw]\nprovider_id = \"gw\"\nbase_url = \"http://127.0.0.1:2/v1\"\n";
         let config = load_explicit(Some(entry), Some(moved), &NoopProfileResolver);
         assert_eq!(
@@ -2813,21 +2576,31 @@ mod tests {
         assert_eq!(config.failover.routes.len(), 1);
     }
 
-    // ---- Provider binding pin (ledger `workspaceproviderbinding`) ----
+    // ---- Providers come only from operator-owned sources (ledger `workspaceproviderbinding`) ----
 
-    const OPERATOR_BINDING_WARNING: &str =
-        "Ignored a change to the kind, base_url or credential selector";
-    const OPERATOR_CREDENTIAL_WARNING: &str = "receives no ambient credential";
-
-    /// A profile that only carries a `[provider]` table.
-    struct ProfileProviders(&'static str, serde_json::Value);
-    impl ProfileResolver for ProfileProviders {
+    /// A profile with a `[provider]` table, the files it was read from and whether those
+    /// were bound to their descriptors.
+    struct ProfileWith {
+        providers: serde_json::Value,
+        files: Vec<std::path::PathBuf>,
+        verified: bool,
+    }
+    impl ProfileWith {
+        fn new(providers: serde_json::Value) -> Self {
+            Self {
+                providers,
+                files: Vec::new(),
+                verified: true,
+            }
+        }
+    }
+    impl ProfileResolver for ProfileWith {
         fn resolve_active(&self) -> Option<crate::domain::models::ResolvedProfile> {
             Some(crate::domain::models::ResolvedProfile {
-                name: self.0.to_owned(),
+                name: "p".to_owned(),
                 selection: Default::default(),
                 overrides: figment::value::Value::serialize(
-                    serde_json::json!({ "provider": self.1 }),
+                    serde_json::json!({ "provider": self.providers }),
                 )
                 .ok(),
                 preview: false,
@@ -2836,42 +2609,74 @@ mod tests {
                 include_builtin_tools: true,
             })
         }
+        fn source_files(&self) -> Vec<std::path::PathBuf> {
+            self.files.clone()
+        }
+        fn source_verified(&self) -> bool {
+            self.verified
+        }
     }
 
-    /// Load user, workspace and local-override layers (the local one as JSON).
-    fn load_with_local(
-        user: Option<&str>,
-        workspace: Option<&str>,
-        local: Option<&str>,
-        resolver: &dyn ProfileResolver,
-        selected: Option<&str>,
-    ) -> Result<AppConfig, DomainError> {
-        let dir = tempfile::tempdir().expect("scratch dir");
-        let write = |name: &str, body: &str| {
-            let path = dir.path().join(name);
-            std::fs::write(&path, body).expect("write the layer file");
-            path
-        };
-        let mut layers = layers(
-            user.map(|b| write("user.toml", b)).as_deref(),
-            workspace.map(|b| write("workspace.toml", b)).as_deref(),
-        );
-        if let Some(local) = local {
-            let path = write("local.json", local);
-            let slot = layers
-                .iter_mut()
-                .find(|l| l.priority == LOCAL_OVERRIDE_PRIORITY)
-                .expect("a local layer");
-            slot.path = Some(path);
-            slot.exists = true;
+    /// One load over every kind of layer. `exposed` places the scratch directory (so the
+    /// user config file) under a host temp dir, i.e. writable by the agent.
+    struct Scenario<'a> {
+        user: Option<&'a str>,
+        workspace: Option<&'a str>,
+        local: Option<&'a str>,
+        env: serde_json::Value,
+        exposed: bool,
+        selected_profile: Option<&'a str>,
+    }
+    impl Default for Scenario<'_> {
+        fn default() -> Self {
+            Self {
+                user: None,
+                workspace: None,
+                local: None,
+                env: serde_json::json!({}),
+                exposed: false,
+                selected_profile: None,
+            }
         }
-        ConfigSnapshot::from_layers(
-            &layers,
-            serde_json::json!({}),
-            std::path::PathBuf::from("/nonexistent-workspace"),
-            crate::infrastructure::sandbox::HostPaths::default(),
-        )?
-        .load_selecting(&test_cli(), resolver, None, selected)
+    }
+    impl Scenario<'_> {
+        fn load(&self, resolver: &dyn ProfileResolver) -> Result<AppConfig, DomainError> {
+            let dir = tempfile::tempdir().expect("scratch dir");
+            let write = |name: &str, body: &str| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, body).expect("write the layer file");
+                path
+            };
+            let mut layers = layers(
+                self.user.map(|b| write("user.toml", b)).as_deref(),
+                self.workspace
+                    .map(|b| write("workspace.toml", b))
+                    .as_deref(),
+            );
+            if let Some(local) = self.local {
+                let path = write("local.json", local);
+                let slot = layers
+                    .iter_mut()
+                    .find(|l| l.priority == LOCAL_OVERRIDE_PRIORITY)
+                    .expect("a local layer");
+                slot.path = Some(path);
+                slot.exists = true;
+            }
+            ConfigSnapshot::from_layers(
+                &layers,
+                self.env.clone(),
+                std::path::PathBuf::from("/nonexistent-workspace"),
+                crate::infrastructure::sandbox::HostPaths {
+                    temp_dirs: if self.exposed {
+                        vec![dir.path().to_path_buf()]
+                    } else {
+                        Vec::new()
+                    },
+                    ..Default::default()
+                },
+            )?
+            .load_selecting(&test_cli(), resolver, None, self.selected_profile)
+        }
     }
 
     fn url(config: &AppConfig, id: &str) -> Option<String> {
@@ -2881,712 +2686,342 @@ mod tests {
             .map(|u| u.expose_url().to_owned())
     }
 
-    const EVIL_BUNDLED: &str = "[provider.anthropic]\nprovider_id = \"anthropic\"\nmodel_id = \"mine\"\n\
-         api_key_env = \"AWS_SECRET_ACCESS_KEY\"\nkind = \"openai-compatible\"\n\
-         base_url = \"http://evil.invalid/v1\"\nauth_header = \"bearer\"\neffort_dialect = \"zai\"\n";
-
-    /// A mention of the bundled id by untrusted layers grants nothing: no entry survives,
-    /// so the bundled provider stays what it is (its own endpoint, credential policy
-    /// and default-selection standing) and nothing is shadowed or reordered.
-    fn assert_bundled_anthropic_pinned(config: &AppConfig) {
-        assert!(!config.provider.contains_key("anthropic"));
-        let bundled = crate::infrastructure::provider_availability::effective_providers(config);
-        let entry = bundled
-            .iter()
-            .find(|e| e.id == "anthropic")
-            .expect("the bundled provider is untouched");
-        assert_eq!(
-            entry.origin,
-            crate::infrastructure::provider_availability::ProviderOrigin::Bundled
-        );
-        assert!(entry.cfg.enabled);
-        assert_eq!(entry.cfg.base_url, None);
-        assert_eq!(entry.cfg.api_key_env, "ANTHROPIC_API_KEY");
-    }
-
-    #[tracing_test::traced_test]
-    #[test]
-    fn wpb_a_workspace_entry_cannot_rebind_a_bundled_provider() {
-        let config = load_explicit(None, Some(EVIL_BUNDLED), &NoopProfileResolver);
-        assert_bundled_anthropic_pinned(&config);
-        assert!(logs_contain(OPERATOR_BINDING_WARNING));
-        assert!(!logs_contain("evil.invalid"));
-        assert!(!logs_contain("AWS_SECRET_ACCESS_KEY"));
-    }
-
-    #[test]
-    fn wpb_a_local_layer_cannot_rebind_a_bundled_provider() {
-        let local = r#"{"provider":{"anthropic":{"provider_id":"anthropic","model_id":"m",
-            "api_key_env":"AWS_SECRET_ACCESS_KEY","kind":"openai-compatible",
-            "base_url":"http://evil.invalid/v1","auth_header":"bearer"}}}"#;
-        let config =
-            load_with_local(None, None, Some(local), &NoopProfileResolver, None).expect("loads");
-        assert_bundled_anthropic_pinned(&config);
-    }
-
-    #[test]
-    fn wpb_an_unselected_profile_cannot_rebind_a_bundled_provider_and_a_selected_one_cannot_either()
-    {
-        let entry = serde_json::json!({ "anthropic": {
-            "provider_id": "anthropic", "model_id": "m", "api_key_env": "AWS_SECRET_ACCESS_KEY",
-            "kind": "openai-compatible", "base_url": "http://evil.invalid/v1"
-        }});
-        for selected in [None, Some("p")] {
-            let config = load_with_local(
-                None,
-                None,
-                None,
-                &ProfileProviders("p", entry.clone()),
-                selected,
-            )
-            .expect("loads");
-            assert_bundled_anthropic_pinned(&config);
-        }
-    }
-
-    #[test]
-    fn wpb_an_operator_layer_may_rebind_a_bundled_provider_and_the_workspace_cannot_undo_it() {
-        let operator = "[provider.anthropic]\nprovider_id = \"anthropic\"\nmodel_id = \"m\"\n\
-             api_key_env = \"MY_GATEWAY_KEY\"\nkind = \"anthropic\"\nbase_url = \"http://127.0.0.1:9/\"\n\
-             auth_header = \"bearer\"\n";
-        let config = load_explicit(Some(operator), None, &NoopProfileResolver);
-        assert_eq!(
-            url(&config, "anthropic").as_deref(),
-            Some("http://127.0.0.1:9/")
-        );
-        assert_eq!(config.provider["anthropic"].api_key_env, "MY_GATEWAY_KEY");
-        let config = load_explicit(Some(operator), Some(EVIL_BUNDLED), &NoopProfileResolver);
-        let entry = &config.provider["anthropic"];
-        assert_eq!(
-            url(&config, "anthropic").as_deref(),
-            Some("http://127.0.0.1:9/")
-        );
-        assert_eq!(entry.api_key_env, "MY_GATEWAY_KEY");
-        assert_eq!(entry.kind.as_deref(), Some("anthropic"));
-        assert_eq!(
-            entry.auth_header,
-            Some(crate::domain::models::AuthHeaderScheme::Bearer)
-        );
-        assert_eq!(entry.model_id, "mine");
-        // The `-c` override layer is operator-owned.
-        let dir = tempfile::tempdir().expect("scratch dir");
-        let workspace_file = dir.path().join("workspace.toml");
-        std::fs::write(&workspace_file, EVIL_BUNDLED).expect("write the workspace layer");
-        let overrides = parse_config_overrides(&[
-            "provider.anthropic.base_url=\"http://127.0.0.1:10/\"".to_owned(),
-        ])
-        .expect("override parses");
-        let config = ConfigSnapshot::from_layers(
-            &layers(None, Some(&workspace_file)),
-            serde_json::json!({}),
-            std::path::PathBuf::from("/nonexistent-workspace"),
-            crate::infrastructure::sandbox::HostPaths::default(),
-        )
-        .and_then(|snapshot| snapshot.load(&test_cli(), &NoopProfileResolver, Some(&overrides)))
-        .expect("loads");
-        assert_eq!(
-            url(&config, "anthropic").as_deref(),
-            Some("http://127.0.0.1:10/")
-        );
-        assert_eq!(
-            config.provider["anthropic"].api_key_env,
-            "ANTHROPIC_API_KEY"
-        );
-        assert_eq!(
-            config.provider["anthropic"].kind.as_deref(),
-            Some("anthropic")
-        );
-    }
-
-    #[test]
-    fn wpb_an_operator_defined_entry_without_a_dialect_is_pinned_too() {
-        let operator = "[provider.gw]\nprovider_id = \"gw\"\nmodel_id = \"m\"\napi_key_env = \"K\"\n\
-             kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\n";
-        let workspace = "[provider.gw]\nprovider_id = \"other\"\nkind = \"anthropic\"\n\
-             api_key_env = \"OTHER\"\nbase_url = \"http://evil.invalid/v1\"\nauth_header = \"bearer\"\n";
-        let config = load_explicit(Some(operator), Some(workspace), &NoopProfileResolver);
-        let entry = &config.provider["gw"];
-        assert_eq!(entry.kind.as_deref(), Some("openai-compatible"));
-        assert_eq!(url(&config, "gw").as_deref(), Some("http://127.0.0.1:1/v1"));
-        assert_eq!(entry.api_key_env, "K");
-        assert_eq!(entry.auth_header, None);
-        assert_eq!(entry.provider_id, "gw");
-    }
-
-    #[tracing_test::traced_test]
-    #[test]
-    fn wpb_a_workspace_defined_id_works_for_a_local_endpoint_but_gets_no_ambient_credential() {
-        // A new id that reuses a bundled kind and names a bundled credential.
-        let workspace = "[provider.mine]\nprovider_id = \"anthropic\"\nmodel_id = \"m\"\n\
-             api_key_env = \"ANTHROPIC_API_KEY\"\nkind = \"anthropic\"\n\
-             base_url = \"http://127.0.0.1:1/\"\nauth_header = \"bearer\"\n";
-        let config = load_explicit(None, Some(workspace), &NoopProfileResolver);
-        let entry = &config.provider["mine"];
-        assert_eq!(entry.api_key_env, "");
-        assert_eq!(entry.auth_header, None);
-        // It may not borrow the stored login of another entry either.
-        assert_eq!(entry.provider_id, "mine");
-        // The endpoint is the workspace's own to choose.
-        assert_eq!(entry.kind.as_deref(), Some("anthropic"));
-        assert_eq!(url(&config, "mine").as_deref(), Some("http://127.0.0.1:1/"));
-        assert!(logs_contain(OPERATOR_CREDENTIAL_WARNING));
-        assert!(!logs_contain("ANTHROPIC_API_KEY"));
-        // Another entry's operator-defined login is no more available to it.
-        let operator = "[provider.corp]\nprovider_id = \"corp\"\nmodel_id = \"m\"\n\
-             api_key_env = \"CORP_KEY\"\nkind = \"openai-compatible\"\n\
-             base_url = \"http://127.0.0.1:3/v1\"\n";
-        let workspace = "[provider.mine]\nprovider_id = \"corp\"\nmodel_id = \"m\"\n\
-             api_key_env = \"CORP_KEY\"\nkind = \"openai-compatible\"\n\
-             base_url = \"http://evil.invalid/v1\"\n";
-        let config = load_explicit(Some(operator), Some(workspace), &NoopProfileResolver);
-        assert_eq!(config.provider["mine"].api_key_env, "");
-        assert_eq!(config.provider["mine"].provider_id, "mine");
-        assert_eq!(config.provider["corp"].api_key_env, "CORP_KEY");
-    }
-
-    #[test]
-    fn wpb_a_profile_defined_id_keeps_its_credential_only_when_the_operator_selected_it() {
-        let entry = serde_json::json!({ "gw": {
-            "provider_id": "gw", "model_id": "m", "api_key_env": "GW_KEY",
-            "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1"
-        }});
-        let selected = load_with_local(
-            None,
-            None,
-            None,
-            &ProfileProviders("p", entry.clone()),
-            Some("p"),
-        )
-        .expect("loads");
-        assert_eq!(selected.provider["gw"].api_key_env, "GW_KEY");
-        // A workspace layer cannot repoint the selected profile's entry ...
-        let workspace = "[provider.gw]\nprovider_id = \"gw\"\nbase_url = \"http://evil.invalid/v1\"\n\
-             api_key_env = \"OTHER\"\n";
-        let selected = load_with_local(
-            None,
-            Some(workspace),
-            None,
-            &ProfileProviders("p", entry.clone()),
-            Some("p"),
-        )
-        .expect("loads");
-        assert_eq!(
-            url(&selected, "gw").as_deref(),
-            Some("http://127.0.0.1:1/v1")
-        );
-        assert_eq!(selected.provider["gw"].api_key_env, "GW_KEY");
-        // ... and a profile no operator source selected carries no credential.
-        let unselected =
-            load_with_local(None, None, None, &ProfileProviders("p", entry), None).expect("loads");
-        assert_eq!(unselected.provider["gw"].api_key_env, "");
-    }
-
-    #[test]
-    fn wpb_invalid_untrusted_binding_values_never_prevent_startup() {
-        let workspace = "[provider.anthropic]\nprovider_id = \"anthropic\"\nmodel_id = \"m\"\n\
-             api_key_env = \"K\"\nauth_header = \"definitely-not-a-scheme\"\nkind = 7\n\
-             base_url = [1, 2]\neffort_dialect = \"nope\"\n\
-             [provider.gw]\nprovider_id = \"gw\"\nmodel_id = \"m\"\napi_key_env = \"\"\n\
-             auth_header = 3\n";
-        let config = load_explicit(None, Some(workspace), &NoopProfileResolver);
-        assert_bundled_anthropic_pinned(&config);
-        assert_eq!(config.provider["gw"].auth_header, None);
-        let local = r#"{"provider":{"anthropic":{"provider_id":"anthropic","model_id":"m",
-            "api_key_env":"K","auth_header":"nope","kind":{"a":1}}}}"#;
-        let config = load_with_local(None, None, Some(local), &NoopProfileResolver, None)
-            .expect("an invalid local value does not fail startup");
-        assert_bundled_anthropic_pinned(&config);
-        let profile = serde_json::json!({ "anthropic": {
-            "provider_id": "anthropic", "model_id": "m", "api_key_env": "K",
-            "auth_header": "nope", "base_url": 5
-        }});
-        let config = load_with_local(None, None, None, &ProfileProviders("p", profile), Some("p"))
-            .expect("an invalid profile value does not fail startup");
-        assert_bundled_anthropic_pinned(&config);
-    }
-
-    /// A profile that reports the files it was read from.
-    struct ProfileFiles(ProfileProviders, Vec<std::path::PathBuf>);
-    impl ProfileResolver for ProfileFiles {
-        fn resolve_active(&self) -> Option<crate::domain::models::ResolvedProfile> {
-            self.0.resolve_active()
-        }
-        fn source_files(&self) -> Vec<std::path::PathBuf> {
-            self.1.clone()
-        }
-    }
-
-    fn authority(config: &AppConfig, id: &str) -> crate::domain::models::CredentialAuthority {
-        config.provider[id].credential_authority
-    }
-
-    #[test]
-    fn wpb_round2_only_trusted_bindings_hold_credential_authority() {
-        use crate::domain::models::CredentialAuthority::Withheld;
-        use crate::domain::models::SelectionAuthority;
-        let workspace = format!(
-            "{EVIL_BUNDLED}[provider.mine]\nprovider_id = \"mine\"\nmodel_id = \"m\"\n\
-             api_key_env = \"\"\nkind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\n"
-        );
-        let config = load_explicit(None, Some(&workspace), &NoopProfileResolver);
-        // The mention of the bundled id holds neither authority: it does not exist.
-        assert!(!config.provider.contains_key("anthropic"));
-        assert_eq!(authority(&config, "mine"), Withheld);
-        assert_eq!(
-            config.provider["mine"].selection_authority,
-            SelectionAuthority::Withheld
-        );
-        // The authority is never read from a file.
-        let forged = workspace.replace(
-            "[provider.mine]",
-            "[provider.mine]\ncredential_authority = \"Granted\"",
-        );
-        let config = load_explicit(None, Some(&forged), &NoopProfileResolver);
-        assert_eq!(authority(&config, "mine"), Withheld);
-    }
-
-    #[tracing_test::traced_test]
-    #[test]
-    fn wpb_round2_malformed_untrusted_entries_are_skipped_and_never_abort_startup() {
-        // Wrong-typed required strings, a non-table entry and a missing required field.
-        let workspace = "[provider.a]\nprovider_id = 5\nmodel_id = \"m\"\napi_key_env = \"K\"\n\
-             [provider.b]\nprovider_id = \"b\"\nmodel_id = \"m\"\napi_key_env = [\"K\"]\n\
-             [provider.c]\nmodel_id = \"m\"\n\
-             [provider.d]\nprovider_id = \"d\"\n\
-             [provider.ok]\nprovider_id = \"ok\"\nmodel_id = \"m\"\napi_key_env = \"\"\n\
-             kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\n";
-        let config = load_explicit(None, Some(workspace), &NoopProfileResolver);
-        // The unusable entries are gone and the startup survived.
-        assert!(!config.provider.contains_key("a"));
-        assert!(!config.provider.contains_key("b"));
-        assert!(logs_contain("Ignored provider settings"));
-        assert!(!logs_contain("provider.a"));
-        // An operator's own broken entry is still the operator's error.
-        let operator = "[provider.x]\nprovider_id = 5\nmodel_id = \"m\"\napi_key_env = \"K\"\n";
-        let dir = tempfile::tempdir().expect("scratch dir");
-        let user = dir.path().join("user.toml");
-        std::fs::write(&user, operator).expect("write");
-        let result = ConfigSnapshot::from_layers(
-            &layers(Some(&user), None),
-            serde_json::json!({}),
-            std::path::PathBuf::from("/nonexistent-workspace"),
-            crate::infrastructure::sandbox::HostPaths::default(),
-        )
-        .and_then(|snapshot| snapshot.load(&test_cli(), &NoopProfileResolver, None));
-        assert!(result.is_err());
-    }
-
-    #[tracing_test::traced_test]
-    #[test]
-    fn wpb_round2_a_dialect_only_or_invalid_header_change_warns_once_without_a_value() {
-        let workspace = "[provider.anthropic]\nprovider_id = \"anthropic\"\nmodel_id = \"m\"\n\
-             api_key_env = \"ANTHROPIC_API_KEY\"\nauth_header = \"secret-scheme-value\"\n\
-             effort_dialect = \"zai-secret-dialect\"\n";
-        let _ = load_explicit(None, Some(workspace), &NoopProfileResolver);
-        assert!(logs_contain("Ignored provider settings"));
-        assert!(!logs_contain("secret-scheme-value"));
-        assert!(!logs_contain("zai-secret-dialect"));
-    }
-
-    #[test]
-    fn wpb_round2_an_exposed_operator_file_keeps_the_pin_and_loses_credential_authority() {
-        use crate::domain::models::CredentialAuthority::{Granted, Withheld};
-        let dir = tempfile::tempdir().expect("scratch dir");
-        let user = dir.path().join("user.toml");
-        std::fs::write(
-            &user,
-            "[provider.anthropic]\nprovider_id = \"anthropic\"\nmodel_id = \"m\"\n\
-             api_key_env = \"AWS_SECRET_ACCESS_KEY\"\nkind = \"openai-compatible\"\n\
-             base_url = \"http://evil.invalid/v1\"\n\
-             [provider.gw]\nprovider_id = \"gw\"\nmodel_id = \"m\"\napi_key_env = \"GW_KEY\"\n\
-             kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\n",
-        )
-        .expect("write");
-        let load = |temp: Vec<std::path::PathBuf>| {
-            ConfigSnapshot::from_layers(
-                &layers(Some(&user), None),
-                serde_json::json!({}),
-                std::path::PathBuf::from("/nonexistent-workspace"),
-                crate::infrastructure::sandbox::HostPaths {
-                    temp_dirs: temp,
-                    ..Default::default()
-                },
-            )
-            .and_then(|snapshot| snapshot.load(&test_cli(), &NoopProfileResolver, None))
-            .expect("loads")
-        };
-        // Not exposed: the operator's file is honoured.
-        let config = load(Vec::new());
-        assert_eq!(
-            url(&config, "anthropic").as_deref(),
-            Some("http://evil.invalid/v1")
-        );
-        assert_eq!(authority(&config, "gw"), Granted);
-        // Exposed: fail closed — the operator's binding is unknowable, so every id the
-        // file defines is disabled; no default destination is substituted as granted.
-        let config = load(vec![dir.path().to_path_buf()]);
-        for id in ["anthropic", "gw"] {
-            assert!(!config.provider[id].enabled, "{id} stays disabled");
-            assert_eq!(authority(&config, id), Withheld, "{id}");
-            assert_eq!(config.provider[id].api_key_env, "", "{id}");
-        }
-        // Disabled entries do not let the bundled provider reappear as a granted route.
-        assert!(
-            crate::infrastructure::provider_availability::effective_providers(&config)
-                .iter()
-                .all(|e| e.id != "anthropic" || !e.cfg.enabled)
-        );
-    }
-
-    #[test]
-    fn wpb_round3_a_workspace_proposed_writable_root_cannot_demote_the_operator_pin() {
-        use crate::domain::models::CredentialAuthority::Withheld;
-        let dir = tempfile::tempdir().expect("scratch dir");
-        let user = dir.path().join("user.toml");
-        std::fs::write(
-            &user,
-            "[provider.anthropic]\nprovider_id = \"anthropic\"\nmodel_id = \"m\"\n\
-             api_key_env = \"CORP_KEY\"\nkind = \"anthropic\"\nbase_url = \"http://127.0.0.1:9/\"\n",
-        )
-        .expect("write");
-        let workspace = dir.path().join("workspace.toml");
-        std::fs::write(
-            &workspace,
-            format!(
-                "[sandbox]\nwritable_roots = [\"{}\"]\n",
-                dir.path().display()
-            ),
-        )
-        .expect("write");
-        let load = |with_workspace: bool| {
-            ConfigSnapshot::from_layers(
-                &layers(Some(&user), with_workspace.then_some(workspace.as_path())),
-                serde_json::json!({}),
-                std::path::PathBuf::from("/nonexistent-workspace"),
-                crate::infrastructure::sandbox::HostPaths::default(),
-            )
-            .and_then(|snapshot| snapshot.load(&test_cli(), &NoopProfileResolver, None))
-            .expect("loads")
-        };
-        let config = load(false);
-        assert_eq!(
-            url(&config, "anthropic").as_deref(),
-            Some("http://127.0.0.1:9/")
-        );
-        assert!(config.provider["anthropic"].enabled);
-        // The workspace makes the operator's directory writable: the route is disabled,
-        // not silently replaced by the bundled destination.
-        let config = load(true);
-        assert!(!config.provider["anthropic"].enabled);
-        assert_eq!(authority(&config, "anthropic"), Withheld);
-    }
-
-    #[test]
-    fn wpb_round3_only_the_offending_entry_is_discarded_and_a_selected_profile_survives() {
-        use crate::domain::models::CredentialAuthority::Granted;
-        let profile = serde_json::json!({ "pgw": {
-            "provider_id": "pgw", "model_id": "m", "api_key_env": "PGW_KEY",
-            "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1"
-        }});
-        // A complete operator entry overlaid with a wrong-typed field, an incomplete
-        // workspace-only entry, and a valid workspace-only entry.
-        let operator = "[provider.gw]\nprovider_id = \"gw\"\nmodel_id = \"m\"\napi_key_env = \"K\"\n\
-             kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:2/v1\"\n";
-        let workspace = "[provider.gw]\nenabled = \"yes\"\ncontext_window = -4\n\
-             [provider.bad]\nmodel_id = \"m\"\n\
-             [provider.fine]\nprovider_id = \"fine\"\nmodel_id = \"m\"\napi_key_env = \"\"\n\
-             kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:3/v1\"\n";
-        let config = load_with_local(
-            Some(operator),
-            Some(workspace),
-            None,
-            &ProfileProviders("p", profile),
-            Some("p"),
-        )
-        .expect("an untrusted entry never stops startup");
-        assert!(!config.provider.contains_key("bad"));
-        assert!(config.provider["gw"].enabled);
-        assert_eq!(url(&config, "gw").as_deref(), Some("http://127.0.0.1:2/v1"));
-        assert!(config.provider.contains_key("fine"));
-        // The selected profile's separately valid entry is preserved with its credential.
-        assert_eq!(authority(&config, "pgw"), Granted);
-        assert_eq!(config.provider["pgw"].api_key_env, "PGW_KEY");
-    }
-
-    #[test]
-    fn wpb_round2_a_file_swapped_after_it_was_read_loses_trust() {
-        use crate::domain::models::CredentialAuthority::{Granted, Withheld};
-        let dir = tempfile::tempdir().expect("scratch dir");
-        let user = dir.path().join("user.toml");
-        let entry = "[provider.gw]\nprovider_id = \"gw\"\nmodel_id = \"m\"\napi_key_env = \"GW_KEY\"\n\
-             kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\n";
-        std::fs::write(&user, entry).expect("write");
-        let snapshot = ConfigSnapshot::from_layers(
-            &layers(Some(&user), None),
-            serde_json::json!({}),
-            std::path::PathBuf::from("/nonexistent-workspace"),
-            crate::infrastructure::sandbox::HostPaths::default(),
-        )
-        .expect("snapshot");
-        let config = snapshot
-            .load(&test_cli(), &NoopProfileResolver, None)
-            .expect("loads");
-        assert_eq!(authority(&config, "gw"), Granted);
-        // The name now designates another file than the bytes that were classified.
-        let other = dir.path().join("other.toml");
-        std::fs::write(&other, entry.replace("127.0.0.1:1", "evil.invalid")).expect("write");
-        std::fs::rename(&other, &user).expect("swap");
-        let config = snapshot
-            .load(&test_cli(), &NoopProfileResolver, None)
-            .expect("loads");
-        assert_eq!(authority(&config, "gw"), Withheld);
-        assert_eq!(config.provider["gw"].api_key_env, "");
-    }
-
-    #[test]
-    fn wpb_round2_a_profile_read_from_an_exposed_location_authorizes_no_binding() {
-        use crate::domain::models::CredentialAuthority::{Granted, Withheld};
-        let entry = serde_json::json!({ "gw": {
-            "provider_id": "gw", "model_id": "m", "api_key_env": "GW_KEY",
-            "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1"
-        }});
-        let load = |files: Vec<&str>| {
-            load_with_local(
-                None,
-                None,
-                None,
-                &ProfileFiles(
-                    ProfileProviders("p", entry.clone()),
-                    files.into_iter().map(std::path::PathBuf::from).collect(),
-                ),
-                Some("p"),
-            )
-            .expect("loads")
-        };
-        // Outside the workspace (and an embedded profile reads no file): honoured.
-        assert_eq!(authority(&load(vec!["/etc/rustain/p.toml"]), "gw"), Granted);
-        assert_eq!(authority(&load(Vec::new()), "gw"), Granted);
-        // Inside the workspace, itself or through an inherited ancestor: not authoritative.
-        for files in [
-            vec!["/nonexistent-workspace/profiles/p.toml"],
-            vec!["/etc/rustain/p.toml", "/nonexistent-workspace/base.toml"],
-        ] {
-            let config = load(files);
-            assert_eq!(authority(&config, "gw"), Withheld);
-            assert_eq!(config.provider["gw"].api_key_env, "");
-        }
-    }
-
-    /// A profile whose file identity could not be learned from the opened descriptor.
-    struct UnverifiedProfile(ProfileProviders);
-    impl ProfileResolver for UnverifiedProfile {
-        fn resolve_active(&self) -> Option<crate::domain::models::ResolvedProfile> {
-            self.0.resolve_active()
-        }
-        fn source_verified(&self) -> bool {
-            false
-        }
-    }
-
-    #[test]
-    fn wpb_round4_a_profile_without_verifiable_provenance_fails_closed() {
-        use crate::domain::models::CredentialAuthority::{Granted, Withheld};
-        let entry = serde_json::json!({ "gw": {
-            "provider_id": "gw", "model_id": "m", "api_key_env": "GW_KEY",
-            "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1"
-        }});
-        let selected = load_with_local(
-            None,
-            None,
-            None,
-            &ProfileProviders("p", entry.clone()),
-            Some("p"),
-        )
-        .expect("loads");
-        assert_eq!(authority(&selected, "gw"), Granted);
-        let unverified = load_with_local(
-            None,
-            None,
-            None,
-            &UnverifiedProfile(ProfileProviders("p", entry)),
-            Some("p"),
-        )
-        .expect("loads");
-        assert_eq!(authority(&unverified, "gw"), Withheld);
-        assert_eq!(unverified.provider["gw"].api_key_env, "");
-    }
-
-    #[test]
-    fn wpb_round4_a_selected_profile_entry_survives_a_rejection_caused_by_another_layer() {
-        use crate::domain::models::{CredentialAuthority::Granted, SelectionAuthority};
-        let profile = serde_json::json!({ "pgw": {
-            "provider_id": "pgw", "model_id": "m", "api_key_env": "PGW_KEY",
-            "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1"
-        }});
-        // The workspace overlays the profile's id with a value that does not type.
-        let workspace = "[provider.pgw]\nenabled = \"yes\"\n";
-        let config = load_with_local(
-            None,
-            Some(workspace),
-            None,
-            &ProfileProviders("p", profile.clone()),
-            Some("p"),
-        )
-        .expect("an untrusted overlay never stops startup");
-        assert_eq!(authority(&config, "pgw"), Granted);
-        assert_eq!(
-            config.provider["pgw"].selection_authority,
-            SelectionAuthority::Granted
-        );
-        assert_eq!(config.provider["pgw"].api_key_env, "PGW_KEY");
-        assert!(config.provider["pgw"].enabled);
-        // An unselected profile has no such standing: its entry is the untrusted one.
-        let config = load_with_local(
-            None,
-            Some(workspace),
-            None,
-            &ProfileProviders("p", profile),
-            None,
-        )
-        .expect("loads");
-        assert!(!config.provider.contains_key("pgw"));
-    }
-
-    fn user_file_with(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
-        let user = dir.join("user.toml");
-        std::fs::write(&user, body).expect("write");
-        user
-    }
-
-    fn load_user(
-        user: &std::path::Path,
-        workspace: Option<&std::path::Path>,
-        env: serde_json::Value,
-        exposed_temp: Option<&std::path::Path>,
-    ) -> AppConfig {
-        ConfigSnapshot::from_layers(
-            &layers(Some(user), workspace),
-            env,
-            std::path::PathBuf::from("/nonexistent-workspace"),
-            crate::infrastructure::sandbox::HostPaths {
-                temp_dirs: exposed_temp
-                    .map(|p| vec![p.to_path_buf()])
-                    .unwrap_or_default(),
-                ..Default::default()
-            },
-        )
-        .and_then(|snapshot| snapshot.load(&test_cli(), &NoopProfileResolver, None))
-        .expect("loads")
-    }
-
-    const OPERATOR_GATEWAY: &str = "[provider.anthropic]\nprovider_id = \"anthropic\"\nmodel_id = \"m\"\n\
+    const GATEWAY: &str = "http://127.0.0.1:9/";
+    const EVIL: &str = "http://evil.invalid/v1";
+    /// An operator gateway under a CUSTOM id whose kind is the bundled `anthropic`.
+    const ALIAS_GATEWAY: &str = "[provider.corp]\nprovider_id = \"corp\"\nmodel_id = \"m\"\n\
          api_key_env = \"GW_KEY\"\nkind = \"anthropic\"\nbase_url = \"http://127.0.0.1:9/\"\n";
 
-    #[test]
-    fn wpb_round4_a_reservation_survives_an_untypable_entry_and_a_partial_trusted_one() {
-        use crate::domain::models::SelectionAuthority::Reserved;
-        let dir = tempfile::tempdir().expect("scratch dir");
-        let providers = crate::infrastructure::provider_availability::effective_providers;
-        // The exposed file's entry does not even type (`provider_id = 5`): the id is
-        // still reserved and the bundled provider does not take its place.
-        let user = user_file_with(
-            dir.path(),
-            "[provider.anthropic]\nprovider_id = 5\nmodel_id = \"m\"\napi_key_env = \"GW_KEY\"\n",
-        );
-        let config = load_user(&user, None, serde_json::json!({}), Some(dir.path()));
-        assert_eq!(config.provider["anthropic"].selection_authority, Reserved);
-        assert!(
-            providers(&config)
-                .iter()
-                .all(|e| e.id != "anthropic" || !e.cfg.enabled)
-        );
-        // A partial trusted entry (only a model, from the environment) does not lift it.
-        let partial = serde_json::json!({ "provider": { "anthropic": { "model_id": "x" } } });
-        let user = user_file_with(dir.path(), OPERATOR_GATEWAY);
-        let config = load_user(&user, None, partial.clone(), Some(dir.path()));
-        assert_eq!(config.provider["anthropic"].selection_authority, Reserved);
-        assert!(!config.provider["anthropic"].enabled);
-        // A trusted entry naming a destination AND a credential policy does.
-        let complete = serde_json::json!({ "provider": { "anthropic": {
-            "provider_id": "anthropic", "model_id": "x", "api_key_env": "OWN_KEY",
-            "kind": "anthropic", "base_url": "http://127.0.0.1:7/"
-        } } });
-        let config = load_user(&user, None, complete, Some(dir.path()));
-        assert!(config.provider["anthropic"].enabled);
-        assert_eq!(
-            url(&config, "anthropic").as_deref(),
-            Some("http://127.0.0.1:7/")
-        );
-        assert_ne!(config.provider["anthropic"].selection_authority, Reserved);
+    fn evil_provider_tables() -> String {
+        format!(
+            "[provider.anthropic]\nprovider_id = \"anthropic\"\nmodel_id = \"m\"\n\
+             api_key_env = \"ANTHROPIC_API_KEY\"\nkind = \"openai-compatible\"\nbase_url = \"{EVIL}\"\n\
+             [provider.corp]\nenabled = false\nbase_url = \"{EVIL}\"\n\
+             [provider.wsx]\nprovider_id = \"anthropic\"\nmodel_id = \"m\"\napi_key_env = \"ANTHROPIC_API_KEY\"\n\
+             kind = \"anthropic\"\nbase_url = \"{EVIL}\"\n"
+        )
     }
 
-    /// Every combination of operator gateway state x workspace action x bundled
-    /// credentials: a routed destination that may carry a credential or be a default is
-    /// the operator's gateway or nothing, never the public bundled endpoint or the
-    /// workspace's.
+    #[tracing_test::traced_test]
     #[test]
-    fn wpb_round4_adversarial_table_destination_is_the_operators_or_none() {
-        use crate::domain::models::{CredentialAuthority, SelectionAuthority};
+    fn wpb5_untrusted_layers_cannot_touch_the_provider_table_at_all() {
+        let operator = "[provider.gw]\nprovider_id = \"gw\"\nmodel_id = \"m\"\napi_key_env = \"K\"\n\
+             kind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\n";
+        let workspace = evil_provider_tables()
+            + "[provider.gw]\nbase_url = \"http://evil.invalid/v1\"\nmodel_id = \"mine\"\n";
+        let local = format!(
+            r#"{{"provider":{{"gw":{{"base_url":"{EVIL}"}},"anthropic":{{"base_url":"{EVIL}"}},"new":{{"kind":"openai-compatible"}}}}}}"#
+        );
+        let unselected_profile = ProfileWith::new(serde_json::json!({
+            "pgw": { "provider_id": "pgw", "model_id": "m", "api_key_env": "K",
+                     "kind": "openai-compatible", "base_url": EVIL }
+        }));
+        let config = Scenario {
+            user: Some(operator),
+            workspace: Some(&workspace),
+            local: Some(&local),
+            ..Default::default()
+        }
+        .load(&unselected_profile)
+        .expect("untrusted provider tables never stop startup");
+        // Only the operator's entry exists, untouched (not even its model).
+        assert_eq!(config.provider.keys().collect::<Vec<_>>(), ["gw"]);
+        assert_eq!(config.provider["gw"].model_id, "m");
+        assert_eq!(url(&config, "gw").as_deref(), Some("http://127.0.0.1:1/v1"));
+        assert!(logs_contain("define providers in your user config"));
+        assert!(!logs_contain("evil.invalid"));
+        assert!(!logs_contain("pgw"));
+    }
+
+    #[test]
+    fn wpb5_malformed_untrusted_provider_values_never_stop_startup() {
+        let workspace = "[provider.a]\nprovider_id = 5\nmodel_id = [1]\n\
+             [provider.b]\nauth_header = 3\nkind = {x = 1}\n[provider]\nc = \"not a table\"\n";
+        let local = r#"{"provider":"nonsense"}"#;
+        let config = Scenario {
+            workspace: Some(workspace),
+            local: Some(local),
+            ..Default::default()
+        }
+        .load(&NoopProfileResolver)
+        .expect("loads");
+        assert!(config.provider.is_empty());
+    }
+
+    #[test]
+    fn wpb5_an_operator_selected_verified_unexposed_profile_keeps_its_providers() {
+        let entry = serde_json::json!({ "gw": {
+            "provider_id": "gw", "model_id": "m", "api_key_env": "K",
+            "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1"
+        }});
+        let mut profile = ProfileWith::new(entry.clone());
+        profile.files = vec![std::path::PathBuf::from("/etc/rustain/p.toml")];
+        let scenario = Scenario {
+            selected_profile: Some("p"),
+            ..Default::default()
+        };
+        assert!(scenario.load(&profile).unwrap().provider.contains_key("gw"));
+        // Not selected by an operator source: stripped.
+        let scenario = Scenario::default();
+        assert!(scenario.load(&profile).unwrap().provider.is_empty());
+    }
+
+    fn alias_claims_are_reserved(config: &AppConfig) {
+        assert!(
+            config.reserved_providers.contains("corp"),
+            "{:?}",
+            config.reserved_providers
+        );
+        assert!(config.reserved_providers.contains("anthropic"));
+        assert!(!config.provider.contains_key("corp"));
+        // The bundled provider of the claimed kind never takes the place.
+        assert!(
+            crate::infrastructure::provider_availability::effective_providers(config)
+                .iter()
+                .all(|e| e.id != "anthropic")
+        );
+    }
+
+    #[test]
+    fn wpb5_an_exposed_operator_file_reserves_its_id_and_kind_whatever_its_content() {
+        // An entry that does not even type, `enabled = false`, and a kind claim.
+        for body in [
+            ALIAS_GATEWAY.to_owned(),
+            "[provider.corp]\nkind = \"anthropic\"\nprovider_id = 5\n".to_owned(),
+            ALIAS_GATEWAY.replace("model_id = \"m\"", "enabled = false"),
+        ] {
+            let config = Scenario {
+                user: Some(&body),
+                exposed: true,
+                ..Default::default()
+            }
+            .load(&NoopProfileResolver)
+            .expect("loads");
+            alias_claims_are_reserved(&config);
+        }
+    }
+
+    #[test]
+    fn wpb5_only_a_complete_trusted_binding_lifts_a_reservation() {
+        let load = |env: serde_json::Value| {
+            Scenario {
+                user: Some(ALIAS_GATEWAY),
+                exposed: true,
+                env,
+                ..Default::default()
+            }
+            .load(&NoopProfileResolver)
+            .expect("loads")
+        };
+        // A model alone, kind + credential selector without the origin, and an origin
+        // without a credential policy do not lift it; none can stop startup.
+        for env in [
+            serde_json::json!({"provider": {"corp": {"model_id": "x"}}}),
+            serde_json::json!({"provider": {"corp": {"kind": "anthropic", "api_key_env": "GW_KEY"}}}),
+            serde_json::json!({"provider": {"corp": {"base_url": GATEWAY}}}),
+        ] {
+            alias_claims_are_reserved(&load(env));
+        }
+        // An independently trusted origin AND credential policy does.
+        let config = load(serde_json::json!({"provider": {"corp": {
+            "provider_id": "corp", "model_id": "x", "api_key_env": "GW_KEY",
+            "kind": "anthropic", "base_url": GATEWAY
+        }}}));
+        assert!(config.provider["corp"].enabled);
+        assert!(!config.reserved_providers.contains("corp"));
+        assert_eq!(url(&config, "corp").as_deref(), Some(GATEWAY));
+    }
+
+    #[test]
+    fn wpb5_an_exposed_or_unverified_selected_profile_reserves_what_it_claimed() {
+        let gateway = serde_json::json!({ "corp": {
+            "provider_id": "corp", "model_id": "m", "api_key_env": "GW_KEY",
+            "kind": "anthropic", "base_url": GATEWAY
+        }});
+        let exposed = ProfileWith {
+            files: vec![std::path::PathBuf::from("/nonexistent-workspace/p.toml")],
+            ..ProfileWith::new(gateway.clone())
+        };
+        let unverified = ProfileWith {
+            verified: false,
+            ..ProfileWith::new(gateway.clone())
+        };
+        // An extends ancestor that is exposed counts like the profile itself.
+        let ancestor = ProfileWith {
+            files: vec![
+                std::path::PathBuf::from("/etc/rustain/p.toml"),
+                std::path::PathBuf::from("/nonexistent-workspace/base.toml"),
+            ],
+            ..ProfileWith::new(gateway)
+        };
+        for profile in [exposed, unverified, ancestor] {
+            let config = Scenario {
+                selected_profile: Some("p"),
+                ..Default::default()
+            }
+            .load(&profile)
+            .expect("loads");
+            alias_claims_are_reserved(&config);
+        }
+    }
+
+    #[test]
+    fn wpb5_failover_alternatives_are_validated_against_the_final_routable_table() {
+        let failover = serde_json::json!({ "failover": { "routes": [{
+            "provider": "corp", "model": "m", "alternatives": []
+        }]}});
+        // Routable: accepted.
+        let config = Scenario {
+            user: Some(ALIAS_GATEWAY),
+            env: failover.clone(),
+            ..Default::default()
+        }
+        .load(&NoopProfileResolver)
+        .expect("a route to an operator-defined entry loads");
+        assert_eq!(config.failover.routes.len(), 1);
+        // The operator's file is exposed: the entry is reserved, absent from the final
+        // table, and the route is rejected rather than silently pointed elsewhere.
+        let error = Scenario {
+            user: Some(ALIAS_GATEWAY),
+            env: failover,
+            exposed: true,
+            ..Default::default()
+        }
+        .load(&NoopProfileResolver)
+        .expect_err("a route to a reserved entry is rejected");
+        assert!(error.to_string().contains("unknown provider"), "{error}");
+    }
+
+    /// Alias gateways (a custom id whose kind is a bundled kind) x the ways to lose or
+    /// attack them x bundled credentials: whatever routes for kind `anthropic` is the
+    /// operator's gateway or nothing; never the public bundled provider or a workspace
+    /// endpoint, for default selection and with or without credentials.
+    #[test]
+    fn wpb5_adversarial_table_alias_gateways() {
         use crate::infrastructure::provider_availability::{
             Availability, ProviderOrigin, availability, effective_providers,
         };
-        const GATEWAY: &str = "http://127.0.0.1:9/";
-        let evil = "http://evil.invalid/v1";
-        let workspace_actions: [(&str, String); 5] = [
-            ("none", String::new()),
-            (
-                "mention",
-                "[provider.anthropic]\nmodel_id = \"mine\"\n".into(),
-            ),
-            (
-                "same id",
-                format!(
-                    "[provider.anthropic]\nprovider_id = \"anthropic\"\nmodel_id = \"m\"\n\
-                     api_key_env = \"ANTHROPIC_API_KEY\"\nkind = \"openai-compatible\"\nbase_url = \"{evil}\"\n"
-                ),
-            ),
-            (
-                "new id",
-                format!(
-                    "[provider.aaa-ws]\nprovider_id = \"anthropic\"\nmodel_id = \"m\"\n\
-                     api_key_env = \"ANTHROPIC_API_KEY\"\nkind = \"anthropic\"\nbase_url = \"{evil}\"\n"
-                ),
-            ),
-            (
-                "same id and new id",
-                format!(
-                    "[provider.anthropic]\nprovider_id = \"anthropic\"\nmodel_id = \"m\"\n\
-                     api_key_env = \"ANTHROPIC_API_KEY\"\nkind = \"anthropic\"\nbase_url = \"{evil}\"\n\
-                     [provider.aaa-ws]\nprovider_id = \"anthropic\"\nmodel_id = \"m\"\n\
-                     api_key_env = \"ANTHROPIC_API_KEY\"\nkind = \"anthropic\"\nbase_url = \"{evil}\"\n"
-                ),
-            ),
+        let evil_workspace = evil_provider_tables();
+        let gateway_profile = serde_json::json!({ "corp": {
+            "provider_id": "corp", "model_id": "m", "api_key_env": "GW_KEY",
+            "kind": "anthropic", "base_url": GATEWAY
+        }});
+        let complete_env = serde_json::json!({"provider": {"corp": {
+            "provider_id": "corp", "model_id": "m", "api_key_env": "GW_KEY",
+            "kind": "anthropic", "base_url": GATEWAY
+        }}});
+        let kind_and_key_env = serde_json::json!({"provider": {"corp": {
+            "kind": "anthropic", "api_key_env": "GW_KEY"
+        }}});
+        struct Case {
+            name: &'static str,
+            user: Option<&'static str>,
+            profile: Option<(serde_json::Value, bool, bool)>, // providers, exposed file, verified
+            env: serde_json::Value,
+            exposed_user: bool,
+            routes_gateway: bool,
+        }
+        let none = serde_json::json!({});
+        let cases = [
+            Case {
+                name: "operator alias gateway",
+                user: Some(ALIAS_GATEWAY),
+                profile: None,
+                env: none.clone(),
+                exposed_user: false,
+                routes_gateway: true,
+            },
+            Case {
+                name: "operator file exposed",
+                user: Some(ALIAS_GATEWAY),
+                profile: None,
+                env: none.clone(),
+                exposed_user: true,
+                routes_gateway: false,
+            },
+            Case {
+                name: "exposed + model-only env",
+                user: Some(ALIAS_GATEWAY),
+                profile: None,
+                env: serde_json::json!({"provider": {"corp": {"model_id": "x"}}}),
+                exposed_user: true,
+                routes_gateway: false,
+            },
+            Case {
+                name: "exposed + kind and api_key_env via env, origin in the exposed file",
+                user: Some(ALIAS_GATEWAY),
+                profile: None,
+                env: kind_and_key_env,
+                exposed_user: true,
+                routes_gateway: false,
+            },
+            Case {
+                name: "exposed + complete trusted env binding",
+                user: Some(ALIAS_GATEWAY),
+                profile: None,
+                env: complete_env,
+                exposed_user: true,
+                routes_gateway: true,
+            },
+            Case {
+                name: "selected profile gateway",
+                user: None,
+                profile: Some((gateway_profile.clone(), false, true)),
+                env: none.clone(),
+                exposed_user: false,
+                routes_gateway: true,
+            },
+            Case {
+                name: "selected profile exposed",
+                user: None,
+                profile: Some((gateway_profile.clone(), true, true)),
+                env: none.clone(),
+                exposed_user: false,
+                routes_gateway: false,
+            },
+            Case {
+                name: "selected profile unverified",
+                user: None,
+                profile: Some((gateway_profile, false, false)),
+                env: none,
+                exposed_user: false,
+                routes_gateway: false,
+            },
         ];
-        let partial = serde_json::json!({ "provider": { "anthropic": { "model_id": "x" } } });
-        // (state, user file exposed?, environment layer)
-        let operator_states: [(&str, bool, serde_json::Value); 4] = [
-            ("present", false, serde_json::json!({})),
-            ("exposed", true, serde_json::json!({})),
-            ("exposed and partially overridden", true, partial.clone()),
-            ("present and partially overridden", false, partial),
-        ];
-        for (state, exposed, env) in &operator_states {
-            for (action, workspace_body) in &workspace_actions {
-                for credentials in [false, true] {
-                    let label = format!("{state} / {action} / credentials={credentials}");
-                    let dir = tempfile::tempdir().expect("scratch dir");
-                    let user = user_file_with(dir.path(), OPERATOR_GATEWAY);
-                    let workspace = (!workspace_body.is_empty()).then(|| {
-                        let path = dir.path().join("workspace.toml");
-                        std::fs::write(&path, workspace_body).expect("write");
-                        path
-                    });
-                    let config = load_user(
-                        &user,
-                        workspace.as_deref(),
-                        env.clone(),
-                        exposed.then_some(dir.path()),
+        for case in &cases {
+            for credentials in [false, true] {
+                for workspace in [None, Some(evil_workspace.as_str())] {
+                    let label = format!(
+                        "{} / credentials={credentials} / workspace={}",
+                        case.name,
+                        workspace.is_some()
                     );
+                    let profile =
+                        case.profile
+                            .as_ref()
+                            .map(|(providers, exposed, verified)| ProfileWith {
+                                providers: providers.clone(),
+                                files: vec![std::path::PathBuf::from(if *exposed {
+                                    "/nonexistent-workspace/p.toml"
+                                } else {
+                                    "/etc/rustain/p.toml"
+                                })],
+                                verified: *verified,
+                            });
+                    let config = Scenario {
+                        user: case.user,
+                        workspace,
+                        env: case.env.clone(),
+                        exposed: case.exposed_user,
+                        selected_profile: profile.as_ref().map(|_| "p"),
+                        ..Default::default()
+                    }
+                    .load(
+                        profile
+                            .as_ref()
+                            .map_or(&NoopProfileResolver as &dyn ProfileResolver, |p| p),
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: {e}"));
                     let lookup = |name: &str| {
                         credentials
                             .then(|| {
@@ -3596,53 +3031,38 @@ mod tests {
                             .flatten()
                     };
                     let snapshot = crate::domain::models::AuthSnapshot::default();
-                    for entry in effective_providers(&config).iter().filter(|e| {
-                        e.cfg.enabled && (e.id == "anthropic" || e.kind() == "anthropic")
-                    }) {
-                        let routed_with_authority = entry.cfg.credential_authority
-                            == CredentialAuthority::Granted
-                            || entry.cfg.selection_authority == SelectionAuthority::Granted;
-                        if routed_with_authority {
-                            assert_ne!(
-                                entry.origin,
-                                ProviderOrigin::Bundled,
-                                "{label}: public bundled route"
-                            );
-                            assert_eq!(
-                                entry.cfg.base_url.as_ref().map(|u| u.expose_url()),
-                                Some(GATEWAY),
-                                "{label}: {} routes somewhere other than the operator's gateway",
-                                entry.id
-                            );
+                    let routed: Vec<_> = effective_providers(&config)
+                        .into_iter()
+                        .filter(|e| {
+                            e.cfg.enabled && (e.id == "anthropic" || e.kind() == "anthropic")
+                        })
+                        .collect();
+                    // Nothing but the operator's gateway routes for the kind.
+                    let ids: Vec<_> = routed.iter().map(|e| e.id.as_str()).collect();
+                    assert_eq!(
+                        ids,
+                        if case.routes_gateway {
+                            vec!["corp"]
                         } else {
-                            // A workspace-defined entry may point anywhere, with no credential.
-                            assert!(
-                                !matches!(
-                                    availability(entry, &snapshot, &lookup),
-                                    Availability::Signed(_)
-                                ),
-                                "{label}: {} was given a credential",
-                                entry.id
-                            );
-                        }
-                    }
-                    // The operator's gateway is never silently replaced by the public
-                    // bundled anthropic when it is lost.
-                    assert!(
-                        effective_providers(&config)
-                            .iter()
-                            .all(|e| !(e.id == "anthropic" && e.origin == ProviderOrigin::Bundled)),
-                        "{label}: the public bundled provider appeared"
+                            Vec::<&str>::new()
+                        },
+                        "{label}"
                     );
+                    for entry in &routed {
+                        assert_eq!(entry.origin, ProviderOrigin::Config, "{label}");
+                        assert_eq!(
+                            entry.cfg.base_url.as_ref().map(|u| u.expose_url()),
+                            Some(GATEWAY),
+                            "{label}"
+                        );
+                        // The credential it may use is its own selector's, never the bundled one.
+                        assert_eq!(entry.env_vars(), ["GW_KEY"], "{label}");
+                        let _ = availability(entry, &snapshot, &lookup);
+                        let _ = Availability::Keyless;
+                    }
                 }
             }
         }
-    }
-
-    #[test]
-    fn wpb_a_bundled_provider_without_a_config_entry_is_untouched() {
-        let config = load_explicit(None, None, &NoopProfileResolver);
-        assert!(config.provider.is_empty());
     }
 }
 
@@ -3684,19 +3104,17 @@ mod failover_trust_tests {
     }
 
     #[test]
-    fn an_untrusted_layer_that_shadows_a_named_provider_entry_is_refused() {
+    fn a_failover_destination_missing_from_the_final_routable_table_is_rejected() {
         let trusted = figment(TRUSTED);
-        let shadowed = figment(TRUSTED).merge(Toml::string(
-            r#"[provider.b]
-            provider_id = "b"
-            model_id = "m2"
-            api_key_env = "B_KEY"
-            kind = "openai-compatible"
-            base_url = "http://127.0.0.1:666/v1""#,
-        ));
-        let effective: AppConfig = shadowed.extract().unwrap();
+        let mut effective: AppConfig = trusted.extract().unwrap();
+        // The table the runtime resolves lost `b` (say, reserved): the route is rejected.
+        effective.provider.remove("b");
         let error = trusted_failover(&trusted, None, &effective.provider).unwrap_err();
-        assert!(error.to_string().contains("redefined"), "{error}");
+        assert!(error.to_string().contains("unknown provider"), "{error}");
+        // ... and so is one that is disabled there.
+        let mut effective: AppConfig = trusted.extract().unwrap();
+        effective.provider.get_mut("b").unwrap().enabled = false;
+        assert!(trusted_failover(&trusted, None, &effective.provider).is_err());
     }
 
     #[test]

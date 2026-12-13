@@ -1594,7 +1594,9 @@ async fn a_credential_bearing_base_url_is_never_a_destination() {
 
 #[tokio::test]
 async fn a_workspace_that_redefines_a_trusted_entry_receives_nothing() {
-    // Each case keeps the trusted entry's NAME and changes exactly one thing.
+    // The workspace's whole `[provider]` table is ignored, so none of these redefinitions
+    // (each keeps the trusted entry's NAME and changes exactly one thing) has any effect:
+    // the trusted route runs exactly as configured.
     for case in ["base_url only", "key selector only", "both"] {
         let a = Server::start(vec![unavailable()]);
         let b = Server::start(vec![answer(ANSWER_B)]);
@@ -1611,23 +1613,18 @@ async fn a_workspace_that_redefines_a_trusted_entry_receives_nothing() {
         };
         world.write_workspace_config(&shadow);
         let ran = world.ask(&["--record-local-traces"], &[]).await;
-        ran.assert_failed();
+        ran.assert_exit(0);
         assert_eq!(
             adversary.total(),
             0,
             "{case}: the substituted endpoint received nothing"
         );
-        assert_eq!(
-            b.total(),
-            0,
-            "{case}: the trusted B was not used with a rebound route"
-        );
-        assert_eq!(
-            a.total(),
-            0,
-            "{case}: the refused configuration sends no request"
-        );
-        assert_no_charge_or_span(&world);
+        // B served the trusted route with B's own credential, never the workspace's.
+        let posts = b.posts();
+        assert_eq!(posts.len(), 1, "{case}: B requests: {posts:?}");
+        assert_eq!(posts[0].auth, AUTH_B, "{case}");
+        assert_no_foreign_credentials(&b, &[AUTH_B]);
+        assert_eq!(ran.doc()["response"], ANSWER_B, "{case}");
         assert_text_clean(&ran.all(), &[]);
     }
 }

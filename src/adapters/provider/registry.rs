@@ -32,8 +32,6 @@ pub struct ProviderRegistry {
     locked: RwLock<BTreeMap<String, crate::domain::models::provider::LockedProvider>>,
     discovery: RwLock<HashMap<String, crate::domain::models::provider::DiscoveryStatus>>,
     sign_in_hints: RwLock<HashMap<String, String>>,
-    /// Ids of providers only an untrusted layer defines: never chosen on the user's behalf.
-    withheld: RwLock<std::collections::BTreeSet<String>>,
     catalog_update: RwLock<()>,
 }
 
@@ -45,7 +43,6 @@ impl ProviderRegistry {
             locked: RwLock::new(BTreeMap::new()),
             discovery: RwLock::new(HashMap::new()),
             sign_in_hints: RwLock::new(HashMap::new()),
-            withheld: RwLock::new(std::collections::BTreeSet::new()),
             catalog_update: RwLock::new(()),
         }
     }
@@ -258,16 +255,6 @@ impl ProviderRegistry {
             .collect()
     }
 
-    /// The providers startup probes and doctor checks may contact: every registered
-    /// provider except workspace-defined ones, which are not contacted before the user
-    /// selects them.
-    pub fn iter_probeable_arcs(&self) -> Vec<(String, Arc<dyn StreamingProvider>)> {
-        self.iter_provider_arcs()
-            .into_iter()
-            .filter(|(id, _)| !self.is_withheld(id))
-            .collect()
-    }
-
     /// Return provider-level descriptors for UI display.
     /// Uses stored health status from `update_health()`.
     pub fn list_providers(&self) -> Vec<ProviderDescriptor> {
@@ -288,42 +275,12 @@ impl ProviderRegistry {
                     provider_id: pid.clone(),
                     healthy: *health.get(&pid).unwrap_or(&true),
                     model_count: models.len(),
-                    display_name: {
-                        let name = crate::adapters::cli::auth::providers::lookup(&pid)
-                            .map(|meta| meta.display_name.to_owned())
-                            .unwrap_or_else(|| pid.clone());
-                        if self.is_withheld(&pid) {
-                            format!("{name} (workspace-defined, no credential)")
-                        } else {
-                            name
-                        }
-                    },
+                    display_name: crate::adapters::cli::auth::providers::lookup(&pid)
+                        .map(|meta| meta.display_name.to_owned())
+                        .unwrap_or(pid),
                 }
             })
             .collect()
-    }
-
-    /// Record whether `id` is a workspace-defined entry (no credential authority).
-    pub fn set_withheld(&self, id: &str, withheld: bool) {
-        let mut set = self
-            .withheld
-            .write()
-            .expect("ProviderRegistry withheld lock poisoned");
-        if withheld {
-            set.insert(id.to_owned());
-        } else {
-            set.remove(id);
-        }
-    }
-
-    /// Whether `id` is workspace-defined: it may be selected explicitly, by a
-    /// provider-qualified choice, and is never picked, probed or fallen back to
-    /// on the user's behalf.
-    pub fn is_withheld(&self, id: &str) -> bool {
-        self.withheld
-            .read()
-            .expect("ProviderRegistry withheld lock poisoned")
-            .contains(id)
     }
 
     /// Return the set of provider IDs currently registered.
@@ -363,9 +320,7 @@ impl ProviderRegistry {
             }
         }
 
-        // A bare model id never resolves to a workspace-defined provider: only a
-        // provider-qualified choice (`prefer`) can reach one.
-        for (id, provider) in providers.iter().filter(|(id, _)| !self.is_withheld(id)) {
+        for (id, provider) in providers.iter() {
             if provider
                 .list_models()
                 .iter()
@@ -407,64 +362,5 @@ mod story21_9_tests {
         assert!(!registry.is_locked("anthropic"), "only the named provider");
         registry.unlock("openai");
         assert!(!registry.is_locked("openai"));
-    }
-}
-
-#[cfg(test)]
-mod withheld_tests {
-    use super::*;
-    use crate::adapters::noop::ModelsProvider;
-
-    #[test]
-    fn a_bare_model_id_never_resolves_to_a_workspace_defined_provider() {
-        let registry = ProviderRegistry::new();
-        // `a-ws` sorts before `z-real` and serves the same model id.
-        registry.register(Box::new(ModelsProvider::new("a-ws", &["shared"])));
-        registry.register(Box::new(ModelsProvider::new("z-real", &["shared"])));
-        registry.set_withheld("a-ws", true);
-        assert_eq!(
-            registry.get_model_provider("shared", None).as_deref(),
-            Some("z-real")
-        );
-        // Only the workspace-defined provider serves it: nothing resolves on its own.
-        registry.register(Box::new(ModelsProvider::new("a-ws", &["only-here"])));
-        assert_eq!(registry.get_model_provider("only-here", None), None);
-        // A provider-qualified (explicit) choice still reaches it.
-        assert_eq!(
-            registry
-                .get_model_provider("only-here", Some("a-ws"))
-                .as_deref(),
-            Some("a-ws")
-        );
-    }
-
-    #[test]
-    fn probing_skips_workspace_defined_providers() {
-        let registry = ProviderRegistry::new();
-        registry.register(Box::new(ModelsProvider::new("ws", &["m"])));
-        registry.register(Box::new(ModelsProvider::new("own", &["m"])));
-        registry.set_withheld("ws", true);
-        let ids: Vec<_> = registry
-            .iter_probeable_arcs()
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
-        assert_eq!(ids, ["own"]);
-    }
-
-    #[test]
-    fn the_descriptor_marks_a_workspace_defined_provider() {
-        let registry = ProviderRegistry::new();
-        registry.register(Box::new(ModelsProvider::new("ws", &["m"])));
-        registry.register(Box::new(ModelsProvider::new("own", &["m"])));
-        registry.set_withheld("ws", true);
-        let names: std::collections::BTreeMap<_, _> = registry
-            .list_providers()
-            .into_iter()
-            .map(|p| (p.provider_id, p.display_name))
-            .collect();
-        assert_eq!(names["ws"], "ws (workspace-defined, no credential)");
-        assert_eq!(names["own"], "own");
-        assert!(registry.is_withheld("ws") && !registry.is_withheld("own"));
     }
 }

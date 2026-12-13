@@ -586,8 +586,6 @@ pub(crate) fn stubai(base: &str) -> ProviderConfig {
         model_filter: vec!["*".into()],
         cache_ttl_seconds: 0,
         effort_dialect: None,
-        credential_authority: Default::default(),
-        selection_authority: Default::default(),
     }
 }
 

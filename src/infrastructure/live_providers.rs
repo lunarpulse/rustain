@@ -78,13 +78,8 @@ pub(crate) fn gate_entry(
             router_message,
         };
     }
-    let built = if entry.follows_bundled_policy() && entry.kind() == "anthropic" {
-        let model = if entry.origin == ProviderOrigin::Bundled {
-            app_config.model.as_str()
-        } else {
-            cfg.model_id.as_str()
-        };
-        crate::infrastructure::startup::build_anthropic_provider_from_env(model)
+    let built = if entry.origin == ProviderOrigin::Bundled && entry.kind() == "anthropic" {
+        crate::infrastructure::startup::build_anthropic_provider_from_env(app_config)
             .map_err(|error| ProviderError::Other(error.to_string()))
     } else {
         provider_factory::build_provider_for_config(id, cfg)
@@ -123,10 +118,7 @@ pub(crate) fn gate_entry(
 /// Whether a built entry's live roster is discovered (`ollama` serves its
 /// configured list only).
 pub(crate) fn discovers(entry: &EffectiveProvider) -> bool {
-    // A workspace-defined endpoint is never contacted on its own at startup.
-    entry.cfg.discover_models
-        && entry.kind() != "ollama"
-        && entry.cfg.credential_authority == crate::domain::models::CredentialAuthority::Granted
+    entry.cfg.discover_models && entry.kind() != "ollama"
 }
 
 /// Registers a gated entry. A built provider leaves the locked lists and starts
@@ -284,11 +276,6 @@ impl LiveProviders {
             let mut discovery = Vec::clone(&self.discovery.load());
             let mut catalogue = Vec::clone(&self.catalogue.load());
             for (entry, gated) in &mut gated {
-                self.registry.set_withheld(
-                    &entry.id,
-                    entry.cfg.selection_authority
-                        != crate::domain::models::SelectionAuthority::Granted,
-                );
                 apply_gated(&self.registry, &self.router, &entry.id, gated);
                 let (entry, gated) = (&*entry, &*gated);
                 match gated {
@@ -398,9 +385,6 @@ impl crate::domain::ports::ProviderInfoPort for LiveProviders {
     }
     fn list_providers(&self) -> Vec<crate::domain::models::provider::ProviderDescriptor> {
         self.registry.list_providers()
-    }
-    fn is_workspace_defined(&self, provider_id: &str) -> bool {
-        self.registry.is_withheld(provider_id)
     }
     fn list_models_by_provider(
         &self,

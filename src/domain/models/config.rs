@@ -66,41 +66,6 @@ impl<'de> Deserialize<'de> for EffortDialect {
     }
 }
 
-/// Whether a provider entry may be given a credential the user holds: an env
-/// variable it names, or a stored login. Set by the configuration loader only,
-/// never read from a file: an entry that only a workspace, local-override or
-/// unselected-profile layer defines is `Withheld`, so it can neither reach a
-/// stored login nor a credential variable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CredentialAuthority {
-    /// Defined or pinned by operator-owned layers, the bundled table or an
-    /// operator-selected profile.
-    #[default]
-    Granted,
-    /// Defined by untrusted layers alone: no credential of any kind.
-    Withheld,
-}
-
-/// Whether the loader lets a provider entry be picked on the user's behalf, kept
-/// apart from [`CredentialAuthority`] (whether its credential may be used). Never
-/// read from a file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SelectionAuthority {
-    /// May be the default provider of an interactive, headless or daemon session:
-    /// defined by the operator layers, an operator-selected profile, or the bundled
-    /// table itself.
-    #[default]
-    Granted,
-    /// Selectable only explicitly: a workspace-defined entry, or a workspace MENTION
-    /// of a bundled id (whose bundled binding keeps its credential authority but
-    /// whose mention cannot reorder the defaults).
-    Withheld,
-    /// The operator's binding for this id was lost (its file is writable by the
-    /// agent): the id is disabled for routing whatever the other layers contain, and
-    /// it still claims its id and kind so the bundled provider does not take its place.
-    Reserved,
-}
-
 /// Configuration for a single LLM provider.
 ///
 /// `api_key_env` names an environment variable — the adapter reads
@@ -147,12 +112,6 @@ pub struct ProviderConfig {
     /// a built-in kind keeps its own dialect.
     #[serde(default)]
     pub effort_dialect: Option<EffortDialect>,
-    /// Loader-assigned, never serialized: see [`CredentialAuthority`].
-    #[serde(skip)]
-    pub credential_authority: CredentialAuthority,
-    /// Loader-assigned, never serialized: see [`SelectionAuthority`].
-    #[serde(skip)]
-    pub selection_authority: SelectionAuthority,
 }
 
 impl ProviderConfig {
@@ -1045,6 +1004,12 @@ pub struct AppConfig {
     /// workspace-chosen profile. `None` = channel approvals are off.
     #[serde(skip)]
     pub operator_channel_approval_recipient: Option<String>,
+    /// Provider ids and kinds an operator-owned source claimed but whose file the agent
+    /// can write (or whose provenance cannot be verified): disabled for routing, and
+    /// the bundled provider of a reserved id or kind never takes the place. Loader-set,
+    /// never read from a file.
+    #[serde(skip)]
+    pub reserved_providers: std::collections::BTreeSet<String>,
 }
 
 /// Effort settings from operator-owned configuration layers.
@@ -1267,6 +1232,7 @@ impl Default for AppConfig {
             effort: Default::default(),
             models: Default::default(),
             operator_effort: Default::default(),
+            reserved_providers: Default::default(),
             operator_channel_approval_recipient: None,
         }
     }

@@ -95,8 +95,6 @@ fn config(id: &str, kind: &str, key: &str, url: Option<String>) -> ProviderConfi
         model_filter: vec!["*".into()],
         cache_ttl_seconds: 3600,
         effort_dialect: None,
-        credential_authority: Default::default(),
-        selection_authority: Default::default(),
     }
 }
 
@@ -1692,69 +1690,4 @@ async fn failed_cache_write_never_lets_remerge_resurrect_an_older_roster() {
         ids(layer.registry.list_models_by_provider("openai")),
         ["gpt-new"]
     );
-}
-
-/// A provider entry only a workspace layer defines is selectable by the user, never
-/// selected for them, and no conversation data (nor any discovery request) reaches its
-/// endpoint on its own, even when no bundled credential exists.
-#[tokio::test]
-#[serial]
-async fn workspace_defined_endpoint_is_never_selected_or_contacted_automatically() {
-    use rustain::domain::models::CredentialAuthority;
-    let _world = World::new();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let url = format!("http://{}/v1", listener.local_addr().unwrap());
-    let mut entry = config("gw", "openai-compatible", "", Some(url));
-    entry.credential_authority = CredentialAuthority::Withheld;
-    entry.selection_authority = rustain::domain::models::SelectionAuthority::Withheld;
-    let mut cfg = AppConfig::default();
-    cfg.provider.insert("gw".into(), entry);
-    let layer = init_provider_layer(&cfg);
-    // Selectable (registered), but neither active nor discovered.
-    assert_ne!(layer.active_id, "gw");
-    assert_ne!(layer.router.active_delegate_id(), "gw");
-    assert!(layer.registry.provider_ids().contains("gw"));
-    assert!(
-        layer
-            .discovery_targets
-            .iter()
-            .all(|t| t.provider_id != "gw")
-    );
-    // Whatever the user asks of the active provider cannot reach the endpoint.
-    assert!(layer.router.get_provider("gw").is_some());
-    assert!(matches!(
-        listener.accept(),
-        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
-    ));
-}
-
-/// Selection authority is separate from credential authority: whatever sorts first,
-/// the default of a headless or daemon turn is the operator's entry, never a
-/// workspace-defined one.
-#[tokio::test]
-#[serial]
-async fn the_default_provider_is_the_operators_ahead_of_any_workspace_defined_entry() {
-    use rustain::domain::models::{CredentialAuthority, SelectionAuthority};
-    let _world = World::new();
-    let mut workspace = config(
-        "aaa-ws",
-        "openai-compatible",
-        "",
-        Some("http://127.0.0.1:1/v1".into()),
-    );
-    workspace.credential_authority = CredentialAuthority::Withheld;
-    workspace.selection_authority = SelectionAuthority::Withheld;
-    let operator = config(
-        "zz-operator",
-        "openai-compatible",
-        "",
-        Some("http://127.0.0.1:2/v1".into()),
-    );
-    let mut cfg = AppConfig::default();
-    cfg.provider.insert("aaa-ws".into(), workspace);
-    cfg.provider.insert("zz-operator".into(), operator);
-    let layer = init_provider_layer(&cfg);
-    assert_eq!(layer.active_id, "zz-operator");
-    assert_eq!(layer.router.active_delegate_id(), "zz-operator");
 }

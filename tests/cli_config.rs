@@ -57,20 +57,27 @@ impl ProfileResolver for TestProfileResolver {
 #[test]
 #[serial]
 fn p0_1a_file_layer_base_url_userinfo_stripped() {
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.toml");
-    std::fs::write(
-        &config_path,
-        r#"[provider.test]
-provider_id = "test"
-model_id = "test-model"
-api_key_env = "ANTHROPIC_API_KEY"
-base_url = "https://user:SECRET-TOK@api.example.com/v1"
-"#,
-    )
-    .unwrap();
+    // The entry reaches the loader through the operator-owned environment layer: a config
+    // file in a temp directory is agent-writable and so does not route providers.
+    let entry = [
+        ("RUSTAIN_PROVIDER__TEST__PROVIDER_ID", "test"),
+        ("RUSTAIN_PROVIDER__TEST__MODEL_ID", "test-model"),
+        ("RUSTAIN_PROVIDER__TEST__API_KEY_ENV", "ANTHROPIC_API_KEY"),
+        (
+            "RUSTAIN_PROVIDER__TEST__BASE_URL",
+            "https://user:SECRET-TOK@api.example.com/v1",
+        ),
+    ];
+    for (name, value) in entry {
+        unsafe { std::env::set_var(name, value) };
+    }
+    let _entry_cleanup = scopeguard::guard((), |_| {
+        for (name, _) in entry {
+            unsafe { std::env::remove_var(name) };
+        }
+    });
 
-    let cli = cli_from(&["rustain", "--config-file", config_path.to_str().unwrap()]);
+    let cli = cli_from(&["rustain"]);
     let noop = rustain::adapters::profile_resolver::noop::NoopProfileResolver;
     let config = rustain::infrastructure::config::try_load(&cli, &noop).unwrap();
     let display = config_cmd::ConfigDisplay::from_config(&config, None);
@@ -320,8 +327,6 @@ fn p0_3c_provider_ctor_count_armed() {
         model_filter: vec![],
         cache_ttl_seconds: 3600,
         effort_dialect: None,
-        credential_authority: Default::default(),
-        selection_authority: Default::default(),
     };
 
     unsafe { std::env::set_var("NONEXISTENT_API_KEY_FOR_TEST", "sk-test-fake") };
@@ -673,30 +678,25 @@ fn p0_7b_config_subcommands_exist() {
 #[test]
 #[serial]
 fn p0_8a_env_injection_base_url_userinfo_stripped() {
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.toml");
-    std::fs::write(
-        &config_path,
-        r#"[provider.envtest]
-provider_id = "envtest"
-model_id = "test-model"
-api_key_env = "TEST_KEY"
-base_url = "https://clean.example.com/v1"
-"#,
-    )
-    .unwrap();
-
-    unsafe {
-        std::env::set_var(
+    let entry = [
+        ("RUSTAIN_PROVIDER__ENVTEST__PROVIDER_ID", "envtest"),
+        ("RUSTAIN_PROVIDER__ENVTEST__MODEL_ID", "test-model"),
+        ("RUSTAIN_PROVIDER__ENVTEST__API_KEY_ENV", "TEST_KEY"),
+        (
             "RUSTAIN_PROVIDER__ENVTEST__BASE_URL",
             "https://user:ENV-SECRET-9X@injected.example.com/v1",
-        );
+        ),
+    ];
+    for (name, value) in entry {
+        unsafe { std::env::set_var(name, value) };
     }
-    let _cleanup = scopeguard::guard((), |_| unsafe {
-        std::env::remove_var("RUSTAIN_PROVIDER__ENVTEST__BASE_URL");
+    let _cleanup = scopeguard::guard((), |_| {
+        for (name, _) in entry {
+            unsafe { std::env::remove_var(name) };
+        }
     });
 
-    let cli = cli_from(&["rustain", "--config-file", config_path.to_str().unwrap()]);
+    let cli = cli_from(&["rustain"]);
     let noop = rustain::adapters::profile_resolver::noop::NoopProfileResolver;
     let config = rustain::infrastructure::config::try_load(&cli, &noop).unwrap();
 

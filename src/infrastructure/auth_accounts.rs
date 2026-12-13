@@ -193,12 +193,9 @@ pub fn describe(
 ) -> ProviderAccounts {
     let entries = super::provider_availability::effective_providers(app);
     let reading = |enabled: bool| {
-        entries.iter().find(|entry| {
-            entry.cfg.enabled == enabled
-                && entry.rows_key() == provider
-                && entry.cfg.credential_authority
-                    == crate::domain::models::CredentialAuthority::Granted
-        })
+        entries
+            .iter()
+            .find(|entry| entry.cfg.enabled == enabled && entry.rows_key() == provider)
     };
     let (entry, disabled) = (reading(true), reading(false));
     let meta = crate::adapters::cli::auth::providers::lookup(provider);
@@ -412,8 +409,6 @@ mod tests {
             model_filter: vec![],
             cache_ttl_seconds: 0,
             effort_dialect: None,
-            credential_authority: Default::default(),
-            selection_authority: Default::default(),
         }
     }
 

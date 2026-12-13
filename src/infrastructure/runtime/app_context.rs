@@ -52,10 +52,6 @@ impl<'a> ProviderInfoPort for AppContext<'a> {
         self.app_state.provider_registry.list_providers()
     }
 
-    fn is_workspace_defined(&self, provider_id: &str) -> bool {
-        self.app_state.provider_registry.is_withheld(provider_id)
-    }
-
     fn list_locked_providers(&self) -> Vec<crate::domain::models::provider::LockedProvider> {
         self.app_state.provider_registry.list_locked()
     }
