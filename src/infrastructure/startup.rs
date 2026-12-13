@@ -385,7 +385,7 @@ pub async fn run() -> Result<()> {
     //
     // Pass 1: bootstrap config with NoopProfileResolver to discover active_profile name
     let noop = crate::adapters::profile_resolver::noop::NoopProfileResolver;
-    let config_snapshot = config::ConfigSnapshot::capture(&cli)?;
+    let config_snapshot = exit_on_exposed_source(config::ConfigSnapshot::capture(&cli))?;
     let bootstrap_config =
         exit_on_exposed_source(config_snapshot.load(&cli, &noop, cli_config_overrides.as_ref()))?;
 
@@ -440,24 +440,17 @@ pub async fn run() -> Result<()> {
         }) => {
             // AC-6 fallback: profile not found -> fall back to coding + emit warning
             tracing::warn!("Profile '{}' not found; falling back to 'coding'", name);
-            let fallback =
-                match crate::adapters::profile_resolver::toml_resolver::TomlProfileResolver::new(
-                    "coding",
-                    profiles_dir.clone(),
-                ) {
-                    Ok(r) => r,
-                    Err(fallback_err) => {
-                        tracing::error!(
-                            "Critical: coding profile fallback failed: {}",
-                            fallback_err
-                        );
-                        eprintln!(
-                            "Critical: built-in 'coding' profile failed to load: {}",
-                            fallback_err
-                        );
-                        std::process::exit(2);
-                    }
-                };
+            let fallback = match resolve("coding", profiles_dir.clone()) {
+                Ok(r) => r,
+                Err(fallback_err) => {
+                    tracing::error!("Critical: coding profile fallback failed: {}", fallback_err);
+                    eprintln!(
+                        "Critical: built-in 'coding' profile failed to load: {}",
+                        fallback_err
+                    );
+                    std::process::exit(2);
+                }
+            };
             let notices = vec![format!(
                 "Profile '{}' not found in any search path; falling back to 'coding'",
                 name
@@ -3704,9 +3697,9 @@ async fn dispatch_export(
 
 /// An operator-owned config file or profile the agent can write is refused: exit 2 with
 /// the one fixed message, never a partial load.
-fn exit_on_exposed_source(
-    loaded: Result<crate::domain::models::AppConfig, crate::domain::errors::DomainError>,
-) -> Result<crate::domain::models::AppConfig, crate::domain::errors::DomainError> {
+fn exit_on_exposed_source<T>(
+    loaded: Result<T, crate::domain::errors::DomainError>,
+) -> Result<T, crate::domain::errors::DomainError> {
     use crate::domain::errors::{ConfigError, DomainError};
     if let Err(DomainError::Config(ConfigError::Extract { reason })) = &loaded {
         if config::FATAL_SOURCE_MESSAGES.contains(&reason.as_str()) {

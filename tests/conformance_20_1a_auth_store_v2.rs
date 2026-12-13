@@ -788,7 +788,12 @@ fn auth_command(tmp: &Path, verb: &str) -> assert_cmd::Command {
         .args(["auth", verb, "--json"])
         .current_dir(tmp)
         .env("RUSTAIN_DATA_DIR", tmp)
-        .env("RUSTAIN_CONFIG_DIR", tmp.join("config"))
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must already exist.
+            let dir = tmp.join("config");
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        })
         .env("HOME", tmp)
         .env_remove("RUSTAIN_CONFIG");
     // Deliberately explicit: do not let the invoking shell select any provider.
@@ -966,7 +971,12 @@ async fn k12_stale_only_status_and_anthropic_construction_are_available() {
         .args(["auth", "status"])
         .current_dir(tmp.path())
         .env("RUSTAIN_DATA_DIR", tmp.path())
-        .env("RUSTAIN_CONFIG_DIR", tmp.path().join("config"));
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must already exist.
+            let dir = tmp.path().join("config");
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        });
     for name in PROVIDER_ENV {
         human.env_remove(name);
     }

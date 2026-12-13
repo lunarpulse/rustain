@@ -57,6 +57,9 @@ pub struct FileSystemProfileSource {
     read: std::cell::RefCell<Vec<PathBuf>>,
     /// Set when a file was read without learning which file the descriptor really was.
     unverified: std::cell::Cell<bool>,
+    /// The profile the operator selected, resolved strictly (see `get`); `None` for
+    /// `init` and for anything that only reads profiles as data.
+    selected: Option<String>,
     /// Set when a profile file is PRESENT (a dangling symlink included) but cannot be
     /// read: the built-in profile of the same name must never stand in for it.
     unreadable: std::cell::Cell<bool>,
@@ -70,7 +73,14 @@ impl FileSystemProfileSource {
             read: std::cell::RefCell::new(Vec::new()),
             unverified: std::cell::Cell::new(false),
             unreadable: std::cell::Cell::new(false),
+            selected: None,
         }
+    }
+
+    /// Resolve `name`, the operator's selection, strictly.
+    fn strict_for(mut self, name: &str) -> Self {
+        self.selected = Some(name.to_owned());
+        self
     }
 
     /// Read through ONE descriptor and record, with the name, the path of the file that
@@ -100,12 +110,6 @@ impl FileSystemProfileSource {
         self.read.borrow_mut().push(path.to_path_buf());
     }
 
-    /// Whether a directory entry exists at all, a dangling symlink included (`exists()`
-    /// follows links and would call it absent).
-    fn present(path: &std::path::Path) -> bool {
-        std::fs::symlink_metadata(path).is_ok()
-    }
-
     /// Whether every file read was bound to its descriptor.
     fn verified(&self) -> bool {
         !self.unverified.get()
@@ -123,57 +127,50 @@ impl LoaderProfileSource for FileSystemProfileSource {
             return None;
         }
 
-        let user_path = self.config_dir.join(format!("{name}.toml"));
-        if Self::present(&user_path) {
-            match self.read_opened(&user_path) {
-                Ok(content) => {
-                    if content.len() > MAX_PROFILE_SIZE {
-                        tracing::warn!(
-                            "Profile at {:?} exceeds 1 MB limit ({} bytes), falling back to embedded",
-                            user_path,
-                            content.len()
-                        );
-                    } else {
-                        self.record(&user_path);
-                        return Some(content);
-                    }
-                }
+        // The profile the operator selected is resolved strictly: only a genuine NotFound
+        // lets the lookup move to the next source; anything else (permission denied, a
+        // dangling link, an unreadable or non-UTF-8 or oversized file) refuses the load
+        // rather than substituting the built-in profile of the same name.
+        let strict = self.selected.as_deref() == Some(name);
+        let candidates = [
+            (self.config_dir.join(format!("{name}.toml")), "profile"),
+            (
+                self.config_dir
+                    .join("community")
+                    .join(format!("{name}.toml")),
+                "community profile",
+            ),
+        ];
+        for (path, what) in candidates {
+            match std::fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => {
                     self.unreadable.set(true);
+                    tracing::warn!("Cannot inspect {what} at {:?}: {e}", path);
+                    continue;
+                }
+                Ok(_) => {}
+            }
+            match self.read_opened(&path) {
+                Ok(content) if content.len() > MAX_PROFILE_SIZE => {
+                    if strict {
+                        self.unreadable.set(true);
+                    }
                     tracing::warn!(
-                        "Failed to read profile at {:?}: {}. Falling back to embedded catalog.",
-                        user_path,
-                        e
+                        "{what} at {:?} exceeds 1 MB limit ({} bytes), falling back to embedded",
+                        path,
+                        content.len()
                     );
                 }
-            }
-        }
-
-        // 2. Community dir fallback (Story 8.6b)
-        let community_path = self
-            .config_dir
-            .join("community")
-            .join(format!("{name}.toml"));
-        if Self::present(&community_path) {
-            match self.read_opened(&community_path) {
                 Ok(content) => {
-                    if content.len() > MAX_PROFILE_SIZE {
-                        tracing::warn!(
-                            "Community profile at {:?} exceeds 1 MB limit ({} bytes), falling back to embedded",
-                            community_path,
-                            content.len()
-                        );
-                    } else {
-                        self.record(&community_path);
-                        return Some(content);
-                    }
+                    self.record(&path);
+                    return Some(content);
                 }
                 Err(e) => {
                     self.unreadable.set(true);
                     tracing::warn!(
-                        "Failed to read community profile at {:?}: {}. Falling back to embedded catalog.",
-                        community_path,
-                        e
+                        "Failed to read {what} at {:?}: {e}. Falling back to embedded catalog.",
+                        path
                     );
                 }
             }
@@ -248,6 +245,11 @@ impl TomlProfileResolver {
         tolerate_uncompiled_channel: bool,
     ) -> Result<Self, ProfileError> {
         let source = FileSystemProfileSource::new(config_dir.clone());
+        let source = if tolerate_uncompiled_channel {
+            source
+        } else {
+            source.strict_for(active_name)
+        };
         let catalog = AdapterCatalog;
         let loader = ProfileLoader::new(&catalog, &source);
         let mut resolved = if tolerate_uncompiled_channel {
@@ -640,6 +642,65 @@ mod tests {
         let tmpdir = make_tempdir();
         let result = TomlProfileResolver::new("nonexistent", tmpdir.path().to_path_buf());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_selected_profile_that_is_unreadable_oversized_or_not_utf8_is_never_replaced_by_the_builtin()
+     {
+        // Control: the built-in `coding` loads from an empty directory.
+        assert!(TomlProfileResolver::new("coding", make_tempdir().path().to_path_buf()).is_ok());
+        let refused = |write: &dyn Fn(&std::path::Path)| {
+            let dir = make_tempdir();
+            write(&dir.path().join("coding.toml"));
+            TomlProfileResolver::new("coding", dir.path().to_path_buf()).is_err()
+        };
+        // Not UTF-8.
+        assert!(refused(
+            &|path| std::fs::write(path, [0xff, 0xfe, 0x00]).unwrap()
+        ));
+        // Over the size limit (the selected name is resolved strictly).
+        assert!(refused(&|path| {
+            std::fs::write(
+                path,
+                format!("name = \"coding\"\n#{}\n", "x".repeat(MAX_PROFILE_SIZE)),
+            )
+            .unwrap()
+        }));
+        // Unreadable (permissions); skipped for a user who ignores them.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = make_tempdir();
+            let path = dir.path().join("coding.toml");
+            std::fs::write(&path, "name = \"coding\"\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o0)).unwrap();
+            if std::fs::File::open(&path).is_err() {
+                assert!(TomlProfileResolver::new("coding", dir.path().to_path_buf()).is_err());
+            }
+            // An unsearchable profiles directory is an error, not "absent".
+            let locked = make_tempdir();
+            std::fs::set_permissions(locked.path(), std::fs::Permissions::from_mode(0o0)).unwrap();
+            if std::fs::symlink_metadata(locked.path().join("coding.toml"))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+            {
+                assert!(TomlProfileResolver::new("coding", locked.path().to_path_buf()).is_err());
+            }
+            std::fs::set_permissions(locked.path(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        // A name the operator never selected keeps today's lenient lookup: oversized falls
+        // back to the built-in profile.
+        let dir = make_tempdir();
+        std::fs::write(
+            dir.path().join("coding.toml"),
+            format!("name = \"coding\"\n#{}\n", "x".repeat(MAX_PROFILE_SIZE)),
+        )
+        .unwrap();
+        assert!(
+            FileSystemProfileSource::new(dir.path().to_path_buf())
+                .get("coding")
+                .is_some()
+        );
     }
 
     #[cfg(unix)]

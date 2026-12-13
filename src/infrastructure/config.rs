@@ -474,8 +474,11 @@ pub(crate) const MISSING_SOURCE_MESSAGE: &str = "The config file named with --co
      not be opened; refusing to continue without it";
 
 /// The messages that end startup with exit status 2.
-pub(crate) const FATAL_SOURCE_MESSAGES: [&str; 2] =
-    [EXPOSED_SOURCE_MESSAGE, MISSING_SOURCE_MESSAGE];
+pub(crate) const FATAL_SOURCE_MESSAGES: [&str; 3] = [
+    EXPOSED_SOURCE_MESSAGE,
+    MISSING_SOURCE_MESSAGE,
+    crate::infrastructure::paths::EXPLICIT_CONFIG_DIR_MISSING,
+];
 
 pub(crate) const EXPOSED_SOURCE_MESSAGE: &str = "A config file or profile is inside the workspace or a \
      temp directory, where the agent can write it; use a path outside it";
@@ -490,6 +493,13 @@ impl ConfigSnapshot {
         cli: &Cli,
         workspace: std::path::PathBuf,
     ) -> Result<Self, DomainError> {
+        // A file the operator NAMED must open: any failure (missing, permission denied)
+        // is the one fixed error, classified here before it can look like an absent layer.
+        if let Some(path) = &cli.config_file {
+            if std::fs::File::open(path).is_err() {
+                return Err(config_error(MISSING_SOURCE_MESSAGE));
+            }
+        }
         let layers = crate::adapters::cli::config_cmd::config_layer_paths_for(cli, &workspace)
             .map_err(config_error)?;
         let env = Figment::from(Env::prefixed("RUSTAIN_").split("__"))

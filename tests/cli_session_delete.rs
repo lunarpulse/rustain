@@ -31,7 +31,12 @@ fn session_cmd(workspace: &Path, home: &Path) -> Command {
     cmd.env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", home)
-        .env("RUSTAIN_CONFIG_DIR", home.join("config"))
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must already exist.
+            let dir = home.join("config");
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        })
         .env("RUSTAIN_DATA_DIR", home.join("data"))
         .current_dir(workspace)
         .arg("session");

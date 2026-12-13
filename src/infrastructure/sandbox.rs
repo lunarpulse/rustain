@@ -827,6 +827,17 @@ fn mount_alias_exposed(_path: &Path, _roots: &[PathBuf]) -> bool {
 }
 
 /// The pure part of [`mount_alias_exposed`], over `mountinfo` text and canonical paths.
+///
+/// A path can be reached by several pathnames (bind mounts). `path` is first located
+/// within its device (`root` + remainder, mountinfo fields 4 and 5); then:
+/// 1. every mount of that device that exposes the location translates it to a pathname
+///    (`point` + remainder), and the file is exposed if one lies below a writable root
+///    (a root above the mount point, at it, or INSIDE the mounted tree);
+/// 2. every writable root is located within its own device the same way, and the file
+///    is exposed if its device location lies below one (a root under a different
+///    pathname than the file's).
+///
+/// A table that cannot be parsed, or no mount holding `path`, counts as exposed.
 fn alias_in_mountinfo(table: &str, path: &Path, roots: &[PathBuf]) -> bool {
     struct Mount {
         device: String,
@@ -853,35 +864,50 @@ fn alias_in_mountinfo(table: &str, path: &Path, roots: &[PathBuf]) -> bool {
         }
         PathBuf::from(out)
     };
-    let mounts: Vec<Mount> = table
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let (device, root, point) = (fields.nth(2)?, fields.next()?, fields.next()?);
-            Some(Mount {
-                device: device.to_owned(),
-                root: unescape(root),
-                point: unescape(point),
+    let mut mounts = Vec::new();
+    for line in table.lines().filter(|line| !line.trim().is_empty()) {
+        let mut fields = line.split_whitespace();
+        let (Some(device), Some(root), Some(point)) = (fields.nth(2), fields.next(), fields.next())
+        else {
+            return true;
+        };
+        mounts.push(Mount {
+            device: device.to_owned(),
+            root: unescape(root),
+            point: unescape(point),
+        });
+    }
+    // The mount that holds `of` (the longest mount point above it) and its location
+    // within that mount's device.
+    let locate = |of: &Path| {
+        mounts
+            .iter()
+            .filter(|mount| of.starts_with(&mount.point))
+            .max_by_key(|mount| mount.point.components().count())
+            .map(|mount| {
+                let rest = of
+                    .strip_prefix(&mount.point)
+                    .unwrap_or_else(|_| Path::new(""));
+                (mount.device.clone(), mount.root.join(rest))
             })
-        })
-        .collect();
-    // The mount that holds `path` (the longest mount point above it) and the path's own
-    // position within that device.
-    let Some(home) = mounts
-        .iter()
-        .filter(|mount| path.starts_with(&mount.point))
-        .max_by_key(|mount| mount.point.components().count())
-    else {
-        return false;
     };
-    let within = home.root.join(
-        path.strip_prefix(&home.point)
-            .unwrap_or_else(|_| Path::new("")),
-    );
-    mounts.iter().any(|mount| {
-        mount.device == home.device
-            && within.starts_with(&mount.root)
-            && roots.iter().any(|root| mount.point.starts_with(root))
+    let Some((device, within)) = locate(path) else {
+        return true;
+    };
+    // 1. Every pathname this location has, below a writable root?
+    for mount in mounts.iter().filter(|mount| mount.device == device) {
+        if let Ok(rest) = within.strip_prefix(&mount.root) {
+            let translated = mount.point.join(rest);
+            if roots.iter().any(|root| translated.starts_with(root)) {
+                return true;
+            }
+        }
+    }
+    // 2. Every writable root's own location in this device, above the file's?
+    roots.iter().any(|root| {
+        locate(root).is_some_and(|(root_device, root_within)| {
+            root_device == device && within.starts_with(&root_within)
+        })
     })
 }
 
@@ -1105,6 +1131,48 @@ pub(crate) async fn apply_permission_mode(
 #[cfg(test)]
 mod tests {
     const ROOT_MOUNT: &str = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n";
+
+    #[test]
+    fn mount_aliases_are_translated_in_both_directions_and_a_bad_table_is_exposed() {
+        let file = Path::new("/home/u/.config/rustain/config.toml");
+        // A writable root INSIDE a bind-mounted tree: the operator's config directory is
+        // bound at /srv/cfg and the root is /srv/cfg/rustain.
+        let bound =
+            format!("{ROOT_MOUNT}2 1 8:1 /home/u/.config /srv/cfg rw - ext4 /dev/sda1 rw\n");
+        assert!(alias_in_mountinfo(
+            &bound,
+            file,
+            &[PathBuf::from("/srv/cfg/rustain")]
+        ));
+        // The same root, deeper than anything the file is in, is not an alias.
+        assert!(!alias_in_mountinfo(
+            &bound,
+            file,
+            &[PathBuf::from("/srv/cfg/other")]
+        ));
+        // A root that is a different pathname of a directory ABOVE the file in the
+        // device (a bind of /home/u at /ws/home, root /ws/home/.config).
+        let above = format!("{ROOT_MOUNT}2 1 8:1 /home/u /ws/home rw - ext4 /dev/sda1 rw\n");
+        assert!(alias_in_mountinfo(
+            &above,
+            file,
+            &[PathBuf::from("/ws/home/.config")]
+        ));
+        assert!(!alias_in_mountinfo(
+            &above,
+            file,
+            &[PathBuf::from("/ws/home/.cache")]
+        ));
+        // A root above the bind point (the other direction).
+        assert!(alias_in_mountinfo(&bound, file, &[PathBuf::from("/srv")]));
+        // Unparseable table lines, or no mount that holds the file at all: exposed.
+        assert!(alias_in_mountinfo(
+            "garbage\n",
+            file,
+            &[PathBuf::from("/ws")]
+        ));
+        assert!(alias_in_mountinfo("", file, &[PathBuf::from("/ws")]));
+    }
 
     #[test]
     fn a_bind_mount_of_an_operator_directory_under_a_writable_root_is_an_alias() {

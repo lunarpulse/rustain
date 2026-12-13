@@ -94,7 +94,15 @@ impl Eval5Ask {
         command
             .env_clear()
             .env("HOME", root.join("home"))
-            .env("RUSTAIN_CONFIG_DIR", root.join("config"))
+            .env(
+            "RUSTAIN_CONFIG_DIR",
+            {
+                // An explicitly named config directory must already exist.
+                let dir = root.join("config");
+                std::fs::create_dir_all(&dir).unwrap();
+                dir
+            },
+        )
             .env("RUSTAIN_DATA_DIR", self.data.path())
             .env("TZ", "UTC")
             .current_dir(root.join("workspace"))
@@ -911,7 +919,15 @@ async fn assert_stop_reaps_bash(signal: Option<i32>, limited: bool, blocked_outp
     command
         .env_clear()
         .env("HOME", root.join("home"))
-        .env("RUSTAIN_CONFIG_DIR", root.join("config"))
+        .env(
+            "RUSTAIN_CONFIG_DIR",
+            {
+                // An explicitly named config directory must already exist.
+                let dir = root.join("config");
+                std::fs::create_dir_all(&dir).unwrap();
+                dir
+            },
+        )
         .env("RUSTAIN_DATA_DIR", fixture.data.path())
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .current_dir(root.join("workspace"))
@@ -1097,7 +1113,15 @@ async fn r3_03_interrupt_does_not_wait_for_stalled_provider() {
     command
         .env_clear()
         .env("HOME", root.join("home"))
-        .env("RUSTAIN_CONFIG_DIR", root.join("config"))
+        .env(
+            "RUSTAIN_CONFIG_DIR",
+            {
+                // An explicitly named config directory must already exist.
+                let dir = root.join("config");
+                std::fs::create_dir_all(&dir).unwrap();
+                dir
+            },
+        )
         .env("RUSTAIN_DATA_DIR", fixture.data.path())
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .current_dir(root.join("workspace"))
@@ -1167,7 +1191,15 @@ async fn assert_blocked_render_stops() {
     command
         .env_clear()
         .env("HOME", root.join("home"))
-        .env("RUSTAIN_CONFIG_DIR", root.join("config"))
+        .env(
+            "RUSTAIN_CONFIG_DIR",
+            {
+                // An explicitly named config directory must already exist.
+                let dir = root.join("config");
+                std::fs::create_dir_all(&dir).unwrap();
+                dir
+            },
+        )
         .env("RUSTAIN_DATA_DIR", fixture.data.path())
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .current_dir(root.join("workspace"))
@@ -1232,7 +1264,15 @@ async fn r3_02_a_provider_error_body_never_reaches_stderr() {
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rustain"))
         .env_clear()
         .env("HOME", root.join("home"))
-        .env("RUSTAIN_CONFIG_DIR", root.join("config"))
+        .env(
+            "RUSTAIN_CONFIG_DIR",
+            {
+                // An explicitly named config directory must already exist.
+                let dir = root.join("config");
+                std::fs::create_dir_all(&dir).unwrap();
+                dir
+            },
+        )
         .env("RUSTAIN_DATA_DIR", fixture.data.path())
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .current_dir(root.join("workspace"))

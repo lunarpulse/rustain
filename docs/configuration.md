@@ -46,7 +46,13 @@ your own config that covers your config directory is refused. A config file you 
 file, an unexpanded `~`) is the same error, exit 2, never an absent layer; only the
 implicit, default-location files may be missing. A profile file that exists but cannot
 be read (a dangling symlink, bad permissions) is an error too, never replaced by the
-built-in profile of the same name. A bind mount that shows your config directory under a
+built-in profile of the same name; the profile you selected is resolved strictly
+(only a genuinely missing file moves on to the next source; permission errors, an
+oversized or non-UTF-8 file refuse the load). `RUSTAIN_CONFIG_DIR` naming a directory
+that does not exist is an error (exit 2) and is never created; the default location is
+still created on first run (a named directory that exists but holds no `config.toml` is
+accepted, so fresh CI and container setups start with the bundled providers; keep a
+`config.toml` there when your gateway must be required). A bind mount that shows your config directory under a
 writable root counts as exposure on Linux (decided from the mount table; if the table
 cannot be read the file is treated as exposed); other platforms have no mount check
 (residual WPB-10). A profile you named that

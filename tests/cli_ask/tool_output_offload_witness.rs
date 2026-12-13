@@ -689,7 +689,12 @@ impl World {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", root.join("home"))
-            .env("RUSTAIN_CONFIG_DIR", root.join("config"))
+            .env("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must already exist.
+                let dir = root.join("config");
+                std::fs::create_dir_all(&dir).unwrap();
+                dir
+            })
             .env("RUSTAIN_DATA_DIR", &self.data)
             .env("RUSTAIN_MODELS_DEV_URL", "http://127.0.0.1:1")
             .env("TZ", "UTC")

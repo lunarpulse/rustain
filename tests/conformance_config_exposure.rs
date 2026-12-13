@@ -87,3 +87,64 @@ fn a_workspace_config_alone_never_ends_startup() {
     let bare = World::new();
     assert!(bare.run(&["config", "validate", "--json"]).status.success());
 }
+
+#[test]
+fn a_mistyped_config_dir_exits_2_and_is_never_created() {
+    let world = World::new();
+    let typo = world.config.path().join("typo-dir");
+    let output = Command::new(env!("CARGO_BIN_EXE_rustain"))
+        .current_dir(world.workspace.path())
+        .env("RUSTAIN_CONFIG_DIR", &typo)
+        .env("RUSTAIN_DATA_DIR", world.data.path())
+        .args(["config", "validate"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("does not exist"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        !typo.exists(),
+        "an explicitly named directory is not created"
+    );
+}
+
+#[test]
+fn the_default_config_location_is_still_created_on_first_run() {
+    let world = World::new();
+    let xdg = world.config.path().join("fresh-xdg");
+    let output = Command::new(env!("CARGO_BIN_EXE_rustain"))
+        .current_dir(world.workspace.path())
+        .env_remove("RUSTAIN_CONFIG_DIR")
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("HOME", world.config.path())
+        .env("RUSTAIN_DATA_DIR", world.data.path())
+        .args(["config", "validate", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(xdg.join("rustain").is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_explicit_config_file_exits_2() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::new();
+    let file = world.config.path().join("locked.toml");
+    std::fs::write(&file, "log_level = \"debug\"\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o0)).unwrap();
+    if std::fs::File::open(&file).is_ok() {
+        return; // running as a user that ignores permissions
+    }
+    let output = world.run(&[
+        "--config-file",
+        file.to_str().unwrap(),
+        "config",
+        "validate",
+    ]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(stderr(&output).contains(MISSING), "{}", stderr(&output));
+}
