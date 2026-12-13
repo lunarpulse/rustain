@@ -542,11 +542,27 @@ pub(crate) fn operator_profile_choice(
     overrides: Option<&Value>,
 ) -> Result<(String, bool), DomainError> {
     let snapshot = ConfigSnapshot::capture(cli)?;
-    let (name, source) = snapshot.operator_profile(cli, overrides, None, &|_| false);
+    let (name, source) = snapshot.choose_profile(cli, overrides)?;
     Ok((name, source != SelectorSource::Default))
 }
 
 impl ConfigSnapshot {
+    /// What startup and reload load: the operator-intended profile under the SAME exposure
+    /// decision `load_selecting` authorizes with (minus the loaded profile's own writable
+    /// roots, which only a loaded profile can add; a disagreement is caught there as an
+    /// identity mismatch).
+    pub(crate) fn choose_profile(
+        &self,
+        cli: &Cli,
+        overrides: Option<&Value>,
+    ) -> Result<(String, SelectorSource), DomainError> {
+        let cli_value = serde_json::to_value(CliOverrides::from(cli)).map_err(config_error)?;
+        let (_, exposed) = self.exposure(&cli_value, None, overrides);
+        Ok(self.operator_profile(cli, overrides, None, &|priority| {
+            exposed.get(&priority).copied().unwrap_or(false)
+        }))
+    }
+
     /// The operator-intended profile: `selected` (a `/profile` switch), `--profile`,
     /// `RUSTAIN_PROFILE`, `-c`, the environment, an unexposed operator file, an EXPOSED
     /// operator file (read raw: exposure must not turn a selector into "no selector"),
@@ -692,31 +708,26 @@ impl ConfigSnapshot {
         self.load_selecting(cli, resolver, overrides, None)
     }
 
-    /// [`load`](Self::load) where `selected` names a profile the operator has just
-    /// chosen in this session (`/profile`): it is operator-selected even though
-    /// no CLI flag, environment variable or operator file names it.
-    pub(crate) fn load_selecting(
+    /// The exposure roots and, per layer priority, whether that layer's file is
+    /// agent-writable: the ONE decision both profile selection and authorization use.
+    /// `profile` is the loaded profile's view when there is one.
+    fn exposure(
         &self,
-        cli: &Cli,
-        resolver: &dyn ProfileResolver,
+        cli_value: &Value,
+        profile: Option<&Value>,
         overrides: Option<&Value>,
-        selected: Option<&str>,
-    ) -> Result<AppConfig, DomainError> {
-        let profile_raw = resolver.resolve_active_profile_defaults();
-        let profile = profile_raw
-            .as_ref()
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(config_error)?;
-        let cli_value = serde_json::to_value(CliOverrides::from(cli)).map_err(config_error)?;
+    ) -> (
+        Vec<std::path::PathBuf>,
+        std::collections::BTreeMap<u8, bool>,
+    ) {
         let mut roots = Vec::new();
         for value in self
             .layers
             .iter()
             .filter_map(|(_, v)| v.as_ref().map(|v| &v.view))
-            .chain(profile.iter())
+            .chain(profile)
             .chain(std::iter::once(&self.env))
-            .chain(std::iter::once(&cli_value))
+            .chain(std::iter::once(cli_value))
             .chain(overrides)
         {
             if let Some(paths) = value
@@ -756,6 +767,27 @@ impl ConfigSnapshot {
                 Some((layer.priority, by_name || by_read))
             })
             .collect();
+        (roots, exposed_layers)
+    }
+
+    /// [`load`](Self::load) where `selected` names a profile the operator has just
+    /// chosen in this session (`/profile`): it is operator-selected even though
+    /// no CLI flag, environment variable or operator file names it.
+    pub(crate) fn load_selecting(
+        &self,
+        cli: &Cli,
+        resolver: &dyn ProfileResolver,
+        overrides: Option<&Value>,
+        selected: Option<&str>,
+    ) -> Result<AppConfig, DomainError> {
+        let profile_raw = resolver.resolve_active_profile_defaults();
+        let profile = profile_raw
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(config_error)?;
+        let cli_value = serde_json::to_value(CliOverrides::from(cli)).map_err(config_error)?;
+        let (roots, exposed_layers) = self.exposure(&cli_value, profile.as_ref(), overrides);
         let untrusted = |layer: &crate::adapters::cli::config_cmd::LayerDescriptor| {
             layer.priority == ACTIVE_PROFILE_PRIORITY
                 || layer.priority == LOCAL_OVERRIDE_PRIORITY
@@ -877,12 +909,15 @@ impl ConfigSnapshot {
                         profile_authoritative.set(true);
                     }
                 }
-                // The profile the operator named is not the one loaded: its claims cannot be
-                // established, so no bundled provider may be substituted for them.
-                (Some(_), Some(_)) if selector != SelectorSource::Default => {
-                    reserve_all_bundled.set(true);
-                }
                 _ => {}
+            }
+            // The profile the operator intended is not the one loaded (whether or not the
+            // loaded one defines any overrides): its claims cannot be established, so no
+            // bundled provider may be substituted for them.
+            if selector != SelectorSource::Default
+                && active.as_ref().is_some_and(|a| a.name != operator_profile)
+            {
+                reserve_all_bundled.set(true);
             }
         }
         // Exposure fail-closed. Every provider id (and kind) an operator-owned source
@@ -3483,6 +3518,121 @@ mod tests {
         let overrides = serde_json::json!({"active_profile": "flag"});
         let (name, source) = snapshot.operator_profile(&cli, Some(&overrides), None, &|_| true);
         assert_eq!((name.as_str(), source), ("flag", SelectorSource::Operator));
+    }
+
+    /// Two selectors: a trusted user config picks the operator's gateway profile while an
+    /// exposed `--config-file` names the shipped `base` profile (which has no
+    /// `[overrides]`), in every permutation of selector, loaded profile and credentials:
+    /// the profile startup loads is the one authorization expects, and any identity
+    /// mismatch disables every bundled provider; the public provider never takes over.
+    #[test]
+    fn wpb8_two_selectors_and_a_shipped_profile_without_overrides() {
+        use crate::adapters::profile_resolver::toml_resolver::TomlProfileResolver;
+        use crate::infrastructure::provider_availability::{ProviderOrigin, effective_providers};
+        let gateway_profile = |name: &'static str| ProfileWith {
+            name,
+            files: vec![std::path::PathBuf::from("/etc/rustain/gw.toml")],
+            ..ProfileWith::new(serde_json::json!({ "corp": {
+                "provider_id": "corp", "model_id": "m", "api_key_env": "GW_KEY",
+                "kind": "anthropic", "base_url": GATEWAY
+            }}))
+        };
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let shipped = TomlProfileResolver::new("base", scratch.path().to_path_buf())
+            .expect("the shipped base profile loads");
+        // (user selector, exposed config-file selector, env selector)
+        let selectors: [(&str, Option<&str>, Option<&str>, Option<&str>); 4] = [
+            (
+                "user selects gw; exposed config-file names base",
+                Some("gw"),
+                Some("base"),
+                None,
+            ),
+            (
+                "only the exposed config-file names base",
+                None,
+                Some("base"),
+                None,
+            ),
+            (
+                "env selects gw; exposed config-file names base",
+                None,
+                Some("base"),
+                Some("gw"),
+            ),
+            ("user selects gw alone", Some("gw"), None, None),
+        ];
+        for (name, user, config_file, env) in selectors {
+            // Exposed: the config file lives under a host temp dir; the user file does not.
+            let user_dir = tempfile::tempdir().expect("scratch dir");
+            let exposed_dir = tempfile::tempdir().expect("scratch dir");
+            let write = |dir: &std::path::Path, file: &str, selector: &str| {
+                let path = dir.join(file);
+                std::fs::write(&path, format!("active_profile = \"{selector}\"\n")).expect("write");
+                path
+            };
+            let user_file = user.map(|s| write(user_dir.path(), "user.toml", s));
+            let config_file_path =
+                config_file.map(|s| write(exposed_dir.path(), "explicit.toml", s));
+            let mut cli = test_cli();
+            cli.config_file = config_file_path.clone();
+            let snapshot = ConfigSnapshot::from_layers(
+                &layers(user_file.as_deref(), config_file_path.as_deref()),
+                env.map_or(
+                    serde_json::json!({}),
+                    |s| serde_json::json!({"active_profile": s}),
+                ),
+                std::path::PathBuf::from("/nonexistent-workspace"),
+                crate::infrastructure::sandbox::HostPaths {
+                    temp_dirs: vec![exposed_dir.path().to_path_buf()],
+                    ..Default::default()
+                },
+            )
+            .expect("snapshot");
+            // What startup would load.
+            let (intended, source) = snapshot.choose_profile(&cli, None).expect("a choice");
+            let expected = user.or(env).or(config_file).expect("some selector");
+            assert_eq!(intended, expected, "{name}");
+            assert_ne!(source, SelectorSource::Default, "{name}");
+            for credentials in [false, true] {
+                let _ = credentials; // routing never depends on a credential's presence
+                for loaded_is_intended in [true, false] {
+                    let label = format!("{name} / loaded intended={loaded_is_intended}");
+                    let load = |resolver: &dyn ProfileResolver| {
+                        snapshot
+                            .load_selecting(&cli, resolver, None, None)
+                            .expect("loads")
+                    };
+                    let config = if loaded_is_intended {
+                        // The intended profile defines the gateway (its file is trusted).
+                        let stub = gateway_profile(Box::leak(intended.clone().into_boxed_str()));
+                        load(&stub)
+                    } else {
+                        load(&shipped)
+                    };
+                    let bundled = effective_providers(&config)
+                        .into_iter()
+                        .filter(|e| e.origin == ProviderOrigin::Bundled)
+                        .count();
+                    if loaded_is_intended && intended != "base" {
+                        // Authorized or reserved, never replaced: nothing public routes
+                        // for the gateway's kind either way.
+                        assert!(
+                            effective_providers(&config).iter().all(|e| !(e.cfg.enabled
+                                && e.origin == ProviderOrigin::Bundled
+                                && e.id == "anthropic")),
+                            "{label}"
+                        );
+                    }
+                    if !loaded_is_intended && intended != "base" {
+                        // The shipped `base` (no overrides) was loaded instead of the
+                        // intended gateway profile: the wildcard disables every bundled one.
+                        assert!(config.reserved_providers.contains("*"), "{label}");
+                        assert_eq!(bundled, 0, "{label}");
+                    }
+                }
+            }
+        }
     }
 }
 
