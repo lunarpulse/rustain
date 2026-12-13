@@ -123,6 +123,20 @@ impl FileSystemProfileSource {
     }
 }
 
+impl FileSystemProfileSource {
+    /// Whether the directory holding `leaf` (or the config directory above it) exists as a
+    /// link or entry that cannot be resolved. Only a component that is genuinely NotFound
+    /// by `symlink_metadata` (no link there) counts as absent.
+    fn chain_unresolvable(&self, leaf: &std::path::Path) -> bool {
+        let unresolvable = |dir: &std::path::Path| match std::fs::symlink_metadata(dir) {
+            Ok(meta) if meta.file_type().is_symlink() => std::fs::metadata(dir).is_err(),
+            Ok(_) => false,
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        };
+        leaf.parent().is_some_and(unresolvable) || unresolvable(&self.config_dir)
+    }
+}
+
 impl LoaderProfileSource for FileSystemProfileSource {
     fn get(&self, name: &str) -> Option<String> {
         if name.contains(['/', '\\']) {
@@ -146,7 +160,16 @@ impl LoaderProfileSource for FileSystemProfileSource {
         ];
         for (path, what) in candidates {
             match std::fs::symlink_metadata(&path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // NotFound only means "no such profile" when the directory chain
+                    // above it is genuinely absent or resolves: a dangling link (or an
+                    // unreadable component) there hides a file this load must refuse.
+                    if strict && self.chain_unresolvable(&path) {
+                        self.unreadable.set(true);
+                        tracing::warn!("The directory of {what} at {:?} does not resolve", path);
+                    }
+                    continue;
+                }
                 Err(e) => {
                     if strict {
                         self.unreadable.set(true);
@@ -734,6 +757,37 @@ mod tests {
         let lenient = FileSystemProfileSource::new(dir.path().to_path_buf()).lenient();
         assert!(lenient.get("coding").is_some() && !lenient.unreadable.get());
         assert!(TomlProfileResolver::new_for_init("coding", dir.path().to_path_buf()).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unresolvable_profiles_directory_is_refused_but_a_fresh_install_starts() {
+        // A fresh install (no profile directory entries at all) still resolves built-ins.
+        let fresh = make_tempdir();
+        assert!(TomlProfileResolver::new("coding", fresh.path().to_path_buf()).is_ok());
+
+        // A dangling `community` directory link hides community profiles: refuse.
+        let dangling = make_tempdir();
+        std::os::unix::fs::symlink("/nonexistent/community", dangling.path().join("community"))
+            .unwrap();
+        assert!(TomlProfileResolver::new("coding", dangling.path().to_path_buf()).is_err());
+
+        // A file where the `community` directory should be (ENOTDIR).
+        let file = make_tempdir();
+        std::fs::write(file.path().join("community"), "x").unwrap();
+        assert!(TomlProfileResolver::new("coding", file.path().to_path_buf()).is_err());
+
+        // A dangling link as the profiles (config) directory itself.
+        let parent = make_tempdir();
+        let link = parent.path().join("profiles");
+        std::os::unix::fs::symlink("/nonexistent/profiles", &link).unwrap();
+        assert!(TomlProfileResolver::new("coding", link).is_err());
+
+        // A resolving directory link is fine.
+        let real = make_tempdir();
+        let good = parent.path().join("good");
+        std::os::unix::fs::symlink(real.path(), &good).unwrap();
+        assert!(TomlProfileResolver::new("coding", good).is_ok());
     }
 
     #[cfg(unix)]
