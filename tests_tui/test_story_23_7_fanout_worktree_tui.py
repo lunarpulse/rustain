@@ -446,7 +446,9 @@ def test_worktree_fanout_gives_each_child_its_own_checkout_and_leaves_the_parent
             second = [r for r in listener.of("child") if r["tool_results"]]
             assert len(first) == 2 and len(second) == 2, listener.rows
             assert {r["arrival"] for r in first} == {1, 2}, first
-            assert tui.wait_for_screen("Ready", timeout=60), tui.get_screen_text()
+            # The YOLO status chip replaces the "Ready" text, so the end of the fan-out is its
+            # synthesis line on the stage.
+            assert tui.wait_for_screen("Synthesized", timeout=60), tui.get_screen_text()
 
             # Each child's Write reported the file it was asked to write (the tool reports the
             # supplied relative path verbatim), and neither wrote into the parent.
@@ -539,14 +541,9 @@ def test_fanout_fills_the_live_child_cap_and_a_model_task_one_over_is_refused(
 
         # The 9th attempt: a model-issued `task` while all 8 are live.
         tui.send_message(f"{NINTH_TRIGGER} please")
-        # The foreground's own `task` call is an ordinary approval: open the queue, allow.
-        tui.wait_until(lambda s: "Needs you (" in s, "the task approval chip", timeout=30)
-        time.sleep(1.0)
-        tui.send("\x18q")
-        time.sleep(1.0)
-        tui.send("\r")
-        time.sleep(1.0)
-        tui.approve_permission()
+        # YOLO is engaged (the scratch HOME lies outside every writable root, so the mode is
+        # permitted): the foreground's own `task` call needs no approval, and the refusal
+        # below is the runtime's own.
         assert _wait_for(
             lambda: any(
                 r["tool_results"] for r in listener.of("foreground")
@@ -577,7 +574,8 @@ def test_fanout_fills_the_live_child_cap_and_a_model_task_one_over_is_refused(
 
         # The admitted attempts were never disturbed and finish once released.
         listener.gate.set()
-        assert tui.wait_for_screen("Ready", timeout=90), tui.get_screen_text()
+        # The YOLO status chip replaces "Ready"; the fan-out ends with its synthesis line.
+        assert tui.wait_for_screen("Synthesized", timeout=90), tui.get_screen_text()
         assert listener.max_inflight == 6
         for row in listener.rows:
             assert row["kind"] == "probe" or row["auth"] == f"Bearer {KEY}", row
