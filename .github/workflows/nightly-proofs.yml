@@ -2,7 +2,7 @@ name: Nightly proofs
 
 # The release-candidate tier of the lean gate (owner decision 2026-11-22): the
 # proofs that left the per-push ci.yml. One shipped-set release build feeds the
-# NFR9 size ratchet, the single-TLS-stack check, the release smoke and the Act 1,
+# size report (40 MiB reference, not a gate), the single-TLS-stack check, the release smoke and the Act 1,
 # Act 2 and Conflict captures; the receipt and governance controls, the heavy
 # feature lanes and the quarantined tests run beside them. Red here blocks the
 # tag, not a landing: run it by dispatch (or an `rc/**` push) on each release
@@ -48,7 +48,7 @@ jobs:
       # downloads this binary instead of building its own.
       - name: Build shipped release set capture binary
         run: cargo build --locked --release --features self-update,relay-server,a2a,p2p,telegram,cron,slack
-      - name: Size ratchet
+      - name: Size report
         run: .github/scripts/release-size-guard.sh target/release/rustain
       # Explicit bash makes both sides of the locked TLS dependency pipeline blocking.
       - name: Single TLS stack (rustls + ring)

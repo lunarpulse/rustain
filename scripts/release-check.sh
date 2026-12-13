@@ -118,7 +118,7 @@ else
     # Any trigger counts; a successful run wins over a later failed or running one.
     read -r st co url id < <(jq -r "[.workflow_runs[] | select(.path == \".github/workflows/nightly-proofs.yml\")] | sort_by(.created_at) | (map(select(.conclusion == \"success\")) | last) // last | $pick" <<<"$RUNS")
     verdict "Nightly proofs" "$st" "$co" "$url"
-    # (d) NFR9 ceiling, size reserve, TLS stack and smoke live in this job; not re-run here.
+    # (d) size report (40 MiB reference, not a gate), size reserve, TLS stack and smoke live in this job; not re-run here.
     if [ "$st" = none ]; then
         fail "Shipped release set job: no Nightly proofs run for $SHA"
     elif JOBS=$(api "actions/runs/$id/jobs?per_page=100"); then
