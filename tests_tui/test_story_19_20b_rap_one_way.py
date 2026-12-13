@@ -175,7 +175,7 @@ def test_rap_ping_is_one_way_on_attached_80x24_terminal(monkeypatch):
                          "binary_bytes": binary.stat().st_size})
         identity.write_text(json.dumps(manifest, indent=2) + "\n")
         # Short scratch paths keep the real AF_UNIX attach sockets below SUN_LEN.
-        with tempfile.TemporaryDirectory(prefix="r20b-", dir="/tmp") as workspace:
+        with tempfile.TemporaryDirectory(prefix="r20b-", dir=os.path.expanduser("~")) as workspace:
             _exercise(binary, evidence, Path(workspace), monkeypatch)
         assert sha256_file(binary) == manifest["binary_sha256"], "binary changed during capture"
     except BaseException:

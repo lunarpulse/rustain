@@ -42,7 +42,7 @@ class World:
     ) -> None:
         self.binary = Path(binary)
         # Short path: the daemon's Unix socket lives under the data/run dirs.
-        self.root = Path(tempfile.mkdtemp(prefix="j7-", dir="/tmp"))
+        self.root = Path(tempfile.mkdtemp(prefix="j7-", dir=os.path.expanduser("~")))
         self.ws = self._mk("ws")
         self.cfg = self._mk("cfg")
         self.data = self._mk("data")

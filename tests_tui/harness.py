@@ -51,6 +51,43 @@ ENV_FILE = PROJECT_ROOT / ".env"
 PROTECTED_DATA_PARENT = Path.home()
 LOG_DIR = Path.home() / ".rustain"
 
+_CONFIG_COPIES: dict[Path, tempfile.TemporaryDirectory] = {}
+
+
+def operator_config_copy(source) -> str:
+    """The operator's config directory for a test whose config lives next to its workspace.
+
+    The product refuses an operator config directory that lies where the agent's tools can
+    write (the workspace, /tmp), so the files a test keeps in ``<workspace>/.rustain`` are
+    copied (as of this call) into a private directory under the runner's home, which a
+    spawned binary names with ``RUSTAIN_CONFIG_DIR``. An empty ``config.toml`` is
+    guaranteed: a named config directory must hold one.
+    """
+    source = Path(source)
+    source.mkdir(parents=True, exist_ok=True)
+    holder = _CONFIG_COPIES.get(source.resolve())
+    if holder is None:
+        holder = tempfile.TemporaryDirectory(
+            prefix=".rustain_tui_cfg_", dir=PROTECTED_DATA_PARENT
+        )
+        _CONFIG_COPIES[source.resolve()] = holder
+    target = Path(holder.name)
+    for entry in source.iterdir():
+        if entry.is_dir():
+            shutil.copytree(entry, target / entry.name, dirs_exist_ok=True)
+        elif entry.is_file():
+            shutil.copy2(entry, target / entry.name)
+    (target / "config.toml").touch()
+    return str(target)
+
+
+def _agent_writable(path: Path, workspace: Path) -> bool:
+    resolved = path.resolve()
+    return any(
+        resolved.is_relative_to(root.resolve())
+        for root in (workspace, Path(tempfile.gettempdir()), Path("/tmp"))
+    )
+
 # Terminal dimensions for the spawned PTY.
 # TERM_COLS must be >= SIDEBAR_MIN_WIDTH (120, see src/adapters/tui/layout.rs)
 # so the read-only monitor column (Ctrl+X w) can actually show.
@@ -508,6 +545,8 @@ class RustainTUI:
         default=None, init=False, repr=False
     )
     _workspace_path: Path | None = field(default=None, init=False, repr=False)
+    # The operator config directory the child was given (a copy outside the workspace).
+    config_dir: Path | None = field(default=None, init=False, repr=False)
     _data_tmpdir: tempfile.TemporaryDirectory | None = field(
         default=None, init=False, repr=False
     )
@@ -576,7 +615,10 @@ class RustainTUI:
         # Redirect rustain's config_dir() to the test workspace so
         # ApprovalRuntime::load_session() reads from the test's
         # .rustain/config.toml instead of the developer's ~/.config/rustain/.
-        env["RUSTAIN_CONFIG_DIR"] = str(self._workspace_path / ".rustain")
+        # The operator's config directory must lie outside every root the agent's tools can
+        # write (the workspace, /tmp) or startup refuses it: it is a copy of the workspace's
+        # `.rustain` files held under the runner's home.
+        env["RUSTAIN_CONFIG_DIR"] = operator_config_copy(rustain_dir)
         # Protected session storage (D-44) refuses data roots inside the
         # workspace, /tmp and group-writable build mounts. Use the test runner's
         # home, not the synthetic HOME of the child. Caller-owned data is kept.
@@ -594,6 +636,13 @@ class RustainTUI:
         # Per-test env overrides (e.g. RUSTAIN_PROFILE for MCP tests).
         if self.env_overrides:
             env.update(self.env_overrides)
+        override = env.get("RUSTAIN_CONFIG_DIR")
+        if override and _agent_writable(Path(override), self._workspace_path):
+            env["RUSTAIN_CONFIG_DIR"] = operator_config_copy(override)
+        self.config_dir = Path(env["RUSTAIN_CONFIG_DIR"])
+        # A named config directory must hold a config.toml (an empty one is fine).
+        self.config_dir.mkdir(parents=True, exist_ok=True)
+        (self.config_dir / "config.toml").touch()
         args = [str(self._binary)]
         if self.fresh:
             args.append("--new")

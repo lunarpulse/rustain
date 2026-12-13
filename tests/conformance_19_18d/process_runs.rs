@@ -211,8 +211,8 @@ impl Run {
         Self {
             workspace: tempfile::tempdir().expect("workspace"),
             data_dir: tempfile::tempdir_in(env!("HOME")).expect("data dir"),
-            config_dir: tempfile::tempdir().expect("config dir"),
-            home: tempfile::tempdir().expect("home"),
+            config_dir: tempfile::tempdir_in(env!("HOME")).expect("config dir"),
+            home: tempfile::tempdir_in(env!("HOME")).expect("home"),
             peers: PeerFixture::new(),
         }
     }

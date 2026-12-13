@@ -563,7 +563,7 @@ async fn team_log_cli_reads_the_receivers_row() {
     let root = tempfile::tempdir().unwrap();
     let sender = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir_in(env!("HOME")).unwrap();
     let host = receiver(root.path(), root.path());
     assert!(cli_rows(root.path(), data.path(), config.path()).is_empty());
     share(&host, sender.path(), 1).await;

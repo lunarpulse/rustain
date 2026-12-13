@@ -376,7 +376,7 @@ def _scenario(monkeypatch, stack, root, data, extra_args, plan=False, allowed_to
     env = {}
     env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / "xdg-config"),
                XDG_DATA_HOME=str(home / "xdg-data"), XDG_CACHE_HOME=str(home / "xdg-cache"),
-               RUSTAIN_CONFIG_DIR=str(workspace / ".rustain"), RUSTAIN_DATA_DIR=str(data),
+               RUSTAIN_CONFIG_DIR=harness.operator_config_copy(workspace / ".rustain"), RUSTAIN_DATA_DIR=str(data),
                RUSTAIN_LOG_PATH=str(root / "runtime.log"), RUST_LOG="debug",
                ANTHROPIC_API_KEY=KEY, ANTHROPIC_AUTH_TOKEN="", ANTHROPIC_BASE_URL=stub.origin,
                RUSTAIN_MODELS_DEV_URL=stub.origin, NO_PROXY="*", no_proxy="*", TERM="xterm-256color")

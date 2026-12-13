@@ -156,12 +156,13 @@ impl ProcessWorkspace {
         let this = Self {
             workspace: tempfile::tempdir().expect("process workspace"),
             data: tempfile::tempdir_in(env!("HOME")).expect("process data directory"),
-            config: tempfile::tempdir().expect("process config directory"),
-            home: tempfile::tempdir().expect("isolated process home"),
+            config: tempfile::tempdir_in(env!("HOME")).expect("process config directory"),
+            home: tempfile::tempdir_in(env!("HOME")).expect("isolated process home"),
         };
         let directory = this.workspace.path().join(".rustain");
         std::fs::create_dir_all(&directory).expect("create process workspace configuration");
-        std::fs::write(directory.join("config.toml"), format!(
+        // The provider binding is operator configuration: a workspace file never carries it.
+        std::fs::write(this.config.path().join("config.toml"), format!(
             "[provider.anthropic]\nprovider_id = \"anthropic\"\nmodel_id = \"claude-sonnet-4-6\"\napi_key_env = \"PROPOSAL_PROCESS_PROVIDER_KEY\"\nbase_url = {:?}\ndiscover_models = false\n",
             provider.url,
         )).expect("write actual streaming provider configuration");

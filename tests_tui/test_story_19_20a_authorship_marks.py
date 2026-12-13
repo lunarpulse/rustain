@@ -82,7 +82,7 @@ def _world(root, alias, stub):
     home = root / (alias + "-home")
     home.mkdir()
     env = {**os.environ, **stub.env(alias, home), "TERM": "xterm-256color",
-           "RUSTAIN_CONFIG_DIR": str(ws / ".rustain"),
+           "RUSTAIN_CONFIG_DIR": harness.operator_config_copy(ws / ".rustain"),
            "RUSTAIN_DATA_DIR": str(ws / ".rustain_data"),
            "RUSTAIN_LOG_PATH": str(ws / "runtime.log")}
     (ws / ".rustain/a2a-interaction.toml").write_text(
@@ -319,7 +319,7 @@ def test_authorship_marks_and_older_auto_retraction(monkeypatch):
         # workspaces/homes only after all daemon and PTY contexts have exited.
         monkeypatch.setattr(harness, "TERM_COLS", 80)
         monkeypatch.setattr(harness, "TERM_ROWS", 24)
-        with tempfile.TemporaryDirectory(prefix="r20a-", dir="/tmp") as workspace:
+        with tempfile.TemporaryDirectory(prefix="r20a-", dir=os.path.expanduser("~")) as workspace:
             root = Path(workspace)
             recipient_root = root / "act5"
             recipient_root.mkdir()

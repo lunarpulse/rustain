@@ -76,7 +76,7 @@ mod interrupt {
         pub async fn spawn(workspace: tempfile::TempDir) -> Self {
             // Landlock includes the temporary root; keep trusted session storage outside it.
             let data = tempfile::tempdir_in(env!("HOME")).unwrap();
-            let config = tempfile::tempdir().unwrap();
+            let config = tempfile::tempdir_in(env!("HOME")).unwrap();
             let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_rustain"))
                 .arg("acp")
                 .current_dir(workspace.path())

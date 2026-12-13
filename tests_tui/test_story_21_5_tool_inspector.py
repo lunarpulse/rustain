@@ -251,7 +251,7 @@ class _TUI(harness.RustainTUI):
 
 
 def _live(monkeypatch):
-    scratch = Path(os.environ.get("TMPDIR", tempfile.gettempdir())).resolve()
+    scratch = Path.home().resolve()
     assert scratch.is_dir(), scratch
     evidence_parent = Path(os.environ.get("RUSTAIN_CAPTURE_EVIDENCE_DIR", scratch / "rustain-21-5-evidence")).resolve()
     evidence_parent.mkdir(parents=True, exist_ok=True)
@@ -266,7 +266,8 @@ def _live(monkeypatch):
         assert binary.is_file() and binary.parent.name == "debug", "debug binary required"
         manifest.update(binary=str(binary), binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
         ws = Path(tempfile.mkdtemp(prefix="i-", dir=scratch))
-        home = ws / "home"; home.mkdir()
+        # HOME holds the per-user config dir: it must not lie inside the workspace.
+        home = Path(tempfile.mkdtemp(prefix=".r215-home-", dir=harness.PROTECTED_DATA_PARENT))
         # D-44: private data root outside the workspace and /tmp; removed after the child stops.
         data_root = Path(tempfile.mkdtemp(prefix=".r215-", dir=harness.PROTECTED_DATA_PARENT))
         # Never silently fall back to /tmp when the data root is too long.
@@ -280,7 +281,7 @@ def _live(monkeypatch):
         env = stub.env("scene-tool-inspector", home)
         env.update({"XDG_CONFIG_HOME": str(home / "config"), "XDG_DATA_HOME": str(home / "data"),
                     "RUSTAIN_LOG_PATH": str(ws / "runtime.log"), "RUST_LOG": "debug",
-                    "RUSTAIN_CONFIG_DIR": str(ws / ".rustain"),
+                    "RUSTAIN_CONFIG_DIR": harness.operator_config_copy(ws / ".rustain"),
                     "RUSTAIN_DATA_DIR": str(data_root),
                     "RUSTAIN_CLIPBOARD": "file",
                     "RUSTAIN_PROFILE": "", "DEEPSEEK_API_KEY": "", "STUBAI_API_KEY": ""})

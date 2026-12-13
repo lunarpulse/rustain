@@ -20,7 +20,7 @@ impl Workspace {
         let this = Self {
             workspace: tempfile::tempdir().unwrap(),
             data: tempfile::tempdir_in(env!("HOME")).unwrap(),
-            config: tempfile::tempdir().unwrap(),
+            config: tempfile::tempdir_in(env!("HOME")).unwrap(),
         };
         let dir = this.workspace.path().join(".rustain");
         std::fs::create_dir_all(&dir).unwrap();

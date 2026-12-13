@@ -158,7 +158,7 @@ def test_topic_share_leaves_a_durable_receiver_row(monkeypatch):
         manifest.update({"binary": str(binary), "binary_sha256": sha256_file(binary),
                          "binary_bytes": binary.stat().st_size})
         identity.write_text(json.dumps(manifest, indent=2) + "\n")
-        with tempfile.TemporaryDirectory(prefix="r1810-", dir="/tmp") as workspace:
+        with tempfile.TemporaryDirectory(prefix="r1810-", dir=os.path.expanduser("~")) as workspace:
             _exercise(binary, evidence, Path(workspace), monkeypatch)
         assert sha256_file(binary) == manifest["binary_sha256"], "binary changed during capture"
     except BaseException:

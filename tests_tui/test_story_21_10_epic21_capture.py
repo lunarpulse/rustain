@@ -214,7 +214,7 @@ class J21Run:
         self.persona = f"scene-j21-{leg_name}"
         self.scene_rel = SCENE_REL.format(leg=leg_name)
         self.scene = REPO / self.scene_rel
-        self.root = Path(tempfile.mkdtemp(prefix=f"j21-{leg_name}-", dir="/tmp"))
+        self.root = Path(tempfile.mkdtemp(prefix=f"j21-{leg_name}-", dir=os.path.expanduser("~")))
         self.home = self.root / "home"
         self.ws = self.root / "ws"
         self.tmp = self.root / "tmp"
@@ -292,7 +292,7 @@ class J21Run:
         return "\n".join(part for part in parts if part)
 
     def _sessions(self) -> str:
-        env = self.env({"RUSTAIN_CONFIG_DIR": str(self.ws / ".rustain"), "RUSTAIN_DATA_DIR": str(self.ws / ".rustain_data")})
+        env = self.env({"RUSTAIN_CONFIG_DIR": harness.operator_config_copy(self.ws / ".rustain"), "RUSTAIN_DATA_DIR": str(self.ws / ".rustain_data")})
         result = subprocess.run([str(self.binary), "session", "list", "--json"], cwd=self.ws, env=env,
                                 capture_output=True, text=True, timeout=60)
         return result.stdout.strip() or f"(session list produced no output; exit {result.returncode})"
@@ -2530,7 +2530,7 @@ def attach_thread_ok(screen: str, mode: str, cols: int, rows: int) -> bool:
 def attach_env(run: J21Run, log_name: str) -> dict[str, str]:
     """The env of one process of this leg: the scene stub, the shared config and data dirs."""
     return run.env({
-        "RUSTAIN_CONFIG_DIR": str(run.ws / ".rustain"),
+        "RUSTAIN_CONFIG_DIR": harness.operator_config_copy(run.ws / ".rustain"),
         "RUSTAIN_DATA_DIR": str(run.ws / ".rustain_data"),
         "RUSTAIN_LOG_PATH": str(run.ws / log_name),
         "RUST_LOG": "debug",

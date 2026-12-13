@@ -96,6 +96,8 @@ class _World:
             "SLACK_APP_TOKEN": SENTINEL,
             "SLACK_BOT_TOKEN": SENTINEL,
         }
+        # A named config directory must hold a config.toml, so init meets an existing setup.
+        (self.config / "config.toml").write_text("")
         self.profile = self.config / "profiles" / "work-assistant.toml"
         self.profile.write_text(WORK)
         self.evidence = Path(os.environ.get("RUSTAIN_CAPTURE_EVIDENCE_DIR", root / "evidence"))
@@ -133,6 +135,8 @@ def _dana(world):
     """Slack, corrected IDs, explicit save; then a rerun keeps it."""
     child, init = world.spawn("c12-first")
     try:
+        init.expect("Configuration already exists. Overwrite? [y/n] ")
+        init.send("y")
         for _ in range(2):  # the existing policy questions, defaults
             init.expect("Selection [1]: ")
             init.send("")
@@ -201,6 +205,8 @@ def _without_channel_features(world):
     """The default build: a short notice replaces the menu; nothing is read."""
     child, init = world.spawn("c12-notice")
     try:
+        init.expect("Configuration already exists. Overwrite? [y/n] ")
+        init.send("y")
         for _ in range(2):
             init.expect("Selection [1]: ")
             init.send("")
