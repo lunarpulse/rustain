@@ -413,6 +413,7 @@ impl ResolvedSandbox {
         let checkout = std::fs::canonicalize(checkout).map_err(|e| failed(e.to_string()))?;
         let protected: Vec<PathBuf> = protected.iter().map(|p| canonical_or_lexical(p)).collect();
         let roots = child_writable_roots(&self.session.scope.writable_roots, &checkout, &protected);
+        admit_write_capability(&roots).map_err(|e| failed(e.to_string()))?;
         let inner = self
             .manager
             .for_child(&roots, Some(&checkout))
@@ -548,23 +549,49 @@ fn hook_registration_path() -> Option<PathBuf> {
     dirs::config_dir().map(|base| base.join("rustain").join("hooks.toml"))
 }
 
-/// Story 23.2a: a session whose tool commands can write the registration location (the file or
-/// any directory above it, up to the root) could plant a hook that a later, unrelated session
-/// would trust, even while no hook exists yet. Write-capable sessions with such a root are
-/// refused here, at the one construction point every surface shares, with one fixed message;
-/// plan-mode (read-only) sessions and a sandbox configured off are unaffected. Scoped to the
-/// registration location only.
-fn refuse_exposed_registration(
+/// Whether any of `roots` can reach the hook registration location `path`: a root that
+/// contains it, or one that *is* (same device and inode, so a bind mount or link under another
+/// name counts) the path or ANY existing ancestor of it up to `/`. When the leaf or some
+/// ancestors are absent the deepest existing ancestor and everything above it are compared.
+/// A root that cannot be inspected is exposed (undecidable fails closed).
+pub(crate) fn registration_exposed(path: &Path, roots: &[PathBuf]) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let target = exposure_path(path);
+    let ancestors: Vec<(u64, u64)> = target
+        .ancestors()
+        .filter_map(|ancestor| std::fs::metadata(ancestor).ok())
+        .map(|meta| (meta.dev(), meta.ino()))
+        .collect();
+    roots.iter().any(|root| {
+        if target.starts_with(exposure_path(root)) {
+            return true;
+        }
+        match std::fs::metadata(root) {
+            Ok(meta) => ancestors.contains(&(meta.dev(), meta.ino())),
+            Err(_) => true,
+        }
+    })
+}
+
+/// Story 23.2a: THE admission of write capability. A session whose tool commands can write the
+/// hook registration location (the file or any directory above it) could plant a hook that a
+/// later, unrelated session would trust, even while no hook exists yet. Every point that creates
+/// or widens write capability calls this with the roots it grants: session start
+/// ([`resolve_sandbox`], whatever the initial mode, so a later Plan to Normal/AutoEdit switch, a
+/// plan approval and the stdio-MCP workspace-write ceiling all derive from an admitted scope), a
+/// permission-mode change that re-derives the write policy ([`apply_permission_mode`]), and a
+/// child checkout's write set (`for_child_checkout`, which serves subagent, task, cron and A2A
+/// children). Scoped to the registration location only.
+pub(crate) fn admit_write_capability(roots: &[PathBuf]) -> Result<(), SandboxResolveError> {
+    admit_write_capability_for(hook_registration_path().as_deref(), roots)
+}
+
+fn admit_write_capability_for(
     registration: Option<&Path>,
-    mode: PermissionMode,
-    scope: &SandboxScope,
+    roots: &[PathBuf],
 ) -> Result<(), SandboxResolveError> {
     match registration {
-        Some(path)
-            if !scope.off
-                && mode != PermissionMode::Plan
-                && config_exposed(path, &scope.writable_roots) =>
-        {
+        Some(path) if registration_exposed(path, roots) => {
             Err(SandboxResolveError::HookRegistrationExposed)
         }
         _ => Ok(()),
@@ -621,7 +648,9 @@ pub fn resolve_sandbox(
         off: false,
     };
 
-    refuse_exposed_registration(hook_registration_path().as_deref(), mode, &scope)?;
+    if !scope.off {
+        admit_write_capability(&scope.writable_roots)?;
+    }
 
     let unavailable =
         |reason: String| -> Result<(Arc<dyn SandboxManager>, SandboxStatus), SandboxResolveError> {
@@ -1044,6 +1073,17 @@ pub(crate) async fn apply_permission_mode(
             conversation_id: None,
             level: notice.level,
             message: notice.text,
+        });
+        return false;
+    }
+    if mode != PermissionMode::Plan
+        && !sandbox.scope.off
+        && let Err(error) = admit_write_capability(&sandbox.scope.writable_roots)
+    {
+        let _ = event_bus.emit_domain(crate::domain::events::AppEvent::SystemNotice {
+            conversation_id: None,
+            level: crate::domain::models::NoticeLevel::Error,
+            message: error.to_string(),
         });
         return false;
     }
@@ -1787,47 +1827,84 @@ mod tests {
     }
 
     #[test]
-    fn write_capable_sessions_exposing_the_hook_registration_location_are_refused() {
-        let scope = |roots: &[&str]| SandboxScope {
-            writable_roots: roots.iter().map(PathBuf::from).collect(),
-            network: true,
-            off: false,
-        };
+    fn write_capability_exposing_the_hook_registration_location_is_never_admitted() {
+        use std::os::unix::fs::symlink;
         let home = tempfile::tempdir().unwrap();
         let home = std::fs::canonicalize(home.path()).unwrap();
         let registration = home.join(".config/rustain/hooks.toml");
         let project = home.join("project");
+        let config = home.join(".config");
         std::fs::create_dir_all(&project).unwrap();
-        let (home_s, project_s) = (home.to_str().unwrap(), project.to_str().unwrap());
-        let check = |mode, roots: &[&str]| {
-            refuse_exposed_registration(Some(&registration), mode, &scope(roots))
-        };
-        // The registration file is absent here, and a root containing the home directory (so
-        // the configuration directory and its parents) is still refused for a writer.
+        std::fs::create_dir_all(&config).unwrap();
+        let roots = |paths: &[&Path]| paths.iter().map(|p| p.to_path_buf()).collect::<Vec<_>>();
+        let admit =
+            |paths: &[&Path]| admit_write_capability_for(Some(&registration), &roots(paths));
+        // The file and `.config/rustain` are absent; a root holding the home directory, the
+        // config directory or `/` is refused whatever mode the session starts in.
         assert!(!registration.exists());
+        for exposed in [&home, &config, &PathBuf::from("/")] {
+            assert!(
+                matches!(
+                    admit(&[exposed]),
+                    Err(SandboxResolveError::HookRegistrationExposed)
+                ),
+                "{exposed:?}"
+            );
+        }
         assert!(matches!(
-            check(PermissionMode::Normal, &[home_s]),
-            Err(SandboxResolveError::HookRegistrationExposed)
-        ));
-        assert!(matches!(
-            check(PermissionMode::Yolo, &[project_s, home_s]),
+            admit(&[&project, &home]),
             Err(SandboxResolveError::HookRegistrationExposed)
         ));
         // A project below home that does not contain the configuration directory is accepted.
-        assert!(check(PermissionMode::Normal, &[project_s]).is_ok());
-        // Read-only sessions continue; so does a sandbox configured off (nothing to refuse).
-        assert!(check(PermissionMode::Plan, &[home_s]).is_ok());
-        assert!(
-            refuse_exposed_registration(
-                Some(&registration),
-                PermissionMode::Normal,
-                &SandboxScope::off()
-            )
-            .is_ok()
-        );
-        // No platform location, nothing to protect.
-        assert!(
-            refuse_exposed_registration(None, PermissionMode::Normal, &scope(&[home_s])).is_ok()
-        );
+        assert!(admit(&[&project]).is_ok());
+        // Identity, not spelling: a root that *is* an ancestor under another name (a bind mount
+        // is the same device and inode; a link resolves to it) is exposed, though it matches
+        // neither the registration nor its immediate parent (`.config/rustain` is absent).
+        let alias = home.join("elsewhere");
+        symlink(&config, &alias).unwrap();
+        assert!(matches!(
+            admit(&[&alias]),
+            Err(SandboxResolveError::HookRegistrationExposed)
+        ));
+        // An uninspectable root is undecidable and therefore exposed.
+        assert!(admit(&[&home.join("gone")]).is_err());
+        // No platform location: nothing to protect.
+        assert!(admit_write_capability_for(None, &roots(&[&home])).is_ok());
+    }
+
+    #[test]
+    fn a_session_exposing_the_registration_is_refused_at_start_in_every_mode() {
+        // The real registration location of this host, never written: only the root decides.
+        let Some(config) = dirs::config_dir() else {
+            return;
+        };
+        let Some(home) = config
+            .parent()
+            .map(Path::to_path_buf)
+            .filter(|p| p.is_dir())
+        else {
+            return;
+        };
+        let probe = SandboxProbe {
+            landlock: LandlockProbe::Unavailable {
+                reason: "test".into(),
+            },
+            host: HostPaths::default(),
+            inject_not_enforced: false,
+        };
+        // A workspace that contains the configuration directory: starting in Plan (a plan
+        // approval would later grant writes) or in a writing mode is refused alike, and the
+        // stdio-MCP workspace-write ceiling is derived from the same refused scope.
+        for mode in [
+            PermissionMode::Plan,
+            PermissionMode::Normal,
+            PermissionMode::Yolo,
+        ] {
+            let refused = resolve_sandbox(&AppConfig::default(), &home, mode, &probe);
+            assert!(
+                matches!(refused, Err(SandboxResolveError::HookRegistrationExposed)),
+                "{mode:?}"
+            );
+        }
     }
 }

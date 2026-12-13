@@ -79,7 +79,7 @@ fn resolve_at(
     // A registration location the session's own tool commands can write is not an operator's:
     // a model could have planted it. Present and exposed: refused unread. Absent and exposed:
     // nothing is loaded (and nothing planted is ever trusted by a host that sees the exposure).
-    if super::sandbox::config_exposed(&path, writable_roots) {
+    if super::sandbox::registration_exposed(&path, writable_roots) {
         return if std::fs::symlink_metadata(&path)
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         {
