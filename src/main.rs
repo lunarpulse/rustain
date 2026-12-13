@@ -34,6 +34,12 @@ fn main() {
         }
         return;
     }
+    // The trusted golden-test driver (Story 23.2a): the exact private argv shape, before the
+    // async runtime exists. It is reachable only as an operator-registered hook command.
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    if adapters::hooks::driver::is_driver_invocation() {
+        std::process::exit(adapters::hooks::driver::run_driver());
+    }
     run_main();
 }
 

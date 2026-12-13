@@ -40,6 +40,7 @@ pub mod failover;
 pub mod filtered_catalog;
 pub mod filtered_skill_catalog;
 mod focus;
+pub mod hooks;
 pub mod invocation_fingerprint;
 pub mod isolation;
 pub mod launch_spec;

@@ -74,6 +74,10 @@ pub struct ToolScheduler {
     progress_tx: RwLock<Option<mpsc::UnboundedSender<ToolProgressEvent>>>,
     /// Cleared for a run that must not write session state (`ask --dry-run`).
     publish_results: std::sync::atomic::AtomicBool,
+    /// The operator's hook runner for the one turn this scheduler serves (Story 23.2a).
+    /// Installed once by a host that explicitly resolved the operator's registration;
+    /// every other scheduler leaves it empty and no hook can run through it.
+    hooks: std::sync::OnceLock<Arc<dyn crate::domain::ports::HookRunner>>,
     #[cfg(any(test, feature = "test-instrumentation"))]
     approval_resume_change: RwLock<Option<ApprovalResumeChange>>,
 }
@@ -103,6 +107,7 @@ impl ToolScheduler {
             plan_file: RwLock::new(None),
             progress_tx: RwLock::new(None),
             publish_results: std::sync::atomic::AtomicBool::new(true),
+            hooks: std::sync::OnceLock::new(),
             #[cfg(any(test, feature = "test-instrumentation"))]
             approval_resume_change: RwLock::new(None),
         })
@@ -134,6 +139,17 @@ impl ToolScheduler {
     pub fn withhold_result_publication(&self) {
         self.publish_results
             .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Install the turn's hook runner. Only a host that resolved the operator's registration
+    /// calls this, once; a second call is ignored (the first runner keeps the turn).
+    pub fn install_hooks(&self, runner: Arc<dyn crate::domain::ports::HookRunner>) {
+        let _ = self.hooks.set(runner);
+    }
+
+    /// The turn's hook runner, if the host installed one.
+    pub(crate) fn hooks(&self) -> Option<&Arc<dyn crate::domain::ports::HookRunner>> {
+        self.hooks.get()
     }
 
     pub async fn set_progress_tx(&self, tx: Option<mpsc::UnboundedSender<ToolProgressEvent>>) {

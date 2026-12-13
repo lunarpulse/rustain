@@ -42,7 +42,7 @@ use tokio::process::Command;
 use super::{SandboxAdapterKind, SandboxError};
 #[cfg(feature = "lsp-diagnostics")]
 use crate::domain::models::sandbox::DocumentOnlyProfile;
-use crate::domain::models::sandbox::SandboxPolicy;
+use crate::domain::models::sandbox::{HookProfile, SandboxPolicy};
 use crate::domain::ports::SandboxManager;
 
 /// The minimum Landlock ABI (Linux 6.2): `REFER` and `TRUNCATE`.
@@ -435,6 +435,144 @@ impl LandlockSandbox {
     }
 }
 
+/// Device files a hook check may use, file-scoped (never `/dev` itself).
+const HOOK_DEVICE_FILES: [&str; 5] = [
+    "/dev/null",
+    "/dev/zero",
+    "/dev/full",
+    "/dev/random",
+    "/dev/urandom",
+];
+
+impl LandlockSandbox {
+    /// The hook-check ruleset (Story 23.2a): a positive allowlist. Everything the
+    /// ruleset handles is denied except read/execute beneath the profile's grants,
+    /// read/write beneath the designated workspace and a fixed set of device files.
+    ///
+    /// - It requires Landlock ABI 6 (TCP denied, signals and abstract Unix sockets scoped
+    ///   to the child's own domain): a kernel that cannot give both gets no hook child.
+    /// - The workspace must be the object this sandbox holds as its session workspace
+    ///   binding. The held descriptor, never a pathname, is the workspace grant and the
+    ///   child's working directory; a descriptor that is not the object the caller
+    ///   validated refuses the launch.
+    /// - A grant that overlaps the session deny set (credentials, session stores) is
+    ///   refused: a registration cannot widen what a tool command could not read.
+    fn build_hook_ruleset(
+        &self,
+        profile: &HookProfile,
+    ) -> Result<(RulesetCreated, OwnedFd), SandboxError> {
+        use std::os::unix::fs::MetadataExt as _;
+        let unsupported = |reason: String| SandboxError::Unsupported {
+            adapter: SandboxAdapterKind::Landlock,
+            reason,
+        };
+        if self.abi < SCOPE_ABI {
+            return Err(unsupported(format!(
+                "a hook check needs Landlock ABI {SCOPE_ABI} (network denial and signal \
+                 scoping); this kernel has ABI {}",
+                self.abi
+            )));
+        }
+        let binding = self.workspace_binding.as_ref().ok_or_else(|| {
+            unsupported("the sandbox holds no designated workspace binding".into())
+        })?;
+        if binding.path() != profile.workspace.as_path() {
+            return Err(unsupported(
+                "the hook workspace is not the sandbox's designated workspace".into(),
+            ));
+        }
+        let held = self
+            .roots
+            .iter()
+            .find(|root| root.directory && root.path == profile.workspace)
+            .ok_or_else(|| unsupported("the designated workspace was not held".into()))?;
+        let workspace_fd = held.fd.try_clone().map_err(|e| {
+            SandboxError::RulesetBuildFailed(format!("cannot duplicate held workspace: {e}"))
+        })?;
+        let held_meta = std::fs::File::from(workspace_fd.try_clone().map_err(|e| {
+            SandboxError::RulesetBuildFailed(format!("cannot duplicate held workspace: {e}"))
+        })?)
+        .metadata()
+        .map_err(|e| SandboxError::RulesetBuildFailed(format!("cannot inspect workspace: {e}")))?;
+        if held_meta.dev() != profile.workspace_dev || held_meta.ino() != profile.workspace_ino {
+            return Err(unsupported(
+                "the held workspace is not the object that was validated".into(),
+            ));
+        }
+        let overlaps =
+            |path: &Path, other: &Path| path.starts_with(other) || other.starts_with(path);
+        for grant in &profile.read_paths {
+            if self
+                .deny_read
+                .iter()
+                .any(|deny| overlaps(&grant.path, deny))
+            {
+                return Err(unsupported(
+                    "a hook read grant overlaps a denied path (credentials or session stores)"
+                        .into(),
+                ));
+            }
+        }
+        let err = |e: landlock::RulesetError| SandboxError::RulesetBuildFailed(e.to_string());
+        let ruleset = Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(handled_fs())
+            .and_then(|r| r.handle_access(AccessFs::IoctlDev))
+            .and_then(|r| r.handle_access(AccessNet::from_all(ABI::V4)))
+            .and_then(|r| r.scope(Scope::AbstractUnixSocket | Scope::Signal))
+            .map_err(err)?;
+        let mut created = ruleset.create().map_err(err)?;
+        for grant in &profile.read_paths {
+            let directory = std::fs::symlink_metadata(&grant.path).is_ok_and(|m| m.is_dir());
+            let open_error = |e: std::io::Error| {
+                SandboxError::RulesetBuildFailed(format!(
+                    "cannot open {}: {e}",
+                    grant.path.display()
+                ))
+            };
+            let fd = open_nofollow(&grant.path, directory).map_err(open_error)?;
+            let meta = std::fs::File::from(fd.try_clone().map_err(open_error)?)
+                .metadata()
+                .map_err(open_error)?;
+            if meta.dev() != grant.dev || meta.ino() != grant.ino {
+                return Err(SandboxError::RulesetBuildFailed(format!(
+                    "{} is not the object that was validated",
+                    grant.path.display()
+                )));
+            }
+            let access = if directory {
+                AccessFs::ReadFile | AccessFs::ReadDir | AccessFs::Execute
+            } else {
+                AccessFs::ReadFile | AccessFs::Execute
+            };
+            created = created
+                .add_rule(PathBeneath::new(fd, access))
+                .map_err(err)?;
+        }
+        for device in HOOK_DEVICE_FILES {
+            // A device file the host does not have needs no grant.
+            let Ok(fd) = open_nofollow(Path::new(device), false) else {
+                continue;
+            };
+            created = created
+                .add_rule(PathBeneath::new(
+                    fd,
+                    AccessFs::ReadFile | AccessFs::WriteFile,
+                ))
+                .map_err(err)?;
+        }
+        created = created
+            .add_rule(PathBeneath::new(
+                workspace_fd.try_clone().map_err(|e| {
+                    SandboxError::RulesetBuildFailed(format!("cannot duplicate workspace: {e}"))
+                })?,
+                handled_fs(),
+            ))
+            .map_err(err)?;
+        Ok((created, workspace_fd))
+    }
+}
+
 #[async_trait]
 impl SandboxManager for LandlockSandbox {
     fn kind(&self) -> SandboxAdapterKind {
@@ -504,6 +642,50 @@ impl SandboxManager for LandlockSandbox {
                 } else {
                     Err(std::io::Error::from_raw_os_error(libc::EPERM))
                 }
+            });
+        }
+        Ok(())
+    }
+
+    async fn apply_hook_profile(
+        &self,
+        cmd: &mut Command,
+        profile: &HookProfile,
+    ) -> Result<(), SandboxError> {
+        // Same rule as `apply`: a credential subtree that cannot be proved excluded
+        // from a child's reads means no child.
+        if let Some(reason) = crate::adapters::child_env::grant_guard_refusal() {
+            return Err(SandboxError::RulesetBuildFailed(reason.to_owned()));
+        }
+        // Built in the parent: the child only enters the workspace and restricts itself.
+        let (ruleset, workspace) = self.build_hook_ruleset(profile)?;
+        let mut ruleset = Some(ruleset);
+        let filter = super::seccomp::DenyFilter::build()?;
+        let inject = self.inject_not_enforced;
+        // SAFETY: runs after fork, before exec. No allocation: `fchdir`, `restrict_self`
+        // and `install` issue syscalls on owned descriptors, and every error is a raw errno.
+        unsafe {
+            use std::os::fd::AsRawFd as _;
+            cmd.pre_exec(move || {
+                if libc::fchdir(workspace.as_raw_fd()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let Some(ruleset) = ruleset.take() else {
+                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+                };
+                let status = match ruleset.restrict_self() {
+                    Ok(status) => status.ruleset,
+                    Err(_) => return Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+                };
+                let observed = if inject {
+                    RulesetStatus::NotEnforced
+                } else {
+                    status
+                };
+                if observed != RulesetStatus::FullyEnforced {
+                    return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+                }
+                filter.install()
             });
         }
         Ok(())

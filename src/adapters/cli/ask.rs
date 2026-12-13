@@ -911,11 +911,53 @@ pub async fn run_ask_core(
         crate::adapters::stop_signal::ChildCleanupBarrier::default(),
         None,
         None,
+        None,
     )
     .await
 }
 
+/// The ask turn plus the operator's hook runner for it (Story 23.2a). The runner is
+/// stopped and joined before the exit status is returned, whichever way the turn ended: a
+/// hook is never left running behind a reported result.
 async fn run_ask_core_with_interrupt(
+    provider: Arc<dyn StreamingProvider>,
+    core: CliCore,
+    opts: AskOpts,
+    app_config: &AppConfig,
+    workspace: &std::path::Path,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    interrupt: CancellationToken,
+    children: crate::adapters::stop_signal::ChildCleanupBarrier,
+    activate: Option<crate::infrastructure::composition::SessionStoreActivation>,
+    recording: Option<TraceRecorder>,
+    hooks: Option<Arc<dyn crate::domain::ports::HookRunner>>,
+) -> ExitCode {
+    if let Some(runner) = &hooks {
+        core.tool_scheduler.install_hooks(Arc::clone(runner));
+    }
+    let code = ask_core_body(
+        provider, core, opts, app_config, workspace, out, err, interrupt, children, activate,
+        recording,
+    )
+    .await;
+    let Some(runner) = hooks else {
+        return code;
+    };
+    match runner.stop_and_join().await {
+        Ok(()) => code,
+        Err(unsettled) => {
+            let _ = writeln!(
+                err,
+                "Error: {} hook check(s) could not be proved stopped; the turn is not reported as completed",
+                unsettled.outstanding
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn ask_core_body(
     provider: Arc<dyn StreamingProvider>,
     core: CliCore,
     opts: AskOpts,
@@ -1959,7 +2001,7 @@ pub async fn run_ask_recorded(
 
     let effective_session = if force_new { None } else { session_id };
 
-    let (core, sandbox, activate) =
+    let (core, sandbox, activate, sandbox_manager) =
         match crate::infrastructure::composition::build_cli_core_deferred(
             &app_config,
             &workspace,
@@ -1983,6 +2025,20 @@ pub async fn run_ask_recorded(
     // Story 23.1 AC8 — one stderr line with the sandbox status before the
     // first provider request; stdout keeps the selected format.
     eprintln!("{}", sandbox.notice().text);
+
+    // Story 23.2a: the operator's hooks, default-off. Absent registration means no hooks; a
+    // registration that cannot be proved trustworthy or confined stops the run before any
+    // provider request, with its diagnostic.
+    let hooks = match crate::infrastructure::hooks::resolve_for_host(
+        &workspace,
+        sandbox_manager,
+        &sandbox.provenance.trusted_files,
+    ) {
+        Ok(hooks) => hooks,
+        Err(error) => {
+            exit_with_cli_error(resolved_output_format, limited, &error.to_string(), dry_run)
+        }
+    };
 
     let provider = core.provider.clone();
 
@@ -2014,6 +2070,7 @@ pub async fn run_ask_recorded(
             children,
             Some(activate),
             recording,
+            hooks,
         ))
     })
     .await?;

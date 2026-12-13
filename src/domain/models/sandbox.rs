@@ -107,6 +107,25 @@ pub struct DocumentGrant {
     pub ino: u64,
 }
 
+/// The strict profile of one operator-registered hook check (Story 23.2a): a positive
+/// allowlist, never the session ceiling. The check and every descendant can read
+/// exactly the grants below and the designated workspace, write only inside that
+/// workspace, open no socket and signal nothing outside their own tree. Their working
+/// directory is the held workspace object itself, never a path looked up again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HookProfile {
+    /// The designated workspace (canonical) and the identity of the object the caller
+    /// validated there. The sandbox must hold that very object (its session binding),
+    /// or the profile is refused: a matching pathname or a match to some other
+    /// writable root is not enough.
+    pub workspace: PathBuf,
+    pub workspace_dev: u64,
+    pub workspace_ino: u64,
+    /// Read-only (and execute) grants: the executable, its loader and libraries, and
+    /// the operator's other runtime inputs, each pinned by device and inode.
+    pub read_paths: Vec<DocumentGrant>,
+}
+
 /// What the sandbox does in this session (ADR-23-1-01 §6).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SandboxStatus {

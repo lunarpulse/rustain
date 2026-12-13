@@ -108,6 +108,26 @@ pub trait SandboxManager: Send + Sync {
             reason: "this sandbox cannot confine a one-document child".into(),
         })
     }
+
+    /// Confine `cmd` to the strict hook-check profile (Story 23.2a) before `spawn()`:
+    /// reads only the profile's grants and the designated workspace, writes only inside
+    /// that workspace (the child's working directory, entered by descriptor), no network,
+    /// no socket, signals and ptrace confined to its own tree. The workspace must be the
+    /// object this sandbox holds as its session workspace binding. A restriction that is
+    /// not fully enforced fails the spawn.
+    ///
+    /// The default is `Unsupported`: a backend that cannot prove this profile runs
+    /// nothing. `NoOpSandbox` therefore never launches a hook.
+    async fn apply_hook_profile(
+        &self,
+        _cmd: &mut tokio::process::Command,
+        _profile: &crate::domain::models::sandbox::HookProfile,
+    ) -> Result<(), crate::adapters::sandbox::SandboxError> {
+        Err(crate::adapters::sandbox::SandboxError::Unsupported {
+            adapter: self.kind(),
+            reason: "this sandbox cannot confine a hook check".into(),
+        })
+    }
 }
 
 #[cfg(test)]

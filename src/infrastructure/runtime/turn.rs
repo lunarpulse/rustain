@@ -681,7 +681,7 @@ pub async fn run_turn_recorded(
     mut messages: Vec<Message>,
     mut options: CompletionOptions,
     event_tx: mpsc::UnboundedSender<AppEvent>,
-    _security: Arc<dyn SecurityPort>,
+    security: Arc<dyn SecurityPort>,
     tools: Arc<dyn ToolSetPort>,
     tool_scheduler: Arc<ToolScheduler>,
     conversation_id: String,
@@ -793,6 +793,13 @@ pub async fn run_turn_recorded(
         storage.settle_tool_outputs(&conversation_id).await;
     }
     storage.begin_tool_output_turn(&conversation_id).await;
+    // Story 23.2a: the operator's end-of-turn check, present only when the host installed a
+    // runner on this turn's scheduler and the operator registered an `on_stop` check. With
+    // none, the turn below is byte-for-byte the ordinary one.
+    let stop_hooks: Option<Arc<dyn crate::domain::ports::HookRunner>> = tool_scheduler
+        .hooks()
+        .filter(|runner| runner.is_registered(crate::domain::models::hooks::HookPhase::OnStop))
+        .cloned();
     let mut iteration = 0;
     // One monotonically advancing cursor per turn: a switch stays selected for
     // every later operation of this turn and is never carried to another turn.
@@ -1142,7 +1149,14 @@ pub async fn run_turn_recorded(
                         StreamChunk::Error { .. } => forwarded_error = true,
                         _ => {}
                     }
-                    if plan.is_some() && matches!(chunk, StreamChunk::TurnComplete { .. }) {
+                    // A routed turn holds every terminal until its receipt settled; a gated turn
+                    // holds a genuine end until the operator's stop check has run.
+                    if matches!(
+                        &chunk,
+                        StreamChunk::TurnComplete { stop_reason: held_reason }
+                            if plan.is_some()
+                                || (stop_hooks.is_some() && *held_reason == StopReason::EndTurn)
+                    ) {
                         held_terminal = Some(chunk);
                         continue;
                     }
@@ -1330,6 +1344,68 @@ pub async fn run_turn_recorded(
         if let Some(terminal) = held_terminal.take()
             && accounting.is_ok()
         {
+            // Story 23.2a: a settled, genuine end of turn is released only by a settled pass
+            // of the operator's stop check. The check runs after the response's usage has
+            // settled and never on a handoff, a disconnect, a limit stop or a cancellation.
+            let gate = stop_hooks.as_ref().filter(|_| {
+                matches!(
+                    &terminal,
+                    StreamChunk::TurnComplete {
+                        stop_reason: StopReason::EndTurn
+                    }
+                ) && stream_closed
+                    && received_turn_complete
+                    && !forwarded_error
+                    && !stop_after_settlement
+                    && !turn_cancel.is_cancelled()
+            });
+            if let Some(runner) = gate {
+                let restricted = agent_restriction.is_some()
+                    || activation_set
+                        .as_ref()
+                        .and_then(|s| {
+                            crate::domain::models::SkillToolRestriction::from_active_skills(
+                                s.active_skills(),
+                            )
+                        })
+                        .is_some();
+                let live_security = Arc::clone(&security);
+                let route = turn_origin.route();
+                let tainted = context_tainted;
+                let outcome = runner
+                    .run(crate::domain::models::hooks::HookRequest {
+                        phase: crate::domain::models::hooks::HookPhase::OnStop,
+                        cancel: turn_cancel.clone(),
+                        deadline,
+                        admission: Arc::new(move || {
+                            crate::domain::models::hooks::HookAdmission::evaluate(
+                                live_security.current_mode(),
+                                route,
+                                tainted,
+                                restricted,
+                            )
+                        }),
+                    })
+                    .await;
+                use crate::domain::models::hooks::HookOutcome;
+                if !matches!(
+                    outcome,
+                    HookOutcome::Passed
+                        | HookOutcome::NotConfigured
+                        | HookOutcome::NotApplicable(_)
+                ) {
+                    // Not a success and not repaired: the held end is discarded.
+                    let _ = event_tx.send(AppEvent::SystemNotice { // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.2a AC5 — the turn producer's own channel carries its single stop-check notice
+                        conversation_id: Some(conversation_id.clone()),
+                        level: NoticeLevel::Error,
+                        message: format!(
+                            "The end-of-turn check did not pass ({}); the turn is not reported as completed.",
+                            outcome.reason()
+                        ),
+                    });
+                    return;
+                }
+            }
             let released = AppEvent::ProviderChunk {
                 conversation_id: conversation_id.clone(),
                 chunk: terminal,
