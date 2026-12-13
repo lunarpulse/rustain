@@ -22,7 +22,7 @@ impl Fixture {
         Self {
             workspace: tempfile::tempdir().unwrap(),
             data: tempfile::tempdir_in(env!("HOME")).unwrap(),
-            config: tempfile::tempdir().unwrap(),
+            config: tempfile::tempdir_in(env!("HOME")).unwrap(),
         }
     }
 
