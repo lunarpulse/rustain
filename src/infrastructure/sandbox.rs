@@ -771,8 +771,14 @@ pub(crate) fn exposure_roots(
         .collect()
 }
 
-/// Check both the resolved object and every pathname entry: a writable
-/// directory can replace a symlink even when its target is elsewhere.
+/// Longest operator symlink chain followed hop by hop; more (or a loop) is exposed.
+const MAX_LINK_HOPS: usize = 32;
+
+/// Whether a config source is exposed to the agent. The pathname is resolved HOP BY HOP:
+/// every link of the chain, not only the supplied pathname and the final target, is
+/// checked (its directory, the link itself, and where it points), because a hop inside a
+/// writable root lets the agent choose which file the operator's pathname ends at. A hop
+/// that cannot be read, a loop, or a chain longer than [`MAX_LINK_HOPS`] is exposed.
 pub(crate) fn config_exposed(path: &Path, roots: &[PathBuf]) -> bool {
     let absolute;
     let path = if path.is_absolute() {
@@ -784,6 +790,48 @@ pub(crate) fn config_exposed(path: &Path, roots: &[PathBuf]) -> bool {
         absolute = cwd.join(path);
         &absolute
     };
+    let mut hop = path.to_path_buf();
+    for _ in 0..=MAX_LINK_HOPS {
+        if pathname_exposed(&hop, roots) {
+            return true;
+        }
+        match std::fs::symlink_metadata(&hop) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let (Ok(link), Some(Ok(base))) = (
+                    std::fs::read_link(&hop),
+                    hop.parent().map(std::fs::canonicalize),
+                ) else {
+                    return true;
+                };
+                let joined = if link.is_absolute() {
+                    link
+                } else {
+                    base.join(link)
+                };
+                // `..` after canonicalising the link's directory is purely lexical.
+                let mut next = PathBuf::new();
+                for component in joined.components() {
+                    match component {
+                        std::path::Component::ParentDir => {
+                            next.pop();
+                        }
+                        std::path::Component::CurDir => {}
+                        other => next.push(other),
+                    }
+                }
+                hop = next;
+            }
+            Ok(_) => return false,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
+        }
+    }
+    true
+}
+
+/// Check both the resolved object and every pathname entry of ONE pathname: a writable
+/// directory can replace a symlink even when its target is elsewhere.
+fn pathname_exposed(path: &Path, roots: &[PathBuf]) -> bool {
     let target = exposure_path(path);
     let mut entries = vec![target, exposure_path(path.parent().unwrap_or(path))];
     let mut current = Some(path);
@@ -1131,6 +1179,41 @@ pub(crate) async fn apply_permission_mode(
 #[cfg(test)]
 mod tests {
     const ROOT_MOUNT: &str = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n";
+
+    #[cfg(unix)]
+    #[test]
+    fn config_sources_are_resolved_hop_by_hop() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir_in(env!("HOME")).unwrap();
+        let workspace = tempfile::tempdir_in(env!("HOME")).unwrap();
+        let roots = vec![workspace.path().to_path_buf()];
+        let out = outside.path();
+        std::fs::write(out.join("real.toml"), "").unwrap();
+
+        // Both endpoints outside the writable root, the middle link inside it: the agent
+        // chooses where the operator's link ends.
+        let middle = workspace.path().join("mid");
+        symlink(out.join("real.toml"), &middle).unwrap();
+        symlink(&middle, out.join("entry")).unwrap();
+        assert!(config_exposed(&out.join("entry"), &roots));
+
+        // A plain chain wholly outside the writable roots is accepted (absolute + relative).
+        symlink(out.join("real.toml"), out.join("hop2")).unwrap();
+        symlink("hop2", out.join("hop1")).unwrap();
+        assert!(!config_exposed(&out.join("hop1"), &roots));
+
+        // A loop and an over-long chain are exposed.
+        symlink(out.join("loop-b"), out.join("loop-a")).unwrap();
+        symlink(out.join("loop-a"), out.join("loop-b")).unwrap();
+        assert!(config_exposed(&out.join("loop-a"), &roots));
+        let mut previous = out.join("real.toml");
+        for index in 0..=MAX_LINK_HOPS + 1 {
+            let link = out.join(format!("chain-{index}"));
+            symlink(&previous, &link).unwrap();
+            previous = link;
+        }
+        assert!(config_exposed(&previous, &roots));
+    }
 
     #[test]
     fn mount_aliases_are_translated_in_both_directions_and_a_bad_table_is_exposed() {
