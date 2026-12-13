@@ -390,7 +390,14 @@ fn spans_of(parts: &[(&str, &str)]) -> String {
         .content_blocks
         .iter()
         .filter_map(|block| match block {
-            rustain::domain::models::ContentBlockType::ResponseSpan(span) => Some(span),
+            // Story 22.0c: the span now also records the arrival order (it is how the
+            // order is kept, and is not provider input); the provider fields are what
+            // must not depend on it.
+            rustain::domain::models::ContentBlockType::ResponseSpan(span) => {
+                let mut span = span.clone();
+                span.order.clear();
+                Some(span)
+            }
             _ => None,
         })
         .collect();

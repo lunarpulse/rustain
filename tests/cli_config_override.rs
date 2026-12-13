@@ -337,7 +337,7 @@ fn config_show_retired_layout_override_is_accepted_silently() {
 
     // A26: HOME, config, data and the working directory are this test's own tempdirs; no
     // inherited RUSTAIN_* setting can reach the binary.
-    let scratch = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir_in(env!("HOME")).unwrap();
     let path = |name: &str| {
         let dir = scratch.path().join(name);
         std::fs::create_dir_all(&dir).unwrap();
@@ -350,7 +350,15 @@ fn config_show_retired_layout_override_is_accepted_silently() {
         .env("HOME", path("home"))
         .env("XDG_CONFIG_HOME", path("xdg-config"))
         .env("XDG_DATA_HOME", path("xdg-data"))
-        .env("RUSTAIN_CONFIG_DIR", path("config"))
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = path("config");
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .env("RUSTAIN_DATA_DIR", path("data"))
         .current_dir(path("workspace"))
         .args([

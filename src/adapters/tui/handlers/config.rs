@@ -81,6 +81,8 @@ pub fn handle_config_reload_with_two_pass(ctx: ReloadContext<'_>) -> HandlerOutc
                 .map(|c| c.active_profile.clone())
                 .unwrap_or_else(|_| "coding".to_string())
         });
+    let operator_named =
+        effective_name != crate::domain::models::AppConfig::default().active_profile;
 
     // Pass 2: construct new TomlProfileResolver and reload
     // Story C-2 (AD-14): the config root the process was composed with, so a
@@ -96,6 +98,17 @@ pub fn handle_config_reload_with_two_pass(ctx: ReloadContext<'_>) -> HandlerOutc
                 ctx.mcp_config_notices
                     .extend(resolver.take_mcp_config_notices());
                 Some(Arc::new(resolver) as Arc<dyn ProfileResolver>)
+            }
+            Err(crate::domain::errors::ProfileError::ProfileNotFound { .. }) if operator_named => {
+                // Never substitute the default profile for one the operator named.
+                return HandlerOutcome::Notify(AppEvent::ConfigReloaded {
+                    success: false,
+                    error: Some(
+                        "The profile selected by your configuration was not found. The previous \
+                         configuration, profile and adapters stay active."
+                            .to_owned(),
+                    ),
+                });
             }
             Err(crate::domain::errors::ProfileError::ProfileNotFound { name, .. }) => {
                 tracing::warn!(
@@ -342,7 +355,9 @@ mod tests {
         let agent_core_arc = Arc::new(AgentCore::test_noop());
         let compose_snapshot_arc = Arc::new(crate::infrastructure::composition::ComposeContext {
             workspace_path: std::path::PathBuf::from("."),
-            config_dir: std::path::PathBuf::new(),
+            // An absolute directory with no profiles (a relative one would resolve inside
+            // the workspace, which operator profiles may not).
+            config_dir: std::path::PathBuf::from("/nonexistent-config-dir"),
             project_context: crate::domain::models::project_context::ProjectContext::empty(),
             storage: Arc::new(crate::adapters::noop::NoOpStorage)
                 as Arc<dyn crate::domain::ports::StoragePort>,

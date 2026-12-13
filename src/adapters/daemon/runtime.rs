@@ -379,6 +379,33 @@ impl DaemonTurnRuntime {
         turn_cancel: CancellationToken,
         recording: Option<TraceRecorder>,
     ) -> tokio::task::JoinHandle<()> {
+        self.drive_turn_steerable(
+            text,
+            origin,
+            conversation,
+            domain_tx,
+            turn_origin,
+            turn_cancel,
+            recording,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::drive_turn_recorded`] for a terminal turn that owns a steering mailbox
+    /// (Story 23.9). The mailbox is scoped around this turn's producer task alone, so only
+    /// its outermost provider loop can claim it (23.14's once-only admission).
+    pub(crate) async fn drive_turn_steerable(
+        &self,
+        text: String,
+        origin: ChannelKind,
+        conversation: &mut Conversation,
+        domain_tx: &mpsc::UnboundedSender<AppEvent>,
+        turn_origin: TurnOrigin,
+        turn_cancel: CancellationToken,
+        recording: Option<TraceRecorder>,
+        steering: Option<crate::infrastructure::runtime::tui_turn_lifecycle::SteeringMailbox>,
+    ) -> tokio::task::JoinHandle<()> {
         let interactive_operator =
             matches!(&turn_origin, TurnOrigin::Interactive) && origin == ChannelKind::Terminal;
         let user_turn_id = generate_message_id();
@@ -418,6 +445,7 @@ impl DaemonTurnRuntime {
             turn_cancel,
             context_tainted,
             recording,
+            steering,
         )
     }
 
@@ -576,6 +604,33 @@ impl DaemonTurnRuntime {
         bundle.has_peer_origin()
     }
 
+    /// Story 22.5: what the next interactive turn would do with `requested`, for an
+    /// attached client: the request resolved for that turn's model, and the values the
+    /// model offers. Pure reads of already-built state.
+    pub(crate) fn effort_facts(
+        &self,
+        requested: crate::domain::models::reasoning::Reasoning,
+    ) -> (
+        crate::domain::models::reasoning::ResolvedReasoning,
+        crate::domain::services::turn_reasoning::EffortOptions,
+    ) {
+        let config = self.app_config.load_full();
+        let model = next_turn_model(&config).model;
+        (
+            crate::domain::services::turn_reasoning::resolve_operator_requested(
+                requested,
+                &config,
+                self.provider.as_ref(),
+                &model,
+            ),
+            crate::domain::services::turn_reasoning::operator_effort_options(
+                &config,
+                self.provider.as_ref(),
+                &model,
+            ),
+        )
+    }
+
     /// Resolve the model and spawn the common `run_turn` engine.
     fn spawn_turn(
         &self,
@@ -594,6 +649,7 @@ impl DaemonTurnRuntime {
             turn_cancel,
             context_tainted,
             None,
+            None,
         )
     }
 
@@ -608,6 +664,7 @@ impl DaemonTurnRuntime {
         turn_cancel: CancellationToken,
         context_tainted: bool,
         recording: Option<TraceRecorder>,
+        steering: Option<crate::infrastructure::runtime::tui_turn_lifecycle::SteeringMailbox>,
     ) -> tokio::task::JoinHandle<()> {
         // System prompt (persona; no per-turn skill activation headless).
         // `None` catalog: a daemon turn has no skill source (DF-FR41-DAEMON-ASK-NO-SKILL-SOURCE).
@@ -624,15 +681,7 @@ impl DaemonTurnRuntime {
 
         // Model resolution (defaults — no TUI retry/selected-model state).
         let config = self.app_config.load_full();
-        let req = ModelResolutionRequest {
-            explicit_override: None,
-            tier_hint: None,
-            step_kind: None,
-            retry_count: 0,
-            input_tokens: 0,
-            fallback_model: config.model.clone(),
-        };
-        let resolved = resolve_effective_model(&req, &config.router);
+        let resolved = next_turn_model(&config);
         // Story C-3 (AD-4): the tool catalogue is read INSIDE the spawned task,
         // after the (bounded) MCP settle wait, so a first turn never reads an
         // empty `mcp__` catalogue because the servers are still handshaking. The
@@ -642,7 +691,16 @@ impl DaemonTurnRuntime {
         // (a workspace file cannot raise an unattended turn's effort). An
         // adjustment is disclosed as an ordinary advisory notice (the attach
         // protocol has no effort frame until 22.5).
-        let effort = crate::domain::services::turn_reasoning::resolve_operator_reasoning(
+        // Story 22.5: the effort an attached writer chose for this conversation applies to
+        // the interactive terminal turn only. A channel, cron or peer turn is unattended
+        // and keeps resolving from operator configuration, so a chat message can never
+        // run at the effort an operator raised for their own session.
+        let requested = match &turn_origin {
+            TurnOrigin::Interactive => conversation.effort.unwrap_or(config.operator_effort.effort),
+            _ => config.operator_effort.effort,
+        };
+        let effort = crate::domain::services::turn_reasoning::resolve_operator_requested(
+            requested,
             &config,
             self.provider.as_ref(),
             &resolved.model,
@@ -710,48 +768,71 @@ impl DaemonTurnRuntime {
             );
             // No daily-limit enforcement here: never admit a replacement under a limit.
             let route = if limited_daily { route.pinned() } else { route };
-            turn::run_turn_recorded(
-                provider,
-                messages,
-                options,
-                domain_tx,
-                security,
-                tools,
-                tool_scheduler,
-                conversation_id,
-                storage,
-                conversation,
-                None,
-                // Story 19.28 AC5 / A16 item 1 — proven-correct `None`, stated
-                // rather than left silent. Measured at implementation and
-                // re-measured at the 2026-09-13 code review: `grep -n
-                // "ActiveAgent\|agent_snapshot\|active_agent"
-                // adapters/daemon/runtime.rs` returns ZERO hits — a daemon turn
-                // carries no custom-agent context and the wire protocol has no
-                // field to carry one, so there is no restriction to thread.
-                // ⛔ Not an oversight — the absence is structural.
-                // Load-bearing-ness is proved by mutant AC5(b), not by this comment.
-                None,
-                turn_cancel,
-                usage_ledger,
-                resolved,
-                None,
-                0,
-                None,
-                session_id,
-                turn_origin,
-                context_tainted,
-                None,
-                None,
-                // 23-8: the per-turn local-trace authority. `Some` only for a turn
-                // the server granted from a direct trusted-local `UserMessage` on
-                // an explicitly enabled daemon; every other path is `None`.
-                recording,
-                route,
-            )
-            .await
+            let run = turn::REQUESTED_EFFORT.scope(
+                requested,
+                turn::run_turn_recorded(
+                    provider,
+                    messages,
+                    options,
+                    domain_tx,
+                    security,
+                    tools,
+                    tool_scheduler,
+                    conversation_id,
+                    storage,
+                    conversation,
+                    None,
+                    // Story 19.28 AC5 / A16 item 1 — proven-correct `None`, stated
+                    // rather than left silent. Measured at implementation and
+                    // re-measured at the 2026-09-13 code review: `grep -n
+                    // "ActiveAgent\|agent_snapshot\|active_agent"
+                    // adapters/daemon/runtime.rs` returns ZERO hits — a daemon turn
+                    // carries no custom-agent context and the wire protocol has no
+                    // field to carry one, so there is no restriction to thread.
+                    // ⛔ Not an oversight — the absence is structural.
+                    // Load-bearing-ness is proved by mutant AC5(b), not by this comment.
+                    None,
+                    turn_cancel,
+                    usage_ledger,
+                    resolved,
+                    None,
+                    0,
+                    None,
+                    session_id,
+                    turn_origin,
+                    context_tainted,
+                    None,
+                    None,
+                    // 23-8: the per-turn local-trace authority. `Some` only for a turn
+                    // the server granted from a direct trusted-local `UserMessage` on
+                    // an explicitly enabled daemon; every other path is `None`.
+                    recording,
+                    route,
+                ),
+            );
+            match steering {
+                Some(mailbox) => {
+                    crate::infrastructure::runtime::tui_turn_lifecycle::STEERING
+                        .scope(mailbox, run)
+                        .await
+                }
+                None => run.await,
+            }
         })
     }
+}
+
+/// The model the daemon's next default-routed turn uses (no TUI retry or selection state).
+fn next_turn_model(config: &AppConfig) -> crate::domain::services::model_router::ResolvedModel {
+    let req = ModelResolutionRequest {
+        explicit_override: None,
+        tier_hint: None,
+        step_kind: None,
+        retry_count: 0,
+        input_tokens: 0,
+        fallback_model: config.model.clone(),
+    };
+    resolve_effective_model(&req, &config.router)
 }
 
 /// Upper bound on how long a daemon turn waits for the MCP servers' initial

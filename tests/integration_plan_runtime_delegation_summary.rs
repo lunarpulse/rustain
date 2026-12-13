@@ -142,6 +142,7 @@ async fn integration_plan_runtime_delegation_summary() {
         allowed_tools: None,
         exclude_tools: None,
         isolated: false,
+        effort: None,
     };
 
     runtime

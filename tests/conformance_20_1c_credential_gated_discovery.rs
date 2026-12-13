@@ -33,7 +33,7 @@ struct World {
 }
 impl World {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
         let saved = KEYS
             .iter()
             .map(|name| (*name, std::env::var_os(name)))
@@ -44,7 +44,15 @@ impl World {
                 std::env::remove_var(name);
             }
             std::env::set_var("RUSTAIN_DATA_DIR", dir.path());
-            std::env::set_var("RUSTAIN_CONFIG_DIR", dir.path());
+            std::env::set_var("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = dir.path();
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
+            });
             std::env::set_var("RUSTAIN_MODELS_DEV_URL", "http://127.0.0.1:1");
         }
         Self { dir, saved }
@@ -839,17 +847,43 @@ async fn k10_anthropic_pages_use_shared_auth_and_provider_metadata() {
 }
 
 fn auth_binary(world: &World, cwd: &std::path::Path, action: &str) -> std::process::Output {
+    auth_binary_env(world, cwd, action, &[])
+}
+
+fn auth_binary_env(
+    world: &World,
+    cwd: &std::path::Path,
+    action: &str,
+    extra_env: &[(&str, &str)],
+) -> std::process::Output {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rustain"));
+    // The config file (in the world dir) must not be inside the workspace.
+    let scratch = world.dir.path().join("ws");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let cwd = if cwd == world.dir.path() {
+        scratch.as_path()
+    } else {
+        cwd
+    };
     command
         .current_dir(cwd)
         .args(["auth", action, "--json"])
         .env("RUSTAIN_DATA_DIR", world.dir.path())
-        .env("RUSTAIN_CONFIG_DIR", world.dir.path())
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = world.dir.path();
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .env("RUSTAIN_MODELS_DEV_URL", "http://127.0.0.1:1");
     for name in KEYS.iter().filter(|name| !name.starts_with("RUSTAIN_")) {
         command.env_remove(name);
     }
     command.env("OPENAI_API_KEY", "binary-env-key");
+    command.envs(extra_env.iter().copied());
     command.output().unwrap()
 }
 
@@ -857,8 +891,8 @@ fn auth_binary(world: &World, cwd: &std::path::Path, action: &str) -> std::proce
 #[serial]
 fn k04_k08_any_cwd_and_corrupt_store_keep_env_status_without_leaking_file_bytes() {
     let world = World::new();
-    let first = tempfile::tempdir().unwrap();
-    let second = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir_in(env!("HOME")).unwrap();
+    let second = tempfile::tempdir_in(env!("HOME")).unwrap();
     std::fs::create_dir(first.path().join(".rustain")).unwrap();
     std::fs::write(
         first.path().join(".rustain/config.toml"),
@@ -1189,12 +1223,20 @@ async fn anthropic_stale_oauth_scope_survives_access_rotation_and_gateway_never_
             .provider_ids()
             .contains("anthropic")
     );
-    std::fs::write(
-        world.dir.path().join("config.toml"),
-        toml::to_string(&cfg).unwrap(),
-    )
-    .unwrap();
-    let out = auth_binary(&world, world.dir.path(), "list");
+    // The gateway entry reaches the binary through the environment layer: a config
+    // file in this scratch directory is exposed to the agent (temp dirs are sandbox
+    // roots), so its provider bindings would rightly not be honoured.
+    let gateway = [
+        ("RUSTAIN_PROVIDER__ANTHROPIC__PROVIDER_ID", "anthropic"),
+        ("RUSTAIN_PROVIDER__ANTHROPIC__KIND", "anthropic"),
+        ("RUSTAIN_PROVIDER__ANTHROPIC__MODEL_ID", "configured-model"),
+        ("RUSTAIN_PROVIDER__ANTHROPIC__API_KEY_ENV", "GW_TOKEN"),
+        (
+            "RUSTAIN_PROVIDER__ANTHROPIC__BASE_URL",
+            "http://127.0.0.1:1",
+        ),
+    ];
+    let out = auth_binary_env(&world, world.dir.path(), "list", &gateway);
     assert!(out.status.success());
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(
@@ -1206,7 +1248,7 @@ async fn anthropic_stale_oauth_scope_survives_access_rotation_and_gateway_never_
             .unwrap()["configured"],
         false
     );
-    let out = auth_binary(&world, world.dir.path(), "status");
+    let out = auth_binary_env(&world, world.dir.path(), "status", &gateway);
     assert!(out.status.success());
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let row = value["providers"]
@@ -1290,7 +1332,7 @@ async fn acp_composition_fetches_live_while_one_shot_cli_only_seeds() {
     let server = MockServer::start().await;
     models(&server, 200, json!([{"id":"headless-account-model"}])).await;
     let cfg = remote_config("openai", format!("{}/v1", server.uri()));
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir_in(env!("HOME")).unwrap();
     let data = tempfile::tempdir_in(env!("HOME")).unwrap();
     let workspace_path = std::fs::canonicalize(workspace.path()).unwrap();
     let data_path = std::fs::canonicalize(data.path()).unwrap();

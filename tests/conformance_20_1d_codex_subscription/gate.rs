@@ -46,7 +46,7 @@ struct World {
 }
 impl World {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(env!("HOME")).unwrap();
         let saved = ENV
             .iter()
             .map(|name| (*name, std::env::var_os(name)))
@@ -57,7 +57,15 @@ impl World {
                 std::env::remove_var(name);
             }
             std::env::set_var("RUSTAIN_DATA_DIR", dir.path());
-            std::env::set_var("RUSTAIN_CONFIG_DIR", dir.path());
+            std::env::set_var("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = dir.path();
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
+            });
             std::env::set_var("RUSTAIN_MODELS_DEV_URL", "http://127.0.0.1:1");
         }
         Self { dir, saved }
@@ -94,16 +102,37 @@ impl Drop for World {
     }
 }
 fn auth_status(world: &World, cfg: &AppConfig) -> serde_json::Value {
-    std::fs::write(
-        world.dir.path().join("config.toml"),
-        toml::to_string(cfg).unwrap(),
-    )
-    .unwrap();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rustain"))
-        .current_dir(world.dir.path())
-        .args(["auth", "status", "--json"])
-        .output()
-        .unwrap();
+    // The provider table reaches the binary through the operator-owned environment layer:
+    // a config file in this scratch directory is exposed to the agent, so its provider
+    // bindings (and the login row an entry names) would rightly not be honoured.
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rustain"));
+    command
+        .current_dir({
+            // The config file (in the world dir) must not be inside the workspace.
+            let workspace = world.dir.path().join("ws");
+            std::fs::create_dir_all(&workspace).unwrap();
+            workspace
+        })
+        .args(["auth", "status", "--json"]);
+    for (id, entry) in &cfg.provider {
+        let entry = serde_json::to_value(entry).unwrap();
+        for (field, value) in entry.as_object().unwrap() {
+            let text = match value {
+                serde_json::Value::String(text) => text.clone(),
+                serde_json::Value::Bool(flag) => flag.to_string(),
+                _ => continue,
+            };
+            command.env(
+                format!(
+                    "RUSTAIN_PROVIDER__{}__{}",
+                    id.to_uppercase(),
+                    field.to_uppercase()
+                ),
+                text,
+            );
+        }
+    }
+    let output = command.output().unwrap();
     assert!(
         output.status.success(),
         "{}",

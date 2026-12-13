@@ -107,6 +107,7 @@ async fn subagent_spawn_latency() {
         inherited_skill_restriction: None,
         model_route: None,
         agent_definition: None,
+        effort: None,
     };
 
     let iterations = 1_000;
@@ -170,6 +171,7 @@ async fn cancellation_propagation_latency() {
         inherited_skill_restriction: None,
         model_route: None,
         agent_definition: None,
+        effort: None,
     };
 
     let iterations = 100;
@@ -214,6 +216,7 @@ async fn memory_rss_per_agent() {
         inherited_skill_restriction: None,
         model_route: None,
         agent_definition: None,
+        effort: None,
     };
 
     let before = procfs::process::Process::myself()

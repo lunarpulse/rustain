@@ -14,14 +14,22 @@ use rustain::adapters::cli::commands::{Cli, ProfileAction};
 /// Test 1: `profile list` exits 0 with 3 built-in profile names visible.
 #[test]
 fn test_profile_list_exits_zero_and_lists_builtins() {
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = tempfile::TempDir::new_in(env!("HOME")).unwrap();
     let config_dir = tmp.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
 
     let mut cmd = Command::cargo_bin("rustain").unwrap();
-    cmd.env("RUSTAIN_CONFIG_DIR", &config_dir)
-        .arg("profile")
-        .arg("list");
+    cmd.env("RUSTAIN_CONFIG_DIR", {
+        // An explicitly named config directory must exist and hold a config.toml.
+        let __dir = &config_dir;
+        std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+        if !__dir.join("config.toml").exists() {
+            std::fs::write(__dir.join("config.toml"), "").unwrap();
+        }
+        __dir
+    })
+    .arg("profile")
+    .arg("list");
     let output = cmd.output().unwrap();
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -46,15 +54,23 @@ fn test_profile_list_exits_zero_and_lists_builtins() {
 /// Test 2: `profile list --json` outputs valid JSON.
 #[test]
 fn test_profile_list_json() {
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = tempfile::TempDir::new_in(env!("HOME")).unwrap();
     let config_dir = tmp.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
 
     let mut cmd = Command::cargo_bin("rustain").unwrap();
-    cmd.env("RUSTAIN_CONFIG_DIR", &config_dir)
-        .arg("profile")
-        .arg("list")
-        .arg("--json");
+    cmd.env("RUSTAIN_CONFIG_DIR", {
+        // An explicitly named config directory must exist and hold a config.toml.
+        let __dir = &config_dir;
+        std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+        if !__dir.join("config.toml").exists() {
+            std::fs::write(__dir.join("config.toml"), "").unwrap();
+        }
+        __dir
+    })
+    .arg("profile")
+    .arg("list")
+    .arg("--json");
     let output = cmd.output().unwrap();
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -72,15 +88,23 @@ fn test_profile_list_json() {
 /// Test 3: `profile show nonexistent` exits 2 with error message.
 #[test]
 fn test_profile_show_nonexistent_exits_two() {
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = tempfile::TempDir::new_in(env!("HOME")).unwrap();
     let config_dir = tmp.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
 
     let mut cmd = Command::cargo_bin("rustain").unwrap();
-    cmd.env("RUSTAIN_CONFIG_DIR", &config_dir)
-        .arg("profile")
-        .arg("show")
-        .arg("nonexistent-profile-xyz");
+    cmd.env("RUSTAIN_CONFIG_DIR", {
+        // An explicitly named config directory must exist and hold a config.toml.
+        let __dir = &config_dir;
+        std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+        if !__dir.join("config.toml").exists() {
+            std::fs::write(__dir.join("config.toml"), "").unwrap();
+        }
+        __dir
+    })
+    .arg("profile")
+    .arg("show")
+    .arg("nonexistent-profile-xyz");
     let output = cmd.output().unwrap();
     assert!(
         !output.status.success(),
@@ -98,15 +122,23 @@ fn test_profile_show_nonexistent_exits_two() {
 /// Test 4: `profile validate --all` exits 0 against shipped built-ins.
 #[test]
 fn test_profile_validate_all_exits_zero() {
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = tempfile::TempDir::new_in(env!("HOME")).unwrap();
     let config_dir = tmp.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
 
     let mut cmd = Command::cargo_bin("rustain").unwrap();
-    cmd.env("RUSTAIN_CONFIG_DIR", &config_dir)
-        .arg("profile")
-        .arg("validate")
-        .arg("--all");
+    cmd.env("RUSTAIN_CONFIG_DIR", {
+        // An explicitly named config directory must exist and hold a config.toml.
+        let __dir = &config_dir;
+        std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+        if !__dir.join("config.toml").exists() {
+            std::fs::write(__dir.join("config.toml"), "").unwrap();
+        }
+        __dir
+    })
+    .arg("profile")
+    .arg("validate")
+    .arg("--all");
     let output = cmd.output().unwrap();
     assert!(output.status.success(), "validate --all should succeed");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -120,16 +152,24 @@ fn test_profile_validate_all_exits_zero() {
 /// Test 5: `profile show coding --toml` outputs valid TOML.
 #[test]
 fn test_profile_show_coding_toml() {
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = tempfile::TempDir::new_in(env!("HOME")).unwrap();
     let config_dir = tmp.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
 
     let mut cmd = Command::cargo_bin("rustain").unwrap();
-    cmd.env("RUSTAIN_CONFIG_DIR", &config_dir)
-        .arg("profile")
-        .arg("show")
-        .arg("coding")
-        .arg("--toml");
+    cmd.env("RUSTAIN_CONFIG_DIR", {
+        // An explicitly named config directory must exist and hold a config.toml.
+        let __dir = &config_dir;
+        std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+        if !__dir.join("config.toml").exists() {
+            std::fs::write(__dir.join("config.toml"), "").unwrap();
+        }
+        __dir
+    })
+    .arg("profile")
+    .arg("show")
+    .arg("coding")
+    .arg("--toml");
     let output = cmd.output().unwrap();
     assert!(output.status.success(), "profile show coding --toml failed");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -155,15 +195,23 @@ fn test_profile_show_coding_toml() {
 /// Test 6: `profile import` with nonexistent file exits 2.
 #[test]
 fn test_profile_import_nonexistent_file_exits_two() {
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = tempfile::TempDir::new_in(env!("HOME")).unwrap();
     let config_dir = tmp.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
 
     let mut cmd = Command::cargo_bin("rustain").unwrap();
-    cmd.env("RUSTAIN_CONFIG_DIR", &config_dir)
-        .arg("profile")
-        .arg("import")
-        .arg("/tmp/nonexistent-profile-12345-bogus.toml");
+    cmd.env("RUSTAIN_CONFIG_DIR", {
+        // An explicitly named config directory must exist and hold a config.toml.
+        let __dir = &config_dir;
+        std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+        if !__dir.join("config.toml").exists() {
+            std::fs::write(__dir.join("config.toml"), "").unwrap();
+        }
+        __dir
+    })
+    .arg("profile")
+    .arg("import")
+    .arg("/tmp/nonexistent-profile-12345-bogus.toml");
     let output = cmd.output().unwrap();
     assert!(
         !output.status.success(),
@@ -326,7 +374,7 @@ const SHARED_PROFILE: &str =
 
 #[test]
 fn install_from_a_local_path_lands_in_the_user_profiles_dir() {
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = tempfile::TempDir::new_in(env!("HOME")).unwrap();
     let config_dir = tmp.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
     let shared = tmp.path().join("devops.toml");
@@ -334,7 +382,15 @@ fn install_from_a_local_path_lands_in_the_user_profiles_dir() {
 
     let output = Command::cargo_bin("rustain")
         .unwrap()
-        .env("RUSTAIN_CONFIG_DIR", &config_dir)
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = &config_dir;
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .args(["profile", "install"])
         .arg(&shared)
         .output()
@@ -366,7 +422,7 @@ fn install_from_a_local_path_lands_in_the_user_profiles_dir() {
 
 #[test]
 fn install_refuses_a_name_that_collides_with_a_builtin() {
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = tempfile::TempDir::new_in(env!("HOME")).unwrap();
     let config_dir = tmp.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
     let shadow = tmp.path().join("coding.toml");
@@ -374,7 +430,15 @@ fn install_refuses_a_name_that_collides_with_a_builtin() {
 
     let output = Command::cargo_bin("rustain")
         .unwrap()
-        .env("RUSTAIN_CONFIG_DIR", &config_dir)
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = &config_dir;
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .args(["profile", "install"])
         .arg(&shadow)
         .output()
@@ -398,7 +462,7 @@ fn import_keeps_accepting_a_name_that_collides_with_a_builtin() {
     // shipped behaviour is UNCHANGED. Without this, nothing stops a future
     // author from moving the guard into the shared path and breaking a
     // scripted verb.
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = tempfile::TempDir::new_in(env!("HOME")).unwrap();
     let config_dir = tmp.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
     let shadow = tmp.path().join("coding.toml");
@@ -406,7 +470,15 @@ fn import_keeps_accepting_a_name_that_collides_with_a_builtin() {
 
     let output = Command::cargo_bin("rustain")
         .unwrap()
-        .env("RUSTAIN_CONFIG_DIR", &config_dir)
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = &config_dir;
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .args(["profile", "import"])
         .arg(&shadow)
         .output()
@@ -429,7 +501,7 @@ fn both_verbs_refuse_a_profile_whose_own_name_escapes_the_config_dir() {
     // ⚠ The fixture NEEDS `extends`: a bare `name = …` fails port validation
     // first ("missing required dimensions", exit 2), and a test without it
     // would pass for the wrong reason.
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = tempfile::TempDir::new_in(env!("HOME")).unwrap();
     let config_dir = tmp.path().join("deep").join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
     let evil = tmp.path().join("evil.toml");
@@ -440,7 +512,15 @@ fn both_verbs_refuse_a_profile_whose_own_name_escapes_the_config_dir() {
     for verb in ["install", "import"] {
         let output = Command::cargo_bin("rustain")
             .unwrap()
-            .env("RUSTAIN_CONFIG_DIR", &config_dir)
+            .env("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = &config_dir;
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
+            })
             .args(["profile", verb])
             .arg(&evil)
             .output()
@@ -472,7 +552,7 @@ fn install_with_a_gh_spec_still_reports_its_own_spec_errors() {
     // would send these down the delegated path, where a missing file is an
     // `anyhow::Err` routed to `tracing::error!`: exit 1, ZERO bytes on both
     // streams. So the discriminator is PRESENCE of the message.
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = tempfile::TempDir::new_in(env!("HOME")).unwrap();
     let config_dir = tmp.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
 
@@ -482,7 +562,15 @@ fn install_with_a_gh_spec_still_reports_its_own_spec_errors() {
     ] {
         let output = Command::cargo_bin("rustain")
             .unwrap()
-            .env("RUSTAIN_CONFIG_DIR", &config_dir)
+            .env("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = &config_dir;
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
+            })
             .args(["profile", "install", spec])
             .output()
             .unwrap();
@@ -502,13 +590,21 @@ fn install_from_stdin_is_refused_with_a_visible_message() {
     // rather than delegated. `import -` without `--name` `bail!`s into an
     // `anyhow::Err` — exit 1, zero bytes on both streams — and adding a surface
     // whose failure mode is silence is the class this story fixes elsewhere.
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = tempfile::TempDir::new_in(env!("HOME")).unwrap();
     let config_dir = tmp.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
 
     let output = Command::cargo_bin("rustain")
         .unwrap()
-        .env("RUSTAIN_CONFIG_DIR", &config_dir)
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = &config_dir;
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .args(["profile", "install", "-"])
         .output()
         .unwrap();
@@ -526,13 +622,21 @@ fn profile_create_without_a_terminal_refuses_out_loud() {
     // Story 19.12 A18. This used to be `anyhow::bail!` -> `tracing::error!`:
     // exit 1 with ZERO bytes on stdout AND stderr, so the precise refusal the
     // code composed reached nobody. ⚠ Named behaviour change: exit 1 -> 2.
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = tempfile::TempDir::new_in(env!("HOME")).unwrap();
     let config_dir = tmp.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
 
     let output = Command::cargo_bin("rustain")
         .unwrap()
-        .env("RUSTAIN_CONFIG_DIR", &config_dir)
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = &config_dir;
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .args(["profile", "create", "--name", "unattended"])
         .output()
         .unwrap();
@@ -551,14 +655,22 @@ fn profile_create_without_a_terminal_refuses_out_loud() {
 
 #[test]
 fn install_missing_local_path_refuses_with_a_visible_message() {
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = tempfile::TempDir::new_in(env!("HOME")).unwrap();
     let config_dir = tmp.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
     let missing = tmp.path().join("missing.toml");
 
     let output = Command::cargo_bin("rustain")
         .unwrap()
-        .env("RUSTAIN_CONFIG_DIR", &config_dir)
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = &config_dir;
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .args(["profile", "install"])
         .arg(&missing)
         .output()
@@ -574,7 +686,7 @@ fn install_missing_local_path_refuses_with_a_visible_message() {
 
 #[test]
 fn local_install_honors_strict_features() {
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = tempfile::TempDir::new_in(env!("HOME")).unwrap();
     let profile = tmp.path().join("cron.toml");
     std::fs::write(
         &profile,
@@ -586,7 +698,15 @@ fn local_install_honors_strict_features() {
     std::fs::create_dir_all(&permissive_config).unwrap();
     let permissive = Command::cargo_bin("rustain")
         .unwrap()
-        .env("RUSTAIN_CONFIG_DIR", &permissive_config)
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = &permissive_config;
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .args(["profile", "install"])
         .arg(&profile)
         .output()
@@ -608,7 +728,15 @@ fn local_install_honors_strict_features() {
     std::fs::create_dir_all(&strict_config).unwrap();
     let strict = Command::cargo_bin("rustain")
         .unwrap()
-        .env("RUSTAIN_CONFIG_DIR", &strict_config)
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = &strict_config;
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .args(["profile", "install", "--strict-features"])
         .arg(&profile)
         .output()

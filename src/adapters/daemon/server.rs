@@ -58,6 +58,7 @@ mod assistant_turn;
 use assistant_turn::{AssistantTurnBuffer, PendingChannelReply};
 mod channel_link;
 mod cron_completion;
+mod effort;
 mod frame_decode;
 mod inbound_turn;
 use inbound_turn::{InboundTurnContext, spawn_turn_collector};
@@ -591,6 +592,8 @@ impl TeamSendTestHooks {
             | DaemonFrame::TeamProposalClosed { .. }
             | DaemonFrame::ActiveTurn { .. }
             | DaemonFrame::InterruptResult { .. }
+            | DaemonFrame::EffortResult { .. }
+            | DaemonFrame::SteerOutcome { .. }
             | DaemonFrame::PeerAccepted { .. }
             | DaemonFrame::PeerShareResult { .. }
             | DaemonFrame::RecipientActionResult { .. }
@@ -911,6 +914,8 @@ impl ConnRegistry {
 
     fn remove(&mut self, id: u64) {
         self.conns.retain(|c| c.id != id);
+        // Story 23.9: a turn's steering belongs to the connection that started it.
+        self.active_turn.origin_gone(id);
     }
 }
 
@@ -2496,6 +2501,8 @@ impl AttachServer {
                     Vec::new()
                 },
                 withheld_tool_inputs: Vec::new(),
+                // Story 22.5: the operator's own choice reaches trusted-local attachments only.
+                effort: if trusted_local { conv.effort } else { None },
             }
         };
         drop(row_guard);
@@ -2760,6 +2767,8 @@ impl AttachServer {
         // Reader loop. Peer envelopes are verified against the SERVER-WIDE
         // replay window held on `self` (shared across connections).
         let mut terminal_shutdown = false;
+        // Story 23.9: the highest `Steer` request number this connection has used.
+        let mut steer_floor: u32 = 0;
         loop {
             let next_frame = tokio::select! {
                 biased;
@@ -2774,11 +2783,31 @@ impl AttachServer {
                     self.answer_interrupt(conn_id, &interrupt_reply, generation)
                         .await;
                 }
+                Ok(Some(ClientFrame::Steer {
+                    request,
+                    generation,
+                    text,
+                })) => {
+                    self.answer_steer(
+                        conn_id,
+                        &interrupt_reply,
+                        &mut steer_floor,
+                        request,
+                        generation,
+                        text,
+                    )
+                    .await;
+                }
+                Ok(Some(ClientFrame::InspectEffort { request })) => {
+                    self.answer_inspect_effort(tier, &interrupt_reply, request)
+                        .await;
+                }
                 Ok(Some(frame)) => {
                     if let Some((turns, _worker)) = &operator_turns
                         && matches!(
                             &frame,
                             ClientFrame::UserMessage { .. }
+                                | ClientFrame::SetEffort { .. }
                                 | ClientFrame::HistoryRequest { .. }
                                 | ClientFrame::InspectRecipientContext
                                 | ClientFrame::SetRecipientContext { .. }
@@ -3671,7 +3700,13 @@ impl AttachServer {
         conn_id: u64,
     ) -> bool {
         match frame {
-            ClientFrame::InterruptTurn { .. } => {}
+            ClientFrame::InterruptTurn { .. }
+            | ClientFrame::InspectEffort { .. }
+            | ClientFrame::Steer { .. } => {}
+            ClientFrame::SetEffort { request, effort } => {
+                self.apply_set_effort(conn_id, mode, tier, request, effort)
+                    .await;
+            }
             ClientFrame::Detach => {
                 self.send_to(conn_id, DaemonFrame::Detached).await;
                 return true;
@@ -3687,7 +3722,10 @@ impl AttachServer {
                 // tier and mode it was admitted with). Never from channel, cron,
                 // peer or replayed work, and never from anything in the frame.
                 let recording = self.direct_operator_recording(tier, mode);
-                self.drive_user_turn(text, recording).await;
+                // Story 23.9: the connection that starts a terminal turn is the only one
+                // that may steer it.
+                self.drive_user_turn_from(text, recording, Some(conn_id))
+                    .await;
             }
             ClientFrame::ApprovalResponse {
                 request_id,
@@ -12566,12 +12604,76 @@ mod tests {
             Some(DaemonFrame::Error(ProtocolError::VersionMismatch { daemon, client })) => {
                 assert_eq!(daemon, PROTOCOL_VERSION);
                 assert_eq!(client, 15);
-                assert_eq!(daemon, 16);
+                assert_eq!(daemon, 17);
             }
             other => panic!("expected VersionMismatch error, got {other:?}"),
         }
         assert!(server.registry.lock().await.conns.is_empty());
         assert_eq!(server.next_conn_id.load(Ordering::SeqCst), 1);
+        shutdown.cancel();
+        h.await.unwrap();
+    }
+
+    /// D-106 (protocol 17): a v16 client is refused before proof, registration or any
+    /// grant, with the exact bytes a v16 client's decoder reads as `VersionMismatch`,
+    /// and the daemon takes nothing further from that connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proto17_a_v16_client_is_refused_before_any_grant_with_both_versions() {
+        use tokio::io::AsyncReadExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let (core, _storage) = mock_core(ws, vec![]);
+        let conversation = Arc::new(Mutex::new(Conversation {
+            id: "v".into(),
+            ..Default::default()
+        }));
+        let (bus, domain_rx) = EventBus::new(16);
+        let socket = ws.join("v16.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = AttachServer::new(core, conversation, bus.domain_tx.clone());
+        let shutdown = CancellationToken::new();
+        let srv = server.clone();
+        let sd = shutdown.clone();
+        let h = tokio::spawn(async move { srv.run(listener, domain_rx, None, None, sd).await });
+
+        let mut stream = UnixStream::connect(&socket).await.unwrap();
+        let signer = test_signer(1);
+        let nonce = read_attach_challenge(&mut stream).await;
+        // A real v16 client's proof: bound to version 16, correctly signed.
+        let proof =
+            signer.attach_proof(&nonce, 16, ConnectionTier::TrustedLocal.proof_tag(), false);
+        write_frame(
+            &mut stream,
+            &ClientFrame::Attach {
+                protocol_version: 16,
+                read_only_ok: false,
+                tier: ConnectionTier::TrustedLocal,
+                challenge_nonce: nonce,
+                identity: signer.identity().clone(),
+                proof,
+            },
+        )
+        .await
+        .unwrap();
+        // The refusal's exact bytes: what a v16 build's `DaemonFrame` decodes.
+        let mut prefix = [0u8; 4];
+        stream.read_exact(&mut prefix).await.unwrap();
+        let mut body = vec![0u8; u32::from_be_bytes(prefix) as usize];
+        stream.read_exact(&mut body).await.unwrap();
+        assert_eq!(
+            std::str::from_utf8(&body).unwrap(),
+            r#"{"error":{"versionMismatch":{"daemon":17,"client":16}}}"#
+        );
+        // Then the daemon closes: nothing is granted, registered or read further.
+        let mut rest = Vec::new();
+        assert_eq!(stream.read_to_end(&mut rest).await.unwrap(), 0);
+        assert!(server.registry.lock().await.conns.is_empty());
+        assert_eq!(server.next_conn_id.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            server.last_writer_conn_id.load(Ordering::SeqCst),
+            0,
+            "no writer was granted"
+        );
         shutdown.cancel();
         h.await.unwrap();
     }

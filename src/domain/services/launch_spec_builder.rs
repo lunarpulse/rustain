@@ -222,6 +222,10 @@ fn child_spec(
             .map(crate::domain::models::SkillToolRestriction::into_inherited),
         model_route: None,
         agent_definition: None,
+        // Plan and sub-task delegation has no trusted parent request to cap an agent file's
+        // effort against, so it asks for none (the provider default); only the `task` tool,
+        // which carries the parent turn's request, resolves a definition's `effort`.
+        effort: None,
     }
 }
 
@@ -245,6 +249,7 @@ mod tests {
             exclude_tools: excluded.map(|v| v.iter().map(|s| s.to_string()).collect()),
             model: model.map(|s| s.to_string()),
             isolated: false,
+            effort: None,
         }
     }
 
@@ -263,6 +268,24 @@ mod tests {
             delegated_to: None,
             sub_tasks: vec![],
         }
+    }
+
+    /// Story 22.5: with no trusted parent request, a definition's effort is never honoured.
+    #[test]
+    fn story22_5_plan_delegation_ignores_a_definitions_effort() {
+        let mut agent = make_agent("test", None, None, None);
+        agent.effort = Some(crate::domain::models::reasoning::Reasoning::Effort(
+            crate::domain::models::reasoning::Effort::Max,
+        ));
+        let spec = LaunchSpecBuilder::from_plan_task(
+            &make_task("t", ""),
+            &agent,
+            "gpt-4",
+            0,
+            None,
+            &DelegationRestrictions::default(),
+        );
+        assert_eq!(spec.effort, None);
     }
 
     #[test]

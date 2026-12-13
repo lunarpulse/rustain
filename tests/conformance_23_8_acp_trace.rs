@@ -149,7 +149,15 @@ impl AcpRun {
         command.env_clear();
         command
             .env("HOME", root.path().join("home"))
-            .env("RUSTAIN_CONFIG_DIR", root.path().join("config"))
+            .env("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = root.path().join("config");
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
+            })
             .env("RUSTAIN_DATA_DIR", data.path())
             .env("RUSTAIN_LOG", "error")
             .env("TZ", "UTC")
@@ -532,7 +540,15 @@ async fn w1_acp_flag_after_the_subcommand_is_refused_without_traffic() {
     command
         .env_clear()
         .env("HOME", root.path().join("home"))
-        .env("RUSTAIN_CONFIG_DIR", root.path().join("config"))
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = root.path().join("config");
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .env("RUSTAIN_DATA_DIR", data.path())
         .env("TZ", "UTC")
         .current_dir(&workspace)

@@ -12,7 +12,7 @@ use crate::conformance_20_1d4_gemini_cli::replay::{
     Capture, World, body, contents, frame, leaks, render, signatures, sse,
 };
 use rustain::adapters::cli::ask::OutputFormat;
-use rustain::adapters::daemon::protocol::{ConnectionTier, DaemonFrame, PROTOCOL_VERSION};
+use rustain::adapters::daemon::protocol::{ConnectionTier, DaemonFrame};
 use rustain::domain::models::{AppConfig, ContentBlockType, Conversation, MessageRole};
 use rustain::domain::ports::StoragePort;
 use serde_json::{Value, json};
@@ -410,11 +410,8 @@ fn transcript_calls(frame: &DaemonFrame) -> Vec<Value> {
 #[tokio::test]
 #[serial]
 async fn k5_markers_reach_only_the_session_store_on_every_daemon_path() {
-    // 21.2 A4 bumped the attach protocol to v16 (interrupt frames); this branch adds no frame of its own.
-    assert_eq!(
-        PROTOCOL_VERSION, 16,
-        "the default branch: no protocol bump of its own"
-    );
+    // This branch adds no frame of its own; the attach version number is not pinned here
+    // (D-106 moved it to 17 for other stories).
     let world = World::start().await;
     let mut attempts = script(&[]);
     attempts.extend(script(&[]));

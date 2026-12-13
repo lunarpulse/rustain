@@ -46,7 +46,15 @@ fn doctor_json_output(
         .arg("--json")
         .current_dir(workspace)
         .env("RUSTAIN_DATA_DIR", data_dir)
-        .env("RUSTAIN_CONFIG_DIR", config_dir)
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = config_dir;
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .output()
         .expect("run `rustain doctor --json`")
 }
@@ -114,9 +122,9 @@ fn read_daemon_log(data_dir: &Path) -> String {
 #[test]
 #[cfg(unix)]
 fn ac5_daemon_startup_reports_policy_conflicts_through_the_log() {
-    let workspace = tempfile::tempdir().expect("workspace");
-    let data_dir = tempfile::tempdir().expect("data dir");
-    let config_dir = tempfile::tempdir().expect("config dir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace");
+    let data_dir = tempfile::tempdir_in(env!("HOME")).expect("data dir");
+    let config_dir = tempfile::tempdir_in(env!("HOME")).expect("config dir");
     write_conflicting_pair(workspace.path());
 
     let mut child = std::process::Command::new(cargo_bin("rustain"))
@@ -125,7 +133,15 @@ fn ac5_daemon_startup_reports_policy_conflicts_through_the_log() {
         .arg("--foreground")
         .current_dir(workspace.path())
         .env("RUSTAIN_DATA_DIR", data_dir.path())
-        .env("RUSTAIN_CONFIG_DIR", config_dir.path())
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = config_dir.path();
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -191,9 +207,9 @@ fn ac5_daemon_startup_reports_policy_conflicts_through_the_log() {
 #[test]
 #[cfg(unix)]
 fn ac5_positive_control_a_clean_pair_reports_zero_conflicts() {
-    let workspace = tempfile::tempdir().expect("workspace");
-    let data_dir = tempfile::tempdir().expect("data dir");
-    let config_dir = tempfile::tempdir().expect("config dir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace");
+    let data_dir = tempfile::tempdir_in(env!("HOME")).expect("data dir");
+    let config_dir = tempfile::tempdir_in(env!("HOME")).expect("config dir");
     // Individual is already stricter than the team on both binding quantities.
     write_policy(
         workspace.path(),
@@ -212,7 +228,15 @@ fn ac5_positive_control_a_clean_pair_reports_zero_conflicts() {
         .arg("--foreground")
         .current_dir(workspace.path())
         .env("RUSTAIN_DATA_DIR", data_dir.path())
-        .env("RUSTAIN_CONFIG_DIR", config_dir.path())
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = config_dir.path();
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -244,9 +268,9 @@ fn ac5_positive_control_a_clean_pair_reports_zero_conflicts() {
 #[test]
 #[cfg(unix)]
 fn ac5_a_malformed_policy_file_stops_the_daemon() {
-    let workspace = tempfile::tempdir().expect("workspace");
-    let data_dir = tempfile::tempdir().expect("data dir");
-    let config_dir = tempfile::tempdir().expect("config dir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace");
+    let data_dir = tempfile::tempdir_in(env!("HOME")).expect("data dir");
+    let config_dir = tempfile::tempdir_in(env!("HOME")).expect("config dir");
     write_policy(workspace.path(), TEAM, "[team.defaults\n");
 
     // BOUNDED, deliberately: `.output()` here would block forever the moment this
@@ -259,7 +283,15 @@ fn ac5_a_malformed_policy_file_stops_the_daemon() {
         .arg("--foreground")
         .current_dir(workspace.path())
         .env("RUSTAIN_DATA_DIR", data_dir.path())
-        .env("RUSTAIN_CONFIG_DIR", config_dir.path())
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = config_dir.path();
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -318,15 +350,15 @@ fn ac5_a_malformed_policy_file_stops_the_daemon() {
 /// wired rather than merely present.
 #[test]
 fn ac6_real_doctor_binary_reports_the_policy_derivation_in_json() {
-    let workspace = tempfile::tempdir().expect("workspace");
-    let data_dir = tempfile::tempdir().expect("data dir");
-    let config_dir = tempfile::tempdir().expect("config dir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace");
+    let data_dir = tempfile::tempdir_in(env!("HOME")).expect("data dir");
+    let config_dir = tempfile::tempdir_in(env!("HOME")).expect("config dir");
     write_conflicting_pair(workspace.path());
 
     let output = doctor_json_output(workspace.path(), data_dir.path(), config_dir.path());
-    let baseline_workspace = tempfile::tempdir().expect("baseline workspace");
-    let baseline_data = tempfile::tempdir().expect("baseline data");
-    let baseline_config = tempfile::tempdir().expect("baseline config");
+    let baseline_workspace = tempfile::tempdir_in(env!("HOME")).expect("baseline workspace");
+    let baseline_data = tempfile::tempdir_in(env!("HOME")).expect("baseline data");
+    let baseline_config = tempfile::tempdir_in(env!("HOME")).expect("baseline config");
     let baseline = doctor_json_output(
         baseline_workspace.path(),
         baseline_data.path(),
@@ -416,15 +448,15 @@ fn ac6_real_doctor_binary_reports_the_policy_derivation_in_json() {
 /// unrelated core checks.
 #[test]
 fn ac6_real_doctor_binary_fails_the_check_but_not_the_run_on_a_malformed_file() {
-    let workspace = tempfile::tempdir().expect("workspace");
-    let data_dir = tempfile::tempdir().expect("data dir");
-    let config_dir = tempfile::tempdir().expect("config dir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace");
+    let data_dir = tempfile::tempdir_in(env!("HOME")).expect("data dir");
+    let config_dir = tempfile::tempdir_in(env!("HOME")).expect("config dir");
     write_policy(workspace.path(), INDIVIDUAL, "not = = toml");
 
     let output = doctor_json_output(workspace.path(), data_dir.path(), config_dir.path());
-    let baseline_workspace = tempfile::tempdir().expect("baseline workspace");
-    let baseline_data = tempfile::tempdir().expect("baseline data");
-    let baseline_config = tempfile::tempdir().expect("baseline config");
+    let baseline_workspace = tempfile::tempdir_in(env!("HOME")).expect("baseline workspace");
+    let baseline_data = tempfile::tempdir_in(env!("HOME")).expect("baseline data");
+    let baseline_config = tempfile::tempdir_in(env!("HOME")).expect("baseline config");
     let baseline = doctor_json_output(
         baseline_workspace.path(),
         baseline_data.path(),
@@ -469,9 +501,9 @@ fn ac6_real_doctor_binary_fails_the_check_but_not_the_run_on_a_malformed_file() 
 /// have silently become an admission gate two stories early.
 #[test]
 fn ac6_an_unpinned_per_sender_target_is_reported_not_refused() {
-    let workspace = tempfile::tempdir().expect("workspace");
-    let data_dir = tempfile::tempdir().expect("data dir");
-    let config_dir = tempfile::tempdir().expect("config dir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace");
+    let data_dir = tempfile::tempdir_in(env!("HOME")).expect("data dir");
+    let config_dir = tempfile::tempdir_in(env!("HOME")).expect("config dir");
     write_policy(
         workspace.path(),
         INDIVIDUAL,
@@ -489,7 +521,15 @@ fn ac6_an_unpinned_per_sender_target_is_reported_not_refused() {
         .arg("--json")
         .current_dir(workspace.path())
         .env("RUSTAIN_DATA_DIR", data_dir.path())
-        .env("RUSTAIN_CONFIG_DIR", config_dir.path())
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = config_dir.path();
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .output()
         .expect("run doctor");
 

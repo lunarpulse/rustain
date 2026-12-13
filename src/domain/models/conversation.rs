@@ -1218,6 +1218,7 @@ mod tests {
             reasoning: Some("reasoning".into()),
             tool_calls: 1,
             replay: 1,
+            ..Default::default()
         });
         let notices = vec![
             ContentBlockType::AcpNotice {

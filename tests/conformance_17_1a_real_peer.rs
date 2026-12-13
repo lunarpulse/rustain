@@ -64,7 +64,15 @@ fn spawn_foreground_daemon(
         .arg("--foreground")
         .current_dir(workspace)
         .env("RUSTAIN_DATA_DIR", data_dir)
-        .env("RUSTAIN_CONFIG_DIR", config_dir)
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = config_dir;
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .kill_on_drop(true);
@@ -199,9 +207,9 @@ async fn expect_feed_fork(stream: &mut UnixStream, env: Box<AgentEnvelope<Value>
 
 #[tokio::test]
 async fn real_daemon_accepts_signed_envelope_and_rejects_mutations() {
-    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = tempfile::tempdir_in(env!("HOME")).expect("workspace tempdir");
     let data_dir = tempfile::tempdir_in(env!("HOME")).expect("data tempdir");
-    let config_dir = tempfile::tempdir().expect("config tempdir");
+    let config_dir = tempfile::tempdir_in(env!("HOME")).expect("config tempdir");
 
     let socket = daemon_socket_path(data_dir.path(), workspace.path());
 

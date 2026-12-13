@@ -1077,6 +1077,7 @@ fn ac10_5_decider_explicit_mention_beats_keyword() {
             allowed_tools: None,
             exclude_tools: None,
             isolated: false,
+            effort: None,
         },
         AgentDef {
             name: "reviewer".to_string(),
@@ -1086,6 +1087,7 @@ fn ac10_5_decider_explicit_mention_beats_keyword() {
             allowed_tools: None,
             exclude_tools: None,
             isolated: false,
+            effort: None,
         },
     ];
 
@@ -1137,6 +1139,7 @@ fn ac10_5_decider_yolo_auto_proceed() {
         allowed_tools: None,
         exclude_tools: None,
         isolated: false,
+        effort: None,
     }];
 
     let suggestion =

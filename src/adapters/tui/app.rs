@@ -5123,6 +5123,7 @@ mod tests {
                 exclude_tools: None,
                 model: None,
                 isolated: false,
+                effort: None,
             },
         ]);
         state.input_buffer = "@Agents/code-reviewer".to_string();
@@ -5160,6 +5161,7 @@ mod tests {
                 exclude_tools: None,
                 model: None,
                 isolated: false,
+                effort: None,
             },
         ]);
         state.input_buffer = "@Agents/code-reviewer review src/auth.rs".to_string();

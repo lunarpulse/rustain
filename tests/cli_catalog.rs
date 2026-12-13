@@ -12,7 +12,8 @@ fn rustain_cmd() -> Command {
 }
 
 fn setup_temp_config_dir() -> (tempfile::TempDir, PathBuf) {
-    let temp = tempfile::tempdir().unwrap();
+    // Operator config lives outside every temp dir (those are agent-writable).
+    let temp = tempfile::tempdir_in(env!("HOME")).unwrap();
     let config_dir = temp.path().join(".rustain");
     std::fs::create_dir_all(&config_dir).unwrap();
     // Write a minimal config.toml so startup doesn't fail on missing config.
@@ -32,9 +33,17 @@ model = "claude-3-5-sonnet-20241022"
 fn test_catalog_list_text_smoke() {
     let (_temp, config_dir) = setup_temp_config_dir();
     let mut cmd = rustain_cmd();
-    cmd.env("RUSTAIN_CONFIG_DIR", &config_dir)
-        .arg("catalog")
-        .arg("list");
+    cmd.env("RUSTAIN_CONFIG_DIR", {
+        // An explicitly named config directory must exist and hold a config.toml.
+        let __dir = &config_dir;
+        std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+        if !__dir.join("config.toml").exists() {
+            std::fs::write(__dir.join("config.toml"), "").unwrap();
+        }
+        __dir
+    })
+    .arg("catalog")
+    .arg("list");
     cmd.assert().success().stdout(contains("KIND"));
 }
 
@@ -44,10 +53,18 @@ fn test_catalog_list_text_smoke() {
 fn test_catalog_list_json_is_valid() {
     let (_temp, config_dir) = setup_temp_config_dir();
     let mut cmd = rustain_cmd();
-    cmd.env("RUSTAIN_CONFIG_DIR", &config_dir)
-        .arg("catalog")
-        .arg("list")
-        .arg("--json");
+    cmd.env("RUSTAIN_CONFIG_DIR", {
+        // An explicitly named config directory must exist and hold a config.toml.
+        let __dir = &config_dir;
+        std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+        if !__dir.join("config.toml").exists() {
+            std::fs::write(__dir.join("config.toml"), "").unwrap();
+        }
+        __dir
+    })
+    .arg("catalog")
+    .arg("list")
+    .arg("--json");
     let output = cmd.output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let val: serde_json::Value = serde_json::from_str(&stdout).unwrap();
@@ -70,12 +87,20 @@ fn test_catalog_list_json_is_valid() {
 fn test_catalog_list_kind_filter() {
     let (_temp, config_dir) = setup_temp_config_dir();
     let mut cmd = rustain_cmd();
-    cmd.env("RUSTAIN_CONFIG_DIR", &config_dir)
-        .arg("catalog")
-        .arg("list")
-        .arg("--kind")
-        .arg("tool")
-        .arg("--json");
+    cmd.env("RUSTAIN_CONFIG_DIR", {
+        // An explicitly named config directory must exist and hold a config.toml.
+        let __dir = &config_dir;
+        std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+        if !__dir.join("config.toml").exists() {
+            std::fs::write(__dir.join("config.toml"), "").unwrap();
+        }
+        __dir
+    })
+    .arg("catalog")
+    .arg("list")
+    .arg("--kind")
+    .arg("tool")
+    .arg("--json");
     let output = cmd.output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let val: serde_json::Value = serde_json::from_str(&stdout).unwrap();
@@ -92,10 +117,18 @@ fn test_catalog_list_kind_filter() {
 fn test_catalog_explain_unknown_returns_3() {
     let (_temp, config_dir) = setup_temp_config_dir();
     let mut cmd = rustain_cmd();
-    cmd.env("RUSTAIN_CONFIG_DIR", &config_dir)
-        .arg("catalog")
-        .arg("explain")
-        .arg("skill::nonexistent-skill-xyz");
+    cmd.env("RUSTAIN_CONFIG_DIR", {
+        // An explicitly named config directory must exist and hold a config.toml.
+        let __dir = &config_dir;
+        std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+        if !__dir.join("config.toml").exists() {
+            std::fs::write(__dir.join("config.toml"), "").unwrap();
+        }
+        __dir
+    })
+    .arg("catalog")
+    .arg("explain")
+    .arg("skill::nonexistent-skill-xyz");
     cmd.assert().failure().code(3).stderr(contains("not found"));
 }
 
@@ -121,21 +154,37 @@ Body of the skill.
     .unwrap();
 
     let mut cmd1 = rustain_cmd();
-    cmd1.env("RUSTAIN_CONFIG_DIR", &config_dir)
-        .env("RUSTAIN_FROZEN_NOW", "2026-05-26T12:00:00Z")
-        .current_dir(temp.path())
-        .arg("catalog")
-        .arg("explain")
-        .arg("skill::dev-test");
+    cmd1.env("RUSTAIN_CONFIG_DIR", {
+        // An explicitly named config directory must exist and hold a config.toml.
+        let __dir = &config_dir;
+        std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+        if !__dir.join("config.toml").exists() {
+            std::fs::write(__dir.join("config.toml"), "").unwrap();
+        }
+        __dir
+    })
+    .env("RUSTAIN_FROZEN_NOW", "2026-05-26T12:00:00Z")
+    .current_dir(temp.path())
+    .arg("catalog")
+    .arg("explain")
+    .arg("skill::dev-test");
     let out1 = cmd1.output().unwrap();
 
     let mut cmd2 = rustain_cmd();
-    cmd2.env("RUSTAIN_CONFIG_DIR", &config_dir)
-        .env("RUSTAIN_FROZEN_NOW", "2026-05-26T12:00:00Z")
-        .current_dir(temp.path())
-        .arg("catalog")
-        .arg("explain")
-        .arg("skill::dev-test");
+    cmd2.env("RUSTAIN_CONFIG_DIR", {
+        // An explicitly named config directory must exist and hold a config.toml.
+        let __dir = &config_dir;
+        std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+        if !__dir.join("config.toml").exists() {
+            std::fs::write(__dir.join("config.toml"), "").unwrap();
+        }
+        __dir
+    })
+    .env("RUSTAIN_FROZEN_NOW", "2026-05-26T12:00:00Z")
+    .current_dir(temp.path())
+    .arg("catalog")
+    .arg("explain")
+    .arg("skill::dev-test");
     let out2 = cmd2.output().unwrap();
 
     assert_eq!(
@@ -151,10 +200,18 @@ Body of the skill.
 fn test_catalog_stats_json_has_expected_fields() {
     let (_temp, config_dir) = setup_temp_config_dir();
     let mut cmd = rustain_cmd();
-    cmd.env("RUSTAIN_CONFIG_DIR", &config_dir)
-        .arg("catalog")
-        .arg("stats")
-        .arg("--json");
+    cmd.env("RUSTAIN_CONFIG_DIR", {
+        // An explicitly named config directory must exist and hold a config.toml.
+        let __dir = &config_dir;
+        std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+        if !__dir.join("config.toml").exists() {
+            std::fs::write(__dir.join("config.toml"), "").unwrap();
+        }
+        __dir
+    })
+    .arg("catalog")
+    .arg("stats")
+    .arg("--json");
     let output = cmd.output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let val: serde_json::Value = serde_json::from_str(&stdout).unwrap();
@@ -172,12 +229,20 @@ fn test_catalog_stats_json_has_expected_fields() {
 fn test_catalog_search_top_k_clamp_rejects_21() {
     let (_temp, config_dir) = setup_temp_config_dir();
     let mut cmd = rustain_cmd();
-    cmd.env("RUSTAIN_CONFIG_DIR", &config_dir)
-        .arg("catalog")
-        .arg("search")
-        .arg("foo")
-        .arg("--top-k")
-        .arg("21");
+    cmd.env("RUSTAIN_CONFIG_DIR", {
+        // An explicitly named config directory must exist and hold a config.toml.
+        let __dir = &config_dir;
+        std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+        if !__dir.join("config.toml").exists() {
+            std::fs::write(__dir.join("config.toml"), "").unwrap();
+        }
+        __dir
+    })
+    .arg("catalog")
+    .arg("search")
+    .arg("foo")
+    .arg("--top-k")
+    .arg("21");
     cmd.assert()
         .failure()
         .code(2)
@@ -190,12 +255,20 @@ fn test_catalog_search_top_k_clamp_rejects_21() {
 fn test_catalog_search_empty_query_rejects() {
     let (_temp, config_dir) = setup_temp_config_dir();
     let mut cmd = rustain_cmd();
-    cmd.env("RUSTAIN_CONFIG_DIR", &config_dir)
-        .arg("catalog")
-        .arg("search")
-        .arg("")
-        .arg("--top-k")
-        .arg("5");
+    cmd.env("RUSTAIN_CONFIG_DIR", {
+        // An explicitly named config directory must exist and hold a config.toml.
+        let __dir = &config_dir;
+        std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+        if !__dir.join("config.toml").exists() {
+            std::fs::write(__dir.join("config.toml"), "").unwrap();
+        }
+        __dir
+    })
+    .arg("catalog")
+    .arg("search")
+    .arg("")
+    .arg("--top-k")
+    .arg("5");
     cmd.assert()
         .failure()
         .code(2)
@@ -208,12 +281,20 @@ fn test_catalog_search_empty_query_rejects() {
 fn test_catalog_search_whitespace_only_query_rejects() {
     let (_temp, config_dir) = setup_temp_config_dir();
     let mut cmd = rustain_cmd();
-    cmd.env("RUSTAIN_CONFIG_DIR", &config_dir)
-        .arg("catalog")
-        .arg("search")
-        .arg("   ")
-        .arg("--top-k")
-        .arg("5");
+    cmd.env("RUSTAIN_CONFIG_DIR", {
+        // An explicitly named config directory must exist and hold a config.toml.
+        let __dir = &config_dir;
+        std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+        if !__dir.join("config.toml").exists() {
+            std::fs::write(__dir.join("config.toml"), "").unwrap();
+        }
+        __dir
+    })
+    .arg("catalog")
+    .arg("search")
+    .arg("   ")
+    .arg("--top-k")
+    .arg("5");
     cmd.assert()
         .failure()
         .code(2)
@@ -226,15 +307,23 @@ fn test_catalog_search_whitespace_only_query_rejects() {
 fn test_catalog_search_returns_search_hit_json() {
     let (_temp, config_dir) = setup_temp_config_dir();
     let mut cmd = rustain_cmd();
-    cmd.env("RUSTAIN_CONFIG_DIR", &config_dir)
-        .arg("catalog")
-        .arg("search")
-        .arg("review")
-        .arg("--kind")
-        .arg("skill")
-        .arg("--top-k")
-        .arg("3")
-        .arg("--json");
+    cmd.env("RUSTAIN_CONFIG_DIR", {
+        // An explicitly named config directory must exist and hold a config.toml.
+        let __dir = &config_dir;
+        std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+        if !__dir.join("config.toml").exists() {
+            std::fs::write(__dir.join("config.toml"), "").unwrap();
+        }
+        __dir
+    })
+    .arg("catalog")
+    .arg("search")
+    .arg("review")
+    .arg("--kind")
+    .arg("skill")
+    .arg("--top-k")
+    .arg("3")
+    .arg("--json");
     let output = cmd.output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let val: serde_json::Value = serde_json::from_str(&stdout).unwrap();
@@ -255,12 +344,20 @@ fn test_catalog_search_returns_search_hit_json() {
 fn test_catalog_search_no_matched_terms_flag() {
     let (_temp, config_dir) = setup_temp_config_dir();
     let mut cmd = rustain_cmd();
-    cmd.env("RUSTAIN_CONFIG_DIR", &config_dir)
-        .arg("catalog")
-        .arg("search")
-        .arg("review")
-        .arg("--json")
-        .arg("--no-matched-terms");
+    cmd.env("RUSTAIN_CONFIG_DIR", {
+        // An explicitly named config directory must exist and hold a config.toml.
+        let __dir = &config_dir;
+        std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+        if !__dir.join("config.toml").exists() {
+            std::fs::write(__dir.join("config.toml"), "").unwrap();
+        }
+        __dir
+    })
+    .arg("catalog")
+    .arg("search")
+    .arg("review")
+    .arg("--json")
+    .arg("--no-matched-terms");
     let output = cmd.output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let val: serde_json::Value = serde_json::from_str(&stdout).unwrap();

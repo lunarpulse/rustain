@@ -177,7 +177,7 @@ impl Fixture {
     /// `profiles`: `(name, toml)`; `personas`: `(file, body)`; `active` composes
     /// the startup `AgentCore` exactly as startup does (`AgentCore::compose`).
     fn new(profiles: &[(&str, String)], personas: &[(&str, &str)], active: &str) -> Self {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(env!("HOME")).unwrap();
         let workspace = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("profiles")).unwrap();
         std::fs::create_dir_all(root.path().join("personas")).unwrap();
@@ -400,7 +400,10 @@ impl Fixture {
         extra: &[&str],
         snapshot: &Arc<ComposeContext>,
     ) -> HandlerOutcome {
-        let none_config = self.root().join("no-such-config.toml");
+        // An EMPTY explicit config file switches the workspace layer off (a named file
+        // that does not exist is a hard error).
+        let none_config = self.root().join("empty-config.toml");
+        std::fs::write(&none_config, "").expect("write the empty config");
         let mut args = vec![
             "rustain",
             "--profile",

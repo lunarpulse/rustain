@@ -43,6 +43,13 @@ tokio::task_local! {
     pub(super) static DESTINATIONS: Vec<Option<DestinationRequest>>;
 }
 
+tokio::task_local! {
+    /// Story 22.5: the effort the driver snapshotted for this turn (the requested value, before
+    /// per-model resolution), scoped around the turn by its driver. Each `task` call carries it
+    /// to its child, which resolves it against its own model. Absent means the provider default.
+    pub static REQUESTED_EFFORT: crate::domain::models::reasoning::Reasoning;
+}
+
 /// Execute a turn: stream completion, execute tools, loop until EndTurn.
 ///
 /// The agentic loop:
@@ -1014,6 +1021,11 @@ async fn run_turn_body(
                         crate::domain::models::failover::REFUSAL_NOTICE_PREFIX
                     ),
                 );
+                if let Some(mailbox) = steering.as_ref()
+                    && steer_text.take().is_some()
+                {
+                    mailbox.unsent();
+                }
                 return;
             }
         }
@@ -1106,6 +1118,12 @@ async fn run_turn_body(
                         tail.content.push_str(&text);
                     }
                     mailbox.sent();
+                }
+                // Taken but not applied (cancelled before dispatch): settled, never silent.
+                if let Some(mailbox) = steering.as_ref()
+                    && steer_text.take().is_some()
+                {
+                    mailbox.unsent();
                 }
                 admitted = true;
                 unsettled.armed = true;
@@ -1750,6 +1768,9 @@ async fn run_turn_body(
                         let task_context = crate::domain::models::TaskCallContext {
                             parent_ctx_tokens,
                             parent_trace: tool_parent_trace.clone(),
+                            parent_effort: REQUESTED_EFFORT
+                                .try_with(|effort| *effort)
+                                .unwrap_or_default(),
                         };
 
                         let indexed: Vec<(usize, ToolCallInfo)> =

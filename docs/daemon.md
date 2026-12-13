@@ -647,9 +647,12 @@ daemon's composition. The daemon process itself is not confined.
 ### Wire protocol
 
 Frames use a `u32` big-endian length prefix and a `serde_json` body. The signed
-attach handshake negotiates **protocol v16**; a client speaking another version
-receives `VersionMismatch` before proof verification, registration or other
-attach side effects.
+attach handshake negotiates **protocol v17**; a client speaking another version
+receives `VersionMismatch` (naming both versions) before proof verification,
+registration or other attach side effects. There is no capability fallback: a v16
+client and a v17 daemon, or the reverse, refuse each other and nothing is granted,
+retried or downgraded. Upgrade the older side (restart the daemon after updating the
+binary).
 Forwarded turn events reuse the existing `RawEvent` projection
 (`ClientEvent = RawEvent`), followed by one daemon attach-audience projection.
 TrustedLocal attachments, including read-only mirrors, retain tool arguments in
@@ -915,6 +918,53 @@ Status reports now disclose when the served thread window may omit a Status
 reply instead of claiming a definite empty/Answer-only status.
 See [Sharing a retrospective](a2a.md#sharing-a-retrospective-story-1925) for the
 fixed received-side manifest, 14-day bounds and transport/privacy limits.
+
+Protocol v17 (D-106, one additive bump carrying three stories). Story 22.0c: a
+snapshot or history row the daemon recorded in order carries a `timeline` content
+block, the order in which that response's reasoning runs, answer text and tool calls
+arrived, as byte lengths of the row's own `content` and `Thinking` text plus the
+position of each tool call. It adds no text, is dropped (the row shows flat) when it
+does not exactly tile the row it arrives on, and never carries the span, replay items
+or counts, which stay with the daemon. The attached client folds the rows of one tool
+loop into one typed turn, so thinking sits where it happened and is folded by default
+(`[markdown] reasoning`). Thinking reaches attachments exactly as before: this adds no
+new audience. The ACP agent replays the same order on `session/load`.
+
+Story 22.5 (protocol 17): the daemon conversation's effort. An attached client reads it
+with `InspectEffort { request }` (any trusted-local attachment, read-only mirrors
+included; a peer is refused) and the registered trusted-local read-write writer changes it
+with `SetEffort { request, effort }`. The answer is `EffortResult { request, outcome }` to
+the asking connection only: `current` or `applied` with a view (`requested`, whether the
+conversation chose it, and, once the daemon has built its turn runtime, the value that
+resolves to for the next turn's model, the adjustment note and the levels that model
+offers), or `refused` with `notWriter`, `readOnly` or `peerTier`. Asking never builds the
+runtime, so a mirror cannot start provider or MCP work. A change is saved with the
+conversation, applies from the next interactive terminal turn (a running turn keeps its
+snapshot) and never to a channel, cron or peer turn, which keep resolving from operator
+configuration. The snapshot carries the conversation's own choice to trusted-local
+attachments. `/effort` shows it and `/effort <value>` sets it in `daemon attach` and
+`daemon attach --plain`; the writer's client shows the change only after the daemon
+acknowledges it. The `Ctrl+X f` chord and the effort panel stay local.
+
+Story 23.9 (protocol 17): `/steer <text>` in `daemon attach` and `daemon attach --plain`
+steers the turn that attachment started, exactly as the local TUI's `/steer` does for its
+own turn. The client sends `Steer { request, generation, text }` and the daemon answers
+`SteerOutcome { request, outcome }` to that connection only: `queued` while the tool still
+runs, then `sent` once the text has joined an admitted provider request (after the tool
+result, that request alone), or `notSent` if the turn ended, was stopped or the attachment
+left first; or `refused` at once with `notWriter`, `readOnly`, `peerTier`, `noActiveTurn`,
+`stale`, `wrongOrigin`, `empty`, `tooLong` (over 32 KiB), `occupied` (one text may wait),
+`closing` or `duplicateRequest`. Authority is the daemon's: the connection must be the live
+trusted-local read-write writer **and** the one that sent the `UserMessage` that began the
+turn, so a successor writer that is shown a predecessor's turn cannot steer it; the
+generation is only a stale-target fence. Request numbers rise strictly within a connection
+and a used number is refused forever, so a replayed frame cannot refill the slot. The check
+and the offer are one step under the connection registry, in the reader and outside the
+operator queue, so a steer is not stuck behind the turn it names. Nothing carries the text
+except the one provider request: not an outcome, another attachment, the journal, history
+or a log. If the socket closes after `queued`, the client reports delivery unconfirmed;
+reconnecting or restarting never resends. Headless `ask`, ACP, peers and channels have no
+steering route.
 
 Protocol v16 (Story 21.2 A4): the attached stop capability. The daemon gives
 every ordinary turn a server-minted `TurnGeneration`; a terminal-origin turn

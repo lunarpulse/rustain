@@ -39,7 +39,15 @@ impl Workspace {
             .env("XDG_CONFIG_HOME", self.config.path().join("xdg-config"))
             .env("XDG_DATA_HOME", self.config.path().join("xdg-data"))
             .env("RUSTAIN_DATA_DIR", self.data.path())
-            .env("RUSTAIN_CONFIG_DIR", self.config.path())
+            .env("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = self.config.path();
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
+            })
             .stdin(Stdio::null())
             .kill_on_drop(true);
         command

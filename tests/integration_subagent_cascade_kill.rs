@@ -242,6 +242,7 @@ async fn status_bridge_registry_list_reflects_child_status() {
         inherited_skill_restriction: None,
         model_route: None,
         agent_definition: None,
+        effort: None,
     };
 
     let cancel = CancellationToken::new();

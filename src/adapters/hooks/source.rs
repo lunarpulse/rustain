@@ -45,6 +45,8 @@ pub enum SourceProblem {
     NotRegularFile,
     /// The file is not owned by the user, or is writable by group or others.
     WrongOwnerOrMode,
+    /// The registration has another hard link: it may be reachable from somewhere else.
+    HardLinked,
     /// The file is larger than the registration limit.
     TooLarge,
     /// The file could not be read.
@@ -72,6 +74,7 @@ impl SourceProblem {
             Self::WrongOwnerOrMode => {
                 "it is not owned by you, or is writable by group or others (use mode 0600)"
             }
+            Self::HardLinked => "it has more than one hard link",
             Self::TooLarge => "it is larger than 16 KiB",
             Self::Unreadable => "it could not be read",
             Self::NotUtf8 => "it is not UTF-8 text",
@@ -264,6 +267,11 @@ pub fn read_source(path: &Path) -> Result<Option<String>, SourceError> {
         }
         if !owner_ok(&meta, false) {
             return Err(fail(SourceProblem::WrongOwnerOrMode));
+        }
+        // Checked on the opened descriptor: another name for this inode could be written
+        // from outside the trusted directory chain.
+        if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+            return Err(fail(SourceProblem::HardLinked));
         }
         if meta.len() > MAX_SOURCE_BYTES {
             return Err(fail(SourceProblem::TooLarge));

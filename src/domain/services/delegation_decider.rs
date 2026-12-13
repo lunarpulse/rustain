@@ -169,6 +169,7 @@ mod tests {
             exclude_tools: None,
             model: None,
             isolated: false,
+            effort: None,
         }
     }
 

@@ -537,7 +537,15 @@ fn cli_rows(workspace: &Path, data: &Path, config: &Path) -> Vec<serde_json::Val
         .args(["team", "log", "--filter", "kind=topic-received", "--json"])
         .current_dir(workspace)
         .env("RUSTAIN_DATA_DIR", data)
-        .env("RUSTAIN_CONFIG_DIR", config)
+        .env("RUSTAIN_CONFIG_DIR", {
+            // An explicitly named config directory must exist and hold a config.toml.
+            let __dir = config;
+            std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+            if !__dir.join("config.toml").exists() {
+                std::fs::write(__dir.join("config.toml"), "").unwrap();
+            }
+            __dir
+        })
         .output()
         .expect("real team log binary");
     assert!(

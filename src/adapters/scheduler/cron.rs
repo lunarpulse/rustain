@@ -2415,6 +2415,10 @@ prompt = "nope"
         ) -> Result<BoxStream<'static, StreamChunk>, ProviderError> {
             let chunks = if self.calls.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
                 vec![
+                    StreamChunk::Thinking {
+                        content: "THINKING-C2B-PRIVATE".into(),
+                        parent_tool_use_id: None,
+                    },
                     StreamChunk::Text {
                         content: "Checking.".into(),
                         parent_tool_use_id: None,
@@ -2570,6 +2574,16 @@ prompt = "nope"
             *channel.sent.lock().await,
             vec![format!("[cron: briefing] {reply}")]
         );
+        // Story 22.0c AC5 (D10): the forwarded and completed text is the response only.
+        assert!(!completion.result_text.contains("THINKING-C2B-PRIVATE"));
+        assert!(
+            channel
+                .sent
+                .lock()
+                .await
+                .iter()
+                .all(|sent| !sent.contains("THINKING-C2B-PRIVATE"))
+        );
         let session = storage
             .load_conversation(&session_id)
             .await
@@ -2581,6 +2595,22 @@ prompt = "nope"
         assert_eq!(session.messages[1].role, MessageRole::Assistant);
         assert_eq!(session.messages[1].stop_reason, Some(StopReason::ToolUse));
         assert_eq!(session.messages[1].tool_calls[0].wire_id(), "t1");
+        // The session keeps the thinking and where it sat (22.0c AC1): locally only.
+        assert!(session.messages[1].content_blocks.iter().any(
+            |block| matches!(block, ContentBlockType::Thinking(text) if text == "THINKING-C2B-PRIVATE")
+        ));
+        assert_eq!(
+            crate::domain::models::turn::stored_timeline(&session.messages[1]).unwrap(),
+            [
+                crate::domain::models::SpanSegment::Reasoning {
+                    bytes: "THINKING-C2B-PRIVATE".len()
+                },
+                crate::domain::models::SpanSegment::Text {
+                    bytes: "Checking.".len()
+                },
+                crate::domain::models::SpanSegment::Call,
+            ]
+        );
         let reloaded = storage
             .load_conversation(&session_id)
             .await

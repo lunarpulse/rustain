@@ -37,11 +37,11 @@ struct Dirs {
 
 fn dirs() -> Dirs {
     Dirs {
-        ws: tempfile::tempdir().unwrap(),
+        ws: tempfile::tempdir_in(env!("HOME")).unwrap(),
         data: tempfile::tempdir_in(crate::common::data_root_parent::data_root_parent()).unwrap(),
-        cfg: tempfile::tempdir().unwrap(),
-        svc: tempfile::tempdir().unwrap(),
-        logdir: tempfile::tempdir().unwrap(),
+        cfg: tempfile::tempdir_in(env!("HOME")).unwrap(),
+        svc: tempfile::tempdir_in(env!("HOME")).unwrap(),
+        logdir: tempfile::tempdir_in(env!("HOME")).unwrap(),
     }
 }
 
@@ -50,7 +50,15 @@ impl Dirs {
         let mut c = Command::cargo_bin("rustain").expect("cargo bin rustain");
         c.current_dir(self.ws.path())
             .env("RUSTAIN_DATA_DIR", self.data.path())
-            .env("RUSTAIN_CONFIG_DIR", self.cfg.path())
+            .env("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = self.cfg.path();
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
+            })
             .env("RUSTAIN_SERVICE_DIR", self.svc.path())
             .env("RUSTAIN_LOG_PATH", self.logdir.path().join("rustain.log"));
         c

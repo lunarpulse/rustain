@@ -9,7 +9,7 @@
 //! Advisory notice (the connection and the turn it names are untouched).
 
 use crate::adapters::daemon::protocol::{
-    ClientFrame, DaemonFrame, InterruptOutcome, InterruptRefusal, TurnGeneration,
+    ClientFrame, DaemonFrame, InterruptOutcome, InterruptRefusal, SteerOutcome, TurnGeneration,
 };
 use crate::domain::models::NoticeLevel;
 
@@ -45,6 +45,20 @@ pub(crate) fn nothing_to_stop_notice(read_only: bool) -> InterruptNotice {
 pub(crate) struct AttachedInterrupt {
     read_only: bool,
     generation: Option<TurnGeneration>,
+    /// Story 23.9: the last `/steer` request number sent. Strictly increasing per connection
+    /// and never reused, whatever the daemon answered.
+    last_steer: std::sync::atomic::AtomicU32,
+    /// Steering the daemon queued and has not yet said was sent or not sent.
+    queued_steers: std::collections::BTreeSet<u32>,
+}
+
+/// `Steering sent` for the first command, `Steering sent (n)` after, as the local TUI words it.
+fn numbered(base: &str, ordinal: u32) -> String {
+    if ordinal <= 1 {
+        base.to_owned()
+    } else {
+        format!("{base} ({ordinal})")
+    }
 }
 
 impl AttachedInterrupt {
@@ -54,7 +68,42 @@ impl AttachedInterrupt {
         Self {
             read_only,
             generation: None,
+            ..Self::default()
         }
+    }
+
+    /// The `/steer <text>` control for the live terminal turn (Story 23.9), or the refusal to
+    /// show with nothing sent. The daemon alone decides authority; this only avoids sending
+    /// what cannot work and mints the next request number.
+    pub(crate) fn steer_frame(&self, text: Option<&str>) -> Result<ClientFrame, String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        // Every command takes a number, refused or not (as the local TUI numbers them); a
+        // number is never reused.
+        let ordinal = self.last_steer.fetch_add(1, Relaxed).saturating_add(1);
+        if self.read_only {
+            return Err(numbered("Steering needs this writable tab", ordinal));
+        }
+        let Some(text) = text.map(str::trim).filter(|text| !text.is_empty()) else {
+            return Err(numbered("Usage: /steer <text>", ordinal));
+        };
+        let Some(generation) = self.generation else {
+            return Err(numbered("No active turn to steer.", ordinal));
+        };
+        Ok(ClientFrame::Steer {
+            request: ordinal,
+            generation,
+            text: text.to_owned(),
+        })
+    }
+
+    /// The connection closed: steering the daemon queued but never settled is unconfirmed,
+    /// neither sent nor certainly not sent.
+    pub(crate) fn unconfirmed_notice(&mut self) -> Option<InterruptNotice> {
+        (!std::mem::take(&mut self.queued_steers).is_empty()).then(|| {
+            InterruptNotice::advisory(
+                "Steering delivery unconfirmed: the connection closed before the daemon said whether it was sent",
+            )
+        })
     }
 
     /// The stop control for the currently projected terminal turn, if any.
@@ -97,6 +146,30 @@ impl AttachedInterrupt {
                     self.generation = None;
                 }
                 Some(InterruptNotice::advisory(reason.to_string()))
+            }
+            DaemonFrame::SteerOutcome { request, outcome } => {
+                let (level, text) = match outcome {
+                    SteerOutcome::Queued => {
+                        self.queued_steers.insert(*request);
+                        (NoticeLevel::Info, numbered("Steering queued", *request))
+                    }
+                    SteerOutcome::Sent => {
+                        self.queued_steers.remove(request);
+                        (NoticeLevel::Info, numbered("Steering sent", *request))
+                    }
+                    SteerOutcome::NotSent => {
+                        self.queued_steers.remove(request);
+                        (
+                            NoticeLevel::Advisory,
+                            numbered("Steering was not sent", *request),
+                        )
+                    }
+                    SteerOutcome::Refused { reason } => (
+                        NoticeLevel::Advisory,
+                        numbered(&reason.to_string(), *request),
+                    ),
+                };
+                Some(InterruptNotice { level, text })
             }
             _ => None,
         }
@@ -223,5 +296,83 @@ mod tests {
         assert!(state.interrupt_frame().is_some());
         state.apply(&DaemonFrame::ActiveTurn { generation: None });
         assert!(state.interrupt_frame().is_none());
+    }
+
+    fn steer_request(state: &AttachedInterrupt, text: &str) -> Result<u32, String> {
+        match state.steer_frame(Some(text)) {
+            Ok(ClientFrame::Steer { request, .. }) => Ok(request),
+            Ok(other) => panic!("not a steer: {other:?}"),
+            Err(refusal) => Err(refusal),
+        }
+    }
+
+    /// Story 23.9: a steer needs a writable attachment, text and a projected turn; every
+    /// command takes the next number, refused or not, and a number is never reused.
+    #[test]
+    fn story23_9_steer_frames_need_a_writer_text_and_a_live_turn_and_never_reuse_a_number() {
+        let mut state = AttachedInterrupt::new(false);
+        assert_eq!(
+            steer_request(&state, "x").unwrap_err(),
+            "No active turn to steer."
+        );
+        state.apply(&projected(3));
+        assert_eq!(
+            state.steer_frame(None).unwrap_err(),
+            "Usage: /steer <text> (2)"
+        );
+        assert_eq!(steer_request(&state, "  x  "), Ok(3));
+        assert_eq!(steer_request(&state, "y"), Ok(4));
+        let Ok(ClientFrame::Steer {
+            generation, text, ..
+        }) = state.steer_frame(Some(" z "))
+        else {
+            panic!("a steer");
+        };
+        assert_eq!((generation, text.as_str()), (TurnGeneration(3), "z"));
+        let mut read_only = AttachedInterrupt::new(true);
+        read_only.apply(&projected(3));
+        assert_eq!(
+            steer_request(&read_only, "x").unwrap_err(),
+            "Steering needs this writable tab"
+        );
+    }
+
+    /// The daemon's answers become body-free notices; a `queued` that never settles is reported
+    /// unconfirmed when the connection closes, and a settled one is not.
+    #[test]
+    fn story23_9_outcomes_become_notices_and_an_unsettled_queue_is_unconfirmed_at_close() {
+        use crate::adapters::daemon::protocol::SteerRefusal;
+        let mut state = AttachedInterrupt::new(false);
+        let outcome = |request, outcome| DaemonFrame::SteerOutcome { request, outcome };
+        let queued = state.apply(&outcome(1, SteerOutcome::Queued)).unwrap();
+        assert_eq!(queued.text, "Steering queued");
+        let sent = state.apply(&outcome(1, SteerOutcome::Sent)).unwrap();
+        assert_eq!(
+            (sent.text.as_str(), sent.level),
+            ("Steering sent", NoticeLevel::Info)
+        );
+        assert!(
+            state.unconfirmed_notice().is_none(),
+            "settled: nothing unconfirmed"
+        );
+        state.apply(&outcome(2, SteerOutcome::Queued));
+        let not_sent = state.apply(&outcome(2, SteerOutcome::NotSent)).unwrap();
+        assert_eq!(not_sent.text, "Steering was not sent (2)");
+        let refusal = state
+            .apply(&outcome(
+                3,
+                SteerOutcome::Refused {
+                    reason: SteerRefusal::Occupied,
+                },
+            ))
+            .unwrap();
+        assert_eq!(
+            refusal.text,
+            "A steering message is already waiting for this turn. (3)"
+        );
+        state.apply(&outcome(4, SteerOutcome::Queued));
+        let lost = state.unconfirmed_notice().expect("queued, never settled");
+        assert!(lost.text.contains("unconfirmed"));
+        assert!(state.unconfirmed_notice().is_none(), "reported once");
     }
 }

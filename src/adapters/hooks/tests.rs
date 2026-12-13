@@ -104,6 +104,12 @@ fn a_present_but_unprovable_source_is_an_error_never_absence() {
     symlink(t.base.join("real.toml"), &file).unwrap();
     assert_eq!(problem(&file), SourceProblem::Redirected);
     std::fs::remove_file(&file).unwrap();
+    // A second hard link to the registration is refused.
+    write_mode(&file, b"x", 0o600);
+    std::fs::hard_link(&file, t.base.join("alias.toml")).unwrap();
+    assert_eq!(problem(&file), SourceProblem::HardLinked);
+    std::fs::remove_file(t.base.join("alias.toml")).unwrap();
+    std::fs::remove_file(&file).unwrap();
     // Oversized and non-UTF-8 content.
     write_mode(&file, &vec![b'#'; 16 * 1024 + 1], 0o600);
     assert_eq!(problem(&file), SourceProblem::TooLarge);

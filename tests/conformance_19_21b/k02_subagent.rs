@@ -219,6 +219,7 @@ async fn run_child(
                 inherited_skill_restriction: None,
                 model_route: None,
                 agent_definition: None,
+                effort: None,
             },
             CancellationToken::new(),
             None,

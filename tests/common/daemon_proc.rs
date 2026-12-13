@@ -370,8 +370,8 @@ async fn serve_connection(mut socket: TcpStream, state: Arc<StubState>) {
 
 /// Isolated directories plus the child environment for one test.
 ///
-/// Workspace and configuration live under `/tmp`; the disjoint trusted data
-/// root lives directly under the real home on a supported filesystem. Both
+/// The workspace lives under `/tmp`; the disjoint trusted data root and the operator
+/// configuration live directly under the real home on a supported filesystem. Both
 /// roots use short names so the daemon's Unix socket path fits in `sun_path`.
 pub struct Env {
     _root: tempfile::TempDir,
@@ -409,13 +409,18 @@ impl Env {
             std::fs::create_dir_all(&dir).expect("create env dir");
             dir
         };
+        // Operator config and profiles live beside the data root under the real home:
+        // anything under /tmp is agent-writable and refused as an operator source.
+        let data_dir = data_root
+            .path()
+            .canonicalize()
+            .expect("canonical data root");
+        let config_dir = data_dir.join("cfg");
+        std::fs::create_dir_all(&config_dir).expect("create config dir");
         Self {
             workspace: make("ws"),
-            config_dir: make("cfg"),
-            data_dir: data_root
-                .path()
-                .canonicalize()
-                .expect("canonical data root"),
+            config_dir,
+            data_dir,
             home: home_root
                 .path()
                 .canonicalize()
@@ -477,7 +482,15 @@ impl Env {
             .env("NO_COLOR", "1")
             .env("NO_PROXY", "*")
             .env("no_proxy", "*")
-            .env("RUSTAIN_CONFIG_DIR", &self.config_dir)
+            .env("RUSTAIN_CONFIG_DIR", {
+                // An explicitly named config directory must exist and hold a config.toml.
+                let __dir = &self.config_dir;
+                std::fs::create_dir_all(AsRef::<std::path::Path>::as_ref(&__dir)).unwrap();
+                if !__dir.join("config.toml").exists() {
+                    std::fs::write(__dir.join("config.toml"), "").unwrap();
+                }
+                __dir
+            })
             .env("RUSTAIN_DATA_DIR", &self.data_dir)
             .env("RUSTAIN_LOG_PATH", &self.log_path)
             .env("ANTHROPIC_API_KEY", STUB_API_KEY)
