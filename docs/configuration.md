@@ -42,7 +42,10 @@ replaced by the bundled provider of that id or kind, never a failover destinatio
 `[failover]` route to one is rejected at load). Only a trusted entry from another
 source that names both a `base_url` and an `api_key_env` lifts a reservation; a model
 alone, or `kind` plus `api_key_env` without the origin, does not. Keep operator
-configuration in your user config directory.
+configuration in your user config directory. `auth login` refuses a reserved provider
+before it asks for a key. A workspace or local `[failover]` table is ignored like
+`[provider]`, and a workspace `active_profile` is ignored whenever you selected a
+profile yourself (flag, environment, user config or `-c`).
 
 ## Naming conventions
 

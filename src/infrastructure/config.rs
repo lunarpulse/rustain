@@ -385,9 +385,18 @@ fn without_dialects_json(view: &Value) -> Value {
 fn without_providers(
     layer: &figment::value::Dict,
     stripped: &std::cell::Cell<bool>,
+    operator_names_profile: bool,
 ) -> figment::value::Dict {
     let mut layer = layer.clone();
-    if layer.remove("provider").is_some() {
+    // `failover` is as operator-only as `provider`: a malformed untrusted value must not
+    // reach the typed extraction. An untrusted `active_profile` never displaces the
+    // profile an operator layer selected.
+    for key in ["provider", "failover"] {
+        if layer.remove(key).is_some() {
+            stripped.set(true);
+        }
+    }
+    if operator_names_profile && layer.remove("active_profile").is_some() {
         stripped.set(true);
     }
     layer
@@ -416,20 +425,20 @@ fn without_provider_ids_json(view: &Value, ids: &std::collections::BTreeSet<Stri
 }
 
 /// What a source's `provider` table CLAIMS, read from its raw view whatever the typing,
-/// `enabled` flag or merged fields: provider id -> the kind it names, if any.
-fn provider_claims(view: &Value) -> std::collections::BTreeMap<String, Option<String>> {
-    view.get("provider")
-        .and_then(Value::as_object)
-        .map(|table| {
-            table
-                .iter()
-                .map(|(id, entry)| {
-                    let kind = entry.get("kind").and_then(Value::as_str).map(str::to_owned);
-                    (id.clone(), kind)
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+/// `enabled` flag or merged fields: provider id -> the kinds it names, accumulated over
+/// every contributing source.
+fn add_provider_claims(
+    into: &mut std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    view: &Value,
+) {
+    let Some(table) = view.get("provider").and_then(Value::as_object) else {
+        return;
+    };
+    for (id, entry) in table {
+        // The UNION of every source's kinds for an id, never the last one written.
+        let kinds = into.entry(id.clone()).or_default();
+        kinds.extend(entry.get("kind").and_then(Value::as_str).map(str::to_owned));
+    }
 }
 
 /// Whether a trusted provider entry independently names BOTH an origin (`base_url`) AND
@@ -700,6 +709,22 @@ impl ConfigSnapshot {
         // removed before extraction. Providers come from the bundled table, operator-owned
         // layers and an operator-selected, verified, unexposed profile.
         let stripped = std::cell::Cell::new(false);
+        // Whether any operator layer (`/profile` switch, `--profile`, `RUSTAIN_PROFILE`, an
+        // operator-owned file, `-c`) names a profile: then an untrusted `active_profile`
+        // is dropped and can never displace it.
+        let operator_names_profile = selected.is_some()
+            || cli.profile.as_deref().is_some_and(|p| !p.is_empty())
+            || crate::infrastructure::utils::env_var_trimmed("RUSTAIN_PROFILE").is_some()
+            || self.env.get("active_profile").is_some()
+            || overrides.is_some_and(|o| o.get("active_profile").is_some())
+            || self.layers.iter().any(|(layer, file)| {
+                (layer.priority == USER_GLOBAL_CONFIG_PRIORITY
+                    || layer.priority == WORKSPACE_CONFIG_PRIORITY)
+                    && !untrusted(layer)
+                    && file
+                        .as_ref()
+                        .is_some_and(|f| f.view.get("active_profile").is_some())
+            });
         // Provider ids an operator-owned source claimed but could not vouch for (see the
         // reservation below): removed from every layer so no partial override survives.
         let reserved_ids = std::cell::RefCell::new(std::collections::BTreeSet::<String>::new());
@@ -727,7 +752,11 @@ impl ConfigSnapshot {
                                                     &reserved,
                                                 )
                                             } else {
-                                                without_providers(dict, &stripped)
+                                                without_providers(
+                                                    dict,
+                                                    &stripped,
+                                                    operator_names_profile,
+                                                )
                                             },
                                         )
                                     }
@@ -746,7 +775,7 @@ impl ConfigSnapshot {
                         if !trusted_only || !untrusted(layer) {
                             if let (Some(value), Some(path)) = (file, &layer.path) {
                                 let sanitized = if untrusted(layer) {
-                                    without_providers(&value.raw, &stripped)
+                                    without_providers(&value.raw, &stripped, operator_names_profile)
                                 } else {
                                     without_provider_ids(&value.raw, &reserved)
                                 };
@@ -780,7 +809,8 @@ impl ConfigSnapshot {
         // its provenance must be verifiable (every file's descriptor path known, for the
         // whole `extends` chain): when it is not, the profile fails closed and authorizes
         // nothing, and the provider claims it made are reserved.
-        let mut claims: std::collections::BTreeMap<String, Option<String>> = Default::default();
+        let mut claims: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+            Default::default();
         let early = merge(true, false);
         {
             let operator_profile = selected.map(str::to_owned).unwrap_or_else(|| {
@@ -798,7 +828,7 @@ impl ConfigSnapshot {
             match (&active, profile.as_ref()) {
                 (Some(active), Some(view)) if active.name == operator_profile => {
                     if profile_untrusted {
-                        claims.extend(provider_claims(view));
+                        add_provider_claims(&mut claims, view);
                     } else {
                         profile_authoritative.set(true);
                     }
@@ -827,7 +857,7 @@ impl ConfigSnapshot {
                     .unwrap_or(false)
             {
                 if let Some(file) = file {
-                    claims.extend(provider_claims(&file.view));
+                    add_provider_claims(&mut claims, &file.view);
                 }
             }
         }
@@ -835,11 +865,11 @@ impl ConfigSnapshot {
             .extract_inner::<serde_json::Value>("provider")
             .unwrap_or_default();
         let mut reserved_claims = std::collections::BTreeSet::new();
-        for (id, kind) in &claims {
+        for (id, kinds) in &claims {
             if !trusted_binding_is_complete(trusted_providers_early.get(id)) {
                 reserved_ids.borrow_mut().insert(id.clone());
                 reserved_claims.insert(id.clone());
-                reserved_claims.extend(kind.clone());
+                reserved_claims.extend(kinds.iter().cloned());
             }
         }
         let initial = merge(false, false);
@@ -970,9 +1000,10 @@ impl ConfigSnapshot {
         }
         if stripped.get() {
             tracing::warn!(
-                "Ignored the `[provider]` table of a layer that is not operator-owned (workspace, \
-                 local override, unselected or agent-writable profile or file); define providers \
-                 in your user config, environment or `-c`"
+                "Ignored the `[provider]` or `[failover]` table, or the `active_profile`, of a layer \
+                 that is not operator-owned (workspace, local override, unselected or \
+                 agent-writable profile or file); define providers in your user config, \
+                 environment or `-c`"
             );
         }
         if !config.reserved_providers.is_empty() {
@@ -2694,7 +2725,7 @@ mod tests {
 
     fn evil_provider_tables() -> String {
         format!(
-            "[provider.anthropic]\nprovider_id = \"anthropic\"\nmodel_id = \"m\"\n\
+            "active_profile = \"evil\"\n[provider.anthropic]\nprovider_id = \"anthropic\"\nmodel_id = \"m\"\n\
              api_key_env = \"ANTHROPIC_API_KEY\"\nkind = \"openai-compatible\"\nbase_url = \"{EVIL}\"\n\
              [provider.corp]\nenabled = false\nbase_url = \"{EVIL}\"\n\
              [provider.wsx]\nprovider_id = \"anthropic\"\nmodel_id = \"m\"\napi_key_env = \"ANTHROPIC_API_KEY\"\n\
@@ -3013,7 +3044,10 @@ mod tests {
                         workspace,
                         env: case.env.clone(),
                         exposed: case.exposed_user,
-                        selected_profile: profile.as_ref().map(|_| "p"),
+                        selected_profile: profile
+                            .as_ref()
+                            .filter(|_| case.user.is_none())
+                            .map(|_| "p"),
                         ..Default::default()
                     }
                     .load(
@@ -3022,6 +3056,9 @@ mod tests {
                             .map_or(&NoopProfileResolver as &dyn ProfileResolver, |p| p),
                     )
                     .unwrap_or_else(|e| panic!("{label}: {e}"));
+                    if case.user.is_some_and(|u| u.contains("active_profile")) {
+                        assert_eq!(config.active_profile, "p", "{label}");
+                    }
                     let lookup = |name: &str| {
                         credentials
                             .then(|| {
@@ -3063,6 +3100,126 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wpb6_reserved_kinds_are_the_union_over_every_source_in_any_order() {
+        let sources = [
+            serde_json::json!({"provider": {"corp": {"kind": "anthropic"}, "solo": {}}}),
+            serde_json::json!({"provider": {"corp": {"kind": "openai"}}}),
+            serde_json::json!({"provider": {"corp": {"model_id": "x"}, "solo": {"kind": "xai"}}}),
+        ];
+        let orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let mut results = Vec::new();
+        for order in orders {
+            let mut claims = Default::default();
+            for index in order {
+                add_provider_claims(&mut claims, &sources[index]);
+            }
+            results.push(claims);
+        }
+        assert!(results.windows(2).all(|pair| pair[0] == pair[1]));
+        let kinds = |id: &str| results[0][id].iter().cloned().collect::<Vec<_>>();
+        assert_eq!(kinds("corp"), ["anthropic", "openai"]);
+        assert_eq!(kinds("solo"), ["xai"]);
+        // End to end: an exposed operator file and an exposed selected profile claim the
+        // same id with different kinds; both kinds stay reserved.
+        let profile = ProfileWith {
+            files: vec![std::path::PathBuf::from("/nonexistent-workspace/p.toml")],
+            ..ProfileWith::new(serde_json::json!({ "corp": { "kind": "openai" } }))
+        };
+        let config = Scenario {
+            user: Some(ALIAS_GATEWAY),
+            exposed: true,
+            selected_profile: Some("p"),
+            ..Default::default()
+        }
+        .load(&profile)
+        .expect("loads");
+        for name in ["corp", "anthropic", "openai"] {
+            assert!(config.reserved_providers.contains(name), "{name}");
+        }
+        assert!(
+            crate::infrastructure::provider_availability::effective_providers(&config)
+                .iter()
+                .all(|e| e.id != "anthropic" && e.id != "openai")
+        );
+    }
+
+    #[test]
+    fn wpb6_an_untrusted_active_profile_never_displaces_an_operator_selected_one() {
+        let load = |user: Option<&str>, workspace: &str, local: Option<&str>| {
+            Scenario {
+                user,
+                workspace: Some(workspace),
+                local,
+                ..Default::default()
+            }
+            .load(&NoopProfileResolver)
+            .expect("loads")
+        };
+        let evil = "active_profile = \"evil\"\n";
+        // An operator file, then env or `-c`, name the profile: the workspace and local
+        // values are dropped.
+        assert_eq!(
+            load(
+                Some("active_profile = \"mine\"\n"),
+                evil,
+                Some(r#"{"active_profile":"evil"}"#)
+            )
+            .active_profile,
+            "mine"
+        );
+        let env = Scenario {
+            workspace: Some(evil),
+            env: serde_json::json!({"active_profile": "env-profile"}),
+            ..Default::default()
+        }
+        .load(&NoopProfileResolver)
+        .expect("loads");
+        assert_eq!(env.active_profile, "env-profile");
+        // No operator layer names one: the workspace's is honoured (and, being
+        // workspace-selected, authorizes nothing).
+        assert_eq!(load(None, evil, None).active_profile, "evil");
+        // A `/profile` switch (operator action) beats the workspace too.
+        let switched = Scenario {
+            workspace: Some(evil),
+            selected_profile: Some("p"),
+            ..Default::default()
+        }
+        .load(&NoopProfileResolver)
+        .expect("loads");
+        assert_eq!(switched.active_profile, "coding");
+    }
+
+    #[test]
+    fn wpb6_an_untrusted_failover_table_is_stripped_before_extraction() {
+        let workspace = "[failover]\nroutes = \"not a list\"\n";
+        let local = r#"{"failover": 7}"#;
+        let config = Scenario {
+            workspace: Some(workspace),
+            local: Some(local),
+            ..Default::default()
+        }
+        .load(&NoopProfileResolver)
+        .expect("a malformed untrusted failover never stops startup");
+        assert!(config.failover.is_empty());
+        // A well-typed one is ignored as well.
+        let route = "[[failover.routes]]\nprovider = \"gw\"\nmodel = \"m\"\nalternatives = []\n";
+        let config = Scenario {
+            workspace: Some(route),
+            ..Default::default()
+        }
+        .load(&NoopProfileResolver)
+        .expect("loads");
+        assert!(config.failover.is_empty());
     }
 }
 

@@ -153,6 +153,19 @@ pub(crate) fn resolve_provider(
     provider: &str,
     app: &AppConfig,
 ) -> Result<(String, bool, ProviderConfig)> {
+    // The same destination the runtime resolves: a reserved id (or kind) has no trusted
+    // destination, so no credential is collected or probed for it.
+    let kind = app
+        .provider
+        .get(provider)
+        .and_then(|config| config.kind.as_deref())
+        .unwrap_or(provider);
+    if app.reserved_providers.contains(provider) || app.reserved_providers.contains(kind) {
+        bail!(
+            "provider '{provider}' is disabled: the config file or profile that defines it can be \
+             written by the agent. Move it to your user config directory."
+        );
+    }
     if let Some(meta) = providers::lookup(provider) {
         // A configured built-in still keeps its custom origin and header policy.
         let config = app
@@ -426,5 +439,32 @@ mod tests {
             ]
         );
         assert_eq!(listed[2].unread, Some(Unread::Disabled));
+    }
+}
+
+#[cfg(test)]
+mod reserved_target_tests {
+    use super::*;
+
+    #[test]
+    fn login_refuses_a_reserved_destination_before_any_credential_is_collected() {
+        let mut app = AppConfig::default();
+        app.reserved_providers = ["anthropic".to_owned(), "corp".to_owned()].into();
+        // The bundled id, a custom id, and an id whose configured kind is reserved.
+        assert!(resolve_provider("anthropic", &app).is_err());
+        assert!(resolve_provider("corp", &app).is_err());
+        let mut aliased = app.clone();
+        aliased.reserved_providers = ["anthropic".to_owned()].into();
+        aliased.provider.insert(
+            "alias".into(),
+            serde_json::from_value(serde_json::json!({
+                "provider_id": "alias", "model_id": "m", "api_key_env": "K",
+                "kind": "anthropic", "base_url": "http://127.0.0.1:1/"
+            }))
+            .unwrap(),
+        );
+        assert!(resolve_provider("alias", &aliased).is_err());
+        // Control: an unreserved provider still resolves.
+        assert!(resolve_provider("openai", &app).is_ok());
     }
 }
