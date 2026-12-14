@@ -22,6 +22,9 @@ mod chat_pane;
 #[path = "../hooks_2br_tui.rs"]
 mod hooks_2br_tui;
 
+#[path = "../hooks_2br_producer.rs"]
+mod hooks_2br_producer;
+
 #[path = "../command_palette.rs"]
 mod command_palette;
 

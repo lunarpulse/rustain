@@ -2179,4 +2179,53 @@ mod tests {
              of the later call saw the peer content"
         );
     }
+
+    /// Story 23.2b (2br, review finding 6): stored output may carry its producer's peer taint, which
+    /// is resolved only after the batch; until then reading it fails closed, so neither its own
+    /// after-check nor a later check of the batch runs on stale authority.
+    #[tokio::test]
+    async fn reading_stored_output_makes_later_checks_of_the_batch_inadmissible() {
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&admitted);
+        let runner = Scripted::with(
+            &[HookPhase::BeforeTool, HookPhase::AfterTool],
+            (HookPhase::BeforeTool, HookOutcome::Passed),
+            move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        let (scheduler, _tools, _) = hooked(PermissionMode::Yolo, runner);
+        let batch = vec![
+            ToolCallRequest {
+                id: "stored".into(),
+                tool_name: crate::domain::models::tool_output::READ_TOOL_NAME.into(),
+                input: serde_json::json!({}),
+            },
+            request("later"),
+        ];
+        let done = scheduler
+            .scheduler
+            .clone()
+            .schedule_with_provenance_and_restriction_until(
+                ApprovalSource::ForegroundTurn {
+                    conversation_id: "c1".into(),
+                },
+                batch,
+                CancellationToken::new(),
+                None,
+                None,
+                user(),
+                LOCAL,
+                None,
+                crate::domain::models::TaskCallContext::default(),
+                Some(&scheduler.hooks),
+            )
+            .await;
+        assert_eq!(done.len(), 2);
+        assert_eq!(
+            admitted.load(Ordering::SeqCst),
+            1,
+            "only the stored-output call's own before-check was admitted"
+        );
+    }
 }
