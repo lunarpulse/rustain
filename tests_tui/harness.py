@@ -68,24 +68,61 @@ def operator_config_copy(source) -> str:
     holder = _CONFIG_COPIES.get(source.resolve())
     if holder is None:
         holder = tempfile.TemporaryDirectory(
-            prefix=".rustain_tui_cfg_", dir=PROTECTED_DATA_PARENT
+            prefix=".rtc_", dir=PROTECTED_DATA_PARENT
         )
         _CONFIG_COPIES[source.resolve()] = holder
     target = Path(holder.name)
+    # Files already in the private directory (grants and state a child persisted there) are
+    # never overwritten by the workspace's copy: a later spawn must see what the last wrote.
+    def copy_missing(src, dst):
+        if not Path(dst).exists():
+            shutil.copy2(src, dst)
+
     for entry in source.iterdir():
         if entry.is_dir():
-            shutil.copytree(entry, target / entry.name, dirs_exist_ok=True)
+            shutil.copytree(entry, target / entry.name, dirs_exist_ok=True,
+                            copy_function=copy_missing)
         elif entry.is_file():
-            shutil.copy2(entry, target / entry.name)
+            copy_missing(entry, target / entry.name)
     (target / "config.toml").touch()
     return str(target)
+
+
+_DATA_DIRS: dict[Path, tempfile.TemporaryDirectory] = {}
+
+
+def protected_data_dir(workspace_data) -> str:
+    """A session-store data directory for a test that keeps its data next to the workspace.
+
+    The protected store refuses a data root inside any root the agent's tools can write
+    (the workspace, /tmp): the directory is private, under the runner's home, and the
+    workspace path is kept as a symlink to it so a test can still read what was written.
+    """
+    workspace_data = Path(workspace_data)
+    key = workspace_data.resolve()
+    holder = _DATA_DIRS.get(key)
+    if holder is None:
+        holder = tempfile.TemporaryDirectory(prefix=".rtd_", dir=PROTECTED_DATA_PARENT)
+        _DATA_DIRS[key] = holder
+    workspace_data.parent.mkdir(parents=True, exist_ok=True)
+    if not workspace_data.exists() and not workspace_data.is_symlink():
+        workspace_data.symlink_to(holder.name)
+    return holder.name
+
+
+def operator_config_current(source) -> Path:
+    """The private operator config directory ``operator_config_copy(source)`` handed a child
+    (what the product wrote there), without copying the workspace files over it again; the
+    source itself before any child was started."""
+    holder = _CONFIG_COPIES.get(Path(source).resolve())
+    return Path(holder.name) if holder is not None else Path(source)
 
 
 def _agent_writable(path: Path, workspace: Path) -> bool:
     resolved = path.resolve()
     return any(
         resolved.is_relative_to(root.resolve())
-        for root in (workspace, Path(tempfile.gettempdir()), Path("/tmp"))
+        for root in (workspace, Path("/tmp"))
     )
 
 # Terminal dimensions for the spawned PTY.
@@ -746,7 +783,11 @@ class RustainTUI:
         if self._stream is None:
             raise RuntimeError("pyte stream not initialized — call .start() first")
         if self._child is None or not self._child.isalive():
-            raise RuntimeError("TUI process is not alive — cannot sync screen")
+            last = "\n".join(self._screen.display).rstrip() if self._screen is not None else ""
+            raise RuntimeError(
+                "TUI process is not alive — cannot sync screen"
+                f" (exit={getattr(self._child, 'exitstatus', None)}; last screen: {last[-600:]!r})"
+            )
         while True:
             try:
                 data = self.child.read_nonblocking(size=4096, timeout=0.1)

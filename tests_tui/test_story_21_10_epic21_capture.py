@@ -292,7 +292,7 @@ class J21Run:
         return "\n".join(part for part in parts if part)
 
     def _sessions(self) -> str:
-        env = self.env({"RUSTAIN_CONFIG_DIR": harness.operator_config_copy(self.ws / ".rustain"), "RUSTAIN_DATA_DIR": str(self.ws / ".rustain_data")})
+        env = self.env({"RUSTAIN_CONFIG_DIR": harness.operator_config_copy(self.ws / ".rustain"), "RUSTAIN_DATA_DIR": harness.protected_data_dir(self.ws / ".rustain_data")})
         result = subprocess.run([str(self.binary), "session", "list", "--json"], cwd=self.ws, env=env,
                                 capture_output=True, text=True, timeout=60)
         return result.stdout.strip() or f"(session list produced no output; exit {result.returncode})"
@@ -2531,7 +2531,7 @@ def attach_env(run: J21Run, log_name: str) -> dict[str, str]:
     """The env of one process of this leg: the scene stub, the shared config and data dirs."""
     return run.env({
         "RUSTAIN_CONFIG_DIR": harness.operator_config_copy(run.ws / ".rustain"),
-        "RUSTAIN_DATA_DIR": str(run.ws / ".rustain_data"),
+        "RUSTAIN_DATA_DIR": harness.protected_data_dir(run.ws / ".rustain_data"),
         "RUSTAIN_LOG_PATH": str(run.ws / log_name),
         "RUST_LOG": "debug",
     })
@@ -3125,7 +3125,7 @@ def run_onboard(run: J21Run) -> None:
         run.pane("closed", settle(
             tui, lambda s: onboard_toast_ok(s, "Info", ONBOARD_CLOSED, cols) and onboard_no_offer_ok(s, rows),
             "the Tour closed toast", timeout=15))
-    state = run.ws / ".rustain" / "state.toml"
+    state = harness.operator_config_current(run.ws / ".rustain") / "state.toml"
     text = state.read_text(encoding="utf-8")
     assert re.search(r"^tour_done = true$", text, re.M), text
     assert state.stat().st_mode & 0o777 == 0o600, oct(state.stat().st_mode)

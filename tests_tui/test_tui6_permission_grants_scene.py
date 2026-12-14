@@ -277,6 +277,10 @@ def _switch_mode(tui, mode, segment):
 
 
 def _toml(path):
+    # A grant is persisted in the operator config directory a spawned child was given (a
+    # private copy of `<ws>/.rustain`), so read the file there once a child has started.
+    if path.name in ("config.toml", "permissions.toml"):
+        path = harness.operator_config_current(path.parent) / path.name
     return tomllib.loads(path.read_text())
 
 
@@ -334,7 +338,7 @@ def test_scene_session_allow_survives_plan_round_trip(hermetic):
         # The grant is the Bash tool only: Write still asks and nothing is stored on disk.
         _ask_control(tui, stub, persona, ws, "run session write control",
                      "session-control.txt", "Session control denied.")
-        assert config.read_text() == config_before and rules.read_text() == rules_before, \
+        assert (harness.operator_config_current(ws / ".rustain") / "config.toml").read_text() == config_before and (harness.operator_config_current(ws / ".rustain") / "permissions.toml").read_text() == rules_before, \
             "a session grant must not touch the durable config or rules"
 
     _assert_wire(stub, persona, [
@@ -418,7 +422,7 @@ def test_scene_durable_permission_grants_restart_and_seed(hermetic):
             assert (ws / "d1.out").read_text() == "durable-one-output\n"
             _b_wait(tui, lambda s: _toml(config).get("permissions") == {"always_tools": ["Bash"]},
                     "config.toml holds exactly permissions.always_tools == ['Bash']")
-            assert (ws / ".rustain" / "permissions.toml").read_text() == "", \
+            assert (harness.operator_config_current(ws / ".rustain") / "permissions.toml").read_text() == "", \
                 "the tool scope must not write a path rule"
         assert not tui.child.isalive(), "process 1 must be gone before the restart"
         assert len(_turns(stub, durable)) == 2
@@ -434,7 +438,7 @@ def test_scene_durable_permission_grants_restart_and_seed(hermetic):
             _ask_control(tui, stub, durable, ws, "run durable write control",
                          "durable-control.txt", "Durable control denied.")
         assert _toml(config)["permissions"] == {"always_tools": ["Bash"]}
-        assert (ws / ".rustain" / "permissions.toml").read_text() == ""
+        assert (harness.operator_config_current(ws / ".rustain") / "permissions.toml").read_text() == ""
 
         # Process 3: seeded Bash allow runs unprompted; the config stores no grant; Write has none.
         with ExitStack() as third:
@@ -448,7 +452,7 @@ def test_scene_durable_permission_grants_restart_and_seed(hermetic):
                          "seeded-control.txt", "Seeded control denied.")
         assert _toml(seed_ws / ".rustain/config.toml")["permissions"] == {"always_tools": []}, \
             "a seeded rule must not be copied into the durable config"
-        assert (seed_ws / ".rustain" / "permissions.toml").read_text() == SEEDED_RULES
+        assert (harness.operator_config_current(seed_ws / ".rustain") / "permissions.toml").read_text() == SEEDED_RULES
 
         # Pair: the identical Write call under a seeded Write allow rule runs with no prompt, so
         # the startup rules (not the harness) decide Write behavior.

@@ -83,7 +83,7 @@ def _exercise(binary, evidence, root, monkeypatch):
                 '[interaction.defaults]\nresponse_mode = "notify-and-wait"\nnotification = "immediate"\n')
             (config / "relay.json").write_text('{"mode":"disabled"}\n')
             env = {**os.environ, **stub.env(alias, home), "TERM": "xterm-256color",
-                   "RUSTAIN_CONFIG_DIR": str(config), "RUSTAIN_DATA_DIR": str(ws / ".rustain_data"),
+                   "RUSTAIN_CONFIG_DIR": str(config), "RUSTAIN_DATA_DIR": harness.protected_data_dir(ws / ".rustain_data"),
                    "RUSTAIN_LOG_PATH": str(evidence / (alias + ".runtime.log"))}
             worlds[alias] = (ws, env)
         for alias in ("B", "A"):

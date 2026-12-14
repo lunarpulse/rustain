@@ -148,7 +148,8 @@ def test_visit_route_or_its_absence_at_80x24(tmp_path, monkeypatch):
     monkeypatch.setattr(harness, "TERM_COLS", 80)
     monkeypatch.setattr(harness, "TERM_ROWS", 24)
     ws = tmp_path / "ws"
-    home, config = ws / "home", ws / ".rustain"
+    ws.mkdir(parents=True, exist_ok=True)
+    home, config = ws.parent / "home", ws / ".rustain"
     home.mkdir(parents=True)
     config.mkdir()
     monkeypatch.setattr(harness, "ENV_FILE", ws / "no-credential-file")

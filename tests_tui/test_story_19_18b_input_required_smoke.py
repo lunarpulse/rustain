@@ -82,7 +82,7 @@ def _world(root, alias, stub, evidence):
     home = root / (alias + "-home")
     home.mkdir()
     env = {**os.environ, **stub.env(alias, home), "TERM": "xterm-256color",
-           "RUSTAIN_CONFIG_DIR": str(config), "RUSTAIN_DATA_DIR": str(workspace / ".rustain_data"),
+           "RUSTAIN_CONFIG_DIR": str(config), "RUSTAIN_DATA_DIR": harness.protected_data_dir(workspace / ".rustain_data"),
            "RUSTAIN_LOG_PATH": str(evidence / (alias + ".runtime.log"))}
     return workspace, config, env
 

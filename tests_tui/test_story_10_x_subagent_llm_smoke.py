@@ -336,7 +336,8 @@ def _session(tmp_path, monkeypatch, write_scene):  # tmp_path: this leg's own sc
             monkeypatch.delenv(key)
     tmp_path.mkdir(parents=True, exist_ok=True)
     ws = tmp_path / "ws"
-    home, config = ws / "home", ws / ".rustain"
+    ws.mkdir(parents=True, exist_ok=True)
+    home, config = tmp_path / "home", ws / ".rustain"
     home.mkdir(parents=True)
     config.mkdir()
     _write_subagent_profile(config, "task-smoke")

@@ -83,7 +83,7 @@ def _world(root, alias, stub):
     home.mkdir()
     env = {**os.environ, **stub.env(alias, home), "TERM": "xterm-256color",
            "RUSTAIN_CONFIG_DIR": harness.operator_config_copy(ws / ".rustain"),
-           "RUSTAIN_DATA_DIR": str(ws / ".rustain_data"),
+           "RUSTAIN_DATA_DIR": harness.protected_data_dir(ws / ".rustain_data"),
            "RUSTAIN_LOG_PATH": str(ws / "runtime.log")}
     (ws / ".rustain/a2a-interaction.toml").write_text(
         '[interaction.defaults]\nresponse_mode = "notify-and-auto"\nnotification = "immediate"\n')
