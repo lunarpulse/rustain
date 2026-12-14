@@ -2364,6 +2364,23 @@ async fn run_child(
             if freeze_engagement && cancel.is_cancelled() {
                 break 'open Err(OpenFail::Cancelled);
             }
+            #[cfg(feature = "local-engage")]
+            let routed = routing.is_some();
+            #[cfg(feature = "local-engage")]
+            if let Some(routing) = routing.as_mut() {
+                // Armed for the addressed request only; every other request clears it.
+                routing.dispatch_gate = if addressed_request {
+                    visit
+                        .as_ref()
+                        .and_then(ChildVisit::dispatch_gate)
+                        .map(|gate| {
+                            Arc::new(move || gate.try_dispatch())
+                                as Arc<dyn Fn() -> bool + Send + Sync>
+                        })
+                } else {
+                    None
+                };
+            }
             let open_call = async {
                 if let Some(routing) = routing.as_mut() {
                     #[cfg(feature = "local-engage")]
@@ -2435,9 +2452,15 @@ async fn run_child(
                             .release_for_dispatch(&mailbox_budget);
                         dispatch_ordinary();
                         tracing::debug!("Dispatching the addressed provider request");
-                        match poll_gated(&gate, Box::pin(open_call)).await {
-                            Some(result) => result,
-                            None => Err(OpenFail::Cancelled),
+                        if routed {
+                            // The routed open tries the gate itself, after admission and
+                            // right before the concrete provider is called.
+                            open_call.await
+                        } else {
+                            match poll_gated(&gate, Box::pin(open_call)).await {
+                                Some(result) => result,
+                                None => Err(OpenFail::Cancelled),
+                            }
                         }
                     }
                     .instrument(span) => result,
@@ -3469,6 +3492,14 @@ impl ChildVisit {
             self.engagement = Some(ChildEngagement::Pending(delivery));
         }
         None
+    }
+
+    /// The dispatch gate of the attached engagement (the proof of dispatch).
+    fn dispatch_gate(&self) -> Option<Arc<OperatorDispatchGate>> {
+        match &self.engagement {
+            Some(ChildEngagement::Attached { gate, .. }) => Some(gate.clone()),
+            _ => None,
+        }
     }
 
     /// The instruction text of the engagement attached to the current request.
@@ -7590,6 +7621,29 @@ mod tests {
     /// R12-M1: an addressed request of a child WITHOUT a route is opened under the same
     /// no-ambiguous-resend policy as a routed one, so an adapter retry cannot resend the
     /// instruction under one receipt; ordinary requests are unaffected.
+    /// R14-H2: the echo classifier sees a quote across chunk boundaries (it works on the
+    /// assembled text), case, spacing and punctuation, and does not flag an unrelated answer.
+    #[cfg(feature = "local-engage")]
+    #[test]
+    fn an_echo_of_the_instruction_is_detected_across_case_spacing_and_punctuation() {
+        let instruction = "Only report the cause.\nKeep this line private.";
+        let chunks = ["As told: ONLY report", "  the   cause -", " nothing else"];
+        assert!(echoes_instruction(&chunks.concat(), instruction));
+        assert!(echoes_instruction(
+            "... keep, this: LINE private!",
+            instruction
+        ));
+        assert!(!echoes_instruction(
+            "The cause is fixture evidence.",
+            instruction
+        ));
+        assert!(!echoes_instruction("", instruction));
+        assert!(
+            echoes_instruction("go", "Go"),
+            "a short instruction matches whole"
+        );
+    }
+
     /// A router-like provider whose active delegate can be switched mid-run.
     #[cfg(feature = "local-engage")]
     struct SwitchableRouter {

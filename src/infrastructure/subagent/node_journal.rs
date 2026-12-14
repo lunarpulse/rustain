@@ -289,7 +289,16 @@ impl NodeJournal {
         max_bytes: usize,
         check: impl FnOnce(&Index) -> bool + Send + 'static,
     ) -> Result<JournalEntry, JournalError> {
-        let _guard = self.append_guard.lock().await;
+        // A caller that holds a tree-wide guard across this append asks for a non-blocking one:
+        // it never waits for another writer or the file lock (`WouldBlock`, nothing written).
+        let nonblocking = NONBLOCKING_APPEND.try_with(|on| *on).unwrap_or(false);
+        let _guard = if nonblocking {
+            self.append_guard.try_lock().map_err(|_| {
+                JournalError::Io(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            })?
+        } else {
+            self.append_guard.lock().await
+        };
         // Lock order is always `append_guard` -> `visit_index`.
         let mut index = std::sync::Arc::clone(&self.visit_index).lock_owned().await;
         let path = self.path.clone();
@@ -298,7 +307,17 @@ impl NodeJournal {
         #[cfg(any(test, feature = "test-instrumentation"))]
         let stamp_reads = self.stamp_reads.clone();
         tokio::task::spawn_blocking(move || {
-            let _lock = FileLock::acquire_exclusive(&lock_path)?;
+            let _lock = if nonblocking {
+                FileLock::try_acquire_exclusive(&lock_path)?
+            } else {
+                FileLock::acquire_exclusive(&lock_path)?
+            };
+            // Test seam: a `<journal>.stall` sidecar models a slow disk; the write waits
+            // here, holding the file lock, until it is removed.
+            #[cfg(test)]
+            while path.with_extension("stall").exists() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             let mut options = std::fs::OpenOptions::new();
             options.read(true).append(true);
             #[cfg(unix)]
@@ -1128,6 +1147,11 @@ fn append_records_locked(
     records: Vec<JournalRecord>,
     recorded_at_ms: i64,
 ) -> Result<Vec<JournalEntry>, JournalError> {
+    // Test seam: a `<journal>.stall` sidecar models a slow disk (see the bounded append).
+    #[cfg(test)]
+    while path.with_extension("stall").exists() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     let mut seq = entries.last().map_or(Ok(1u64), |entry| {
         entry
             .seq
@@ -1175,13 +1199,24 @@ struct FileLock {
     file: std::fs::File,
 }
 
+#[cfg(feature = "session-visit")]
+tokio::task_local! {
+    /// Set by callers that append while holding a tree-wide guard: the append must not wait.
+    pub(super) static NONBLOCKING_APPEND: bool;
+}
+
 impl FileLock {
     fn acquire_exclusive(path: &Path) -> Result<Self, JournalError> {
-        Self::acquire(path, true)
+        Self::acquire(path, true, false)
+    }
+
+    /// Exclusive, but never waits: a lock held elsewhere is `WouldBlock`.
+    fn try_acquire_exclusive(path: &Path) -> Result<Self, JournalError> {
+        Self::acquire(path, true, true)
     }
 
     fn acquire_shared(path: &Path) -> Result<Self, JournalError> {
-        Self::acquire(path, false)
+        Self::acquire(path, false, false)
     }
 
     /// Acquire a shared lock only if a writer has already created its sidecar.
@@ -1208,7 +1243,7 @@ impl FileLock {
         Ok(Some(Self { file }))
     }
 
-    fn acquire(path: &Path, exclusive: bool) -> Result<Self, JournalError> {
+    fn acquire(path: &Path, exclusive: bool, non_blocking: bool) -> Result<Self, JournalError> {
         let file = Self::lock_options()
             .create(true)
             .truncate(false)
@@ -1218,11 +1253,14 @@ impl FileLock {
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
-            let op = if exclusive {
+            let mut op = if exclusive {
                 libc::LOCK_EX
             } else {
                 libc::LOCK_SH
             };
+            if non_blocking {
+                op |= libc::LOCK_NB;
+            }
             // SAFETY: fd is valid and owned by `file` for the duration.
             let ret = unsafe { libc::flock(file.as_raw_fd(), op) };
             if ret != 0 {

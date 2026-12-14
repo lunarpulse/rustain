@@ -955,8 +955,15 @@ impl NodeTree {
             return Err(std::io::Error::other("operator target is no longer live").into());
         }
         if let Some(journal) = &self.journal {
-            journal
-                .append_obligation_accepted_bounded(node.clone(), correlation_id.clone(), max_bytes)
+            super::node_journal::NONBLOCKING_APPEND
+                .scope(
+                    true,
+                    journal.append_obligation_accepted_bounded(
+                        node.clone(),
+                        correlation_id.clone(),
+                        max_bytes,
+                    ),
+                )
                 .await?;
         }
         guard
@@ -1067,8 +1074,11 @@ impl NodeTree {
         if !matches!(node.ownership, OwnershipKind::Self_(_))
             && let Some(journal) = &self.journal
         {
-            journal
-                .append_checkpoint_bounded(node.checkpoint(), MAX_VISIT_JOURNAL_BYTES)
+            super::node_journal::NONBLOCKING_APPEND
+                .scope(
+                    true,
+                    journal.append_checkpoint_bounded(node.checkpoint(), MAX_VISIT_JOURNAL_BYTES),
+                )
                 .await?;
         }
         Ok(changed)
@@ -1970,6 +1980,28 @@ impl NodeTree {
 
     /// Mark a node tainted after a cross-agent message is actually ingested.
     /// This operation is monotone; repeated ingest is idempotent.
+    #[cfg(feature = "local-engage")]
+    pub async fn mark_tainted(&self, agent_id: &AgentId) -> bool {
+        // The checkpoint is appended UNDER the registry guard, like the bounded writer: a
+        // Kill cannot commit its terminal checkpoint between the snapshot and the append, so
+        // no stale `Running` checkpoint follows it. (Default builds keep trunk's behavior.)
+        let mut guard = self.inner.write().await;
+        let Some(node) = guard.nodes.get_mut(agent_id) else {
+            return false;
+        };
+        let changed = !node.tainted;
+        node.tainted = true;
+        if changed
+            && !matches!(node.ownership, OwnershipKind::Self_(_))
+            && let Some(journal) = &self.journal
+            && let Err(error) = journal.append_checkpoint(node.checkpoint()).await
+        {
+            tracing::error!(agent_id = %agent_id, %error, "durable taint checkpoint append failed");
+        }
+        changed
+    }
+
+    #[cfg(not(feature = "local-engage"))]
     pub async fn mark_tainted(&self, agent_id: &AgentId) -> bool {
         let (changed, checkpoint) = {
             let mut guard = self.inner.write().await;
@@ -2786,7 +2818,9 @@ impl crate::infrastructure::subagent::local_engagement::EngageRegistry for NodeT
         if !live || !pending {
             return Err(super::session_history::VisitError::Denied);
         }
-        commit.await?;
+        super::node_journal::NONBLOCKING_APPEND
+            .scope(true, commit)
+            .await?;
         guard.remove_pending_locked(attempt, correlation);
         Ok(())
     }
@@ -4559,6 +4593,23 @@ mod tests {
     /// Holds the journal's cross-process file lock, so every journal write and read blocks
     /// (inside whatever lock its caller holds) until the returned file is dropped.
     #[cfg(all(feature = "local-engage", unix))]
+    /// A slow disk: bounded appends wait (holding the file lock) until this guard drops.
+    struct SlowDisk(std::path::PathBuf);
+
+    impl SlowDisk {
+        fn new(journal: &NodeJournal) -> Self {
+            let marker = journal.path().with_extension("stall");
+            std::fs::write(&marker, b"").unwrap();
+            Self(marker)
+        }
+    }
+
+    impl Drop for SlowDisk {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     fn hold_journal_lock(journal: &NodeJournal) -> std::fs::File {
         use std::os::unix::io::AsRawFd;
         let lock = std::fs::OpenOptions::new()
@@ -4586,7 +4637,7 @@ mod tests {
     async fn a_taint_checkpoint_never_follows_a_confirmed_kill() {
         let (_dir, journal, tree, node, commands) = kill_rig().await;
         answer_kill(&tree, &node, commands);
-        let held = hold_journal_lock(&journal);
+        let held = SlowDisk::new(&journal);
         let taint = {
             let (tree, node) = (tree.clone(), node.clone());
             tokio::spawn(async move { tree.mark_tainted_bounded(&node).await })
@@ -4625,6 +4676,83 @@ mod tests {
         assert!(journal.journaled_terminal(&node).await.unwrap().is_some());
     }
 
+    /// R14-M5: the ORDINARY delivery taint writer appends under the registry guard too: a Kill
+    /// cannot commit between its snapshot and its append, so the last checkpoint is the kill's.
+    #[cfg(all(feature = "local-engage", unix))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ordinary_delivery_taint_checkpoint_never_follows_a_confirmed_kill() {
+        let (_dir, journal, tree, node, commands) = kill_rig().await;
+        answer_kill(&tree, &node, commands);
+        let held = SlowDisk::new(&journal);
+        let taint = {
+            let (tree, node) = (tree.clone(), node.clone());
+            tokio::spawn(async move { tree.mark_tainted(&node).await })
+        };
+        settle_blocked_tasks().await;
+        assert!(
+            tree.inner.try_write().is_err(),
+            "the registry guard is held until the taint checkpoint is durable"
+        );
+        let kill = {
+            let (tree, node) = (tree.clone(), node.clone());
+            tokio::spawn(async move { tree.cascade_kill(&node, Duration::from_secs(5)).await })
+        };
+        settle_blocked_tasks().await;
+        assert!(!kill.is_finished(), "the kill waits for the taint");
+        drop(held);
+        assert!(taint.await.unwrap(), "the taint was newly set");
+        kill.await.unwrap().unwrap();
+
+        let last = journal
+            .load()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|entry| match entry.record {
+                JournalRecord::Checkpoint(checkpoint) if checkpoint.id == node => Some(checkpoint),
+                _ => None,
+            })
+            .next_back()
+            .expect("a checkpoint of the node");
+        assert_eq!(
+            last.state,
+            NodeState::Cancelled,
+            "the kill's checkpoint is last"
+        );
+        assert!(journal.journaled_terminal(&node).await.unwrap().is_some());
+    }
+
+    /// R14-M6: Engage appends made while the tree-wide registry guard is held never wait for
+    /// the journal's file lock: with the lock held elsewhere they fail fast (nothing written)
+    /// and unrelated registry reads stay available.
+    #[cfg(all(feature = "local-engage", unix))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn engage_appends_under_the_registry_guard_never_wait_for_the_file_lock() {
+        let (_dir, journal, tree, node, _commands) = kill_rig().await;
+        let held = hold_journal_lock(&journal);
+        let within = Duration::from_secs(5);
+        let taint = tokio::time::timeout(within, tree.mark_tainted_bounded(&node)).await;
+        assert!(
+            matches!(taint, Ok(Err(_))),
+            "a blocked journal refuses instead of waiting: {taint:?}"
+        );
+        let admission = tokio::time::timeout(
+            within,
+            tree.note_obligation_bounded(&node, CorrelationId::new("blocked"), usize::MAX),
+        )
+        .await;
+        assert!(matches!(admission, Ok(Err(_))), "{admission:?}");
+        assert!(
+            tokio::time::timeout(within, tree.list()).await.is_ok(),
+            "status reads stay available"
+        );
+        drop(held);
+        assert!(
+            tree.mark_tainted_bounded(&node).await.is_ok(),
+            "and recover"
+        );
+    }
+
     /// R2-3: an operator admission is installed only after its acceptance row is durable,
     /// and under the guard the terminal accounting takes: terminal accounting can never see
     /// (and so never discharge or violate) an obligation whose acceptance is not on disk.
@@ -4633,7 +4761,7 @@ mod tests {
     async fn terminal_accounting_never_settles_an_admission_that_is_not_durable() {
         let (_dir, journal, tree, node, _commands) = kill_rig().await;
         let corr = CorrelationId::new("admitted");
-        let held = hold_journal_lock(&journal);
+        let held = SlowDisk::new(&journal);
         let admit = {
             let (tree, node, corr) = (tree.clone(), node.clone(), corr.clone());
             tokio::spawn(async move { tree.note_obligation_bounded(&node, corr, usize::MAX).await })
