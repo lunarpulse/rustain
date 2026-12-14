@@ -153,11 +153,25 @@ pub fn render_block(
     let source = sources(content).into_iter().nth(ordinal)?;
     let sanitized = super::sanitize::sanitize(content, RenderMode::Completed);
     let parsed = super::parse::parse(&sanitized, LinkPresentation::Explicit);
-    let styled = super::highlight::highlight(super::transform::transform(parsed, theme), theme);
+    let styled = super::highlight::apply(
+        super::transform::transform(parsed, theme),
+        theme,
+        render.mode == BlockMode::Rendered && super::highlight::enabled(),
+    );
     let mut remaining = ordinal;
     let block = find_block(&styled, &mut remaining)?;
+    // The viewer shows exactly this block, so it is on screen by definition.
+    if let StyledBlock::Code {
+        wanted: Some(wanted),
+        ..
+    } = block
+    {
+        super::highlight::schedule(wanted.clone());
+    }
     let kind = match block {
-        StyledBlock::Code { language, content } => BlockKind::Code {
+        StyledBlock::Code {
+            language, content, ..
+        } => BlockKind::Code {
             language: language.clone(),
             lines: if content.is_empty() {
                 0

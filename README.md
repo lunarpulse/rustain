@@ -678,3 +678,6 @@ enforce architectural invariants on every change.
 ## License
 
 Licensed under the [MIT License](LICENSE).
+
+The bundled syntax-highlighting grammars are third-party data; their provenance and licence terms
+are in [`src/adapters/tui/markdown/syntax_assets/NOTICE.md`](src/adapters/tui/markdown/syntax_assets/NOTICE.md).

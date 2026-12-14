@@ -57,6 +57,11 @@ struct LinkSink {
     osc8: bool,
     code_cap: Option<u16>,
     runs: Vec<LinkRun>,
+    /// Unseen fenced blocks in producer rows, awaiting the viewport decision of `place_runs`.
+    wanted: Vec<(
+        std::ops::Range<usize>,
+        crate::adapters::tui::markdown::highlight::Wanted,
+    )>,
 }
 
 impl LinkSink {
@@ -69,6 +74,7 @@ impl LinkSink {
             osc8,
             code_cap,
             runs: Vec::new(),
+            wanted: Vec::new(),
         }
     }
 
@@ -77,8 +83,10 @@ impl LinkSink {
         Self::new(false)
     }
 
+    /// The painting options: syntax highlighting is a paint-time decoration (it changes no
+    /// geometry), so only this sink asks for it and the height passes never pay for it.
     fn options(&self, mode: RenderOptions) -> RenderOptions {
-        stage_options(mode, self.osc8)
+        stage_options(mode, self.osc8).with_highlight(true)
     }
 
     /// Committed assistant prose: the Stage code cap applies (D4).
@@ -93,20 +101,35 @@ impl LinkSink {
             run.line += first_line;
             run
         }));
+        self.wanted.extend(
+            rendered
+                .wanted
+                .into_iter()
+                .map(|(rows, wanted)| (rows.start + first_line..rows.end + first_line, wanted)),
+        );
         rendered.lines
     }
 }
 
 /// Map producer runs to viewport rows: `first_abs` is the absolute line of the
 /// producer's line 0. Rows outside `visible_start..visible_end` are dropped.
+///
+/// The same placement decides which fenced blocks to highlight: only those with a row inside
+/// the viewport are scheduled (Story 21.15), so an off-screen fence of a partly visible message
+/// costs nothing.
 fn place_runs(
     out: &mut Vec<LinkRun>,
-    runs: Vec<LinkRun>,
+    sink: &mut LinkSink,
     first_abs: usize,
     visible_start: usize,
     visible_end: usize,
 ) {
-    for mut run in runs {
+    for (rows, wanted) in std::mem::take(&mut sink.wanted) {
+        if first_abs + rows.start < visible_end && first_abs + rows.end > visible_start {
+            crate::adapters::tui::markdown::highlight::schedule(wanted);
+        }
+    }
+    for mut run in std::mem::take(&mut sink.runs) {
         let abs = first_abs + run.line;
         if abs >= visible_start && abs < visible_end {
             run.line = abs - visible_start;
@@ -2611,7 +2634,7 @@ fn render_with_search_impl(
                         }
                         place_runs(
                             &mut placed_runs,
-                            std::mem::take(&mut sink.runs),
+                            &mut sink,
                             line_offset + lead,
                             visible_start,
                             visible_end,
@@ -2662,7 +2685,7 @@ fn render_with_search_impl(
                         );
                         place_runs(
                             &mut placed_runs,
-                            sink.runs,
+                            &mut sink,
                             line_offset,
                             visible_start,
                             visible_end,
@@ -2697,7 +2720,7 @@ fn render_with_search_impl(
                         );
                         place_runs(
                             &mut placed_runs,
-                            group_sink.runs,
+                            &mut group_sink,
                             line_offset + text_height,
                             visible_start,
                             visible_end,
@@ -2744,7 +2767,7 @@ fn render_with_search_impl(
                     );
                     place_runs(
                         &mut placed_runs,
-                        sink.runs,
+                        &mut sink,
                         line_offset,
                         visible_start,
                         visible_end,
@@ -2887,7 +2910,7 @@ fn render_with_search_impl(
             );
             place_runs(
                 &mut placed_runs,
-                sink.runs,
+                &mut sink,
                 line_offset,
                 visible_start,
                 visible_end,
@@ -2910,7 +2933,7 @@ fn render_with_search_impl(
                 }
                 place_runs(
                     &mut placed_runs,
-                    std::mem::take(&mut open_prose_sink.runs),
+                    &mut open_prose_sink,
                     line_offset,
                     visible_start,
                     visible_end,
@@ -2947,7 +2970,7 @@ fn render_with_search_impl(
         }
         place_runs(
             &mut placed_runs,
-            std::mem::take(&mut legacy_sink.runs),
+            &mut legacy_sink,
             line_offset,
             visible_start,
             visible_end,
@@ -5379,6 +5402,95 @@ mod parts_aware_tests {
             })
             .filter(|row| !row.is_empty())
             .collect()
+    }
+
+    /// Story 21.15: painting a message schedules the fenced blocks it shows, not the ones
+    /// that sit above the viewport in the same message.
+    #[cfg(feature = "syntax-highlight")]
+    #[test]
+    fn story21_15_only_blocks_on_screen_are_scheduled() {
+        use crate::adapters::tui::markdown::highlight::GATE_LOCK;
+        use crate::adapters::tui::markdown::syntax::{Peek, peek_global};
+        let _gate = GATE_LOCK.lock();
+        let (above, shown) = (
+            "fn offscreen_probe_7c1e() {}",
+            "fn onscreen_probe_7c1e() {}",
+        );
+        let message = ChatMessage {
+            role: MessageRole::Assistant,
+            content: format!(
+                "```rust\n{above}\n```\n\n{}```rust\n{shown}\n```\n",
+                "filler\n\n".repeat(30)
+            ),
+            ..Default::default()
+        };
+        let conversation = dw_conversation(vec![message]);
+        let _ = dw_paint(&conversation, 80, 12, false);
+        assert!(
+            matches!(peek_global("rust", above), Peek::Miss(_)),
+            "the fence above the viewport was never queued"
+        );
+        assert!(
+            !matches!(peek_global("rust", shown), Peek::Miss(_)),
+            "the visible fence was queued"
+        );
+    }
+
+    /// Story 21.15: a completed fenced block paints with token colours at 80x24 on the
+    /// real transcript path, and the painted rows are still the height pass's rows.
+    #[cfg(feature = "syntax-highlight")]
+    #[test]
+    fn story21_15_completed_fenced_code_paints_highlighted_at_80x24() {
+        use crate::adapters::tui::markdown::highlight::GATE_LOCK;
+        let _gate = GATE_LOCK.lock();
+        crate::adapters::tui::markdown::syntax::warm(
+            "rust",
+            "fn main() {\n    let n = 42; // note\n}",
+        );
+        let message = ChatMessage {
+            role: MessageRole::Assistant,
+            content: "Here:\n\n```rust\nfn main() {\n    let n = 42; // note\n}\n```\n".into(),
+            ..Default::default()
+        };
+        let conversation = dw_conversation(vec![message]);
+        let (buffer, result) = dw_paint(&conversation, 80, 24, false);
+        let theme = Theme::dark();
+        let cell_fg = |needle: &str| {
+            for y in 0..buffer.area.height {
+                let row: Vec<&str> = (0..buffer.area.width)
+                    .map(|x| buffer.cell((x, y)).map_or(" ", |cell| cell.symbol()))
+                    .collect();
+                let line = row.concat();
+                if let Some(byte) = line.find(needle) {
+                    let x = u16::try_from(line[..byte].chars().count()).expect("column");
+                    return buffer.cell((x, y)).expect("cell").style();
+                }
+            }
+            panic!("{needle:?} not painted");
+        };
+        assert_eq!(cell_fg("fn main").fg, Some(theme.colors.accent), "keyword");
+        assert_eq!(
+            cell_fg("main()").fg,
+            Some(theme.colors.info),
+            "function name"
+        );
+        assert_eq!(cell_fg("42").fg, Some(theme.colors.warning), "number");
+        let comment = cell_fg("// note");
+        assert_eq!(comment.fg, Some(theme.colors.fg_secondary));
+        assert!(comment.add_modifier.contains(Modifier::ITALIC));
+        // Geometry is untouched: the painted rows are the height pass's rows.
+        let message = &conversation.messages[0];
+        let computed = compute_message_height(MessageHeightParams {
+            content: &message.content,
+            role: message.role,
+            has_error: false,
+            is_cancelled: false,
+            auto_sent_marker: false,
+            peer_derived: false,
+            width: 80,
+            theme: &theme,
+        });
+        assert_eq!(result.total_content_height, computed);
     }
 
     fn dw_squash(text: &str) -> String {

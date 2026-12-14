@@ -11,6 +11,7 @@ use std::sync::Arc;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use super::link::{self, LinkPresentation};
+use super::sanitize;
 
 /// Container frames (quote, list, item) the builder opens before it stops
 /// nesting and flattens the rest into the deepest open container.
@@ -29,6 +30,9 @@ pub enum Block {
     Code {
         language: Option<String>,
         content: String,
+        /// A fenced block whose closing fence is present (always true for indented code):
+        /// only a closed block is syntax-highlighted.
+        closed: bool,
     },
     /// An HTML block: shown as literal text, source lines kept.
     Html(String),
@@ -133,6 +137,8 @@ struct Builder {
     state: InlineState,
     heading: Option<u8>,
     code: Option<(Option<String>, String)>,
+    /// Set just before a code block's end event: its closing fence is present.
+    code_closed: bool,
     html: Option<String>,
     links: LinkPresentation,
     /// Open link: its raw and safe destinations and the label text so far.
@@ -141,6 +147,29 @@ struct Builder {
     image: Option<String>,
     /// The open table and the cells of its open row.
     table: Option<(Table, Vec<Vec<Inline>>)>,
+}
+
+/// Whether a fenced code block really ended at a closing fence. `source` is the block's whole
+/// range (fences included) and `raw_content` its text as the parser reports it. A closed block
+/// is exactly two lines longer than its content (opening and closing fence); a fence-looking
+/// line the parser kept as content (indented four cells, or shorter than the opening fence)
+/// is part of an unclosed block and adds no closer. An indented block has no fences and is
+/// always closed.
+fn fence_closed(source: &str, raw_content: &str) -> bool {
+    let source = source.trim_end_matches('\n');
+    let mut lines = source.split('\n');
+    let Some((fence, length)) = lines.next().and_then(sanitize::opening_fence) else {
+        return true;
+    };
+    let content_lines = if raw_content.is_empty() {
+        0
+    } else {
+        raw_content.matches('\n').count() + usize::from(!raw_content.ends_with('\n'))
+    };
+    source.split('\n').count() == content_lines + 2
+        && lines
+            .next_back()
+            .is_some_and(|last| sanitize::closes_fence(last, fence, length))
 }
 
 /// Parse sanitized markdown into a block tree. Tables are on together with the
@@ -157,13 +186,18 @@ pub fn parse(input: &str, links: LinkPresentation) -> Vec<Block> {
         state: InlineState::default(),
         heading: None,
         code: None,
+        code_closed: false,
         html: None,
         links,
         link: None,
         image: None,
         table: None,
     };
-    for event in Parser::new_ext(input, options) {
+    for (event, range) in Parser::new_ext(input, options).into_offset_iter() {
+        if matches!(event, Event::End(TagEnd::CodeBlock)) {
+            let content = builder.code.as_ref().map_or("", |(_, text)| text.as_str());
+            builder.code_closed = fence_closed(&input[range], content);
+        }
         builder.event(event);
     }
     builder.finish()
@@ -254,6 +288,7 @@ impl Builder {
                     self.push_block(Block::Code {
                         language,
                         content: content.trim_end_matches('\n').to_owned(),
+                        closed: self.code_closed,
                     });
                 }
                 _ => {}
@@ -734,14 +769,16 @@ mod tests {
             parse("```rust\nfn main() {}\n```"),
             [Block::Code {
                 language: Some("rust".to_owned()),
-                content: "fn main() {}".to_owned()
+                content: "fn main() {}".to_owned(),
+                closed: true
             }]
         );
         assert_eq!(
             parse("    indented"),
             [Block::Code {
                 language: None,
-                content: "indented".to_owned()
+                content: "indented".to_owned(),
+                closed: true
             }]
         );
     }
@@ -752,9 +789,44 @@ mod tests {
             parse("~~~\nabc\ndef"),
             [Block::Code {
                 language: None,
-                content: "abc\ndef".to_owned()
+                content: "abc\ndef".to_owned(),
+                closed: false
             }]
         );
+    }
+
+    #[test]
+    fn test_a_fence_looking_content_line_never_closes_the_block() {
+        fn first_code(blocks: &[Block]) -> Option<bool> {
+            blocks.iter().find_map(|block| match block {
+                Block::Code { closed, .. } => Some(*closed),
+                Block::Quote(children) => first_code(children),
+                Block::List(list) => list.items.iter().find_map(|item| first_code(&item.blocks)),
+                _ => None,
+            })
+        }
+        let closed = |source: &str| first_code(&parse(source)).expect("a code block");
+        // Real closers, bare and inside containers.
+        assert!(closed("```rust\nx\n```"));
+        assert!(closed("```rust\nx\n```\n"));
+        assert!(closed("```\n```"));
+        assert!(closed("> ```\n> x\n> ```"));
+        assert!(closed("- a\n\n  ```\n  x\n  ```"));
+        assert!(
+            closed("````\n```\n````"),
+            "a shorter fence is content, the long one closes"
+        );
+        assert!(
+            closed("```\nx\n    ```\n```"),
+            "content that looks like a fence, then the real one"
+        );
+        // Fence-looking last lines that are content of a block still open.
+        assert!(!closed("```\nx\n    ```"), "indented four cells is content");
+        assert!(!closed("````\nx\n```"), "shorter than the opening fence");
+        assert!(!closed("```\n"), "the opener alone");
+        assert!(!closed("```\nx\n\n\n"));
+        assert!(!closed("~~~\nx\n```"), "another fence character");
+        assert!(!closed("> ```\n> x\n>     ```"));
     }
 
     #[test]

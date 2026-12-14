@@ -448,11 +448,26 @@ without a restart.
 ```toml
 [markdown]
 code_max_rows = 30   # default 30, range 1-1000
+syntax_highlight = true   # default true
 ```
 
 The cap applies to the local Stage only and to completed replies: code in the
 reply that is still streaming, in reasoning, in system messages and in an
 attached session always shows every row.
+
+`syntax_highlight` colours a completed fenced code block whose info string names one of
+these languages: `rust`/`rs`, `python`/`py`, `javascript`/`js`/`jsx`, `typescript`/`ts`/`tsx`
+(coloured with the JavaScript grammar), `json`, `toml`, `yaml`/`yml`, `bash`/`sh`/`zsh`,
+`markdown`/`md`, `html`, `css`, `c`, `cpp`/`c++`, `go` and `diff`. The language comes from the
+fence alone, never from guessing at the code. A block that is still streaming (no closing fence
+yet), an unknown or missing language, a block over 64 KiB or 2000 lines (or with a line over
+2048 bytes) and a block whose highlighting takes longer than one second all stay plain. The
+work runs on a background thread and is done once per distinct block, so a block closes plain
+and takes its colours on the next repaint (within a quarter of a second). Highlighting only adds
+colour and italic/bold to text that is already there: copying, the block viewer's source view,
+line numbers and layout are identical with it on or off. With `NO_COLOR` (or a terminal without
+colour) nothing is coloured. `false` turns it off, and `/config reload` applies the change to
+every conversation. Builds made without the `syntax-highlight` Cargo feature never colour code.
 
 ### Thinking (`[markdown] reasoning`)
 

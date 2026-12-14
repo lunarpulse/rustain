@@ -1,0 +1,85 @@
+%YAML 1.2
+---
+# TOML for rustain's curated syntax dump (Story 21.15). Original work for this repository
+# (MIT, same terms as rustain); upstream syntect ships no TOML syntax. Deliberately small:
+# comments, table headers, keys, strings, numbers, booleans, dates, punctuation.
+name: TOML
+file_extensions: [toml]
+scope: source.toml
+
+contexts:
+  main:
+    - match: '#.*$'
+      scope: comment.line.number-sign.toml
+    - match: '^\s*(\[\[)\s*([A-Za-z0-9_\-."'' ]+?)\s*(\]\])'
+      scope: meta.table.array.toml
+      captures:
+        1: punctuation.definition.table.begin.toml
+        2: entity.name.section.toml
+        3: punctuation.definition.table.end.toml
+    - match: '^\s*(\[)\s*([A-Za-z0-9_\-."'' ]+?)\s*(\])'
+      scope: meta.table.toml
+      captures:
+        1: punctuation.definition.table.begin.toml
+        2: entity.name.section.toml
+        3: punctuation.definition.table.end.toml
+    - match: '((?:(?:[A-Za-z0-9_-]+|"[^"\n]*"|''[^''\n]*'')\s*\.\s*)*(?:[A-Za-z0-9_-]+|"[^"\n]*"|''[^''\n]*''))\s*(=)'
+      captures:
+        1: variable.other.key.toml
+        2: keyword.operator.assignment.toml
+    - match: '"""'
+      scope: punctuation.definition.string.begin.toml
+      push: basic-multiline-string
+    - match: "'''"
+      scope: punctuation.definition.string.begin.toml
+      push: literal-multiline-string
+    - match: '"'
+      scope: punctuation.definition.string.begin.toml
+      push: basic-string
+    - match: "'"
+      scope: punctuation.definition.string.begin.toml
+      push: literal-string
+    - match: '\b(?:true|false)\b'
+      scope: constant.language.boolean.toml
+    - match: '\b\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})?)?\b|\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b'
+      scope: constant.other.datetime.toml
+    - match: '\b0x[0-9A-Fa-f_]+\b|\b0o[0-7_]+\b|\b0b[01_]+\b'
+      scope: constant.numeric.integer.toml
+    - match: '[+-]?\b(?:inf|nan)\b|[+-]?\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d[\d_]*)?'
+      scope: constant.numeric.toml
+    - match: '[{}\[\],]'
+      scope: punctuation.separator.toml
+
+  basic-string:
+    - meta_scope: string.quoted.double.toml
+    - match: '"'
+      scope: punctuation.definition.string.end.toml
+      pop: true
+    - include: basic-escapes
+    - match: '$'
+      pop: true
+
+  basic-multiline-string:
+    - meta_scope: string.quoted.triple.double.toml
+    - match: '"""'
+      scope: punctuation.definition.string.end.toml
+      pop: true
+    - include: basic-escapes
+
+  literal-string:
+    - meta_scope: string.quoted.single.toml
+    - match: "'"
+      scope: punctuation.definition.string.end.toml
+      pop: true
+    - match: '$'
+      pop: true
+
+  literal-multiline-string:
+    - meta_scope: string.quoted.triple.single.toml
+    - match: "'''"
+      scope: punctuation.definition.string.end.toml
+      pop: true
+
+  basic-escapes:
+    - match: '\\(?:[btnfr"\\]|u\h{4}|U\h{8})'
+      scope: constant.character.escape.toml

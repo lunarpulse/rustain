@@ -250,6 +250,10 @@ unicode-width = "0.2"
 arboard = { version = "3", optional = true }
 png = { version = "0.17", optional = true }
 pulldown-cmark = "0.13"
+# Story 21.15 (owner-approved): fenced-code highlighting. Pure-Rust regex backend only
+# (`regex-fancy`; never onig/C), no bundled default syntaxes/themes: the binary carries only
+# the curated dump in src/adapters/tui/markdown/syntax/. `parsing` brings dump-load/create.
+syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy"], optional = true }
 chrono = { version = "0.4", features = ["serde"] }
 regex = "1"
 once_cell = "1"
@@ -390,6 +394,9 @@ libc = "0.2"
 landlock = { version = "0.4", optional = true }
 
 [dev-dependencies]
+# Dump regeneration only (`regenerate_curated_syntax_dump`, ignored test): the upstream default
+# syntaxes are the source the curated list is cut from. Never linked into a release binary.
+syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy", "default-syntaxes", "yaml-load"] }
 tokio-test = "0.4"
 tokio = { version = "1.50", features = ["test-util", "rt", "macros", "time", "sync"] }  # deterministic time (pause/advance) for abandonment timing tests
 tempfile = "3.0"
@@ -423,7 +430,10 @@ rcgen = "0.14"
 procfs = "0.17"
 
 [features]
-default = ["anthropic", "openai", "ollama", "clipboard", "mcp", "meta-search", "models-dev", "sandbox", "web-fetch", "otlp-http"]
+default = ["anthropic", "openai", "ollama", "clipboard", "mcp", "meta-search", "models-dev", "sandbox", "web-fetch", "otlp-http", "syntax-highlight"]
+# Story 21.15: syntax highlighting of completed fenced code in the transcript (curated
+# language list, pure-Rust regex backend). Without it fenced code renders plain.
+syntax-highlight = ["dep:syntect"]
 # Candidate read-only Visit UI; durable private event recognition is unconditional.
 session-visit = []
 # Story 23.3 (D-73): tool-output offload in production composition. Default-off until the

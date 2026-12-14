@@ -64,8 +64,8 @@ pub struct BlockSummary {
 }
 
 /// Identity of the prepared rows: canonical parts revision, text length, mode,
-/// and (only while wrapping) the width and gutter the wrap was cut for.
-type Identity = (u64, usize, BlockMode, Option<(usize, bool)>);
+/// (only while wrapping) the width and gutter the wrap was cut for, and the highlight epoch.
+type Identity = (u64, usize, BlockMode, Option<(usize, bool)>, u64);
 
 #[derive(Debug)]
 pub struct BlockViewerState {
@@ -249,7 +249,15 @@ impl BlockViewerState {
             // A reasoning body wraps at the viewport: its rows depend on the width.
             BlockSubject::Reasoning => Some((cols, false)),
         };
-        let identity = (turn.parts.revision(), text.len(), self.mode, wrap);
+        // The highlight epoch moves when a colour result lands or the switch flips, so a
+        // block opened plain is rebuilt coloured without any other change.
+        let identity = (
+            turn.parts.revision(),
+            text.len(),
+            self.mode,
+            wrap,
+            markdown::highlight::epoch(),
+        );
         if self.prepared != Some(identity) {
             let built = match self.target.subject {
                 BlockSubject::Block { ordinal } => self.build_block(turn, text, ordinal, theme),
