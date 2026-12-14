@@ -71,8 +71,7 @@ def _world(binary, evidence, root, *, mode="notify-and-wait", minimal=False, des
             if alias == "A":
                 agents["B"]["auth"] = "NATIVE_A_TO_B_KEY"
                 agents["B"]["caCert"] = str(cert)
-                data = ws / ".rustain_data"
-                data.mkdir()
+                data = Path(harness.protected_data_dir(ws / ".rustain_data"))
                 key = data / "peer-identity.pkcs8.der"
                 key.write_bytes(bytes.fromhex("302e020100300506032b657004220420") + seed)
                 key.chmod(0o600)
@@ -91,7 +90,7 @@ def _world(binary, evidence, root, *, mode="notify-and-wait", minimal=False, des
                     '[team.overrides.design_update]\nresponse_mode = "notify-and-wait"\n')
             (config / "relay.json").write_text('{"mode":"disabled"}\n')
             env = {**os.environ, **stub.env(alias, home), "TERM": "xterm-256color",
-                   "RUSTAIN_CONFIG_DIR": str(config), "RUSTAIN_DATA_DIR": str(ws / ".rustain_data"),
+                   "RUSTAIN_CONFIG_DIR": str(config), "RUSTAIN_DATA_DIR": harness.protected_data_dir(ws / ".rustain_data"),
                    "RUSTAIN_LOG_PATH": str(evidence / (alias + ".runtime.log")),
                    "NATIVE_A_TO_B_KEY": "story-19-22-native-test-key"}
             worlds[alias] = (ws, env)

@@ -69,7 +69,7 @@ def _exercise(binary, evidence, root, monkeypatch):
             (config / "relay.json").write_text('{"mode":"disabled"}\n')
             env = {**os.environ, **stub.env(alias, home), "TERM": "xterm-256color",
                    "RUSTAIN_CONFIG_DIR": str(config),
-                   "RUSTAIN_DATA_DIR": str(ws / ".rustain_data"),
+                   "RUSTAIN_DATA_DIR": harness.protected_data_dir(ws / ".rustain_data"),
                    "RUSTAIN_LOG_PATH": str(evidence / (alias + ".runtime.log"))}
             worlds[alias] = (ws, env)
             daemons[alias] = start_p2p_fixture_daemon(stack, binary, worlds[alias], evidence, alias)

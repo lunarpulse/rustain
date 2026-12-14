@@ -200,7 +200,7 @@ def test_standalone_bash_exact_review_approve_and_deny(tmp_path, monkeypatch, vi
     for decision in ("y", "n"):
         leg = tmp_path / decision
         leg.mkdir()
-        canary = leg / "canary.txt"
+        canary = leg / "ws" / "canary.txt"  # the sandbox lets tools write only the workspace
         invocation, expected = _bash(canary)
         evidence = Evidence("standalone-bash-%dx%d-%s" % (*viewport, decision))
         with _world(leg, "Bash", invocation, evidence) as (stack, ws, stub, env):
@@ -305,7 +305,7 @@ def _observer_pending(mirror, evidence):
 def test_rich_attach_exact_review_and_trusted_mirror(tmp_path, monkeypatch, viewport):
     monkeypatch.setattr(harness, "TERM_COLS", viewport[0])
     monkeypatch.setattr(harness, "TERM_ROWS", viewport[1])
-    canary = tmp_path / "canary.txt"
+    canary = tmp_path / "ws" / "canary.txt"  # the sandbox lets tools write only the workspace
     invocation, expected = _bash(canary)
     evidence = Evidence("rich-attach-%dx%d" % viewport)
     with _world(tmp_path, "Bash", invocation, evidence) as (stack, ws, stub, env):
@@ -328,7 +328,7 @@ def test_rich_attach_exact_review_and_trusted_mirror(tmp_path, monkeypatch, view
 
 
 def test_plain_attach_exact_review_retained_reissue(tmp_path):
-    canary = tmp_path / "canary.txt"
+    canary = tmp_path / "ws" / "canary.txt"  # the sandbox lets tools write only the workspace
     invocation, expected = _bash(canary)
     evidence = Evidence("plain-attach")
     with _world(tmp_path, "Bash", invocation, evidence) as (stack, ws, stub, env):
@@ -375,7 +375,7 @@ def test_plain_attach_exact_review_retained_reissue(tmp_path):
 
 
 def test_acp_stdio_exact_permission_executes_once(tmp_path):
-    canary = tmp_path / "canary.txt"
+    canary = tmp_path / "ws" / "canary.txt"  # the sandbox lets tools write only the workspace
     invocation, expected = _bash(canary)
     evidence = Evidence("acp-stdio")
     with _world(tmp_path, "Bash", invocation, evidence) as (stack, ws, stub, env):

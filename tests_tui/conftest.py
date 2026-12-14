@@ -241,16 +241,18 @@ def tmp_path():
     """
     import shutil
 
-    path = Path(tempfile.mkdtemp(prefix=".rustain_tui_test_", dir=Path.home()))
+    path = Path(tempfile.mkdtemp(prefix=".rtt_", dir=Path.home()))
     try:
         yield path
     finally:
         shutil.rmtree(path, ignore_errors=True)
 
 
-# Hash-bound capture drivers (receipts pin their bytes) that cannot be edited and still
-# ask for scratch roots under /tmp. A per-user config dir under /tmp is refused, so for
-# exactly these modules `tempfile.mkdtemp(dir="/tmp")` is served from the runner's home.
+# Hash-bound capture drivers (receipts pin their bytes) cannot be edited, and several
+# drivers keep the operator config directory next to the workspace or under /tmp. The
+# product refuses an operator config that the agent's tools can write, so every child a
+# test spawns is handed a private copy of such a directory (taken at spawn time, so the
+# config the test just wrote is in it), held under the runner's home.
 _HASH_BOUND_DRIVERS = {
     "test_story_19_19_act2_consultation",
     "test_story_19_21_act1_distribution",
@@ -258,18 +260,65 @@ _HASH_BOUND_DRIVERS = {
 }
 
 
+def _relocate_config(env, cwd):
+    if not env or not env.get("RUSTAIN_CONFIG_DIR"):
+        return env
+    path = Path(env["RUSTAIN_CONFIG_DIR"])
+    roots = [Path(cwd or os.getcwd()), Path("/tmp")]
+    if env.get("TMPDIR"):
+        roots.append(Path(env["TMPDIR"]))
+    if any(path.resolve().is_relative_to(root.resolve()) for root in roots):
+        env = dict(env)
+        env["RUSTAIN_CONFIG_DIR"] = harness.operator_config_copy(path)
+    return env
+
+
 @pytest.fixture(autouse=True)
-def _hash_bound_driver_scratch_outside_tmp(request, monkeypatch):
-    if request.module.__name__.rsplit(".", 1)[-1] not in _HASH_BOUND_DRIVERS:
-        return
-    real_mkdtemp = tempfile.mkdtemp
+def _scratch_tempdir_under_home(monkeypatch):
+    """Default temp directories live under the runner's home, not /tmp.
 
-    def mkdtemp(suffix=None, prefix=None, dir=None):
-        if dir is not None and str(dir) == "/tmp":
-            dir = str(Path.home())
-        return real_mkdtemp(suffix, prefix, dir)
+    A scratch HOME, config directory or workspace created with ``tempfile`` defaults would
+    otherwise sit in /tmp, a root the agent's tools can write, where the product refuses an
+    operator config and a per-user config directory. Explicit ``dir=`` arguments are kept.
+    """
+    import shutil
 
-    monkeypatch.setattr(tempfile, "mkdtemp", mkdtemp)
+    scratch = Path(tempfile.mkdtemp(prefix=".rts_", dir=Path.home()))
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    try:
+        yield scratch
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def _operator_config_outside_agent_roots(request, monkeypatch):
+    import pexpect
+
+    real_popen_init = subprocess.Popen.__init__
+    real_spawn_init = pexpect.spawn.__init__
+
+    def popen_init(self, *args, **kwargs):
+        if kwargs.get("env"):
+            kwargs["env"] = _relocate_config(kwargs["env"], kwargs.get("cwd"))
+        real_popen_init(self, *args, **kwargs)
+
+    def spawn_init(self, *args, **kwargs):
+        if kwargs.get("env"):
+            kwargs["env"] = _relocate_config(kwargs["env"], kwargs.get("cwd"))
+        real_spawn_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", popen_init)
+    monkeypatch.setattr(pexpect.spawn, "__init__", spawn_init)
+    if request.module.__name__.rsplit(".", 1)[-1] in _HASH_BOUND_DRIVERS:
+        real_mkdtemp = tempfile.mkdtemp
+
+        def mkdtemp(suffix=None, prefix=None, dir=None):
+            if dir is not None and str(dir) == "/tmp":
+                dir = str(Path.home())
+            return real_mkdtemp(suffix, prefix, dir)
+
+        monkeypatch.setattr(tempfile, "mkdtemp", mkdtemp)
 
 
 @pytest.fixture
