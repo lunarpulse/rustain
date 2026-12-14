@@ -18,6 +18,13 @@ use crate::infrastructure::subagent::{NodeTree, SpoolMeta, SubagentSpool};
 #[cfg(feature = "session-visit")]
 use crate::infrastructure::subagent::session_history::SessionHistory;
 
+#[cfg(feature = "local-engage")]
+use crate::domain::models::{AgentDelivery, DeliveryDisposition, DeliveryMode};
+#[cfg(feature = "local-engage")]
+use crate::infrastructure::subagent::{
+    LocalEngageRefusal, OperatorDispatchGate, session_history::VisitError,
+};
+
 #[derive(Clone)]
 pub struct InProcessSubagentRunner {
     provider: Arc<dyn crate::domain::ports::StreamingProvider>,
@@ -204,10 +211,19 @@ impl InProcessSubagentRunner {
         self
     }
 
+    /// Records this runner's root-level children for Session Visit.
     #[cfg(feature = "session-visit")]
     pub(crate) fn with_session_history(mut self, history: Arc<SessionHistory>) -> Self {
         self.session_history = Some(history);
         self
+    }
+
+    /// Black-box seam for the Local Engage conformance suite: the same Visit wiring as
+    /// `with_session_history`, without widening that crate-private entry.
+    #[cfg(feature = "local-engage")]
+    #[doc(hidden)]
+    pub fn with_local_engage_history(self, history: Arc<SessionHistory>) -> Self {
+        self.with_session_history(history)
     }
 
     pub fn with_isolation(
@@ -555,10 +571,17 @@ impl SubagentRunner for InProcessSubagentRunner {
                 history: history.clone(),
                 parent: parent_agent_id.clone(),
                 ordinal: 0,
+                #[cfg(feature = "local-engage")]
+                engagement: None,
             });
         let ledger_for_spawn = self.ledger.clone();
         let trace_for_spawn = self.trace_recorder.clone();
         let effort_config_for_spawn = self.effort_config.clone();
+        // A runner panic must not leave an accepted instruction looking deliverable.
+        #[cfg(feature = "local-engage")]
+        let engagement_on_panic = visit
+            .as_ref()
+            .map(|visit| (visit.history.clone(), agent_id.clone()));
         let _handle = tokio::spawn(async move {
             // Declared first, dropped last: the live-child slot spans the
             // child's whole life through workspace teardown.
@@ -599,6 +622,13 @@ impl SubagentRunner for InProcessSubagentRunner {
             ))
             .catch_unwind()
             .await;
+            #[cfg(feature = "local-engage")]
+            if result.is_err()
+                && let Some((history, attempt)) = engagement_on_panic
+                && let Err(error) = history.engage_attempt_closed(&attempt).await
+            {
+                tracing::debug!(%error, "Could not close engagement after runner panic");
+            }
 
             // P1 (DD3 teardown ordering): the child has reached a terminal
             // state — capture its delta and tear down the scratch dir
@@ -1097,6 +1127,74 @@ struct ChildVisit {
     history: Arc<SessionHistory>,
     parent: AgentId,
     ordinal: u32,
+    #[cfg(feature = "local-engage")]
+    engagement: Option<ChildEngagement>,
+}
+
+/// The one operator instruction an attempt holds between acceptance and settlement.
+#[cfg(feature = "local-engage")]
+enum ChildEngagement {
+    Pending(AgentDelivery),
+    Attached {
+        delivery: AgentDelivery,
+        request: String,
+        gate: Arc<OperatorDispatchGate>,
+        /// Whether the request's mailbox slot is already released (bookkeeping only).
+        budget_released: bool,
+    },
+}
+
+#[cfg(feature = "local-engage")]
+impl ChildEngagement {
+    fn delivery(&self) -> &AgentDelivery {
+        match self {
+            Self::Pending(delivery) | Self::Attached { delivery, .. } => delivery,
+        }
+    }
+}
+
+/// What the task spool records when the request that carried an operator instruction
+/// fails: only a category chosen here, never the provider's own text (a provider or
+/// gateway may quote the rejected request, instruction included).
+#[cfg(feature = "local-engage")]
+fn addressed_provider_failure(error: &crate::domain::errors::ProviderError) -> &'static str {
+    use crate::domain::errors::ProviderError;
+    match error {
+        ProviderError::ConnectionFailed(_) => "connection failed",
+        ProviderError::AuthenticationFailed => "authentication failed",
+        ProviderError::RateLimited { .. } | ProviderError::TemporaryThrottle { .. } => {
+            "rate limited"
+        }
+        ProviderError::ServerError { .. } => "server error",
+        ProviderError::StreamError(_) => "stream error",
+        ProviderError::Cancelled => "request cancelled",
+        ProviderError::Offline(_) | ProviderError::ConnectFailed(_) => "provider unreachable",
+        ProviderError::EndpointUnsupported(_) => "endpoint unsupported",
+        ProviderError::Other(_) => "request rejected",
+    }
+}
+
+/// The spooled text of a streamed error of an addressed request.
+#[cfg(feature = "local-engage")]
+const ADDRESSED_STREAM_ERROR: &str = "stream error";
+
+/// Awaits `call`, trying the dispatch `gate` at its first poll only: if the gate was
+/// revoked, `call` is never polled and the result is `None`. Nothing sits between
+/// `try_dispatch` and the first inner poll, so a kill either revokes the gate before the
+/// provider is touched or finds it dispatched.
+#[cfg(feature = "local-engage")]
+async fn poll_gated<F>(gate: &OperatorDispatchGate, mut call: F) -> Option<F::Output>
+where
+    F: Future + Unpin,
+{
+    let mut first = true;
+    futures::future::poll_fn(move |cx| {
+        if std::mem::take(&mut first) && !gate.try_dispatch() {
+            return std::task::Poll::Ready(None);
+        }
+        Future::poll(std::pin::Pin::new(&mut call), cx).map(Some)
+    })
+    .await
 }
 
 #[cfg(feature = "session-visit")]
@@ -1107,14 +1205,20 @@ impl ChildVisit {
         .then(|| format!("{tool}: {outcome}"))
     }
 
-    async fn record(&mut self, attempt: &AgentId, tools: &[String], public_text: &str) {
+    /// Returns whether the turn row was durably committed. A reply settles only
+    /// against an exact, non-partial committed row, which `engage_reply` re-reads.
+    async fn record(&mut self, attempt: &AgentId, tools: &[String], public_text: &str) -> bool {
         self.ordinal = self.ordinal.saturating_add(1);
-        if let Err(error) = self
+        match self
             .history
             .record_turn(attempt, &self.parent, self.ordinal, tools, public_text)
             .await
         {
-            tracing::debug!(%error, "Visit turn record not written");
+            Ok(()) => true,
+            Err(error) => {
+                tracing::debug!(%error, "Visit turn record not written");
+                false
+            }
         }
     }
 }
@@ -1240,8 +1344,6 @@ async fn run_child(
         agent_id: &AgentId,
         started_at_ms: i64,
         ownership: OwnershipKind,
-        receipt: &mut Option<crate::infrastructure::runtime::failover::AttemptReceipt>,
-        routing: Option<&crate::infrastructure::runtime::failover::ChildRouting>,
     ) -> bool {
         match abandonment_action(ownership, true, *retry_count, ABANDONMENT_MAX_RETRIES) {
             AbandonmentAction::Continue | AbandonmentAction::Ignore => false,
@@ -1265,25 +1367,8 @@ async fn run_child(
                 .await;
                 false
             }
-            AbandonmentAction::SelfDestruct => {
-                // The in-flight receipt is settled before the terminal state is
-                // published; an append error publishes Failed instead.
-                let terminal =
-                    settled_or(NodeState::Cancelled, receipt, routing, spool, task_id).await;
-                emit_status(
-                    terminal,
-                    status_tx,
-                    bridge_tx,
-                    child_state,
-                    spool,
-                    task_id,
-                    subagent_type,
-                    agent_id,
-                    started_at_ms,
-                )
-                .await;
-                true
-            }
+            // The caller settles private receipts first, then publishes Cancelled.
+            AbandonmentAction::SelfDestruct => true,
         }
     }
 
@@ -1446,6 +1531,51 @@ async fn run_child(
     // every terminal exit path; once drained, subsequent calls are no-ops.
     let mut mailbox_drained = false;
 
+    // Local Engage settles its private receipt at every exit and delivery site.
+    // Without `local-engage` these expand to nothing.
+    macro_rules! close_engagement {
+        ($reason:expr) => {
+            #[cfg(feature = "local-engage")]
+            if let Some(visit) = &mut visit {
+                visit
+                    .close(
+                        &agent_id,
+                        &registry,
+                        &mailbox_budget,
+                        $reason,
+                        &mut command_rx,
+                        &mut parked_queue,
+                    )
+                    .await;
+            }
+        };
+    }
+    macro_rules! interrupt_engagement {
+        ($reason:expr) => {
+            #[cfg(feature = "local-engage")]
+            if let Some(visit) = &mut visit {
+                visit
+                    .interrupt(&agent_id, &registry, &mailbox_budget, $reason)
+                    .await;
+            }
+        };
+    }
+    // An operator instruction is taken out of the ordinary mailbox path; any
+    // other delivery is returned unchanged.
+    #[cfg(feature = "local-engage")]
+    macro_rules! ordinary_delivery {
+        ($delivery:ident, $refusal:expr) => {
+            match &mut visit {
+                Some(visit) => {
+                    visit
+                        .receive(&agent_id, $delivery, &registry, &mailbox_budget, $refusal)
+                        .await
+                }
+                None => Some($delivery),
+            }
+        };
+    }
+
     // Story 17.3d R9: a declarative coordinator is a pure delegation node.
     // It owns the live isolation/authority handle while the executor drives its
     // child wave, but it never invokes the streaming provider for an LLM turn.
@@ -1454,6 +1584,7 @@ async fn run_child(
             _ = cancel.cancelled() => {}
             _ = parent_disconnect_rx.recv() => {}
         }
+        close_engagement!(LocalEngageRefusal::Unavailable);
         emit_status(
             NodeState::Cancelled,
             &status_tx,
@@ -1534,10 +1665,83 @@ async fn run_child(
 
     let mut receipt: Option<crate::infrastructure::runtime::failover::AttemptReceipt> = None;
     let max_iterations = 10;
+    // Only a completed prior tool batch creates a request boundary for an operator
+    // instruction; no pending instruction can become the initial (or resumed) request.
+    #[cfg(feature = "local-engage")]
+    let mut prior_batch: Option<bool> = None;
+
+    /// Why the provider request could not be opened.
+    enum OpenFail {
+        /// The child (or the instruction's dispatch gate) was cancelled first.
+        Cancelled,
+        Failed(String),
+    }
+
+    fn provider_failure_text(
+        error: &crate::domain::errors::ProviderError,
+        addressed: bool,
+    ) -> String {
+        #[cfg(feature = "local-engage")]
+        if addressed {
+            return format!("Provider error: {}", addressed_provider_failure(error));
+        }
+        let _ = addressed;
+        format!("Provider error: {}", error)
+    }
+
+    struct ChildRequest {
+        messages: Vec<Message>,
+        options: CompletionOptions,
+        #[cfg(feature = "session-visit")]
+        all_tool_names: Vec<String>,
+        agent_restriction: Option<crate::domain::models::AgentToolRestriction>,
+    }
+
+    // Build completion options from ChildState. Policy patterns use the
+    // same offer matcher as foreground agents and execution.
+    let build_request = |messages: &[Message]| {
+        let model = (*child_state.effective_model.load_full()).clone();
+        let all_tools = tools.available_tools();
+        let all_tool_names: Vec<String> = all_tools.iter().map(|tool| tool.name.clone()).collect();
+        let policy = child_state.tools_allow.load_full();
+        // Story 19.28 review (P14): name the delegated agent, not a placeholder
+        // — a child's deny text is the only place an operator sees which
+        // restriction stopped the call.
+        let agent_restriction =
+            restriction_from_policy(&policy, &all_tool_names, subagent_type.as_str());
+        let inherited_skill_restriction = child_state.inherited_skill_restriction.as_ref();
+        let filtered_tools = offered_tools(all_tools, &policy, inherited_skill_restriction);
+        let reasoning = requested_effort.map_or_else(Default::default, |requested| {
+            crate::domain::services::turn_reasoning::resolve_requested(
+                requested,
+                effort_config.as_deref().unwrap_or(&effort_fallback),
+                provider.as_ref(),
+                &model,
+            )
+            .effective
+        });
+        ChildRequest {
+            messages: messages.to_vec(),
+            options: CompletionOptions {
+                reasoning,
+                session_id: Some(agent_id.as_str().to_owned()),
+                model,
+                max_tokens: 4096,
+                // Children have no skill activation state or prompt plumbing.
+                system_prompt: String::new(),
+                temperature: None,
+                tools: filtered_tools,
+            },
+            #[cfg(feature = "session-visit")]
+            all_tool_names,
+            agent_restriction,
+        }
+    };
 
     for _iteration in 0..max_iterations {
         // Check cancellation first
         if cancel.is_cancelled() {
+            close_engagement!(LocalEngageRefusal::Cancelled);
             emit_status(
                 settled_or(
                     NodeState::Cancelled,
@@ -1578,6 +1782,7 @@ async fn run_child(
             tokio::select! {
                            biased;
                            _ = cancel.cancelled() => {
+                               close_engagement!(LocalEngageRefusal::Cancelled);
                                emit_status(
             settled_or(NodeState::Cancelled, &mut receipt, routing.as_ref(), &spool, &task_id).await, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
                                drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
@@ -1585,7 +1790,11 @@ async fn run_child(
                            }
                            maybe_disconnect = parent_disconnect_rx.recv() => {
                                if maybe_disconnect.is_none() {
-                                   if handle_abandonment_disconnect(&mut abandonment_retry_count, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms, ownership, &mut receipt, routing.as_ref()).await {
+                                   interrupt_engagement!(LocalEngageRefusal::Interrupted);
+                                   if handle_abandonment_disconnect(&mut abandonment_retry_count, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms, ownership).await {
+                                       close_engagement!(LocalEngageRefusal::Cancelled);
+                                       let terminal = settled_or(NodeState::Cancelled, &mut receipt, routing.as_ref(), &spool, &task_id).await;
+                                       emit_status(terminal, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
                                        drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
                                        return;
                                    }
@@ -1623,12 +1832,17 @@ async fn run_child(
                                            }
                                        }
                                        Op::Kill => {
+                                           close_engagement!(LocalEngageRefusal::Cancelled);
                                            emit_status(
             settled_or(NodeState::Cancelled, &mut receipt, routing.as_ref(), &spool, &task_id).await, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
                                            drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
                                            return;
                                        }
                                        Op::Deliver(delivery) => {
+                                           #[cfg(feature = "local-engage")]
+                                           let Some(delivery) = ordinary_delivery!(delivery, Some(LocalEngageRefusal::Suspended)) else {
+                                               continue;
+                                           };
                                            // Story 14-4a (AC3/F8/F11): consent enforcement — shared
                                            // predicate + receipt helper keep the three Op::Deliver
                                            // sites (paused/running/streaming) drift-free. Note:
@@ -1703,6 +1917,7 @@ async fn run_child(
                                        _ => {}
                                    },
                                    None => {
+                                       close_engagement!(LocalEngageRefusal::Terminal);
                                        emit_status(
             settled_or(NodeState::Completed, &mut receipt, routing.as_ref(), &spool, &task_id).await, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
                                        drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
@@ -1713,11 +1928,14 @@ async fn run_child(
                        }
         }
 
+        #[cfg(feature = "local-engage")]
+        let mut frozen_request = None;
         // Drain any ready owner commands without blocking. Uses the same
         // selectable receiver as the streaming loop; no residual try_recv path.
         loop {
             match parent_disconnect_rx.recv().now_or_never() {
                 Some(None) => {
+                    interrupt_engagement!(LocalEngageRefusal::Interrupted);
                     if handle_abandonment_disconnect(
                         &mut abandonment_retry_count,
                         &status_tx,
@@ -1729,11 +1947,30 @@ async fn run_child(
                         &agent_id,
                         started_at_ms,
                         ownership,
-                        &mut receipt,
-                        routing.as_ref(),
                     )
                     .await
                     {
+                        close_engagement!(LocalEngageRefusal::Cancelled);
+                        let terminal = settled_or(
+                            NodeState::Cancelled,
+                            &mut receipt,
+                            routing.as_ref(),
+                            &spool,
+                            &task_id,
+                        )
+                        .await;
+                        emit_status(
+                            terminal,
+                            &status_tx,
+                            &bridge_tx,
+                            &child_state,
+                            &spool,
+                            &task_id,
+                            &subagent_type,
+                            &agent_id,
+                            started_at_ms,
+                        )
+                        .await;
                         drain_mailbox(
                             &mailbox_budget,
                             &mut parked_queue,
@@ -1752,9 +1989,24 @@ async fn run_child(
                 None => {}
             }
             let Some(maybe_op) = command_rx.recv().now_or_never() else {
+                #[cfg(feature = "local-engage")]
+                if prior_batch == Some(true)
+                    && let Some(instruction) = visit.as_ref().and_then(ChildVisit::pending_message)
+                {
+                    let mut request = build_request(&messages);
+                    request.messages.push(instruction);
+                    // Pause/kill already enqueued when assembly completes must
+                    // run before this request freezes. No await separates the
+                    // empty observation from handing the frozen request on.
+                    if !command_rx.is_empty() {
+                        continue;
+                    }
+                    frozen_request = Some(request);
+                }
                 break;
             };
             let Some(op) = maybe_op else {
+                close_engagement!(LocalEngageRefusal::Terminal);
                 emit_status(
                     settled_or(
                         NodeState::Completed,
@@ -1788,6 +2040,7 @@ async fn run_child(
             };
             match op {
                 Op::Kill => {
+                    close_engagement!(LocalEngageRefusal::Cancelled);
                     emit_status(
                         settled_or(
                             NodeState::Cancelled,
@@ -1823,6 +2076,11 @@ async fn run_child(
                     child_state
                         .paused
                         .store(true, std::sync::atomic::Ordering::Release);
+                    #[cfg(feature = "local-engage")]
+                    {
+                        prior_batch = None;
+                    }
+                    interrupt_engagement!(LocalEngageRefusal::Suspended);
                     emit_status(
                         NodeState::Suspended,
                         &status_tx,
@@ -1885,6 +2143,13 @@ async fn run_child(
                     .await;
                 }
                 Op::Deliver(delivery) => {
+                    #[cfg(feature = "local-engage")]
+                    let Some(delivery) = ordinary_delivery!(
+                        delivery,
+                        (prior_batch == Some(false)).then_some(LocalEngageRefusal::Interrupted)
+                    ) else {
+                        continue;
+                    };
                     // Story 14-4a (AC3/F8/F11): consent enforcement — shared
                     // predicate + receipt helper keep the three Op::Deliver
                     // sites (paused/running/streaming) drift-free.
@@ -1962,114 +2227,205 @@ async fn run_child(
             continue; // Go back to pause wait loop
         }
 
-        // Build completion options from ChildState. Policy patterns use the
-        // same offer matcher as foreground agents and execution.
-        let model = (*child_state.effective_model.load_full()).clone();
-        let all_tools = tools.available_tools();
-        let all_tool_names: Vec<String> = all_tools.iter().map(|tool| tool.name.clone()).collect();
-        let policy = child_state.tools_allow.load_full();
-        // Story 19.28 review (P14): name the delegated agent, not a placeholder
-        // — a child's deny text is the only place an operator sees which
-        // restriction stopped the call.
-        let agent_restriction =
-            restriction_from_policy(&policy, &all_tool_names, subagent_type.as_str());
-        let inherited_skill_restriction = child_state.inherited_skill_restriction.as_ref();
-        let filtered_tools = offered_tools(all_tools, &policy, inherited_skill_restriction);
-        let reasoning = requested_effort.map_or_else(Default::default, |requested| {
-            crate::domain::services::turn_reasoning::resolve_requested(
-                requested,
-                effort_config.as_deref().unwrap_or(&effort_fallback),
-                provider.as_ref(),
-                &model,
-            )
-            .effective
-        });
-        let mut options = CompletionOptions {
-            reasoning,
-            session_id: Some(agent_id.as_str().to_owned()),
-            model,
-            max_tokens: 4096,
-            // Children have no skill activation state or prompt plumbing.
-            system_prompt: String::new(),
-            temperature: None,
-            tools: filtered_tools,
+        #[cfg(feature = "local-engage")]
+        let freeze_engagement = frozen_request.is_some();
+        #[cfg(feature = "local-engage")]
+        let request = frozen_request.unwrap_or_else(|| build_request(&messages));
+        #[cfg(not(feature = "local-engage"))]
+        let request = build_request(&messages);
+        let ChildRequest {
+            messages: request_messages,
+            mut options,
+            #[cfg(feature = "session-visit")]
+            all_tool_names,
+            agent_restriction,
+        } = request;
+
+        #[cfg(feature = "local-engage")]
+        {
+            prior_batch = None;
+        }
+        #[cfg(feature = "local-engage")]
+        let mut request_messages = request_messages;
+        #[cfg(feature = "local-engage")]
+        let engagement_request = if freeze_engagement {
+            let request = visit
+                .as_mut()
+                .expect("a frozen instruction has a Visit owner")
+                .attach(&agent_id, &registry, &mailbox_budget, &cancel)
+                .await;
+            if request.is_none() {
+                request_messages.pop();
+            }
+            request
+        } else {
+            None
         };
+        #[cfg(feature = "local-engage")]
+        let addressed_request = engagement_request.is_some();
+        #[cfg(not(feature = "local-engage"))]
+        let addressed_request = false;
 
         // Story 14-4a (AC2) — release budget for all deliveries that became
         // part of this turn (appended Aside/Wake + parked drain). Released at
         // dispatch (stream_completion call), NOT at append — else the messages
         // vec would be unbounded.
-        for _ in 0..pending_injected {
-            mailbox_budget.release();
-        }
-        pending_injected = 0;
-        pending_injected_headers.clear();
+        let mut dispatch_ordinary = || {
+            for _ in 0..pending_injected {
+                mailbox_budget.release();
+            }
+            pending_injected = 0;
+            pending_injected_headers.clear();
+        };
 
         // Stream completion
         // Dropping the previous attempt's receipt starts its write; it is joined
         // before the next admission and before any terminal state is published.
         receipt = None;
-        let stream_result: Result<_, String> = if let Some(refusal) = &routing_refusal {
-            Err(refusal.clone())
-        } else if let Some(routing) = routing.as_mut() {
-            let opened = tokio::select! {
-                biased;
-                // The child's token (and the deadline that cancels it) interrupts an
-                // in-flight open or backoff.
-                () = cancel.cancelled() => Err(
-                    "Provider failover stopped: the child was cancelled during the request."
-                        .to_owned(),
-                ),
-                opened = crate::adapters::provider::NO_AMBIGUOUS_RESEND.scope(
-                    true,
-                    routing.open(&messages, &mut options, &event_bus, &cancel),
-                ) => opened,
-            };
-            opened.map(|(stream, attempt)| {
-                receipt = Some(attempt);
-                stream
-            })
-        } else {
-            // Story 23.7 (AC5): a provider that blocks before returning its stream
-            // is raced against cancellation (the child deadline cancels it).
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    emit_status(
-                        NodeState::Cancelled,
-                        &status_tx,
-                        &bridge_tx,
-                        &child_state,
-                        &spool,
-                        &task_id,
-                        &subagent_type,
-                        &agent_id,
-                        started_at_ms,
-                    )
-                    .await;
-                    drain_mailbox(
-                        &mailbox_budget,
-                        &mut parked_queue,
-                        &mut command_rx,
-                        &event_bus,
-                        &agent_id,
-                        &mut pending_injected_headers,
-                        &mut mailbox_drained,
-                    )
-                    .await;
-                    return;
-                }
-                result = provider.stream_completion(messages.clone(), options) => {
-                    result.map_err(|e| format!("Provider error: {}", e))
-                }
+        #[cfg(feature = "local-engage")]
+        let model_name = options.model.clone();
+        let stream_result: Result<_, OpenFail> = 'open: {
+            if let Some(refusal) = &routing_refusal {
+                dispatch_ordinary();
+                break 'open Err(OpenFail::Failed(refusal.clone()));
             }
+            #[cfg(feature = "local-engage")]
+            if freeze_engagement && cancel.is_cancelled() {
+                break 'open Err(OpenFail::Cancelled);
+            }
+            let open_call = async {
+                if let Some(routing) = routing.as_mut() {
+                    routing.pin_current_target = addressed_request;
+                    let opened = tokio::select! {
+                        biased;
+                        // The child's token (and the deadline that cancels it) interrupts an
+                        // in-flight open or backoff.
+                        () = cancel.cancelled() => Err(
+                            "Provider failover stopped: the child was cancelled during the request."
+                                .to_owned(),
+                        ),
+                        opened = crate::adapters::provider::NO_AMBIGUOUS_RESEND.scope(
+                            true,
+                            routing.open(&request_messages, &mut options, &event_bus, &cancel),
+                        ) => opened,
+                    };
+                    match opened {
+                        Ok((stream, attempt)) => Ok((stream, Some(attempt))),
+                        // A request that carried an operator instruction never spools
+                        // remote text: a gateway may quote the rejected request.
+                        Err(_) if addressed_request => Err(OpenFail::Failed(
+                            "Provider error: request failed".to_owned(),
+                        )),
+                        Err(text) => Err(OpenFail::Failed(text)),
+                    }
+                } else {
+                    // Story 23.7 (AC5): a provider that blocks before returning its stream
+                    // is raced against cancellation (the child deadline cancels it).
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Err(OpenFail::Cancelled),
+                        result = crate::adapters::provider::NO_AMBIGUOUS_RESEND.scope(
+                            addressed_request,
+                            provider.stream_completion(request_messages, options),
+                        ) => {
+                            match result {
+                                Ok(stream) => Ok((stream, None)),
+                                Err(e) => Err(OpenFail::Failed(provider_failure_text(
+                                    &e,
+                                    addressed_request,
+                                ))),
+                            }
+                        }
+                    }
+                }
+            };
+            #[cfg(feature = "local-engage")]
+            if let Some(request) = engagement_request {
+                use tracing::Instrument;
+                let span = tracing::debug_span!(
+                    "subagent.provider_request",
+                    request_id = %request,
+                    attempt = %agent_id,
+                    model = %model_name,
+                );
+                break 'open tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(OpenFail::Cancelled),
+                    result = async {
+                        // Release the slot and take the gate. The gate is tried only at the
+                        // open future's first poll, so a kill that wins before that poll
+                        // revokes it and the provider is never touched.
+                        let gate = visit
+                            .as_mut()
+                            .expect("an attached instruction has a Visit owner")
+                            .release_for_dispatch(&mailbox_budget);
+                        dispatch_ordinary();
+                        tracing::debug!("Dispatching the addressed provider request");
+                        match poll_gated(&gate, Box::pin(open_call)).await {
+                            Some(result) => result,
+                            None => Err(OpenFail::Cancelled),
+                        }
+                    }
+                    .instrument(span) => result,
+                };
+            }
+            dispatch_ordinary();
+            open_call.await
         };
         let mut stream = match stream_result {
-            Ok(s) => s,
-            Err(msg) => {
+            Ok((stream, attempt)) => {
+                receipt = attempt;
+                stream
+            }
+            Err(failure) => {
+                // A frozen instruction cancelled before dispatch never reached the provider.
+                #[cfg(feature = "local-engage")]
+                let frozen_and_cancelled = freeze_engagement && cancel.is_cancelled();
+                #[cfg(not(feature = "local-engage"))]
+                let frozen_and_cancelled = false;
+                let msg = match failure {
+                    OpenFail::Failed(msg) if !frozen_and_cancelled => msg,
+                    _ => {
+                        close_engagement!(LocalEngageRefusal::Cancelled);
+                        // The dropped attempt's receipt write is joined before Cancelled is
+                        // published; an append failure surfaces as Failed.
+                        let terminal = settled_or(
+                            NodeState::Cancelled,
+                            &mut receipt,
+                            routing.as_ref(),
+                            &spool,
+                            &task_id,
+                        )
+                        .await;
+                        emit_status(
+                            terminal,
+                            &status_tx,
+                            &bridge_tx,
+                            &child_state,
+                            &spool,
+                            &task_id,
+                            &subagent_type,
+                            &agent_id,
+                            started_at_ms,
+                        )
+                        .await;
+                        drain_mailbox(
+                            &mailbox_budget,
+                            &mut parked_queue,
+                            &mut command_rx,
+                            &event_bus,
+                            &agent_id,
+                            &mut pending_injected_headers,
+                            &mut mailbox_drained,
+                        )
+                        .await;
+                        return;
+                    }
+                };
                 if let Err(spool_err) = spool.append(&task_id, msg.as_bytes()).await {
                     tracing::warn!(task_id = %task_id, error = %spool_err, "Spool append failed for provider error");
                 }
+                close_engagement!(LocalEngageRefusal::Interrupted);
                 emit_status(
                     settled_or(
                         NodeState::Failed,
@@ -2117,6 +2473,7 @@ async fn run_child(
             let chunk = tokio::select! {
                            biased;
                            _ = cancel.cancelled() => {
+                               close_engagement!(LocalEngageRefusal::Cancelled);
                                // Settle the interrupted attempt before ANY terminal publication
                                // (salvage yield included); an append error makes it Failed.
                                if let Some(attempt) = receipt.as_mut() {
@@ -2131,7 +2488,11 @@ async fn run_child(
                            }
                            maybe_disconnect = parent_disconnect_rx.recv() => {
                                if maybe_disconnect.is_none() {
-                                   if handle_abandonment_disconnect(&mut abandonment_retry_count, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms, ownership, &mut receipt, routing.as_ref()).await {
+                                   interrupt_engagement!(LocalEngageRefusal::Interrupted);
+                                   if handle_abandonment_disconnect(&mut abandonment_retry_count, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms, ownership).await {
+                                       close_engagement!(LocalEngageRefusal::Cancelled);
+                                       let terminal = settled_or(NodeState::Cancelled, &mut receipt, routing.as_ref(), &spool, &task_id).await;
+                                       emit_status(terminal, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
                                        drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
                                        return;
                                    }
@@ -2141,6 +2502,7 @@ async fn run_child(
                            maybe_op = command_rx.recv() => {
                                match maybe_op {
                                    Some(Op::Kill) => {
+                                       close_engagement!(LocalEngageRefusal::Cancelled);
                                        // Settle before ANY terminal publication (salvage yield included).
                                        if let Some(attempt) = receipt.as_mut() {
                                            attempt.interrupted();
@@ -2154,6 +2516,7 @@ async fn run_child(
                                    }
                                    Some(Op::Pause) => {
                                        child_state.paused.store(true, std::sync::atomic::Ordering::Release);
+                                       interrupt_engagement!(LocalEngageRefusal::Suspended);
                                        emit_status(NodeState::Suspended, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
                                        break;
                                    }
@@ -2186,6 +2549,10 @@ async fn run_child(
                                        continue;
                                    }
                                    Some(Op::Deliver(delivery)) => {
+                                       #[cfg(feature = "local-engage")]
+                                       let Some(delivery) = ordinary_delivery!(delivery, visit_stream_failed.then_some(LocalEngageRefusal::Interrupted)) else {
+                                           continue;
+                                       };
                                        // Story 14-4a (AC3/F8/F11): consent enforcement — shared
                                        // predicate + receipt helper keep the three Op::Deliver
                                        // sites (paused/running/streaming) drift-free.
@@ -2257,6 +2624,7 @@ async fn run_child(
                                        continue;
                                    }
                                    None => {
+                                       close_engagement!(LocalEngageRefusal::Terminal);
                                        emit_status(
             settled_or(NodeState::Completed, &mut receipt, routing.as_ref(), &spool, &task_id).await, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
                                        drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
@@ -2266,7 +2634,7 @@ async fn run_child(
                            }
                            maybe_chunk = async {
                                // Policy lives as long as the stream: internal reissues obey it too.
-                               if routing.is_some() {
+                               if routing.is_some() || addressed_request {
                                    let next = crate::adapters::provider::NO_AMBIGUOUS_RESEND.scope(true, stream.next());
                                    match terminal_deadline {
                                        // One absolute grace after TurnComplete, usage drained inside it.
@@ -2341,6 +2709,12 @@ async fn run_child(
                         tracing::warn!(task_id = %task_id, error = %e, "Spool append failed for text chunk");
                     }
                 }
+                // With `local-engage` private reasoning is never persisted: the spool is
+                // what `task` and `read_task_output` hand to the parent, and no diagnostic
+                // sidecar may outlive the worker.
+                #[cfg(feature = "local-engage")]
+                StreamChunk::Thinking { .. } => {}
+                #[cfg(not(feature = "local-engage"))]
                 StreamChunk::Thinking { content, .. } => {
                     if let Err(e) = spool.append(&task_id, content.as_bytes()).await {
                         tracing::warn!(task_id = %task_id, error = %e, "Spool append failed for thinking chunk");
@@ -2354,13 +2728,22 @@ async fn run_child(
                     {
                         visit_stream_failed = true;
                     }
-                    let content = if routing.is_some() {
+                    #[cfg(feature = "local-engage")]
+                    let shown = if routing.is_some() {
+                        crate::domain::models::failover::SAFE_STREAM_ERROR
+                    } else if addressed_request {
+                        ADDRESSED_STREAM_ERROR
+                    } else {
+                        content.as_str()
+                    };
+                    #[cfg(not(feature = "local-engage"))]
+                    let shown = if routing.is_some() {
                         crate::domain::models::failover::SAFE_STREAM_ERROR
                     } else {
                         content.as_str()
                     };
                     if let Err(e) = spool
-                        .append(&task_id, format!("ERROR: {}", content).as_bytes())
+                        .append(&task_id, format!("ERROR: {shown}").as_bytes())
                         .await
                     {
                         tracing::warn!(task_id = %task_id, error = %e, "Spool append failed for error chunk");
@@ -2382,6 +2765,7 @@ async fn run_child(
         }
 
         if !received_turn_complete {
+            close_engagement!(LocalEngageRefusal::Interrupted);
             if let Some(attempt) = receipt.as_mut() {
                 attempt.incomplete();
             }
@@ -2418,6 +2802,11 @@ async fn run_child(
             return;
         }
 
+        #[cfg(feature = "local-engage")]
+        if visit_stream_failed {
+            interrupt_engagement!(LocalEngageRefusal::Interrupted);
+        }
+
         #[cfg(feature = "session-visit")]
         let visit_turn = visit
             .as_mut()
@@ -2430,7 +2819,10 @@ async fn run_child(
                     #[cfg(feature = "session-visit")]
                     if let Some(visit) = visit_turn {
                         visit.record(&agent_id, &[], &accumulated_text).await;
+                        #[cfg(feature = "local-engage")]
+                        visit.settle_reply(&registry, &cancel, None).await;
                     }
+                    close_engagement!(LocalEngageRefusal::NoRequest);
                     // Story 23.6: every admitted attempt's receipt is durable before completion publishes.
                     drop(receipt.take());
                     if let Some(routing) = routing.as_ref()
@@ -2602,6 +2994,8 @@ async fn run_child(
                             .expect("assistant message just pushed")
                             .content;
                         visit.record(&agent_id, &outcomes, text).await;
+                        #[cfg(feature = "local-engage")]
+                        visit.settle_reply(&registry, &cancel, None).await;
                     }
 
                     let blocked: Vec<ToolResultMessage> = requests
@@ -2635,6 +3029,10 @@ async fn run_child(
                         provider_replay: vec![],
                     });
                     accumulated_text.clear();
+                    #[cfg(feature = "local-engage")]
+                    {
+                        prior_batch = Some(!visit_stream_failed);
+                    }
                     continue;
                 }
                 let source = ApprovalSource::ForegroundSubagent {
@@ -2746,6 +3144,8 @@ async fn run_child(
                         .expect("assistant message just pushed")
                         .content;
                     visit.record(&agent_id, &outcomes, text).await;
+                    #[cfg(feature = "local-engage")]
+                    visit.settle_reply(&registry, &cancel, None).await;
                 }
 
                 // Append tool results as user message
@@ -2761,13 +3161,26 @@ async fn run_child(
                 });
 
                 // Loop back for next turn
+                #[cfg(feature = "local-engage")]
+                {
+                    prior_batch = Some(!visit_stream_failed);
+                }
                 continue;
             }
             StopReason::EndTurn | StopReason::MaxTokens => {
                 #[cfg(feature = "session-visit")]
                 if let Some(visit) = visit_turn {
+                    #[cfg(not(feature = "local-engage"))]
                     visit.record(&agent_id, &[], &accumulated_text).await;
+                    #[cfg(feature = "local-engage")]
+                    {
+                        let committed = visit.record(&agent_id, &[], &accumulated_text).await;
+                        let final_reply = committed && stop_reason == StopReason::EndTurn;
+                        let reply = final_reply.then_some(accumulated_text.as_str());
+                        visit.settle_reply(&registry, &cancel, reply).await;
+                    }
                 }
+                close_engagement!(LocalEngageRefusal::NoRequest);
                 // P1 fix: text was already appended per-chunk during streaming; no redundant write
                 // Story 23.6: every admitted attempt's receipt is durable before completion publishes.
                 drop(receipt.take());
@@ -2839,6 +3252,7 @@ async fn run_child(
                 return;
             }
             StopReason::Cancelled => {
+                close_engagement!(LocalEngageRefusal::Cancelled);
                 let terminal = settled_or(
                     NodeState::Cancelled,
                     &mut receipt,
@@ -2875,6 +3289,7 @@ async fn run_child(
         }
     }
 
+    close_engagement!(LocalEngageRefusal::NoRequest);
     // P5 fix: Max iterations reached — emit Failed, not Completed
     tracing::warn!(agent_id = %agent_id, "Subagent reached max tool iterations");
     let _ = spool
@@ -2909,6 +3324,313 @@ async fn run_child(
         &mut mailbox_drained,
     )
     .await;
+}
+
+// Kept after `run_child`: `close` is a terminal mailbox drain, the only kind of
+// `try_recv` site the inbound-spine conformance gate admits (after the drain's close).
+#[cfg(feature = "local-engage")]
+impl ChildVisit {
+    /// Only an authenticated reservation from this host changes the local control path.
+    /// Other deliveries must still go through the existing consent/injection code.
+    async fn receive(
+        &mut self,
+        attempt: &AgentId,
+        delivery: AgentDelivery,
+        registry: &NodeTree,
+        budget: &crate::infrastructure::subagent::MailboxBudget,
+        refusal: Option<LocalEngageRefusal>,
+    ) -> Option<AgentDelivery> {
+        if !self.history.engage_matches(&delivery) {
+            return Some(delivery);
+        }
+        let header = &delivery.envelope.header;
+        // An exact re-delivery cannot replace or settle the original reservation.
+        if let Some(engagement) = &self.engagement
+            && engagement.delivery().envelope.header.correlation_id == header.correlation_id
+        {
+            budget.release();
+            return None;
+        }
+        let refusal = refusal.or_else(|| {
+            if header.recipient != *attempt {
+                Some(LocalEngageRefusal::Unavailable)
+            } else if delivery.mode == DeliveryMode::Queue {
+                Some(LocalEngageRefusal::Suspended)
+            } else if delivery.mode != DeliveryMode::Aside
+                || delivery.disposition != DeliveryDisposition::MustReport
+                || self.engagement.is_some()
+            {
+                Some(LocalEngageRefusal::Unavailable)
+            } else {
+                None
+            }
+        });
+        if let Some(reason) = refusal {
+            budget.release();
+            self.refuse(attempt, &delivery, registry, reason).await;
+        } else {
+            self.engagement = Some(ChildEngagement::Pending(delivery));
+        }
+        None
+    }
+
+    fn pending_message(&self) -> Option<crate::domain::models::Message> {
+        let Some(ChildEngagement::Pending(delivery)) = &self.engagement else {
+            return None;
+        };
+        let instruction = &delivery.envelope.body.content;
+        Some(crate::domain::models::Message {
+            role: crate::domain::models::MessageRole::User,
+            content: format!("Local operator instruction:\n{instruction}"),
+            images: vec![],
+            tool_results: vec![],
+            tool_uses: vec![],
+            context_prefix: None,
+            reasoning_content: None,
+            provider_replay: vec![],
+        })
+    }
+
+    /// Durably attaches the pending instruction to the frozen request and returns
+    /// that request's host id; `None` when the instruction must be dropped from it.
+    async fn attach(
+        &mut self,
+        attempt: &AgentId,
+        registry: &NodeTree,
+        budget: &crate::infrastructure::subagent::MailboxBudget,
+        cancel: &CancellationToken,
+    ) -> Option<&str> {
+        let Some(ChildEngagement::Pending(delivery)) = self.engagement.take() else {
+            unreachable!("only a prepared pending message can be frozen");
+        };
+        if cancel.is_cancelled() {
+            budget.release();
+            self.refuse(attempt, &delivery, registry, LocalEngageRefusal::Cancelled)
+                .await;
+            return None;
+        }
+        // Arm the dispatch gate before anything is written. `None` means the node is
+        // already being torn down: nothing attaches and the request drops the instruction.
+        let Some(gate) = registry
+            .arm_operator_dispatch(attempt, &delivery.envelope.header.correlation_id)
+            .await
+        else {
+            budget.release();
+            self.refuse(attempt, &delivery, registry, LocalEngageRefusal::Cancelled)
+                .await;
+            return None;
+        };
+        // Taint first, the conservative direction. A checkpoint that cannot be written
+        // within the journal bound drops the instruction before anything is attached.
+        if let Err(error) = registry.mark_tainted_bounded(attempt).await {
+            budget.release();
+            tracing::debug!(%error, "Local engagement taint checkpoint not committed");
+            self.refuse(
+                attempt,
+                &delivery,
+                registry,
+                LocalEngageRefusal::Unavailable,
+            )
+            .await;
+            return None;
+        }
+        // The port does not expose a provider-issued HTTP identifier. Mint the
+        // host id for this specific frozen invocation, not for acceptance or a turn.
+        let id = nanoid::nanoid!();
+        match self.history.engage_attach(&delivery, id.clone()).await {
+            Ok(()) => {}
+            // The ledger already settled an uncertain Attached append as Unknown;
+            // a Refused row could contradict it. The caller drops the instruction
+            // from the request, so this worker owes no report for it.
+            Err(error @ VisitError::Storage(_)) => {
+                budget.release();
+                tracing::debug!(%error, "Local engagement attach outcome unconfirmed");
+                Self::discharge(registry, attempt, &delivery).await;
+                return None;
+            }
+            Err(error) => {
+                budget.release();
+                tracing::debug!(%error, "Local engagement attach not committed");
+                self.refuse(
+                    attempt,
+                    &delivery,
+                    registry,
+                    LocalEngageRefusal::Unavailable,
+                )
+                .await;
+                return None;
+            }
+        }
+        if !self.history.engage_still_live(&delivery) {
+            budget.release();
+            self.unconfirmed(&delivery).await;
+            // The caller drops the instruction from the request: proven non-dispatch.
+            Self::discharge(registry, attempt, &delivery).await;
+            return None;
+        }
+        self.engagement = Some(ChildEngagement::Attached {
+            delivery,
+            request: id,
+            gate,
+            budget_released: false,
+        });
+        match &self.engagement {
+            Some(ChildEngagement::Attached { request, .. }) => Some(request.as_str()),
+            _ => unreachable!("the attached engagement was just stored"),
+        }
+    }
+
+    /// Releases the frozen request's mailbox slot and hands out its dispatch gate.
+    /// Nothing is proven dispatched here: only `OperatorDispatchGate::try_dispatch`, at
+    /// the provider future's first poll, is, so the gate is the sole proof of dispatch.
+    fn release_for_dispatch(
+        &mut self,
+        budget: &crate::infrastructure::subagent::MailboxBudget,
+    ) -> Arc<OperatorDispatchGate> {
+        let Some(ChildEngagement::Attached {
+            gate,
+            budget_released,
+            ..
+        }) = &mut self.engagement
+        else {
+            unreachable!("only an attached engagement can be dispatched");
+        };
+        debug_assert!(!*budget_released);
+        *budget_released = true;
+        budget.release();
+        gate.clone()
+    }
+
+    /// Bounded discharge of the operator's MustReport obligation (Engage writes stay
+    /// within the journal bound from admission to settlement).
+    async fn discharge(registry: &NodeTree, attempt: &AgentId, delivery: &AgentDelivery) {
+        registry
+            .discharge_operator_obligation(attempt, &delivery.envelope.header.correlation_id)
+            .await;
+    }
+
+    async fn refuse(
+        &self,
+        attempt: &AgentId,
+        delivery: &AgentDelivery,
+        registry: &NodeTree,
+        reason: LocalEngageRefusal,
+    ) {
+        match self.history.engage_refuse(delivery, reason).await {
+            Ok(()) if delivery.disposition == DeliveryDisposition::MustReport => {
+                Self::discharge(registry, attempt, delivery).await;
+            }
+            Ok(()) => {}
+            Err(error) => tracing::debug!(%error, "Local engagement refusal not committed"),
+        }
+    }
+
+    async fn interrupt(
+        &mut self,
+        attempt: &AgentId,
+        registry: &NodeTree,
+        budget: &crate::infrastructure::subagent::MailboxBudget,
+        reason: LocalEngageRefusal,
+    ) {
+        match self.engagement.take() {
+            Some(ChildEngagement::Pending(delivery)) => {
+                budget.release();
+                self.refuse(attempt, &delivery, registry, reason).await;
+            }
+            Some(ChildEngagement::Attached {
+                delivery,
+                gate,
+                budget_released,
+                ..
+            }) => {
+                if !budget_released {
+                    budget.release();
+                }
+                self.unconfirmed(&delivery).await;
+                // Only a gate revoked before its first poll is a proven non-dispatch: the
+                // worker then owes no report for it. After a real dispatch the receipt stays
+                // Unknown and the obligation is not discharged here.
+                if gate.revoke() {
+                    Self::discharge(registry, attempt, &delivery).await;
+                }
+            }
+            None => {}
+        }
+    }
+
+    async fn unconfirmed(&self, delivery: &AgentDelivery) {
+        if let Err(error) = self.history.engage_unknown(delivery).await {
+            tracing::debug!(%error, "Could not mark local engagement unconfirmed");
+        }
+    }
+
+    async fn close(
+        &mut self,
+        attempt: &AgentId,
+        registry: &NodeTree,
+        budget: &crate::infrastructure::subagent::MailboxBudget,
+        reason: LocalEngageRefusal,
+        commands: &mut mpsc::Receiver<Op>,
+        parked: &mut VecDeque<AgentDelivery>,
+    ) {
+        // Settle private receipts before publishing terminal status (which lets
+        // the tree journal unresolved obligations and the parent drop the scope).
+        // Leave ordinary deliveries for the existing post-status mailbox drain.
+        commands.close();
+        self.interrupt(attempt, registry, budget, reason).await;
+        let previously_parked = parked.len();
+        while let Ok(op) = commands.try_recv() {
+            if let Op::Deliver(delivery) = op {
+                let ordinary = self
+                    .receive(attempt, delivery, registry, budget, Some(reason))
+                    .await;
+                parked.extend(ordinary);
+            }
+        }
+        parked.rotate_left(previously_parked);
+        if let Err(error) = self.history.engage_attempt_closed(attempt).await {
+            tracing::debug!(%error, "Could not close engagement at worker exit");
+        }
+    }
+
+    /// Settles the instruction carried by the request whose turn was just recorded:
+    /// `Replied` only with that turn's exact committed final reply, else `Unknown`.
+    async fn settle_reply(
+        &mut self,
+        registry: &NodeTree,
+        cancel: &CancellationToken,
+        reply: Option<&str>,
+    ) {
+        let (delivery, request) = match self.engagement.take() {
+            Some(ChildEngagement::Attached {
+                delivery,
+                request,
+                gate,
+                ..
+            }) if gate.is_dispatched() => (delivery, request),
+            other => {
+                self.engagement = other;
+                return;
+            }
+        };
+        let reply = reply.filter(|text| !text.trim().is_empty() && !cancel.is_cancelled());
+        let Some(text) = reply else {
+            self.unconfirmed(&delivery).await;
+            return;
+        };
+        // The reply row and the obligation's discharge are one journal line committed
+        // under the registry's terminal accounting, so a concurrent kill either settles the
+        // obligation first (no `Replied` is published) or sees it already discharged.
+        match self
+            .history
+            .engage_reply(&delivery, &request, self.ordinal, text, registry)
+            .await
+        {
+            Ok(()) => {}
+            // The ledger already settles a failed reply commit as Unknown.
+            Err(error) => tracing::debug!(%error, "Local engagement reply not committed"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6080,6 +6802,1092 @@ mod tests {
             runner
         };
         (runner, ledger, root_authority)
+    }
+
+    /// One held provider request: its messages and the sender that releases its chunks.
+    #[cfg(feature = "local-engage")]
+    type HeldRequest = (Vec<Message>, tokio::sync::oneshot::Sender<Vec<StreamChunk>>);
+
+    /// Hands every provider request to the test and streams nothing until released.
+    #[cfg(feature = "local-engage")]
+    struct HeldEngagementProvider {
+        requests: mpsc::UnboundedSender<HeldRequest>,
+    }
+
+    #[cfg(feature = "local-engage")]
+    #[async_trait::async_trait]
+    impl StreamingProvider for HeldEngagementProvider {
+        async fn stream_completion(
+            &self,
+            messages: Vec<Message>,
+            _options: CompletionOptions,
+        ) -> Result<BoxStream<'static, StreamChunk>, crate::domain::errors::ProviderError> {
+            let (release, held) = tokio::sync::oneshot::channel();
+            self.requests.send((messages, release)).unwrap();
+            let chunks = async move { held.await.unwrap() };
+            Ok(Box::pin(
+                futures::stream::once(chunks).flat_map(futures::stream::iter),
+            ))
+        }
+
+        async fn abort(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+
+        fn provider_id(&self) -> String {
+            "held-engagement".into()
+        }
+
+        fn list_models(&self) -> Vec<ModelDescriptor> {
+            vec![]
+        }
+
+        async fn health_check(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        async fn connectivity_probe(
+            &self,
+        ) -> Result<crate::domain::ports::ProbeOutcome, crate::domain::errors::ProviderError>
+        {
+            Ok(crate::domain::ports::ProbeOutcome {
+                latency: std::time::Duration::ZERO,
+            })
+        }
+    }
+
+    /// An accepted instruction waits for the next request boundary after a completed
+    /// tool batch, rides in exactly that request, and settles `Replied` only with its
+    /// exact committed final answer (`Unknown` for a partial one). A pause before the
+    /// boundary refuses it, and the resumed request never replays it.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn exact_host_instruction_waits_for_tool_results_and_never_replays_after_pause() {
+        use crate::adapters::artifact::FileSystemArtifactStore;
+        use crate::domain::models::node_journal::JournalRecord;
+        use crate::domain::models::orchestration_room::RoomEvent;
+        use crate::domain::models::{CorrelationId, MessageRole, StopReason};
+        use crate::domain::ports::RelationshipDeliveryPolicy;
+        use crate::infrastructure::subagent::{
+            LocalEngageCommand, LocalEngageStatus, LocalEngageTarget, LocalMessageBus,
+            current_host_binding,
+        };
+
+        tokio::time::timeout(HANG_BACKSTOP, async {
+            for (pause, stop_reason) in [
+                (false, StopReason::EndTurn),
+                (false, StopReason::MaxTokens),
+                (true, StopReason::EndTurn),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                tokio::fs::write(tmp.path().join("diagnostic.txt"), "fixture evidence")
+                    .await
+                    .unwrap();
+                let journal = Arc::new(NodeJournal::open_workspace(tmp.path()).await.unwrap());
+                let host = current_host_binding(tmp.path());
+                let tree = NodeTree::new()
+                    .with_journal(journal.clone())
+                    .with_host_binding(host.clone());
+                let registry = Arc::new(tree);
+                let history = Arc::new(SessionHistory::new(
+                    journal.clone(),
+                    Arc::new(FileSystemArtifactStore::new(tmp.path())),
+                    host,
+                ));
+                let policy = Arc::new(RelationshipDeliveryPolicy);
+                let bus = LocalMessageBus::new((*registry).clone(), policy);
+                let (provider_tx, mut provider_rx) = mpsc::unbounded_channel();
+                let provider = Arc::new(HeldEngagementProvider {
+                    requests: provider_tx,
+                });
+                let (runner, _, _) = make_runner_with_provider_on_registry(
+                    tmp.path(),
+                    false,
+                    provider,
+                    registry.clone(),
+                )
+                .await;
+                let runner = runner.with_session_history(history.clone());
+                let target = LocalEngageTarget {
+                    root: "engagement-root".into(),
+                    attempt: AgentId::new(),
+                };
+                history.begin(&target.root, &target.attempt).unwrap();
+                let mut spec = isolated_launch_spec("Investigate the diagnostic file.");
+                spec.isolated = false;
+                let cancel = CancellationToken::new();
+                let writer = CancellationToken::new();
+                let mut handle = runner
+                    .launch(spec, cancel, None, target.attempt.clone())
+                    .await
+                    .unwrap();
+                let (first, release_first) = provider_rx.recv().await.unwrap();
+                assert_eq!(first.len(), 1);
+                let mut state = registry.status_rx(&target.attempt).await.unwrap();
+                state.wait_for(|s| *s == NodeState::Running).await.unwrap();
+                let budget = registry
+                    .delivery_target(&target.attempt)
+                    .await
+                    .unwrap()
+                    .mailbox_budget;
+                let correlation = CorrelationId::new("operator-instruction");
+                let command = LocalEngageCommand {
+                    target: target.clone(),
+                    correlation: correlation.clone(),
+                    text: "Only report the cause.\nPreserve this line.".into(),
+                };
+                let suspended = LocalEngageStatus::Refused {
+                    reason: LocalEngageRefusal::Suspended,
+                };
+                assert_eq!(
+                    history
+                        .engage_submit(command.clone(), &registry, &bus, &writer)
+                        .await
+                        .unwrap(),
+                    LocalEngageStatus::Accepted
+                );
+                assert_eq!(budget.current(), 1);
+
+                if pause {
+                    handle.command_tx.send(Op::Pause).await.unwrap();
+                    state
+                        .wait_for(|s| *s == NodeState::Suspended)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        history.engage_cached_status(&target, &correlation),
+                        Some(suspended.clone())
+                    );
+                    assert!(provider_rx.try_recv().is_err());
+                    drop(release_first);
+                    handle.command_tx.send(Op::Resume).await.unwrap();
+                } else {
+                    let tool_batch = vec![
+                        StreamChunk::ToolUse {
+                            id: "diagnostic-read".into(),
+                            name: "Read".into(),
+                            input: serde_json::json!({ "file_path": "diagnostic.txt" }),
+                        },
+                        StreamChunk::TurnComplete {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ];
+                    release_first.send(tool_batch).unwrap();
+                }
+                let (next, release_next) = provider_rx.recv().await.unwrap();
+                let request = if pause {
+                    assert_eq!(next.len(), 1, "a resumed request never replays it");
+                    assert!(!registry.is_tainted(&target.attempt).await);
+                    None
+                } else {
+                    let tool_result = next[next.len() - 2]
+                        .tool_results
+                        .iter()
+                        .find(|result| result.tool_use_id == "diagnostic-read")
+                        .expect("the instruction follows the tool results");
+                    assert!(!tool_result.is_error);
+                    assert!(tool_result.content.contains("fixture evidence"));
+                    let instruction = next.last().unwrap();
+                    assert_eq!(instruction.role, MessageRole::User);
+                    assert_eq!(
+                        instruction.content,
+                        format!("Local operator instruction:\n{}", command.text)
+                    );
+                    let Some(LocalEngageStatus::Attached { request }) =
+                        history.engage_cached_status(&target, &correlation)
+                    else {
+                        panic!("expected an attached request");
+                    };
+                    assert!(registry.is_tainted(&target.attempt).await);
+                    Some(request)
+                };
+                assert_eq!(budget.current(), 0);
+                let existing = history.engage_cached_status(&target, &correlation);
+                let resubmitted = history
+                    .engage_submit(command, &registry, &bus, &writer)
+                    .await
+                    .unwrap();
+                assert_eq!(Some(resubmitted), existing);
+                let is_partial = stop_reason == StopReason::MaxTokens;
+                let reply = vec![
+                    StreamChunk::Text {
+                        content: "The cause is fixture evidence.".into(),
+                        parent_tool_use_id: None,
+                    },
+                    StreamChunk::TurnComplete { stop_reason },
+                ];
+                release_next.send(reply).unwrap();
+                let mut completed = false;
+                while let Some(status) = handle.status_rx.recv().await {
+                    completed |= status == NodeState::Completed;
+                }
+                assert!(completed);
+                assert_eq!(budget.current(), 0);
+                assert!(provider_rx.try_recv().is_err());
+                match (request, is_partial) {
+                    (Some(request), false) => {
+                        let Some(LocalEngageStatus::Replied {
+                            request: actual,
+                            ordinal,
+                            artifact: cited,
+                        }) = history.engage_cached_status(&target, &correlation)
+                        else {
+                            panic!("expected the exact committed reply");
+                        };
+                        assert_eq!(actual, request);
+                        assert_eq!(ordinal, 2);
+                        let records = journal.load().await.unwrap();
+                        let turn = records.iter().find_map(|entry| match &entry.record {
+                            JournalRecord::Room(RoomEvent::VisitTurnRecorded {
+                                attempt,
+                                ordinal: 2,
+                                artifact,
+                                ..
+                            }) if attempt == &target.attempt => Some(artifact),
+                            _ => None,
+                        });
+                        assert_eq!(turn, Some(&cited));
+                        let discharged = JournalRecord::ObligationDischarged {
+                            node: target.attempt.clone(),
+                            correlation_id: correlation.clone(),
+                        };
+                        assert!(records.iter().any(|entry| entry.record == discharged));
+                    }
+                    (Some(_), true) => {
+                        assert_eq!(
+                            history.engage_cached_status(&target, &correlation),
+                            Some(LocalEngageStatus::Unknown)
+                        );
+                    }
+                    (None, _) => {
+                        assert_eq!(
+                            history.engage_cached_status(&target, &correlation),
+                            Some(suspended)
+                        );
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// One held provider request whose outcome (a stream, or a request failure) the test
+    /// chooses.
+    #[cfg(feature = "local-engage")]
+    type HeldOutcome = tokio::sync::oneshot::Sender<
+        Result<Vec<StreamChunk>, crate::domain::errors::ProviderError>,
+    >;
+
+    /// Like [`HeldEngagementProvider`], but a request can also fail outright.
+    #[cfg(feature = "local-engage")]
+    struct HeldOutcomeProvider {
+        requests: mpsc::UnboundedSender<(Vec<Message>, HeldOutcome)>,
+    }
+
+    #[cfg(feature = "local-engage")]
+    #[async_trait::async_trait]
+    impl StreamingProvider for HeldOutcomeProvider {
+        async fn stream_completion(
+            &self,
+            messages: Vec<Message>,
+            _options: CompletionOptions,
+        ) -> Result<BoxStream<'static, StreamChunk>, crate::domain::errors::ProviderError> {
+            let (release, held) = tokio::sync::oneshot::channel();
+            self.requests.send((messages, release)).unwrap();
+            let chunks = held.await.unwrap()?;
+            Ok(Box::pin(futures::stream::iter(chunks)))
+        }
+
+        async fn abort(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+
+        fn provider_id(&self) -> String {
+            "held-outcome".into()
+        }
+
+        fn list_models(&self) -> Vec<ModelDescriptor> {
+            vec![]
+        }
+
+        async fn health_check(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        async fn connectivity_probe(
+            &self,
+        ) -> Result<crate::domain::ports::ProbeOutcome, crate::domain::errors::ProviderError>
+        {
+            Ok(crate::domain::ports::ProbeOutcome {
+                latency: std::time::Duration::ZERO,
+            })
+        }
+    }
+
+    /// A provider or gateway that quotes the rejected request must not carry the operator
+    /// instruction into the task spool (what the parent reads), on either error path: a
+    /// failed request and a streamed error chunk. Only a locally chosen category is kept.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn provider_errors_of_an_addressed_request_never_spool_remote_text() {
+        use crate::adapters::artifact::FileSystemArtifactStore;
+        use crate::domain::errors::ProviderError;
+        use crate::domain::models::{CorrelationId, StopReason};
+        use crate::domain::ports::RelationshipDeliveryPolicy;
+        use crate::infrastructure::subagent::{
+            LocalEngageCommand, LocalEngageStatus, LocalEngageTarget, LocalMessageBus,
+            current_host_binding,
+        };
+
+        const SECRET: &str = "sk-live-operator-instruction-secret";
+        tokio::time::timeout(HANG_BACKSTOP, async {
+            for (streamed, expected) in [(false, "request rejected"), (true, "stream error")] {
+                let tmp = tempfile::tempdir().unwrap();
+                tokio::fs::write(tmp.path().join("diagnostic.txt"), "fixture evidence")
+                    .await
+                    .unwrap();
+                let journal = Arc::new(NodeJournal::open_workspace(tmp.path()).await.unwrap());
+                let host = current_host_binding(tmp.path());
+                let registry = Arc::new(
+                    NodeTree::new()
+                        .with_journal(journal.clone())
+                        .with_host_binding(host.clone()),
+                );
+                let history = Arc::new(SessionHistory::new(
+                    journal.clone(),
+                    Arc::new(FileSystemArtifactStore::new(tmp.path())),
+                    host,
+                ));
+                let bus =
+                    LocalMessageBus::new((*registry).clone(), Arc::new(RelationshipDeliveryPolicy));
+                let (provider_tx, mut provider_rx) = mpsc::unbounded_channel();
+                let provider = Arc::new(HeldOutcomeProvider {
+                    requests: provider_tx,
+                });
+                let (runner, _, _) = make_runner_with_provider_on_registry(
+                    tmp.path(),
+                    false,
+                    provider,
+                    registry.clone(),
+                )
+                .await;
+                let runner = runner.with_session_history(history.clone());
+                let target = LocalEngageTarget {
+                    root: "engagement-root".into(),
+                    attempt: AgentId::new(),
+                };
+                history.begin(&target.root, &target.attempt).unwrap();
+                let mut spec = isolated_launch_spec("Investigate the diagnostic file.");
+                spec.isolated = false;
+                let mut handle = runner
+                    .launch(spec, CancellationToken::new(), None, target.attempt.clone())
+                    .await
+                    .unwrap();
+                let (_, release_first) = provider_rx.recv().await.unwrap();
+                let mut state = registry.status_rx(&target.attempt).await.unwrap();
+                state.wait_for(|s| *s == NodeState::Running).await.unwrap();
+                let command = LocalEngageCommand {
+                    target: target.clone(),
+                    correlation: CorrelationId::new("quoted-instruction"),
+                    text: SECRET.into(),
+                };
+                assert_eq!(
+                    history
+                        .engage_submit(command, &registry, &bus, &CancellationToken::new())
+                        .await
+                        .unwrap(),
+                    LocalEngageStatus::Accepted
+                );
+                release_first
+                    .send(Ok(vec![
+                        StreamChunk::ToolUse {
+                            id: "diagnostic-read".into(),
+                            name: "Read".into(),
+                            input: serde_json::json!({ "file_path": "diagnostic.txt" }),
+                        },
+                        StreamChunk::TurnComplete {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ]))
+                    .unwrap();
+                let (addressed, release_addressed) = provider_rx.recv().await.unwrap();
+                assert!(addressed.last().unwrap().content.contains(SECRET));
+                let quoted = format!("rejected request: {SECRET}");
+                release_addressed
+                    .send(if streamed {
+                        Ok(vec![StreamChunk::Error { content: quoted }])
+                    } else {
+                        Err(ProviderError::Other(format!("HTTP 400: {quoted}")))
+                    })
+                    .unwrap();
+                let mut failed = false;
+                while let Some(status) = handle.status_rx.recv().await {
+                    failed |= status == NodeState::Failed;
+                }
+                assert!(failed);
+                let spool = SubagentSpool::new(tmp.path().join("spool")).await.unwrap();
+                let spooled = spool.read_full(&handle.task_id).await.unwrap();
+                assert!(
+                    !spooled.contains(SECRET),
+                    "the spool quotes the instruction"
+                );
+                assert!(!spooled.contains("rejected request"), "remote text spooled");
+                assert!(spooled.contains(expected), "spool was: {spooled}");
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The worker answers without another tool batch while an accepted instruction
+    /// is still pending: it is refused, its mailbox slot and obligation are released,
+    /// and the finished attempt never gets a new turn, not even after a restart.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn instruction_pending_at_worker_completion_is_refused_and_never_revives_it() {
+        use crate::adapters::artifact::FileSystemArtifactStore;
+        use crate::domain::models::node_journal::JournalRecord;
+        use crate::domain::models::orchestration_room::RoomEvent;
+        use crate::domain::models::{CorrelationId, StopReason};
+        use crate::domain::ports::RelationshipDeliveryPolicy;
+        use crate::infrastructure::subagent::{
+            LocalEngageCommand, LocalEngageStatus, LocalEngageTarget, LocalMessageBus,
+            current_host_binding,
+        };
+
+        tokio::time::timeout(HANG_BACKSTOP, async {
+            let tmp = tempfile::tempdir().unwrap();
+            let journal = Arc::new(NodeJournal::open_workspace(tmp.path()).await.unwrap());
+            let host = current_host_binding(tmp.path());
+            let tree = NodeTree::new()
+                .with_journal(journal.clone())
+                .with_host_binding(host.clone());
+            let registry = Arc::new(tree);
+            let history = Arc::new(SessionHistory::new(
+                journal.clone(),
+                Arc::new(FileSystemArtifactStore::new(tmp.path())),
+                host.clone(),
+            ));
+            let policy = Arc::new(RelationshipDeliveryPolicy);
+            let bus = LocalMessageBus::new((*registry).clone(), policy);
+            let (provider_tx, mut provider_rx) = mpsc::unbounded_channel();
+            let provider = Arc::new(HeldEngagementProvider {
+                requests: provider_tx,
+            });
+            let (runner, _, _) = make_runner_with_provider_on_registry(
+                tmp.path(),
+                false,
+                provider,
+                registry.clone(),
+            )
+            .await;
+            let runner = runner.with_session_history(history.clone());
+            let target = LocalEngageTarget {
+                root: "engagement-root".into(),
+                attempt: AgentId::new(),
+            };
+            history.begin(&target.root, &target.attempt).unwrap();
+            let writer = CancellationToken::new();
+            let mut spec = isolated_launch_spec("Summarize the fixture.");
+            spec.isolated = false;
+            let cancel = CancellationToken::new();
+            let mut handle = runner
+                .launch(spec, cancel, None, target.attempt.clone())
+                .await
+                .unwrap();
+            let (first, release_first) = provider_rx.recv().await.unwrap();
+            assert_eq!(first.len(), 1);
+            let mut state = registry.status_rx(&target.attempt).await.unwrap();
+            state.wait_for(|s| *s == NodeState::Running).await.unwrap();
+            let budget = registry
+                .delivery_target(&target.attempt)
+                .await
+                .unwrap()
+                .mailbox_budget;
+            let correlation = CorrelationId::new("instruction-before-final-answer");
+            let command = LocalEngageCommand {
+                target: target.clone(),
+                correlation: correlation.clone(),
+                text: "Also list the open questions.".into(),
+            };
+            assert_eq!(
+                history
+                    .engage_submit(command.clone(), &registry, &bus, &writer)
+                    .await
+                    .unwrap(),
+                LocalEngageStatus::Accepted
+            );
+            assert_eq!(budget.current(), 1);
+            // The mailbox op is ready before the held stream; the biased select
+            // takes it first, so it is pending when the final answer arrives.
+            let answer = vec![
+                StreamChunk::Text {
+                    content: "The fixture is summarized.".into(),
+                    parent_tool_use_id: None,
+                },
+                StreamChunk::TurnComplete {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ];
+            release_first.send(answer).unwrap();
+            let mut completed = false;
+            while let Some(status) = handle.status_rx.recv().await {
+                completed |= status == NodeState::Completed;
+            }
+            assert!(completed);
+
+            let refused = LocalEngageStatus::Refused {
+                reason: LocalEngageRefusal::NoRequest,
+            };
+            assert_eq!(
+                history.engage_cached_status(&target, &correlation),
+                Some(refused.clone())
+            );
+            assert_eq!(budget.current(), 0);
+            assert!(provider_rx.try_recv().is_err(), "no request after exit");
+            // Neither a duplicate of the same command nor a fresh one reaches the ended attempt.
+            let duplicate = history
+                .engage_submit(command.clone(), &registry, &bus, &writer)
+                .await
+                .unwrap();
+            assert_eq!(duplicate, refused);
+            let after_exit = LocalEngageCommand {
+                correlation: CorrelationId::new("after-exit"),
+                ..command.clone()
+            };
+            let fresh = history
+                .engage_submit(after_exit, &registry, &bus, &writer)
+                .await;
+            assert!(fresh.is_err());
+            assert!(provider_rx.try_recv().is_err());
+
+            let records = journal.load().await.unwrap();
+            let discharged = JournalRecord::ObligationDischarged {
+                node: target.attempt.clone(),
+                correlation_id: correlation.clone(),
+            };
+            assert!(records.iter().any(|entry| entry.record == discharged));
+            let violated = records.iter().any(|entry| match &entry.record {
+                JournalRecord::ObligationViolation {
+                    correlation_id: id, ..
+                } => id == &correlation,
+                _ => false,
+            });
+            assert!(!violated);
+            let fresh_rows = records.iter().any(|entry| match &entry.record {
+                JournalRecord::Room(RoomEvent::LocalEngagement { correlation, .. }) => {
+                    correlation.0 == "after-exit"
+                }
+                _ => false,
+            });
+            assert!(!fresh_rows);
+
+            // Restart keeps the terminal refusal and never hands the command off again.
+            let recovered = SessionHistory::new(
+                journal.clone(),
+                Arc::new(FileSystemArtifactStore::new(tmp.path())),
+                host,
+            );
+            let recovered_status = recovered.engage_status(&target, &correlation).await;
+            assert_eq!(recovered_status.unwrap(), Some(refused.clone()));
+            let recovered_submit = recovered
+                .engage_submit(command, &registry, &bus, &writer)
+                .await
+                .unwrap();
+            assert_eq!(recovered_submit, refused);
+            assert!(provider_rx.try_recv().is_err());
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A registered, running node whose command channel the test holds, with one operator
+    /// instruction already attached by a worker-side `ChildVisit` but never dispatched.
+    #[cfg(feature = "local-engage")]
+    struct AttachedRig {
+        journal: Arc<NodeJournal>,
+        registry: Arc<NodeTree>,
+        history: Arc<SessionHistory>,
+        visit: ChildVisit,
+        attempt: AgentId,
+        target: crate::infrastructure::subagent::LocalEngageTarget,
+        correlation: crate::domain::models::CorrelationId,
+        budget: crate::infrastructure::subagent::MailboxBudget,
+        commands: mpsc::Receiver<Op>,
+        _workspace: tempfile::TempDir,
+    }
+
+    #[cfg(feature = "local-engage")]
+    async fn attached_rig() -> AttachedRig {
+        use crate::adapters::artifact::FileSystemArtifactStore;
+        use crate::domain::models::{AgentMetrics, CorrelationId};
+        use crate::domain::ports::RelationshipDeliveryPolicy;
+        use crate::infrastructure::subagent::{
+            AgentHandle, LocalEngageCommand, LocalEngageStatus, LocalEngageTarget, LocalMessageBus,
+            MailboxBudget, current_host_binding,
+        };
+
+        let workspace = tempfile::tempdir().unwrap();
+        let journal = Arc::new(NodeJournal::open_workspace(workspace.path()).await.unwrap());
+        let host = current_host_binding(workspace.path());
+        let tree = NodeTree::new()
+            .with_journal(journal.clone())
+            .with_host_binding(host.clone());
+        let registry = Arc::new(tree);
+        let history = Arc::new(SessionHistory::new(
+            journal.clone(),
+            Arc::new(FileSystemArtifactStore::new(workspace.path())),
+            host,
+        ));
+        let bus = LocalMessageBus::new((*registry).clone(), Arc::new(RelationshipDeliveryPolicy));
+        let attempt = AgentId::new();
+        let (command_tx, mut commands) = mpsc::channel(4);
+        let (status_tx, _status_rx) = tokio::sync::watch::channel(NodeState::Created);
+        let (_metrics_tx, metrics_rx) = tokio::sync::watch::channel(AgentMetrics::default());
+        registry
+            .register(
+                attempt.clone(),
+                AgentId::root(),
+                AgentHandle {
+                    agent_id: attempt.clone(),
+                    token: crate::domain::models::CapabilityTokenId::nil(),
+                    command_tx,
+                    cancel_token: CancellationToken::new(),
+                    depth: 1,
+                    subagent_type: "engage-fixture".into(),
+                    spawned_at: 0,
+                    status: status_tx,
+                    metrics: metrics_rx,
+                    isolated: false,
+                    mailbox_budget: MailboxBudget::new(),
+                },
+            )
+            .await
+            .unwrap();
+        registry.set_state(&attempt, NodeState::Running).await;
+        let target = LocalEngageTarget {
+            root: "engagement-root".into(),
+            attempt: attempt.clone(),
+        };
+        history.begin(&target.root, &attempt).unwrap();
+        let correlation = CorrelationId::new("operator-instruction");
+        let command = LocalEngageCommand {
+            target: target.clone(),
+            correlation: correlation.clone(),
+            text: "Report the cause.".into(),
+        };
+        let writer = CancellationToken::new();
+        let submitted = history
+            .engage_submit(command, &registry, &bus, &writer)
+            .await
+            .unwrap();
+        assert_eq!(submitted, LocalEngageStatus::Accepted);
+        let Some(Op::Deliver(delivery)) = commands.recv().await else {
+            panic!("the accepted instruction is delivered to the worker");
+        };
+        let budget = registry
+            .delivery_target(&attempt)
+            .await
+            .unwrap()
+            .mailbox_budget;
+        assert_eq!(budget.current(), 1);
+        let mut visit = ChildVisit {
+            history: history.clone(),
+            parent: AgentId::root(),
+            ordinal: 0,
+            engagement: None,
+        };
+        assert!(
+            visit
+                .receive(&attempt, delivery, &registry, &budget, None)
+                .await
+                .is_none()
+        );
+        let request = visit
+            .attach(&attempt, &registry, &budget, &CancellationToken::new())
+            .await
+            .map(str::to_owned);
+        assert!(request.is_some(), "the pending instruction attaches");
+        AttachedRig {
+            journal,
+            registry,
+            history,
+            visit,
+            attempt,
+            target,
+            correlation,
+            budget,
+            commands,
+            _workspace: workspace,
+        }
+    }
+
+    /// A cancel after attach but before the first provider dispatch leaves the receipt
+    /// Unknown and discharges the MustReport obligation, because the request provably never
+    /// reached `provider.stream_completion`; a cancel after a real dispatch leaves the
+    /// obligation standing, so the terminal transition journals its violation as before.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn cancel_after_attach_discharges_only_a_proven_non_dispatch() {
+        use crate::domain::models::node_journal::JournalRecord;
+        use crate::infrastructure::subagent::LocalEngageStatus;
+
+        tokio::time::timeout(HANG_BACKSTOP, async {
+            for dispatched in [false, true] {
+                let mut rig = attached_rig().await;
+                if dispatched {
+                    let gate = rig.visit.release_for_dispatch(&rig.budget);
+                    assert!(
+                        gate.try_dispatch(),
+                        "the first poll dispatches an armed gate"
+                    );
+                }
+                let mut parked = VecDeque::new();
+                rig.visit
+                    .close(
+                        &rig.attempt,
+                        &rig.registry,
+                        &rig.budget,
+                        LocalEngageRefusal::Cancelled,
+                        &mut rig.commands,
+                        &mut parked,
+                    )
+                    .await;
+                rig.registry
+                    .set_state(&rig.attempt, NodeState::Cancelled)
+                    .await;
+                assert_eq!(rig.budget.current(), 0);
+                assert_eq!(
+                    rig.history
+                        .engage_cached_status(&rig.target, &rig.correlation),
+                    Some(LocalEngageStatus::Unknown)
+                );
+                let records = rig.journal.load().await.unwrap();
+                let discharged = records.iter().any(|entry| match &entry.record {
+                    JournalRecord::ObligationDischarged {
+                        node,
+                        correlation_id,
+                    } => node == &rig.attempt && correlation_id == &rig.correlation,
+                    _ => false,
+                });
+                let violated = records.iter().any(|entry| match &entry.record {
+                    JournalRecord::ObligationViolation {
+                        node,
+                        correlation_id,
+                    } => node == &rig.attempt && correlation_id == &rig.correlation,
+                    _ => false,
+                });
+                assert_eq!(discharged, !dispatched, "dispatched={dispatched}");
+                assert_eq!(violated, dispatched, "dispatched={dispatched}");
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The `(discharged, violated)` obligation rows the journal holds for the rig's instruction.
+    #[cfg(feature = "local-engage")]
+    async fn obligation_rows(rig: &AttachedRig) -> (usize, usize) {
+        use crate::domain::models::node_journal::JournalRecord;
+
+        let records = rig.journal.load().await.unwrap();
+        let discharged = records
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    &entry.record,
+                    JournalRecord::ObligationDischarged { node, correlation_id }
+                        if node == &rig.attempt && correlation_id == &rig.correlation
+                )
+            })
+            .count();
+        let violated = records
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    &entry.record,
+                    JournalRecord::ObligationViolation { node, correlation_id }
+                        if node == &rig.attempt && correlation_id == &rig.correlation
+                )
+            })
+            .count();
+        (discharged, violated)
+    }
+
+    /// Tears the node down the way the registry kill boundary does.
+    #[cfg(feature = "local-engage")]
+    async fn kill_node(rig: &AttachedRig) {
+        let _ = rig
+            .registry
+            .cascade_kill(&rig.attempt, std::time::Duration::from_millis(1))
+            .await;
+        rig.registry
+            .set_state(&rig.attempt, NodeState::Cancelled)
+            .await;
+    }
+
+    /// The worker's cancelled exit: settles the engagement before terminal status.
+    #[cfg(feature = "local-engage")]
+    async fn close_cancelled(rig: &mut AttachedRig) {
+        let mut parked = VecDeque::new();
+        rig.visit
+            .close(
+                &rig.attempt,
+                &rig.registry,
+                &rig.budget,
+                LocalEngageRefusal::Cancelled,
+                &mut rig.commands,
+                &mut parked,
+            )
+            .await;
+    }
+
+    /// A stand-in provider call that records whether it was ever polled.
+    #[cfg(feature = "local-engage")]
+    fn provider_call(
+        polled: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::pin::Pin<Box<impl Future<Output = &'static str>>> {
+        let polled = polled.clone();
+        Box::pin(async move {
+            polled.store(true, std::sync::atomic::Ordering::SeqCst);
+            "provider"
+        })
+    }
+
+    #[cfg(feature = "local-engage")]
+    fn attached_gate(rig: &AttachedRig) -> Arc<OperatorDispatchGate> {
+        let Some(ChildEngagement::Attached { gate, .. }) = &rig.visit.engagement else {
+            panic!("the rig holds an attached engagement");
+        };
+        gate.clone()
+    }
+
+    /// A kill that wins before the provider future's first poll revokes the gate: the
+    /// wrapper returns `None`, the provider is never polled, the receipt ends Unknown, and
+    /// the obligation is discharged (proven non-dispatch), never violated.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn kill_before_the_first_poll_never_polls_the_provider_and_discharges() {
+        use crate::infrastructure::subagent::LocalEngageStatus;
+
+        tokio::time::timeout(HANG_BACKSTOP, async {
+            let mut rig = attached_rig().await;
+            let gate = rig.visit.release_for_dispatch(&rig.budget);
+            kill_node(&rig).await;
+            let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            assert_eq!(poll_gated(&gate, provider_call(&polled)).await, None);
+            assert!(!polled.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(!gate.is_dispatched());
+            close_cancelled(&mut rig).await;
+            assert_eq!(rig.budget.current(), 0);
+            assert_eq!(
+                rig.history
+                    .engage_cached_status(&rig.target, &rig.correlation),
+                Some(LocalEngageStatus::Unknown)
+            );
+            assert_eq!(obligation_rows(&rig).await, (1, 0));
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A kill after the first poll finds the gate dispatched: the provider was polled once,
+    /// the obligation is violated at the kill boundary and the runner does not discharge it.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn kill_after_the_first_poll_violates_and_is_not_discharged() {
+        use crate::infrastructure::subagent::LocalEngageStatus;
+
+        tokio::time::timeout(HANG_BACKSTOP, async {
+            let mut rig = attached_rig().await;
+            let gate = rig.visit.release_for_dispatch(&rig.budget);
+            let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let output = poll_gated(&gate, provider_call(&polled)).await;
+            assert_eq!(output, Some("provider"));
+            assert!(polled.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(gate.is_dispatched());
+            kill_node(&rig).await;
+            close_cancelled(&mut rig).await;
+            assert_eq!(
+                rig.history
+                    .engage_cached_status(&rig.target, &rig.correlation),
+                Some(LocalEngageStatus::Unknown)
+            );
+            let (discharged, violated) = obligation_rows(&rig).await;
+            assert_eq!(discharged, 0);
+            assert!(violated >= 1);
+        })
+        .await
+        .unwrap();
+    }
+
+    /// When the cancel branch of the select wins, the gated branch is never polled: the gate
+    /// stays armed, and the cancelled exit revokes it and discharges the obligation.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn cancel_winning_the_select_leaves_the_gate_armed_and_discharges() {
+        use crate::infrastructure::subagent::LocalEngageStatus;
+
+        tokio::time::timeout(HANG_BACKSTOP, async {
+            let mut rig = attached_rig().await;
+            let gate = attached_gate(&rig);
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let output = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                output = poll_gated(&gate, provider_call(&polled)) => output,
+            };
+            assert_eq!(output, None);
+            assert!(!polled.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(!gate.is_dispatched());
+            close_cancelled(&mut rig).await;
+            assert_eq!(rig.budget.current(), 0);
+            assert_eq!(
+                rig.history
+                    .engage_cached_status(&rig.target, &rig.correlation),
+                Some(LocalEngageStatus::Unknown)
+            );
+            kill_node(&rig).await;
+            assert_eq!(obligation_rows(&rig).await, (1, 0));
+        })
+        .await
+        .unwrap();
+    }
+
+    /// An empty provider catalogue: the parent-facing reader never resolves a model.
+    #[cfg(feature = "local-engage")]
+    struct EmptyProviders;
+
+    #[cfg(feature = "local-engage")]
+    impl crate::domain::ports::ProviderInfoPort for EmptyProviders {
+        fn active_delegate_id(&self) -> String {
+            String::new()
+        }
+        fn get_model(&self, _: &str, _: &str) -> Option<ModelDescriptor> {
+            None
+        }
+        fn get_model_provider(&self, _: &str, _: Option<&str>) -> Option<String> {
+            None
+        }
+        fn list_providers(&self) -> Vec<crate::domain::models::provider::ProviderDescriptor> {
+            Vec::new()
+        }
+        fn list_models_by_provider(&self, _: &str) -> Vec<ModelDescriptor> {
+            Vec::new()
+        }
+        fn get_provider(&self, _: &str) -> Option<Arc<dyn StreamingProvider>> {
+            None
+        }
+        fn set_active_provider(&self, _: &str) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        fn now_unix(&self) -> i64 {
+            0
+        }
+        fn today_start_unix_ms(&self) -> i64 {
+            0
+        }
+    }
+
+    /// A worker that streams private reasoning before its public answer: the `task` result
+    /// tail and `read_task_output` (whole and ranged) return the public answer, and the
+    /// reasoning is persisted nowhere (no spool file, no sidecar, nothing in the workspace).
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn worker_reasoning_is_never_persisted_and_public_text_survives_both_readers() {
+        use crate::domain::models::CapabilityId;
+        use crate::domain::ports::CapabilityProvider;
+
+        tokio::time::timeout(HANG_BACKSTOP, async {
+            let tmp = tempfile::tempdir().unwrap();
+            let registry = Arc::new(NodeTree::new());
+            let (runner, ledger, root_authority) = make_runner_with_provider_on_registry(
+                tmp.path(),
+                false,
+                Arc::new(PublicVisitProvider),
+                registry.clone(),
+            )
+            .await;
+            let spool = runner.spool.clone();
+            let provider = crate::adapters::subagent::SubagentProvider::new(
+                Arc::new(runner),
+                registry,
+                Arc::new(tokio::sync::RwLock::new(
+                    crate::adapters::agent_registry::AgentRegistry::new(),
+                )),
+                Arc::new(EmptyProviders),
+                spool.clone(),
+            );
+            let authority = Arc::new(crate::adapters::authority::InProcessAuthorityProvider::new(
+                ledger,
+            ));
+            provider.set_authority(authority, root_authority).await;
+            let capability = |tool: &str| CapabilityId {
+                protocol: "subagent".into(),
+                server: String::new(),
+                tool: tool.into(),
+            };
+
+            let task = provider
+                .invoke(
+                    &capability("task"),
+                    serde_json::json!({ "description": "reason", "prompt": "answer" }),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert!(!task.is_error);
+            assert_eq!(task.content, "done");
+
+            let mut public = Vec::new();
+            let mut outputs = 0;
+            for entry in std::fs::read_dir(tmp.path().join("spool")).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_none_or(|extension| extension != "out") {
+                    continue;
+                }
+                outputs += 1;
+                public.push(path.file_stem().unwrap().to_str().unwrap().to_owned());
+            }
+            assert_eq!(outputs, 1, "no diagnostic spool file may be written");
+
+            for input in [
+                serde_json::json!({ "task_id": public[0] }),
+                serde_json::json!({ "task_id": public[0], "range": "0-4095" }),
+            ] {
+                let read = provider
+                    .invoke(
+                        &capability("read_task_output"),
+                        input,
+                        CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(!read.is_error);
+                assert_eq!(read.content, "done");
+            }
+
+            // The marker is in no file of the workspace (spool, journal, artifacts).
+            let mut pending = vec![tmp.path().to_path_buf()];
+            while let Some(directory) = pending.pop() {
+                for entry in std::fs::read_dir(&directory).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        pending.push(path);
+                    } else if let Ok(bytes) = std::fs::read(&path) {
+                        let text = String::from_utf8_lossy(&bytes);
+                        assert!(
+                            !text.contains("PRIVATE_THINKING"),
+                            "reasoning persisted in {}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
     }
 
     async fn make_write_runner(

@@ -18,6 +18,8 @@ use crate::adapters::tui::notifications::{self, NoticeSource};
 use crate::adapters::tui::session_visit;
 use crate::adapters::tui::state::TuiState;
 use crate::adapters::tui::widgets::agent_panel;
+#[cfg(feature = "local-engage")]
+use crate::adapters::tui::{agent_engagement, agent_window, presentation};
 use crate::domain::models::subagent_view::AgentRowView;
 use crate::domain::models::{AgentId, NodeState, Op};
 #[cfg(feature = "session-visit")]
@@ -25,10 +27,19 @@ use crate::domain::models::{
     Conversation, MessageRole, Turn, TurnPart, conversation::HistorySource,
     orchestration_room::MainVisitKey, worker_report,
 };
+#[cfg(feature = "local-engage")]
+use crate::domain::models::{CorrelationId, OwnershipKind, tab::TabState};
 use crate::infrastructure::runtime::agent_core::AgentCore;
 use crate::infrastructure::runtime::app_state::AppState;
 #[cfg(feature = "session-visit")]
 use crate::infrastructure::subagent::session_history::{SessionHistory, VisitRead, hash_body};
+#[cfg(feature = "local-engage")]
+use crate::infrastructure::subagent::session_history::{VisitBacking, VisitError};
+#[cfg(feature = "local-engage")]
+use crate::infrastructure::subagent::{
+    LocalEngageCommand, LocalEngageRefusal, LocalEngageReply, LocalEngageStatus, LocalEngageTarget,
+    NodeHandle,
+};
 use crate::infrastructure::subagent::{NodeTree, SubagentSpool};
 
 /// The warning a mutation on a read-only (subagent output) tab gets.
@@ -222,6 +233,292 @@ pub(super) fn expire_session_visit(state: &mut TuiState) {
     if let Some(expired) = expired {
         session_visit::refresh_visit(state, expired);
     }
+}
+
+/// Why the open agent window is not a local, writable engagement source right now.
+#[cfg(feature = "local-engage")]
+fn local_engagement_agent<'a>(
+    state: &'a TuiState,
+    app: &AppState,
+    tab: &TabState,
+) -> Result<&'a AgentId, &'static str> {
+    if !agent_window::is_top(state) || presentation::too_small(state) {
+        return Err("Agent window is not active");
+    }
+    if tab.read_only || app.session_cancel.is_cancelled() {
+        return Err("This tab is not the local writer");
+    }
+    if tab.id != state.active_tab_id {
+        return Err("Active tab changed");
+    }
+    state
+        .agent_window
+        .as_ref()
+        .filter(|window| window.agent_id.is_local())
+        .map(|window| &window.agent_id)
+        .ok_or("Exact local attempt unavailable")
+}
+
+#[cfg(feature = "local-engage")]
+async fn local_attempt_admission(
+    history: &SessionHistory,
+    tree: &NodeTree,
+    target: &LocalEngageTarget,
+) -> Result<(), &'static str> {
+    let unavailable = "Exact local attempt unavailable";
+    let node = tree
+        .delivery_target(&target.attempt)
+        .await
+        .ok_or(unavailable)?;
+    if node.ownership != OwnershipKind::Owned || node.awaiting_resume {
+        return Err(unavailable);
+    }
+    match node.state {
+        NodeState::Cancelled => return Err("Attempt was cancelled"),
+        NodeState::Suspended => return Err("Attempt is suspended"),
+        status if status.is_terminal() => return Err("Attempt is terminal"),
+        NodeState::Running => {}
+        _ => return Err("Attempt is not running"),
+    }
+    match node.handle {
+        NodeHandle::Local { cancel_token, .. } if cancel_token.is_cancelled() => {
+            return Err("Attempt was cancelled");
+        }
+        NodeHandle::Local { command_tx, .. }
+            if !command_tx.is_closed() && history.engage_live(target) => {}
+        _ => return Err(unavailable),
+    }
+    Ok(())
+}
+
+/// Runtime-local view cache; authority stays with the current tab, history and registry.
+#[cfg(feature = "local-engage")]
+#[derive(Default)]
+pub(super) struct LocalEngagementView {
+    target: Option<LocalEngageTarget>,
+    reply: Option<EngagementReplyBacking>,
+}
+
+#[cfg(feature = "local-engage")]
+struct EngagementReplyBacking {
+    correlation: CorrelationId,
+    backing: VisitBacking,
+    expires_at_ms: Option<i64>,
+}
+
+#[cfg(feature = "local-engage")]
+impl LocalEngagementView {
+    fn revoke(&mut self, state: &mut TuiState, reason: &'static str) {
+        self.target = None;
+        self.reply = None;
+        agent_engagement::sync_source(state, None, Err(reason));
+    }
+
+    pub(super) async fn sync(
+        &mut self,
+        state: &mut TuiState,
+        app: &AppState,
+        tab: &TabState,
+        conversation: &Conversation,
+    ) {
+        let agent = match local_engagement_agent(state, app, tab) {
+            Ok(agent) => agent,
+            Err(reason) => return self.revoke(state, reason),
+        };
+        let Some(provider) = get_subagent_provider(&app.agent_core) else {
+            return self.revoke(state, "Local attempt registry unavailable");
+        };
+        let Some(history) = provider.session_history() else {
+            return self.revoke(state, "Local attempt history unavailable");
+        };
+        // The standalone loop owns the live Stage conversation; TabState's
+        // saved conversation is a snapshot used when switching tabs.
+        if self
+            .target
+            .as_ref()
+            .is_none_or(|target| target.root != conversation.id || &target.attempt != agent)
+        {
+            self.reply = None;
+            self.target = Some(LocalEngageTarget {
+                root: conversation.id.clone(),
+                attempt: agent.clone(),
+            });
+        }
+        let Some(target) = self.target.as_ref() else {
+            return;
+        };
+        let admission = local_attempt_admission(history, provider.registry(), target).await;
+        if app.session_cancel.is_cancelled() {
+            return self.revoke(state, "This tab is not the local writer");
+        }
+        // Exact cached receipts remain readable when a child settles and then
+        // terminalizes. They do not make an ended attempt writable.
+        let observed_status = agent_engagement::receipt_id(state, target)
+            .and_then(|correlation| history.engage_cached_status(target, correlation));
+        let exact = (admission.is_ok() || history.engage_live(target) || observed_status.is_some())
+            .then_some(target);
+        agent_engagement::sync_source(state, exact, admission);
+        let Some(status) = observed_status else {
+            if let Some(reply) = self.reply.take() {
+                agent_engagement::set_reply(state, target, &reply.correlation, None);
+            }
+            return;
+        };
+        let Some((_, correlation)) =
+            agent_engagement::observed(state).filter(|(observed, _)| *observed == target)
+        else {
+            self.reply = None;
+            return;
+        };
+        let replied = matches!(&status, LocalEngageStatus::Replied { .. });
+        // Apply only to this operation. Clone the key only on a transition that
+        // needs to mutate the adapter or verify a body.
+        if agent_engagement::status(state) != Some(&status) {
+            let correlation = correlation.clone();
+            if agent_engagement::set_status(state, target, &correlation, status) {
+                self.reply = None;
+            }
+        }
+        if !replied || !agent_engagement::editing(state) {
+            if let Some(reply) = self.reply.take() {
+                agent_engagement::set_reply(state, target, &reply.correlation, None);
+            }
+            return;
+        }
+        // A stale backing (a later journal revision, an expiry) scrubs the text at once and
+        // re-arms exactly one re-resolve below against the new revision.
+        if let Some(reply) = &self.reply
+            && (SessionHistory::check_expiry(reply.expires_at_ms).is_some()
+                || SessionHistory::check_backing(&reply.backing).is_some())
+        {
+            agent_engagement::invalidate_reply(state, target, &reply.correlation);
+            self.reply = None;
+        }
+        if !agent_engagement::needs_reply(state) {
+            return;
+        }
+        let Some((_, correlation)) = agent_engagement::observed(state) else {
+            return;
+        };
+        let correlation = correlation.clone();
+        let read = read_reply(|| history.engage_reply_detail(target, &correlation)).await;
+        if app.session_cancel.is_cancelled() {
+            return self.revoke(state, "This tab is not the local writer");
+        }
+        match read {
+            ReplyRead::Verified(reply) => {
+                agent_engagement::set_reply(state, target, &correlation, Some(&reply.text));
+                self.reply = Some(EngagementReplyBacking {
+                    correlation,
+                    backing: reply.backing,
+                    expires_at_ms: reply.expires_at_ms,
+                });
+            }
+            ReplyRead::Changed => {
+                agent_engagement::set_reply_changed(state, target, &correlation);
+                self.reply = None;
+            }
+            ReplyRead::Unavailable => {
+                agent_engagement::set_reply(state, target, &correlation, None);
+                self.reply = None;
+            }
+        }
+    }
+}
+
+/// Reads of a settled reply tried while the journal keeps changing under them.
+#[cfg(feature = "local-engage")]
+const REPLY_READ_ATTEMPTS: usize = 3;
+
+/// What a bounded read of a settled reply produced.
+#[cfg(feature = "local-engage")]
+#[derive(Debug)]
+enum ReplyRead {
+    /// The text with a backing that was still current when the read returned.
+    Verified(LocalEngageReply),
+    /// The journal changed under every read; nothing was verified, and a later read may.
+    Changed,
+    /// Not readable (not settled, expired, or failed verification): the text stays hidden.
+    Unavailable,
+}
+
+/// Reads the reply with `read`, again (at most [`REPLY_READ_ATTEMPTS`] times in all) only when
+/// it reports that the journal changed while it was read, a normal event whenever the worker
+/// appends a checkpoint at the same time. Every other failure ends the read at once.
+#[cfg(feature = "local-engage")]
+async fn read_reply<F, Fut>(mut read: F) -> ReplyRead
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Option<LocalEngageReply>, VisitError>>,
+{
+    for _ in 0..REPLY_READ_ATTEMPTS {
+        match read().await {
+            Ok(Some(reply)) if SessionHistory::check_expiry(reply.expires_at_ms).is_none() => {
+                if SessionHistory::check_backing(&reply.backing).is_none() {
+                    return ReplyRead::Verified(reply);
+                }
+            }
+            Err(VisitError::Changed) => {}
+            _ => return ReplyRead::Unavailable,
+        }
+    }
+    ReplyRead::Changed
+}
+
+/// The only standalone dispatch for the editor's explicit Send. The host
+/// chooses the bus; SessionHistory stamps the local operator, never the input.
+#[cfg(feature = "local-engage")]
+pub(super) async fn submit_local_engagement(
+    state: &mut TuiState,
+    app: &AppState,
+    tab: &TabState,
+    conversation: &Conversation,
+    command: LocalEngageCommand,
+) {
+    if !agent_engagement::issued(state, &command) {
+        return;
+    }
+    let target = command.target.clone();
+    let correlation = command.correlation.clone();
+    let unavailable = LocalEngageStatus::Refused {
+        reason: LocalEngageRefusal::Unavailable,
+    };
+    let status = 'submit: {
+        match local_engagement_agent(state, app, tab) {
+            Ok(agent)
+                if agent == &target.attempt
+                    && target.root == conversation.id
+                    && state.pending_leader.is_none()
+                    && agent_engagement::editing(state)
+                    && agent_engagement::observed(state) == Some((&target, &correlation)) => {}
+            _ => break 'submit unavailable,
+        }
+        let Some(provider) = get_subagent_provider(&app.agent_core) else {
+            break 'submit unavailable;
+        };
+        let Some(history) = provider.session_history() else {
+            break 'submit unavailable;
+        };
+        let bus = app.agent_core.agent_message_bus.load_full();
+        // SessionHistory resolves an exact prior receipt before testing live
+        // admission, and fences the final handoff with the original writer token.
+        match history
+            .engage_submit(
+                command,
+                provider.registry(),
+                bus.as_ref().as_ref(),
+                &app.session_cancel,
+            )
+            .await
+        {
+            Ok(status) => status,
+            Err(VisitError::Denied | VisitError::Capacity | VisitError::Changed) => unavailable,
+            // A storage failure may have happened after the intent write.
+            // Never imply it is safe to reissue this correlation.
+            Err(VisitError::Storage(_)) => LocalEngageStatus::Unknown,
+        }
+    };
+    agent_engagement::set_status(state, &target, &correlation, status);
 }
 
 #[cfg(all(test, feature = "session-visit"))]
@@ -592,4 +889,70 @@ pub fn open_adapters(state: &mut TuiState, agent_core: &AgentCore) {
         &state.session_overrides,
     );
     crate::adapters::tui::adapters_window::open(state, rows);
+}
+
+#[cfg(all(test, feature = "local-engage"))]
+mod reply_read_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// A reply that verifies: a current (empty) backing and a deadline inside its retention.
+    fn verified() -> LocalEngageReply {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        LocalEngageReply {
+            text: "reply".into(),
+            backing: VisitBacking::default(),
+            expires_at_ms: Some(now + 30 * 24 * 60 * 60 * 1000 - 60_000),
+        }
+    }
+
+    /// Runs `read_reply` over scripted outcomes; returns its result and how many reads it made.
+    async fn scripted(
+        outcomes: Vec<Result<Option<LocalEngageReply>, VisitError>>,
+    ) -> (ReplyRead, usize) {
+        let reads = AtomicUsize::new(0);
+        let outcomes = std::sync::Mutex::new(outcomes.into_iter()); // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: test double, short critical section, never held across .await (process-architecture 1.2)
+        let result = read_reply(|| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            let next = outcomes.lock().unwrap().next().expect("an unscripted read");
+            std::future::ready(next)
+        })
+        .await;
+        (result, reads.load(Ordering::SeqCst))
+    }
+
+    /// R2: a journal change during the read is retried within a fixed bound and then reported
+    /// as its own result (never folded into "unavailable"); every other outcome ends at once.
+    #[tokio::test]
+    async fn a_changed_reply_read_is_retried_within_its_bound_then_reported_as_changed() {
+        let changed = || Err(VisitError::Changed);
+        let (read, reads) = scripted(vec![changed(), changed(), Ok(Some(verified()))]).await;
+        assert!(matches!(read, ReplyRead::Verified(_)), "{read:?}");
+        assert_eq!(reads, 3);
+
+        let (read, reads) = scripted(vec![changed(), changed(), changed()]).await;
+        assert!(matches!(read, ReplyRead::Changed), "{read:?}");
+        assert_eq!(reads, REPLY_READ_ATTEMPTS);
+
+        for (outcome, label) in [
+            (Err(VisitError::Denied), "denied"),
+            (Err(VisitError::Storage("io".into())), "storage"),
+            (Ok(None), "not settled"),
+            (
+                Ok(Some(LocalEngageReply {
+                    expires_at_ms: None,
+                    ..verified()
+                })),
+                "expired",
+            ),
+        ] {
+            let (read, reads) = scripted(vec![outcome]).await;
+            assert!(matches!(read, ReplyRead::Unavailable), "{label}: {read:?}");
+            assert_eq!(reads, 1, "{label}");
+        }
+    }
 }

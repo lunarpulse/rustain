@@ -299,6 +299,26 @@ fn session_visit_is_named_on_the_features_or_not_built_line() {
     }
 }
 
+/// `local-engage` is named like `session-visit`: on `features:` when built, otherwise on
+/// `not built:`, so the default build reports the default-off Engage as not built.
+#[test]
+fn local_engage_is_named_on_the_features_or_not_built_line() {
+    let text = binary_version_output();
+    let (built, not_built) = (name_set(&text, "features"), name_set(&text, "not built"));
+    let name = "local-engage".to_string();
+    if cfg!(feature = "local-engage") {
+        assert!(
+            built.contains(&name) && !not_built.contains(&name),
+            "{text}"
+        );
+    } else {
+        assert!(
+            not_built.contains(&name) && !built.contains(&name),
+            "{text}"
+        );
+    }
+}
+
 /// K4: the protocols line lists the four names in order; `agent-skills` carries no
 /// version; `acp` carries the constant `initialize` answers with; `mcp` and `a2a`
 /// carry their handshake constants iff the feature is built.

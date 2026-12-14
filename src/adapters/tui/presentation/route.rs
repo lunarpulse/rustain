@@ -51,6 +51,22 @@ pub fn too_small(state: &TuiState) -> bool {
     state.terminal_width < 60 || state.terminal_height < 16
 }
 
+/// The local editor of the agent window on top owns every key and paste.
+#[cfg(feature = "local-engage")]
+fn local_engagement_owns_input(state: &TuiState, host: Host) -> bool {
+    host == Host::Local
+        && state.pending_leader.is_none()
+        && crate::adapters::tui::agent_window::is_top(state)
+        && crate::adapters::tui::agent_engagement::editing(state)
+}
+
+/// The agent window on top shields a parked private draft: only its way back acts.
+#[cfg(feature = "local-engage")]
+fn local_engagement_shielded(state: &TuiState) -> bool {
+    crate::adapters::tui::agent_window::is_top(state)
+        && crate::adapters::tui::agent_engagement::shielded(state)
+}
+
 /// The attached paste ingress borrows its text; checking ownership must not copy it.
 pub fn blocks_paste(state: &TuiState) -> bool {
     too_small(state) || !state.modal_stack.is_empty() || state.pending_leader.is_some()
@@ -58,6 +74,14 @@ pub fn blocks_paste(state: &TuiState) -> bool {
 
 /// Borrowed text goes to the current editable owner, never its covered composer.
 pub fn paste(state: &mut TuiState, text: &str, host: Host) -> Option<InputAction> {
+    #[cfg(feature = "local-engage")]
+    if host == Host::Local && (too_small(state) || !local_engagement_owns_input(state, host)) {
+        crate::adapters::tui::agent_engagement::disarm(state);
+    }
+    #[cfg(feature = "local-engage")]
+    if host == Host::Local && local_engagement_shielded(state) {
+        return Some(InputAction::Consumed);
+    }
     if too_small(state)
         || state.pending_leader.is_some()
         || state
@@ -66,6 +90,13 @@ pub fn paste(state: &mut TuiState, text: &str, host: Host) -> Option<InputAction
             .is_some_and(|frame| frame.surface == Surface::QuitConfirm)
     {
         return Some(InputAction::Consumed);
+    }
+    #[cfg(feature = "local-engage")]
+    if local_engagement_owns_input(state, host) {
+        return app::try_with_card_focus_reconcile(state, |state| {
+            crate::adapters::tui::agent_engagement::paste(state, text);
+            Some(InputAction::Consumed)
+        });
     }
     app::try_with_card_focus_reconcile(state, |state| app::paste_query(state, text, host))
 }
@@ -78,6 +109,16 @@ pub fn route(
     host: Host,
     facts: &LogFacts,
 ) -> Option<RouteEffect> {
+    #[cfg(feature = "local-engage")]
+    if host == Host::Local {
+        let system = matches!(
+            event,
+            DomainInputEvent::Resize(..) | DomainInputEvent::FocusLost
+        );
+        if system || too_small(state) || !local_engagement_owns_input(state, host) {
+            crate::adapters::tui::agent_engagement::disarm(state);
+        }
+    }
     if matches!(
         event,
         DomainInputEvent::Resize(..) | DomainInputEvent::FocusGained | DomainInputEvent::FocusLost
@@ -88,6 +129,28 @@ pub fn route(
         return Some(RouteEffect::Consumed);
     }
     let key = Key::from_domain(event).unwrap_or(Key::Other);
+    #[cfg(feature = "local-engage")]
+    if host == Host::Local && local_engagement_shielded(state) {
+        return Some(if key == Key::Esc {
+            RouteEffect::Action(crate::adapters::tui::agent_window::on_key(state, key, host))
+        } else {
+            RouteEffect::Consumed
+        });
+    }
+    #[cfg(feature = "local-engage")]
+    if local_engagement_owns_input(state, host) {
+        if let DomainInputEvent::Paste(text) = event {
+            crate::adapters::tui::agent_engagement::paste(state, text);
+            return Some(RouteEffect::Consumed);
+        }
+        if Key::from_domain(event).is_some() {
+            let action = crate::adapters::tui::agent_engagement::on_key(state, key);
+            if key == Key::Esc {
+                crate::adapters::tui::agent_engagement::disarm(state);
+            }
+            return Some(RouteEffect::Action(action));
+        }
+    }
     #[cfg(feature = "session-visit")]
     if state
         .modal_stack

@@ -29,6 +29,23 @@ pub trait AgentMessageBus: Send + Sync {
         to: &AgentId,
         env: crate::domain::models::Envelope<crate::domain::models::AgentMessage>,
     ) -> Result<DeliveryOutcome, DeliveryError>;
+
+    /// Host-only handoff; the original writer must still be live when the
+    /// mailbox operation is sent. This is not a peer or wire message type.
+    ///
+    /// `custody` is the host's grant for this one handoff. `custody(enqueue)` runs the
+    /// synchronous `enqueue` only while the grant is still held, excluding its withdrawal
+    /// for the duration of the call, and returns whether it ran; `enqueue` must not
+    /// block or await. An implementation sends the mailbox operation only inside it, so
+    /// a grant withdrawn at any earlier point means nothing is sent.
+    #[cfg(feature = "local-engage")]
+    async fn deliver_operator_instruction(
+        &self,
+        to: &AgentId,
+        env: crate::domain::models::Envelope<crate::domain::models::AgentMessage>,
+        writer: &tokio_util::sync::CancellationToken,
+        custody: &(dyn for<'a> Fn(&'a mut (dyn FnMut() + 'a)) -> bool + Send + Sync),
+    ) -> Result<DeliveryOutcome, DeliveryError>;
 }
 /// Response automation selected independently from relationship consent.
 #[derive(Clone, Debug, PartialEq, Eq)]

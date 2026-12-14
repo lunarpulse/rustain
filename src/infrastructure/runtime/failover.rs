@@ -341,6 +341,10 @@ pub struct ChildRouting {
     /// Set by the runner once the child has delivered any fragment: no switch
     /// follows it.
     pub latched: bool,
+    /// Set around the open of a request that carries an operator instruction: that text is
+    /// only ever offered to the provider the operator saw (the current target), never to a
+    /// replacement after a failed open.
+    pub pin_current_target: bool,
     subject: String,
     session_id: String,
     ledger: Option<Arc<dyn UsageLedgerPort>>,
@@ -376,6 +380,7 @@ impl ChildRouting {
             plan: FailoverPlan { targets },
             cursor: 0,
             latched: false,
+            pin_current_target: false,
             child: None,
             budget: None,
             operations: 0,
@@ -513,6 +518,14 @@ impl ChildRouting {
                     // whose usage is unknown, never zero and never the winner's.
                     receipt.fail_open();
                     receipt.settle().await?;
+                    if self.pin_current_target {
+                        return Err(self.stop(
+                            events,
+                            &StopCause::Refused(
+                                "an operator instruction is never sent to a replacement provider",
+                            ),
+                        ));
+                    }
                     match self
                         .plan
                         .next(self.cursor, &error, self.latched, messages, options)

@@ -963,6 +963,9 @@ pub async fn run(
         }};
     }
 
+    #[cfg(feature = "local-engage")]
+    let mut local_engagement = mission_bridge::LocalEngagementView::default();
+
     #[cfg(feature = "session-visit")]
     macro_rules! visit_ctx {
         () => {
@@ -980,6 +983,15 @@ pub async fn run(
                 &conversation,
                 streaming.is_streaming,
             );
+            #[cfg(feature = "local-engage")]
+            local_engagement
+                .sync(
+                    &mut state,
+                    &app_state,
+                    tab_manager.active_tab(),
+                    &conversation,
+                )
+                .await;
             visit_open::render_with_visit(
                 terminal,
                 &mut state,
@@ -1255,6 +1267,8 @@ pub async fn run(
                         #[cfg(feature = "session-visit")]
                         let visit_was_open = visit_open::active(&state);
                         state.local_read_only = tab_manager.active_tab().read_only;
+                        #[cfg(feature = "local-engage")]
+                        local_engagement.sync(&mut state, &app_state, tab_manager.active_tab(), &conversation).await;
                         #[cfg(feature = "session-visit")]
                         mission_bridge::reauthorize_session_visit(
                             &mut state, &app_state.agent_core, &conversation,
@@ -2488,6 +2502,8 @@ pub async fn run(
                                         }
                                     }
                                 }
+                                #[cfg(feature = "local-engage")]
+                                InputAction::SendLocalEngagement(command) => mission_bridge::submit_local_engagement(&mut state, &app_state, tab_manager.active_tab(), &conversation, command).await,
                                 #[cfg(feature = "session-visit")]
                                 InputAction::VisitCurrentSource => {
                                     let history = mission_bridge::session_history(&app_state.agent_core);
@@ -6671,6 +6687,8 @@ pub async fn run(
                 crate::adapters::tui::tour::tick(&mut state, streaming.is_streaming);
                 #[cfg(feature = "session-visit")]
                 mission_bridge::expire_session_visit(&mut state);
+                #[cfg(feature = "local-engage")]
+                if !state.needs_redraw { local_engagement.sync(&mut state, &app_state, tab_manager.active_tab(), &conversation).await; }
 
                 if state.needs_redraw {
                                         let _ctx_window = active_context_window(&app_state, &router, &state, config);

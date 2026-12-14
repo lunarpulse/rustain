@@ -45,10 +45,9 @@ fn shipped_table_passes_governance() {
 #[test]
 fn decision_contexts_have_the_declared_parents_and_both_host_routes() {
     use rustain::adapters::tui::keymap::{Host, Resolved, resolve};
-    assert_eq!(
-        Context::ALL.len(),
-        62 + usize::from(cfg!(feature = "session-visit"))
-    );
+    let visit = usize::from(cfg!(feature = "session-visit"));
+    let engage = usize::from(cfg!(feature = "local-engage"));
+    assert_eq!(Context::ALL.len(), 62 + visit + engage);
     assert_eq!(Context::Permission.parents(), &[Context::Decision]);
     assert_eq!(Context::Consent.parents(), &[Context::Decision]);
     assert_eq!(Context::DecisionCompose.parents(), &[Context::CaretField]);
@@ -570,15 +569,11 @@ fn feature_defects(rows: &[Binding]) -> Vec<String> {
 fn feature_marked_rows_name_a_default_off_cargo_feature() {
     assert_eq!(feature_defects(table()), Vec::<String>::new());
     let marked = table().iter().filter(|row| !row.feature.is_empty()).count();
-    // The default build has no marked row; the feature build marks exactly the 7 Visit rows.
-    assert_eq!(
-        marked,
-        if cfg!(feature = "session-visit") {
-            7
-        } else {
-            0
-        }
-    );
+    // The default build has no marked row; `session-visit` marks exactly the 7 Visit rows and
+    // `local-engage` adds the 6 Engage rows (the window's `e` and the 5 editor rows).
+    let visit = 7 * usize::from(cfg!(feature = "session-visit"));
+    let engage = 6 * usize::from(cfg!(feature = "local-engage"));
+    assert_eq!(marked, visit + engage);
 
     // Positive control: in-memory rows carrying each defect are refused, a good one is not.
     static KEYS: [Key; 1] = [Key::Char('z')];
@@ -590,6 +585,7 @@ fn feature_marked_rows_name_a_default_off_cargo_feature() {
     assert_eq!(defects.len(), 1, "{defects:?}");
     assert!(defects[0].contains("not a Cargo feature"), "{defects:?}");
     assert!(feature_defects(&[row_with("session-visit")]).is_empty());
+    assert!(feature_defects(&[row_with("local-engage")]).is_empty());
 }
 
 /// With the feature, the Visit rows stay in the registry that drives the in-app surfaces (rails,
@@ -606,6 +602,40 @@ fn the_feature_build_keeps_the_visit_rows_in_the_registry() {
         .map(|row| row.label)
         .collect();
     assert_eq!(labels, ["Previous", "Next", "Copy", "Search", "Back", ""]);
+}
+
+/// With the feature, the Engage rows stay in the registry: the agent window's `e`, and the
+/// editor's own context (no parent: nothing else reaches it) with its two-key send.
+#[cfg(feature = "local-engage")]
+#[test]
+fn the_feature_build_keeps_the_engage_rows_in_the_registry() {
+    use rustain::adapters::tui::keymap::render::{rail, rail_pair};
+    use rustain::adapters::tui::keymap::table_mission::MissionCmd;
+    use rustain::adapters::tui::keymap::{Host, Resolved, resolve};
+    assert_eq!(rail(Context::AgentWindow, MissionCmd::Engage), "[e]");
+    assert!(Context::EngageEditor.parents().is_empty());
+    let cx = Context::EngageEditor;
+    let labels: Vec<&str> = table()
+        .iter()
+        .filter(|row| row.context == cx)
+        .map(|row| row.label)
+        .collect();
+    assert_eq!(labels, ["Newline", "Park", "Details", "Details", "Send"]);
+    assert_eq!(rail(cx, MissionCmd::EngageSend), "[Ctrl+X Enter]");
+    let pages = rail_pair(
+        cx,
+        MissionCmd::EngageDetailsUp,
+        MissionCmd::EngageDetailsDown,
+    );
+    assert_eq!(pages, "PgUp/PgDn");
+    assert!(matches!(
+        resolve(cx, Host::Local, &[Key::Ctrl('x')]),
+        Resolved::Pending
+    ));
+    assert!(matches!(
+        resolve(cx, Host::Attached, &[Key::Enter]),
+        Resolved::Miss
+    ));
 }
 
 /// The help overlay is built from `help_groups()`: the Visit rows are listed in their groups with
