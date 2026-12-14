@@ -2517,6 +2517,8 @@ pub async fn run_attached(
                 // Story 21.1 AC6: attached notices expire — the tick requests the
                 // deadline redraw (the draw's `begin_draw` does the sweep).
                 notifications::tick(&mut state);
+                // Story 21.15: a finished code highlight repaints without any input.
+                state.needs_redraw |= crate::adapters::tui::markdown::highlight::take_ready();
             }
         }
     };

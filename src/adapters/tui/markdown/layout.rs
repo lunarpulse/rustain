@@ -12,6 +12,7 @@ use std::sync::Arc;
 use ratatui::prelude::*;
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::highlight::{Highlighted, Run, TokenClass};
 use super::link::LinkRun;
 use super::table;
 use super::transform::{StyledBlock, StyledInline, StyledList};
@@ -42,7 +43,47 @@ struct Styles {
     rule: Style,
     code_bg: Style,
     code_border: Style,
+    /// One style per [`TokenClass`], indexed by `class as usize`. Built from the painting
+    /// theme; unused unless a code block carries token runs.
+    tokens: [Style; TOKEN_CLASSES],
     blocks: BlockPresentation,
+}
+
+const TOKEN_CLASSES: usize = TokenClass::Deleted as usize + 1;
+
+/// The theme style of each token class. Colour is never the only signal: comments are
+/// italic, types and headings bold (and a colourless theme never reaches here, because it
+/// is never highlighted). Every foreground is a theme token that already sits on the code
+/// background elsewhere.
+fn token_styles(colors: &crate::adapters::tui::theme::ColorTokens) -> [Style; TOKEN_CLASSES] {
+    let fg = |color: Color| Style::default().fg(color);
+    let mut styles = [Style::default(); TOKEN_CLASSES];
+    for (class, style) in [
+        (TokenClass::Keyword, fg(colors.accent)),
+        (TokenClass::Str, fg(colors.success)),
+        (
+            TokenClass::Comment,
+            fg(colors.fg_secondary).add_modifier(Modifier::ITALIC),
+        ),
+        (TokenClass::Number, fg(colors.warning)),
+        (TokenClass::Constant, fg(colors.warning)),
+        (TokenClass::Function, fg(colors.info)),
+        (
+            TokenClass::Type,
+            fg(colors.fg_primary).add_modifier(Modifier::BOLD),
+        ),
+        (TokenClass::Tag, fg(colors.accent)),
+        (TokenClass::Attribute, fg(colors.info)),
+        (
+            TokenClass::Heading,
+            fg(colors.accent).add_modifier(Modifier::BOLD),
+        ),
+        (TokenClass::Inserted, fg(colors.success)),
+        (TokenClass::Deleted, fg(colors.error)),
+    ] {
+        styles[class as usize] = style;
+    }
+    styles
 }
 
 impl Styles {
@@ -55,6 +96,7 @@ impl Styles {
             rule: Style::default().fg(colors.accent),
             code_bg: Style::default().bg(colors.code_block_bg),
             code_border: Style::default().fg(colors.code_block_border),
+            tokens: token_styles(colors),
             blocks,
         }
     }
@@ -202,21 +244,36 @@ pub(super) fn inspect(
     let styles = Styles::new(theme, BlockPresentation::Window);
     let mut rows = Rows::default();
     let source_line = match block {
-        StyledBlock::Code { language, content } => {
+        StyledBlock::Code {
+            language,
+            content,
+            runs,
+            ..
+        } => {
             if wrap == Some(0) {
                 return None;
             }
             let mut mapping = vec![None];
-            let mut displayed = Vec::new();
+            let mut displayed: Vec<(String, Option<Vec<Span<'static>>>)> = Vec::new();
             if !content.is_empty() {
                 for (index, line) in content.split('\n').enumerate() {
                     let expanded = geom::expand_tabs(line, 0);
+                    let styled = runs
+                        .as_deref()
+                        .and_then(|hl| hl.lines.get(index))
+                        .map(|line_runs| styled_code_spans(line, line_runs, &styles));
                     let chunks = match wrap {
                         Some(width) => geom::wrap_hard(&expanded, width),
                         None => vec![expanded.as_ref()],
                     };
+                    let mut offset = 0;
                     for (part, chunk) in chunks.iter().enumerate() {
-                        displayed.push((*chunk).to_owned());
+                        let cells = geom::cells(chunk);
+                        let piece = styled.as_ref().map(|spans| {
+                            geom::slice_line(&Line::from(spans.clone()), offset, cells).spans
+                        });
+                        offset += cells;
+                        displayed.push(((*chunk).to_owned(), piece));
                         mapping.push((part == 0).then_some(index + 1));
                     }
                 }
@@ -232,12 +289,14 @@ pub(super) fn inspect(
                 inner,
                 styles.code_border,
             ));
-            for line in displayed {
-                rows.lines.push(Line::from(vec![
-                    Span::styled("│", styles.code_border),
-                    Span::styled(geom::pad_right(&line, inner), styles.code_bg),
-                    Span::styled("│", styles.code_border),
-                ]));
+            for (line, piece) in displayed {
+                let mut spans = vec![Span::styled("│", styles.code_border)];
+                match piece {
+                    Some(piece) => spans.extend(fit_code_spans(piece, inner, styles.code_bg)),
+                    None => spans.push(Span::styled(geom::pad_right(&line, inner), styles.code_bg)),
+                }
+                spans.push(Span::styled("│", styles.code_border));
+                rows.lines.push(Line::from(spans));
             }
             rows.lines.push(Line::from(Span::styled(
                 format!("└{}┘", "─".repeat(inner)),
@@ -321,14 +380,26 @@ fn render_block(block: &StyledBlock, width: usize, depth: usize, styles: &Styles
         }
         StyledBlock::List(list) => render_list(list, width, depth, styles, out),
         StyledBlock::Quote(children) => render_quote(children, width, depth, styles, out),
-        StyledBlock::Code { language, content } => {
+        StyledBlock::Code {
+            language,
+            content,
+            runs,
+            ..
+        } => {
             let width = if styles.blocks == BlockPresentation::Window {
                 natural_code_width(language.as_deref(), content)
             } else {
                 width
             };
             let start = out.lines.len();
-            render_code_block(language.as_deref(), content, width, styles, &mut out.lines);
+            render_code_block(
+                language.as_deref(),
+                content,
+                runs.as_deref(),
+                width,
+                styles,
+                &mut out.lines,
+            );
             out.record_block(
                 start,
                 BlockKind::Code {
@@ -455,6 +526,7 @@ fn natural_code_width(language: Option<&str>, content: &str) -> usize {
 fn render_code_block(
     language: Option<&str>,
     content: &str,
+    runs: Option<&Highlighted>,
     width: usize,
     styles: &Styles,
     out: &mut Vec<Line<'static>>,
@@ -499,7 +571,20 @@ fn render_code_block(
     }
     let inner_width = width - 2;
     out.push(build_code_header(language, inner_width, styles.code_border));
-    for code_line in code_lines {
+    for (index, code_line) in code_lines.into_iter().enumerate() {
+        if let Some(line_runs) = runs.and_then(|hl| hl.lines.get(index)) {
+            let body = styled_code_spans(code_line, line_runs, styles);
+            let mut spans = vec![Span::styled("│", styles.code_border)];
+            if spans_cells(&body) <= inner_width {
+                spans.extend(fit_code_spans(body, inner_width, styles.code_bg));
+            } else {
+                spans.extend(fit_code_spans(body, inner_width - 1, styles.code_bg));
+                spans.push(Span::styled(CLIP_INDICATOR, styles.code_border));
+            }
+            spans.push(Span::styled("│", styles.code_border));
+            out.push(Line::from(spans));
+            continue;
+        }
         let code_line = geom::expand_tabs(code_line, 0);
         if geom::cells(&code_line) <= inner_width {
             out.push(Line::from(vec![
@@ -532,6 +617,66 @@ fn render_code_block(
         format!("└{}┘", "─".repeat(inner_width)),
         styles.code_border,
     )));
+}
+
+fn spans_cells(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(|span| geom::cells(&span.content)).sum()
+}
+
+/// One code line as styled spans: the line's text (tabs expanded, other control
+/// characters dropped, exactly as the plain path shows it) cut at the token runs, each run
+/// in its class style over the code background. Runs that do not partition the line at
+/// character boundaries (they always do for the content they were computed from) degrade to
+/// the plain line.
+fn styled_code_spans(line: &str, runs: &[Run], styles: &Styles) -> Vec<Span<'static>> {
+    let plain = || {
+        vec![Span::styled(
+            geom::expand_tabs(line, 0).into_owned(),
+            styles.code_bg,
+        )]
+    };
+    let mut spans = Vec::with_capacity(runs.len());
+    let (mut start, mut column) = (0usize, 0usize);
+    for &(end, class) in runs {
+        let Some(segment) = line.get(start..end as usize) else {
+            return plain();
+        };
+        start = end as usize;
+        let text = geom::expand_tabs(segment, column);
+        if text.is_empty() {
+            continue;
+        }
+        column += geom::cells(&text);
+        let style = class.map_or(styles.code_bg, |class| {
+            styles.code_bg.patch(styles.tokens[class as usize])
+        });
+        spans.push(Span::styled(text.into_owned(), style));
+    }
+    match line.get(start..) {
+        Some("") => {}
+        Some(rest) => {
+            let text = geom::expand_tabs(rest, column);
+            if !text.is_empty() {
+                spans.push(Span::styled(text.into_owned(), styles.code_bg));
+            }
+        }
+        None => return plain(),
+    }
+    spans
+}
+
+/// `spans` clipped to `width` cells and padded with code background to exactly `width`.
+fn fit_code_spans(spans: Vec<Span<'static>>, width: usize, pad: Style) -> Vec<Span<'static>> {
+    let mut fitted = if spans_cells(&spans) > width {
+        geom::slice_line(&Line::from(spans), 0, width).spans
+    } else {
+        spans
+    };
+    let used = spans_cells(&fitted);
+    if used < width {
+        fitted.push(Span::styled(geom::spaces(width - used), pad));
+    }
+    fitted
 }
 
 /// Header line `┌─ <lang> ──────┐` or `┌──────────────┐` over `inner_width` cells.

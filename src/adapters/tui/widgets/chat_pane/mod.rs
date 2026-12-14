@@ -77,8 +77,10 @@ impl LinkSink {
         Self::new(false)
     }
 
+    /// The painting options: syntax highlighting is a paint-time decoration (it changes no
+    /// geometry), so only this sink asks for it and the height passes never pay for it.
     fn options(&self, mode: RenderOptions) -> RenderOptions {
-        stage_options(mode, self.osc8)
+        stage_options(mode, self.osc8).with_highlight(true)
     }
 
     /// Committed assistant prose: the Stage code cap applies (D4).
@@ -5379,6 +5381,63 @@ mod parts_aware_tests {
             })
             .filter(|row| !row.is_empty())
             .collect()
+    }
+
+    /// Story 21.15: a completed fenced block paints with token colours at 80x24 on the
+    /// real transcript path, and the painted rows are still the height pass's rows.
+    #[cfg(feature = "syntax-highlight")]
+    #[test]
+    fn story21_15_completed_fenced_code_paints_highlighted_at_80x24() {
+        use crate::adapters::tui::markdown::highlight::GATE_LOCK;
+        let _gate = GATE_LOCK.lock();
+        crate::adapters::tui::markdown::syntax::warm(
+            "rust",
+            "fn main() {\n    let n = 42; // note\n}",
+        );
+        let message = ChatMessage {
+            role: MessageRole::Assistant,
+            content: "Here:\n\n```rust\nfn main() {\n    let n = 42; // note\n}\n```\n".into(),
+            ..Default::default()
+        };
+        let conversation = dw_conversation(vec![message]);
+        let (buffer, result) = dw_paint(&conversation, 80, 24, false);
+        let theme = Theme::dark();
+        let cell_fg = |needle: &str| {
+            for y in 0..buffer.area.height {
+                let row: Vec<&str> = (0..buffer.area.width)
+                    .map(|x| buffer.cell((x, y)).map_or(" ", |cell| cell.symbol()))
+                    .collect();
+                let line = row.concat();
+                if let Some(byte) = line.find(needle) {
+                    let x = u16::try_from(line[..byte].chars().count()).expect("column");
+                    return buffer.cell((x, y)).expect("cell").style();
+                }
+            }
+            panic!("{needle:?} not painted");
+        };
+        assert_eq!(cell_fg("fn main").fg, Some(theme.colors.accent), "keyword");
+        assert_eq!(
+            cell_fg("main()").fg,
+            Some(theme.colors.info),
+            "function name"
+        );
+        assert_eq!(cell_fg("42").fg, Some(theme.colors.warning), "number");
+        let comment = cell_fg("// note");
+        assert_eq!(comment.fg, Some(theme.colors.fg_secondary));
+        assert!(comment.add_modifier.contains(Modifier::ITALIC));
+        // Geometry is untouched: the painted rows are the height pass's rows.
+        let message = &conversation.messages[0];
+        let computed = compute_message_height(MessageHeightParams {
+            content: &message.content,
+            role: message.role,
+            has_error: false,
+            is_cancelled: false,
+            auto_sent_marker: false,
+            peer_derived: false,
+            width: 80,
+            theme: &theme,
+        });
+        assert_eq!(result.total_content_height, computed);
     }
 
     fn dw_squash(text: &str) -> String {

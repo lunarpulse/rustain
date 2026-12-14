@@ -6656,6 +6656,7 @@ pub async fn run(
                     room_bridge::refresh_head(&app_state, &mut state).await;
                 }
                 state.needs_redraw |= log_awareness.tick(&mut state.log_awareness);
+                state.needs_redraw |= crate::adapters::tui::markdown::highlight::take_ready();
                 ticket_bridge.observe(&mut state, &log_awareness,
                     crate::adapters::tui::decision_queue::Responder::Local, false,
                     #[cfg(feature = "mcp")] &mcp_task_runtimes).await;

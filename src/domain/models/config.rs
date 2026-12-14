@@ -493,6 +493,10 @@ pub struct MarkdownConfig {
     pub code_max_rows: i64,
     #[serde(default = "MarkdownConfig::default_reasoning")]
     pub reasoning: String,
+    /// Story 21.15: colour closed fenced code of the curated languages. A display-only
+    /// switch (no geometry changes); `false` leaves every block plain.
+    #[serde(default = "MarkdownConfig::default_syntax_highlight")]
+    pub syntax_highlight: bool,
 }
 
 impl MarkdownConfig {
@@ -505,6 +509,10 @@ impl MarkdownConfig {
 
     fn default_reasoning() -> String {
         "folded".to_owned()
+    }
+
+    fn default_syntax_highlight() -> bool {
+        true
     }
 
     /// The effective cap in rows, clamped to `[1, 1000]` with a warning.
@@ -544,6 +552,7 @@ impl Default for MarkdownConfig {
         Self {
             code_max_rows: Self::default_code_max_rows(),
             reasoning: Self::default_reasoning(),
+            syntax_highlight: Self::default_syntax_highlight(),
         }
     }
 }

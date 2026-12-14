@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use ratatui::prelude::*;
 
+use super::highlight::Highlighted;
 use super::parse::{Align, Block, Fmt, Inline, List, Table};
 use crate::adapters::tui::theme::Theme;
 
@@ -23,6 +24,10 @@ pub enum StyledBlock {
     Code {
         language: Option<String>,
         content: String,
+        /// The closing fence is present (see `parse::Block::Code`).
+        closed: bool,
+        /// Token runs of a closed block of a curated language; set by the highlight stage.
+        runs: Option<Arc<Highlighted>>,
     },
     Html(String),
     Table(StyledTable),
@@ -191,7 +196,16 @@ fn block_to_styled(block: Block, palette: &mut Palette) -> StyledBlock {
             palette.quote = outer;
             StyledBlock::Quote(children)
         }
-        Block::Code { language, content } => StyledBlock::Code { language, content },
+        Block::Code {
+            language,
+            content,
+            closed,
+        } => StyledBlock::Code {
+            language,
+            content,
+            closed,
+            runs: None,
+        },
         Block::Html(source) => StyledBlock::Html(source),
         Block::Table(Table { aligns, head, rows }) => {
             let head_base = palette.heading_style(3);

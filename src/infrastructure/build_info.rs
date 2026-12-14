@@ -64,6 +64,7 @@ const FEATURES: &[Feature] = features![
     "session-visit",
     "skills-validation",
     "slack",
+    "syntax-highlight",
     "telegram",
     "test-fake-mcp" test_only = true,
     "test-instrumentation" test_only = true,

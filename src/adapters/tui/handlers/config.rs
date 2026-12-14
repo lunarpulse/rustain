@@ -33,6 +33,7 @@ pub fn apply_markdown_config(
 ) {
     state.code_max_rows = config.code_max_rows();
     state.reasoning_display = config.reasoning();
+    crate::adapters::tui::markdown::highlight::set_enabled(config.syntax_highlight);
 }
 
 /// Story 21.14 (D17): adopt `[onboarding] persistent_hints` (explicit or from the team layer).

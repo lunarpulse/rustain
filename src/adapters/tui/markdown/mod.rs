@@ -1,6 +1,7 @@
 //! Markdown rendering pipeline for the chat pane.
 //!
 //! 5-stage pipeline: sanitize → parse → transform → highlight → layout
+//! (highlight is opt-in per call and attaches token classes to closed fenced code only).
 //!
 //! # Usage
 //! ```ignore
@@ -28,6 +29,8 @@ pub mod layout;
 pub mod link;
 pub mod parse;
 pub mod sanitize;
+#[cfg(feature = "syntax-highlight")]
+pub mod syntax;
 pub mod table;
 pub mod transform;
 
@@ -105,6 +108,11 @@ pub struct RenderOptions {
     pub mode: RenderMode,
     pub links: LinkPresentation,
     pub blocks: BlockPresentation,
+    /// Attach syntax-highlight runs to closed fenced code (stage 4). Off in every
+    /// constructor: highlighting changes no geometry, so height passes leave it off and only
+    /// the paint opts in with [`RenderOptions::with_highlight`] (the `[markdown]
+    /// syntax_highlight` switch and a colourless theme still win).
+    pub highlight: bool,
 }
 
 impl RenderOptions {
@@ -132,7 +140,15 @@ impl RenderOptions {
             mode,
             links: LinkPresentation::Explicit,
             blocks: BlockPresentation::Stage { code_cap: None },
+            highlight: false,
         }
+    }
+
+    /// The same options with syntax highlighting of closed fenced code on or off.
+    #[must_use]
+    pub const fn with_highlight(mut self, highlight: bool) -> Self {
+        self.highlight = highlight;
+        self
     }
 
     /// The same options with another link presentation.
@@ -225,7 +241,7 @@ pub fn render(content: &str, width: usize, theme: &Theme, opts: &RenderOptions) 
     let sanitized = sanitize::sanitize(content, opts.mode);
     let parsed = parse::parse(&sanitized, opts.links);
     let styled = transform::transform(parsed, theme);
-    let highlighted = highlight::highlight(styled, theme);
+    let highlighted = highlight::apply(styled, theme, opts.highlight && highlight::enabled());
     let rows = layout::layout_with_blocks(highlighted, width, theme, opts.blocks);
     Rendered {
         lines: rows.lines,

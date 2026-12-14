@@ -213,7 +213,7 @@ fn without_containers(line: &str, lists: bool) -> &str {
 }
 
 /// An opening fence found on a line: its character and length.
-fn opening_fence(line: &str) -> Option<(char, usize)> {
+pub(super) fn opening_fence(line: &str) -> Option<(char, usize)> {
     let trimmed = without_containers(line, true);
     let fence = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'))?;
     let run = trimmed.chars().take_while(|c| *c == fence).count();
@@ -227,7 +227,7 @@ fn opening_fence(line: &str) -> Option<(char, usize)> {
     Some((fence, run))
 }
 
-fn closes_fence(line: &str, fence: char, length: usize) -> bool {
+pub(super) fn closes_fence(line: &str, fence: char, length: usize) -> bool {
     let trimmed = without_containers(line, false).trim();
     trimmed.chars().count() >= length && trimmed.chars().all(|c| c == fence)
 }
