@@ -4596,6 +4596,7 @@ mod tests {
     /// A slow disk: bounded appends wait (holding the file lock) until this guard drops.
     struct SlowDisk(std::path::PathBuf);
 
+    #[cfg(all(feature = "local-engage", unix))]
     impl SlowDisk {
         fn new(journal: &NodeJournal) -> Self {
             let marker = journal.path().with_extension("stall");
@@ -4604,6 +4605,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "local-engage", unix))]
     impl Drop for SlowDisk {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
