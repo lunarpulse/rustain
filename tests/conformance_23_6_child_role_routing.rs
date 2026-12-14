@@ -1735,7 +1735,12 @@ async fn a_routed_child_fails_over_once_and_every_admitted_attempt_has_a_real_re
 
     // The upstream body and every key stayed out of what the foreground sees.
     let followup = world.foreground_followup();
-    assert!(followup.mentions("ANSWER-SEARCH"));
+    assert!(
+        followup.mentions("ANSWER-SEARCH"),
+        "the foreground's follow-up lacks the child's answer: {}\nrows: {:?}",
+        followup.raw,
+        world.rows.shape()
+    );
     assert!(!followup.mentions(UPSTREAM_SENTINEL));
     world.assert_credentials_stay_home();
 }
