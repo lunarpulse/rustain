@@ -327,11 +327,7 @@ pub(super) async fn graceful_shutdown(
 ) {
     // Close hook admission FIRST, atomically with runner installation: a queued writer turn can no
     // longer start a check once the stop began.
-    if let Some(runtime) = rt.core.built_runtime()
-        && let Some(host) = runtime.hooks.as_ref()
-    {
-        host.close_admission();
-    }
+    rt.core.hook_gate().close();
     // Signal cron before dropping the forwarder's completion receiver.
     rt.scheduler.request_shutdown();
     tracing::info!("daemon graceful shutdown begin");
@@ -344,10 +340,7 @@ pub(super) async fn graceful_shutdown(
     // The aborted server no longer owns a running operator turn's hook checks: close their
     // admission, cancel them and join their process groups (bounded) BEFORE the daemon reports
     // stopped, so no descendant can still write the workspace afterwards.
-    if let Some(runtime) = rt.core.built_runtime()
-        && let Some(host) = runtime.hooks.as_ref()
-        && let Err(unsettled) = host.settle_active().await
-    {
+    if let Err(unsettled) = rt.core.hook_gate().settle().await {
         tracing::error!(
             outstanding = unsettled.outstanding,
             "daemon shutdown: could not prove the hook checks stopped"

@@ -77,6 +77,8 @@ pub struct DaemonCore {
     /// different log than the one its transport writes.
     pub peer_topic_store: Arc<crate::adapters::rap::PeerTopicStore>,
     runtime: OnceCell<Arc<DaemonTurnRuntime>>,
+    /// Hook admission gate shared with every runtime the factory builds (2br).
+    hook_gate: crate::infrastructure::hooks::HookGate,
     factory: TurnRuntimeFactory,
     /// How many times the factory has built the runtime — the AC1b fast-gate
     /// signal. `0` at idle, `1` after first activity, **still `1`** after the
@@ -108,10 +110,22 @@ impl DaemonCore {
             persona,
             peer_topic_store,
             runtime: OnceCell::new(),
+            hook_gate: Default::default(),
             factory,
             build_count: Arc::new(AtomicUsize::new(0)),
             mcp_admission: Arc::new(McpAdmission::default()),
         }
+    }
+
+    /// Share the gate the factory's hook hosts were built with.
+    pub fn with_hook_gate(mut self, gate: crate::infrastructure::hooks::HookGate) -> Self {
+        self.hook_gate = gate;
+        self
+    }
+
+    /// The hook admission gate: closing it applies to runtimes not yet built too.
+    pub fn hook_gate(&self) -> &crate::infrastructure::hooks::HookGate {
+        &self.hook_gate
     }
 
     /// Get the live runtime, building it via the factory on first call (and only

@@ -53,7 +53,30 @@ pub struct HookHost {
     location: Option<PathBuf>,
     /// The hook state of the latest scoped turn, so an owner that aborts the producer (the daemon's
     /// interrupt) can still stop and join that turn's checks before it announces the stop.
-    active: Arc<parking_lot::Mutex<ActiveSlot>>,
+    gate: HookGate,
+}
+
+/// The hook admission gate (shutdown flag + latest turn's hook state). A long-lived host creates it
+/// eagerly and shares it with every [`HookHost`] it will ever build, so closing it applies to a
+/// runtime that does not exist yet.
+#[derive(Clone, Default)]
+pub struct HookGate(Arc<parking_lot::Mutex<ActiveSlot>>);
+
+impl HookGate {
+    /// Close admission for good, atomically with runner installation.
+    pub fn close(&self) {
+        self.0.lock().closed = true;
+    }
+
+    /// Stop and join the latest scoped turn's checks (bounded). Callers racing each other wait on
+    /// the same runner barrier, so none returns before the tree is gone.
+    pub async fn settle(&self) -> Result<(), crate::domain::ports::HookUnsettled> {
+        let hooks = self.0.lock().hooks.clone();
+        match hooks {
+            Some(hooks) => hooks.runner().stop_and_join().await,
+            None => Ok(()),
+        }
+    }
 }
 
 impl HookHost {
@@ -71,7 +94,7 @@ impl HookHost {
             writable_roots: session.scope.writable_roots.clone(),
             #[cfg(any(test, feature = "test-instrumentation"))]
             location: None,
-            active: Arc::default(),
+            gate: HookGate::default(),
         }
     }
 
@@ -82,22 +105,22 @@ impl HookHost {
         self
     }
 
+    /// Use `gate` (shared with the host's eagerly created core) instead of a private one.
+    pub fn with_gate(mut self, gate: HookGate) -> Self {
+        self.gate = gate;
+        self
+    }
+
     /// Close admission for good (daemon shutdown): from now on every scope is refused. Atomic with
     /// the install of a runner.
     pub fn close_admission(&self) {
-        self.active.lock().closed = true;
+        self.gate.close();
     }
 
     /// Stop and join every check of the latest scoped turn (bounded by the runner): the aborting
     /// owner calls this before it publishes the turn's stop, so no check outlives the announcement.
     pub async fn settle_active(&self) -> Result<(), crate::domain::ports::HookUnsettled> {
-        // The slot keeps the state: a second caller (an interrupt racing a shutdown) waits on the
-        // SAME runner barrier, so neither returns before the tree is gone.
-        let hooks = self.active.lock().hooks.clone();
-        match hooks {
-            Some(hooks) => hooks.runner().stop_and_join().await,
-            None => Ok(()),
-        }
+        self.gate.settle().await
     }
 
     /// The hook scope for one turn: `None` when the operator registered nothing (the turn
@@ -138,7 +161,7 @@ impl HookHost {
             Ok(None) => None,
             Ok(Some(runner)) => {
                 let hooks = crate::domain::services::tool_scheduler::TurnHooks::new(runner);
-                let mut slot = self.active.lock();
+                let mut slot = self.gate.0.lock();
                 if slot.closed {
                     Some(HookScope::Refused(
                         "hooks: the host is shutting down, no check can start".into(),
@@ -237,6 +260,57 @@ mod tests {
 
     fn sandbox() -> Arc<dyn SandboxManager> {
         Arc::new(crate::adapters::sandbox::NoOpSandbox)
+    }
+
+    /// Round 4: the gate is owned by the long-lived host and shared with a runtime's host that is
+    /// built LATER: once it is closed, that host can never install a runner.
+    #[test]
+    fn a_gate_closed_before_the_hosts_exists_refuses_every_later_scope() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if !crate::adapters::sandbox::landlock::require_landlock("gate_closed_before_host", 6) {
+            return;
+        }
+        let home = tempfile::tempdir_in(env!("HOME")).unwrap();
+        let base = std::fs::canonicalize(home.path()).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let workspace = base.join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        let file = base.join("hooks.toml");
+        let sh = std::fs::canonicalize("/usr/bin/sh").unwrap();
+        std::fs::write(
+            &file,
+            format!(
+                "[on_stop]\ncommand = \"{}\"\nargs = [\"-c\", \"true\"]\nread_paths = [\"/usr\"]\n",
+                sh.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let gate = HookGate::default();
+        let host = || {
+            HookHost::new(
+                &workspace,
+                Arc::new(arc_swap::ArcSwap::from_pointee(sandbox())),
+                &crate::domain::models::sandbox::SandboxSession::off(),
+            )
+            .with_registration_location(file.clone())
+            .with_gate(gate.clone())
+        };
+        assert!(
+            matches!(
+                host().scope_for_turn(),
+                Some(crate::infrastructure::runtime::turn::HookScope::Active(_))
+            ),
+            "control: an open gate installs a runner"
+        );
+        gate.close();
+        assert!(
+            matches!(
+                host().scope_for_turn(),
+                Some(crate::infrastructure::runtime::turn::HookScope::Refused(_))
+            ),
+            "a host built after the close cannot install one"
+        );
     }
 
     #[test]
