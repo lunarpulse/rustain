@@ -275,6 +275,10 @@ impl Owned {
                 "the hook leader was not available",
             )));
         };
+        // Last-resort backstop: if this owner is dropped (runtime teardown) before it settled, the
+        // whole process GROUP is killed, not only the leader `kill_on_drop` reaches. Disarmed once
+        // the group is proved gone (its id could be recycled after that).
+        let mut backstop = GroupBackstop(Some(pid));
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let mut drains = Drains::new(tokio::spawn(drain(stdout)), tokio::spawn(drain(stderr)));
@@ -299,6 +303,9 @@ impl Owned {
             kill_group(pid);
         }
         let group_gone = wait_group_gone(pid, SETTLE_STEP).await;
+        if group_gone {
+            backstop.0 = None;
+        }
         let output = drains.join(SETTLE_STEP).await;
         let verdict = verdict_read.map(read_verdict);
         let settled = status.is_some() && group_gone && output.is_some();
@@ -532,6 +539,17 @@ async fn leader_exited(pid: i32) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Kills the leader's whole group on drop while armed (see `execute`).
+struct GroupBackstop(Option<i32>);
+
+impl Drop for GroupBackstop {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            kill_group(pid);
+        }
     }
 }
 

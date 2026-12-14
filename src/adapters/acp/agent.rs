@@ -980,7 +980,7 @@ impl RustainAcpAgent {
             .as_ref()
             .and_then(crate::infrastructure::hooks::HookHost::scope_for_turn);
         let hook_gated = matches!(hook_scope, Some(turn::HookScope::Active(_)));
-        let turn_handle = tokio::spawn(crate::adapters::stop_signal::CHILD_CLEANUP.scope(
+        let mut turn_handle = tokio::spawn(crate::adapters::stop_signal::CHILD_CLEANUP.scope(
             self.child_cleanup.clone(),
             turn::REQUESTED_EFFORT.scope(
                 requested_effort,
@@ -1391,7 +1391,16 @@ impl RustainAcpAgent {
             // A failed `session/update` (or permission request) must not leave the producer running
             // or its checks unjoined: cancel the turn and join it before returning.
             turn_cancel.cancel();
-            let _ = turn_handle.await;
+            // Bounded: a provider stream that never yields must not hold the error forever.
+            if tokio::time::timeout(Duration::from_secs(15), &mut turn_handle)
+                .await
+                .is_err()
+            {
+                turn_handle.abort();
+                tracing::error!(
+                    "ACP: the cancelled turn producer did not stop within 15 s; aborted"
+                );
+            }
             return Err(error);
         }
         if let Err(join_err) = turn_handle.await {

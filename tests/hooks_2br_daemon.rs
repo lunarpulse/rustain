@@ -317,3 +317,52 @@ async fn a_read_only_attachment_cannot_start_a_turn_so_no_check_runs_for_it() {
     drop(reader);
     fx.stop(daemon).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn daemon_stop_joins_a_running_checks_process_group_before_it_reports_stopped() {
+    if !require_landlock("daemon_hooks_stop", MIN_ABI) {
+        return;
+    }
+    let fx = Fx::new().await;
+    fx.stub.script(0, Reply::text("the answer"));
+    // A descendant that keeps writing the workspace for as long as it lives.
+    fx.register(&format!(
+        "[on_stop]\ncommand = \"{}\"\nargs = [\"-c\", \"(while :; do echo x >> late.txt; sleep 0.05; done) & echo $! > child.pid; echo ready > ready.txt; wait\"]\nread_paths = [\"/usr\"]\n",
+        std::fs::canonicalize("/usr/bin/sh").unwrap().display()
+    ));
+    let daemon = fx.daemon().await;
+    let mut writer = attach(&fx.env, false).await;
+    write_frame(&mut writer, &user("answer")).await.unwrap();
+    let mut seen = Seen::default();
+    read_until(&mut writer, &mut seen, |s| s.generation.is_some()).await;
+    let ws = fx.env.workspace.clone();
+    for _ in 0..3000 {
+        if ws.join("ready.txt").exists()
+            && std::fs::read_to_string(ws.join("child.pid"))
+                .is_ok_and(|t| t.trim().parse::<i32>().is_ok())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let descendant: i32 = std::fs::read_to_string(ws.join("child.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(!pid_gone(descendant), "the descendant runs before the stop");
+    drop(writer);
+    fx.stop(daemon).await;
+    // `daemon stop` has returned and the daemon has exited: nothing of the check may remain.
+    assert!(
+        pid_gone(descendant),
+        "the descendant outlived the daemon stop"
+    );
+    let size = std::fs::metadata(ws.join("late.txt")).unwrap().len();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        std::fs::metadata(ws.join("late.txt")).unwrap().len(),
+        size,
+        "nothing writes the workspace after the stop"
+    );
+}

@@ -334,6 +334,18 @@ pub(super) async fn graceful_shutdown(
     // Wait for the scoped forwarder to drop any in-flight conversation guard
     // and fence acknowledgement before the boundary takes its snapshot.
     let _ = server_handle.await;
+    // The aborted server no longer owns a running operator turn's hook checks: close their
+    // admission, cancel them and join their process groups (bounded) BEFORE the daemon reports
+    // stopped, so no descendant can still write the workspace afterwards.
+    if let Some(runtime) = rt.core.built_runtime()
+        && let Some(host) = runtime.hooks.as_ref()
+        && let Err(unsettled) = host.settle_active().await
+    {
+        tracing::error!(
+            outstanding = unsettled.outstanding,
+            "daemon shutdown: could not prove the hook checks stopped"
+        );
+    }
     // Deliver the fallback even if the driver has not yet observed the closed
     // fence and the channel adapter is about to shut down.
     rt.server.fail_pending_channel_response().await;
