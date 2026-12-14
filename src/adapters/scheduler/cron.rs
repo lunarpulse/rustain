@@ -1281,6 +1281,7 @@ mod tests {
         let tool_scheduler =
             ToolScheduler::new(security.clone(), tools.clone(), approval.clone(), 64);
         Arc::new(DaemonTurnRuntime {
+            hooks: None,
             recipient_context: Arc::new(Default::default()),
             provider,
             app_config: Arc::new(ArcSwap::from_pointee(AppConfig::default())),
@@ -1416,6 +1417,7 @@ mod tests {
         let tool_scheduler =
             ToolScheduler::new(security.clone(), tools.clone(), approval.clone(), 64);
         Arc::new(DaemonTurnRuntime {
+            hooks: None,
             recipient_context: Arc::new(Default::default()),
             provider,
             app_config: Arc::new(ArcSwap::from_pointee(AppConfig::default())),

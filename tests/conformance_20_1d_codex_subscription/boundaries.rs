@@ -1283,6 +1283,7 @@ fn daemon_runtime(
         ..Default::default()
     };
     DaemonTurnRuntime {
+        hooks: None,
         recipient_context: Arc::new(RecipientContextState::default()),
         provider,
         app_config: Arc::new(ArcSwap::from_pointee(app)),

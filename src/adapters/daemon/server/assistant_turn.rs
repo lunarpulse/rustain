@@ -63,6 +63,67 @@ impl AssistantTurnBuffer {
 }
 
 impl AttachServer {
+    /// One event from the operator turn's bus: a hook repair request (Story 23.2b, 2br) is the
+    /// history owner's own business and consumes its acknowledgement; everything else is the
+    /// ordinary fold-and-fan-out.
+    pub(super) async fn pump_event(&self, event: AppEvent, turn: &mut AssistantTurnBuffer) {
+        match event {
+            AppEvent::HookRepair { feedback, ack, .. } => {
+                self.fold_hook_repair(turn, feedback, ack).await;
+            }
+            other => self.handle_bus_event(&other, turn).await,
+        }
+    }
+
+    /// Fold the response so far and the labelled, untrusted check report into the stored
+    /// conversation, durably, then acknowledge. A failed save leaves no feedback row and tells the
+    /// producer, which then makes no repair request. A request whose turn was stopped (the
+    /// producer dropped its receiver) folds nothing.
+    async fn fold_hook_repair(
+        &self,
+        turn: &mut AssistantTurnBuffer,
+        feedback: String,
+        ack: crate::domain::models::hooks::RepairAck,
+    ) {
+        if ack.is_closed() {
+            return;
+        }
+        self.commit_assistant_turn(turn, &StopReason::EndTurn).await;
+        turn.clear();
+        let mut conversation = self.conversation.lock().await;
+        conversation.messages.push(ChatMessage {
+            id: generate_message_id(),
+            role: MessageRole::User,
+            content: feedback,
+            created_at: crate::domain::models::session_meta::now_unix(),
+            synthetic: true,
+            ..Default::default()
+        });
+        conversation.updated_at = crate::domain::models::session_meta::now_unix();
+        let saved = self
+            .core
+            .storage
+            .save_conversation(&conversation)
+            .await
+            .map_err(|_| ());
+        if saved.is_err() {
+            conversation.messages.pop();
+        } else {
+            // Told to every attached client through the ordinary notice fan-out (no new frame).
+            let notice = AppEvent::SystemNotice {
+                conversation_id: None,
+                level: crate::domain::models::NoticeLevel::Advisory,
+                message: "The end-of-turn check did not pass: asking the agent to repair it once (the check's report is in the history as a labelled, untrusted entry).".to_owned(),
+            };
+            drop(conversation);
+            self.handle_bus_event(&notice, turn).await;
+            let _ = ack.send(saved);
+            return;
+        }
+        drop(conversation);
+        let _ = ack.send(saved);
+    }
+
     /// Drain the events sent before the driver joined, then settle this turn.
     pub(super) async fn finish_operator_fence(
         &self,
@@ -72,7 +133,7 @@ impl AttachServer {
         let queued = domain_rx.len();
         for _ in 0..queued {
             if let Some(event) = domain_rx.recv().await {
-                self.handle_bus_event(&event, turn).await;
+                self.pump_event(event, turn).await;
             }
         }
         if !turn.is_empty() {

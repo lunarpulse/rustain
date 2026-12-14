@@ -745,12 +745,8 @@ pub async fn run_turn_recorded(
     let hooks = match HOOKS.try_with(Clone::clone) {
         Ok(HookScope::Active(hooks)) => Some(hooks),
         Ok(HookScope::Refused(reason)) => {
-            let _ = event_tx.send(AppEvent::SystemNotice {
-                // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.2b 2br AC1 — the turn producer's own channel carries its single hook-registration refusal; no provider request was made
-                conversation_id: Some(conversation_id.clone()),
-                level: NoticeLevel::Error,
-                message: format!("{reason}; the turn was not started."),
-            });
+            #[rustfmt::skip]
+            let _ = event_tx.send(AppEvent::SystemNotice { conversation_id: Some(conversation_id.clone()), level: NoticeLevel::Error, message: format!("{reason}; the turn was not started.") }); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.2b 2br AC1 — the turn producer's own channel carries its single hook-registration refusal; no provider request was made
             return;
         }
         Err(_) => None,

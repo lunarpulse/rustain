@@ -983,51 +983,54 @@ impl RustainAcpAgent {
             self.child_cleanup.clone(),
             turn::REQUESTED_EFFORT.scope(
                 requested_effort,
-                turn::with_hooks(hook_scope, turn::run_turn_recorded(
-                    provider,
-                    messages,
-                    options,
-                    event_tx,
-                    security,
-                    tools.clone(),
-                    tool_scheduler.clone(),
-                    conversation.id.clone(),
-                    storage.clone(),
-                    conversation.capture(),
-                    activation_set,
-                    // Story 19.28 AC5 / A16 item 1 — proven-correct `None`, stated
-                    // rather than left silent. Measured at implementation and
-                    // re-measured at the 2026-09-13 code review: `grep -n
-                    // "ActiveAgent\|agent_snapshot\|active_agent" adapters/acp/agent.rs`
-                    // returns ZERO hits — this surface constructs no `ActiveAgent` and
-                    // exposes no field through which a client could supply one, so
-                    // there is no restriction to thread. ⛔ Not an oversight — the
-                    // absence is structural. Load-bearing-ness is proved by mutant
-                    // AC5(b), not by this comment: a fabricated `Some([Read])` here
-                    // turns this surface's existing suite RED.
-                    None,
-                    turn_cancel.clone(),
-                    ledger,
-                    resolved,
-                    None,
-                    0,
-                    None,
-                    session_key.clone(),
-                    TurnOrigin::Acp {
-                        session_id: session_key.clone(),
-                    },
-                    // Story 18.4a scope boundary, ⚑ stated rather than left silent: the
-                    // ACP surface holds **no** `ContextPort` reference at all, so no
-                    // peer-origin context can enter an ACP turn and there is no bundle
-                    // to derive a taint bit from. ⛔ Not an oversight — peer context
-                    // injects on the local operator's interactive turn and nowhere
-                    // else, which is what FR151 asks for.
-                    false,
-                    Some(skill_activator),
-                    None,
-                    recording,
-                    route,
-                )),
+                turn::with_hooks(
+                    hook_scope,
+                    turn::run_turn_recorded(
+                        provider,
+                        messages,
+                        options,
+                        event_tx,
+                        security,
+                        tools.clone(),
+                        tool_scheduler.clone(),
+                        conversation.id.clone(),
+                        storage.clone(),
+                        conversation.capture(),
+                        activation_set,
+                        // Story 19.28 AC5 / A16 item 1 — proven-correct `None`, stated
+                        // rather than left silent. Measured at implementation and
+                        // re-measured at the 2026-09-13 code review: `grep -n
+                        // "ActiveAgent\|agent_snapshot\|active_agent" adapters/acp/agent.rs`
+                        // returns ZERO hits — this surface constructs no `ActiveAgent` and
+                        // exposes no field through which a client could supply one, so
+                        // there is no restriction to thread. ⛔ Not an oversight — the
+                        // absence is structural. Load-bearing-ness is proved by mutant
+                        // AC5(b), not by this comment: a fabricated `Some([Read])` here
+                        // turns this surface's existing suite RED.
+                        None,
+                        turn_cancel.clone(),
+                        ledger,
+                        resolved,
+                        None,
+                        0,
+                        None,
+                        session_key.clone(),
+                        TurnOrigin::Acp {
+                            session_id: session_key.clone(),
+                        },
+                        // Story 18.4a scope boundary, ⚑ stated rather than left silent: the
+                        // ACP surface holds **no** `ContextPort` reference at all, so no
+                        // peer-origin context can enter an ACP turn and there is no bundle
+                        // to derive a taint bit from. ⛔ Not an oversight — peer context
+                        // injects on the local operator's interactive turn and nowhere
+                        // else, which is what FR151 asks for.
+                        false,
+                        Some(skill_activator),
+                        None,
+                        recording,
+                        route,
+                    ),
+                ),
             ),
         ));
         drop(tools);
@@ -1237,6 +1240,55 @@ impl RustainAcpAgent {
                                 }
                             }
                         },
+                        // Story 23.2b (2br): the turn's end-of-turn check failed an assertion; its producer
+                        // asks this history owner to fold the response so far and the labelled, untrusted
+                        // feedback, durably, before its one repair request. A request whose turn was already
+                        // stopped (the producer dropped its receiver) folds nothing. A failed save leaves
+                        // the first response in the history (it was said) but no feedback row.
+                        AppEvent::HookRepair { feedback, ack, .. } => {
+                            if ack.is_closed() {
+                                continue;
+                            }
+                            if !assistant_text.is_empty()
+                                || !assistant_tool_calls.is_empty()
+                                || !assistant_span.is_empty()
+                                || !assistant_replay.is_empty()
+                                || !assistant_notices.is_empty()
+                            {
+                                assistant_messages.push(Self::assistant_message(
+                                    std::mem::take(&mut assistant_text),
+                                    std::mem::take(&mut assistant_tool_calls),
+                                    DomainStopReason::EndTurn,
+                                    std::mem::take(&mut assistant_replay),
+                                    assistant_span.finish(),
+                                    std::mem::take(&mut assistant_notices),
+                                ));
+                                assistant_span = Default::default();
+                            }
+                            let mut row = Self::tool_result_boundary_message();
+                            row.content = feedback;
+                            let mut staged = conversation.clone();
+                            staged.messages.extend(assistant_messages.iter().cloned());
+                            staged.messages.push(row.clone());
+                            staged.updated_at = now_unix();
+                            let saved = tokio::select! {
+                                biased;
+                                _ = turn_cancel.cancelled() => Err(()),
+                                saved = storage.save_conversation(&staged) => saved.map_err(|_| ()),
+                            };
+                            if saved.is_ok() {
+                                assistant_messages.push(row);
+                                let rendered = "Notice: The end-of-turn check did not pass: asking the agent to repair it once (the check's report is in the history as a labelled, untrusted entry).".to_owned();
+                                self.send_session_update(
+                                    session_id.clone(),
+                                    acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(
+                                        acp::ContentBlock::from(rendered),
+                                    )),
+                                )
+                                .await?;
+                            }
+                            let _ = ack.send(saved);
+                        }
                         AppEvent::SystemNotice { level, message, .. } => {
                             if level == crate::domain::models::NoticeLevel::Error {
                                 let rendered = format!("Error: {message}");

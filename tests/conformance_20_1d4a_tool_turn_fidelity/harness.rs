@@ -331,6 +331,7 @@ fn runtime(
     let approval = ApprovalRuntime::new(64, Arc::new(NoOpApprovalPersistence));
     let tool_scheduler = ToolScheduler::new(security.clone(), tools.clone(), approval.clone(), 64);
     Arc::new(DaemonTurnRuntime {
+        hooks: None,
         recipient_context: Arc::new(Default::default()),
         provider,
         app_config: Arc::new(ArcSwap::from_pointee(cfg)),

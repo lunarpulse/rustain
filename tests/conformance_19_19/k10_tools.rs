@@ -159,6 +159,7 @@ pub(super) fn actual_tool_runtime(
     let approval = ApprovalRuntime::new(64, Arc::new(NoOpApprovalPersistence));
     let tool_scheduler = ToolScheduler::new(security.clone(), tools.clone(), approval.clone(), 64);
     Arc::new(DaemonTurnRuntime {
+        hooks: None,
         recipient_context: Arc::new(
             rustain::adapters::daemon::recipient_context::RecipientContextState::default(),
         ),

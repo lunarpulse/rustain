@@ -7,7 +7,7 @@ complete. First use: a "the tests must pass" stop gate.
 Nothing runs unless you register it. There is no bundled hook, no default, no discovery, and nothing a
 workspace, a project layer, `RUSTAIN_CONFIG_DIR`, `--config-file`, an imported profile, an ACP client, the
 model or a peer can add or change. A hook runs for a native `rustain ask` turn and for a **local interactive TUI
-turn** (see "Surfaces"); ACP and the daemon never run one yet.
+turn** (see "Surfaces"), for ACP `session/prompt` turns and for the daemon's attached operator turns.
 
 ## Register a check
 
@@ -147,8 +147,8 @@ turn fails with a message instead of reporting completion.
 |---|---|---|
 | `rustain ask` | yes | as described above |
 | the local TUI | yes, for turns you start in the TUI | see below |
-| ACP agent (`rustain acp`) | no | unchanged: no check runs, no repair |
-| the daemon | no | unchanged: no check runs, no repair |
+| ACP agent (`rustain acp`) | yes, for `session/prompt` turns | `session/cancel` is the turn's cancellation: it stops a running check (whole process tree) before the prompt is answered `cancelled`. Reports use the existing `session/update` chunk types (a failed after-tool report and the repair notice as thought chunks; a non-pass of the end-of-turn check as the usual `Error:` message with stop reason `refusal`). The repair folds the response and the labelled report into the stored session before its one request. No new wire field. |
+| the daemon | attached operator turns (code path present; see below) | channel, cron, peer and A2A turns are unattended and run **no** check, whatever is registered |
 
 ### The local TUI
 

@@ -1766,6 +1766,11 @@ pub fn build_daemon_core(
                     ),
                     approval,
                     workspace: workspace.clone(),
+                    hooks: Some(crate::infrastructure::hooks::HookHost::new(
+                        &workspace,
+                        factory_sandbox.slot(),
+                        &factory_sandbox.session,
+                    )),
                     #[cfg(feature = "mcp")]
                     mcp_task_runtimes,
                 }))
