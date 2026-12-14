@@ -130,11 +130,25 @@ impl Relay {
     async fn install(env: &Env) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let dir = env.data_dir.join("daemons");
-        let socket: PathBuf = std::fs::read_dir(&dir)
-            .expect("daemon socket directory")
-            .map(|entry| entry.expect("entry").path())
-            .find(|path| path.extension().is_some_and(|ext| ext == "sock"))
-            .expect("the daemon's listening socket");
+        // Readiness is the pid file, which is written before the socket is bound: poll for
+        // the socket (bounded) instead of reading the directory once.
+        let end = std::time::Instant::now() + START;
+        let socket: PathBuf = loop {
+            let found = std::fs::read_dir(&dir).ok().and_then(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .find(|path| path.extension().is_some_and(|ext| ext == "sock"))
+            });
+            if let Some(socket) = found {
+                break socket;
+            }
+            assert!(
+                std::time::Instant::now() < end,
+                "the daemon's listening socket"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         let aside = socket.with_extension("real");
         std::fs::rename(&socket, &aside).expect("move the daemon socket aside");
         let mode = std::fs::metadata(&aside)
