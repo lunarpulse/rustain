@@ -9,10 +9,6 @@
 //! Feature-gated roots keep their `#![cfg(...)]` inner attribute, so this binary
 //! compiles in every lane and only the modules whose feature is on carry tests.
 
-#[allow(dead_code, unused_imports)]
-#[path = "../common/mod.rs"]
-mod common;
-
 #[path = "../acp_approval_source.rs"]
 mod acp_approval_source;
 
@@ -21,9 +17,6 @@ mod acp_self_session;
 
 #[path = "../acp_subprocess_no_listener.rs"]
 mod acp_subprocess_no_listener;
-
-#[path = "../conformance_22_5_effort_acp.rs"]
-mod conformance_22_5_effort_acp;
 
 #[path = "../conformance_23_1_acp.rs"]
 mod conformance_23_1_acp;

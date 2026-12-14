@@ -37,6 +37,9 @@ mod daemon_channel_link;
 #[path = "../conformance_23_8_daemon_trace.rs"]
 mod conformance_23_8_daemon_trace;
 
+#[path = "../conformance_22_5_effort_acp.rs"]
+mod conformance_22_5_effort_acp;
+
 #[path = "../conformance_22_5_effort_daemon.rs"]
 mod conformance_22_5_effort_daemon;
 
