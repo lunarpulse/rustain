@@ -51,18 +51,22 @@ if ((${#MISSING[@]})); then
 fi
 
 RUN_DIR=$(mktemp -d)
+# A named RUSTAIN_CONFIG_DIR must hold a config.toml and lie outside every directory the
+# agent's tools can write (the workspace and the temp directory), or the binary refuses it.
+CONFIG_ROOT=$(mktemp -d "${HOME:?}/.rustain-release-smoke.XXXXXX")
 SERVER_PID=""
 cleanup() {
   if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" 2>/dev/null; then
     kill "$SERVER_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
   fi
-  rm -rf "$RUN_DIR"
+  rm -rf "$RUN_DIR" "$CONFIG_ROOT"
 }
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT TERM HUP
 
-mkdir -p "$RUN_DIR/home" "$RUN_DIR/config" "$RUN_DIR/workspace"
+mkdir -p "$RUN_DIR/home" "$RUN_DIR/workspace"
+: >"$CONFIG_ROOT/config.toml"
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
 CARD="$RUN_DIR/agent-card.json"
 LOG="$RUN_DIR/a2a-server.log"
@@ -70,7 +74,7 @@ URL="http://127.0.0.1:${PORT}/.well-known/agent-card.json"
 
 (
   cd "$RUN_DIR/workspace"
-  exec env HOME="$RUN_DIR/home" RUSTAIN_CONFIG_DIR="$RUN_DIR/config" \
+  exec env HOME="$RUN_DIR/home" RUSTAIN_CONFIG_DIR="$CONFIG_ROOT" \
     "$BIN" --serve-a2a="127.0.0.1:${PORT}"
 ) >"$LOG" 2>&1 &
 SERVER_PID=$!
