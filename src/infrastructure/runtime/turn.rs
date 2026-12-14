@@ -1290,6 +1290,9 @@ async fn run_turn_body(
                         StreamChunk::TurnComplete { stop_reason: held_reason }
                             if plan.is_some()
                                 || (stop_hooks.is_some() && *held_reason == StopReason::EndTurn)
+                                || (stop_hooks.is_some()
+                                    && repaired
+                                    && *held_reason == StopReason::MaxTokens)
                     ) {
                         held_terminal = Some(chunk);
                         continue;
@@ -1475,6 +1478,28 @@ async fn run_turn_body(
             }
             _ => parent_trace.clone(),
         };
+        // Hook-gated turn (2br): a held end whose usage could not be settled, or a repaired response that
+        // did not end cleanly, can never be a success: the stop check could not run / did not re-check.
+        if stop_hooks.is_some()
+            && let Some(held) = &held_terminal
+            && (accounting.is_err()
+                || (repaired
+                    && !matches!(
+                        held,
+                        StreamChunk::TurnComplete {
+                            stop_reason: StopReason::EndTurn
+                        }
+                    )))
+        {
+            let why = if accounting.is_err() {
+                "the usage of this response could not be settled, so the check could not run"
+            } else {
+                "the repaired response did not end cleanly, so it was not checked again"
+            };
+            #[rustfmt::skip]
+            let _ = event_tx.send(AppEvent::SystemNotice { conversation_id: Some(conversation_id.clone()), level: NoticeLevel::Error, message: format!("The end-of-turn check did not run ({why}); the turn is not reported as completed.") }); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.2b 2br AC3 — the turn producer's own channel carries its single stop-check notice
+            return;
+        }
         if let Some(terminal) = held_terminal.take()
             && accounting.is_ok()
         {

@@ -979,6 +979,7 @@ impl RustainAcpAgent {
         let hook_scope = hooks
             .as_ref()
             .and_then(crate::infrastructure::hooks::HookHost::scope_for_turn);
+        let hook_gated = matches!(hook_scope, Some(turn::HookScope::Active(_)));
         let turn_handle = tokio::spawn(crate::adapters::stop_signal::CHILD_CLEANUP.scope(
             self.child_cleanup.clone(),
             turn::REQUESTED_EFFORT.scope(
@@ -1051,6 +1052,7 @@ impl RustainAcpAgent {
         // The response's provider-only text, reasoning, call and replay counts.
         let mut assistant_span = crate::domain::models::ResponseSpanBuilder::default();
         let mut assistant_stop_reason = DomainStopReason::EndTurn;
+        let pumped: acp::Result<()> = async {
         loop {
             match mcp_event_rx.try_recv() {
                 Ok(AppEvent::SystemNotice {
@@ -1382,6 +1384,16 @@ impl RustainAcpAgent {
                 }
             }
         }
+        Ok(())
+        }
+        .await;
+        if let Err(error) = pumped {
+            // A failed `session/update` (or permission request) must not leave the producer running
+            // or its checks unjoined: cancel the turn and join it before returning.
+            turn_cancel.cancel();
+            let _ = turn_handle.await;
+            return Err(error);
+        }
         if let Err(join_err) = turn_handle.await {
             tracing::error!("ACP run_turn task panicked: {join_err}");
             if assistant_text.is_empty() && assistant_notices.is_empty() {
@@ -1435,7 +1447,12 @@ impl RustainAcpAgent {
         if turn_cancel.is_cancelled() {
             Ok(acp::StopReason::Cancelled)
         } else {
-            Ok(stop_reason.unwrap_or(acp::StopReason::EndTurn))
+            // A hook-gated turn is answered `end_turn` only on an affirmative completion.
+            Ok(stop_reason.unwrap_or(if hook_gated {
+                acp::StopReason::Refusal
+            } else {
+                acp::StopReason::EndTurn
+            }))
         }
     }
     /// Shared reconstruction for `session/load` and `session/resume` (Tasks 2/3).

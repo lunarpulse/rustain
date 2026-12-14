@@ -4926,6 +4926,7 @@ pub async fn run(
                             // Patch #23: one-shot model fallback when provider rejects agent model (AC6).
                             if matches!(level, crate::domain::models::NoticeLevel::Error)
                                 && state.active_agent_name.is_some()
+                                && !crate::domain::models::hooks::is_hook_notice(&msg)
                             {
                                 if model_fallback::rejects_model(&msg) {
                                     let agent_snap = agent_activator.snapshot(&conversation.id).await;

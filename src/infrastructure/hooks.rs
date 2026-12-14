@@ -43,6 +43,10 @@ pub struct HookHost {
     /// Test-only: the registration location to read instead of the platform one.
     #[cfg(any(test, feature = "test-instrumentation"))]
     location: Option<PathBuf>,
+    /// The hook state of the latest scoped turn, so an owner that aborts the producer (the daemon's
+    /// interrupt) can still stop and join that turn's checks before it announces the stop.
+    active:
+        Arc<parking_lot::Mutex<Option<Arc<crate::domain::services::tool_scheduler::TurnHooks>>>>,
 }
 
 impl HookHost {
@@ -60,6 +64,7 @@ impl HookHost {
             writable_roots: session.scope.writable_roots.clone(),
             #[cfg(any(test, feature = "test-instrumentation"))]
             location: None,
+            active: Arc::default(),
         }
     }
 
@@ -68,6 +73,16 @@ impl HookHost {
     pub fn with_registration_location(mut self, location: PathBuf) -> Self {
         self.location = Some(location);
         self
+    }
+
+    /// Stop and join every check of the latest scoped turn (bounded by the runner): the aborting
+    /// owner calls this before it publishes the turn's stop, so no check outlives the announcement.
+    pub async fn settle_active(&self) -> Result<(), crate::domain::ports::HookUnsettled> {
+        let hooks = self.active.lock().take();
+        match hooks {
+            Some(hooks) => hooks.runner().stop_and_join().await,
+            None => Ok(()),
+        }
     }
 
     /// The hook scope for one turn: `None` when the operator registered nothing (the turn
@@ -106,9 +121,11 @@ impl HookHost {
         .map_err(|error| error.to_string());
         match resolved {
             Ok(None) => None,
-            Ok(Some(runner)) => Some(HookScope::Active(
-                crate::domain::services::tool_scheduler::TurnHooks::new(runner),
-            )),
+            Ok(Some(runner)) => {
+                let hooks = crate::domain::services::tool_scheduler::TurnHooks::new(runner);
+                *self.active.lock() = Some(Arc::clone(&hooks));
+                Some(HookScope::Active(hooks))
+            }
             Err(reason) => Some(HookScope::Refused(reason)),
         }
     }
@@ -152,6 +169,12 @@ fn resolve_at(
         }
         Err(error) => return Err(error.into()),
     };
+    // Absence is proved first and cheaply: with no registration nothing else is looked at, so a
+    // turn with no hook costs one lookup and can never newly fail (a vanished workspace included).
+    // A present registration is validated in full below.
+    let Some(text) = crate::adapters::hooks::read_source(&path)? else {
+        return Ok(None);
+    };
     let workspace = std::fs::canonicalize(workspace)
         .map_err(|_| HooksError::Setup("hooks: the workspace could not be resolved".into()))?;
     let protected = protected_locations(trusted_files);
@@ -175,9 +198,11 @@ fn resolve_at(
             ))
         };
     }
-    let Some(registry) = crate::adapters::hooks::load_registry(&path, &guard)? else {
+    let registry = crate::adapters::hooks::HookRegistry::parse(&text, &guard)?;
+    // A file that registers nothing arms nothing.
+    if registry.is_empty() {
         return Ok(None);
-    };
+    }
     let runner = ConfinedHookRunner::new(registry, sandbox, workspace, protected)
         .map_err(|_| HooksError::Setup("hooks: the workspace could not be inspected".into()))?;
     Ok(Some(Arc::new(runner)))
@@ -190,6 +215,19 @@ mod tests {
 
     fn sandbox() -> Arc<dyn SandboxManager> {
         Arc::new(crate::adapters::sandbox::NoOpSandbox)
+    }
+
+    #[test]
+    fn with_no_registration_a_vanished_workspace_never_refuses_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("vanished-workspace");
+        let missing = dir.path().join("nope/hooks.toml");
+        assert!(
+            resolve_at(Ok(missing), &gone, sandbox(), &[], &[])
+                .unwrap()
+                .is_none(),
+            "absence is proved first; the workspace is never looked at"
+        );
     }
 
     #[test]
