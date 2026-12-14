@@ -2097,6 +2097,65 @@ mod turn_tests {
         }
     }
 
+    /// R12 (RR-1): a request that carries an operator instruction is offered only to the
+    /// provider the operator saw: after a definite pre-send failure of the current target an
+    /// ordinary request moves to the replacement, a pinned (addressed) one stops.
+    #[tokio::test]
+    async fn an_addressed_open_is_never_offered_to_a_replacement_provider() {
+        for pinned in [false, true] {
+            let a = Script::new(
+                "a",
+                vec![Err(|| ProviderError::ConnectFailed("refused".into()))],
+            );
+            let b = Script::new("b", vec![answer()]);
+            let plan = vec![
+                PlannedTarget {
+                    target: ModelTarget::new("a", "m"),
+                    provider: a.clone(),
+                    context_window: Some(100_000),
+                },
+                PlannedTarget {
+                    target: ModelTarget::new("b", "m"),
+                    provider: b.clone(),
+                    context_window: Some(100_000),
+                },
+            ];
+            let mut routing = ChildRouting::new(
+                plan,
+                &ChildRoute {
+                    role: "r".into(),
+                    session_id: "sess".into(),
+                    targets: Vec::new(),
+                },
+                None,
+                ModelTier::CheapAgentic,
+                0,
+                true,
+            );
+            routing.pin_current_target = pinned;
+            let (events, _rx) = crate::infrastructure::runtime::event_bus::EventBus::new(16);
+            let mut options = CompletionOptions {
+                reasoning: Default::default(),
+                session_id: None,
+                model: "m".into(),
+                max_tokens: 10,
+                system_prompt: String::new(),
+                temperature: None,
+                tools: Vec::new(),
+            };
+            let result = routing
+                .open(&[], &mut options, &events, &CancellationToken::new())
+                .await;
+            if pinned {
+                assert!(result.is_err(), "a pinned open stops at the first target");
+                assert_eq!(b.count(), 0, "the replacement never sees the instruction");
+            } else {
+                assert!(result.is_ok(), "an ordinary open fails over");
+                assert_eq!(b.count(), 1);
+            }
+        }
+    }
+
     /// An answer whose serving transport established `output` completion tokens.
     fn measured_answer(output: u32) -> Open {
         Ok(vec![

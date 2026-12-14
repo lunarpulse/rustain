@@ -46,8 +46,9 @@ use rustain::domain::services::tool_scheduler::ToolScheduler;
 use rustain::infrastructure::runtime::event_bus::EventBus;
 use rustain::infrastructure::subagent::session_history::{SessionHistory, VisitError, hash_body};
 use rustain::infrastructure::subagent::{
-    ENGAGE_SETTLE_HEADROOM, LocalEngageCommand, LocalEngageStatus, LocalEngageTarget,
-    LocalMessageBus, NodeJournal, NodeTree, SubagentSpool, current_host_binding,
+    DaemonSingletonLock, ENGAGE_SETTLE_HEADROOM, LocalEngageCommand, LocalEngageStatus,
+    LocalEngageTarget, LocalMessageBus, NodeJournal, NodeRecovery, NodeTree, SubagentSpool,
+    current_host_binding, current_host_id,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -843,6 +844,323 @@ async fn near_cap_journal_just_over_the_bound_refuses_without_touching_the_worke
         assert_eq!(obligations, 0, "no obligation row is left pending");
         assert!(rig.journal_len() <= JOURNAL_BUDGET);
         rig.assert_journal_holds_no_instruction();
+    })
+    .await
+    .unwrap();
+}
+
+// ---------------------------------------------------------------------------------------
+// Restart interleavings: the process stops after ANY journal line of a real session, with or
+// without a storage fault earlier in it, and restarts on what is durable.
+// ---------------------------------------------------------------------------------------
+
+/// What the durable rows of one session prove about the instruction and its obligation.
+struct Prefix {
+    accepted: bool,
+    settled_obligation: bool,
+    states: Vec<String>,
+}
+
+impl Prefix {
+    fn read(bytes: &[u8], target: &LocalEngageTarget, correlation: &CorrelationId) -> Self {
+        let correlation = serde_json::to_value(correlation).unwrap();
+        let attempt = serde_json::to_value(&target.attempt).unwrap();
+        let mut records = Vec::new();
+        for line in bytes.split(|byte| *byte == b'\n') {
+            // A torn final line is not part of what is durable.
+            let Ok(entry) = serde_json::from_slice::<serde_json::Value>(line) else {
+                continue;
+            };
+            match entry["record"]["kind"].as_str() {
+                Some("batch") => records.extend(
+                    entry["record"]["payload"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default(),
+                ),
+                _ => records.push(entry["record"].clone()),
+            }
+        }
+        let mut prefix = Self {
+            accepted: false,
+            settled_obligation: false,
+            states: Vec::new(),
+        };
+        for record in records {
+            let payload = &record["payload"];
+            match record["kind"].as_str() {
+                Some("obligation_accepted")
+                    if payload["correlation_id"] == correlation && payload["node"] == attempt =>
+                {
+                    prefix.accepted = true;
+                }
+                Some("obligation_discharged" | "obligation_violation")
+                    if payload["correlation_id"] == correlation && payload["node"] == attempt =>
+                {
+                    prefix.settled_obligation = true;
+                }
+                Some("room")
+                    if payload["event"] == "local_engagement"
+                        && payload["correlation"] == correlation
+                        && payload["attempt"] == attempt =>
+                {
+                    prefix
+                        .states
+                        .push(payload["receipt"]["state"].as_str().unwrap().to_owned());
+                }
+                _ => {}
+            }
+        }
+        prefix
+    }
+
+    fn has(&self, state: &str) -> bool {
+        self.states.iter().any(|seen| seen == state)
+    }
+
+    /// Recovery restores the obligation as pending unless it is already settled in the
+    /// journal or the receipt chain proves the instruction never reached the worker
+    /// (`recovery_proves_settled`) or was fulfilled.
+    fn expects_pending_obligation(&self) -> bool {
+        self.accepted && !self.settled_obligation && self.has("attached") && !self.has("replied")
+    }
+}
+
+impl Rig {
+    /// Restarts the process after every journal line (and with every next line torn) of the
+    /// finished session, in place over the same workspace, and checks what the new process
+    /// may claim: the receipt is never live and never replayed, a committed reply stays
+    /// exact, an obligation is never silently dropped or settled twice, the startup pass is
+    /// idempotent, and no instruction text reaches the journal.
+    async fn assert_every_restart_point_is_honest(
+        &self,
+        command: &LocalEngageCommand,
+    ) -> std::collections::BTreeSet<&'static str> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut pending_seen = false;
+        let path = self.journal.path().to_path_buf();
+        let full = std::fs::read(&path).expect("journal bytes");
+        let lines: Vec<&[u8]> = full.split_inclusive(|byte| *byte == b'\n').collect();
+        let root = self.workspace.path();
+        for keep in 0..=lines.len() {
+            let torn = (keep < lines.len()).then(|| &lines[keep][..lines[keep].len() / 2]);
+            for fragment in [None, torn] {
+                let mut bytes: Vec<u8> = lines[..keep].concat();
+                if let Some(fragment) = fragment {
+                    bytes.extend_from_slice(fragment);
+                }
+                let label = format!("after {keep} lines (torn next: {})", fragment.is_some());
+                std::fs::write(&path, &bytes).expect("rewrite journal prefix");
+                let prefix = Prefix::read(&bytes, &self.target, &command.correlation);
+
+                let journal = Arc::new(NodeJournal::open_workspace(root).await.unwrap());
+                let host = current_host_binding(root);
+                let tree = Arc::new(
+                    NodeTree::new()
+                        .with_journal(journal.clone())
+                        .with_host_binding(host.clone()),
+                );
+                for pass in 1..=2 {
+                    let singleton = DaemonSingletonLock::try_acquire(root).await.unwrap();
+                    NodeRecovery::reconcile(&journal, &tree, &singleton, &current_host_id(root))
+                        .await
+                        .unwrap_or_else(|error| panic!("{label}: recovery pass {pass}: {error}"));
+                }
+                let history = SessionHistory::new(
+                    journal.clone(),
+                    Arc::new(FileSystemArtifactStore::new(root)),
+                    host,
+                );
+
+                // The receipt: never live, never replayed.
+                let status = match history
+                    .engage_status(&self.target, &command.correlation)
+                    .await
+                {
+                    Ok(status) => status,
+                    // A torn tail fails the Visit projection closed until the next ordinary
+                    // append repairs it (the receipt then reads as Unknown to the operator);
+                    // the receipt itself is never claimed live.
+                    Err(VisitError::Storage(message))
+                        if fragment.is_some()
+                            && message.contains("incomplete Visit journal revision") =>
+                    {
+                        journal
+                            .append(JournalRecord::AliasBound {
+                                node: self.target.attempt.clone(),
+                                alias: "torn-tail-repair".into(),
+                            })
+                            .await
+                            .unwrap();
+                        history
+                            .engage_status(&self.target, &command.correlation)
+                            .await
+                            .unwrap()
+                    }
+                    Err(error) => panic!("{label}: {error:?}"),
+                };
+                seen.insert(match &status {
+                    None => "none",
+                    Some(LocalEngageStatus::Unknown) => "unknown",
+                    Some(LocalEngageStatus::Replied { .. }) => "replied",
+                    Some(LocalEngageStatus::Refused { .. }) => "refused",
+                    Some(_) => "live",
+                });
+                match (&status, prefix.has("recorded")) {
+                    (None, false) => {}
+                    (Some(LocalEngageStatus::Replied { .. }), true) => {
+                        assert!(prefix.has("replied"), "{label}: Replied without its row");
+                        let detail = history
+                            .engage_reply_detail(&self.target, &command.correlation)
+                            .await
+                            .unwrap()
+                            .unwrap_or_else(|| panic!("{label}: a Replied receipt reads"));
+                        assert_eq!(detail.text, REPLY, "{label}: the exact committed reply");
+                    }
+                    (
+                        Some(LocalEngageStatus::Unknown | LocalEngageStatus::Refused { .. }),
+                        true,
+                    ) => {
+                        assert!(!prefix.has("replied"), "{label}: a committed reply is lost");
+                    }
+                    other => panic!("{label}: a restarted receipt may not be {other:?}"),
+                }
+                if status.is_some() {
+                    let bus = CountingBus {
+                        inner: LocalMessageBus::new(
+                            (*tree).clone(),
+                            Arc::new(RelationshipDeliveryPolicy),
+                        ),
+                        handoffs: AtomicUsize::new(0),
+                    };
+                    let again = history
+                        .engage_submit(command.clone(), &tree, &bus, &self.writer)
+                        .await
+                        .unwrap();
+                    assert_eq!(Some(again), status, "{label}: a known correlation answers");
+                    assert_eq!(bus.handoffs(), 0, "{label}: no second handoff");
+                }
+
+                // The obligation: pending exactly when nothing settled it.
+                let pending = tree
+                    .journal_obligation_violations(&self.target.attempt)
+                    .await
+                    .unwrap()
+                    .contains(&command.correlation);
+                pending_seen |= pending;
+                assert_eq!(
+                    pending,
+                    prefix.expects_pending_obligation(),
+                    "{label}: pending obligation (rows {:?}, accepted {})",
+                    prefix.states,
+                    prefix.accepted
+                );
+                let rows = journal.load().await.expect("every row parses");
+                let settlements = count_rows(&rows, |record| {
+                    matches!(
+                        record,
+                        JournalRecord::ObligationDischarged { .. }
+                            | JournalRecord::ObligationViolation { .. }
+                    )
+                });
+                assert!(settlements <= 1, "{label}: one settlement at most");
+            }
+        }
+        // Leave the full journal behind for the caller's own assertions.
+        std::fs::write(&path, &full).expect("restore the journal");
+        assert!(
+            pending_seen,
+            "some restart point must exercise a restored pending obligation"
+        );
+        seen
+    }
+
+    /// The worker's status stream has ended (any terminal outcome).
+    async fn worker_ended(&mut self) {
+        while self.handle.status_rx.recv().await.is_some() {}
+    }
+}
+
+#[tokio::test]
+async fn a_restart_after_any_line_of_a_replied_session_is_honest() {
+    tokio::time::timeout(HANG_BACKSTOP, async {
+        let (mut rig, first) = Rig::start().await;
+        let command = rig.command("crash-replied");
+        let second = rig.attach(&command, first).await;
+        second.send(final_reply()).unwrap();
+        rig.finish().await;
+        let seen = rig.assert_every_restart_point_is_honest(&command).await;
+        assert_eq!(
+            seen,
+            ["none", "replied", "unknown"].into_iter().collect(),
+            "the replay covers an unrecorded, an unknown and a replied receipt"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_restart_after_any_line_of_a_killed_attached_session_is_honest() {
+    tokio::time::timeout(HANG_BACKSTOP, async {
+        let (mut rig, first) = Rig::start().await;
+        let command = rig.command("crash-killed");
+        let _held = rig.attach(&command, first).await;
+        rig.registry
+            .cascade_kill(&rig.target.attempt, std::time::Duration::from_secs(5))
+            .await
+            .expect("the kill is confirmed");
+        rig.worker_ended().await;
+        let status = rig
+            .history
+            .engage_status(&rig.target, &command.correlation)
+            .await
+            .unwrap();
+        assert_ne!(
+            status
+                .as_ref()
+                .map(|status| matches!(status, LocalEngageStatus::Replied { .. })),
+            Some(true),
+            "a killed worker never replies"
+        );
+        let seen = rig.assert_every_restart_point_is_honest(&command).await;
+        assert!(
+            seen.contains("unknown") && !seen.contains("replied"),
+            "{seen:?}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_storage_fault_mid_session_then_a_restart_never_claims_a_reply_or_loses_the_obligation() {
+    tokio::time::timeout(HANG_BACKSTOP, async {
+        let (mut rig, first) = Rig::start().await;
+        let command = rig.command("crash-fault");
+        let second = rig.attach(&command, first).await;
+        // The journal's lock file becomes a directory: every later append is refused
+        // before a byte is written.
+        let lock = rig.journal.path().with_extension("lock");
+        let _ = std::fs::remove_file(&lock);
+        std::fs::create_dir(&lock).expect("break the lock path");
+        second.send(final_reply()).unwrap();
+        rig.worker_ended().await;
+        let status = rig
+            .history
+            .engage_status(&rig.target, &command.correlation)
+            .await
+            .unwrap();
+        assert!(
+            !matches!(status, Some(LocalEngageStatus::Replied { .. })),
+            "a reply that could not be committed is never claimed: {status:?}"
+        );
+        std::fs::remove_dir(&lock).expect("heal the lock path");
+        let seen = rig.assert_every_restart_point_is_honest(&command).await;
+        assert!(
+            seen.contains("unknown") && !seen.contains("replied"),
+            "{seen:?}"
+        );
     })
     .await
     .unwrap();

@@ -443,3 +443,46 @@ fn k8_rustc_line_is_the_compiler_cargo_selected() {
         cargo_selected_rustc_version()
     );
 }
+
+/// engage-landing AC1 (off identity): a build without `local-engage` (the default build and
+/// `--features session-visit`) compiles none of the Engage items. The binary is read as bytes:
+/// a debug binary keeps symbol and source-path strings, and a positive control proves they
+/// are present, so an empty result cannot come from a stripped file.
+#[cfg(not(feature = "local-engage"))]
+#[test]
+fn a_build_without_local_engage_contains_no_engage_symbol() {
+    let bytes = std::fs::read(env!("CARGO_BIN_EXE_rustain")).expect("the rustain binary");
+    let contains = |needle: &str| {
+        bytes
+            .windows(needle.len())
+            .any(|window| window == needle.as_bytes())
+    };
+    assert!(
+        contains("mark_tainted") && contains("NodeTree"),
+        "positive control: the binary must keep symbol names (build it with the test profile)"
+    );
+    for symbol in [
+        "agent_engagement",
+        "subagent/local_engagement",
+        "EngageEditor",
+        "deliver_operator_instruction",
+        "ChildEngagement",
+        "SendLocalEngagement",
+        "OperatorDispatchGate",
+        "LocalEngagementView",
+        "EngageRegistry",
+        "engage_submit",
+    ] {
+        assert!(
+            !contains(symbol),
+            "{symbol} is compiled into a build without local-engage"
+        );
+    }
+    let version = binary_version_output();
+    assert!(
+        value_of(&version, "not built")
+            .split(", ")
+            .any(|name| name == "local-engage"),
+        "{version}"
+    );
+}

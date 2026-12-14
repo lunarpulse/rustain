@@ -6817,6 +6817,10 @@ mod tests {
     #[cfg(feature = "local-engage")]
     #[async_trait::async_trait]
     impl StreamingProvider for HeldEngagementProvider {
+        fn default_context_window(&self, _model: &str) -> Option<u32> {
+            Some(100_000)
+        }
+
         async fn stream_completion(
             &self,
             messages: Vec<Message>,
@@ -7066,6 +7070,666 @@ mod tests {
                     }
                 }
             }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Counts every usage-ledger append: one per admitted provider attempt of a routed child.
+    #[cfg(feature = "local-engage")]
+    #[derive(Default)]
+    struct CountingLedger(std::sync::atomic::AtomicUsize);
+
+    #[cfg(feature = "local-engage")]
+    #[async_trait::async_trait]
+    impl crate::domain::ports::UsageLedgerPort for CountingLedger {
+        async fn append(
+            &self,
+            _entry: crate::domain::models::UsageLedgerEntry,
+        ) -> Result<(), crate::domain::errors::StorageError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        async fn read_session(
+            &self,
+            _: &str,
+        ) -> Result<Vec<crate::domain::models::UsageLedgerEntry>, crate::domain::errors::StorageError>
+        {
+            Ok(Vec::new())
+        }
+        async fn read_since(
+            &self,
+            _: i64,
+            _: crate::domain::ports::LedgerReadMode,
+        ) -> Result<Vec<crate::domain::models::UsageLedgerEntry>, crate::domain::errors::StorageError>
+        {
+            Ok(Vec::new())
+        }
+    }
+
+    /// An operator instruction does not bypass the routed child's admission: the request that
+    /// carries it is opened through the child's routing like every other (one attempt
+    /// receipt per provider request, instruction request included), reaches the routed
+    /// delegate and settles `Replied`.
+    /// A usage ledger whose SECOND append fails: the tool turn's receipt is written, the
+    /// cancelled addressed attempt's is not.
+    #[cfg(feature = "local-engage")]
+    #[derive(Default)]
+    struct FailSecondAppend(std::sync::atomic::AtomicUsize);
+
+    #[cfg(feature = "local-engage")]
+    #[async_trait::async_trait]
+    impl crate::domain::ports::UsageLedgerPort for FailSecondAppend {
+        async fn append(
+            &self,
+            _entry: crate::domain::models::UsageLedgerEntry,
+        ) -> Result<(), crate::domain::errors::StorageError> {
+            if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                return Err(crate::domain::errors::StorageError::Other(
+                    "disk full".into(),
+                ));
+            }
+            Ok(())
+        }
+        async fn read_session(
+            &self,
+            _: &str,
+        ) -> Result<Vec<crate::domain::models::UsageLedgerEntry>, crate::domain::errors::StorageError>
+        {
+            Ok(Vec::new())
+        }
+        async fn read_since(
+            &self,
+            _: i64,
+            _: crate::domain::ports::LedgerReadMode,
+        ) -> Result<Vec<crate::domain::models::UsageLedgerEntry>, crate::domain::errors::StorageError>
+        {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Blocks inside the provider open of the request that carries an operator instruction.
+    #[cfg(feature = "local-engage")]
+    struct BlockOnInstruction {
+        inner: Arc<dyn StreamingProvider>,
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    #[cfg(feature = "local-engage")]
+    #[async_trait::async_trait]
+    impl StreamingProvider for BlockOnInstruction {
+        fn default_context_window(&self, model: &str) -> Option<u32> {
+            self.inner.default_context_window(model)
+        }
+        async fn stream_completion(
+            &self,
+            messages: Vec<Message>,
+            options: CompletionOptions,
+        ) -> Result<BoxStream<'static, StreamChunk>, crate::domain::errors::ProviderError> {
+            if messages
+                .last()
+                .is_some_and(|m| m.content.starts_with("Local operator instruction"))
+            {
+                self.entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+            self.inner.stream_completion(messages, options).await
+        }
+        async fn abort(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        fn provider_id(&self) -> String {
+            "block-on-instruction".into()
+        }
+        fn list_models(&self) -> Vec<ModelDescriptor> {
+            vec![]
+        }
+        async fn health_check(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        async fn connectivity_probe(
+            &self,
+        ) -> Result<crate::domain::ports::ProbeOutcome, crate::domain::errors::ProviderError>
+        {
+            Ok(crate::domain::ports::ProbeOutcome {
+                latency: std::time::Duration::ZERO,
+            })
+        }
+    }
+
+    /// R12-M2: cancelling the child while its addressed routed open is in flight joins the
+    /// dropped attempt's receipt write BEFORE the terminal state is published, and an append
+    /// failure turns the published result into Failed (never a silent Cancelled).
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn a_cancelled_addressed_routed_open_joins_its_receipt_and_surfaces_an_append_failure() {
+        use crate::adapters::artifact::FileSystemArtifactStore;
+        use crate::domain::models::{CorrelationId, StopReason};
+        use crate::domain::ports::RelationshipDeliveryPolicy;
+        use crate::infrastructure::subagent::{
+            LocalEngageCommand, LocalEngageStatus, LocalEngageTarget, LocalMessageBus,
+            current_host_binding,
+        };
+
+        tokio::time::timeout(HANG_BACKSTOP, async {
+            let tmp = tempfile::tempdir().unwrap();
+            tokio::fs::write(tmp.path().join("diagnostic.txt"), "fixture evidence")
+                .await
+                .unwrap();
+            let journal = Arc::new(NodeJournal::open_workspace(tmp.path()).await.unwrap());
+            let host = current_host_binding(tmp.path());
+            let registry = Arc::new(
+                NodeTree::new()
+                    .with_journal(journal.clone())
+                    .with_host_binding(host.clone()),
+            );
+            let history = Arc::new(SessionHistory::new(
+                journal.clone(),
+                Arc::new(FileSystemArtifactStore::new(tmp.path())),
+                host,
+            ));
+            let bus =
+                LocalMessageBus::new((*registry).clone(), Arc::new(RelationshipDeliveryPolicy));
+            let (provider_tx, mut provider_rx) = mpsc::unbounded_channel();
+            let delegate = Arc::new(HeldEngagementProvider {
+                requests: provider_tx,
+            });
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let provider: Arc<dyn StreamingProvider> =
+                Arc::new(PinnedOnly(Arc::new(BlockOnInstruction {
+                    inner: delegate,
+                    entered: entered.clone(),
+                })));
+            let (runner, _, _) = make_runner_with_provider_on_registry(
+                tmp.path(),
+                false,
+                provider,
+                registry.clone(),
+            )
+            .await;
+
+            let runner = runner
+                .with_session_history(history.clone())
+                .with_ledger(Arc::new(FailSecondAppend::default()));
+            let target = LocalEngageTarget {
+                root: "routed-engagement-root".into(),
+                attempt: AgentId::new(),
+            };
+            history.begin(&target.root, &target.attempt).unwrap();
+            let mut spec = isolated_launch_spec("Investigate the diagnostic file.");
+            spec.isolated = false;
+            spec.model_route = Some(crate::domain::models::failover::ChildRoute {
+                role: "search".into(),
+                session_id: "sess".into(),
+                targets: vec![crate::domain::models::ModelTarget::new("a", "m")],
+            });
+            let cancel = CancellationToken::new();
+            let mut handle = runner
+                .launch(spec, cancel.clone(), None, target.attempt.clone())
+                .await
+                .unwrap();
+            let (first, release_first) = provider_rx.recv().await.unwrap();
+            assert_eq!(first.len(), 1);
+            let mut state = registry.status_rx(&target.attempt).await.unwrap();
+            state.wait_for(|s| *s == NodeState::Running).await.unwrap();
+            let command = LocalEngageCommand {
+                target: target.clone(),
+                correlation: CorrelationId::new("routed-operator-instruction"),
+                text: "Only report the cause.".into(),
+            };
+            let writer = CancellationToken::new();
+            assert_eq!(
+                history
+                    .engage_submit(command.clone(), &registry, &bus, &writer)
+                    .await
+                    .unwrap(),
+                LocalEngageStatus::Accepted
+            );
+            release_first
+                .send(vec![
+                    StreamChunk::ToolUse {
+                        id: "diagnostic-read".into(),
+                        name: "Read".into(),
+                        input: serde_json::json!({ "file_path": "diagnostic.txt" }),
+                    },
+                    StreamChunk::TurnComplete {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .unwrap();
+            entered.notified().await;
+            cancel.cancel();
+            let mut last = None;
+            while let Some(status) = handle.status_rx.recv().await {
+                last = Some(status);
+            }
+            assert_eq!(
+                last,
+                Some(NodeState::Failed),
+                "the dropped attempt's receipt write is joined and its append failure surfaces"
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    /// R13-M-E regression: the tool turn's own receipt fails (the ledger rejects every append),
+    /// so the next request cannot open. The pending instruction is closed with a refusal
+    /// BEFORE `Failed` is published; it must not hold its mailbox slot outside the drain.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn a_failed_tool_turn_receipt_closes_a_pending_instruction_before_failed_is_published() {
+        use crate::adapters::artifact::FileSystemArtifactStore;
+        use crate::domain::models::{CorrelationId, StopReason};
+        use crate::domain::ports::RelationshipDeliveryPolicy;
+        use crate::infrastructure::subagent::{
+            LocalEngageCommand, LocalEngageStatus, LocalEngageTarget, LocalMessageBus,
+            current_host_binding,
+        };
+
+        tokio::time::timeout(HANG_BACKSTOP, async {
+            let tmp = tempfile::tempdir().unwrap();
+            tokio::fs::write(tmp.path().join("diagnostic.txt"), "fixture evidence")
+                .await
+                .unwrap();
+            let journal = Arc::new(NodeJournal::open_workspace(tmp.path()).await.unwrap());
+            let host = current_host_binding(tmp.path());
+            let registry = Arc::new(
+                NodeTree::new()
+                    .with_journal(journal.clone())
+                    .with_host_binding(host.clone()),
+            );
+            let history = Arc::new(SessionHistory::new(
+                journal.clone(),
+                Arc::new(FileSystemArtifactStore::new(tmp.path())),
+                host,
+            ));
+            let bus =
+                LocalMessageBus::new((*registry).clone(), Arc::new(RelationshipDeliveryPolicy));
+            let (provider_tx, mut provider_rx) = mpsc::unbounded_channel();
+            let delegate = Arc::new(HeldEngagementProvider {
+                requests: provider_tx,
+            });
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let provider: Arc<dyn StreamingProvider> =
+                Arc::new(PinnedOnly(Arc::new(BlockOnInstruction {
+                    inner: delegate,
+                    entered: entered.clone(),
+                })));
+            let (runner, _, _) = make_runner_with_provider_on_registry(
+                tmp.path(),
+                false,
+                provider,
+                registry.clone(),
+            )
+            .await;
+
+            let runner = runner
+                .with_session_history(history.clone())
+                .with_ledger(Arc::new(BrokenLedger));
+            let target = LocalEngageTarget {
+                root: "routed-engagement-root".into(),
+                attempt: AgentId::new(),
+            };
+            history.begin(&target.root, &target.attempt).unwrap();
+            let mut spec = isolated_launch_spec("Investigate the diagnostic file.");
+            spec.isolated = false;
+            spec.model_route = Some(crate::domain::models::failover::ChildRoute {
+                role: "search".into(),
+                session_id: "sess".into(),
+                targets: vec![crate::domain::models::ModelTarget::new("a", "m")],
+            });
+            let cancel = CancellationToken::new();
+            let mut handle = runner
+                .launch(spec, cancel.clone(), None, target.attempt.clone())
+                .await
+                .unwrap();
+            let (first, release_first) = provider_rx.recv().await.unwrap();
+            assert_eq!(first.len(), 1);
+            let mut state = registry.status_rx(&target.attempt).await.unwrap();
+            state.wait_for(|s| *s == NodeState::Running).await.unwrap();
+            let command = LocalEngageCommand {
+                target: target.clone(),
+                correlation: CorrelationId::new("routed-operator-instruction"),
+                text: "Only report the cause.".into(),
+            };
+            let writer = CancellationToken::new();
+            assert_eq!(
+                history
+                    .engage_submit(command.clone(), &registry, &bus, &writer)
+                    .await
+                    .unwrap(),
+                LocalEngageStatus::Accepted
+            );
+            release_first
+                .send(vec![
+                    StreamChunk::ToolUse {
+                        id: "diagnostic-read".into(),
+                        name: "Read".into(),
+                        input: serde_json::json!({ "file_path": "diagnostic.txt" }),
+                    },
+                    StreamChunk::TurnComplete {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .unwrap();
+            let _ = (&entered, &cancel);
+            let mut last = None;
+            while let Some(status) = handle.status_rx.recv().await {
+                last = Some(status);
+            }
+            assert_eq!(last, Some(NodeState::Failed));
+            assert!(
+                !matches!(
+                    history.engage_cached_status(&target, &command.correlation),
+                    Some(LocalEngageStatus::Accepted | LocalEngageStatus::Recorded) | None
+                ),
+                "the pending instruction is settled before Failed is published"
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Counts the opens that run under the no-ambiguous-resend policy.
+    #[cfg(feature = "local-engage")]
+    struct ResendProbe {
+        inner: Arc<dyn StreamingProvider>,
+        marked: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[cfg(feature = "local-engage")]
+    #[async_trait::async_trait]
+    impl StreamingProvider for ResendProbe {
+        fn default_context_window(&self, model: &str) -> Option<u32> {
+            self.inner.default_context_window(model)
+        }
+        async fn stream_completion(
+            &self,
+            messages: Vec<Message>,
+            options: CompletionOptions,
+        ) -> Result<BoxStream<'static, StreamChunk>, crate::domain::errors::ProviderError> {
+            if crate::adapters::provider::NO_AMBIGUOUS_RESEND
+                .try_with(|on| *on)
+                .unwrap_or(false)
+            {
+                self.marked
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.stream_completion(messages, options).await
+        }
+        async fn abort(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        fn provider_id(&self) -> String {
+            "resend-probe".into()
+        }
+        fn list_models(&self) -> Vec<ModelDescriptor> {
+            vec![]
+        }
+        async fn health_check(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        async fn connectivity_probe(
+            &self,
+        ) -> Result<crate::domain::ports::ProbeOutcome, crate::domain::errors::ProviderError>
+        {
+            Ok(crate::domain::ports::ProbeOutcome {
+                latency: std::time::Duration::ZERO,
+            })
+        }
+    }
+
+    /// R12-M1: an addressed request of a child WITHOUT a route is opened under the same
+    /// no-ambiguous-resend policy as a routed one, so an adapter retry cannot resend the
+    /// instruction under one receipt; ordinary requests are unaffected.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn an_addressed_request_without_a_route_is_never_resent_ambiguously() {
+        use crate::adapters::artifact::FileSystemArtifactStore;
+        use crate::domain::models::{CorrelationId, StopReason};
+        use crate::domain::ports::RelationshipDeliveryPolicy;
+        use crate::infrastructure::subagent::{
+            LocalEngageCommand, LocalEngageStatus, LocalEngageTarget, LocalMessageBus,
+            current_host_binding,
+        };
+
+        tokio::time::timeout(HANG_BACKSTOP, async {
+            let tmp = tempfile::tempdir().unwrap();
+            tokio::fs::write(tmp.path().join("diagnostic.txt"), "fixture evidence")
+                .await
+                .unwrap();
+            let journal = Arc::new(NodeJournal::open_workspace(tmp.path()).await.unwrap());
+            let host = current_host_binding(tmp.path());
+            let registry = Arc::new(
+                NodeTree::new()
+                    .with_journal(journal.clone())
+                    .with_host_binding(host.clone()),
+            );
+            let history = Arc::new(SessionHistory::new(
+                journal.clone(),
+                Arc::new(FileSystemArtifactStore::new(tmp.path())),
+                host,
+            ));
+            let bus =
+                LocalMessageBus::new((*registry).clone(), Arc::new(RelationshipDeliveryPolicy));
+            let (provider_tx, mut provider_rx) = mpsc::unbounded_channel();
+            let delegate = Arc::new(HeldEngagementProvider {
+                requests: provider_tx,
+            });
+            let marked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let provider: Arc<dyn StreamingProvider> = Arc::new(ResendProbe {
+                inner: delegate,
+                marked: marked.clone(),
+            });
+            let (runner, _, _) = make_runner_with_provider_on_registry(
+                tmp.path(),
+                false,
+                provider,
+                registry.clone(),
+            )
+            .await;
+            let runner = runner.with_session_history(history.clone());
+            let target = LocalEngageTarget {
+                root: "routed-engagement-root".into(),
+                attempt: AgentId::new(),
+            };
+            history.begin(&target.root, &target.attempt).unwrap();
+            let mut spec = isolated_launch_spec("Investigate the diagnostic file.");
+            spec.isolated = false;
+            let mut handle = runner
+                .launch(spec, CancellationToken::new(), None, target.attempt.clone())
+                .await
+                .unwrap();
+            let (first, release_first) = provider_rx.recv().await.unwrap();
+            assert_eq!(first.len(), 1);
+            let mut state = registry.status_rx(&target.attempt).await.unwrap();
+            state.wait_for(|s| *s == NodeState::Running).await.unwrap();
+            let command = LocalEngageCommand {
+                target: target.clone(),
+                correlation: CorrelationId::new("routed-operator-instruction"),
+                text: "Only report the cause.".into(),
+            };
+            let writer = CancellationToken::new();
+            assert_eq!(
+                history
+                    .engage_submit(command.clone(), &registry, &bus, &writer)
+                    .await
+                    .unwrap(),
+                LocalEngageStatus::Accepted
+            );
+            release_first
+                .send(vec![
+                    StreamChunk::ToolUse {
+                        id: "diagnostic-read".into(),
+                        name: "Read".into(),
+                        input: serde_json::json!({ "file_path": "diagnostic.txt" }),
+                    },
+                    StreamChunk::TurnComplete {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .unwrap();
+            let (next, release_next) = provider_rx.recv().await.unwrap();
+            assert_eq!(
+                next.last().unwrap().content,
+                format!("Local operator instruction:\n{}", command.text),
+                "the instruction rides the routed child's next request"
+            );
+            release_next
+                .send(vec![
+                    StreamChunk::Text {
+                        content: "The cause is fixture evidence.".into(),
+                        parent_tool_use_id: None,
+                    },
+                    StreamChunk::TurnComplete {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ])
+                .unwrap();
+            let mut completed = false;
+            while let Some(status) = handle.status_rx.recv().await {
+                completed |= status == NodeState::Completed;
+            }
+            assert!(completed);
+            assert!(provider_rx.try_recv().is_err(), "exactly two requests");
+            assert_eq!(
+                marked.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "only the addressed request is opened under the no-ambiguous-resend policy"
+            );
+            assert!(matches!(
+                history.engage_cached_status(&target, &command.correlation),
+                Some(LocalEngageStatus::Replied { .. })
+            ));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn an_addressed_request_of_a_routed_child_is_admitted_and_receipted_like_any_other() {
+        use crate::adapters::artifact::FileSystemArtifactStore;
+        use crate::domain::models::{CorrelationId, StopReason};
+        use crate::domain::ports::RelationshipDeliveryPolicy;
+        use crate::infrastructure::subagent::{
+            LocalEngageCommand, LocalEngageStatus, LocalEngageTarget, LocalMessageBus,
+            current_host_binding,
+        };
+
+        tokio::time::timeout(HANG_BACKSTOP, async {
+            let tmp = tempfile::tempdir().unwrap();
+            tokio::fs::write(tmp.path().join("diagnostic.txt"), "fixture evidence")
+                .await
+                .unwrap();
+            let journal = Arc::new(NodeJournal::open_workspace(tmp.path()).await.unwrap());
+            let host = current_host_binding(tmp.path());
+            let registry = Arc::new(
+                NodeTree::new()
+                    .with_journal(journal.clone())
+                    .with_host_binding(host.clone()),
+            );
+            let history = Arc::new(SessionHistory::new(
+                journal.clone(),
+                Arc::new(FileSystemArtifactStore::new(tmp.path())),
+                host,
+            ));
+            let bus =
+                LocalMessageBus::new((*registry).clone(), Arc::new(RelationshipDeliveryPolicy));
+            let (provider_tx, mut provider_rx) = mpsc::unbounded_channel();
+            let delegate = Arc::new(HeldEngagementProvider {
+                requests: provider_tx,
+            });
+            let provider: Arc<dyn StreamingProvider> = Arc::new(PinnedOnly(delegate));
+            let (runner, _, _) = make_runner_with_provider_on_registry(
+                tmp.path(),
+                false,
+                provider,
+                registry.clone(),
+            )
+            .await;
+            let ledger = Arc::new(CountingLedger::default());
+            let runner = runner
+                .with_session_history(history.clone())
+                .with_ledger(ledger.clone());
+            let target = LocalEngageTarget {
+                root: "routed-engagement-root".into(),
+                attempt: AgentId::new(),
+            };
+            history.begin(&target.root, &target.attempt).unwrap();
+            let mut spec = isolated_launch_spec("Investigate the diagnostic file.");
+            spec.isolated = false;
+            spec.model_route = Some(crate::domain::models::failover::ChildRoute {
+                role: "search".into(),
+                session_id: "sess".into(),
+                targets: vec![crate::domain::models::ModelTarget::new("a", "m")],
+            });
+            let mut handle = runner
+                .launch(spec, CancellationToken::new(), None, target.attempt.clone())
+                .await
+                .unwrap();
+            let (first, release_first) = provider_rx.recv().await.unwrap();
+            assert_eq!(first.len(), 1);
+            let mut state = registry.status_rx(&target.attempt).await.unwrap();
+            state.wait_for(|s| *s == NodeState::Running).await.unwrap();
+            let command = LocalEngageCommand {
+                target: target.clone(),
+                correlation: CorrelationId::new("routed-operator-instruction"),
+                text: "Only report the cause.".into(),
+            };
+            let writer = CancellationToken::new();
+            assert_eq!(
+                history
+                    .engage_submit(command.clone(), &registry, &bus, &writer)
+                    .await
+                    .unwrap(),
+                LocalEngageStatus::Accepted
+            );
+            release_first
+                .send(vec![
+                    StreamChunk::ToolUse {
+                        id: "diagnostic-read".into(),
+                        name: "Read".into(),
+                        input: serde_json::json!({ "file_path": "diagnostic.txt" }),
+                    },
+                    StreamChunk::TurnComplete {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .unwrap();
+            let (next, release_next) = provider_rx.recv().await.unwrap();
+            assert_eq!(
+                next.last().unwrap().content,
+                format!("Local operator instruction:\n{}", command.text),
+                "the instruction rides the routed child's next request"
+            );
+            release_next
+                .send(vec![
+                    StreamChunk::Text {
+                        content: "The cause is fixture evidence.".into(),
+                        parent_tool_use_id: None,
+                    },
+                    StreamChunk::TurnComplete {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ])
+                .unwrap();
+            let mut completed = false;
+            while let Some(status) = handle.status_rx.recv().await {
+                completed |= status == NodeState::Completed;
+            }
+            assert!(completed);
+            assert!(provider_rx.try_recv().is_err(), "exactly two requests");
+            assert_eq!(
+                ledger.0.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "each provider request, the addressed one included, is receipted"
+            );
+            assert!(matches!(
+                history.engage_cached_status(&target, &command.correlation),
+                Some(LocalEngageStatus::Replied { .. })
+            ));
         })
         .await
         .unwrap();
