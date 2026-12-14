@@ -65,6 +65,80 @@ impl Drop for BashExecutionGuard<'_> {
     }
 }
 
+/// One turn's hook state (Story 23.2b, 2br): the operator's runner, the notices its phases
+/// left, and the taint that arrived during the turn. It belongs to the turn, never to the
+/// scheduler: a scheduler is shared by every turn of a surface (a TUI session, an ACP
+/// session, a daemon), so a runner kept on it could be joined or consulted by another turn.
+pub struct TurnHooks {
+    runner: Arc<dyn crate::domain::ports::HookRunner>,
+    /// Operator-facing notices from hook phases (a failed `after_tool` report), drained by the
+    /// turn after each batch. Reported beside the tool result, never inside it.
+    notes: std::sync::Mutex<Vec<String>>,
+    /// Peer-derived material entered this turn's context after the batch's provenance was
+    /// fixed. Monotonic for the turn; read by every later hook admission.
+    tainted: std::sync::atomic::AtomicBool,
+    /// The phases of the checks running now (see [`TurnHooks::run`]).
+    running: std::sync::Mutex<Vec<HookPhase>>,
+}
+
+impl TurnHooks {
+    pub fn new(runner: Arc<dyn crate::domain::ports::HookRunner>) -> Arc<Self> {
+        Arc::new(Self {
+            runner,
+            notes: std::sync::Mutex::new(Vec::new()),
+            tainted: std::sync::atomic::AtomicBool::new(false),
+            running: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Run one check, recording it as in flight while it runs: an interruption that arrives
+    /// meanwhile can then say honestly that a check was stopped before it could pass or fail.
+    pub async fn run(&self, request: HookRequest) -> HookOutcome {
+        struct InFlight<'a>(&'a std::sync::Mutex<Vec<HookPhase>>, HookPhase);
+        impl Drop for InFlight<'_> {
+            fn drop(&mut self) {
+                let mut running = self.0.lock().unwrap();
+                if let Some(at) = running.iter().position(|phase| *phase == self.1) {
+                    running.swap_remove(at);
+                }
+            }
+        }
+        self.running.lock().unwrap().push(request.phase);
+        let _in_flight = InFlight(&self.running, request.phase);
+        self.runner.run(request).await
+    }
+
+    /// The phases of the checks running at this instant.
+    pub fn in_flight(&self) -> Vec<HookPhase> {
+        self.running.lock().unwrap().clone()
+    }
+
+    /// The turn's runner.
+    pub fn runner(&self) -> &Arc<dyn crate::domain::ports::HookRunner> {
+        &self.runner
+    }
+
+    /// Whether the operator registered a check for `phase`.
+    pub fn is_registered(&self, phase: HookPhase) -> bool {
+        self.runner.is_registered(phase)
+    }
+
+    /// Notices the hook phases left since the last call.
+    pub fn take_notes(&self) -> Vec<String> {
+        std::mem::take(&mut *self.notes.lock().unwrap())
+    }
+
+    /// Record that peer-derived material has entered the turn's context.
+    pub fn note_taint(&self) {
+        self.tainted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn tainted(&self) -> bool {
+        self.tainted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 /// Schedules and executes tool calls with lifecycle event broadcast.
 pub struct ToolScheduler {
     security: Arc<dyn SecurityPort>,
@@ -75,13 +149,6 @@ pub struct ToolScheduler {
     progress_tx: RwLock<Option<mpsc::UnboundedSender<ToolProgressEvent>>>,
     /// Cleared for a run that must not write session state (`ask --dry-run`).
     publish_results: std::sync::atomic::AtomicBool,
-    /// The operator's hook runner for the one turn this scheduler serves (Story 23.2a).
-    /// Installed once by a host that explicitly resolved the operator's registration;
-    /// every other scheduler leaves it empty and no hook can run through it.
-    hooks: std::sync::OnceLock<Arc<dyn crate::domain::ports::HookRunner>>,
-    /// Operator-facing notices from hook phases (a failed `after_tool` report), drained by the
-    /// turn after each batch. Reported beside the tool result, never inside it.
-    hook_notes: std::sync::Mutex<Vec<String>>,
     #[cfg(any(test, feature = "test-instrumentation"))]
     approval_resume_change: RwLock<Option<ApprovalResumeChange>>,
 }
@@ -111,8 +178,6 @@ impl ToolScheduler {
             plan_file: RwLock::new(None),
             progress_tx: RwLock::new(None),
             publish_results: std::sync::atomic::AtomicBool::new(true),
-            hooks: std::sync::OnceLock::new(),
-            hook_notes: std::sync::Mutex::new(Vec::new()),
             #[cfg(any(test, feature = "test-instrumentation"))]
             approval_resume_change: RwLock::new(None),
         })
@@ -144,22 +209,6 @@ impl ToolScheduler {
     pub fn withhold_result_publication(&self) {
         self.publish_results
             .store(false, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Install the turn's hook runner. Only a host that resolved the operator's registration
-    /// calls this, once; a second call is ignored (the first runner keeps the turn).
-    pub fn install_hooks(&self, runner: Arc<dyn crate::domain::ports::HookRunner>) {
-        let _ = self.hooks.set(runner);
-    }
-
-    /// The turn's hook runner, if the host installed one.
-    pub(crate) fn hooks(&self) -> Option<&Arc<dyn crate::domain::ports::HookRunner>> {
-        self.hooks.get()
-    }
-
-    /// Notices the hook phases left since the last call.
-    pub(crate) fn take_hook_notes(&self) -> Vec<String> {
-        std::mem::take(&mut *self.hook_notes.lock().unwrap())
     }
 
     pub async fn set_progress_tx(&self, tx: Option<mpsc::UnboundedSender<ToolProgressEvent>>) {
@@ -257,6 +306,7 @@ impl ToolScheduler {
             route,
             None,
             crate::domain::models::TaskCallContext::default(),
+            None,
         )
         .await
     }
@@ -275,10 +325,11 @@ impl ToolScheduler {
         route: Option<crate::domain::models::turn::TurnRoute>,
         bound: Option<ToolExecutionBound<'_>>,
         task_context: crate::domain::models::TaskCallContext,
+        hooks: Option<&Arc<TurnHooks>>,
     ) -> Vec<ToolCall> {
         // Only a batch with an applicable tool hook is serialized; every other batch keeps the
         // scheduler's parallel-safe fast path.
-        let tool_hooks = self.hooks.get().is_some_and(|hooks| {
+        let tool_hooks = hooks.is_some_and(|hooks| {
             hooks.is_registered(HookPhase::BeforeTool) || hooks.is_registered(HookPhase::AfterTool)
         });
         let all_parallel = !tool_hooks
@@ -297,6 +348,7 @@ impl ToolScheduler {
                 let skill = skill_owned.clone();
                 let agent = agent_owned.clone();
                 let task_context = task_context.clone();
+                let hooks = hooks.cloned();
                 futures.push_back(async move {
                     s.run_one(
                         src,
@@ -308,6 +360,7 @@ impl ToolScheduler {
                         route,
                         bound,
                         task_context,
+                        hooks,
                     )
                     .await
                 });
@@ -321,21 +374,22 @@ impl ToolScheduler {
             let mut out = Vec::with_capacity(batch.len());
             for req in batch {
                 let c = cancel.child_token();
-                out.push(
-                    self.clone()
-                        .run_one(
-                            source.clone(),
-                            req,
-                            c,
-                            skill_owned.clone(),
-                            agent_owned.clone(),
-                            provenance,
-                            route,
-                            bound,
-                            task_context.clone(),
-                        )
-                        .await,
-                );
+                let call = self
+                    .clone()
+                    .run_one(
+                        source.clone(),
+                        req,
+                        c,
+                        skill_owned.clone(),
+                        agent_owned.clone(),
+                        provenance,
+                        route,
+                        bound,
+                        task_context.clone(),
+                        hooks.cloned(),
+                    )
+                    .await;
+                out.push(call);
             }
             out
         }
@@ -363,6 +417,7 @@ impl ToolScheduler {
         route: Option<crate::domain::models::turn::TurnRoute>,
         bound: Option<ToolExecutionBound<'_>>,
         task_context: crate::domain::models::TaskCallContext,
+        hooks: Option<Arc<TurnHooks>>,
     ) -> ToolCall {
         #[cfg(any(test, feature = "test-instrumentation"))]
         let mut req = req;
@@ -576,24 +631,28 @@ impl ToolScheduler {
         // the call with one terminal error — no `Executing`, no invocation, no after-tool check.
         // The admission facts are re-read after every wait the check itself introduces, so a mode,
         // taint or restriction change that arrived meanwhile wins over an earlier decision.
-        let tool_hooks = self.hooks.get().cloned();
+        let tool_hooks = hooks;
         let hook_admission: Arc<dyn Fn() -> HookAdmission + Send + Sync> = {
             let security = Arc::clone(&self.security);
             let restricted = skill_restriction.is_some() || agent_restriction.is_some();
-            let tainted = provenance == crate::domain::models::ProvenanceTag::SelfOriginated;
+            let batch_tainted = provenance == crate::domain::models::ProvenanceTag::SelfOriginated;
+            // Taint that arrived after the batch's provenance was fixed (an earlier call of the
+            // same batch returned peer content) is read live, at every admission.
+            let turn_hooks = tool_hooks.clone();
             Arc::new(move || {
+                let tainted = batch_tainted || turn_hooks.as_ref().is_some_and(|h| h.tainted());
                 HookAdmission::evaluate(security.current_mode(), route, tainted, restricted)
             })
         };
-        if let Some(runner) = tool_hooks
+        if let Some(turn_hooks) = tool_hooks
             .as_ref()
-            .filter(|runner| runner.is_registered(HookPhase::BeforeTool))
+            .filter(|hooks| hooks.is_registered(HookPhase::BeforeTool))
         {
             let mut pre_passed = false;
             loop {
                 match (hook_admission(), pre_passed) {
                     (HookAdmission::Eligible, false) => {
-                        let outcome = runner
+                        let outcome = turn_hooks
                             .run(HookRequest {
                                 phase: HookPhase::BeforeTool,
                                 cancel: cancel.clone(),
@@ -777,16 +836,26 @@ impl ToolScheduler {
             );
         }
 
+        // Peer content this call returned is in the turn's context from now on: this call's own
+        // after-check and every later admission of the turn see it.
+        if let (Some(turn_hooks), Ok(out)) = (tool_hooks.as_ref(), &exec)
+            && crate::domain::models::tool_output::result_taints_context(
+                &req.tool_name,
+                out.is_error,
+            )
+        {
+            turn_hooks.note_taint();
+        }
         // Story 23.2b: the operator's after-tool check reports on a real, settled invocation
         // (a tool-reported error included), once. A failure is reported beside the result and
         // never alters it, its error, its attachments or its effects.
-        if let Some(runner) = tool_hooks
+        if let Some(turn_hooks) = tool_hooks
             .as_ref()
-            .filter(|runner| runner.is_registered(HookPhase::AfterTool))
+            .filter(|hooks| hooks.is_registered(HookPhase::AfterTool))
             && !cancel.is_cancelled()
             && !matches!(exec, Err(crate::domain::errors::ToolError::Cancelled))
         {
-            let outcome = runner
+            let outcome = turn_hooks
                 .run(HookRequest {
                     phase: HookPhase::AfterTool,
                     cancel: cancel.clone(),
@@ -798,7 +867,7 @@ impl ToolScheduler {
                 outcome,
                 HookOutcome::Passed | HookOutcome::NotConfigured | HookOutcome::NotApplicable(_)
             ) {
-                self.hook_notes.lock().unwrap().push(format!(
+                turn_hooks.notes.lock().unwrap().push(format!(
                     "{}the after-tool check for {} did not pass: {}",
                     crate::domain::models::hooks::NOTICE_PREFIX,
                     req.tool_name,
@@ -1152,6 +1221,7 @@ mod tests {
                         None,
                         None,
                         ctx,
+                        None,
                     )
                     .await
             }
@@ -1207,6 +1277,7 @@ mod tests {
                 None,
                 None,
                 crate::domain::models::TaskCallContext::default(),
+                None,
             )
             .await;
         assert!(result.is_terminal());
@@ -1256,6 +1327,7 @@ mod tests {
                 None,
                 None,
                 crate::domain::models::TaskCallContext::default(),
+                None,
             )
             .await;
         assert!(matches!(result, ToolCall::Cancelled { reason, .. } if reason == "pre-schedule"));
@@ -1286,6 +1358,7 @@ mod tests {
                     None,
                     None,
                     crate::domain::models::TaskCallContext::default(),
+                    None,
                 )
                 .await
         });
@@ -1325,6 +1398,7 @@ mod tests {
                 bash_active: &BASH_ACTIVE,
             }),
             crate::domain::models::TaskCallContext::default(),
+            None,
         ));
         tokio::time::timeout(Duration::from_secs(10), async {
             while !matches!(
@@ -1627,10 +1701,20 @@ mod tests {
         }
     }
 
-    fn hooked(
-        mode: PermissionMode,
-        runner: Arc<Scripted>,
-    ) -> (Arc<ToolScheduler>, Arc<Probe>, Arc<LiveMode>) {
+    /// A scheduler plus the one turn's hook state a test drives it with.
+    struct Rig {
+        scheduler: Arc<ToolScheduler>,
+        hooks: Arc<TurnHooks>,
+    }
+
+    impl std::ops::Deref for Rig {
+        type Target = Arc<ToolScheduler>;
+        fn deref(&self) -> &Self::Target {
+            &self.scheduler
+        }
+    }
+
+    fn hooked(mode: PermissionMode, runner: Arc<Scripted>) -> (Rig, Arc<Probe>, Arc<LiveMode>) {
         let security = Arc::new(LiveMode(Mutex::new(mode)));
         let tools = Probe::new();
         let scheduler = ToolScheduler::new(
@@ -1639,8 +1723,14 @@ mod tests {
             ApprovalRuntime::new(16, Arc::new(crate::adapters::noop::NoOpApprovalPersistence)),
             16,
         );
-        scheduler.install_hooks(runner);
-        (scheduler, tools, security)
+        (
+            Rig {
+                scheduler,
+                hooks: TurnHooks::new(runner),
+            },
+            tools,
+            security,
+        )
     }
 
     fn request(id: &str) -> ToolCallRequest {
@@ -1652,7 +1742,7 @@ mod tests {
     }
 
     async fn one(
-        scheduler: &Arc<ToolScheduler>,
+        scheduler: &Rig,
         req: ToolCallRequest,
         provenance: crate::domain::models::ProvenanceTag,
         route: Option<crate::domain::models::turn::TurnRoute>,
@@ -1660,6 +1750,7 @@ mod tests {
     ) -> (ToolCall, Vec<ToolCall>) {
         let mut rx = scheduler.subscribe();
         let call = scheduler
+            .scheduler
             .clone()
             .run_one(
                 ApprovalSource::ForegroundTurn {
@@ -1673,6 +1764,7 @@ mod tests {
                 route,
                 None,
                 crate::domain::models::TaskCallContext::default(),
+                Some(scheduler.hooks.clone()),
             )
             .await;
         let mut transitions = Vec::new();
@@ -1838,13 +1930,13 @@ mod tests {
         assert_eq!(kept.output, plain.output);
         assert_eq!(kept.is_error, plain.is_error);
         assert_eq!(kept.images, plain.images);
-        let notes = scheduler.take_hook_notes();
+        let notes = scheduler.hooks.take_notes();
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
             notes[0].contains("after-tool check") && notes[0].contains("post broke"),
             "{notes:?}"
         );
-        assert!(scheduler.take_hook_notes().is_empty(), "drained once");
+        assert!(scheduler.hooks.take_notes().is_empty(), "drained once");
     }
 
     #[tokio::test]
@@ -1902,7 +1994,7 @@ mod tests {
                 "{name}: {:?}",
                 runner.calls()
             );
-            assert!(scheduler.take_hook_notes().is_empty(), "{name}");
+            assert!(scheduler.hooks.take_notes().is_empty(), "{name}");
         }
         // Control for the table: the same failing script blocks an eligible call.
         let runner = Scripted::with(
@@ -1972,8 +2064,9 @@ mod tests {
             let (scheduler, tools, _) = hooked(PermissionMode::Yolo, runner);
             let batch = (0..3).map(|i| request(&format!("t{i}"))).collect();
             let done = scheduler
+                .scheduler
                 .clone()
-                .schedule_with_provenance_and_restriction(
+                .schedule_with_provenance_and_restriction_until(
                     ApprovalSource::ForegroundTurn {
                         conversation_id: "c1".into(),
                     },
@@ -1983,6 +2076,9 @@ mod tests {
                     None,
                     crate::domain::models::ProvenanceTag::UserOriginated,
                     LOCAL,
+                    None,
+                    crate::domain::models::TaskCallContext::default(),
+                    Some(&scheduler.hooks),
                 )
                 .await;
             assert_eq!(done.len(), 3);
@@ -2023,5 +2119,59 @@ mod tests {
         .await;
         assert!(matches!(call, ToolCall::Error { .. }), "{call:?}");
         assert_eq!(tools.executed.load(Ordering::SeqCst), 0);
+    }
+
+    /// Story 23.2b (2br, RR-9): peer content returned by one call of a batch is in the turn's
+    /// context for every later call of that batch, whatever provenance the batch started with.
+    #[tokio::test]
+    async fn peer_content_returned_mid_batch_makes_later_checks_inadmissible() {
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&admitted);
+        let runner = Scripted::with(
+            &[HookPhase::BeforeTool, HookPhase::AfterTool],
+            (HookPhase::BeforeTool, HookOutcome::Passed),
+            move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        let (scheduler, tools, _) = hooked(PermissionMode::Yolo, runner);
+        let batch = vec![
+            ToolCallRequest {
+                id: "peer".into(),
+                tool_name: "a2a__ask".into(),
+                input: serde_json::json!({}),
+            },
+            request("later"),
+        ];
+        let done = scheduler
+            .scheduler
+            .clone()
+            .schedule_with_provenance_and_restriction_until(
+                ApprovalSource::ForegroundTurn {
+                    conversation_id: "c1".into(),
+                },
+                batch,
+                CancellationToken::new(),
+                None,
+                None,
+                user(),
+                LOCAL,
+                None,
+                crate::domain::models::TaskCallContext::default(),
+                Some(&scheduler.hooks),
+            )
+            .await;
+        assert!(
+            done.iter()
+                .all(|call| matches!(call, ToolCall::Success { .. })),
+            "{done:?}"
+        );
+        assert_eq!(tools.executed.load(Ordering::SeqCst), 2, "both calls run");
+        assert_eq!(
+            admitted.load(Ordering::SeqCst),
+            1,
+            "only the first call's before-check was admitted: its own after-check and every check \
+             of the later call saw the peer content"
+        );
     }
 }

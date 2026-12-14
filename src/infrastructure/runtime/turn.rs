@@ -22,7 +22,7 @@ use crate::domain::ports::{
     SecurityPort, StoragePort, StreamingProvider, ToolSetPort, UsageLedgerPort,
 };
 use crate::domain::services::model_router::ResolvedModel;
-use crate::domain::services::tool_scheduler::{ToolExecutionBound, ToolScheduler};
+use crate::domain::services::tool_scheduler::{ToolExecutionBound, ToolScheduler, TurnHooks};
 
 use super::ask_limits::{AskExecution, Interruption, deadline_elapsed, interruptible};
 use super::failover::{Next, TERMINAL_GRACE, TurnRoute, estimated_request_tokens};
@@ -48,6 +48,33 @@ tokio::task_local! {
     /// per-model resolution), scoped around the turn by its driver. Each `task` call carries it
     /// to its child, which resolves it against its own model. Absent means the provider default.
     pub static REQUESTED_EFFORT: crate::domain::models::reasoning::Reasoning;
+}
+
+tokio::task_local! {
+    /// Story 23.2b (2br): the operator's hook state for the ONE turn scoped around it by its
+    /// host (`ask`, the TUI driver, the ACP agent, the daemon runtime). It is the turn's own: a
+    /// scheduler is shared by every turn of a surface, so a runner kept there could be consulted,
+    /// closed or joined by another turn. Absent means no hook can run in this turn. A spawned
+    /// task does not inherit it, so a subagent or a child never reaches the parent's runner.
+    pub static HOOKS: HookScope;
+}
+
+/// What a host scoped around a turn about the operator's hooks (see [`HOOKS`]).
+#[derive(Clone)]
+pub enum HookScope {
+    /// The turn runs under this hook state.
+    Active(Arc<TurnHooks>),
+    /// A registration exists but cannot be proved trustworthy or confined: the turn is refused
+    /// before any provider request, with this operator-facing reason. Never "no hooks".
+    Refused(String),
+}
+
+/// Run one turn with `scope` as its hook state (`None`: the turn runs no hook).
+pub async fn with_hooks<F: Future>(scope: Option<HookScope>, turn: F) -> F::Output {
+    match scope {
+        Some(scope) => HOOKS.scope(scope, turn).await,
+        None => turn.await,
+    }
 }
 
 /// Execute a turn: stream completion, execute tools, loop until EndTurn.
@@ -715,7 +742,19 @@ pub async fn run_turn_recorded(
     recording: Option<TraceRecorder>,
     failover: TurnRoute,
 ) {
-    let hooks = tool_scheduler.hooks().cloned();
+    let hooks = match HOOKS.try_with(Clone::clone) {
+        Ok(HookScope::Active(hooks)) => Some(hooks),
+        Ok(HookScope::Refused(reason)) => {
+            let _ = event_tx.send(AppEvent::SystemNotice {
+                // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.2b 2br AC1 — the turn producer's own channel carries its single hook-registration refusal; no provider request was made
+                conversation_id: Some(conversation_id.clone()),
+                level: NoticeLevel::Error,
+                message: format!("{reason}; the turn was not started."),
+            });
+            return;
+        }
+        Err(_) => None,
+    };
     let notices = event_tx.clone();
     let notice_conversation = conversation_id.clone();
     run_turn_body(
@@ -744,10 +783,11 @@ pub async fn run_turn_recorded(
         ask_execution,
         recording,
         failover,
+        hooks.clone(),
     )
     .await;
-    if let Some(runner) = hooks
-        && let Err(unsettled) = runner.stop_and_join().await
+    if let Some(hooks) = hooks
+        && let Err(unsettled) = hooks.runner().stop_and_join().await
     {
         let _ = notices.send(AppEvent::SystemNotice { // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.2b AC6 — the turn producer's own channel carries its single hook-cleanup failure notice
             conversation_id: Some(notice_conversation),
@@ -802,6 +842,7 @@ async fn run_turn_body(
     mut ask_execution: Option<AskExecution>,
     recording: Option<TraceRecorder>,
     failover: TurnRoute,
+    hooks: Option<Arc<TurnHooks>>,
 ) {
     if options.session_id.as_deref() != Some(conversation_id.as_str()) {
         options.session_id = Some(conversation_id.clone());
@@ -877,12 +918,12 @@ async fn run_turn_body(
         storage.settle_tool_outputs(&conversation_id).await;
     }
     storage.begin_tool_output_turn(&conversation_id).await;
-    // Story 23.2a: the operator's end-of-turn check, present only when the host installed a
-    // runner on this turn's scheduler and the operator registered an `on_stop` check. With
-    // none, the turn below is byte-for-byte the ordinary one.
-    let stop_hooks: Option<Arc<dyn crate::domain::ports::HookRunner>> = tool_scheduler
-        .hooks()
-        .filter(|runner| runner.is_registered(crate::domain::models::hooks::HookPhase::OnStop))
+    // Story 23.2a: the operator's end-of-turn check, present only when the host scoped a hook
+    // runner around this turn and the operator registered an `on_stop` check. With none, the
+    // turn below is byte-for-byte the ordinary one.
+    let stop_hooks: Option<Arc<TurnHooks>> = hooks
+        .as_ref()
+        .filter(|hooks| hooks.is_registered(crate::domain::models::hooks::HookPhase::OnStop))
         .cloned();
     // The one repair a failed assertion may buy per original turn (Story 23.2b).
     let mut repaired = false;
@@ -1929,6 +1970,7 @@ async fn run_turn_body(
                                                 Some(turn_origin.route()),
                                                 tool_bound,
                                                 task_context.clone(),
+                                                hooks.as_ref(),
                                             )
                                             .await
                                     };
@@ -1974,15 +2016,16 @@ async fn run_turn_body(
                                         Some(turn_origin.route()),
                                         tool_bound,
                                         task_context.clone(),
+                                        hooks.as_ref(),
                                     )
                                     .await
                             };
                             if tool_interrupted() {
                                 return false;
                             }
-                            for note in tool_scheduler.take_hook_notes() {
+                            for note in hooks.iter().flat_map(|hooks| hooks.take_notes()) {
                                 #[rustfmt::skip]
-                                let _ = event_tx.send(AppEvent::SystemNotice { conversation_id: Some(conversation_id.clone()), level: NoticeLevel::Warning, message: note }); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.2b AC1 — the turn producer's own channel carries the operator-facing report of a failed after-tool check beside the tool result
+                                let _ = event_tx.send(AppEvent::SystemNotice { conversation_id: Some(conversation_id.clone()), level: NoticeLevel::Advisory, message: note }); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.2b AC1 — the turn producer's own channel carries the operator-facing report of a failed after-tool check beside the tool result
                             }
                             if terminal.iter().any(|call| {
                                 matches!(

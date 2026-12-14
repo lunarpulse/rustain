@@ -258,6 +258,8 @@ struct Producer {
     failed: bool,
     /// Per-turn barrier for the turn's direct OS children (Bash).
     children: Option<crate::adapters::stop_signal::ChildCleanupBarrier>,
+    /// The operator's hook state of this turn (Story 23.2b, 2br), when one was resolved.
+    hooks: Option<std::sync::Arc<crate::domain::services::tool_scheduler::TurnHooks>>,
     steering: SteeringMailbox,
 }
 
@@ -377,6 +379,22 @@ impl TuiTurnLifecycle {
             .expect("registered producer");
         assert_eq!(producer.identity, identity);
         producer.children = Some(children);
+    }
+
+    /// Attach the turn's hook state to exactly this producer: retiring the producer stops and
+    /// joins its checks before the interruption is acknowledged.
+    pub(crate) fn set_hooks(
+        &mut self,
+        conversation_id: &str,
+        identity: u64,
+        hooks: std::sync::Arc<crate::domain::services::tool_scheduler::TurnHooks>,
+    ) {
+        let producer = self
+            .producers
+            .get_mut(conversation_id)
+            .expect("registered producer");
+        assert_eq!(producer.identity, identity);
+        producer.hooks = Some(hooks);
     }
 
     /// The live producer's child-cleanup barrier, only while it is `identity`.
@@ -530,6 +548,7 @@ impl TuiTurnLifecycle {
                 forwarder: Some(forwarder),
                 failed: false,
                 children: None,
+                hooks: None,
                 steering,
             },
         );
@@ -561,9 +580,18 @@ impl TuiTurnLifecycle {
     pub fn retire(&mut self, conversation_id: &str) {
         if let Some(producer) = self.producers.remove(conversation_id) {
             producer.steering.close();
+            // Read before the task is dropped: which checks this interruption reached.
+            let reached = producer
+                .hooks
+                .as_ref()
+                .map(|hooks| hooks.in_flight())
+                .unwrap_or_default();
             producer.cancel.cancel();
             if let Some(task) = producer.task_abort {
                 task.abort();
+            }
+            if let Some(hooks) = &producer.hooks {
+                settle_hooks(hooks, &producer.steering, &reached);
             }
             #[cfg(feature = "session-visit")]
             self.discard_visit_offers(conversation_id);
@@ -708,10 +736,18 @@ impl Drop for TuiTurnLifecycle {
         let mut aborted = false;
         for (_root, producer) in self.producers.drain() {
             producer.steering.close();
+            let reached = producer
+                .hooks
+                .as_ref()
+                .map(|hooks| hooks.in_flight())
+                .unwrap_or_default();
             producer.cancel.cancel();
             if let Some(task) = producer.task_abort {
                 task.abort();
                 aborted = true;
+            }
+            if let Some(hooks) = &producer.hooks {
+                settle_hooks(hooks, &producer.steering, &reached);
             }
             #[cfg(feature = "session-visit")]
             if let Some(history) = history {
@@ -733,6 +769,58 @@ impl Drop for TuiTurnLifecycle {
             }
         }
     }
+}
+
+/// Stop and join every check of an interrupted turn before the interruption is acknowledged
+/// (Story 23.2b, 2br AC6): the caller finalizes the view only after this returns, so the
+/// transcript never says "stopped" while a check's process tree can still be running. The
+/// operator is told honestly what the interruption reached: a check stopped mid-run is neither a
+/// pass nor a failure, and a tree that could not be proved gone is an error, never a quiet stop.
+///
+/// Blocks the calling worker (bounded by the runner's join bound) on a multi-thread runtime,
+/// which is what the TUI runs on. On a current-thread runtime nothing can be waited for
+/// synchronously, so the join runs detached and reports only a failure.
+fn settle_hooks(
+    hooks: &std::sync::Arc<crate::domain::services::tool_scheduler::TurnHooks>,
+    steering: &SteeringMailbox,
+    reached: &[crate::domain::models::hooks::HookPhase],
+) {
+    use crate::domain::models::NoticeLevel;
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    if runtime.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+        let (hooks, steering) = (std::sync::Arc::clone(hooks), steering.clone());
+        runtime.spawn(async move {
+            if let Err(unsettled) = hooks.runner().stop_and_join().await {
+                steering.notice(NoticeLevel::Error, &unsettled_text(unsettled.outstanding));
+            }
+        });
+        return;
+    }
+    let joined = tokio::task::block_in_place(|| runtime.block_on(hooks.runner().stop_and_join()));
+    match joined {
+        Err(unsettled) => {
+            steering.notice(NoticeLevel::Error, &unsettled_text(unsettled.outstanding))
+        }
+        Ok(()) if !reached.is_empty() => {
+            let names: Vec<_> = reached.iter().map(|phase| phase.name()).collect();
+            steering.notice(
+                NoticeLevel::Advisory,
+                &format!(
+                    "Interrupted while the {} check was running: it was stopped and its process tree is gone. It counts as neither passed nor failed.",
+                    names.join(" and ")
+                ),
+            );
+        }
+        Ok(()) => {}
+    }
+}
+
+fn unsettled_text(outstanding: usize) -> String {
+    format!(
+        "{outstanding} hook check(s) could not be proved stopped; the turn is not reported as stopped cleanly."
+    )
 }
 
 /// Wait, bounded, for the usage receipts of calls that were interrupted or

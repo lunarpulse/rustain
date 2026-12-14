@@ -19,6 +19,9 @@ mod render_helpers;
 #[path = "../chat_pane.rs"]
 mod chat_pane;
 
+#[path = "../hooks_2br_tui.rs"]
+mod hooks_2br_tui;
+
 #[path = "../command_palette.rs"]
 mod command_palette;
 

@@ -786,7 +786,14 @@ pub async fn run(
         app_state.plan_injector.clone(),
         app_state.usage_ledger.clone(),
         app_state.telemetry.clone(),
-    );
+    )
+    // Story 23.2b (2br): the operator's registered hooks (default-off) run around local
+    // interactive turns, confined by the session's own sandbox.
+    .with_hook_host(crate::infrastructure::hooks::HookHost::new(
+        &workspace_path,
+        app_state.compose_snapshot.sandbox_slot.clone(),
+        &app_state.compose_snapshot.sandbox,
+    ));
 
     // Story 12.2a — the single origination door. Every turn-origination site in
     // this loop submits through `turn_driver` (party-mode Q3: no second back-door
@@ -4436,6 +4443,44 @@ pub async fn run(
                     other => other,
                 };
                 match event {
+                    // Story 23.2b (2br): the turn's end-of-turn check failed an assertion and its producer
+                    // asks this history owner to fold the response so far and the labelled feedback,
+                    // durably, before its one repair request. A request whose turn was already
+                    // stopped (the producer dropped its receiver) or that no live producer owns is
+                    // ignored: it folds nothing into whatever the view shows now.
+                    AppEvent::HookRepair { conversation_id, feedback, ack } => {
+                        if ack.is_closed() || !turn_lifecycle.owns(&conversation_id) {
+                            continue;
+                        }
+                        let model = state.pending_resolved_model.clone();
+                        let folded = if conversation_id == conversation.id {
+                            let clock = tab_manager.active_tab().clock.clone();
+                            let row = super::hook_repair::commit_open_turn(
+                                &mut tab_manager.active_tab_mut().reducer, &mut streaming,
+                                &mut conversation, &*clock, model.as_deref(), feedback,
+                            );
+                            super::hook_repair::save_with_feedback(&storage, &mut conversation, row).await
+                        } else if let Some(tab) = tab_manager.find_by_conversation_mut(&conversation_id) {
+                            let clock = tab.clock.clone();
+                            let row = super::hook_repair::commit_open_turn(
+                                &mut tab.reducer, &mut tab.streaming, &mut tab.conversation,
+                                &*clock, model.as_deref(), feedback,
+                            );
+                            super::hook_repair::save_with_feedback(&storage, &mut tab.conversation, row).await
+                        } else {
+                            Err(())
+                        };
+                        let saved = folded.is_ok();
+                        let _ = ack.send(folded);
+                        if saved {
+                            let _ = app_state.event_bus.emit_domain(AppEvent::SystemNotice {
+                                conversation_id: Some(conversation_id),
+                                level: NoticeLevel::Advisory,
+                                message: "The end-of-turn check did not pass: asking the agent to repair it once (the check's report is in the history as a labelled, untrusted entry).".to_string(),
+                            });
+                        }
+                        state.needs_redraw = true;
+                    }
                     AppEvent::Shutdown => break,
                     AppEvent::ToolCallTransitionBridged { conversation_id, transition } => {
                         if conversation_id == conversation.id {

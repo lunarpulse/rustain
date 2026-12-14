@@ -6,8 +6,8 @@ complete. First use: a "the tests must pass" stop gate.
 
 Nothing runs unless you register it. There is no bundled hook, no default, no discovery, and nothing a
 workspace, a project layer, `RUSTAIN_CONFIG_DIR`, `--config-file`, an imported profile, an ACP client, the
-model or a peer can add or change. A hook runs only for a **native `rustain ask`** turn today; the TUI, ACP
-and the daemon never run one.
+model or a peer can add or change. A hook runs for a native `rustain ask` turn and for a **local interactive TUI
+turn** (see "Surfaces"); ACP and the daemon never run one yet.
 
 ## Register a check
 
@@ -59,7 +59,8 @@ The check and everything it starts run under the enforcing sandbox, or not at al
 - No inherited descriptors, no inherited environment, no credentials.
 - If the sandbox is off (`[sandbox] adapter = "noop"`), unavailable, below ABI 6, or the workspace overlaps
   rustain's configuration or credential locations, the check is **refused and not run**; `ask` reports why and
-  exits non-zero. There is no fallback to an unconfined run.
+  exits non-zero (the TUI shows the refusal as the result of the call or of the turn's end). There is no fallback to
+  an unconfined run.
 - The check is the leader of its own process group. Whatever happens (exit, timeout, interrupt, dropped turn),
   the whole group is killed, the leader reaped and the output drained before the result is reported; interrupting
   `ask` waits for this before it exits. Time limit: the earlier of 30 seconds and the turn's `--max-duration`.
@@ -140,7 +141,44 @@ repaired.
 been stopped: the whole process group is killed, the leader reaped, output drained. If that cannot be proved the
 turn fails with a message instead of reporting completion.
 
+## Surfaces
+
+| Surface | Runs checks | Notes |
+|---|---|---|
+| `rustain ask` | yes | as described above |
+| the local TUI | yes, for turns you start in the TUI | see below |
+| ACP agent (`rustain acp`) | no | unchanged: no check runs, no repair |
+| the daemon | no | unchanged: no check runs, no repair |
+
+### The local TUI
+
+The TUI reads `hooks.toml` again for **every turn you originate** (a file that was fine at start and is replaceable
+now is refused now), and a turn with no registration is exactly the ordinary turn. The same loading, confinement,
+admission and Plan-mode rules apply. In particular:
+
+- A registration that cannot be proved (or a TUI session whose sandbox is off) does not silently disappear: the turn
+  is refused before any provider request with an error notice (`... the turn was not started.`), exactly as `ask`
+  refuses to start.
+- A typed plan task's turn (plan execution) is automation inside a plan: no check runs there.
+- `before_tool` that does not pass: the call ends with the error result shown in the tool block; nothing ran.
+  `after_tool` that does not pass: an advisory notice (`Hook: the after-tool check for <tool> did not pass: ...`)
+  appears beside the result; the turn keeps running and the result is untouched. A check that could not run
+  (refused, cancelled, not admitted) is never shown as passed or as failed: it is a refusal, a cancellation or
+  silence, never a green mark.
+- `on_stop` that does not pass: an error notice (`The end-of-turn check did not pass (<reason>); the turn is not
+  reported as completed.`) ends the turn; the partial answer stays in the transcript, retryable like any failed turn.
+- A failed **assertion** of the trusted driver buys one repair: the TUI folds the response so far into the
+  conversation, adds the check's labelled untrusted report as a separate `⤷` entry, saves the session, shows the
+  notice `The end-of-turn check did not pass: asking the agent to repair it once ...` (notification log) and only then
+  sends the one repair request; the agent's repair then streams into the transcript and is checked again. If the
+  session cannot be saved there is no repair request and the turn ends as not completed.
+- Ctrl-C (or any other way of interrupting the turn: quit, a tab change) stops the running check's whole process tree
+  **before** the interruption is shown. An advisory notice says which check was stopped and that it counts as neither
+  passed nor failed; a tree that cannot be proved gone is an error, never a quiet stop. Quitting waits (at most 15
+  seconds) for the same proof.
+
 ## What is not covered yet
 
-Hooks run only for a native `rustain ask` turn. The TUI, the ACP agent and the daemon never run a registered check
-(their behaviour is unchanged), so they offer no repair or per-surface interrupt handling for it.
+Hooks run for `ask` and the local TUI. ACP and the daemon never run a registered check (their behaviour is
+unchanged), so they offer no repair or per-surface interrupt handling for it. Unattended turns (cron, channel, peer,
+subagent) run no check by design.

@@ -30,6 +30,90 @@ pub fn protected_locations(trusted_files: &[PathBuf]) -> Vec<PathBuf> {
     protected
 }
 
+/// What a long-lived surface (the TUI, ACP, the daemon) needs to resolve the operator's hooks for
+/// one turn: the same inputs `ask` passes to [`resolve_for_host`], held by the host and read
+/// again for every turn. The registration is re-validated each time (a file that was fine at
+/// startup and is replaceable now is refused now), and nothing is cached between turns.
+#[derive(Clone)]
+pub struct HookHost {
+    workspace: PathBuf,
+    sandbox: Arc<arc_swap::ArcSwap<Arc<dyn SandboxManager>>>,
+    trusted_files: Vec<PathBuf>,
+    writable_roots: Vec<PathBuf>,
+    /// Test-only: the registration location to read instead of the platform one.
+    #[cfg(any(test, feature = "test-instrumentation"))]
+    location: Option<PathBuf>,
+}
+
+impl HookHost {
+    /// `sandbox` is the session's live manager slot and `session` its resolved scope: a hook is
+    /// confined by exactly the enforcing backend the session's own tools run under.
+    pub fn new(
+        workspace: &Path,
+        sandbox: Arc<arc_swap::ArcSwap<Arc<dyn SandboxManager>>>,
+        session: &crate::domain::models::sandbox::SandboxSession,
+    ) -> Self {
+        Self {
+            workspace: workspace.to_path_buf(),
+            sandbox,
+            trusted_files: session.provenance.trusted_files.clone(),
+            writable_roots: session.scope.writable_roots.clone(),
+            #[cfg(any(test, feature = "test-instrumentation"))]
+            location: None,
+        }
+    }
+
+    /// Read the registration at `location` instead of the platform one (test harnesses).
+    #[cfg(any(test, feature = "test-instrumentation"))]
+    pub fn with_registration_location(mut self, location: PathBuf) -> Self {
+        self.location = Some(location);
+        self
+    }
+
+    /// The hook scope for one turn: `None` when the operator registered nothing (the turn
+    /// is then exactly the ordinary one); a refusal, with its reason, when a registration
+    /// exists but cannot be proved trustworthy or confined (never "no hooks", never another
+    /// source); otherwise the turn's own runner.
+    pub fn scope_for_turn(&self) -> Option<crate::infrastructure::runtime::turn::HookScope> {
+        use crate::infrastructure::runtime::turn::HookScope;
+        let sandbox: Arc<dyn SandboxManager> = Arc::clone(&self.sandbox.load());
+        #[cfg(any(test, feature = "test-instrumentation"))]
+        let resolved = match &self.location {
+            #[cfg(all(target_os = "linux", feature = "sandbox"))]
+            Some(location) => resolve_at(
+                Ok(location.clone()),
+                &self.workspace,
+                sandbox,
+                &self.trusted_files,
+                &self.writable_roots,
+            )
+            .map_err(|error| error.to_string()),
+            _ => resolve_for_host(
+                &self.workspace,
+                sandbox,
+                &self.trusted_files,
+                &self.writable_roots,
+            )
+            .map_err(|error| error.to_string()),
+        };
+        #[cfg(not(any(test, feature = "test-instrumentation")))]
+        let resolved = resolve_for_host(
+            &self.workspace,
+            sandbox,
+            &self.trusted_files,
+            &self.writable_roots,
+        )
+        .map_err(|error| error.to_string());
+        match resolved {
+            Ok(None) => None,
+            Ok(Some(runner)) => Some(HookScope::Active(
+                crate::domain::services::tool_scheduler::TurnHooks::new(runner),
+            )),
+            Err(reason) => Some(HookScope::Refused(reason)),
+        }
+    }
+}
+
 /// The runner for one turn of a host, or `None` when the operator registered no hook.
 #[cfg(all(target_os = "linux", feature = "sandbox"))]
 pub fn resolve_for_host(

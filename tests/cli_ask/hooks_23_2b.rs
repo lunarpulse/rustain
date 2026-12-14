@@ -284,7 +284,6 @@ impl Rig {
         let approval = ApprovalRuntime::new(16, Arc::new(NoOpApprovalPersistence));
         let tool_scheduler =
             ToolScheduler::new(security.clone(), tools.clone(), approval.clone(), 16);
-        tool_scheduler.install_hooks(gate);
         let storage: Arc<dyn StoragePort> = self.store.clone();
         let core = CliCore {
             provider: provider.clone(),
@@ -301,7 +300,7 @@ impl Rig {
         opts.dry_run = false;
         let config = default_config();
         let (mut out, mut err) = (Cursor::new(Vec::new()), Cursor::new(Vec::new()));
-        let exit = rustain::adapters::cli::ask::run_ask_core(
+        let exit = rustain::adapters::cli::ask::run_ask_core_hooked(
             provider,
             core,
             opts,
@@ -309,6 +308,7 @@ impl Rig {
             self.dir.path(),
             &mut out,
             &mut err,
+            Some(gate),
         )
         .await;
         Run {

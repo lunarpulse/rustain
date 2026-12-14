@@ -163,6 +163,9 @@ pub struct LocalTurnDriver {
     /// rebuilds the router, so a failover route is honoured only while the
     /// entries it names are still exactly these.
     dispatch_providers: Option<serde_json::Value>,
+    /// Where the operator's hooks are resolved from (Story 23.2b, 2br). `None`: this driver
+    /// never runs a hook (the default for every embedder that did not ask).
+    hook_host: Option<crate::infrastructure::hooks::HookHost>,
 }
 
 impl LocalTurnDriver {
@@ -191,6 +194,7 @@ impl LocalTurnDriver {
     ) -> Self {
         let dispatch_providers = serde_json::to_value(&app_config.load().provider).ok();
         Self {
+            hook_host: None,
             dispatch_providers,
             provider,
             app_config,
@@ -210,6 +214,14 @@ impl LocalTurnDriver {
             usage_ledger,
             telemetry,
         }
+    }
+
+    /// Run the operator's registered hooks (if any) around the turns this driver originates.
+    /// The registration is resolved afresh for every turn; with none registered a turn is
+    /// exactly the ordinary one.
+    pub fn with_hook_host(mut self, host: crate::infrastructure::hooks::HookHost) -> Self {
+        self.hook_host = Some(host);
+        self
     }
 
     /// Whether every provider entry the failover table names is, now, exactly
@@ -1067,6 +1079,15 @@ impl LocalTurnDriver {
             crate::domain::models::TraceContext::new(trace_id, span_id, 1).ok()
         };
 
+        // Story 23.2b (2br): hooks guard attended local turns only. A typed plan task's turn
+        // (`track_child_cleanup`) is automation inside a plan: no hook runs there.
+        let hook_scope = if track_child_cleanup {
+            None
+        } else {
+            self.hook_host
+                .as_ref()
+                .and_then(crate::infrastructure::hooks::HookHost::scope_for_turn)
+        };
         let (producer_id, producer_tx) = lifecycle.register(
             conversation.id.clone(),
             turn_cancel.clone(),
@@ -1076,38 +1097,44 @@ impl LocalTurnDriver {
         let steering = lifecycle
             .steering(&conversation.id, producer_id)
             .expect("registered producer");
+        if let Some(turn::HookScope::Active(hooks)) = &hook_scope {
+            lifecycle.set_hooks(&conversation.id, producer_id, std::sync::Arc::clone(hooks));
+        }
         let turn = turn::REQUESTED_EFFORT.scope(
             requested,
             turn::DESTINATIONS.scope(
                 destinations,
                 super::tui_turn_lifecycle::STEERING.scope(
                     steering,
-                    turn::run_turn_recorded(
-                        provider.clone(),
-                        messages,
-                        options,
-                        producer_tx,
-                        security.clone(),
-                        tools.clone(),
-                        tool_scheduler.clone(),
-                        conversation.id.clone(),
-                        storage.clone(),
-                        conversation.capture(),
-                        activation_set,
-                        agent_restriction,
-                        turn_cancel,
-                        usage_ledger.clone(),
-                        resolved,
-                        None,
-                        parent_ctx_tokens,
-                        parent_trace,
-                        session_id,
-                        TurnOrigin::Interactive,
-                        context_tainted,
-                        Some(skill_activator.clone()),
-                        None,
-                        recording,
-                        route,
+                    turn::with_hooks(
+                        hook_scope,
+                        turn::run_turn_recorded(
+                            provider.clone(),
+                            messages,
+                            options,
+                            producer_tx,
+                            security.clone(),
+                            tools.clone(),
+                            tool_scheduler.clone(),
+                            conversation.id.clone(),
+                            storage.clone(),
+                            conversation.capture(),
+                            activation_set,
+                            agent_restriction,
+                            turn_cancel,
+                            usage_ledger.clone(),
+                            resolved,
+                            None,
+                            parent_ctx_tokens,
+                            parent_trace,
+                            session_id,
+                            TurnOrigin::Interactive,
+                            context_tainted,
+                            Some(skill_activator.clone()),
+                            None,
+                            recording,
+                            route,
+                        ),
                     ),
                 ),
             ),

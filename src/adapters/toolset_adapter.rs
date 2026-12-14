@@ -2982,6 +2982,7 @@ mod tests {
                         None,
                         None,
                         crate::domain::models::TaskCallContext::default(),
+                        None,
                     )
                     .await
             })
