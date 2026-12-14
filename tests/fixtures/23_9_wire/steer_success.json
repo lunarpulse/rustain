@@ -1,0 +1,33 @@
+[
+  {
+    "direction": "client->daemon",
+    "frame": {
+      "steer": {
+        "generation": 1,
+        "request": 1,
+        "text": "T239-STEER-SENTINEL-5b1e"
+      }
+    },
+    "lengthPrefixHex": "00000048"
+  },
+  {
+    "direction": "daemon->client",
+    "frame": {
+      "steerOutcome": {
+        "outcome": "queued",
+        "request": 1
+      }
+    },
+    "lengthPrefixHex": "00000031"
+  },
+  {
+    "direction": "daemon->client",
+    "frame": {
+      "steerOutcome": {
+        "outcome": "sent",
+        "request": 1
+      }
+    },
+    "lengthPrefixHex": "0000002f"
+  }
+]

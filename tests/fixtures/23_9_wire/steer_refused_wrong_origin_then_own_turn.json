@@ -1,0 +1,58 @@
+[
+  {
+    "direction": "client->daemon",
+    "frame": {
+      "steer": {
+        "generation": 1,
+        "request": 1,
+        "text": "T239-ORPHAN-SENTINEL-93cd"
+      }
+    },
+    "lengthPrefixHex": "00000049"
+  },
+  {
+    "direction": "daemon->client",
+    "frame": {
+      "steerOutcome": {
+        "outcome": {
+          "refused": {
+            "reason": "wrongOrigin"
+          }
+        },
+        "request": 1
+      }
+    },
+    "lengthPrefixHex": "0000004d"
+  },
+  {
+    "direction": "client->daemon",
+    "frame": {
+      "steer": {
+        "generation": 2,
+        "request": 2,
+        "text": "T239-STEER-SENTINEL-5b1e"
+      }
+    },
+    "lengthPrefixHex": "00000048"
+  },
+  {
+    "direction": "daemon->client",
+    "frame": {
+      "steerOutcome": {
+        "outcome": "queued",
+        "request": 2
+      }
+    },
+    "lengthPrefixHex": "00000031"
+  },
+  {
+    "direction": "daemon->client",
+    "frame": {
+      "steerOutcome": {
+        "outcome": "sent",
+        "request": 2
+      }
+    },
+    "lengthPrefixHex": "0000002f"
+  }
+]
