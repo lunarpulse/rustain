@@ -1560,6 +1560,14 @@ async fn run_child(
             }
         };
     }
+    // The concrete destination (provider handle and model) of the child's latest request.
+    // An unrouted child holds the SHARED router, so an ordinary provider switch while an
+    // instruction waits for its tool boundary would send the first copy to the newly active
+    // provider. The instruction rides only the destination that served the request before
+    // the boundary; a different one refuses it instead of sending it.
+    #[cfg(feature = "local-engage")]
+    let mut engage_bound: Option<(Arc<dyn crate::domain::ports::StreamingProvider>, String)> = None;
+
     // An operator instruction is taken out of the ordinary mailbox path; any
     // other delivery is returned unchanged.
     #[cfg(feature = "local-engage")]
@@ -2249,11 +2257,32 @@ async fn run_child(
         let mut request_messages = request_messages;
         #[cfg(feature = "local-engage")]
         let engagement_request = if freeze_engagement {
-            let request = visit
+            let bound = engage_bound.clone();
+            let destination_held = routing.is_some()
+                || bound.is_some_and(|(handle, model)| {
+                    let now = provider.delegate(None).unwrap_or_else(|| provider.clone());
+                    Arc::ptr_eq(&handle, &now) && model == options.model
+                });
+            let visit = visit
                 .as_mut()
-                .expect("a frozen instruction has a Visit owner")
-                .attach(&agent_id, &registry, &mailbox_budget, &cancel)
-                .await;
+                .expect("a frozen instruction has a Visit owner");
+            let request = if destination_held {
+                visit
+                    .attach(&agent_id, &registry, &mailbox_budget, &cancel)
+                    .await
+            } else {
+                // The provider or model changed after the instruction was accepted: nothing
+                // is sent; the receipt is refused.
+                visit
+                    .interrupt(
+                        &agent_id,
+                        &registry,
+                        &mailbox_budget,
+                        LocalEngageRefusal::Unavailable,
+                    )
+                    .await;
+                None
+            };
             if request.is_none() {
                 request_messages.pop();
             }
@@ -2263,6 +2292,13 @@ async fn run_child(
         };
         #[cfg(feature = "local-engage")]
         let addressed_request = engagement_request.is_some();
+        #[cfg(feature = "local-engage")]
+        {
+            engage_bound = Some((
+                provider.delegate(None).unwrap_or_else(|| provider.clone()),
+                options.model.clone(),
+            ));
+        }
         #[cfg(not(feature = "local-engage"))]
         let addressed_request = false;
 
@@ -7486,6 +7522,176 @@ mod tests {
     /// R12-M1: an addressed request of a child WITHOUT a route is opened under the same
     /// no-ambiguous-resend policy as a routed one, so an adapter retry cannot resend the
     /// instruction under one receipt; ordinary requests are unaffected.
+    /// A router-like provider whose active delegate can be switched mid-run.
+    #[cfg(feature = "local-engage")]
+    struct SwitchableRouter {
+        active: arc_swap::ArcSwap<Arc<dyn StreamingProvider>>,
+    }
+
+    #[cfg(feature = "local-engage")]
+    #[async_trait::async_trait]
+    impl StreamingProvider for SwitchableRouter {
+        fn default_context_window(&self, model: &str) -> Option<u32> {
+            self.active.load().default_context_window(model)
+        }
+        async fn stream_completion(
+            &self,
+            messages: Vec<Message>,
+            options: CompletionOptions,
+        ) -> Result<BoxStream<'static, StreamChunk>, crate::domain::errors::ProviderError> {
+            let active = self.active.load_full();
+            active.stream_completion(messages, options).await
+        }
+        async fn abort(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        fn provider_id(&self) -> String {
+            "switchable-router".into()
+        }
+        fn delegate(&self, _id: Option<&str>) -> Option<Arc<dyn StreamingProvider>> {
+            Some((**self.active.load()).clone())
+        }
+        fn list_models(&self) -> Vec<ModelDescriptor> {
+            vec![]
+        }
+        async fn health_check(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        async fn connectivity_probe(
+            &self,
+        ) -> Result<crate::domain::ports::ProbeOutcome, crate::domain::errors::ProviderError>
+        {
+            Ok(crate::domain::ports::ProbeOutcome {
+                latency: std::time::Duration::ZERO,
+            })
+        }
+    }
+
+    /// R14-H1: an instruction queued while the router pointed at provider A is never sent to
+    /// provider B after an ordinary switch (nor to A): it is refused.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn an_instruction_queued_for_one_provider_is_refused_when_the_router_switches_before_dispatch()
+     {
+        use crate::adapters::artifact::FileSystemArtifactStore;
+        use crate::domain::models::{CorrelationId, StopReason};
+        use crate::domain::ports::RelationshipDeliveryPolicy;
+        use crate::infrastructure::subagent::{
+            LocalEngageCommand, LocalEngageStatus, LocalEngageTarget, LocalMessageBus,
+            current_host_binding,
+        };
+
+        tokio::time::timeout(HANG_BACKSTOP, async {
+            let tmp = tempfile::tempdir().unwrap();
+            tokio::fs::write(tmp.path().join("diagnostic.txt"), "fixture evidence")
+                .await
+                .unwrap();
+            let journal = Arc::new(NodeJournal::open_workspace(tmp.path()).await.unwrap());
+            let host = current_host_binding(tmp.path());
+            let registry = Arc::new(
+                NodeTree::new()
+                    .with_journal(journal.clone())
+                    .with_host_binding(host.clone()),
+            );
+            let history = Arc::new(SessionHistory::new(
+                journal.clone(),
+                Arc::new(FileSystemArtifactStore::new(tmp.path())),
+                host,
+            ));
+            let bus =
+                LocalMessageBus::new((*registry).clone(), Arc::new(RelationshipDeliveryPolicy));
+            let (provider_tx, mut provider_rx) = mpsc::unbounded_channel();
+            let delegate = Arc::new(HeldEngagementProvider {
+                requests: provider_tx,
+            });
+            let (other_tx, mut other_rx) = mpsc::unbounded_channel();
+            let other: Arc<dyn StreamingProvider> =
+                Arc::new(HeldEngagementProvider { requests: other_tx });
+            let router = Arc::new(SwitchableRouter {
+                active: arc_swap::ArcSwap::from_pointee(delegate as Arc<dyn StreamingProvider>),
+            });
+            let provider: Arc<dyn StreamingProvider> = router.clone();
+            let (runner, _, _) = make_runner_with_provider_on_registry(
+                tmp.path(),
+                false,
+                provider,
+                registry.clone(),
+            )
+            .await;
+            let runner = runner.with_session_history(history.clone());
+            let target = LocalEngageTarget {
+                root: "routed-engagement-root".into(),
+                attempt: AgentId::new(),
+            };
+            history.begin(&target.root, &target.attempt).unwrap();
+            let mut spec = isolated_launch_spec("Investigate the diagnostic file.");
+            spec.isolated = false;
+            let mut handle = runner
+                .launch(spec, CancellationToken::new(), None, target.attempt.clone())
+                .await
+                .unwrap();
+            let (first, release_first) = provider_rx.recv().await.unwrap();
+            assert_eq!(first.len(), 1);
+            let mut state = registry.status_rx(&target.attempt).await.unwrap();
+            state.wait_for(|s| *s == NodeState::Running).await.unwrap();
+            let command = LocalEngageCommand {
+                target: target.clone(),
+                correlation: CorrelationId::new("routed-operator-instruction"),
+                text: "Only report the cause.".into(),
+            };
+            let writer = CancellationToken::new();
+            assert_eq!(
+                history
+                    .engage_submit(command.clone(), &registry, &bus, &writer)
+                    .await
+                    .unwrap(),
+                LocalEngageStatus::Accepted
+            );
+            // An ordinary provider switch while the instruction waits for its tool boundary.
+            router.active.store(Arc::new(other));
+            release_first
+                .send(vec![
+                    StreamChunk::ToolUse {
+                        id: "diagnostic-read".into(),
+                        name: "Read".into(),
+                        input: serde_json::json!({ "file_path": "diagnostic.txt" }),
+                    },
+                    StreamChunk::TurnComplete {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .unwrap();
+            let (next, release_next) = other_rx.recv().await.unwrap();
+            assert!(
+                next.iter()
+                    .all(|message| !message.content.contains("Only report the cause.")),
+                "the instruction is never sent to the newly active provider"
+            );
+            assert!(
+                provider_rx.try_recv().is_err(),
+                "nor to the provider it was queued for, after the switch"
+            );
+            assert!(matches!(
+                history.engage_cached_status(&target, &command.correlation),
+                Some(LocalEngageStatus::Refused { .. })
+            ));
+            release_next
+                .send(vec![
+                    StreamChunk::Text {
+                        content: "done".into(),
+                        parent_tool_use_id: None,
+                    },
+                    StreamChunk::TurnComplete {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ])
+                .unwrap();
+            while handle.status_rx.recv().await.is_some() {}
+        })
+        .await
+        .unwrap();
+    }
+
     #[cfg(feature = "local-engage")]
     #[tokio::test]
     async fn an_addressed_request_without_a_route_is_never_resent_ambiguously() {
