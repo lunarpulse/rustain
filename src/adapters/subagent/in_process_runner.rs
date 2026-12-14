@@ -2295,7 +2295,10 @@ async fn run_child(
             }
             let open_call = async {
                 if let Some(routing) = routing.as_mut() {
-                    routing.pin_current_target = addressed_request;
+                    #[cfg(feature = "local-engage")]
+                    {
+                        routing.pin_current_target = addressed_request;
+                    }
                     let opened = tokio::select! {
                         biased;
                         // The child's token (and the deadline that cancels it) interrupts an

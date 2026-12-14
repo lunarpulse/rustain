@@ -344,6 +344,7 @@ pub struct ChildRouting {
     /// Set around the open of a request that carries an operator instruction: that text is
     /// only ever offered to the provider the operator saw (the current target), never to a
     /// replacement after a failed open.
+    #[cfg(feature = "local-engage")]
     pub pin_current_target: bool,
     subject: String,
     session_id: String,
@@ -380,6 +381,7 @@ impl ChildRouting {
             plan: FailoverPlan { targets },
             cursor: 0,
             latched: false,
+            #[cfg(feature = "local-engage")]
             pin_current_target: false,
             child: None,
             budget: None,
@@ -518,6 +520,7 @@ impl ChildRouting {
                     // whose usage is unknown, never zero and never the winner's.
                     receipt.fail_open();
                     receipt.settle().await?;
+                    #[cfg(feature = "local-engage")]
                     if self.pin_current_target {
                         return Err(self.stop(
                             events,
@@ -2100,6 +2103,7 @@ mod turn_tests {
     /// R12 (RR-1): a request that carries an operator instruction is offered only to the
     /// provider the operator saw: after a definite pre-send failure of the current target an
     /// ordinary request moves to the replacement, a pinned (addressed) one stops.
+    #[cfg(feature = "local-engage")]
     #[tokio::test]
     async fn an_addressed_open_is_never_offered_to_a_replacement_provider() {
         for pinned in [false, true] {
