@@ -7737,7 +7737,7 @@ mod tests {
     struct SwitchableRouter {
         active: arc_swap::ArcSwap<Arc<dyn StreamingProvider>>,
         /// Switches the active delegate right after the NEXT `delegate(None)` resolution.
-        flip: arc_swap::ArcSwapOption<dyn StreamingProvider>,
+        flip: arc_swap::ArcSwapOption<Arc<dyn StreamingProvider>>,
     }
 
     #[cfg(feature = "local-engage")]
@@ -7763,7 +7763,7 @@ mod tests {
         fn delegate(&self, _id: Option<&str>) -> Option<Arc<dyn StreamingProvider>> {
             let current = (**self.active.load()).clone();
             if let Some(next) = self.flip.swap(None) {
-                self.active.store(Arc::new(next));
+                self.active.store(next);
             }
             Some(current)
         }
@@ -7990,7 +7990,7 @@ mod tests {
             );
             // An ordinary provider switch while the instruction waits for its tool boundary.
             // The router switches right after the boundary check resolved the handle.
-            router.flip.store(Some(other));
+            router.flip.store(Some(Arc::new(other)));
             release_first
                 .send(vec![
                     StreamChunk::ToolUse {
