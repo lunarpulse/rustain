@@ -1833,6 +1833,9 @@ pub struct AcpCore {
     /// Story C-2 — the persona composed once at startup (profile persona file
     /// or `--persona`); every ACP session core shares it.
     pub persona: Arc<dyn PersonaPort>,
+    /// Where the operator's registered hooks are resolved from for each prompt turn (Story
+    /// 23.2b, 2br). `None`: this core never runs a hook (every embedder that did not ask).
+    pub hooks: Option<crate::infrastructure::hooks::HookHost>,
 }
 
 impl From<CliCore> for AcpCore {
@@ -1872,6 +1875,7 @@ impl From<CliCore> for AcpCore {
             // No skill source (empty activator above) → no catalog.
             skill_exposure: None,
             persona,
+            hooks: None,
         }
     }
 }
@@ -2339,6 +2343,12 @@ pub(crate) fn build_acp_core_unstarted_with_probe(
         skill_activator,
         skill_exposure,
         persona,
+        // The session's own sandbox confines a hook; the registration is read afresh per prompt.
+        hooks: Some(crate::infrastructure::hooks::HookHost::new(
+            workspace,
+            ctx.sandbox_slot.clone(),
+            &ctx.sandbox,
+        )),
     })
 }
 

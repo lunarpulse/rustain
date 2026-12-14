@@ -49,8 +49,8 @@ pub enum HookIneligible {
     PlanMode,
     /// A skill or agent tool restriction is in force.
     Restricted,
-    /// The turn is not a locally initiated, interactive turn (remote, peer,
-    /// scheduled, delegated, channel or ACP).
+    /// The turn is not a locally initiated, attended turn (remote, peer, scheduled,
+    /// delegated or channel).
     NonLocalTurn,
     /// Peer-derived material has entered this turn's context.
     PeerTainted,
@@ -66,8 +66,10 @@ pub enum HookAdmission {
 impl HookAdmission {
     /// The live admission decision from trusted runtime state: no hook in Plan mode, in a
     /// restricted context, on a turn that is not a locally initiated interactive turn
-    /// (remote, peer, scheduled, delegated, channel, ACP), or once peer-derived material
-    /// is in the turn's context (a local origin does not erase taint).
+    /// (remote, peer, scheduled, delegated, channel), or once peer-derived material
+    /// is in the turn's context (a local origin does not erase taint). A local interactive
+    /// turn and an ACP prompt (the operator's own editor driving their own session) are the
+    /// attended routes.
     pub fn evaluate(
         mode: super::PermissionMode,
         route: Option<super::turn::TurnRoute>,
@@ -76,7 +78,10 @@ impl HookAdmission {
     ) -> Self {
         if mode == super::PermissionMode::Plan {
             Self::Ineligible(HookIneligible::PlanMode)
-        } else if route != Some(super::turn::TurnRoute::Interactive) {
+        } else if !matches!(
+            route,
+            Some(super::turn::TurnRoute::Interactive | super::turn::TurnRoute::Acp)
+        ) {
             Self::Ineligible(HookIneligible::NonLocalTurn)
         } else if tainted {
             Self::Ineligible(HookIneligible::PeerTainted)

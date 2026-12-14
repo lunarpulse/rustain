@@ -86,6 +86,7 @@ pub(crate) struct SessionCore {
     skill_exposure: Option<Arc<dyn crate::domain::ports::SkillExposurePort>>,
     persona: Arc<dyn crate::domain::ports::PersonaPort>,
     mcp_event_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<AppEvent>>>,
+    hooks: Option<crate::infrastructure::hooks::HookHost>,
 }
 
 impl From<AcpCore> for SessionCore {
@@ -106,6 +107,7 @@ impl From<AcpCore> for SessionCore {
             skill_activator,
             skill_exposure,
             persona,
+            hooks,
             ..
         } = core;
         Self {
@@ -124,6 +126,7 @@ impl From<AcpCore> for SessionCore {
             skill_activator,
             skill_exposure,
             persona,
+            hooks,
         }
     }
 }
@@ -736,6 +739,7 @@ impl RustainAcpAgent {
             router,
             skill_exposure,
             persona,
+            hooks,
             session_effort,
         ) = {
             let sessions = self.sessions.borrow();
@@ -760,6 +764,7 @@ impl RustainAcpAgent {
                 state.core.router.clone(),
                 state.core.skill_exposure.clone(),
                 state.core.persona.clone(),
+                state.core.hooks.clone(),
                 state.effort,
             )
         };
@@ -968,11 +973,17 @@ impl RustainAcpAgent {
             let _ = event_tx.send(notice_event); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 22-1a AC9 — the turn's effort notice rides the turn's own event channel, ahead of the producer's first chunk
         }
         let mut approval_rx = approval.subscribe();
+        // Story 23.2b (2br): the operator's registered hooks (default-off), resolved afresh for this
+        // prompt and confined by the session's own sandbox. The client's cancellation of the prompt
+        // is this turn's own token, so it stops a running check before the prompt is answered.
+        let hook_scope = hooks
+            .as_ref()
+            .and_then(crate::infrastructure::hooks::HookHost::scope_for_turn);
         let turn_handle = tokio::spawn(crate::adapters::stop_signal::CHILD_CLEANUP.scope(
             self.child_cleanup.clone(),
             turn::REQUESTED_EFFORT.scope(
                 requested_effort,
-                turn::run_turn_recorded(
+                turn::with_hooks(hook_scope, turn::run_turn_recorded(
                     provider,
                     messages,
                     options,
@@ -1016,7 +1027,7 @@ impl RustainAcpAgent {
                     None,
                     recording,
                     route,
-                ),
+                )),
             ),
         ));
         drop(tools);
@@ -1245,9 +1256,13 @@ impl RustainAcpAgent {
                                 });
                                 assistant_stop_reason = DomainStopReason::Cancelled;
                                 stop_reason = Some(acp::StopReason::Refusal);
-                            } else if crate::domain::models::failover::is_failover_notice(&message) {
+                            } else if crate::domain::models::failover::is_failover_notice(&message)
+                                || message.starts_with(crate::domain::models::hooks::NOTICE_PREFIX)
+                            {
                                 // Story 23.6 AC8: the same client-facing channel as every
                                 // other notice; recorded as a notice, never as answer text.
+                                // Story 23.2b (2br): an operator hook report (a failed after-tool
+                                // check) rides the same channel, beside the result it concerns.
                                 let rendered = format!("Notice: {message}");
                                 self.send_session_update(
                                     session_id.clone(),
