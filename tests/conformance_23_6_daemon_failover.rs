@@ -44,7 +44,7 @@ use rustain::adapters::daemon::protocol::{
     write_frame,
 };
 use rustain::adapters::rap::IdentityKeyStore;
-use rustain::domain::models::{NoticeLevel, StreamChunk};
+use rustain::domain::models::{NoticeLevel, StopReason, StreamChunk};
 use rustain::infrastructure::paths::workspace_hash;
 use rustain::infrastructure::runtime::event_bus::RawEventKind;
 use serde_json::{Value, json};
@@ -602,6 +602,11 @@ impl Observed {
             RawEventKind::Provider(StreamChunk::Text { content, .. }) => {
                 Seen::Text(content.clone())
             }
+            // A `ToolUse` completion only closes one model request of a longer turn: the
+            // tool result and the continuation still follow, so it is not the turn's end.
+            RawEventKind::Provider(StreamChunk::TurnComplete {
+                stop_reason: StopReason::ToolUse,
+            }) => return,
             RawEventKind::Provider(StreamChunk::TurnComplete { .. }) => Seen::Complete,
             RawEventKind::Provider(StreamChunk::Error { content }) => Seen::Error(content.clone()),
             RawEventKind::Provider(StreamChunk::ToolResult { content, .. }) => {
