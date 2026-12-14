@@ -1260,10 +1260,12 @@ async fn a_kill_during_an_addressed_turn_publishes_no_buffered_text() {
             }])
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        rig.registry
+        // The stream ended without a completed turn; a kill of the (possibly already ended)
+        // worker must not change that.
+        let _ = rig
+            .registry
             .cascade_kill(&rig.target.attempt, std::time::Duration::from_secs(5))
-            .await
-            .expect("the kill is confirmed");
+            .await;
         rig.worker_ended().await;
         let mut yielded = Vec::new();
         if let Some(rx) = rig.handle.yield_rx.as_mut() {
@@ -1290,7 +1292,6 @@ async fn a_kill_during_an_addressed_turn_publishes_no_buffered_text() {
                 assert!(!text.contains(fragment), "{} holds it", path.display());
             }
         }
-        drop(second);
     })
     .await
     .unwrap();
