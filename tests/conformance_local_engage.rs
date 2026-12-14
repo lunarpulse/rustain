@@ -1243,3 +1243,55 @@ async fn a_reply_that_quotes_the_private_instruction_reaches_no_public_sink() {
     .await
     .unwrap();
 }
+
+/// R14-H-b: a Kill during an addressed turn whose buffered, unclassified text quotes the
+/// instruction publishes none of it: not to the structured yield (result store / salvage), not to
+/// the spool, the Visit artifacts or the journal.
+#[tokio::test]
+async fn a_kill_during_an_addressed_turn_publishes_no_buffered_text() {
+    tokio::time::timeout(HANG_BACKSTOP, async {
+        let (mut rig, first) = Rig::start().await;
+        let command = rig.command("quoted-then-killed");
+        let second = rig.attach(&command, first).await;
+        second
+            .send(vec![StreamChunk::Text {
+                content: "As instructed: only report the cause. Keep this line private.".into(),
+                parent_tool_use_id: None,
+            }])
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        rig.registry
+            .cascade_kill(&rig.target.attempt, std::time::Duration::from_secs(5))
+            .await
+            .expect("the kill is confirmed");
+        rig.worker_ended().await;
+        let mut yielded = Vec::new();
+        if let Some(rx) = rig.handle.yield_rx.as_mut() {
+            while let Ok(item) = rx.try_recv() {
+                yielded.push(item);
+            }
+        }
+        for item in &yielded {
+            assert!(
+                !item.to_lowercase().contains("report the cause"),
+                "the structured yield carries private text: {item}"
+            );
+        }
+        for path in files_under(rig.workspace.path()) {
+            if path
+                .file_name()
+                .is_some_and(|name| name == "diagnostic.txt")
+            {
+                continue;
+            }
+            let text =
+                String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default()).to_lowercase();
+            for fragment in ["only report the cause", "keep this line private"] {
+                assert!(!text.contains(fragment), "{} holds it", path.display());
+            }
+        }
+        drop(second);
+    })
+    .await
+    .unwrap();
+}

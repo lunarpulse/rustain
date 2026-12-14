@@ -1002,6 +1002,12 @@ fn spawn_deadline_watchdog(
 /// - `Completed` → summary from `spoke_summary(accumulated_text)`, detail = full text
 /// - `Cancelled` → salvage partial output via `salvage_on_cancel`
 /// - `Failed` / other → no yield (contract does not validate failed outcomes)
+/// The partial text a turn that did NOT complete may hand on (salvage, result store): an
+/// addressed turn's buffered text is private until classified, so none of it.
+fn salvageable(addressed: bool, buffered: &str) -> &str {
+    if addressed { "" } else { buffered }
+}
+
 async fn emit_yield(terminal: NodeState, accumulated_text: &str, yield_tx: &mpsc::Sender<String>) {
     use crate::infrastructure::orchestrator::{SPOKE_SUMMARY_MAX_BYTES, SpokeYield, spoke_summary};
 
@@ -1180,9 +1186,14 @@ fn addressed_provider_failure(error: &crate::domain::errors::ProviderError) -> &
 const WITHHELD_ADDRESSED_REPLY: &str =
     "[the reply to a private operator instruction was withheld: it quoted the instruction]";
 
-/// Whether `output` quotes `instruction`: any three consecutive words of the instruction
-/// (all of it when shorter) occur in the output, compared on lowercase alphanumeric words so
-/// that chunk boundaries, spacing and punctuation do not hide a quote.
+/// Best-effort guard against an ACCIDENTAL or verbatim echo of the private instruction into a
+/// parent-readable sink; it is NOT a confidentiality boundary (a worker model can re-encode,
+/// translate or paraphrase, and the worker's provider receives the instruction by design).
+/// Echo means any of: three consecutive words of the instruction (all of it when shorter) in
+/// the output on lowercase alphanumeric words; any verbatim run of 12 consecutive non-space
+/// characters of one instruction token; any whole secret-like token of 8+ characters (mixed
+/// letters and digits, hex or base64 alphabet) verbatim; or, for an instruction with no
+/// alphanumeric word at all, the trimmed instruction verbatim.
 #[cfg(feature = "local-engage")]
 fn echoes_instruction(output: &str, instruction: &str) -> bool {
     fn words(text: &str) -> Vec<String> {
@@ -1191,14 +1202,36 @@ fn echoes_instruction(output: &str, instruction: &str) -> bool {
             .map(str::to_lowercase)
             .collect()
     }
-    let (secret, seen) = (words(instruction), words(output));
-    if secret.is_empty() {
+    let trimmed = instruction.trim();
+    if trimmed.is_empty() {
         return false;
     }
+    let (secret, seen) = (words(instruction), words(output));
+    if secret.is_empty() {
+        return output.contains(trimmed);
+    }
     let width = secret.len().min(3);
-    secret
+    if secret
         .windows(width)
         .any(|needle| seen.windows(width).any(|window| window == needle))
+    {
+        return true;
+    }
+    instruction.split_whitespace().any(|token| {
+        let chars: Vec<char> = token.chars().collect();
+        let long_run = chars.len() >= 12
+            && chars
+                .windows(12)
+                .any(|run| output.contains(&run.iter().collect::<String>()));
+        let secret_like = token.len() >= 8
+            && token.chars().any(|c| c.is_ascii_digit())
+            && token.chars().any(|c| c.is_ascii_alphabetic())
+            && token
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-'))
+            && output.contains(token);
+        long_run || secret_like
+    })
 }
 
 /// The spooled text of a streamed error of an addressed request.
@@ -2283,12 +2316,20 @@ async fn run_child(
         #[cfg(feature = "local-engage")]
         let mut request_messages = request_messages;
         #[cfg(feature = "local-engage")]
+        let mut checked_handle: Option<Arc<dyn crate::domain::ports::StreamingProvider>> = None;
+        #[cfg(feature = "local-engage")]
         let engagement_request = if freeze_engagement {
             let bound = engage_bound.clone();
             let destination_held = routing.is_some()
                 || bound.is_some_and(|(handle, model)| {
                     let now = provider.delegate(None).unwrap_or_else(|| provider.clone());
-                    Arc::ptr_eq(&handle, &now) && model == options.model
+                    let held = Arc::ptr_eq(&handle, &now) && model == options.model;
+                    if held {
+                        // The very handle that is checked is the one the request is sent
+                        // through: the shared router is never consulted again.
+                        checked_handle = Some(handle);
+                    }
+                    held
                 });
             let visit = visit
                 .as_mut()
@@ -2327,12 +2368,21 @@ async fn run_child(
         } else {
             None
         };
+        // The concrete handle this request is sent through. An ordinary request resolves the
+        // active delegate once; the addressed request reuses the handle of the preceding
+        // request that was just checked, so a switch of the shared router in between cannot
+        // redirect it.
+        #[cfg(feature = "local-engage")]
+        let open_target: Arc<dyn crate::domain::ports::StreamingProvider> = if addressed_request {
+            checked_handle.take().unwrap_or_else(|| provider.clone())
+        } else {
+            provider.delegate(None).unwrap_or_else(|| provider.clone())
+        };
+        #[cfg(not(feature = "local-engage"))]
+        let open_target = provider.clone();
         #[cfg(feature = "local-engage")]
         {
-            engage_bound = Some((
-                provider.delegate(None).unwrap_or_else(|| provider.clone()),
-                options.model.clone(),
-            ));
+            engage_bound = Some((open_target.clone(), options.model.clone()));
         }
         #[cfg(not(feature = "local-engage"))]
         let addressed_request = false;
@@ -2417,7 +2467,7 @@ async fn run_child(
                         _ = cancel.cancelled() => Err(OpenFail::Cancelled),
                         result = crate::adapters::provider::NO_AMBIGUOUS_RESEND.scope(
                             addressed_request,
-                            provider.stream_completion(request_messages, options),
+                            open_target.stream_completion(request_messages, options),
                         ) => {
                             match result {
                                 Ok(stream) => Ok((stream, None)),
@@ -2577,7 +2627,12 @@ async fn run_child(
                                    attempt.interrupted();
                                }
                                let terminal = settled_or(NodeState::Cancelled, &mut receipt, routing.as_ref(), &spool, &task_id).await;
-                               emit_yield(terminal, &accumulated_text, &yield_tx).await;
+                               emit_yield(
+                                    terminal,
+                                    salvageable(addressed_request, &accumulated_text),
+                                    &yield_tx,
+                                )
+                                .await;
                                emit_status(
             terminal, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
                                drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
@@ -2605,7 +2660,12 @@ async fn run_child(
                                            attempt.interrupted();
                                        }
                                        let terminal = settled_or(NodeState::Cancelled, &mut receipt, routing.as_ref(), &spool, &task_id).await;
-                                       emit_yield(terminal, &accumulated_text, &yield_tx).await;
+                                       emit_yield(
+                                    terminal,
+                                    salvageable(addressed_request, &accumulated_text),
+                                    &yield_tx,
+                                )
+                                .await;
                                        emit_status(
             terminal, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
                                        drain_mailbox(&mailbox_budget, &mut parked_queue, &mut command_rx, &event_bus, &agent_id, &mut pending_injected_headers, &mut mailbox_drained).await;
@@ -3246,10 +3306,23 @@ async fn run_child(
                         is_error,
                         images,
                     });
+                    // The same classifier guards the spool copy of a tool result of an
+                    // addressed turn (the model still receives the raw result).
+                    #[cfg(feature = "local-engage")]
+                    let spooled = if addressed_secret
+                        .as_deref()
+                        .is_some_and(|secret| echoes_instruction(&content, secret))
+                    {
+                        WITHHELD_ADDRESSED_REPLY.to_owned()
+                    } else {
+                        content.clone()
+                    };
+                    #[cfg(not(feature = "local-engage"))]
+                    let spooled = content.clone();
                     if let Err(e) = spool
                         .append(
                             &task_id,
-                            format!("\n[tool result]: {}\n", content).as_bytes(),
+                            format!("\n[tool result]: {}\n", spooled).as_bytes(),
                         )
                         .await
                     {
@@ -7642,12 +7715,29 @@ mod tests {
             echoes_instruction("go", "Go"),
             "a short instruction matches whole"
         );
+        // Verbatim 12-character runs, secret-like tokens, punctuation-only instructions.
+        assert!(echoes_instruction(
+            "see xdeploy-key-abcdefx here",
+            "use deploy-key-abcdef now"
+        ));
+        assert!(echoes_instruction(
+            "token sk9fA7xQ2 leaked",
+            "the key is sk9fA7xQ2 ok"
+        ));
+        assert!(!echoes_instruction(
+            "token sk9fA7xQ3",
+            "the key is sk9fA7xQ2 ok"
+        ));
+        assert!(echoes_instruction("... ?!?! ...", "?!?!"));
+        assert!(!echoes_instruction("fine", "?!?!"));
     }
 
     /// A router-like provider whose active delegate can be switched mid-run.
     #[cfg(feature = "local-engage")]
     struct SwitchableRouter {
         active: arc_swap::ArcSwap<Arc<dyn StreamingProvider>>,
+        /// Switches the active delegate right after the NEXT `delegate(None)` resolution.
+        flip: std::sync::Mutex<Option<Arc<dyn StreamingProvider>>>,
     }
 
     #[cfg(feature = "local-engage")]
@@ -7671,7 +7761,11 @@ mod tests {
             "switchable-router".into()
         }
         fn delegate(&self, _id: Option<&str>) -> Option<Arc<dyn StreamingProvider>> {
-            Some((**self.active.load()).clone())
+            let current = (**self.active.load()).clone();
+            if let Some(next) = self.flip.lock().unwrap().take() {
+                self.active.store(Arc::new(next));
+            }
+            Some(current)
         }
         fn list_models(&self) -> Vec<ModelDescriptor> {
             vec![]
@@ -7731,6 +7825,7 @@ mod tests {
                 Arc::new(HeldEngagementProvider { requests: other_tx });
             let router = Arc::new(SwitchableRouter {
                 active: arc_swap::ArcSwap::from_pointee(delegate as Arc<dyn StreamingProvider>),
+                flip: Default::default(),
             });
             let provider: Arc<dyn StreamingProvider> = router.clone();
             let (runner, _, _) = make_runner_with_provider_on_registry(
@@ -7797,6 +7892,127 @@ mod tests {
                 history.engage_cached_status(&target, &command.correlation),
                 Some(LocalEngageStatus::Refused { .. })
             ));
+            release_next
+                .send(vec![
+                    StreamChunk::Text {
+                        content: "done".into(),
+                        parent_tool_use_id: None,
+                    },
+                    StreamChunk::TurnComplete {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ])
+                .unwrap();
+            while handle.status_rx.recv().await.is_some() {}
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn an_addressed_request_is_sent_through_the_checked_handle_even_if_the_router_switches_after_the_check()
+     {
+        use crate::adapters::artifact::FileSystemArtifactStore;
+        use crate::domain::models::{CorrelationId, StopReason};
+        use crate::domain::ports::RelationshipDeliveryPolicy;
+        use crate::infrastructure::subagent::{
+            LocalEngageCommand, LocalEngageStatus, LocalEngageTarget, LocalMessageBus,
+            current_host_binding,
+        };
+
+        tokio::time::timeout(HANG_BACKSTOP, async {
+            let tmp = tempfile::tempdir().unwrap();
+            tokio::fs::write(tmp.path().join("diagnostic.txt"), "fixture evidence")
+                .await
+                .unwrap();
+            let journal = Arc::new(NodeJournal::open_workspace(tmp.path()).await.unwrap());
+            let host = current_host_binding(tmp.path());
+            let registry = Arc::new(
+                NodeTree::new()
+                    .with_journal(journal.clone())
+                    .with_host_binding(host.clone()),
+            );
+            let history = Arc::new(SessionHistory::new(
+                journal.clone(),
+                Arc::new(FileSystemArtifactStore::new(tmp.path())),
+                host,
+            ));
+            let bus =
+                LocalMessageBus::new((*registry).clone(), Arc::new(RelationshipDeliveryPolicy));
+            let (provider_tx, mut provider_rx) = mpsc::unbounded_channel();
+            let delegate = Arc::new(HeldEngagementProvider {
+                requests: provider_tx,
+            });
+            let (other_tx, mut other_rx) = mpsc::unbounded_channel();
+            let other: Arc<dyn StreamingProvider> =
+                Arc::new(HeldEngagementProvider { requests: other_tx });
+            let router = Arc::new(SwitchableRouter {
+                active: arc_swap::ArcSwap::from_pointee(delegate as Arc<dyn StreamingProvider>),
+                flip: Default::default(),
+            });
+            let provider: Arc<dyn StreamingProvider> = router.clone();
+            let (runner, _, _) = make_runner_with_provider_on_registry(
+                tmp.path(),
+                false,
+                provider,
+                registry.clone(),
+            )
+            .await;
+            let runner = runner.with_session_history(history.clone());
+            let target = LocalEngageTarget {
+                root: "routed-engagement-root".into(),
+                attempt: AgentId::new(),
+            };
+            history.begin(&target.root, &target.attempt).unwrap();
+            let mut spec = isolated_launch_spec("Investigate the diagnostic file.");
+            spec.isolated = false;
+            let mut handle = runner
+                .launch(spec, CancellationToken::new(), None, target.attempt.clone())
+                .await
+                .unwrap();
+            let (first, release_first) = provider_rx.recv().await.unwrap();
+            assert_eq!(first.len(), 1);
+            let mut state = registry.status_rx(&target.attempt).await.unwrap();
+            state.wait_for(|s| *s == NodeState::Running).await.unwrap();
+            let command = LocalEngageCommand {
+                target: target.clone(),
+                correlation: CorrelationId::new("routed-operator-instruction"),
+                text: "Only report the cause.".into(),
+            };
+            let writer = CancellationToken::new();
+            assert_eq!(
+                history
+                    .engage_submit(command.clone(), &registry, &bus, &writer)
+                    .await
+                    .unwrap(),
+                LocalEngageStatus::Accepted
+            );
+            // An ordinary provider switch while the instruction waits for its tool boundary.
+            // The router switches right after the boundary check resolved the handle.
+            *router.flip.lock().unwrap() = Some(other);
+            release_first
+                .send(vec![
+                    StreamChunk::ToolUse {
+                        id: "diagnostic-read".into(),
+                        name: "Read".into(),
+                        input: serde_json::json!({ "file_path": "diagnostic.txt" }),
+                    },
+                    StreamChunk::TurnComplete {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .unwrap();
+            let (next, release_next) = provider_rx.recv().await.unwrap();
+            assert!(
+                next.iter()
+                    .any(|message| message.content.contains("Only report the cause.")),
+                "the instruction goes to the provider the preceding request used"
+            );
+            assert!(
+                other_rx.try_recv().is_err(),
+                "never to the provider the router switched to after the check"
+            );
             release_next
                 .send(vec![
                     StreamChunk::Text {

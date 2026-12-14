@@ -108,7 +108,7 @@ fn paint_editor(frame: &mut Frame<'_>, rect: Rect, state: &TuiState, show_caret:
     let c = &state.theme.colors;
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(" Engage · local instruction ")
+        .title(" Engage · sent to the worker's provider; do not send secrets ")
         .border_style(Style::default().fg(c.info_border))
         .style(Style::default().fg(c.fg_primary).bg(c.bg_surface));
     frame.render_widget(Clear, rect);

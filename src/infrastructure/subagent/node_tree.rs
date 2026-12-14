@@ -1029,11 +1029,14 @@ impl NodeTree {
             return;
         }
         if let Some(journal) = &self.journal
-            && let Err(error) = journal
-                .append_obligation_discharged_bounded(
-                    node.clone(),
-                    correlation.clone(),
-                    MAX_VISIT_JOURNAL_BYTES,
+            && let Err(error) = super::node_journal::NONBLOCKING_APPEND
+                .scope(
+                    true,
+                    journal.append_obligation_discharged_bounded(
+                        node.clone(),
+                        correlation.clone(),
+                        MAX_VISIT_JOURNAL_BYTES,
+                    ),
                 )
                 .await
         {
@@ -4731,6 +4734,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn engage_appends_under_the_registry_guard_never_wait_for_the_file_lock() {
         let (_dir, journal, tree, node, _commands) = kill_rig().await;
+        tree.note_obligation_bounded(&node, CorrelationId::new("pending"), usize::MAX)
+            .await
+            .unwrap();
         let held = hold_journal_lock(&journal);
         let within = Duration::from_secs(5);
         let taint = tokio::time::timeout(within, tree.mark_tainted_bounded(&node)).await;
@@ -4744,6 +4750,24 @@ mod tests {
         )
         .await;
         assert!(matches!(admission, Ok(Err(_))), "{admission:?}");
+        let discharge = tokio::time::timeout(
+            within,
+            tree.discharge_operator_obligation(&node, &CorrelationId::new("pending")),
+        )
+        .await;
+        assert!(
+            discharge.is_ok(),
+            "a discharge never waits for the file lock"
+        );
+        assert!(
+            tree.inner
+                .read()
+                .await
+                .pending_obligations
+                .get(&node)
+                .is_some_and(|set| set.contains(&CorrelationId::new("pending"))),
+            "a refused discharge leaves the obligation pending"
+        );
         assert!(
             tokio::time::timeout(within, tree.list()).await.is_ok(),
             "status reads stay available"
