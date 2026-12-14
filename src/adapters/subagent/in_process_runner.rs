@@ -2979,7 +2979,10 @@ async fn run_child(
         // exact reply) and the receipt settles Unknown.
         #[cfg(feature = "local-engage")]
         if addressed_request {
+            // Completed only with an explicit terminal record and NO error in the stream: any
+            // failure signal overrides whatever stop reason follows it.
             if !addressed_turn_completed(&stop_reason)
+                || visit_stream_failed
                 || addressed_secret
                     .as_deref()
                     .is_some_and(|secret| echoes_instruction(&accumulated_text, secret))

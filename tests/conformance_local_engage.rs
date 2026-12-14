@@ -1376,3 +1376,73 @@ async fn a_provider_reported_non_completing_stop_publishes_no_addressed_text() {
         .unwrap();
     }
 }
+
+/// R17: an addressed turn is completed only by an explicit terminal record and no error in the
+/// stream: partial text followed by an `Error` and then a (synthetic) `EndTurn`, or by an end of
+/// stream with no terminal at all, publishes no text and never settles `Replied`.
+#[tokio::test]
+async fn an_addressed_stream_failure_overrides_the_stop_reason() {
+    let partial = || StreamChunk::Text {
+        content: "PARTIAL-SENTINEL the diagnostic file looks fine so far".into(),
+        parent_tool_use_id: None,
+    };
+    let cases: Vec<(&str, Vec<StreamChunk>)> = vec![
+        (
+            "error-then-endturn",
+            vec![
+                partial(),
+                StreamChunk::Error {
+                    content: "read error".into(),
+                },
+                StreamChunk::TurnComplete {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ],
+        ),
+        ("no-terminal", vec![partial()]),
+    ];
+    for (name, chunks) in cases {
+        tokio::time::timeout(HANG_BACKSTOP, async {
+            let (mut rig, first) = Rig::start().await;
+            let command = rig.command("stream-failure");
+            let second = rig.attach(&command, first).await;
+            second.send(chunks).unwrap();
+            rig.worker_ended().await;
+            let mut yielded = Vec::new();
+            if let Some(rx) = rig.handle.yield_rx.as_mut() {
+                while let Ok(item) = rx.try_recv() {
+                    yielded.push(item);
+                }
+            }
+            assert!(
+                yielded
+                    .iter()
+                    .all(|item| !item.contains("PARTIAL-SENTINEL")),
+                "{name}: yield {yielded:?}"
+            );
+            let status = rig
+                .history
+                .engage_status(&rig.target, &command.correlation)
+                .await
+                .unwrap();
+            assert!(
+                !matches!(status, Some(LocalEngageStatus::Replied { .. })),
+                "{name}: {status:?}"
+            );
+            for path in files_under(rig.workspace.path()) {
+                if path.file_name().is_some_and(|n| n == "diagnostic.txt") {
+                    continue;
+                }
+                let text =
+                    String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default()).to_string();
+                assert!(
+                    !text.contains("PARTIAL-SENTINEL"),
+                    "{name}: {} holds the partial text",
+                    path.display()
+                );
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
