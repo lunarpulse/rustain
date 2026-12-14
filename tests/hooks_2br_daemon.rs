@@ -366,3 +366,86 @@ async fn daemon_stop_joins_a_running_checks_process_group_before_it_reports_stop
         "nothing writes the workspace after the stop"
     );
 }
+
+const LOOPING_CHECK: &str = "echo run >> runs.log; (while :; do echo x >> late.txt; sleep 0.05; done) & echo $! > child.pid; echo ready > ready.txt; wait";
+
+async fn started(ws: &Path) -> i32 {
+    for _ in 0..3000 {
+        if ws.join("ready.txt").exists()
+            && let Ok(text) = std::fs::read_to_string(ws.join("child.pid"))
+            && let Ok(pid) = text.trim().parse::<i32>()
+        {
+            return pid;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the check never started");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_queued_behind_the_running_one_cannot_start_a_check_once_the_stop_began() {
+    if !require_landlock("daemon_hooks_stop_queue", MIN_ABI) {
+        return;
+    }
+    let fx = Fx::new().await;
+    fx.stub.script(0, Reply::text("first"));
+    fx.stub.script(1, Reply::text("second"));
+    fx.register(&format!(
+        "[on_stop]\ncommand = \"{}\"\nargs = [\"-c\", {LOOPING_CHECK:?}]\nread_paths = [\"/usr\"]\n",
+        std::fs::canonicalize("/usr/bin/sh").unwrap().display()
+    ));
+    let daemon = fx.daemon().await;
+    let mut writer = attach(&fx.env, false).await;
+    write_frame(&mut writer, &user("one")).await.unwrap();
+    let mut seen = Seen::default();
+    read_until(&mut writer, &mut seen, |s| s.generation.is_some()).await;
+    let ws = fx.env.workspace.clone();
+    let descendant = started(&ws).await;
+    // The second message waits in the writer FIFO behind the running turn.
+    write_frame(&mut writer, &user("two")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(writer);
+    fx.stop(daemon).await;
+    assert!(pid_gone(descendant));
+    assert_eq!(
+        std::fs::read_to_string(ws.join("runs.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        "a check was started after the stop began"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_racing_daemon_stop_still_returns_stop_only_after_the_tree_is_gone() {
+    if !require_landlock("daemon_hooks_stop_race", MIN_ABI) {
+        return;
+    }
+    let fx = Fx::new().await;
+    fx.stub.script(0, Reply::text("first"));
+    fx.register(&format!(
+        "[on_stop]\ncommand = \"{}\"\nargs = [\"-c\", {LOOPING_CHECK:?}]\nread_paths = [\"/usr\"]\n",
+        std::fs::canonicalize("/usr/bin/sh").unwrap().display()
+    ));
+    let daemon = fx.daemon().await;
+    let mut writer = attach(&fx.env, false).await;
+    write_frame(&mut writer, &user("one")).await.unwrap();
+    let mut seen = Seen::default();
+    read_until(&mut writer, &mut seen, |s| s.generation.is_some()).await;
+    let ws = fx.env.workspace.clone();
+    let descendant = started(&ws).await;
+    let generation = seen.generation.unwrap();
+    write_frame(&mut writer, &ClientFrame::InterruptTurn { generation })
+        .await
+        .unwrap();
+    drop(writer);
+    fx.stop(daemon).await;
+    assert!(
+        pid_gone(descendant),
+        "stop returned while the tree still ran"
+    );
+    let size = std::fs::metadata(ws.join("late.txt")).unwrap().len();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(std::fs::metadata(ws.join("late.txt")).unwrap().len(), size);
+}

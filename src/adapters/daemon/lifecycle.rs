@@ -325,6 +325,13 @@ pub(super) async fn graceful_shutdown(
     server_shutdown: tokio_util::sync::CancellationToken,
     server_handle: tokio::task::JoinHandle<()>,
 ) {
+    // Close hook admission FIRST, atomically with runner installation: a queued writer turn can no
+    // longer start a check once the stop began.
+    if let Some(runtime) = rt.core.built_runtime()
+        && let Some(host) = runtime.hooks.as_ref()
+    {
+        host.close_admission();
+    }
     // Signal cron before dropping the forwarder's completion receiver.
     rt.scheduler.request_shutdown();
     tracing::info!("daemon graceful shutdown begin");

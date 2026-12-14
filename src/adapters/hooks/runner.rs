@@ -292,6 +292,9 @@ impl Owned {
         // The group is signalled while the leader is still unreaped (an unreaped leader
         // keeps the group id from being recycled), then the leader is reaped.
         kill_group(pid);
+        // The identity is released for signalling now: from here the unreaped leader is all that
+        // reserves the group id, so the drop backstop must never fire on it again.
+        backstop.0 = None;
         // A leader that does not reap at once (it is still pinning the group) is signalled and
         // waited for again before the group is probed: a zombie keeps the group alive.
         let mut status = None;
@@ -303,9 +306,6 @@ impl Owned {
             kill_group(pid);
         }
         let group_gone = wait_group_gone(pid, SETTLE_STEP).await;
-        if group_gone {
-            backstop.0 = None;
-        }
         let output = drains.join(SETTLE_STEP).await;
         let verdict = verdict_read.map(read_verdict);
         let settled = status.is_some() && group_gone && output.is_some();

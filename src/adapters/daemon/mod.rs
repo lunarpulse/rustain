@@ -1813,7 +1813,7 @@ async fn arm_node_recovery_harness(
     Ok(())
 }
 
-/// `daemon stop` — SIGTERM, wait up to 5s for exit + PID-file removal (NFR48),
+/// `daemon stop` — SIGTERM, wait up to 20s (above the 15s bounded join of a running hook check's process group; an idle daemon exits at once) for exit + PID-file removal (NFR48),
 /// then escalate to SIGKILL and report the timeout (AC-12-1a-3).
 #[cfg(unix)]
 async fn run_daemon_stop(workspace: PathBuf) -> Result<()> {
@@ -1848,7 +1848,7 @@ async fn run_daemon_stop(workspace: PathBuf) -> Result<()> {
         }
     }
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if !pidfile::process_alive(pf.pid) {
             pidfile::remove(&pid_path);
@@ -1864,7 +1864,7 @@ async fn run_daemon_stop(workspace: PathBuf) -> Result<()> {
             pidfile::remove(&pid_path);
             socket::cleanup(&pf.socket_path);
             eprintln!(
-                "Daemon did not exit within 5s; escalated to SIGKILL (PID: {}).",
+                "Daemon did not exit within 20s; escalated to SIGKILL (PID: {}). A running hook check's descendants may survive a SIGKILL of the daemon (documented residual).",
                 pf.pid
             );
             anyhow::bail!("daemon stop timed out; sent SIGKILL");

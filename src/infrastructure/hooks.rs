@@ -34,6 +34,14 @@ pub fn protected_locations(trusted_files: &[PathBuf]) -> Vec<PathBuf> {
 /// one turn: the same inputs `ask` passes to [`resolve_for_host`], held by the host and read
 /// again for every turn. The registration is re-validated each time (a file that was fine at
 /// startup and is replaceable now is refused now), and nothing is cached between turns.
+/// The latest scoped turn's hook state and the shutdown flag, under ONE lock: installing a runner
+/// and closing admission can never interleave, so no runner can appear after shutdown began.
+#[derive(Default)]
+struct ActiveSlot {
+    closed: bool,
+    hooks: Option<Arc<crate::domain::services::tool_scheduler::TurnHooks>>,
+}
+
 #[derive(Clone)]
 pub struct HookHost {
     workspace: PathBuf,
@@ -45,8 +53,7 @@ pub struct HookHost {
     location: Option<PathBuf>,
     /// The hook state of the latest scoped turn, so an owner that aborts the producer (the daemon's
     /// interrupt) can still stop and join that turn's checks before it announces the stop.
-    active:
-        Arc<parking_lot::Mutex<Option<Arc<crate::domain::services::tool_scheduler::TurnHooks>>>>,
+    active: Arc<parking_lot::Mutex<ActiveSlot>>,
 }
 
 impl HookHost {
@@ -75,10 +82,18 @@ impl HookHost {
         self
     }
 
+    /// Close admission for good (daemon shutdown): from now on every scope is refused. Atomic with
+    /// the install of a runner.
+    pub fn close_admission(&self) {
+        self.active.lock().closed = true;
+    }
+
     /// Stop and join every check of the latest scoped turn (bounded by the runner): the aborting
     /// owner calls this before it publishes the turn's stop, so no check outlives the announcement.
     pub async fn settle_active(&self) -> Result<(), crate::domain::ports::HookUnsettled> {
-        let hooks = self.active.lock().take();
+        // The slot keeps the state: a second caller (an interrupt racing a shutdown) waits on the
+        // SAME runner barrier, so neither returns before the tree is gone.
+        let hooks = self.active.lock().hooks.clone();
         match hooks {
             Some(hooks) => hooks.runner().stop_and_join().await,
             None => Ok(()),
@@ -123,8 +138,15 @@ impl HookHost {
             Ok(None) => None,
             Ok(Some(runner)) => {
                 let hooks = crate::domain::services::tool_scheduler::TurnHooks::new(runner);
-                *self.active.lock() = Some(Arc::clone(&hooks));
-                Some(HookScope::Active(hooks))
+                let mut slot = self.active.lock();
+                if slot.closed {
+                    Some(HookScope::Refused(
+                        "hooks: the host is shutting down, no check can start".into(),
+                    ))
+                } else {
+                    slot.hooks = Some(Arc::clone(&hooks));
+                    Some(HookScope::Active(hooks))
+                }
             }
             Err(reason) => Some(HookScope::Refused(reason)),
         }
