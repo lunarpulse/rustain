@@ -1308,3 +1308,71 @@ async fn a_kill_during_an_addressed_turn_publishes_no_buffered_text() {
     .await
     .unwrap();
 }
+
+/// R16: a provider-reported non-completing terminal reason (`Cancelled`, `MaxTokens`) after
+/// partial text of an addressed turn publishes none of it: not to the spool, the structured
+/// yield (result store), the Visit artifacts or the journal; the receipt is never `Replied`.
+#[tokio::test]
+async fn a_provider_reported_non_completing_stop_publishes_no_addressed_text() {
+    for stop in [StopReason::Cancelled, StopReason::MaxTokens] {
+        tokio::time::timeout(HANG_BACKSTOP, async {
+            let (mut rig, first) = Rig::start().await;
+            let command = rig.command("provider-cancelled");
+            let second = rig.attach(&command, first).await;
+            second
+                .send(vec![
+                    StreamChunk::Text {
+                        content: "PARTIAL-SENTINEL only report the cause. Keep this line private."
+                            .into(),
+                        parent_tool_use_id: None,
+                    },
+                    StreamChunk::TurnComplete {
+                        stop_reason: stop.clone(),
+                    },
+                ])
+                .unwrap();
+            rig.worker_ended().await;
+            let mut yielded = Vec::new();
+            if let Some(rx) = rig.handle.yield_rx.as_mut() {
+                while let Ok(item) = rx.try_recv() {
+                    yielded.push(item);
+                }
+            }
+            for item in &yielded {
+                assert!(
+                    !item.contains("PARTIAL-SENTINEL")
+                        && !item.to_lowercase().contains("report the cause"),
+                    "{stop:?}: the structured yield carries addressed text: {item}"
+                );
+            }
+            let status = rig
+                .history
+                .engage_status(&rig.target, &command.correlation)
+                .await
+                .unwrap();
+            assert!(
+                !matches!(status, Some(LocalEngageStatus::Replied { .. })),
+                "{stop:?}: {status:?}"
+            );
+            for path in files_under(rig.workspace.path()) {
+                if path
+                    .file_name()
+                    .is_some_and(|name| name == "diagnostic.txt")
+                {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default())
+                    .to_lowercase();
+                for fragment in ["partial-sentinel", "only report the cause"] {
+                    assert!(
+                        !text.contains(fragment),
+                        "{stop:?}: {} holds {fragment}",
+                        path.display()
+                    );
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+}

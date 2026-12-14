@@ -1004,6 +1004,15 @@ fn spawn_deadline_watchdog(
 /// - `Failed` / other → no yield (contract does not validate failed outcomes)
 /// The partial text a turn that did NOT complete may hand on (salvage, result store): an
 /// addressed turn's buffered text is private until classified, so none of it.
+/// Only an `EndTurn` or `ToolUse` terminal reason completes a turn. A provider-reported
+/// `Cancelled` (a refusal mapped to it) or `MaxTokens` ends one with a partial reply, which an
+/// addressed turn never publishes (spool, yield or Visit record): the receipt settles Unknown.
+#[cfg(feature = "local-engage")]
+fn addressed_turn_completed(stop_reason: &crate::domain::models::StopReason) -> bool {
+    use crate::domain::models::StopReason;
+    matches!(stop_reason, StopReason::EndTurn | StopReason::ToolUse)
+}
+
 fn salvageable(addressed: bool, buffered: &str) -> &str {
     if addressed { "" } else { buffered }
 }
@@ -2970,9 +2979,10 @@ async fn run_child(
         // exact reply) and the receipt settles Unknown.
         #[cfg(feature = "local-engage")]
         if addressed_request {
-            if addressed_secret
-                .as_deref()
-                .is_some_and(|secret| echoes_instruction(&accumulated_text, secret))
+            if !addressed_turn_completed(&stop_reason)
+                || addressed_secret
+                    .as_deref()
+                    .is_some_and(|secret| echoes_instruction(&accumulated_text, secret))
             {
                 accumulated_text = WITHHELD_ADDRESSED_REPLY.to_owned();
                 visit_stream_failed = true;
