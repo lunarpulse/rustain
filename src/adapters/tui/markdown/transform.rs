@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use ratatui::prelude::*;
 
-use super::highlight::Highlighted;
+use super::highlight::{Highlighted, Wanted};
 use super::parse::{Align, Block, Fmt, Inline, List, Table};
 use crate::adapters::tui::theme::Theme;
 
@@ -28,6 +28,8 @@ pub enum StyledBlock {
         closed: bool,
         /// Token runs of a closed block of a curated language; set by the highlight stage.
         runs: Option<Arc<Highlighted>>,
+        /// Set by the highlight stage for a closed block the cache has not seen.
+        wanted: Option<Wanted>,
     },
     Html(String),
     Table(StyledTable),
@@ -205,6 +207,7 @@ fn block_to_styled(block: Block, palette: &mut Palette) -> StyledBlock {
             content,
             closed,
             runs: None,
+            wanted: None,
         },
         Block::Html(source) => StyledBlock::Html(source),
         Block::Table(Table { aligns, head, rows }) => {

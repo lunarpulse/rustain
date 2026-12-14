@@ -16,7 +16,7 @@
 //!   switch and a build without the `syntax-highlight` feature all leave the block plain.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ratatui::prelude::Color;
 
@@ -56,11 +56,50 @@ pub struct Highlighted {
 pub(crate) static GATE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Identifies a block's text and language in the verdict cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BlockKey {
+    pub language: &'static str,
+    pub digest: [u8; 32],
+}
+
+/// A closed block the cache has not seen: its key and a copy of its text (taken only when the
+/// queue has room), to be scheduled by whoever knows the block is on screen.
+#[derive(Debug, Clone)]
+pub struct Wanted {
+    pub key: BlockKey,
+    pub content: String,
+}
+
+/// Changes whenever what a highlight pass would paint changes: a result that adds colours
+/// landed, or the switch flipped. A cached rendering keyed on it stays honest.
+#[must_use]
+pub fn epoch() -> u64 {
+    EPOCH.load(Ordering::Relaxed)
+}
+
+pub(super) fn bump_epoch() {
+    EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Queue a block for highlighting; the caller has established that it is on screen.
+pub fn schedule(wanted: Wanted) {
+    #[cfg(feature = "syntax-highlight")]
+    {
+        super::syntax::schedule(wanted);
+    }
+    #[cfg(not(feature = "syntax-highlight"))]
+    drop(wanted);
+}
 
 /// `[markdown] syntax_highlight`: the process-wide display switch. Highlighting changes no
 /// geometry, so flipping it needs no height invalidation; the next paint reads it.
 pub fn set_enabled(enabled: bool) {
-    ENABLED.store(enabled, Ordering::Relaxed);
+    if ENABLED.swap(enabled, Ordering::Relaxed) != enabled {
+        bump_epoch();
+    }
 }
 
 #[must_use]
@@ -98,7 +137,8 @@ fn walk(blocks: &mut [StyledBlock]) {
                 content,
                 closed: true,
                 runs,
-            } if runs.is_none() => *runs = runs_for(info, content),
+                wanted,
+            } if runs.is_none() => (*runs, *wanted) = runs_for(info, content),
             StyledBlock::Quote(children) => walk(children),
             StyledBlock::List(list) => {
                 for item in &mut list.items {
@@ -122,14 +162,61 @@ pub fn take_ready() -> bool {
     false
 }
 
+/// The wanted blocks of the tree with the rows each occupies; `spans` are the layout's
+/// inspectable blocks, numbered in the tree's code-and-table order.
+pub(super) fn take_wanted(
+    blocks: &mut [StyledBlock],
+    spans: &[super::BlockSpan],
+) -> Vec<(std::ops::Range<usize>, Wanted)> {
+    fn visit(
+        blocks: &mut [StyledBlock],
+        spans: &[super::BlockSpan],
+        ordinal: &mut usize,
+        out: &mut Vec<(std::ops::Range<usize>, Wanted)>,
+    ) {
+        for block in blocks {
+            match block {
+                StyledBlock::Code { wanted, .. } => {
+                    if let (Some(wanted), Some(span)) = (wanted.take(), spans.get(*ordinal)) {
+                        out.push((span.rows.clone(), wanted));
+                    }
+                    *ordinal += 1;
+                }
+                StyledBlock::Table(_) => *ordinal += 1,
+                StyledBlock::Quote(children) => visit(children, spans, ordinal, out),
+                StyledBlock::List(list) => {
+                    for item in &mut list.items {
+                        visit(&mut item.blocks, spans, ordinal, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if blocks.iter().any(has_wanted) {
+        visit(blocks, spans, &mut 0, &mut out);
+    }
+    out
+}
+
+fn has_wanted(block: &StyledBlock) -> bool {
+    match block {
+        StyledBlock::Code { wanted, .. } => wanted.is_some(),
+        StyledBlock::Quote(children) => children.iter().any(has_wanted),
+        StyledBlock::List(list) => list.items.iter().any(|i| i.blocks.iter().any(has_wanted)),
+        _ => false,
+    }
+}
+
 #[cfg(feature = "syntax-highlight")]
-fn runs_for(info: &str, content: &str) -> Option<Arc<Highlighted>> {
+fn runs_for(info: &str, content: &str) -> (Option<Arc<Highlighted>>, Option<Wanted>) {
     super::syntax::lookup(info, content)
 }
 
 #[cfg(not(feature = "syntax-highlight"))]
-fn runs_for(_info: &str, _content: &str) -> Option<Arc<Highlighted>> {
-    None
+fn runs_for(_info: &str, _content: &str) -> (Option<Arc<Highlighted>>, Option<Wanted>) {
+    (None, None)
 }
 
 #[cfg(test)]
@@ -144,6 +231,7 @@ mod tests {
             content: content.to_owned(),
             closed,
             runs: None,
+            wanted: None,
         }
     }
 
@@ -211,6 +299,7 @@ mod tests {
             content: "fn main() {}".to_owned(),
             closed: true,
             runs: None,
+            wanted: None,
         };
         let out = apply(vec![bare], &theme, true);
         assert!(runs(&out[0]).is_none());
@@ -443,6 +532,7 @@ mod pipeline_tests {
                     content: "fn main() { let n = 42; }".into(),
                     closed: true,
                     runs: None,
+                    wanted: None,
                 },
                 &theme,
                 wrap,

@@ -461,7 +461,7 @@ these languages: `rust`/`rs`, `python`/`py`, `javascript`/`js`/`jsx`, `typescrip
 `markdown`/`md`, `html`, `css`, `c`, `cpp`/`c++`, `go` and `diff`. The language comes from the
 fence alone, never from guessing at the code. A block that is still streaming (no closing fence
 yet), an unknown or missing language, a block over 64 KiB or 2000 lines (or with a line over
-4096 bytes) and a block whose highlighting takes longer than one second all stay plain. The
+2048 bytes) and a block whose highlighting takes longer than one second all stay plain. The
 work runs on a background thread and is done once per distinct block, so a block closes plain
 and takes its colours on the next repaint (within a quarter of a second). Highlighting only adds
 colour and italic/bold to text that is already there: copying, the block viewer's source view,

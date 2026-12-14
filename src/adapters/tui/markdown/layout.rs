@@ -211,7 +211,7 @@ pub(super) fn line_cells(line: &Line<'_>) -> usize {
 #[must_use]
 pub fn layout(blocks: Vec<StyledBlock>, width: usize, theme: &Theme) -> Rows {
     layout_with_blocks(
-        blocks,
+        &blocks,
         width,
         theme,
         BlockPresentation::Stage { code_cap: None },
@@ -219,7 +219,7 @@ pub fn layout(blocks: Vec<StyledBlock>, width: usize, theme: &Theme) -> Rows {
 }
 
 pub(super) fn layout_with_blocks(
-    blocks: Vec<StyledBlock>,
+    blocks: &[StyledBlock],
     width: usize,
     theme: &Theme,
     presentation: BlockPresentation,
@@ -229,7 +229,7 @@ pub(super) fn layout_with_blocks(
     }
     let styles = Styles::new(theme, presentation);
     let mut rows = Rows::default();
-    render_blocks(&blocks, width, 0, Separator::AfterEach, &styles, &mut rows);
+    render_blocks(blocks, width, 0, Separator::AfterEach, &styles, &mut rows);
     for (ordinal, block) in rows.blocks.iter_mut().enumerate() {
         block.ordinal = ordinal;
     }
@@ -266,13 +266,13 @@ pub(super) fn inspect(
                         Some(width) => geom::wrap_hard(&expanded, width),
                         None => vec![expanded.as_ref()],
                     };
-                    let mut offset = 0;
+                    // One forward pass over the styled spans cuts every wrapped row.
+                    let mut pieces = styled.map(|spans| {
+                        partition_spans(spans, chunks.iter().map(|chunk| geom::cells(chunk)))
+                            .into_iter()
+                    });
                     for (part, chunk) in chunks.iter().enumerate() {
-                        let cells = geom::cells(chunk);
-                        let piece = styled.as_ref().map(|spans| {
-                            geom::slice_line(&Line::from(spans.clone()), offset, cells).spans
-                        });
-                        offset += cells;
+                        let piece = pieces.as_mut().and_then(Iterator::next);
                         displayed.push(((*chunk).to_owned(), piece));
                         mapping.push((part == 0).then_some(index + 1));
                     }
@@ -663,6 +663,46 @@ fn styled_code_spans(line: &str, runs: &[Run], styles: &Styles) -> Vec<Span<'sta
         None => return plain(),
     }
     spans
+}
+
+/// Cut `spans` into rows of the given cell widths in one forward pass, keeping each span's
+/// style. Rows are whole graphemes (the widths come from a grapheme-packed wrap of the same
+/// text); a grapheme wider than its row is kept whole, like the wrap does.
+fn partition_spans(
+    spans: Vec<Span<'static>>,
+    widths: impl Iterator<Item = usize>,
+) -> Vec<Vec<Span<'static>>> {
+    let mut spans = spans.into_iter();
+    let mut current: Option<(Span<'static>, usize)> = spans.next().map(|span| (span, 0));
+    let mut rows = Vec::new();
+    for width in widths {
+        let mut row = Vec::new();
+        let mut used = 0usize;
+        while let Some((span, at)) = current.take() {
+            let rest = &span.content[at..];
+            let mut take = 0usize;
+            let mut full = false;
+            for (offset, grapheme) in rest.grapheme_indices(true) {
+                let cells = geom::cells(grapheme);
+                if used > 0 && used + cells > width {
+                    full = true;
+                    break;
+                }
+                used += cells;
+                take = offset + grapheme.len();
+            }
+            if take > 0 {
+                row.push(Span::styled(rest[..take].to_owned(), span.style));
+            }
+            if full {
+                current = Some((span, at + take));
+                break;
+            }
+            current = spans.next().map(|next| (next, 0));
+        }
+        rows.push(row);
+    }
+    rows
 }
 
 /// `spans` clipped to `width` cells and padded with code background to exactly `width`.
@@ -1467,5 +1507,42 @@ mod tests {
                 .all(|c| !c.is_control())
         );
         assert_eq!(run_summary(&rendered)[0].2, 3);
+    }
+
+    /// Story 21.15: the one-pass row partition gives every grapheme the style the unwrapped
+    /// line gave it, for wide, combining and tab-free mixed text at every wrap width.
+    #[test]
+    fn story21_15_partition_spans_keeps_grapheme_styles_across_every_wrap_width() {
+        use unicode_segmentation::UnicodeSegmentation;
+        let pieces = [
+            ("ab", Color::Red),
+            ("\u{754c}\u{754c}", Color::Green),
+            ("e\u{301}x", Color::Blue),
+            ("\u{1f468}\u{200d}\u{1f469}", Color::Yellow),
+            ("tail", Color::Cyan),
+        ];
+        let spans: Vec<Span<'static>> = pieces
+            .iter()
+            .map(|(text, color)| Span::styled((*text).to_owned(), Style::default().fg(*color)))
+            .collect();
+        let text: String = pieces.iter().map(|(t, _)| *t).collect();
+        let styles: Vec<Style> = spans
+            .iter()
+            .flat_map(|span| span.content.graphemes(true).map(move |_| span.style))
+            .collect();
+        for width in 1..=12 {
+            let chunks = geom::wrap_hard(&text, width);
+            let rows = partition_spans(spans.clone(), chunks.iter().map(|c| geom::cells(c)));
+            assert_eq!(rows.len(), chunks.len(), "width {width}");
+            let mut seen = Vec::new();
+            for (row, chunk) in rows.iter().zip(&chunks) {
+                let joined: String = row.iter().map(|s| s.content.as_ref()).collect();
+                assert_eq!(&joined, chunk, "width {width}");
+                for span in row {
+                    seen.extend(span.content.graphemes(true).map(|_| span.style));
+                }
+            }
+            assert_eq!(seen, styles, "width {width}");
+        }
     }
 }

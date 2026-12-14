@@ -160,6 +160,14 @@ pub fn render_block(
     );
     let mut remaining = ordinal;
     let block = find_block(&styled, &mut remaining)?;
+    // The viewer shows exactly this block, so it is on screen by definition.
+    if let StyledBlock::Code {
+        wanted: Some(wanted),
+        ..
+    } = block
+    {
+        super::highlight::schedule(wanted.clone());
+    }
     let kind = match block {
         StyledBlock::Code {
             language, content, ..

@@ -149,18 +149,27 @@ struct Builder {
     table: Option<(Table, Vec<Vec<Inline>>)>,
 }
 
-/// Whether the source of a code block (its whole range, fences included) ends with the
-/// closing fence of its opening fence. An indented block has no fences and is always closed;
-/// a fence that only runs to the end of the input is not.
-fn fence_closed(source: &str) -> bool {
+/// Whether a fenced code block really ended at a closing fence. `source` is the block's whole
+/// range (fences included) and `raw_content` its text as the parser reports it. A closed block
+/// is exactly two lines longer than its content (opening and closing fence); a fence-looking
+/// line the parser kept as content (indented four cells, or shorter than the opening fence)
+/// is part of an unclosed block and adds no closer. An indented block has no fences and is
+/// always closed.
+fn fence_closed(source: &str, raw_content: &str) -> bool {
     let source = source.trim_end_matches('\n');
     let mut lines = source.split('\n');
     let Some((fence, length)) = lines.next().and_then(sanitize::opening_fence) else {
         return true;
     };
-    lines
-        .next_back()
-        .is_some_and(|last| sanitize::closes_fence(last, fence, length))
+    let content_lines = if raw_content.is_empty() {
+        0
+    } else {
+        raw_content.matches('\n').count() + usize::from(!raw_content.ends_with('\n'))
+    };
+    source.split('\n').count() == content_lines + 2
+        && lines
+            .next_back()
+            .is_some_and(|last| sanitize::closes_fence(last, fence, length))
 }
 
 /// Parse sanitized markdown into a block tree. Tables are on together with the
@@ -186,7 +195,8 @@ pub fn parse(input: &str, links: LinkPresentation) -> Vec<Block> {
     };
     for (event, range) in Parser::new_ext(input, options).into_offset_iter() {
         if matches!(event, Event::End(TagEnd::CodeBlock)) {
-            builder.code_closed = fence_closed(&input[range]);
+            let content = builder.code.as_ref().map_or("", |(_, text)| text.as_str());
+            builder.code_closed = fence_closed(&input[range], content);
         }
         builder.event(event);
     }
@@ -783,6 +793,40 @@ mod tests {
                 closed: false
             }]
         );
+    }
+
+    #[test]
+    fn test_a_fence_looking_content_line_never_closes_the_block() {
+        fn first_code(blocks: &[Block]) -> Option<bool> {
+            blocks.iter().find_map(|block| match block {
+                Block::Code { closed, .. } => Some(*closed),
+                Block::Quote(children) => first_code(children),
+                Block::List(list) => list.items.iter().find_map(|item| first_code(&item.blocks)),
+                _ => None,
+            })
+        }
+        let closed = |source: &str| first_code(&parse(source)).expect("a code block");
+        // Real closers, bare and inside containers.
+        assert!(closed("```rust\nx\n```"));
+        assert!(closed("```rust\nx\n```\n"));
+        assert!(closed("```\n```"));
+        assert!(closed("> ```\n> x\n> ```"));
+        assert!(closed("- a\n\n  ```\n  x\n  ```"));
+        assert!(
+            closed("````\n```\n````"),
+            "a shorter fence is content, the long one closes"
+        );
+        assert!(
+            closed("```\nx\n    ```\n```"),
+            "content that looks like a fence, then the real one"
+        );
+        // Fence-looking last lines that are content of a block still open.
+        assert!(!closed("```\nx\n    ```"), "indented four cells is content");
+        assert!(!closed("````\nx\n```"), "shorter than the opening fence");
+        assert!(!closed("```\n"), "the opener alone");
+        assert!(!closed("```\nx\n\n\n"));
+        assert!(!closed("~~~\nx\n```"), "another fence character");
+        assert!(!closed("> ```\n> x\n>     ```"));
     }
 
     #[test]

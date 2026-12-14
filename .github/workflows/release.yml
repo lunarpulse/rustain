@@ -198,6 +198,8 @@ jobs:
           # dist/install.sh installs its DEFAULT_VERSION by default; publish it only for that tag.
           grep -qxF "DEFAULT_VERSION=${GITHUB_REF_NAME#v}" dist/install.sh
           cp dist/install.sh release/install.sh
+          # Story 21.15: the bundled syntax grammars' attribution ships beside the binaries.
+          cp src/adapters/tui/markdown/syntax_assets/NOTICE.md release/THIRD-PARTY-NOTICES.md
 
       - name: Generate SHA256SUMS
         run: |

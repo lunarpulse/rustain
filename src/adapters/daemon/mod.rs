@@ -209,6 +209,11 @@ pub(crate) async fn run_daemon_recorded(
                 if plain {
                     attach_client::run_attach(&workspace).await
                 } else {
+                    // Story 21.15: the attached TUI honours `[markdown] syntax_highlight` too
+                    // (it has no config reload; the value is read once per attach).
+                    crate::adapters::tui::handlers::config::apply_syntax_highlight(
+                        &config.markdown,
+                    );
                     crate::infrastructure::runtime::attach_loop::run_attached(
                         &workspace,
                         &config.notifications,

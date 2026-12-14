@@ -183,6 +183,9 @@ pub struct Rendered {
     /// indexes `lines`, `start_cell` is the first label cell of that line.
     pub links: Vec<LinkRun>,
     pub blocks: Vec<BlockSpan>,
+    /// Closed fenced blocks the highlight cache has not seen, with the rows each occupies in
+    /// `lines`: the paint schedules those it actually shows (and only those).
+    pub wanted: Vec<(std::ops::Range<usize>, highlight::Wanted)>,
 }
 
 /// Debug-only count of pipeline runs on the current thread, used to prove the
@@ -236,17 +239,20 @@ pub fn render(content: &str, width: usize, theme: &Theme, opts: &RenderOptions) 
             lines: layout::literal(content, width, theme),
             links: Vec::new(),
             blocks: Vec::new(),
+            wanted: Vec::new(),
         };
     }
     let sanitized = sanitize::sanitize(content, opts.mode);
     let parsed = parse::parse(&sanitized, opts.links);
     let styled = transform::transform(parsed, theme);
-    let highlighted = highlight::apply(styled, theme, opts.highlight && highlight::enabled());
-    let rows = layout::layout_with_blocks(highlighted, width, theme, opts.blocks);
+    let mut highlighted = highlight::apply(styled, theme, opts.highlight && highlight::enabled());
+    let rows = layout::layout_with_blocks(&highlighted, width, theme, opts.blocks);
+    let wanted = highlight::take_wanted(&mut highlighted, &rows.blocks);
     Rendered {
         lines: rows.lines,
         links: rows.links,
         blocks: rows.blocks,
+        wanted,
     }
 }
 

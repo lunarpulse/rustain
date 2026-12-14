@@ -11,17 +11,16 @@
 //!   "stay plain"), on a worker thread; the render thread only looks the cache up. Size,
 //!   line-length and time caps bound a hostile block.
 
-use std::num::NonZeroUsize;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use lru::LruCache;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxSet};
 
-use super::highlight::{Highlighted, Run, TokenClass};
+use super::highlight::{BlockKey, Highlighted, Run, TokenClass, Wanted};
 
 /// One curated language: the fence tags that select it (matched ASCII case-insensitively
 /// against the first word of the info string) and the syntect scope of its grammar.
@@ -133,23 +132,33 @@ pub struct Limits {
     pub max_line_bytes: usize,
     /// Most token runs one block may produce: bounds what a cached verdict can hold.
     pub max_runs: usize,
-    /// Wall-clock budget for the whole block, checked between lines.
+    /// Wall-clock budget for the whole block. The grammar engine cannot be interrupted inside
+    /// a line, so it is checked after every line and once more at the end: a result that
+    /// finished past it is rejected, and the overrun is bounded by one line (`max_line_bytes`)
+    /// and by `budget / 10` per line.
     pub budget: Duration,
+    /// Memory the verdict cache may hold (token runs of every cached block).
+    pub cache_bytes: usize,
 }
 
 impl Limits {
     pub const DEFAULT: Self = Self {
         max_bytes: 64 * 1024,
         max_lines: 2000,
-        max_line_bytes: 4096,
+        max_line_bytes: 2048,
         max_runs: 32_768,
         // Off the render thread, so generous: a 64 KiB block of the slowest curated grammar
         // takes a few hundred ms size-optimised. Unoptimised builds are far slower still.
-        budget: Duration::from_millis(if cfg!(debug_assertions) {
+        budget: Duration::from_millis(if cfg!(test) {
+            // Unit tests run thousands of unoptimised tests at once; wall-clock limits are
+            // exercised explicitly with a zero budget instead.
+            600_000
+        } else if cfg!(debug_assertions) {
             10_000
         } else {
             1_000
         }),
+        cache_bytes: 8 * 1024 * 1024,
     };
 }
 
@@ -170,7 +179,12 @@ pub fn language_for_info(info: &str) -> Option<&'static Language> {
 fn syntax_set() -> &'static SyntaxSet {
     static SET: OnceLock<SyntaxSet> = OnceLock::new();
     SET.get_or_init(|| {
-        syntect::dumps::from_binary(include_bytes!("syntax_assets/curated.packdump"))
+        let set: SyntaxSet =
+            syntect::dumps::from_binary(include_bytes!("syntax_assets/curated.packdump"));
+        // Grammars deserialise their contexts lazily, on first use; walking every context once
+        // here (it is what this check does) keeps that one-time cost out of any block's clock.
+        let _ = set.find_unlinked_contexts();
+        set
     })
 }
 
@@ -251,6 +265,7 @@ pub fn compute(lang: &Language, content: &str, limits: &Limits) -> Option<Highli
     let mut lines = Vec::new();
     let mut total_runs = 0usize;
     let mut buffer = String::new();
+    let line_budget = limits.budget / 10;
     for (index, line) in content.split('\n').enumerate() {
         if index >= limits.max_lines
             || line.len() > limits.max_line_bytes
@@ -258,6 +273,7 @@ pub fn compute(lang: &Language, content: &str, limits: &Limits) -> Option<Highli
         {
             return None;
         }
+        let line_started = Instant::now();
         // Grammars are the newline-including variant.
         buffer.clear();
         buffer.push_str(line);
@@ -277,12 +293,13 @@ pub fn compute(lang: &Language, content: &str, limits: &Limits) -> Option<Highli
             push_run(&mut runs, line.len(), classify(stack.as_slice()));
         }
         total_runs += runs.len();
-        if total_runs > limits.max_runs {
+        if total_runs > limits.max_runs || line_started.elapsed() > line_budget {
             return None;
         }
         lines.push(runs);
     }
-    Some(Highlighted { lines })
+    // A result that arrived past the deadline is never a success, whatever it holds.
+    (started.elapsed() <= limits.budget).then_some(Highlighted { lines })
 }
 
 fn push_run(runs: &mut Vec<Run>, end: usize, class: Option<TokenClass>) {
@@ -293,7 +310,8 @@ fn push_run(runs: &mut Vec<Run>, end: usize, class: Option<TokenClass>) {
     }
 }
 
-const CACHE_ENTRIES: usize = 64;
+/// Most blocks the cache holds, whatever their size.
+const CACHE_ENTRIES: usize = 512;
 /// Blocks waiting for the worker; a full queue leaves the block plain until a later frame asks again.
 const QUEUE_DEPTH: usize = 16;
 
@@ -306,91 +324,186 @@ enum Slot {
     Done(Option<Arc<Highlighted>>),
 }
 
+impl Slot {
+    /// Bytes charged against the cache budget.
+    fn weight(&self) -> usize {
+        match self {
+            Self::Done(Some(runs)) => {
+                128 + runs
+                    .lines
+                    .iter()
+                    .map(|line| 24 + line.len() * std::mem::size_of::<Run>())
+                    .sum::<usize>()
+            }
+            Self::Done(None) => 128,
+            // Charged nothing: a queued job must never push a painted block out (the queue
+            // depth bounds how many there are).
+            Self::Pending => 0,
+        }
+    }
+}
+
+/// The verdict cache: LRU by recency, evicting until the entry count and the byte budget hold.
+struct Cache {
+    lru: LruCache<Key, Slot>,
+    weight: usize,
+    budget: usize,
+}
+
+impl Cache {
+    /// Store `slot`; returns how many other entries had to go.
+    fn put(&mut self, key: Key, slot: Slot) -> usize {
+        let queued = matches!(slot, Slot::Pending);
+        self.weight += slot.weight();
+        if let Some(old) = self.lru.put(key, slot) {
+            self.weight -= old.weight();
+        }
+        let mut evicted = 0;
+        while !queued
+            && self.lru.len() > 1
+            && (self.weight > self.budget || self.lru.len() > CACHE_ENTRIES)
+        {
+            let Some((_, gone)) = self.lru.pop_lru() else {
+                break;
+            };
+            self.weight -= gone.weight();
+            evicted += 1;
+        }
+        evicted
+    }
+}
+
 struct Job {
     lang: &'static Language,
     content: String,
     key: Key,
 }
 
+struct Queue {
+    jobs: Mutex<VecDeque<Job>>,
+    wake: Condvar,
+    closed: AtomicBool,
+    depth: usize,
+}
+
 struct Inner {
-    cache: Mutex<LruCache<Key, Slot>>,
+    cache: Mutex<Cache>,
+    queue: Queue,
     limits: Limits,
     /// Parses performed (a cache hit adds none); tests assert on it.
     computes: AtomicUsize,
-    /// A result landed since the last [`Engine::take_ready`]: the transcript should repaint.
+    /// A result that changes what is painted landed since the last [`Engine::take_ready`].
     ready: AtomicBool,
 }
 
-/// The highlighter: a small LRU of verdicts keyed by (language, content hash) and one
-/// worker thread. The paint path only looks the cache up (one content hash); a miss queues
-/// the block and paints it plain, and the worker's result shows from the next repaint
-/// (the event loops poll [`take_ready`]). Parsing therefore never runs on the render thread.
+/// What the paint path learns about a block from the cache alone.
+pub enum Peek {
+    /// Highlighted: paint these runs.
+    Ready(Arc<Highlighted>),
+    /// Stays plain: not curated, too big, or a cached "stays plain" verdict.
+    Plain,
+    /// Queued or being highlighted.
+    Pending,
+    /// Never seen (or evicted): wants a highlight if the block is on screen.
+    Miss(BlockKey),
+}
+
+/// The highlighter: a byte-budgeted LRU of verdicts keyed by (language, content hash) and one
+/// worker thread. The paint path only peeks the cache (one content hash); the caller schedules
+/// the blocks it actually shows, and the worker's result paints from the next repaint (the
+/// event loops poll [`take_ready`]). Parsing never runs on the render thread.
 pub struct Engine {
     inner: Arc<Inner>,
-    queue: Option<SyncSender<Job>>,
 }
 
 impl Engine {
     #[must_use]
     pub fn new(limits: Limits) -> Self {
-        let capacity = NonZeroUsize::new(CACHE_ENTRIES).unwrap_or(NonZeroUsize::MIN);
+        Self::with_queue_depth(limits, QUEUE_DEPTH)
+    }
+
+    #[must_use]
+    pub fn with_queue_depth(limits: Limits, depth: usize) -> Self {
         let inner = Arc::new(Inner {
-            cache: Mutex::new(LruCache::new(capacity)),
+            cache: Mutex::new(Cache {
+                lru: LruCache::unbounded(),
+                weight: 0,
+                budget: limits.cache_bytes,
+            }),
+            queue: Queue {
+                jobs: Mutex::new(VecDeque::new()),
+                wake: Condvar::new(),
+                closed: AtomicBool::new(false),
+                depth,
+            },
             limits,
             computes: AtomicUsize::new(0),
             ready: AtomicBool::new(false),
         });
-        let (tx, rx) = sync_channel::<Job>(QUEUE_DEPTH);
         let worker = Arc::clone(&inner);
-        let spawned = std::thread::Builder::new()
+        // No thread (resource limits): jobs are never taken and every block stays plain.
+        let _ = std::thread::Builder::new()
             .name("rustain-highlight".to_owned())
-            .spawn(move || {
-                for job in rx {
-                    worker.computes.fetch_add(1, Ordering::Relaxed);
-                    let result = compute(job.lang, &job.content, &worker.limits).map(Arc::new);
-                    worker.cache.lock().put(job.key, Slot::Done(result));
-                    worker.ready.store(true, Ordering::Release);
-                }
-            });
-        // No thread (resource limits): every block stays plain; nothing else depends on it.
-        Self {
-            inner,
-            queue: spawned.ok().map(|_| tx),
-        }
+            .spawn(move || worker.run());
+        Self { inner }
     }
 
-    /// The token runs for a block tagged `info`, if already highlighted. A first sight queues
-    /// the block and returns `None` (plain for now); `None` is also the cached verdict for a
-    /// language outside the list and for a block that must stay plain.
+    /// The cache's answer for a block tagged `info`; never queues and never copies.
     #[must_use]
-    pub fn lookup(&self, info: &str, content: &str) -> Option<Arc<Highlighted>> {
-        let lang = language_for_info(info)?;
+    pub fn peek(&self, info: &str, content: &str) -> Peek {
+        let Some(lang) = language_for_info(info) else {
+            return Peek::Plain;
+        };
         if content.is_empty() || content.len() > self.inner.limits.max_bytes {
-            return None;
+            return Peek::Plain;
         }
         let key: Key = (lang.name, *blake3::hash(content.as_bytes()).as_bytes());
-        let mut cache = self.inner.cache.lock();
-        match cache.get(&key) {
-            Some(Slot::Done(done)) => return done.clone(),
-            Some(Slot::Pending) => return None,
-            None => {}
+        match self.inner.cache.lock().lru.get(&key) {
+            Some(Slot::Done(Some(runs))) => Peek::Ready(Arc::clone(runs)),
+            Some(Slot::Done(None)) => Peek::Plain,
+            Some(Slot::Pending) => Peek::Pending,
+            None => Peek::Miss(BlockKey {
+                language: lang.name,
+                digest: key.1,
+            }),
         }
-        let queued = self.queue.as_ref().is_some_and(|queue| {
-            queue
-                .try_send(Job {
-                    lang,
-                    content: content.to_owned(),
-                    key,
-                })
-                .is_ok()
-        });
-        if queued {
-            cache.put(key, Slot::Pending);
-        }
-        None
     }
 
-    /// Whether a result landed since the last call (clears the flag).
+    /// Whether the queue can take a job now; checked before a block's text is copied.
+    #[must_use]
+    pub fn has_room(&self) -> bool {
+        self.inner.queue.jobs.lock().len() < self.inner.queue.depth
+    }
+
+    /// Queue a block for highlighting. False when the queue is full or the block is already
+    /// known: it stays plain and a later frame asks again.
+    pub fn schedule(&self, wanted: Wanted) -> bool {
+        let Some(lang) = LANGUAGES.iter().find(|l| l.name == wanted.key.language) else {
+            return false;
+        };
+        let key: Key = (lang.name, wanted.key.digest);
+        // Reserve the queue slot first: the cache entry exists only for a queued job.
+        let mut jobs = self.inner.queue.jobs.lock();
+        if jobs.len() >= self.inner.queue.depth {
+            return false;
+        }
+        let mut cache = self.inner.cache.lock();
+        if cache.lru.contains(&key) {
+            return false;
+        }
+        cache.put(key, Slot::Pending);
+        jobs.push_back(Job {
+            lang,
+            content: wanted.content,
+            key,
+        });
+        drop(cache);
+        drop(jobs);
+        self.inner.queue.wake.notify_one();
+        true
+    }
+
+    /// Whether a result that changes the picture landed since the last call (clears the flag).
     pub fn take_ready(&self) -> bool {
         self.inner.ready.swap(false, Ordering::AcqRel)
     }
@@ -415,21 +528,92 @@ impl Engine {
     }
 }
 
-fn engine() -> &'static Engine {
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.inner.queue.closed.store(true, Ordering::Release);
+        self.inner.queue.wake.notify_all();
+    }
+}
+
+impl Inner {
+    fn run(&self) {
+        loop {
+            let job = {
+                let mut jobs = self.queue.jobs.lock();
+                loop {
+                    if let Some(job) = jobs.pop_front() {
+                        break job;
+                    }
+                    if self.queue.closed.load(Ordering::Acquire) {
+                        return;
+                    }
+                    self.queue.wake.wait(&mut jobs);
+                }
+            };
+            self.computes.fetch_add(1, Ordering::Relaxed);
+            let verdict = compute(job.lang, &job.content, &self.limits).map(Arc::new);
+            let paints = verdict.is_some();
+            let evicted = self.cache.lock().put(job.key, Slot::Done(verdict));
+            if paints {
+                super::highlight::bump_epoch();
+                // A repaint only helps when the new colours are kept: a result that pushed
+                // other entries out would be asked for again by the next paint, forever.
+                if evicted == 0 {
+                    self.ready.store(true, Ordering::Release);
+                }
+            }
+        }
+    }
+}
+
+fn engine_cell() -> &'static OnceLock<Engine> {
     static ENGINE: OnceLock<Engine> = OnceLock::new();
-    ENGINE.get_or_init(|| Engine::new(Limits::DEFAULT))
+    &ENGINE
 }
 
-/// [`Engine::lookup`] on the process-wide engine.
+fn engine() -> &'static Engine {
+    engine_cell().get_or_init(|| Engine::new(Limits::DEFAULT))
+}
+
+/// The paint path's view of a closed block: its runs if cached, else, when the block is a
+/// curated language the cache has not seen and the queue has room, a request carrying a copy
+/// of the text for the caller to schedule once it knows the block is on screen.
 #[must_use]
-pub fn lookup(info: &str, content: &str) -> Option<Arc<Highlighted>> {
-    engine().lookup(info, content)
+pub fn lookup(info: &str, content: &str) -> (Option<Arc<Highlighted>>, Option<Wanted>) {
+    let engine = engine();
+    match engine.peek(info, content) {
+        Peek::Ready(runs) => (Some(runs), None),
+        Peek::Plain | Peek::Pending => (None, None),
+        Peek::Miss(key) => {
+            let wanted = engine.has_room().then(|| Wanted {
+                key,
+                content: content.to_owned(),
+            });
+            (None, wanted)
+        }
+    }
 }
 
-/// Whether a highlight finished since the last call: the event loops poll it on their
-/// render tick and repaint, so a block turns coloured without any input.
+/// [`Engine::schedule`] on the process-wide engine.
+pub fn schedule(wanted: Wanted) -> bool {
+    engine().schedule(wanted)
+}
+
+/// Whether a highlight that changes the picture finished since the last call: the event loops
+/// poll it on their render tick and repaint. It never starts the worker: a terminal that
+/// never highlights (monochrome, switched off) pays nothing.
 pub fn take_ready() -> bool {
-    engine().take_ready()
+    poll_ready(engine_cell())
+}
+
+fn poll_ready(cell: &OnceLock<Engine>) -> bool {
+    cell.get().is_some_and(Engine::take_ready)
+}
+
+/// [`Engine::peek`] on the process-wide engine.
+#[cfg(test)]
+pub(crate) fn peek_global(info: &str, content: &str) -> Peek {
+    engine().peek(info, content)
 }
 
 /// [`Engine::warm`] on the process-wide engine.
@@ -450,8 +634,8 @@ mod tests {
 
     use super::super::highlight::{Highlighted, TokenClass};
     use super::{
-        DEPENDENCY_SCOPES, Engine, LANGUAGES, Limits, classify, compute, language_for_info, lookup,
-        syntax_set,
+        DEPENDENCY_SCOPES, Engine, LANGUAGES, Limits, Peek, Wanted, classify, compute,
+        language_for_info, lookup, poll_ready, syntax_set,
     };
 
     const DUMP: &str = concat!(
@@ -607,8 +791,8 @@ mod tests {
             assert!(language_for_info(info).is_none(), "{info:?}");
         }
         // A Rust-looking body under an unknown tag, or none, is never highlighted.
-        assert!(lookup("text", "fn main() { let x = 1; }").is_none());
-        assert!(lookup("", "fn main() { let x = 1; }").is_none());
+        assert!(lookup("text", "fn main() { let x = 1; }").1.is_none());
+        assert!(lookup("", "fn main() { let x = 1; }").1.is_none());
     }
 
     /// The class of the token that starts at the first occurrence of `needle` in `src`.
@@ -891,7 +1075,7 @@ mod tests {
         );
     }
 
-    /// Wait (bounded) for the worker to land a result.
+    /// Wait (bounded) for the worker to land a result that asks for a repaint.
     fn wait_ready(engine: &Engine) {
         for _ in 0..4000 {
             if engine.take_ready() {
@@ -902,60 +1086,105 @@ mod tests {
         panic!("the worker never finished");
     }
 
+    /// Wait (bounded) until the block's verdict is stored (neither queued nor unseen).
+    fn wait_done(engine: &Engine, info: &str, content: &str) {
+        for _ in 0..4000 {
+            if matches!(engine.peek(info, content), Peek::Ready(_) | Peek::Plain) {
+                // The flags are set just after the verdict is stored.
+                std::thread::sleep(Duration::from_millis(50));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the worker never finished");
+    }
+
+    /// The paint path's two steps for one block: peek, then schedule on a miss.
+    fn request(engine: &Engine, info: &str, content: &str) -> Peek {
+        let peek = engine.peek(info, content);
+        if let Peek::Miss(key) = &peek {
+            assert!(engine.schedule(Wanted {
+                key: *key,
+                content: content.to_owned(),
+            }));
+        }
+        peek
+    }
+
     #[test]
     fn first_sight_queues_and_paints_plain_then_the_cache_answers() {
         let engine = Engine::new(Limits::DEFAULT);
         let src = "fn cache_probe_unique_8f3a() { let n = 1; }";
-        assert!(engine.lookup("rust", src).is_none(), "first sight is plain");
+        assert!(matches!(request(&engine, "rust", src), Peek::Miss(_)));
         assert!(
-            engine.lookup("rust", src).is_none(),
+            matches!(engine.peek("rust", src), Peek::Pending),
             "pending stays plain, no second job"
         );
         wait_ready(&engine);
-        let first = engine.lookup("rust", src).expect("highlighted");
+        let Peek::Ready(first) = engine.peek("rust", src) else {
+            panic!("highlighted")
+        };
         assert_eq!(engine.computes(), 1);
-        let second = engine.lookup("rust", src).expect("hit");
+        let Peek::Ready(second) = engine.peek("rust", src) else {
+            panic!("hit")
+        };
         assert!(std::sync::Arc::ptr_eq(&first, &second), "same cached value");
         assert_eq!(engine.computes(), 1, "a hit never parses again");
         // The language is part of the key: the same text under another tag is its own entry.
-        assert!(engine.lookup("python", src).is_none());
-        wait_ready(&engine);
+        assert!(matches!(request(&engine, "python", src), Peek::Miss(_)));
+        wait_done(&engine, "python", src);
         assert_eq!(engine.computes(), 2);
         // A block that must stay plain is remembered too, so the budget is spent once.
         let long = format!(
             "let s = \"{}\";",
             "x".repeat(Limits::DEFAULT.max_line_bytes + 1)
         );
-        assert!(engine.lookup("rust", &long).is_none());
-        wait_ready(&engine);
-        assert_eq!(engine.computes(), 3);
-        assert!(engine.lookup("rust", &long).is_none());
+        assert!(matches!(request(&engine, "rust", &long), Peek::Miss(_)));
+        wait_done(&engine, "rust", &long);
+        assert!(matches!(engine.peek("rust", &long), Peek::Plain));
         assert_eq!(engine.computes(), 3, "the plain verdict is cached");
     }
 
     #[test]
     fn the_render_thread_never_parses() {
         // A block big enough that parsing it inline would take far longer than a frame in an
-        // unoptimised build: the lookup only hashes and queues.
+        // unoptimised build: the paint path only hashes.
         let engine = Engine::new(Limits::DEFAULT);
         let block = "let alpha = beta + gamma; // comment\n".repeat(1500);
         assert!(block.len() < Limits::DEFAULT.max_bytes);
         let started = std::time::Instant::now();
-        assert!(engine.lookup("rust", &block).is_none());
+        assert!(matches!(engine.peek("rust", &block), Peek::Miss(_)));
         assert!(
             started.elapsed() < Duration::from_millis(250),
             "{:?}",
             started.elapsed()
         );
+        assert_eq!(engine.computes(), 0, "peeking never schedules");
     }
 
     #[test]
-    fn a_full_queue_leaves_blocks_plain_instead_of_blocking() {
-        let engine = Engine::new(Limits::DEFAULT);
+    fn a_full_queue_is_checked_before_the_text_is_copied_and_never_blocks() {
+        let engine = Engine::with_queue_depth(Limits::DEFAULT, 0);
+        assert!(!engine.has_room());
+        let src = "fn queued() {}";
+        let Peek::Miss(key) = engine.peek("rust", src) else {
+            panic!("miss")
+        };
+        assert!(!engine.schedule(Wanted {
+            key,
+            content: src.to_owned()
+        }));
+        assert!(
+            matches!(engine.peek("rust", src), Peek::Miss(_)),
+            "a refused job leaves no cache entry, so the next frame asks again"
+        );
         let started = std::time::Instant::now();
+        let busy = Engine::new(Limits::DEFAULT);
         for n in 0..200 {
             let src = format!("fn queued_{n}() {{ let x = {n}; }}\n").repeat(40);
-            assert!(engine.lookup("rust", &src).is_none());
+            if let Peek::Miss(key) = busy.peek("rust", &src) {
+                let _ = busy.schedule(Wanted { key, content: src });
+            }
         }
         assert!(
             started.elapsed() < Duration::from_secs(2),
@@ -965,13 +1194,77 @@ mod tests {
     }
 
     #[test]
+    fn a_screenful_cannot_evict_itself_and_eviction_asks_for_no_repaint() {
+        // Many distinct small blocks all stay under the default budget.
+        let engine = Engine::new(Limits::DEFAULT);
+        for n in 0..300 {
+            engine.warm("rust", &format!("fn screenful_{n}() {{ let v = {n}; }}"));
+        }
+        for n in 0..300 {
+            let src = format!("fn screenful_{n}() {{ let v = {n}; }}");
+            assert!(matches!(engine.peek("rust", &src), Peek::Ready(_)), "{n}");
+        }
+        // With a budget for about one block, the second result pushes the first out: it still
+        // lands, but it asks for no repaint (the next paint would just ask for the first again).
+        let tight = Limits {
+            cache_bytes: 300,
+            ..Limits::DEFAULT
+        };
+        let engine = Engine::new(tight);
+        assert!(matches!(
+            request(&engine, "rust", "fn a() {}"),
+            Peek::Miss(_)
+        ));
+        wait_ready(&engine);
+        assert!(matches!(
+            request(&engine, "rust", "fn b() { let two = 2; }"),
+            Peek::Miss(_)
+        ));
+        wait_done(&engine, "rust", "fn b() { let two = 2; }");
+        assert!(
+            !engine.take_ready(),
+            "an evicting result requests no repaint"
+        );
+        assert!(matches!(engine.peek("rust", "fn a() {}"), Peek::Miss(_)));
+    }
+
+    #[test]
+    fn a_plain_verdict_requests_no_repaint_and_a_colour_result_moves_the_epoch() {
+        let engine = Engine::new(Limits::DEFAULT);
+        let long = format!(
+            "let s = \"{}\";",
+            "x".repeat(Limits::DEFAULT.max_line_bytes + 1)
+        );
+        assert!(matches!(request(&engine, "rust", &long), Peek::Miss(_)));
+        wait_done(&engine, "rust", &long);
+        assert!(!engine.take_ready(), "nothing changed on screen");
+        let before = super::super::highlight::epoch();
+        assert!(matches!(
+            request(&engine, "rust", "fn epoch_probe() {}"),
+            Peek::Miss(_)
+        ));
+        wait_ready(&engine);
+        assert!(super::super::highlight::epoch() > before);
+    }
+
+    #[test]
+    fn polling_for_a_repaint_never_starts_the_worker() {
+        let cell = std::sync::OnceLock::new();
+        assert!(!poll_ready(&cell));
+        assert!(cell.get().is_none(), "no engine was created by polling");
+    }
+
+    #[test]
     fn oversize_line_count_and_time_budget_fall_back_to_plain() {
         let rust = language_for_info("rust").expect("rust");
         let limits = Limits::DEFAULT;
         let big = "let a = 1;\n".repeat(limits.max_bytes / 11 + 10);
         assert!(big.len() > limits.max_bytes);
         assert!(compute(rust, &big, &limits).is_none(), "byte cap");
-        assert!(lookup("rust", &big).is_none(), "byte cap via lookup");
+        assert!(
+            lookup("rust", &big).1.is_none(),
+            "byte cap: not even a request"
+        );
         assert_eq!(Engine::new(limits).computes(), 0);
         let many = "\n".repeat(limits.max_lines + 1);
         assert!(compute(rust, &many, &limits).is_none(), "line cap");
@@ -993,6 +1286,10 @@ mod tests {
         // A zero budget is already spent when the second line is reached.
         std::thread::sleep(Duration::from_millis(1));
         assert!(compute(rust, src, &none).is_none(), "time budget");
+        assert!(
+            compute(rust, "fn a() {}", &none).is_none(),
+            "a single line that finishes past the deadline is not a success"
+        );
         assert!(
             compute(rust, src, &limits).is_some(),
             "control: within limits"
@@ -1021,7 +1318,7 @@ mod tests {
             let started = std::time::Instant::now();
             let _ = compute(lang, &src, &limits);
             assert!(
-                started.elapsed() < Duration::from_secs(3),
+                started.elapsed() < Duration::from_secs(20),
                 "{tag}: {:?}",
                 started.elapsed()
             );

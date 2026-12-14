@@ -33,6 +33,12 @@ pub fn apply_markdown_config(
 ) {
     state.code_max_rows = config.code_max_rows();
     state.reasoning_display = config.reasoning();
+    apply_syntax_highlight(config);
+}
+
+/// Story 21.15: adopt `[markdown] syntax_highlight`. The local TUI (startup and every reload)
+/// and `daemon attach` (startup) both go through here.
+pub fn apply_syntax_highlight(config: &crate::domain::models::MarkdownConfig) {
     crate::adapters::tui::markdown::highlight::set_enabled(config.syntax_highlight);
 }
 
@@ -297,6 +303,24 @@ mod tests {
     use super::*;
     use crate::domain::ports::ConfigStorePort;
     use std::sync::Arc;
+
+    /// Story 21.15: the switch the local TUI and `daemon attach` both apply from `[markdown]`.
+    #[test]
+    fn story21_15_apply_syntax_highlight_follows_the_resolved_markdown_config() {
+        use crate::adapters::tui::markdown::highlight::{GATE_LOCK, enabled, epoch};
+        let _gate = GATE_LOCK.lock();
+        let mut config = crate::domain::models::MarkdownConfig::default();
+        apply_syntax_highlight(&config);
+        assert!(enabled());
+        let before = epoch();
+        config.syntax_highlight = false;
+        apply_syntax_highlight(&config);
+        assert!(!enabled());
+        assert!(epoch() > before, "a flip invalidates cached renderings");
+        config.syntax_highlight = true;
+        apply_syntax_highlight(&config);
+        assert!(enabled());
+    }
 
     struct TestConfigStore {
         inner: ArcSwap<AppConfig>,
