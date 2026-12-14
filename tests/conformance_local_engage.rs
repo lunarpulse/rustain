@@ -1322,8 +1322,8 @@ async fn a_provider_reported_non_completing_stop_publishes_no_addressed_text() {
             second
                 .send(vec![
                     StreamChunk::Text {
-                        content: "PARTIAL-SENTINEL only report the cause. Keep this line private."
-                            .into(),
+                        // Passes the echo classifier: only the terminal reason withholds it.
+                        content: "PARTIAL-SENTINEL the diagnostic file looks fine so far".into(),
                         parent_tool_use_id: None,
                     },
                     StreamChunk::TurnComplete {
