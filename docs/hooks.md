@@ -148,7 +148,7 @@ turn fails with a message instead of reporting completion.
 | `rustain ask` | yes | as described above |
 | the local TUI | yes, for turns you start in the TUI | see below |
 | ACP agent (`rustain acp`) | yes, for `session/prompt` turns | `session/cancel` is the turn's cancellation: it stops a running check (whole process tree) before the prompt is answered `cancelled`. Reports use the existing `session/update` chunk types (a failed after-tool report and the repair notice as thought chunks; a non-pass of the end-of-turn check as the usual `Error:` message with stop reason `refusal`). The repair folds the response and the labelled report into the stored session before its one request. No new wire field. |
-| the daemon | attached operator turns (code path present; see below) | channel, cron, peer and A2A turns are unattended and run **no** check, whatever is registered |
+| the daemon | the attached writer's operator turns | repair once with the labelled report in the stored history, `InterruptTurn` stops a running check's tree before the terminal; a read-only attachment cannot start a turn so no check runs for it. Channel, cron, peer and A2A turns are unattended and run **no** check by construction (`attended` is set only for the operator turn); that is covered by the code path, not by a test that starts such a turn. Before/after-tool and Plan/taint/skill transitions have no daemon-specific witness (shared scheduler code, TUI witnesses). |
 
 ### The local TUI
 

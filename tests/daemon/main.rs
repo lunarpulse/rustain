@@ -47,3 +47,6 @@ mod completion_notices_24_1;
 mod conformance_23_6_daemon_failover;
 
 mod tool_output_offload_daemon;
+
+#[path = "../hooks_2br_daemon.rs"]
+mod hooks_2br_daemon;

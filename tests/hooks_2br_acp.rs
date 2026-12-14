@@ -342,3 +342,104 @@ async fn cancelling_the_prompt_during_a_stop_check_stops_its_tree_before_the_pro
         "the descendant must be gone when the cancelled prompt is answered"
     );
 }
+
+fn phase(name: &str, script: &str) -> String {
+    format!(
+        "[{name}]\ncommand = \"{}\"\nargs = [\"-c\", {script:?}]\nread_paths = [\"/usr\"]\n",
+        fs::canonicalize("/usr/bin/sh").unwrap().display()
+    )
+}
+
+async fn one_prompt(acp: &Acp, text: &str) -> (Value, Client) {
+    let mut child = acp.spawn();
+    let (mut client, session) = Client::start(&mut child, &acp.workspace).await;
+    client
+        .send(json!({"jsonrpc":"2.0","id":3,"method":"session/prompt",
+            "params":{"sessionId":session,"prompt":[{"type":"text","text":text}]}}))
+        .await;
+    let done = client.response(3).await;
+    (done, client)
+}
+
+#[tokio::test]
+async fn a_before_check_blocks_an_approved_call_and_an_after_check_failure_is_only_reported_over_acp()
+ {
+    if !landlock_ready("acp_hooks_tool_phases") {
+        return;
+    }
+    // Blocked: the client approves the call (approval and check are independent); the check refuses it.
+    let acp = Acp::new(&[]).await;
+    let target = acp.workspace.join("effect.txt");
+    for body in [write_call(&target, "x"), reply("done")] {
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/x-ndjson"))
+            .up_to_n_times(1)
+            .mount(&acp.server)
+            .await;
+    }
+    acp.register(&format!(
+        "{}{}",
+        phase("before_tool", "echo b >> before.log; exit 3"),
+        phase("after_tool", "echo a >> after.log")
+    ));
+    let (done, _client) = one_prompt(&acp, "write it").await;
+    assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+    assert!(!target.exists(), "a blocked call has no effect");
+    assert!(
+        !acp.workspace.join("after.log").exists(),
+        "no after-check for a blocked call"
+    );
+    assert_eq!(
+        fs::read_to_string(acp.workspace.join("before.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    // Reported: the call runs, its result is untouched, the report is a notice update.
+    let acp = Acp::new(&[]).await;
+    let target = acp.workspace.join("effect.txt");
+    for body in [write_call(&target, "x"), reply("done")] {
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/x-ndjson"))
+            .up_to_n_times(1)
+            .mount(&acp.server)
+            .await;
+    }
+    acp.register(&phase("after_tool", "echo oops >&2; exit 5"));
+    let (done, client) = one_prompt(&acp, "write it").await;
+    assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "x");
+    assert!(
+        client
+            .text()
+            .contains("Hook: the after-tool check for Write did not pass"),
+        "{}",
+        client.text()
+    );
+}
+
+#[tokio::test]
+async fn an_end_of_turn_check_that_fails_is_a_refusal_not_an_end_turn_and_is_not_repaired_over_acp()
+{
+    if !landlock_ready("acp_hooks_stop_fails") {
+        return;
+    }
+    let acp = Acp::new(&[reply("the answer"), reply("never asked")]).await;
+    acp.register(&phase("on_stop", "echo red >&2; exit 3"));
+    let (done, client) = one_prompt(&acp, "answer").await;
+    assert_eq!(done["result"]["stopReason"], "refusal", "{done}");
+    assert!(
+        client.text().contains("end-of-turn check did not pass"),
+        "{}",
+        client.text()
+    );
+    assert_eq!(
+        acp.chat_requests().await.len(),
+        1,
+        "a generic command is never repaired"
+    );
+}
