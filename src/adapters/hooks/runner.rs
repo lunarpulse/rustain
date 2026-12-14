@@ -275,6 +275,10 @@ impl Owned {
                 "the hook leader was not available",
             )));
         };
+        // Last-resort backstop: if this owner is dropped (runtime teardown) before it settled, the
+        // whole process GROUP is killed, not only the leader `kill_on_drop` reaches. Disarmed once
+        // the group is proved gone (its id could be recycled after that).
+        let mut backstop = GroupBackstop(Some(pid));
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let mut drains = Drains::new(tokio::spawn(drain(stdout)), tokio::spawn(drain(stderr)));
@@ -288,6 +292,9 @@ impl Owned {
         // The group is signalled while the leader is still unreaped (an unreaped leader
         // keeps the group id from being recycled), then the leader is reaped.
         kill_group(pid);
+        // The identity is released for signalling now: from here the unreaped leader is all that
+        // reserves the group id, so the drop backstop must never fire on it again.
+        backstop.0 = None;
         // A leader that does not reap at once (it is still pinning the group) is signalled and
         // waited for again before the group is probed: a zombie keeps the group alive.
         let mut status = None;
@@ -532,6 +539,17 @@ async fn leader_exited(pid: i32) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Kills the leader's whole group on drop while armed (see `execute`).
+struct GroupBackstop(Option<i32>);
+
+impl Drop for GroupBackstop {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            kill_group(pid);
+        }
     }
 }
 

@@ -1179,6 +1179,7 @@ async fn review_daemon_interactive_turn_prompts_over_peer_context() {
     );
     let mut transitions = scheduler.subscribe();
     let runtime = rustain::adapters::daemon::runtime::DaemonTurnRuntime {
+        hooks: None,
         recipient_context: Arc::new(Default::default()),
         provider: Arc::new(BashProvider {
             calls: AtomicUsize::new(0),

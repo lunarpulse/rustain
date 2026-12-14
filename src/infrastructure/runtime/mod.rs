@@ -20,6 +20,7 @@ mod event_loop_context;
 pub mod event_loop_render;
 pub mod failover;
 pub mod history_bridge;
+pub mod hook_repair;
 pub mod launchpad_facts;
 pub mod mission_bridge;
 pub(crate) mod model_fallback;

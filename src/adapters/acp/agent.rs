@@ -86,6 +86,7 @@ pub(crate) struct SessionCore {
     skill_exposure: Option<Arc<dyn crate::domain::ports::SkillExposurePort>>,
     persona: Arc<dyn crate::domain::ports::PersonaPort>,
     mcp_event_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<AppEvent>>>,
+    hooks: Option<crate::infrastructure::hooks::HookHost>,
 }
 
 impl From<AcpCore> for SessionCore {
@@ -106,6 +107,7 @@ impl From<AcpCore> for SessionCore {
             skill_activator,
             skill_exposure,
             persona,
+            hooks,
             ..
         } = core;
         Self {
@@ -124,6 +126,7 @@ impl From<AcpCore> for SessionCore {
             skill_activator,
             skill_exposure,
             persona,
+            hooks,
         }
     }
 }
@@ -736,6 +739,7 @@ impl RustainAcpAgent {
             router,
             skill_exposure,
             persona,
+            hooks,
             session_effort,
         ) = {
             let sessions = self.sessions.borrow();
@@ -760,6 +764,7 @@ impl RustainAcpAgent {
                 state.core.router.clone(),
                 state.core.skill_exposure.clone(),
                 state.core.persona.clone(),
+                state.core.hooks.clone(),
                 state.effort,
             )
         };
@@ -968,54 +973,64 @@ impl RustainAcpAgent {
             let _ = event_tx.send(notice_event); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 22-1a AC9 — the turn's effort notice rides the turn's own event channel, ahead of the producer's first chunk
         }
         let mut approval_rx = approval.subscribe();
-        let turn_handle = tokio::spawn(crate::adapters::stop_signal::CHILD_CLEANUP.scope(
+        // Story 23.2b (2br): the operator's registered hooks (default-off), resolved afresh for this
+        // prompt and confined by the session's own sandbox. The client's cancellation of the prompt
+        // is this turn's own token, so it stops a running check before the prompt is answered.
+        let hook_scope = hooks
+            .as_ref()
+            .and_then(crate::infrastructure::hooks::HookHost::scope_for_turn);
+        let hook_gated = matches!(hook_scope, Some(turn::HookScope::Active(_)));
+        let mut turn_handle = tokio::spawn(crate::adapters::stop_signal::CHILD_CLEANUP.scope(
             self.child_cleanup.clone(),
             turn::REQUESTED_EFFORT.scope(
                 requested_effort,
-                turn::run_turn_recorded(
-                    provider,
-                    messages,
-                    options,
-                    event_tx,
-                    security,
-                    tools.clone(),
-                    tool_scheduler.clone(),
-                    conversation.id.clone(),
-                    storage.clone(),
-                    conversation.capture(),
-                    activation_set,
-                    // Story 19.28 AC5 / A16 item 1 — proven-correct `None`, stated
-                    // rather than left silent. Measured at implementation and
-                    // re-measured at the 2026-09-13 code review: `grep -n
-                    // "ActiveAgent\|agent_snapshot\|active_agent" adapters/acp/agent.rs`
-                    // returns ZERO hits — this surface constructs no `ActiveAgent` and
-                    // exposes no field through which a client could supply one, so
-                    // there is no restriction to thread. ⛔ Not an oversight — the
-                    // absence is structural. Load-bearing-ness is proved by mutant
-                    // AC5(b), not by this comment: a fabricated `Some([Read])` here
-                    // turns this surface's existing suite RED.
-                    None,
-                    turn_cancel.clone(),
-                    ledger,
-                    resolved,
-                    None,
-                    0,
-                    None,
-                    session_key.clone(),
-                    TurnOrigin::Acp {
-                        session_id: session_key.clone(),
-                    },
-                    // Story 18.4a scope boundary, ⚑ stated rather than left silent: the
-                    // ACP surface holds **no** `ContextPort` reference at all, so no
-                    // peer-origin context can enter an ACP turn and there is no bundle
-                    // to derive a taint bit from. ⛔ Not an oversight — peer context
-                    // injects on the local operator's interactive turn and nowhere
-                    // else, which is what FR151 asks for.
-                    false,
-                    Some(skill_activator),
-                    None,
-                    recording,
-                    route,
+                turn::with_hooks(
+                    hook_scope,
+                    turn::run_turn_recorded(
+                        provider,
+                        messages,
+                        options,
+                        event_tx,
+                        security,
+                        tools.clone(),
+                        tool_scheduler.clone(),
+                        conversation.id.clone(),
+                        storage.clone(),
+                        conversation.capture(),
+                        activation_set,
+                        // Story 19.28 AC5 / A16 item 1 — proven-correct `None`, stated
+                        // rather than left silent. Measured at implementation and
+                        // re-measured at the 2026-09-13 code review: `grep -n
+                        // "ActiveAgent\|agent_snapshot\|active_agent" adapters/acp/agent.rs`
+                        // returns ZERO hits — this surface constructs no `ActiveAgent` and
+                        // exposes no field through which a client could supply one, so
+                        // there is no restriction to thread. ⛔ Not an oversight — the
+                        // absence is structural. Load-bearing-ness is proved by mutant
+                        // AC5(b), not by this comment: a fabricated `Some([Read])` here
+                        // turns this surface's existing suite RED.
+                        None,
+                        turn_cancel.clone(),
+                        ledger,
+                        resolved,
+                        None,
+                        0,
+                        None,
+                        session_key.clone(),
+                        TurnOrigin::Acp {
+                            session_id: session_key.clone(),
+                        },
+                        // Story 18.4a scope boundary, ⚑ stated rather than left silent: the
+                        // ACP surface holds **no** `ContextPort` reference at all, so no
+                        // peer-origin context can enter an ACP turn and there is no bundle
+                        // to derive a taint bit from. ⛔ Not an oversight — peer context
+                        // injects on the local operator's interactive turn and nowhere
+                        // else, which is what FR151 asks for.
+                        false,
+                        Some(skill_activator),
+                        None,
+                        recording,
+                        route,
+                    ),
                 ),
             ),
         ));
@@ -1037,6 +1052,7 @@ impl RustainAcpAgent {
         // The response's provider-only text, reasoning, call and replay counts.
         let mut assistant_span = crate::domain::models::ResponseSpanBuilder::default();
         let mut assistant_stop_reason = DomainStopReason::EndTurn;
+        let pumped: acp::Result<()> = async {
         loop {
             match mcp_event_rx.try_recv() {
                 Ok(AppEvent::SystemNotice {
@@ -1226,6 +1242,55 @@ impl RustainAcpAgent {
                                 }
                             }
                         },
+                        // Story 23.2b (2br): the turn's end-of-turn check failed an assertion; its producer
+                        // asks this history owner to fold the response so far and the labelled, untrusted
+                        // feedback, durably, before its one repair request. A request whose turn was already
+                        // stopped (the producer dropped its receiver) folds nothing. A failed save leaves
+                        // the first response in the history (it was said) but no feedback row.
+                        AppEvent::HookRepair { feedback, ack, .. } => {
+                            if ack.is_closed() {
+                                continue;
+                            }
+                            if !assistant_text.is_empty()
+                                || !assistant_tool_calls.is_empty()
+                                || !assistant_span.is_empty()
+                                || !assistant_replay.is_empty()
+                                || !assistant_notices.is_empty()
+                            {
+                                assistant_messages.push(Self::assistant_message(
+                                    std::mem::take(&mut assistant_text),
+                                    std::mem::take(&mut assistant_tool_calls),
+                                    DomainStopReason::EndTurn,
+                                    std::mem::take(&mut assistant_replay),
+                                    assistant_span.finish(),
+                                    std::mem::take(&mut assistant_notices),
+                                ));
+                                assistant_span = Default::default();
+                            }
+                            let mut row = Self::tool_result_boundary_message();
+                            row.content = feedback;
+                            let mut staged = conversation.clone();
+                            staged.messages.extend(assistant_messages.iter().cloned());
+                            staged.messages.push(row.clone());
+                            staged.updated_at = now_unix();
+                            let saved = tokio::select! {
+                                biased;
+                                _ = turn_cancel.cancelled() => Err(()),
+                                saved = storage.save_conversation(&staged) => saved.map_err(|_| ()),
+                            };
+                            if saved.is_ok() {
+                                assistant_messages.push(row);
+                                let rendered = "Notice: The end-of-turn check did not pass: asking the agent to repair it once (the check's report is in the history as a labelled, untrusted entry).".to_owned();
+                                self.send_session_update(
+                                    session_id.clone(),
+                                    acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(
+                                        acp::ContentBlock::from(rendered),
+                                    )),
+                                )
+                                .await?;
+                            }
+                            let _ = ack.send(saved);
+                        }
                         AppEvent::SystemNotice { level, message, .. } => {
                             if level == crate::domain::models::NoticeLevel::Error {
                                 let rendered = format!("Error: {message}");
@@ -1245,9 +1310,13 @@ impl RustainAcpAgent {
                                 });
                                 assistant_stop_reason = DomainStopReason::Cancelled;
                                 stop_reason = Some(acp::StopReason::Refusal);
-                            } else if crate::domain::models::failover::is_failover_notice(&message) {
+                            } else if crate::domain::models::failover::is_failover_notice(&message)
+                                || message.starts_with(crate::domain::models::hooks::NOTICE_PREFIX)
+                            {
                                 // Story 23.6 AC8: the same client-facing channel as every
                                 // other notice; recorded as a notice, never as answer text.
+                                // Story 23.2b (2br): an operator hook report (a failed after-tool
+                                // check) rides the same channel, beside the result it concerns.
                                 let rendered = format!("Notice: {message}");
                                 self.send_session_update(
                                     session_id.clone(),
@@ -1315,6 +1384,25 @@ impl RustainAcpAgent {
                 }
             }
         }
+        Ok(())
+        }
+        .await;
+        if let Err(error) = pumped {
+            // A failed `session/update` (or permission request) must not leave the producer running
+            // or its checks unjoined: cancel the turn and join it before returning.
+            turn_cancel.cancel();
+            // Bounded: a provider stream that never yields must not hold the error forever.
+            if tokio::time::timeout(Duration::from_secs(15), &mut turn_handle)
+                .await
+                .is_err()
+            {
+                turn_handle.abort();
+                tracing::error!(
+                    "ACP: the cancelled turn producer did not stop within 15 s; aborted"
+                );
+            }
+            return Err(error);
+        }
         if let Err(join_err) = turn_handle.await {
             tracing::error!("ACP run_turn task panicked: {join_err}");
             if assistant_text.is_empty() && assistant_notices.is_empty() {
@@ -1368,7 +1456,12 @@ impl RustainAcpAgent {
         if turn_cancel.is_cancelled() {
             Ok(acp::StopReason::Cancelled)
         } else {
-            Ok(stop_reason.unwrap_or(acp::StopReason::EndTurn))
+            // A hook-gated turn is answered `end_turn` only on an affirmative completion.
+            Ok(stop_reason.unwrap_or(if hook_gated {
+                acp::StopReason::Refusal
+            } else {
+                acp::StopReason::EndTurn
+            }))
         }
     }
     /// Shared reconstruction for `session/load` and `session/resume` (Tasks 2/3).

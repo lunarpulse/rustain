@@ -49,8 +49,8 @@ pub enum HookIneligible {
     PlanMode,
     /// A skill or agent tool restriction is in force.
     Restricted,
-    /// The turn is not a locally initiated, interactive turn (remote, peer,
-    /// scheduled, delegated, channel or ACP).
+    /// The turn is not a locally initiated, attended turn (remote, peer, scheduled,
+    /// delegated or channel).
     NonLocalTurn,
     /// Peer-derived material has entered this turn's context.
     PeerTainted,
@@ -66,8 +66,10 @@ pub enum HookAdmission {
 impl HookAdmission {
     /// The live admission decision from trusted runtime state: no hook in Plan mode, in a
     /// restricted context, on a turn that is not a locally initiated interactive turn
-    /// (remote, peer, scheduled, delegated, channel, ACP), or once peer-derived material
-    /// is in the turn's context (a local origin does not erase taint).
+    /// (remote, peer, scheduled, delegated, channel), or once peer-derived material
+    /// is in the turn's context (a local origin does not erase taint). A local interactive
+    /// turn and an ACP prompt (the operator's own editor driving their own session) are the
+    /// attended routes.
     pub fn evaluate(
         mode: super::PermissionMode,
         route: Option<super::turn::TurnRoute>,
@@ -76,7 +78,10 @@ impl HookAdmission {
     ) -> Self {
         if mode == super::PermissionMode::Plan {
             Self::Ineligible(HookIneligible::PlanMode)
-        } else if route != Some(super::turn::TurnRoute::Interactive) {
+        } else if !matches!(
+            route,
+            Some(super::turn::TurnRoute::Interactive | super::turn::TurnRoute::Acp)
+        ) {
             Self::Ineligible(HookIneligible::NonLocalTurn)
         } else if tainted {
             Self::Ineligible(HookIneligible::PeerTainted)
@@ -95,6 +100,22 @@ pub const FEEDBACK_MAX_BYTES: usize = 8 * 1024;
 const FEEDBACK_STREAM_BYTES: usize = 3 * 1024;
 /// Operator notices about hooks (a failed `after_tool` report) carry this prefix.
 pub const NOTICE_PREFIX: &str = "Hook: ";
+
+/// Whether `message` is an operator-hook notice (a report, a stop-check outcome or a registration
+/// refusal). Such text carries check diagnostics the workspace can influence, so it is never a
+/// provider error: nothing may classify it for a provider fallback.
+pub fn is_hook_notice(message: &str) -> bool {
+    [
+        NOTICE_PREFIX,
+        "The end-of-turn check",
+        "hook ",
+        "Hook ",
+        "hooks:",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(prefix))
+        || message.contains("hook check(s) could not be proved stopped")
+}
 
 /// What a history owner answers once it has folded the response and the feedback entry
 /// durably (`Ok`) or could not (`Err`). Sent back on the event that asked for it.
@@ -321,5 +342,23 @@ impl HookFailure {
             }
             Self::Internal(why) => format!("internal error: {why}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+
+    #[test]
+    fn hook_diagnostics_are_recognised_so_they_can_never_feed_a_provider_fallback() {
+        for message in [
+            "Hook: the after-tool check for Write did not pass: model not found",
+            "The end-of-turn check did not pass (the model does not exist); the turn is not reported as completed.",
+            "The end-of-turn check did not run (the usage could not be settled); the turn is not reported as completed.",
+            "hook registration refused: x; the turn was not started.",
+        ] {
+            assert!(is_hook_notice(message), "{message}");
+        }
+        assert!(!is_hook_notice("model not found"));
     }
 }

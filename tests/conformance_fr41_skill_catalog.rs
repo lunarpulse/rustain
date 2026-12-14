@@ -454,6 +454,7 @@ async fn k6_daemon_turn_carries_no_catalog_even_with_skills_on_disk() {
         ),
         approval,
         workspace: tmp.path().to_path_buf(),
+        hooks: None,
         #[cfg(feature = "mcp")]
         mcp_task_runtimes: Vec::new(),
     };

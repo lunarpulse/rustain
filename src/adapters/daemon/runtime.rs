@@ -77,6 +77,8 @@ pub struct DaemonCore {
     /// different log than the one its transport writes.
     pub peer_topic_store: Arc<crate::adapters::rap::PeerTopicStore>,
     runtime: OnceCell<Arc<DaemonTurnRuntime>>,
+    /// Hook admission gate shared with every runtime the factory builds (2br).
+    hook_gate: crate::infrastructure::hooks::HookGate,
     factory: TurnRuntimeFactory,
     /// How many times the factory has built the runtime — the AC1b fast-gate
     /// signal. `0` at idle, `1` after first activity, **still `1`** after the
@@ -108,10 +110,22 @@ impl DaemonCore {
             persona,
             peer_topic_store,
             runtime: OnceCell::new(),
+            hook_gate: Default::default(),
             factory,
             build_count: Arc::new(AtomicUsize::new(0)),
             mcp_admission: Arc::new(McpAdmission::default()),
         }
+    }
+
+    /// Share the gate the factory's hook hosts were built with.
+    pub fn with_hook_gate(mut self, gate: crate::infrastructure::hooks::HookGate) -> Self {
+        self.hook_gate = gate;
+        self
+    }
+
+    /// The hook admission gate: closing it applies to runtimes not yet built too.
+    pub fn hook_gate(&self) -> &crate::infrastructure::hooks::HookGate {
+        &self.hook_gate
     }
 
     /// Get the live runtime, building it via the factory on first call (and only
@@ -213,6 +227,10 @@ pub struct DaemonTurnRuntime {
     pub plan_injector: Arc<DefaultPlanInjector>,
     pub approval: Arc<ApprovalRuntime>,
     pub workspace: PathBuf,
+    /// Where the operator's registered hooks are resolved from for an attended operator turn
+    /// (Story 23.2b, 2br). `None`: no hook runs here. Unattended turns (channel, cron, peer,
+    /// A2A) never run one whatever is registered.
+    pub hooks: Option<crate::infrastructure::hooks::HookHost>,
     /// 17.5b — the MCP task runtimes for this activation, so a
     /// `ClientFrame::InputResponse` (D2 inward answer surface) can route the
     /// operator's answer to the parked `Waiting` node via `submit_answer`.
@@ -446,6 +464,7 @@ impl DaemonTurnRuntime {
             context_tainted,
             recording,
             steering,
+            interactive_operator,
         )
     }
 
@@ -650,6 +669,7 @@ impl DaemonTurnRuntime {
             context_tainted,
             None,
             None,
+            false,
         )
     }
 
@@ -665,6 +685,7 @@ impl DaemonTurnRuntime {
         context_tainted: bool,
         recording: Option<TraceRecorder>,
         steering: Option<crate::infrastructure::runtime::tui_turn_lifecycle::SteeringMailbox>,
+        attended: bool,
     ) -> tokio::task::JoinHandle<()> {
         // System prompt (persona; no per-turn skill activation headless).
         // `None` catalog: a daemon turn has no skill source (DF-FR41-DAEMON-ASK-NO-SKILL-SOURCE).
@@ -739,6 +760,16 @@ impl DaemonTurnRuntime {
         let usage_ledger = self.usage_ledger.clone();
         let failover = config.failover.clone();
         let limited_daily = config.budget.daily_limit_usd.is_some();
+        // Story 23.2b (2br): the operator's hooks run only for an attended operator turn (a writer
+        // typing into the daemon's terminal conversation). Channel, cron, peer and A2A turns are
+        // unattended and run none, whatever is registered.
+        let hook_scope = if attended {
+            self.hooks
+                .as_ref()
+                .and_then(crate::infrastructure::hooks::HookHost::scope_for_turn)
+        } else {
+            None
+        };
 
         tokio::spawn(async move {
             // Admit cron work on the producer's first poll, even without MCP:
@@ -770,44 +801,47 @@ impl DaemonTurnRuntime {
             let route = if limited_daily { route.pinned() } else { route };
             let run = turn::REQUESTED_EFFORT.scope(
                 requested,
-                turn::run_turn_recorded(
-                    provider,
-                    messages,
-                    options,
-                    domain_tx,
-                    security,
-                    tools,
-                    tool_scheduler,
-                    conversation_id,
-                    storage,
-                    conversation,
-                    None,
-                    // Story 19.28 AC5 / A16 item 1 — proven-correct `None`, stated
-                    // rather than left silent. Measured at implementation and
-                    // re-measured at the 2026-09-13 code review: `grep -n
-                    // "ActiveAgent\|agent_snapshot\|active_agent"
-                    // adapters/daemon/runtime.rs` returns ZERO hits — a daemon turn
-                    // carries no custom-agent context and the wire protocol has no
-                    // field to carry one, so there is no restriction to thread.
-                    // ⛔ Not an oversight — the absence is structural.
-                    // Load-bearing-ness is proved by mutant AC5(b), not by this comment.
-                    None,
-                    turn_cancel,
-                    usage_ledger,
-                    resolved,
-                    None,
-                    0,
-                    None,
-                    session_id,
-                    turn_origin,
-                    context_tainted,
-                    None,
-                    None,
-                    // 23-8: the per-turn local-trace authority. `Some` only for a turn
-                    // the server granted from a direct trusted-local `UserMessage` on
-                    // an explicitly enabled daemon; every other path is `None`.
-                    recording,
-                    route,
+                turn::with_hooks(
+                    hook_scope,
+                    turn::run_turn_recorded(
+                        provider,
+                        messages,
+                        options,
+                        domain_tx,
+                        security,
+                        tools,
+                        tool_scheduler,
+                        conversation_id,
+                        storage,
+                        conversation,
+                        None,
+                        // Story 19.28 AC5 / A16 item 1 — proven-correct `None`, stated
+                        // rather than left silent. Measured at implementation and
+                        // re-measured at the 2026-09-13 code review: `grep -n
+                        // "ActiveAgent\|agent_snapshot\|active_agent"
+                        // adapters/daemon/runtime.rs` returns ZERO hits — a daemon turn
+                        // carries no custom-agent context and the wire protocol has no
+                        // field to carry one, so there is no restriction to thread.
+                        // ⛔ Not an oversight — the absence is structural.
+                        // Load-bearing-ness is proved by mutant AC5(b), not by this comment.
+                        None,
+                        turn_cancel,
+                        usage_ledger,
+                        resolved,
+                        None,
+                        0,
+                        None,
+                        session_id,
+                        turn_origin,
+                        context_tainted,
+                        None,
+                        None,
+                        // 23-8: the per-turn local-trace authority. `Some` only for a turn
+                        // the server granted from a direct trusted-local `UserMessage` on
+                        // an explicitly enabled daemon; every other path is `None`.
+                        recording,
+                        route,
+                    ),
                 ),
             );
             match steering {
@@ -943,6 +977,7 @@ mod tests {
             telemetry: ActiveRatioWindow::new_in_memory(),
             plan_injector: Arc::new(DefaultPlanInjector::new()),
             approval,
+            hooks: None,
             workspace,
             #[cfg(feature = "mcp")]
             mcp_task_runtimes: Vec::new(),

@@ -1517,6 +1517,9 @@ pub fn build_daemon_core(
     }
     // Story C-3 (AD-3) — shared by the factory's start and `shutdown_mcp`.
     let admission = Arc::new(crate::adapters::daemon::mcp_admission::McpAdmission::default());
+    // Created eagerly and shared with every runtime the factory builds, so shutdown closes hook
+    // admission even for a runtime that is still being built.
+    let hook_gate = crate::infrastructure::hooks::HookGate::default();
     #[cfg(feature = "a2a")]
     let (tools_name, daemon_tools_upgrade_notice) = resolve_daemon_tools_adapter(
         &picked_tools_name,
@@ -1619,6 +1622,7 @@ pub fn build_daemon_core(
         let factory_persona = Arc::clone(&persona);
         let factory_mcp = daemon_mcp.clone();
         let factory_admission = Arc::clone(&admission);
+        let factory_hook_gate = hook_gate.clone();
         #[cfg(feature = "a2a")]
         let a2a_egress = a2a_egress.clone();
         #[cfg(feature = "mcp")]
@@ -1766,6 +1770,14 @@ pub fn build_daemon_core(
                     ),
                     approval,
                     workspace: workspace.clone(),
+                    hooks: Some(
+                        crate::infrastructure::hooks::HookHost::new(
+                            &workspace,
+                            factory_sandbox.slot(),
+                            &factory_sandbox.session,
+                        )
+                        .with_gate(factory_hook_gate.clone()),
+                    ),
                     #[cfg(feature = "mcp")]
                     mcp_task_runtimes,
                 }))
@@ -1783,7 +1795,8 @@ pub fn build_daemon_core(
         peer_topic_store,
         factory,
     )
-    .with_mcp_admission(admission))
+    .with_mcp_admission(admission)
+    .with_hook_gate(hook_gate))
 }
 
 /// Composition for CLI one-shot commands (`rustain ask`, future `rustain run`).
@@ -1833,6 +1846,9 @@ pub struct AcpCore {
     /// Story C-2 — the persona composed once at startup (profile persona file
     /// or `--persona`); every ACP session core shares it.
     pub persona: Arc<dyn PersonaPort>,
+    /// Where the operator's registered hooks are resolved from for each prompt turn (Story
+    /// 23.2b, 2br). `None`: this core never runs a hook (every embedder that did not ask).
+    pub hooks: Option<crate::infrastructure::hooks::HookHost>,
 }
 
 impl From<CliCore> for AcpCore {
@@ -1872,6 +1888,7 @@ impl From<CliCore> for AcpCore {
             // No skill source (empty activator above) → no catalog.
             skill_exposure: None,
             persona,
+            hooks: None,
         }
     }
 }
@@ -2339,6 +2356,12 @@ pub(crate) fn build_acp_core_unstarted_with_probe(
         skill_activator,
         skill_exposure,
         persona,
+        // The session's own sandbox confines a hook; the registration is read afresh per prompt.
+        hooks: Some(crate::infrastructure::hooks::HookHost::new(
+            workspace,
+            ctx.sandbox_slot.clone(),
+            &ctx.sandbox,
+        )),
     })
 }
 

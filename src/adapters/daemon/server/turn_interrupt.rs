@@ -785,6 +785,15 @@ impl AttachServer {
                 handle.abort();
                 let joined = (&mut handle).await;
                 if joined.as_ref().is_err_and(tokio::task::JoinError::is_cancelled) {
+                    // The abort skipped the producer's own join: stop and join its checks here, before
+                    // the stop is announced or the next turn admitted.
+                    if let Some(host) = rt.hooks.as_ref()
+                        && let Err(unsettled) = host.settle_active().await
+                    {
+                        let message = format!("{} hook check(s) could not be proved stopped; the stop is not clean.", unsettled.outstanding);
+                        #[rustfmt::skip]
+                        let _ = self.domain_tx.send(AppEvent::SystemNotice { conversation_id: None, level: crate::domain::models::NoticeLevel::Error, message }); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.2b 2br AC6 — the interrupt owner reports that a hook tree could not be proved stopped
+                    }
                     self.close_interrupted_turn().await;
                     self.await_operator_fence().await;
                     self.settle_turn_state().await;

@@ -45,6 +45,7 @@ fn runtime(
         64,
     );
     Arc::new(DaemonTurnRuntime {
+        hooks: None,
         recipient_context: Arc::new(Default::default()),
         provider,
         app_config: Arc::new(ArcSwap::from_pointee(app_config())),

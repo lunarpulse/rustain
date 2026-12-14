@@ -2146,7 +2146,7 @@ impl AttachServer {
                 tokio::select! {
                     maybe = domain_rx.recv() => {
                         let Some(event) = maybe else { break };
-                        fwd.handle_bus_event(&event, &mut assistant_buf).await;
+                        fwd.pump_event(event, &mut assistant_buf).await;
                     }
                     Some(ack) = fence_rx.recv() => {
                         fwd.finish_operator_fence(&mut domain_rx, &mut assistant_buf).await;
@@ -8137,6 +8137,7 @@ mod tests {
             ),
             approval,
             workspace: workspace.to_path_buf(),
+            hooks: None,
             #[cfg(feature = "mcp")]
             mcp_task_runtimes: Vec::new(),
         })

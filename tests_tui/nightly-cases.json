@@ -40,6 +40,8 @@
     "tests_tui/test_story_23_14_local_steering_native.py::test_steer_text_is_never_sent_twice",
     "tests_tui/test_story_23_14_local_steering_native.py::test_turn_settling_before_a_next_request_reports_not_sent",
     "tests_tui/test_story_23_1_workspace_worker.py::test_workspace_write_and_rewind_with_required_landlock",
+    "tests_tui/test_story_23_2br_tui_hooks.py::test_a_failed_assertion_is_returned_to_the_agent_once_and_the_repair_is_checked_again",
+    "tests_tui/test_story_23_2br_tui_hooks.py::test_ctrl_c_during_a_stop_check_stops_its_process_tree_before_the_tui_says_interrupted",
     "tests_tui/test_story_23_8_trace_capture.py::test_agent_model_fallback_is_one_shot_when_default_also_rejected",
     "tests_tui/test_story_23_8_trace_capture.py::test_agent_model_fallback_turn_has_usage_but_no_span",
     "tests_tui/test_story_23_8_trace_capture.py::test_flagged_typed_and_queued_submissions_record_exact_spans",

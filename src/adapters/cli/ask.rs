@@ -899,6 +899,21 @@ pub async fn run_ask_core(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> ExitCode {
+    run_ask_core_hooked(provider, core, opts, app_config, workspace, out, err, None).await
+}
+
+/// [`run_ask_core`] with the hook runner a host resolved for this turn (the integration suites
+/// drive the real turn loop with a scripted runner here).
+pub async fn run_ask_core_hooked(
+    provider: Arc<dyn StreamingProvider>,
+    core: CliCore,
+    opts: AskOpts,
+    app_config: &AppConfig,
+    workspace: &std::path::Path,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    hooks: Option<Arc<dyn crate::domain::ports::HookRunner>>,
+) -> ExitCode {
     run_ask_core_with_interrupt(
         provider,
         core,
@@ -911,7 +926,7 @@ pub async fn run_ask_core(
         crate::adapters::stop_signal::ChildCleanupBarrier::default(),
         None,
         None,
-        None,
+        hooks,
     )
     .await
 }
@@ -933,12 +948,12 @@ async fn run_ask_core_with_interrupt(
     recording: Option<TraceRecorder>,
     hooks: Option<Arc<dyn crate::domain::ports::HookRunner>>,
 ) -> ExitCode {
-    if let Some(runner) = &hooks {
-        core.tool_scheduler.install_hooks(Arc::clone(runner));
-    }
+    let turn_hooks = hooks
+        .as_ref()
+        .map(|runner| crate::domain::services::tool_scheduler::TurnHooks::new(Arc::clone(runner)));
     let code = ask_core_body(
         provider, core, opts, app_config, workspace, out, err, interrupt, children, activate,
-        recording,
+        recording, turn_hooks,
     )
     .await;
     let Some(runner) = hooks else {
@@ -971,6 +986,7 @@ async fn ask_core_body(
     // Consent for this invocation, minted at launch by `--record-local-traces`.
     // A dry run records nothing, whatever the caller passed.
     recording: Option<TraceRecorder>,
+    turn_hooks: Option<Arc<crate::domain::services::tool_scheduler::TurnHooks>>,
 ) -> ExitCode {
     // Destructure core up front; clone Arcs we need after the turn.
     let CliCore {
@@ -987,7 +1003,7 @@ async fn ask_core_body(
     } = core;
     // An operator hook runner guards this turn (Story 23.2b): a turn that ends in anything but a
     // checked, genuine end is never reported as success.
-    let gated = tool_scheduler.hooks().is_some();
+    let gated = turn_hooks.is_some();
 
     let limited = ask_limits_configured(opts.limits, app_config);
 
@@ -1254,49 +1270,50 @@ async fn ask_core_body(
         };
         let _ = event_tx.send(notice_event); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 22-1a AC9 — the turn's effort notice rides the turn's own event channel, ahead of the producer's first chunk
     }
+    let turn_future = turn::run_turn_recorded(
+        provider,
+        messages,
+        options,
+        event_tx,
+        security,
+        tools,
+        tool_scheduler,
+        conv_id,
+        turn_storage,
+        conversation_snapshot,
+        None,
+        // Story 19.28 AC5 / A16 item 1 — proven-correct `None`, stated rather
+        // than left silent. Measured at implementation and re-measured at the
+        // 2026-09-13 code review: `grep -n
+        // "ActiveAgent\|agent_snapshot\|active_agent" adapters/cli/ask.rs`
+        // returns ZERO hits — `rustain ask` has no agent-selection flag and
+        // constructs no `ActiveAgent`, so there is no restriction to thread.
+        // ⛔ Not an oversight — the absence is structural. Load-bearing-ness is
+        // proved by mutant AC5(b): a fabricated `Some([Read])` at this exact
+        // site turns the `ask` tests RED (receipted as MUTANT 20).
+        None,
+        turn_cancel,
+        ledger,
+        resolved,
+        None,
+        0,
+        None,
+        // The usage ledger and resume output use the persisted conversation key.
+        conversation.id.clone(),
+        TurnOrigin::Interactive,
+        // Story 18.4a scope boundary: `rustain ask` composes its own turn
+        // without the TUI's `inject_assembled_context` seam, so no
+        // `ContextBundle` exists here and no peer-origin entry can be present.
+        // ⛔ Not a suppressed taint — the absence is structural.
+        false,
+        None,
+        execution,
+        recording,
+        route,
+    );
     let turn_task = tokio::spawn(crate::adapters::stop_signal::CHILD_CLEANUP.scope(
         children,
-        turn::run_turn_recorded(
-            provider,
-            messages,
-            options,
-            event_tx,
-            security,
-            tools,
-            tool_scheduler,
-            conv_id,
-            turn_storage,
-            conversation_snapshot,
-            None,
-            // Story 19.28 AC5 / A16 item 1 — proven-correct `None`, stated rather
-            // than left silent. Measured at implementation and re-measured at the
-            // 2026-09-13 code review: `grep -n
-            // "ActiveAgent\|agent_snapshot\|active_agent" adapters/cli/ask.rs`
-            // returns ZERO hits — `rustain ask` has no agent-selection flag and
-            // constructs no `ActiveAgent`, so there is no restriction to thread.
-            // ⛔ Not an oversight — the absence is structural. Load-bearing-ness is
-            // proved by mutant AC5(b): a fabricated `Some([Read])` at this exact
-            // site turns the `ask` tests RED (receipted as MUTANT 20).
-            None,
-            turn_cancel,
-            ledger,
-            resolved,
-            None,
-            0,
-            None,
-            // The usage ledger and resume output use the persisted conversation key.
-            conversation.id.clone(),
-            TurnOrigin::Interactive,
-            // Story 18.4a scope boundary: `rustain ask` composes its own turn
-            // without the TUI's `inject_assembled_context` seam, so no
-            // `ContextBundle` exists here and no peer-origin entry can be present.
-            // ⛔ Not a suppressed taint — the absence is structural.
-            false,
-            None,
-            execution,
-            recording,
-            route,
-        ),
+        turn::with_hooks(turn_hooks.map(turn::HookScope::Active), turn_future),
     ));
     let mut turn_task = Some(turn_task);
 

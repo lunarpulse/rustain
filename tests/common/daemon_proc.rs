@@ -524,6 +524,18 @@ impl Env {
         Proc::new(command.spawn().expect("spawn rustain"))
     }
 
+    /// [`Self::spawn`] with another executable (an installed copy a trusted hook driver can bind to).
+    pub fn spawn_exe(&self, exe: &std::path::Path, args: &[&str]) -> Proc {
+        let mut command = Command::new(exe);
+        command.args(args);
+        self.apply(&mut command);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        Proc::new(command.spawn().expect("spawn rustain"))
+    }
+
     /// Run `rustain <args>` to completion within `deadline`.
     pub async fn run(&self, args: &[&str], deadline: Duration) -> Finished {
         let mut proc = self.spawn(args, false);
