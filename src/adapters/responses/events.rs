@@ -304,16 +304,22 @@ impl EventMapper {
                         session_id: None,
                     });
                 }
-                let completed =
-                    !incomplete || (self.dialect == Dialect::Codex && reason == "steered");
-                let stop_reason =
-                    if self.tool_emitted && (completed || reason == "max_output_tokens") {
-                        StopReason::ToolUse
-                    } else if completed {
-                        StopReason::EndTurn
-                    } else {
-                        StopReason::MaxTokens
-                    };
+                let steered = self.dialect == Dialect::Codex && reason == "steered";
+                let completed = !incomplete || steered;
+                // A steered, filtered or length-stopped reply is not a completed one: it never
+                // reports `EndTurn` (a steered turn still continues through its tools).
+                let stop_reason = if self.tool_emitted
+                    && (completed || reason == "max_output_tokens")
+                {
+                    StopReason::ToolUse
+                } else if !incomplete {
+                    StopReason::EndTurn
+                } else if steered || (self.dialect == Dialect::Codex && reason == "content_filter")
+                {
+                    StopReason::Cancelled
+                } else {
+                    StopReason::MaxTokens
+                };
                 chunks.push(StreamChunk::TurnComplete { stop_reason });
             }
             "response.failed" | "error" => return Err(failure(&value, self.dialect)),

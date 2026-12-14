@@ -305,7 +305,8 @@ impl OpenAiStreamTransformer {
             if let Some(reason) = &choice.finish_reason {
                 self.accounting_finished |= !reason.trim().is_empty();
                 match reason.as_str() {
-                    "stop" => self.finish(StopReason::EndTurn, &mut chunks),
+                    // An empty reason is no explicit reason; it keeps the historical success.
+                    "stop" | "" | "function_call" => self.finish(StopReason::EndTurn, &mut chunks),
                     "tool_calls" => self.finish(StopReason::ToolUse, &mut chunks),
                     "length" => {
                         self.finished = true;
@@ -313,10 +314,13 @@ impl OpenAiStreamTransformer {
                             stop_reason: StopReason::MaxTokens,
                         });
                     }
+                    // `content_filter` (a refusal-like stop) and any unknown reason are not a
+                    // completed turn: the same `Cancelled` the Anthropic adapter reports for
+                    // a refusal.
                     _ => {
                         self.finished = true;
                         chunks.push(StreamChunk::TurnComplete {
-                            stop_reason: StopReason::EndTurn,
+                            stop_reason: StopReason::Cancelled,
                         });
                     }
                 }
@@ -839,6 +843,26 @@ mod tests {
             run(&[call.as_str(), length.as_str(), DONE]),
             ["stop:MaxTokens"]
         );
+    }
+
+    /// R18: only an explicit success reason completes a turn; `content_filter` and unknown
+    /// reasons report `Cancelled`, `length` reports `MaxTokens`.
+    #[test]
+    fn an_incomplete_finish_reason_is_never_reported_as_a_completed_turn() {
+        let text = text_delta("partial");
+        for (reason, expected) in [
+            ("stop", "stop:EndTurn"),
+            ("length", "stop:MaxTokens"),
+            ("content_filter", "stop:Cancelled"),
+            ("model_length", "stop:Cancelled"),
+        ] {
+            let finish = finish_delta(reason);
+            assert_eq!(
+                run(&[text.as_str(), finish.as_str(), DONE]),
+                ["text:partial", expected],
+                "{reason}"
+            );
+        }
     }
 
     #[test]

@@ -538,7 +538,7 @@ fn events_unfinished_arguments_do_not_execute_and_incomplete_tools_keep_stop_rea
     assert!(matches!(
         &chunks[..],
         [StreamChunk::TurnComplete {
-            stop_reason: StopReason::MaxTokens
+            stop_reason: StopReason::Cancelled
         }]
     ));
 }
@@ -561,8 +561,8 @@ fn events_text_refusal_thinking_stop_and_usage_floor() {
     }
     for (reason, expected) in [
         ("max_output_tokens", StopReason::MaxTokens),
-        ("content_filter", StopReason::MaxTokens),
-        ("steered", StopReason::EndTurn),
+        ("content_filter", StopReason::Cancelled),
+        ("steered", StopReason::Cancelled),
     ] {
         let chunks = feed(
             &mut EventMapper::new(),
@@ -571,6 +571,37 @@ fn events_text_refusal_thinking_stop_and_usage_floor() {
         assert!(matches!(&chunks[0],StreamChunk::Usage {usage,..} if usage.input_tokens==0));
         assert!(
             matches!(&chunks[1],StreamChunk::TurnComplete {stop_reason} if stop_reason==&expected)
+        );
+    }
+}
+
+/// R18: a Codex `steered` or `content_filter` incomplete reply never reports `EndTurn`; a
+/// normal `response.completed` still does.
+#[test]
+fn an_incomplete_codex_reply_is_never_reported_as_a_completed_turn() {
+    let completed = feed(
+        &mut EventMapper::new(),
+        json!({"type":"response.completed","response":{}}),
+    );
+    assert!(matches!(
+        completed.last(),
+        Some(StreamChunk::TurnComplete {
+            stop_reason: StopReason::EndTurn
+        })
+    ));
+    for reason in ["steered", "content_filter", "something_new"] {
+        let chunks = feed(
+            &mut EventMapper::new(),
+            json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":reason}}}),
+        );
+        assert!(
+            !chunks.iter().any(|c| matches!(
+                c,
+                StreamChunk::TurnComplete {
+                    stop_reason: StopReason::EndTurn
+                }
+            )),
+            "{reason}"
         );
     }
 }

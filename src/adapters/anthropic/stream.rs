@@ -449,14 +449,17 @@ impl StreamTransformer {
                     self.pending_stop_reason = Some(match reason {
                         "end_turn" => StopReason::EndTurn,
                         "tool_use" => StopReason::ToolUse,
-                        "max_tokens" => StopReason::MaxTokens,
+                        "stop_sequence" => StopReason::EndTurn,
+                        "max_tokens" | "pause_turn" | "model_context_window_exceeded" => {
+                            StopReason::MaxTokens
+                        }
                         "refusal" => {
                             self.refused = true;
                             StopReason::Cancelled
                         }
                         other => {
                             tracing::warn!("Unknown stop_reason: {}", other);
-                            StopReason::EndTurn
+                            StopReason::Cancelled
                         }
                     });
                 }

@@ -730,7 +730,11 @@ impl OllamaStreamTransformer {
             self.turn_complete_emitted = true;
             let stop_reason = match response.done_reason.as_deref().unwrap_or("stop") {
                 "tool_calls" => crate::domain::models::StopReason::ToolUse,
-                _ => crate::domain::models::StopReason::EndTurn,
+                "stop" => crate::domain::models::StopReason::EndTurn,
+                // An explicitly truncated reply is not a completed one.
+                "length" => crate::domain::models::StopReason::MaxTokens,
+                // Any other reason (`load`, `unload`, unknown) is not an explicit success.
+                _ => crate::domain::models::StopReason::Cancelled,
             };
             self.pending
                 .push_back(StreamChunk::TurnComplete { stop_reason });
@@ -1159,6 +1163,28 @@ mod tests {
             t.take_truncation_error().is_none(),
             "a completed stream adds nothing"
         );
+    }
+
+    /// R18: `length` is `MaxTokens`; only `stop` (or absent) is `EndTurn`; any other reason is
+    /// not an explicit success.
+    #[test]
+    fn an_incomplete_done_reason_is_never_reported_as_a_completed_turn() {
+        use crate::domain::models::StopReason;
+        for (reason, expected) in [
+            (r#","done_reason":"stop""#, StopReason::EndTurn),
+            ("", StopReason::EndTurn),
+            (r#","done_reason":"tool_calls""#, StopReason::ToolUse),
+            (r#","done_reason":"length""#, StopReason::MaxTokens),
+            (r#","done_reason":"load""#, StopReason::Cancelled),
+            (r#","done_reason":"novel""#, StopReason::Cancelled),
+        ] {
+            let mut t = OllamaStreamTransformer::new("llama3".to_string());
+            t.process_line(&format!(r#"{{"model":"llama3","done":true{reason}}}"#));
+            assert!(
+                matches!(t.pop_pending(), Some(StreamChunk::TurnComplete { stop_reason }) if stop_reason == expected),
+                "{reason}"
+            );
+        }
     }
 
     #[test]
