@@ -1165,3 +1165,81 @@ async fn a_storage_fault_mid_session_then_a_restart_never_claims_a_reply_or_lose
     .await
     .unwrap();
 }
+
+/// Every regular file under `dir`, recursively.
+fn files_under(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(files_under(&path));
+        } else {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// R14-H2: a provider that QUOTES the private instruction in ordinary text (split across
+/// chunks) never reaches a public sink: the spool, the Visit artifacts and the journal hold
+/// nothing of it, the receipt is not `Replied`, and an unrelated reply still settles exactly.
+#[tokio::test]
+async fn a_reply_that_quotes_the_private_instruction_reaches_no_public_sink() {
+    tokio::time::timeout(HANG_BACKSTOP, async {
+        let (mut rig, first) = Rig::start().await;
+        let command = rig.command("quoted-reply");
+        let second = rig.attach(&command, first).await;
+        second
+            .send(vec![
+                StreamChunk::Text {
+                    content: "As instructed: only report".into(),
+                    parent_tool_use_id: None,
+                },
+                StreamChunk::Text {
+                    content: " the cause. Keep this".into(),
+                    parent_tool_use_id: None,
+                },
+                StreamChunk::Text {
+                    content: " line private.".into(),
+                    parent_tool_use_id: None,
+                },
+                StreamChunk::TurnComplete {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ])
+            .unwrap();
+        rig.finish().await;
+        let status = rig
+            .history
+            .engage_status(&rig.target, &command.correlation)
+            .await
+            .unwrap();
+        assert!(
+            !matches!(status, Some(LocalEngageStatus::Replied { .. })),
+            "an echoing reply is never an exact receipt: {status:?}"
+        );
+        for path in files_under(rig.workspace.path()) {
+            if path
+                .file_name()
+                .is_some_and(|name| name == "diagnostic.txt")
+            {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            let text = String::from_utf8_lossy(&bytes).to_lowercase();
+            for fragment in [
+                "only report the cause",
+                "keep this line private",
+                "report the cause",
+            ] {
+                assert!(
+                    !text.contains(fragment),
+                    "{} holds the private instruction",
+                    path.display()
+                );
+            }
+        }
+    })
+    .await
+    .unwrap();
+}

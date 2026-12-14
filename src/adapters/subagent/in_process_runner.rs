@@ -1174,6 +1174,33 @@ fn addressed_provider_failure(error: &crate::domain::errors::ProviderError) -> &
     }
 }
 
+/// What public sinks (spool, task result, Visit artifact) hold instead of an addressed reply
+/// that echoes the private instruction.
+#[cfg(feature = "local-engage")]
+const WITHHELD_ADDRESSED_REPLY: &str =
+    "[the reply to a private operator instruction was withheld: it quoted the instruction]";
+
+/// Whether `output` quotes `instruction`: any three consecutive words of the instruction
+/// (all of it when shorter) occur in the output, compared on lowercase alphanumeric words so
+/// that chunk boundaries, spacing and punctuation do not hide a quote.
+#[cfg(feature = "local-engage")]
+fn echoes_instruction(output: &str, instruction: &str) -> bool {
+    fn words(text: &str) -> Vec<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    }
+    let (secret, seen) = (words(instruction), words(output));
+    if secret.is_empty() {
+        return false;
+    }
+    let width = secret.len().min(3);
+    secret
+        .windows(width)
+        .any(|needle| seen.windows(width).any(|window| window == needle))
+}
+
 /// The spooled text of a streamed error of an addressed request.
 #[cfg(feature = "local-engage")]
 const ADDRESSED_STREAM_ERROR: &str = "stream error";
@@ -2270,6 +2297,7 @@ async fn run_child(
                 visit
                     .attach(&agent_id, &registry, &mailbox_budget, &cancel)
                     .await
+                    .map(str::to_owned)
             } else {
                 // The provider or model changed after the instruction was accepted: nothing
                 // is sent; the receipt is refused.
@@ -2292,6 +2320,13 @@ async fn run_child(
         };
         #[cfg(feature = "local-engage")]
         let addressed_request = engagement_request.is_some();
+        // The private text this request carries, to classify its reply against.
+        #[cfg(feature = "local-engage")]
+        let addressed_secret = if addressed_request {
+            visit.as_ref().and_then(ChildVisit::attached_instruction)
+        } else {
+            None
+        };
         #[cfg(feature = "local-engage")]
         {
             engage_bound = Some((
@@ -2744,6 +2779,11 @@ async fn run_child(
                 }
                 StreamChunk::Text { content, .. } => {
                     accumulated_text.push_str(content);
+                    // An addressed turn's text stays private until it is classified.
+                    #[cfg(feature = "local-engage")]
+                    if addressed_request {
+                        continue;
+                    }
                     if let Err(e) = spool.append(&task_id, content.as_bytes()).await {
                         tracing::warn!(task_id = %task_id, error = %e, "Spool append failed for text chunk");
                     }
@@ -2839,6 +2879,24 @@ async fn run_child(
             )
             .await;
             return;
+        }
+
+        // Classify an addressed turn before any public sink sees its text: a reply that
+        // quotes the private instruction is withheld (the spool, the task result and the
+        // Visit artifact get a fixed marker; nothing records a redacted substitute as the
+        // exact reply) and the receipt settles Unknown.
+        #[cfg(feature = "local-engage")]
+        if addressed_request {
+            if addressed_secret
+                .as_deref()
+                .is_some_and(|secret| echoes_instruction(&accumulated_text, secret))
+            {
+                accumulated_text = WITHHELD_ADDRESSED_REPLY.to_owned();
+                visit_stream_failed = true;
+            }
+            if let Err(e) = spool.append(&task_id, accumulated_text.as_bytes()).await {
+                tracing::warn!(task_id = %task_id, error = %e, "Spool append failed for addressed text");
+            }
         }
 
         #[cfg(feature = "local-engage")]
@@ -3411,6 +3469,16 @@ impl ChildVisit {
             self.engagement = Some(ChildEngagement::Pending(delivery));
         }
         None
+    }
+
+    /// The instruction text of the engagement attached to the current request.
+    fn attached_instruction(&self) -> Option<String> {
+        match &self.engagement {
+            Some(ChildEngagement::Attached { delivery, .. }) => {
+                Some(delivery.envelope.body.content.clone())
+            }
+            _ => None,
+        }
     }
 
     fn pending_message(&self) -> Option<crate::domain::models::Message> {
