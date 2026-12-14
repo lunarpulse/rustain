@@ -37,6 +37,12 @@ mod daemon_channel_link;
 #[path = "../conformance_23_8_daemon_trace.rs"]
 mod conformance_23_8_daemon_trace;
 
+#[path = "../conformance_22_5_effort_daemon.rs"]
+mod conformance_22_5_effort_daemon;
+
+#[path = "../conformance_23_9_real_binary.rs"]
+mod conformance_23_9_real_binary;
+
 #[path = "../conformance_23_8_daemon_background.rs"]
 mod conformance_23_8_daemon_background;
 
