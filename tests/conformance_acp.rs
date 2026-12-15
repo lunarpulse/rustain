@@ -189,6 +189,7 @@ mod scripted {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: rustain::domain::models::StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 ],
             }
@@ -1298,6 +1299,7 @@ impl rustain::domain::ports::StreamingProvider for ToolThenDoneProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::ToolUse,
+                    explicit_terminal: true,
                 },
             ]
         } else {
@@ -1308,6 +1310,7 @@ impl rustain::domain::ports::StreamingProvider for ToolThenDoneProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ]
         };
@@ -2163,6 +2166,7 @@ impl DelayedScriptedProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ],
         }
@@ -2775,6 +2779,7 @@ impl rustain::domain::ports::StreamingProvider for HistoryAssertingProvider {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ])
         .boxed())
@@ -4910,6 +4915,10 @@ mod acp_notice_carrier {
         Error(&'static str),
         Failure,
         Panic,
+        /// The stream ends after its text with no terminal record at all.
+        Truncated,
+        /// The only terminal is a completion a decoder inferred, not the provider's own.
+        Inferred,
     }
 
     struct NoticeProvider {
@@ -4951,13 +4960,17 @@ mod acp_notice_carrier {
                         0 => match ending {
                             Ending::EmptyToolUse => StreamChunk::TurnComplete {
                                 stop_reason: StopReason::ToolUse,
+                                explicit_terminal: true,
                             },
                             Ending::Panic => panic!("notice panic fixture"),
+                            Ending::Truncated => return None,
+                            Ending::Inferred => StreamChunk::inferred_terminal(StopReason::EndTurn),
                             Ending::Error(content) => StreamChunk::Error {
                                 content: content.into(),
                             },
                             _ => StreamChunk::TurnComplete {
                                 stop_reason: StopReason::EndTurn,
+                                explicit_terminal: true,
                             },
                         },
                         1 if ordered => {
@@ -4973,16 +4986,22 @@ mod acp_notice_carrier {
                             }
                             match ending {
                                 Ending::Panic => panic!("notice panic fixture"),
+                                Ending::Truncated => return None,
+                                Ending::Inferred => {
+                                    StreamChunk::inferred_terminal(StopReason::EndTurn)
+                                }
                                 Ending::Error(content) => StreamChunk::Error {
                                     content: content.into(),
                                 },
                                 _ => StreamChunk::TurnComplete {
                                     stop_reason: StopReason::EndTurn,
+                                    explicit_terminal: true,
                                 },
                             }
                         }
                         3 if matches!(ending, Ending::Error(_)) => StreamChunk::TurnComplete {
                             stop_reason: StopReason::Cancelled,
+                            explicit_terminal: true,
                         },
                         _ => return None,
                     };
@@ -5138,8 +5157,9 @@ mod acp_notice_carrier {
                 let frame = client.next().await;
                 if frame["id"] == 3 {
                     let reason = match provider.ending {
-                        Ending::Normal | Ending::EmptyToolUse => "end_turn",
-                        Ending::Error(_) => "cancelled",
+                        Ending::Normal => "end_turn",
+                        // A failed or incomplete stream is an error stop reason, never
+                        // `end_turn` and never the client's own `cancelled`.
                         _ => "refusal",
                     };
                     assert_eq!(frame["result"]["stopReason"], reason, "{frame}");
@@ -5189,6 +5209,38 @@ mod acp_notice_carrier {
             observed: Mutex::new(vec![]),
             proceed: Arc::new(Notify::new()),
         })
+    }
+
+    /// A provider stream that is cut off, or whose only terminal is an inferred completion, ends
+    /// the ACP turn with an error stop reason and stores no completed assistant message.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_incomplete_provider_stream_ends_the_turn_with_an_error_stop_reason() {
+        #[cfg(feature = "test-instrumentation")]
+        let _guard = ACP_RUN_TURN_TEST_LOCK.lock().await;
+        for ending in [Ending::Truncated, Ending::Inferred] {
+            let ws = tempfile::tempdir_in(env!("HOME")).unwrap();
+            // `run` asserts the prompt response's `stopReason` is `refusal`.
+            let (id, live) = run(
+                ws.path(),
+                provider("partial-text", ending, false),
+                false,
+                None,
+            )
+            .await;
+            assert!(live.iter().any(|part| part == "partial-text"));
+            let store = make_core(ws.path()).storage;
+            let key = rustain::adapters::acp::conversation_id_from_acp_session_id(&id).unwrap();
+            let conv = store.load_conversation(key).await.unwrap().unwrap();
+            assert!(
+                !conv
+                    .messages
+                    .iter()
+                    .any(|m| m.role == MessageRole::Assistant
+                        && m.stop_reason == Some(StopReason::EndTurn)
+                        && m.content == "partial-text"),
+                "an incomplete reply is not stored as a completed one"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -5310,6 +5362,9 @@ mod acp_notice_carrier {
         }
     }
 
+    const LOST_CALL: &str =
+        "Error: The provider stopped for tool use but sent no tool call; the reply is incomplete.";
+
     #[tokio::test(flavor = "current_thread")]
     async fn notice_only_tool_use_does_not_add_empty_provider_history() {
         #[cfg(feature = "test-instrumentation")]
@@ -5319,14 +5374,16 @@ mod acp_notice_carrier {
             let ws = tempfile::tempdir_in(env!("HOME")).unwrap();
             let p = provider("", Ending::EmptyToolUse, false);
             let (id, live) = run(ws.path(), p.clone(), queued, None).await;
-            assert_eq!(
-                live,
-                if queued {
-                    vec!["Warning: queued-marker"]
-                } else {
-                    vec![]
-                }
-            );
+            // A tool-use stop that carries no tool call lost the call: the turn ends with an
+            // error notice (stop reason `refusal`), never as a quiet end of turn.
+            let mut shown = live.clone();
+            shown.sort();
+            let mut want = vec![LOST_CALL];
+            if queued {
+                want.push("Warning: queued-marker");
+            }
+            want.sort();
+            assert_eq!(shown, want);
             let history = serde_json::to_value(&p.observed.lock().unwrap()[1]).unwrap();
             assert_eq!(history.as_array().unwrap().len(), 2, "{history}");
             assert!(
@@ -5339,16 +5396,22 @@ mod acp_notice_carrier {
             let store = make_core(ws.path()).storage;
             let key = rustain::adapters::acp::conversation_id_from_acp_session_id(&id).unwrap();
             let mut conv = store.load_conversation(key).await.unwrap().unwrap();
-            let expected = if queued {
-                vec![("Warning: queued-marker".to_owned(), 0)]
-            } else {
-                vec![]
+            let mut expected = vec![(LOST_CALL.to_owned(), 0)];
+            if queued {
+                expected.push(("Warning: queued-marker".to_owned(), 0));
+            }
+            expected.sort();
+            let sorted = |mut notices: Vec<(String, usize)>| {
+                notices.sort();
+                notices
             };
-            assert_eq!(diagnostics(&conv), expected);
+            assert_eq!(sorted(diagnostics(&conv)), expected);
             conv.rebuild_messages_mirror();
             store.save_conversation(&conv).await.unwrap();
             assert_eq!(
-                diagnostics(&store.load_conversation(key).await.unwrap().unwrap()),
+                sorted(diagnostics(
+                    &store.load_conversation(key).await.unwrap().unwrap()
+                )),
                 expected
             );
             let (_, replay) = run(
@@ -5358,14 +5421,14 @@ mod acp_notice_carrier {
                 Some(&id),
             )
             .await;
-            assert_eq!(
-                replay,
-                if queued {
-                    vec!["Warning: queued-marker", GOLDEN_AGENT_TEXT]
-                } else {
-                    vec![GOLDEN_AGENT_TEXT]
-                }
-            );
+            let mut replayed = replay;
+            replayed.sort();
+            let mut want = vec![LOST_CALL, GOLDEN_AGENT_TEXT];
+            if queued {
+                want.push("Warning: queued-marker");
+            }
+            want.sort();
+            assert_eq!(replayed, want);
         }
         assert_eq!(histories[0], histories[1]);
     }
@@ -5649,6 +5712,7 @@ async fn fr41_acp_turn_lists_only_the_trusted_skill_through_build_acp_core() {
             Ok(Box::pin(futures::stream::iter(vec![
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ])))
         }

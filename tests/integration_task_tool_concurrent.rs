@@ -34,6 +34,7 @@ impl StreamingProvider for QuickCompleteProvider {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ];
         let stream = futures::stream::iter(chunks);

@@ -565,7 +565,7 @@ impl CopilotAdapter {
         Ok(Box::pin(stream.inspect(move |chunk| {
             if matches!(
                 chunk,
-                StreamChunk::TurnComplete { stop_reason } if *stop_reason != StopReason::Cancelled
+                StreamChunk::TurnComplete { stop_reason, explicit_terminal: true } if *stop_reason != StopReason::Cancelled
             ) {
                 warm_set.lock().put(session.clone(), ());
             }
@@ -595,12 +595,7 @@ fn abortable(
                 }
             };
             match next {
-                None => Some((
-                    StreamChunk::TurnComplete {
-                        stop_reason: StopReason::Cancelled,
-                    },
-                    None,
-                )),
+                None => Some((StreamChunk::inferred_terminal(StopReason::Cancelled), None)),
                 Some(chunk) => chunk.map(|chunk| {
                     let ended = ended || matches!(chunk, StreamChunk::TurnComplete { .. });
                     (chunk, Some((cancel, stream, ended)))
@@ -883,7 +878,8 @@ mod tests {
                 matches!(
                     within(stream.next()).await,
                     Some(StreamChunk::TurnComplete {
-                        stop_reason: StopReason::Cancelled
+                        stop_reason: StopReason::Cancelled,
+                        explicit_terminal: false,
                     })
                 ),
                 "{route:?}"

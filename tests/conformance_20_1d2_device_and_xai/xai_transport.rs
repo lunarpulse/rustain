@@ -321,7 +321,7 @@ fn replays(chunks: &[StreamChunk]) -> Vec<&ProviderReplayItem> {
 }
 fn stop(chunks: &[StreamChunk]) -> Option<&StopReason> {
     match chunks.last() {
-        Some(StreamChunk::TurnComplete { stop_reason }) => Some(stop_reason),
+        Some(StreamChunk::TurnComplete { stop_reason, .. }) => Some(stop_reason),
         _ => None,
     }
 }

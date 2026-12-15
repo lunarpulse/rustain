@@ -276,7 +276,7 @@ async fn a3_k05_selected_design_update_is_compared_locally_and_consultation_is_t
         .client
         .wait_for(|frame| {
             matches!(frame, DaemonFrame::Event(event) if matches!(&event.kind,
-                RawEventKind::Provider(StreamChunk::TurnComplete { stop_reason })
+                RawEventKind::Provider(StreamChunk::TurnComplete { stop_reason, .. })
                     if *stop_reason != StopReason::ToolUse))
         })
         .await;

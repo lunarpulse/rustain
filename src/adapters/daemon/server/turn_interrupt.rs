@@ -137,7 +137,10 @@ impl ActiveTurnSlot {
         };
         match chunk {
             StreamChunk::Error { .. } => turn.settle = TurnSettle::Unsuccessful,
-            StreamChunk::TurnComplete { stop_reason } => match stop_reason {
+            StreamChunk::TurnComplete {
+                stop_reason,
+                explicit_terminal,
+            } => match stop_reason.clone().when_explicit(*explicit_terminal) {
                 StopReason::EndTurn if turn.settle != TurnSettle::Unsuccessful => {
                     turn.settle = TurnSettle::Completed;
                 }
@@ -838,9 +841,7 @@ impl AttachServer {
         let conversation_id = self.conversation.lock().await.id.clone();
         let terminal = AppEvent::ProviderChunk {
             conversation_id,
-            chunk: StreamChunk::TurnComplete {
-                stop_reason: StopReason::Cancelled,
-            },
+            chunk: StreamChunk::inferred_terminal(StopReason::Cancelled),
         };
         let _ = self.domain_tx.send(terminal); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 21-2 A4 — ordered cancel terminal via the daemon forwarder channel, as inbound_turn's abort path
     }

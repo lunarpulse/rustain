@@ -26,7 +26,7 @@ pub async fn fixture() -> (AttachedDaemon, AttachedClient, ObservedHost) {
 pub async fn completed(client: &mut AttachedClient) {
     client.wait_for(|frame| matches!(frame,
         DaemonFrame::Event(event) if matches!(&event.kind,
-            RawEventKind::Provider(StreamChunk::TurnComplete { stop_reason }) if *stop_reason != StopReason::ToolUse)
+            RawEventKind::Provider(StreamChunk::TurnComplete { stop_reason, .. }) if *stop_reason != StopReason::ToolUse)
     )).await;
 }
 pub async fn submit(daemon: &AttachedDaemon, writer: &mut AttachedClient, input: Value) -> String {

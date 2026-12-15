@@ -129,6 +129,7 @@ impl StreamingProvider for HeldProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ])
             .boxed(),
@@ -153,6 +154,7 @@ impl StreamingProvider for HeldProvider {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 ])
                 .boxed()
@@ -164,6 +166,7 @@ impl StreamingProvider for HeldProvider {
             .boxed(),
             Step::Empty => futures::stream::iter(vec![StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             }])
             .boxed(),
             Step::Private => futures::stream::iter(vec![
@@ -178,6 +181,7 @@ impl StreamingProvider for HeldProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ])
             .boxed(),
@@ -199,6 +203,7 @@ impl StreamingProvider for HeldProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::ToolUse,
+                    explicit_terminal: true,
                 },
             ])
             .boxed(),
@@ -222,6 +227,7 @@ impl StreamingProvider for HeldProvider {
                                 Some((
                                     StreamChunk::TurnComplete {
                                         stop_reason: StopReason::EndTurn,
+                                        explicit_terminal: true,
                                     },
                                     (2, guard, probes),
                                 ))
@@ -476,7 +482,7 @@ impl Seen {
                 outcome,
             } => self.results.push((generation, outcome)),
             DaemonFrame::Event(raw) => match raw.kind {
-                RawEventKind::Provider(StreamChunk::TurnComplete { stop_reason }) => {
+                RawEventKind::Provider(StreamChunk::TurnComplete { stop_reason, .. }) => {
                     // `ToolUse` ends one provider response, not the turn.
                     if stop_reason != StopReason::ToolUse {
                         self.terminals.push(stop_reason);
@@ -1669,6 +1675,7 @@ impl StreamingProvider for C2bReplyProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::ToolUse,
+                    explicit_terminal: true,
                 },
             ],
             1 if self.disconnect => vec![],
@@ -1679,6 +1686,7 @@ impl StreamingProvider for C2bReplyProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ],
             n => panic!("unexpected provider call {n}"),
@@ -2206,6 +2214,7 @@ async fn peer_completion_does_not_settle_an_active_channel_turn() {
             &Arc::new(AgentId::new()),
             &StreamChunk::TurnComplete {
                 stop_reason: StopReason::Cancelled,
+                explicit_terminal: true,
             },
         )
         .await;
@@ -2421,6 +2430,7 @@ impl StreamingProvider for C2bFenceProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ])
             .boxed()),

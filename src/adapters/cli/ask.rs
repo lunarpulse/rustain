@@ -1614,15 +1614,19 @@ async fn ask_core_body(
                         }
                     }
                 }
-                StreamChunk::TurnComplete { stop_reason } => {
+                StreamChunk::TurnComplete {
+                    stop_reason,
+                    explicit_terminal,
+                } => {
+                    // A terminal the provider did not itself send reads as a cancellation.
+                    let stop_reason = &stop_reason.clone().when_explicit(*explicit_terminal);
                     if !turn_complete {
                         spans.push(ContentBlockType::ResponseSpan(span.finish()));
                     }
                     turn_stop_reason = stop_reason.clone();
-                    if matches!(
-                        stop_reason,
-                        StopReason::EndTurn | StopReason::MaxTokens | StopReason::Cancelled
-                    ) {
+                    // A cancelled (provider-refused, aborted or inferred) terminal is
+                    // not a completed reply: the turn stays incomplete and `ask` fails.
+                    if matches!(stop_reason, StopReason::EndTurn | StopReason::MaxTokens) {
                         turn_complete = true;
                         // Drain remaining chunks (e.g. Usage may arrive after TurnComplete)
                         // rather than breaking immediately. The channel closes naturally when

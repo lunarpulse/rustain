@@ -1708,6 +1708,7 @@ mod tests {
             StreamChunk::ProviderReplay { item: replay("r1") },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::ToolUse,
+                explicit_terminal: true,
             },
             result("B", vec![]),
             result("A", vec![image()]),
@@ -1719,6 +1720,7 @@ mod tests {
             StreamChunk::ProviderReplay { item: replay("r2") },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::ToolUse,
+                explicit_terminal: true,
             },
             result("C", vec![]),
             StreamChunk::Text {
@@ -1728,6 +1730,7 @@ mod tests {
             StreamChunk::ProviderReplay { item: replay("r3") },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ] {
             crate::domain::services::reducer::apply_chunk_for_tests(

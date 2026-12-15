@@ -126,6 +126,7 @@ async fn bb1a_real_frames_for_smoke_predicates() {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 ],
             );
@@ -980,6 +981,7 @@ fn bb1b_ii_open_fixture(width: u16, height: u16, draft: &str) -> (TestHarness, T
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ],
     );
@@ -1353,6 +1355,7 @@ async fn bb2b_real_frames_for_smoke_predicates() {
                         },
                         StreamChunk::TurnComplete {
                             stop_reason: StopReason::EndTurn,
+                            explicit_terminal: true,
                         },
                     ],
                 );
@@ -1549,6 +1552,7 @@ async fn c_real_local_frames_for_smoke_predicates() {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ],
         );

@@ -87,6 +87,14 @@ pub async fn with_hooks<F: Future>(scope: Option<HookScope>, turn: F) -> F::Outp
 /// Maximum number of tool execution loop iterations before forcing termination.
 const MAX_TOOL_ITERATIONS: usize = 256;
 
+/// Shown when the provider stopped for tool use but sent no tool call.
+const TOOL_USE_WITHOUT_CALL_ERROR: &str =
+    "The provider stopped for tool use but sent no tool call; the reply is incomplete.";
+
+/// Shown when a decoder hands over a completion the provider never itself
+/// terminated with: the response is incomplete, not a finished reply.
+const INFERRED_TERMINAL_ERROR: &str = "The provider stream ended without the provider's own completion record; the reply is incomplete.";
+
 fn checked_add_attempt_usage(a: &UsageInfo, b: &UsageInfo) -> Option<UsageInfo> {
     fn add_optional(a: Option<u32>, b: Option<u32>) -> Option<Option<u32>> {
         match (a, b) {
@@ -972,9 +980,7 @@ async fn run_turn_body(
         if ask_execution.is_none() && iteration > 0 && turn_cancel.is_cancelled() {
             let _ = event_tx.send(AppEvent::ProviderChunk {
                 conversation_id: conversation_id.clone(),
-                chunk: StreamChunk::TurnComplete {
-                    stop_reason: StopReason::Cancelled,
-                },
+                chunk: StreamChunk::inferred_terminal(StopReason::Cancelled),
             });
             return;
         }
@@ -1003,9 +1009,7 @@ async fn run_turn_body(
             });
             let _ = event_tx.send(AppEvent::ProviderChunk {
                 conversation_id: conversation_id.clone(),
-                chunk: StreamChunk::TurnComplete {
-                    stop_reason: StopReason::Cancelled,
-                },
+                chunk: StreamChunk::inferred_terminal(StopReason::Cancelled),
             });
             return;
         }
@@ -1216,8 +1220,27 @@ async fn run_turn_body(
                         },
                         other => other,
                     };
+                    // The one admission gate for a provider's terminal: only the
+                    // provider's own terminal record (or a runtime-inferred
+                    // cancellation) ends a response. A decoder that hands over any
+                    // other completion is a stream failure, never a finished reply.
+                    let chunk = match chunk {
+                        StreamChunk::TurnComplete {
+                            explicit_terminal: false,
+                            ref stop_reason,
+                        } if *stop_reason != StopReason::Cancelled => StreamChunk::Error {
+                            content: if plan.is_some() {
+                                crate::domain::models::failover::SAFE_STREAM_ERROR.to_owned()
+                            } else {
+                                INFERRED_TERMINAL_ERROR.to_owned()
+                            },
+                        },
+                        other => other,
+                    };
                     match &chunk {
-                        StreamChunk::TurnComplete { stop_reason: sr } => {
+                        StreamChunk::TurnComplete {
+                            stop_reason: sr, ..
+                        } => {
                             received_turn_complete = true;
                             stop_reason = sr.clone();
                         }
@@ -1287,7 +1310,7 @@ async fn run_turn_body(
                     // holds a genuine end until the operator's stop check has run.
                     if matches!(
                         &chunk,
-                        StreamChunk::TurnComplete { stop_reason: held_reason }
+                        StreamChunk::TurnComplete { stop_reason: held_reason, .. }
                             if plan.is_some()
                                 || (stop_hooks.is_some() && *held_reason == StopReason::EndTurn)
                                 || (stop_hooks.is_some()
@@ -1487,7 +1510,8 @@ async fn run_turn_body(
                     && !matches!(
                         held,
                         StreamChunk::TurnComplete {
-                            stop_reason: StopReason::EndTurn
+                            stop_reason: StopReason::EndTurn,
+                            explicit_terminal: true,
                         }
                     )))
         {
@@ -1510,7 +1534,8 @@ async fn run_turn_body(
                 matches!(
                     &terminal,
                     StreamChunk::TurnComplete {
-                        stop_reason: StopReason::EndTurn
+                        stop_reason: StopReason::EndTurn,
+                        explicit_terminal: true,
                     }
                 ) && stream_closed
                     && received_turn_complete
@@ -1688,9 +1713,7 @@ async fn run_turn_body(
                     }
                     let _ = event_tx.send(AppEvent::ProviderChunk {
                         conversation_id: conversation_id.clone(),
-                        chunk: StreamChunk::TurnComplete {
-                            stop_reason: StopReason::Cancelled,
-                        },
+                        chunk: StreamChunk::inferred_terminal(StopReason::Cancelled),
                     });
                     return;
                 }
@@ -1728,15 +1751,20 @@ async fn run_turn_body(
                     let tool_work = async {
                         // Execute tool calls and continue the loop
                         if tool_calls.is_empty() {
-                            tracing::warn!(
-                                "TurnComplete(ToolUse) but no tool calls collected — synthesizing EndTurn"
-                            );
-                            let _ = event_tx.send(AppEvent::ProviderChunk {
-                                conversation_id: conversation_id.clone(),
-                                chunk: StreamChunk::TurnComplete {
-                                    stop_reason: StopReason::EndTurn,
+                            // A tool-use stop without a tool call lost the call: the
+                            // reply is incomplete, never a synthesized end of turn.
+                            tracing::warn!("TurnComplete(ToolUse) but no tool calls collected");
+                            for chunk in [
+                                StreamChunk::Error {
+                                    content: TOOL_USE_WITHOUT_CALL_ERROR.to_owned(),
                                 },
-                            });
+                                StreamChunk::inferred_terminal(StopReason::Cancelled),
+                            ] {
+                                let _ = event_tx.send(AppEvent::ProviderChunk {
+                                    conversation_id: conversation_id.clone(),
+                                    chunk,
+                                });
+                            }
                             return false;
                         }
 
@@ -1783,9 +1811,7 @@ async fn run_turn_body(
                                     StreamChunk::Error {
                                         content: "This conversation changed elsewhere while the turn was starting, so its tools were not run. Try again.".to_string(),
                                     },
-                                    StreamChunk::TurnComplete {
-                                        stop_reason: StopReason::Cancelled,
-                                    },
+                                    StreamChunk::inferred_terminal(StopReason::Cancelled),
                                 ] {
                                     let event = AppEvent::ProviderChunk {
                                         conversation_id: conversation_id.clone(),
@@ -1868,9 +1894,7 @@ async fn run_turn_body(
                                         }
                                         let _ = event_tx.send(AppEvent::ProviderChunk {
                                             conversation_id: conversation_id.clone(),
-                                            chunk: StreamChunk::TurnComplete {
-                                                stop_reason: StopReason::Cancelled,
-                                            },
+                                            chunk: StreamChunk::inferred_terminal(StopReason::Cancelled),
                                         });
                                         return false;
                                     }
@@ -1892,9 +1916,7 @@ async fn run_turn_body(
                                     });
                                     let _ = event_tx.send(AppEvent::ProviderChunk {
                                         conversation_id: conversation_id.clone(),
-                                        chunk: StreamChunk::TurnComplete {
-                                            stop_reason: StopReason::Cancelled,
-                                        },
+                                        chunk: StreamChunk::inferred_terminal(StopReason::Cancelled),
                                     });
                                     return false;
                                 }
@@ -2179,9 +2201,9 @@ async fn run_turn_body(
                                     }
                                     let _ = event_tx.send(AppEvent::ProviderChunk {
                                         conversation_id: conversation_id.clone(),
-                                        chunk: StreamChunk::TurnComplete {
-                                            stop_reason: StopReason::Cancelled,
-                                        },
+                                        chunk: StreamChunk::inferred_terminal(
+                                            StopReason::Cancelled,
+                                        ),
                                     });
                                     return false;
                                 }
@@ -3059,7 +3081,7 @@ mod local_trace_tests {
     }
 
     fn terminal(stop_reason: StopReason) -> StreamChunk {
-        StreamChunk::TurnComplete { stop_reason }
+        StreamChunk::provider_terminal(stop_reason)
     }
 
     fn text() -> StreamChunk {
@@ -3128,6 +3150,78 @@ mod local_trace_tests {
         assert!(rx.try_recv().is_ok(), "the provider chunk was forwarded");
     }
 
+    /// The one admission gate: a completion the provider never itself terminated with is a
+    /// stream error followed by the runtime's inferred cancellation, never a finished reply.
+    #[tokio::test]
+    async fn an_inferred_completion_is_a_stream_error_never_a_finished_reply() {
+        for reason in [
+            StopReason::EndTurn,
+            StopReason::ToolUse,
+            StopReason::MaxTokens,
+        ] {
+            let recorder = Arc::new(Recorder::default());
+            let (fut, mut rx) = turn(
+                Open::Stream(vec![text(), StreamChunk::inferred_terminal(reason.clone())]),
+                false,
+                &recorder,
+                true,
+            );
+            fut.await;
+            let mut seen = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                if let AppEvent::ProviderChunk { chunk, .. } = event {
+                    seen.push(chunk);
+                }
+            }
+            assert!(
+                seen.iter().any(|c| matches!(c, StreamChunk::Error { .. })),
+                "{reason:?}: {seen:?}"
+            );
+            assert!(
+                !seen.iter().any(StreamChunk::completes_reply),
+                "{reason:?}: nothing completes the reply: {seen:?}"
+            );
+            let [.., last] = seen.as_slice() else {
+                panic!("{seen:?}")
+            };
+            assert!(
+                matches!(
+                    last,
+                    StreamChunk::TurnComplete {
+                        stop_reason: StopReason::Cancelled,
+                        explicit_terminal: false
+                    }
+                ),
+                "{reason:?}: the turn closes as an inferred cancellation: {seen:?}"
+            );
+            let spans = recorder.spans();
+            assert_eq!(
+                spans[0].1.outcome(),
+                OperationOutcome::ProviderError,
+                "{reason:?}"
+            );
+        }
+    }
+
+    /// A tool-use stop that carries no tool call lost the call: an error and an inferred
+    /// cancellation, never a synthesized end of turn.
+    #[tokio::test]
+    async fn a_tool_use_stop_without_a_tool_call_is_incomplete() {
+        let recorder = Arc::new(Recorder::default());
+        let (fut, mut rx) = turn(
+            Open::Stream(vec![terminal(StopReason::ToolUse)]),
+            false,
+            &recorder,
+            true,
+        );
+        fut.await;
+        assert_eq!(
+            labels(&mut rx),
+            ["done:ToolUse", "error", "done:Cancelled"],
+            "no EndTurn is synthesized"
+        );
+    }
+
     #[tokio::test]
     async fn drop_during_the_stream_records_aborted_once() {
         let recorder = Arc::new(Recorder::default());
@@ -3187,7 +3281,9 @@ mod local_trace_tests {
                     StreamChunk::Usage { .. } => "usage".to_string(),
                     StreamChunk::ToolUse { .. } => "tool_use".to_string(),
                     StreamChunk::ToolResult { .. } => "tool_result".to_string(),
-                    StreamChunk::TurnComplete { stop_reason } => format!("done:{stop_reason:?}"),
+                    StreamChunk::TurnComplete { stop_reason, .. } => {
+                        format!("done:{stop_reason:?}")
+                    }
                     _ => "other".to_string(),
                 });
             }

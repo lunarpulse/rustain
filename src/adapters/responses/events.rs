@@ -341,7 +341,7 @@ impl EventMapper {
                 } else {
                     StopReason::MaxTokens
                 };
-                chunks.push(StreamChunk::TurnComplete { stop_reason });
+                chunks.push(StreamChunk::provider_terminal(stop_reason));
             }
             "response.failed" | "error" => return Err(failure(&value, self.dialect)),
             // Includes response.metadata: profile captures its headers separately.

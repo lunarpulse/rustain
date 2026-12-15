@@ -124,6 +124,7 @@ impl StreamingProvider for PromptCapture {
         Ok(Box::pin(futures::stream::iter(vec![
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ])))
     }

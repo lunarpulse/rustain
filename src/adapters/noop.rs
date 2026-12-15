@@ -104,6 +104,7 @@ impl StreamingProvider for RecordingProvider {
             },
             StreamChunk::TurnComplete {
                 stop_reason: crate::domain::models::StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ])))
     }

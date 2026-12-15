@@ -1052,6 +1052,8 @@ impl RustainAcpAgent {
         // The response's provider-only text, reasoning, call and replay counts.
         let mut assistant_span = crate::domain::models::ResponseSpanBuilder::default();
         let mut assistant_stop_reason = DomainStopReason::EndTurn;
+        // An in-stream error or error notice already decided the turn's stop reason.
+        let mut stream_failed = false;
         let pumped: acp::Result<()> = async {
         loop {
             match mcp_event_rx.try_recv() {
@@ -1110,8 +1112,12 @@ impl RustainAcpAgent {
                     let Some(event) = event else { break; };
                     match event {
                         AppEvent::ProviderChunk { chunk, .. } => match chunk {
-                            StreamChunk::TurnComplete { stop_reason: reason } => {
-                                assistant_stop_reason = reason.clone();
+                            StreamChunk::TurnComplete { stop_reason: reason, explicit_terminal } => {
+                                // An inferred terminal is never a completed reply.
+                                let reason = reason.when_explicit(explicit_terminal);
+                                if !stream_failed {
+                                    assistant_stop_reason = reason.clone();
+                                }
                                 let has_provider_payload = !assistant_text.is_empty()
                                     || !assistant_tool_calls.is_empty()
                                     || !assistant_span.is_empty()
@@ -1131,7 +1137,11 @@ impl RustainAcpAgent {
                                         assistant_messages.push(Self::tool_result_boundary_message());
                                     }
                                 }
-                                stop_reason = Some(stop_reason_to_acp(&reason));
+                                // A failed stream keeps its error stop reason: the
+                                // runtime's closing cancellation must not read as a user cancel.
+                                if !stream_failed {
+                                    stop_reason = Some(stop_reason_to_acp(&reason));
+                                }
                             }
                             StreamChunk::Notice { notice } => {
                                 // Story 22.1a AC9: the adjustment, as an ACP notice.
@@ -1168,6 +1178,7 @@ impl RustainAcpAgent {
                                 });
                                 assistant_stop_reason = DomainStopReason::Cancelled;
                                 stop_reason = Some(acp::StopReason::Refusal);
+                                stream_failed = true;
                             }
                             other => {
                                 // F0: capture the assistant text + tool calls for
@@ -1310,6 +1321,7 @@ impl RustainAcpAgent {
                                 });
                                 assistant_stop_reason = DomainStopReason::Cancelled;
                                 stop_reason = Some(acp::StopReason::Refusal);
+                                stream_failed = true;
                             } else if crate::domain::models::failover::is_failover_notice(&message)
                                 || message.starts_with(crate::domain::models::hooks::NOTICE_PREFIX)
                             {

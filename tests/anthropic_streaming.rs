@@ -129,7 +129,7 @@ data: {\"type\":\"message_stop\"}\n\
             .collect();
         assert_eq!(turn_completes.len(), 1);
         match &turn_completes[0] {
-            StreamChunk::TurnComplete { stop_reason } => {
+            StreamChunk::TurnComplete { stop_reason, .. } => {
                 assert_eq!(*stop_reason, StopReason::EndTurn);
             }
             _ => unreachable!(),
@@ -235,6 +235,7 @@ data: {\"type\":\"message_stop\"}\n\
             &mut reducer,
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
             &clock,
         );
@@ -291,6 +292,7 @@ data: {\"type\":\"message_stop\"}\n\
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ]);
 
@@ -912,7 +914,8 @@ data: {\"type\":\"message_stop\"}\n\
         assert!(matches!(
             control_chunks.last(),
             Some(StreamChunk::TurnComplete {
-                stop_reason: StopReason::EndTurn
+                stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             })
         ));
         assert_ledger_row(&usage_dir, "sess-k5-control", "control-conv", 10, 3);
@@ -944,8 +947,8 @@ data: {\"type\":\"message_stop\"}\n\
                 [
                     StreamChunk::Error { content },
                     StreamChunk::TurnComplete {
-                        stop_reason: StopReason::Cancelled
-                    }
+                        stop_reason: StopReason::Cancelled,
+                        explicit_terminal: false,}
                 ] if content == "scene_desync: turn 1 expected scene ping"
             ),
             "{chunks:?}"
@@ -1141,7 +1144,8 @@ data: {\"type\":\"message_stop\"}\n\
                 e,
                 AppEvent::ProviderChunk {
                     chunk: StreamChunk::TurnComplete {
-                        stop_reason: StopReason::Cancelled
+                        stop_reason: StopReason::Cancelled,
+                        explicit_terminal: false,
                     },
                     ..
                 }
@@ -1257,6 +1261,7 @@ data: {\"type\":\"message_stop\"}\n\
                 StreamChunk::Text { .. } => has_text = true,
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 } => has_complete = true,
                 _ => {}
             }

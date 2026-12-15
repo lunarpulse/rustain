@@ -113,6 +113,7 @@ fn end(text: &str, reason: StopReason) -> Vec<StreamChunk> {
         },
         StreamChunk::TurnComplete {
             stop_reason: reason,
+            explicit_terminal: true,
         },
     ]
 }
@@ -190,7 +191,7 @@ async fn drive(replies: Vec<Vec<StreamChunk>>, refuse_ledger: bool) -> Observed 
     while let Some(event) = rx.recv().await {
         match event {
             AppEvent::ProviderChunk {
-                chunk: StreamChunk::TurnComplete { stop_reason },
+                chunk: StreamChunk::TurnComplete { stop_reason, .. },
                 ..
             } => seen.terminals.push(stop_reason),
             AppEvent::SystemNotice {

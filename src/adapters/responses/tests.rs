@@ -424,7 +424,8 @@ fn events_interleaved_final_arguments_are_authoritative_and_emit_once() {
     assert!(matches!(
         &chunks[1],
         StreamChunk::TurnComplete {
-            stop_reason: StopReason::ToolUse
+            stop_reason: StopReason::ToolUse,
+            explicit_terminal: true,
         }
     ));
     assert!(mapper.terminal());
@@ -461,7 +462,8 @@ fn events_item_id_routing_terminal_fallback_and_malformed_json() {
     assert!(matches!(
         &chunks[2],
         StreamChunk::TurnComplete {
-            stop_reason: StopReason::ToolUse
+            stop_reason: StopReason::ToolUse,
+            explicit_terminal: true,
         }
     ));
 }
@@ -525,7 +527,8 @@ fn events_unfinished_arguments_do_not_execute_and_incomplete_tools_keep_stop_rea
     assert!(matches!(
         &chunks[..],
         [StreamChunk::TurnComplete {
-            stop_reason: StopReason::EndTurn
+            stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         }]
     ));
     assert!(!mapper.committed());
@@ -541,7 +544,8 @@ fn events_unfinished_arguments_do_not_execute_and_incomplete_tools_keep_stop_rea
     assert!(matches!(
         &chunks[..],
         [StreamChunk::TurnComplete {
-            stop_reason: StopReason::Cancelled
+            stop_reason: StopReason::Cancelled,
+            explicit_terminal: true,
         }]
     ));
 }
@@ -573,7 +577,7 @@ fn events_text_refusal_thinking_stop_and_usage_floor() {
         );
         assert!(matches!(&chunks[0],StreamChunk::Usage {usage,..} if usage.input_tokens==0));
         assert!(
-            matches!(&chunks[1],StreamChunk::TurnComplete {stop_reason} if stop_reason==&expected)
+            matches!(&chunks[1],StreamChunk::TurnComplete {stop_reason, ..} if stop_reason==&expected)
         );
     }
 }
@@ -620,7 +624,8 @@ fn an_incomplete_codex_reply_is_never_reported_as_a_completed_turn() {
     assert!(matches!(
         completed.last(),
         Some(StreamChunk::TurnComplete {
-            stop_reason: StopReason::EndTurn
+            stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         })
     ));
     for reason in ["steered", "content_filter", "something_new"] {
@@ -632,7 +637,8 @@ fn an_incomplete_codex_reply_is_never_reported_as_a_completed_turn() {
             !chunks.iter().any(|c| matches!(
                 c,
                 StreamChunk::TurnComplete {
-                    stop_reason: StopReason::EndTurn
+                    stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 }
             )),
             "{reason}"
@@ -1336,7 +1342,8 @@ fn generic_event_texts_retry_classes_and_terminal_rules() {
     assert!(matches!(
         &chunks[..],
         [StreamChunk::TurnComplete {
-            stop_reason: StopReason::MaxTokens
+            stop_reason: StopReason::MaxTokens,
+            explicit_terminal: true,
         }]
     ));
     // No whitespace-loop guard for the generic dialect.
@@ -1532,4 +1539,40 @@ fn story22_1a_i1_a_request_with_effort_unset_is_identical_across_catalogue_facts
     };
     assert_eq!(body(false), body(true));
     assert!(!body(true).contains("encrypted_content"));
+}
+
+/// Completion fidelity of the decoder: a terminal event completes only with a status that is
+/// consistent with its type; anything else is an error and no completion.
+#[test]
+fn a_terminal_event_completes_only_with_a_consistent_status() {
+    for (kind, status) in [
+        ("response.completed", "in_progress"),
+        ("response.completed", "queued"),
+        ("response.done", "failed"),
+        ("response.incomplete", "completed"),
+    ] {
+        assert!(
+            EventMapper::new()
+                .event(json!({"type":kind,"response":{"status":status}}))
+                .is_err(),
+            "{kind}/{status}"
+        );
+    }
+    for (kind, status) in [
+        ("response.completed", "completed"),
+        ("response.done", "completed"),
+        ("response.incomplete", "incomplete"),
+    ] {
+        let chunks = feed(
+            &mut EventMapper::new(),
+            json!({"type":kind,"response":{"status":status}}),
+        );
+        assert!(matches!(
+            chunks.last(),
+            Some(StreamChunk::TurnComplete {
+                explicit_terminal: true,
+                ..
+            })
+        ));
+    }
 }

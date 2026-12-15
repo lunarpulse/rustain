@@ -29,11 +29,13 @@ impl StreamingProvider for ProposalProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::ToolUse,
+                    explicit_terminal: true,
                 },
             ]
         } else {
             vec![StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             }]
         };
         Ok(Box::pin(futures::stream::iter(chunks)))

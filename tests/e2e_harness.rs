@@ -62,6 +62,7 @@ impl MockProvider {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ]])
     }
@@ -88,6 +89,7 @@ impl MockProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::ToolUse,
+                    explicit_terminal: true,
                 },
             ],
             // Second call: after tool result, final response
@@ -98,6 +100,7 @@ impl MockProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ],
         ])
@@ -111,6 +114,7 @@ impl MockProvider {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::Cancelled,
+                explicit_terminal: true,
             },
         ]])
     }
@@ -1069,6 +1073,7 @@ fn test_e2e_simple_streaming_response() {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ],
     );
@@ -1149,6 +1154,7 @@ fn test_e2e_abort_preserves_partial_response() {
     // Abort (TurnComplete with Cancelled)
     h.process_chunk(StreamChunk::TurnComplete {
         stop_reason: StopReason::Cancelled,
+        explicit_terminal: true,
     });
     h.finalize_turn();
 
@@ -1177,6 +1183,7 @@ fn test_e2e_error_during_streaming() {
     });
     h.process_chunk(StreamChunk::TurnComplete {
         stop_reason: StopReason::Cancelled,
+        explicit_terminal: true,
     });
     h.finalize_turn();
 
@@ -1209,6 +1216,7 @@ fn test_e2e_tool_use_conversation_state() {
     });
     h.process_chunk(StreamChunk::TurnComplete {
         stop_reason: StopReason::ToolUse,
+        explicit_terminal: true,
     });
 
     // Verify streaming state has active tool call
@@ -1264,6 +1272,7 @@ fn test_e2e_scroll_navigation() {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ],
         );
@@ -1354,6 +1363,7 @@ fn test_e2e_multi_turn_conversation() {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ],
     );
@@ -1368,6 +1378,7 @@ fn test_e2e_multi_turn_conversation() {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ],
     );
@@ -1402,6 +1413,7 @@ fn test_e2e_compact_layout() {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ],
     );
@@ -1427,6 +1439,7 @@ fn test_e2e_empty_system_prompt_no_crash() {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ],
     );

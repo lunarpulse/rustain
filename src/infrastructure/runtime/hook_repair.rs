@@ -36,6 +36,7 @@ pub(crate) fn commit_open_turn(
         conversation,
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
         clock,
     );

@@ -665,7 +665,21 @@ impl OllamaStreamTransformer {
         })
     }
 
+    /// A line the stream cannot be read past: an error chunk, and nothing more is
+    /// decoded or completed (a skipped line could have been the `done:true` record or
+    /// a piece of the reply, so the stream may not continue without it).
+    fn fail(&mut self, content: &str) {
+        self.pending.push_back(StreamChunk::Error {
+            content: content.to_owned(),
+        });
+        self.abort();
+    }
+
     fn process_line(&mut self, line: &str) {
+        // After a failure or the provider's own `done:true`, later lines change nothing.
+        if self.aborted || self.turn_complete_emitted {
+            return;
+        }
         let response: OllamaChatResponse = match serde_json::from_str(line) {
             Ok(r) => r,
             Err(e) => {
@@ -675,6 +689,7 @@ impl OllamaStreamTransformer {
                     column = e.column(),
                     "Failed to parse an Ollama NDJSON line"
                 );
+                self.fail("An unreadable line in the response stream");
                 return;
             }
         };
@@ -705,14 +720,21 @@ impl OllamaStreamTransformer {
         if let Some(tool_calls) = message.and_then(|m| m.tool_calls) {
             for tc in tool_calls {
                 if let Some(function) = tc.function {
-                    let input: serde_json::Value = serde_json::from_str(&function.arguments)
-                        .unwrap_or_else(|e| {
-                            tracing::warn!(
-                                category = ?e.classify(),
-                                "Failed to parse Ollama tool arguments"
-                            );
-                            serde_json::Value::Object(serde_json::Map::new())
-                        });
+                    // Ollama sends the arguments as a JSON object; a JSON text of one is
+                    // read too. Anything else is the model's own defect: the call keeps
+                    // the empty input it always had.
+                    let input = match function.arguments {
+                        serde_json::Value::Object(_) => function.arguments,
+                        serde_json::Value::String(text) => serde_json::from_str(&text)
+                            .unwrap_or_else(|e| {
+                                tracing::warn!(
+                                    category = ?e.classify(),
+                                    "Failed to parse Ollama tool arguments"
+                                );
+                                serde_json::Value::Object(serde_json::Map::new())
+                            }),
+                        _ => serde_json::Value::Object(serde_json::Map::new()),
+                    };
                     self.tool_call_counter += 1;
                     self.pending.push_back(StreamChunk::ToolUse {
                         id: tc.id.unwrap_or_else(|| {
@@ -737,7 +759,7 @@ impl OllamaStreamTransformer {
                 _ => crate::domain::models::StopReason::Cancelled,
             };
             self.pending
-                .push_back(StreamChunk::TurnComplete { stop_reason });
+                .push_back(StreamChunk::provider_terminal(stop_reason));
             // Also emit usage if available
             if response.prompt_eval_count.is_some() || response.eval_count.is_some() {
                 self.pending.push_back(StreamChunk::Usage {
@@ -849,7 +871,9 @@ struct OllamaToolCall {
 #[derive(Debug, Deserialize)]
 struct OllamaToolCallFunction {
     name: String,
-    arguments: String,
+    /// A JSON object on the wire (a JSON text of one is also read).
+    #[serde(default)]
+    arguments: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1181,8 +1205,113 @@ mod tests {
             let mut t = OllamaStreamTransformer::new("llama3".to_string());
             t.process_line(&format!(r#"{{"model":"llama3","done":true{reason}}}"#));
             assert!(
-                matches!(t.pop_pending(), Some(StreamChunk::TurnComplete { stop_reason }) if stop_reason == expected),
+                matches!(t.pop_pending(), Some(StreamChunk::TurnComplete { stop_reason, .. }) if stop_reason == expected),
                 "{reason}"
+            );
+        }
+    }
+
+    fn drain(t: &mut OllamaStreamTransformer) -> Vec<StreamChunk> {
+        std::iter::from_fn(|| t.pop_pending()).collect()
+    }
+
+    /// `done:true` is the provider's own terminal record and is marked explicit; the usage
+    /// that follows it is unchanged.
+    #[test]
+    fn a_done_record_is_an_explicit_completion() {
+        let mut t = OllamaStreamTransformer::new("llama3".to_string());
+        t.process_line(
+            r#"{"model":"llama3","message":{"role":"assistant","content":"hi"},"done":false}"#,
+        );
+        t.process_line(r#"{"model":"llama3","done":true,"done_reason":"stop","prompt_eval_count":3,"eval_count":1}"#);
+        let chunks = drain(&mut t);
+        assert!(
+            matches!(
+                chunks.as_slice(),
+                [
+                    StreamChunk::Text { .. },
+                    StreamChunk::TurnComplete {
+                        stop_reason: crate::domain::models::StopReason::EndTurn,
+                        explicit_terminal: true
+                    },
+                    StreamChunk::Usage { .. }
+                ]
+            ),
+            "{chunks:?}"
+        );
+    }
+
+    /// A line that is not a decodable chunk may have been the `done:true` record or a piece
+    /// of the reply: the stream fails there, nothing after it is decoded, and the stream can
+    /// never complete (the old behaviour logged and skipped the line).
+    #[test]
+    fn a_malformed_line_fails_the_stream_and_nothing_completes_after_it() {
+        for broken in [
+            r#"{"model":"llama3","message":{"role":"assistant","content":"cu"#,
+            "not json",
+            r#"{"model":"llama3","done":"yes"}"#,
+            r#"{"error":"model runner crashed"}"#,
+        ] {
+            let mut t = OllamaStreamTransformer::new("llama3".to_string());
+            t.process_line(
+                r#"{"model":"llama3","message":{"role":"assistant","content":"hi"},"done":false}"#,
+            );
+            t.process_line(broken);
+            t.process_line(r#"{"model":"llama3","done":true,"done_reason":"stop"}"#);
+            assert!(t.aborted, "{broken}");
+            let chunks = drain(&mut t);
+            assert!(
+                matches!(
+                    chunks.as_slice(),
+                    [StreamChunk::Text { .. }, StreamChunk::Error { .. }]
+                ),
+                "{broken}: {chunks:?}"
+            );
+            assert!(
+                t.take_truncation_error().is_none(),
+                "{broken}: one error only"
+            );
+        }
+    }
+
+    /// After the provider's own `done:true`, trailing lines (even broken ones) change nothing.
+    #[test]
+    fn lines_after_done_are_ignored() {
+        let mut t = OllamaStreamTransformer::new("llama3".to_string());
+        t.process_line(r#"{"model":"llama3","done":true,"done_reason":"stop"}"#);
+        t.process_line("garbage after the end");
+        let chunks = drain(&mut t);
+        assert!(
+            matches!(
+                chunks.as_slice(),
+                [StreamChunk::TurnComplete {
+                    explicit_terminal: true,
+                    ..
+                }]
+            ),
+            "{chunks:?}"
+        );
+    }
+
+    /// Ollama sends tool arguments as an object (a JSON text of one is read too): such a line
+    /// decodes instead of being dropped as unreadable.
+    #[test]
+    fn tool_arguments_as_an_object_or_a_json_text_decode() {
+        for arguments in [
+            r#"{"path":"a"}"#.to_string(),
+            serde_json::json!(r#"{"path":"a"}"#).to_string(),
+        ] {
+            let mut t = OllamaStreamTransformer::new("llama3".to_string());
+            t.process_line(&format!(
+                r#"{{"model":"llama3","message":{{"role":"assistant","tool_calls":[{{"function":{{"name":"read","arguments":{arguments}}}}}]}},"done":false}}"#
+            ));
+            let chunks = drain(&mut t);
+            assert!(
+                matches!(
+                    chunks.as_slice(),
+                    [StreamChunk::ToolUse { input, .. }] if input == &serde_json::json!({"path":"a"})
+                ),
+                "{arguments}: {chunks:?}"
             );
         }
     }
@@ -1232,6 +1361,8 @@ mod tests {
         t.process_line(
             r#"{"model":"llama3","done":true,"prompt_eval_count":4294967296,"eval_count":2}"#,
         );
+        // Counters that do not fit are an unreadable line: the stream fails, never completes.
+        assert!(matches!(t.pop_pending(), Some(StreamChunk::Error { .. })));
         assert!(t.pop_pending().is_none());
     }
     #[test]
@@ -1617,6 +1748,36 @@ mod thinking_goldens {
                 !chunks
                     .iter()
                     .any(|c| matches!(c, StreamChunk::Error { .. }))
+            );
+        }
+
+        /// Through the real adapter, a body whose middle line is unreadable ends in an error
+        /// and no completion, even though a `done:true` line follows it.
+        #[tokio::test]
+        async fn a_malformed_line_in_a_body_ends_in_an_error_and_never_a_completion() {
+            let text =
+                r#"{"model":"m","message":{"role":"assistant","content":"partial"},"done":false}"#;
+            let done = r#"{"model":"m","done":true,"done_reason":"stop"}"#;
+            let (server, _bodies) =
+                serve(vec![ResponseTemplate::new(200).set_body_string(format!(
+                    "{text}\n{{\"model\":\"m\",\"mess\n{done}\n"
+                ))])
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(LearnedStore::open(Some(
+                dir.path().join("effort_learned.json"),
+            )));
+            let adapter = adapter(&server, &store);
+            let chunks = run(&adapter, Reasoning::ModelDefault).await.unwrap();
+            assert!(
+                matches!(chunks.last(), Some(StreamChunk::Error { .. })),
+                "{chunks:?}"
+            );
+            assert!(
+                !chunks
+                    .iter()
+                    .any(|c| matches!(c, StreamChunk::TurnComplete { .. })),
+                "{chunks:?}"
             );
         }
 

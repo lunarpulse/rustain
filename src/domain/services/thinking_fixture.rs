@@ -72,6 +72,7 @@ fn reduced(stamped: bool) -> Conversation {
         marker(THINK_1),
         StreamChunk::TurnComplete {
             stop_reason: StopReason::ToolUse,
+            explicit_terminal: true,
         },
         StreamChunk::ToolResult {
             id: "A".into(),
@@ -86,6 +87,7 @@ fn reduced(stamped: bool) -> Conversation {
         marker(THINK_2),
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
     ]) {
         crate::domain::services::reducer::apply_chunk_for_tests(

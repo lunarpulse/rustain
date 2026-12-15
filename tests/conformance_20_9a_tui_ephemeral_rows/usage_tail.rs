@@ -153,6 +153,7 @@ async fn normal_terminal_is_buffered_until_eof_with_usage_before_commit() {
             "tail",
             StreamChunk::TurnComplete {
                 stop_reason: reason.clone(),
+                explicit_terminal: true,
             },
         );
         send(
@@ -160,6 +161,7 @@ async fn normal_terminal_is_buffered_until_eof_with_usage_before_commit() {
             "tail",
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         );
         send(&sender, "tail", text("invalid transcript tail"));
@@ -208,7 +210,7 @@ async fn normal_terminal_is_buffered_until_eof_with_usage_before_commit() {
         drop(sender);
         let (terminal, model) = lifecycle.admit(events.recv().await.unwrap()).unwrap();
         assert!(
-            matches!(terminal, AppEvent::ProviderChunk { chunk: StreamChunk::TurnComplete { stop_reason }, .. } if stop_reason == reason)
+            matches!(terminal, AppEvent::ProviderChunk { chunk: StreamChunk::TurnComplete { stop_reason, .. }, .. } if stop_reason == reason)
         );
         assert_eq!(model.as_deref(), Some("model"));
         assert!(
@@ -233,6 +235,7 @@ async fn cancellation_closure_does_not_flush_buffered_success() {
         "cancel-tail",
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
     );
     sender

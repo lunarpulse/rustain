@@ -49,6 +49,7 @@ impl StreamingProvider for Capture {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ])))
     }

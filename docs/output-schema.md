@@ -284,7 +284,7 @@ admission unless a higher-priority deadline has already expired.
 | Code | Meaning |
 |------|---------|
 | `0` | Normal completion. |
-| `1` | A bounded stop or an operational error. |
+| `1` | A bounded stop, an operational error, or a turn that did not complete: a provider stream that was cut off, unreadable, refused or ended without the provider's own completion record is an error (`turn did not complete`, or the stream error), never a saved reply. A reply stopped by the output limit is complete as far as the provider went: exit `0` with `stop_reason` `max_tokens`. |
 | `2` | Arguments rejected by the CLI parser. |
 
 ## Local trace recording and export (Story 23.8)

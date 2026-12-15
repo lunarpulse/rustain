@@ -517,7 +517,8 @@ async fn assert_abort_during_in_band_retry(reopen: bool) {
         matches!(
             terminal,
             Some(StreamChunk::TurnComplete {
-                stop_reason: StopReason::Cancelled
+                stop_reason: StopReason::Cancelled,
+                explicit_terminal: true,
             })
         ),
         "retry cancellation must emit Cancelled, never StreamChunk::Error: {terminal:?}"
@@ -1458,7 +1459,7 @@ async fn refusal_and_incomplete_terminal_statuses_reach_the_actual_stream_consum
             matches!(output.first(), Some(StreamChunk::Text { content, .. }) if content == "I cannot comply.")
         );
         assert!(
-            matches!(output.last(), Some(StreamChunk::TurnComplete { stop_reason }) if *stop_reason == expected)
+            matches!(output.last(), Some(StreamChunk::TurnComplete { stop_reason, .. }) if *stop_reason == expected)
         );
         assert!(
             !output

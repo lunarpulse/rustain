@@ -53,11 +53,13 @@ impl StreamingProvider for MockProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::ToolUse,
+                    explicit_terminal: true,
                 },
             ]
         } else {
             vec![StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             }]
         };
         Ok(Box::pin(futures::stream::iter(chunks)))
@@ -115,6 +117,7 @@ impl StreamingProvider for TaintProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::ToolUse,
+                    explicit_terminal: true,
                 },
             ],
             1 => vec![
@@ -125,10 +128,12 @@ impl StreamingProvider for TaintProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::ToolUse,
+                    explicit_terminal: true,
                 },
             ],
             _ => vec![StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             }],
         };
         Ok(Box::pin(futures::stream::iter(chunks)))
@@ -692,7 +697,8 @@ fn ends_cancelled(chunks: &[StreamChunk]) -> bool {
     matches!(
         chunks.last(),
         Some(StreamChunk::TurnComplete {
-            stop_reason: StopReason::Cancelled
+            stop_reason: StopReason::Cancelled,
+            explicit_terminal: false,
         })
     )
 }

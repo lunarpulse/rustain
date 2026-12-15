@@ -162,7 +162,7 @@ fn describe(chunks: &[StreamChunk]) -> Vec<String> {
                     usage.cache_read_input_tokens,
                     usage.reasoning_tokens
                 ),
-                StreamChunk::TurnComplete { stop_reason } => format!("done:{stop_reason:?}"),
+                StreamChunk::TurnComplete { stop_reason, .. } => format!("done:{stop_reason:?}"),
                 StreamChunk::Error { content } => format!("error:{content}"),
                 other @ (StreamChunk::ToolResult { .. }
                 | StreamChunk::Blocked { .. }

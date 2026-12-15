@@ -352,9 +352,9 @@ impl RawEvent {
             } => RawEvent {
                 conversation_id: Some(conversation_id.clone()),
                 timestamp_ms: now,
-                kind: RawEventKind::PeerProvider(StreamChunk::TurnComplete {
-                    stop_reason: crate::domain::models::StopReason::Cancelled,
-                }),
+                kind: RawEventKind::PeerProvider(StreamChunk::inferred_terminal(
+                    crate::domain::models::StopReason::Cancelled,
+                )),
             },
             AppEvent::PeerSystemNotice {
                 conversation_id,

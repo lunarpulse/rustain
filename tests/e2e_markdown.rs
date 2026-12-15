@@ -27,6 +27,7 @@ fn test_e2e_markdown_heading_renders() {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ],
     );
@@ -50,6 +51,7 @@ fn test_e2e_markdown_bold_renders() {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ],
     );
@@ -82,6 +84,7 @@ fn test_e2e_markdown_code_span_renders() {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ],
     );
@@ -115,6 +118,7 @@ fn test_e2e_markdown_mixed_inline_formatting() {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ],
     );
@@ -142,6 +146,7 @@ fn test_e2e_markdown_bullet_list_renders() {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ],
     );
@@ -172,6 +177,7 @@ fn test_e2e_markdown_ordered_list_renders() {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ],
     );
@@ -210,6 +216,7 @@ fn test_e2e_markdown_code_block_renders() {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ],
     );
@@ -239,6 +246,7 @@ fn test_e2e_markdown_code_block_no_language() {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ],
     );
@@ -288,6 +296,7 @@ fn test_e2e_malformed_markdown_no_crash() {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ],
     );
@@ -318,6 +327,7 @@ fn test_e2e_plain_text_backward_compat() {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ],
     );
@@ -351,6 +361,7 @@ fn test_e2e_paragraph_spacing() {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ],
     );
@@ -380,6 +391,7 @@ fn test_e2e_markdown_full_pipeline() {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ],
     );

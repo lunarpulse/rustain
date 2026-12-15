@@ -230,8 +230,15 @@ impl AttachServer {
     pub(super) async fn collect_peer_chunk(&self, node: &Arc<AgentId>, chunk: &StreamChunk) {
         use crate::domain::models::{ToolCallInfo, ToolResultInfo};
         match chunk {
-            StreamChunk::TurnComplete { stop_reason } if *stop_reason != StopReason::ToolUse => {
-                self.finish_peer_buffer(node, stop_reason).await;
+            StreamChunk::TurnComplete {
+                stop_reason,
+                explicit_terminal,
+            } if *stop_reason != StopReason::ToolUse => {
+                self.finish_peer_buffer(
+                    node,
+                    &stop_reason.clone().when_explicit(*explicit_terminal),
+                )
+                .await;
                 return;
             }
             StreamChunk::Error { content } => {

@@ -460,6 +460,9 @@ impl TuiTurnLifecycle {
                     // adapters emit Usage after a normal terminal; completion
                     // effects must observe that usage before saving/retitling.
                     let stop_reason = buffered_success;
+                    // Only a buffered provider terminal is explicit; the
+                    // terminal-less EOF below is the runtime's own inference.
+                    let explicit_terminal = stop_reason.is_some();
                     #[cfg(feature = "session-visit")]
                     let stop_reason = stop_reason.or_else(|| {
                         // Attribute a fatal provider's terminal-less EOF to its
@@ -473,7 +476,10 @@ impl TuiTurnLifecycle {
                         let _ = domain_tx.send(AppEvent::LocalProviderChunk {
                             conversation_id: owner.clone(),
                             producer_id: identity,
-                            chunk: StreamChunk::TurnComplete { stop_reason },
+                            chunk: StreamChunk::TurnComplete {
+                                stop_reason,
+                                explicit_terminal,
+                            },
                         });
                     }
                     break;
@@ -490,10 +496,11 @@ impl TuiTurnLifecycle {
                         match &chunk {
                             StreamChunk::TurnComplete {
                                 stop_reason: StopReason::EndTurn | StopReason::MaxTokens,
+                                explicit_terminal: true,
                             } => {
                                 if !terminal_seen {
                                     terminal_seen = true;
-                                    if let StreamChunk::TurnComplete { stop_reason } = chunk {
+                                    if let StreamChunk::TurnComplete { stop_reason, .. } = chunk {
                                         buffered_success = Some(stop_reason);
                                     }
                                 }
@@ -501,6 +508,7 @@ impl TuiTurnLifecycle {
                             }
                             StreamChunk::TurnComplete {
                                 stop_reason: StopReason::Cancelled,
+                                ..
                             } => {
                                 // A cancelled producer never publishes a prior
                                 // buffered success, even if its sender closes.
@@ -624,7 +632,8 @@ impl TuiTurnLifecycle {
                 let terminal = matches!(
                     &chunk,
                     StreamChunk::TurnComplete {
-                        stop_reason: StopReason::EndTurn | StopReason::MaxTokens
+                        stop_reason: StopReason::EndTurn | StopReason::MaxTokens,
+                        explicit_terminal: true,
                     }
                 );
                 let model = if terminal {
@@ -966,6 +975,79 @@ mod fallback_eligibility_tests {
         assert!(matches!(
             lifecycle.admit(notice(Some("c1"), NoticeLevel::Error)),
             Some((AppEvent::SystemNotice { .. }, None))
+        ));
+    }
+
+    async fn forwarded(chunks: Vec<StreamChunk>) -> Vec<StreamChunk> {
+        let mut lifecycle = TuiTurnLifecycle::default();
+        let (domain_tx, mut domain_rx) = mpsc::unbounded_channel();
+        let (_id, producer_tx) = lifecycle.register(
+            "c1".into(),
+            CancellationToken::new(),
+            "pinned".into(),
+            domain_tx,
+        );
+        for chunk in chunks {
+            producer_tx
+                .send(AppEvent::ProviderChunk {
+                    conversation_id: "c1".into(),
+                    chunk,
+                })
+                .unwrap();
+        }
+        drop(producer_tx);
+        let mut seen = Vec::new();
+        while let Some(event) = domain_rx.recv().await {
+            if let AppEvent::LocalProviderChunk { chunk, .. } = event {
+                seen.push(chunk);
+            }
+        }
+        seen
+    }
+
+    /// The TUI producer forwards the provider's own end of turn as an explicit terminal, and a
+    /// failed or cut-off turn as an error plus an inferred cancellation: the loop never receives
+    /// a terminal that reads as a completed reply for a failure.
+    #[tokio::test]
+    async fn a_failed_turn_reaches_the_tui_loop_as_an_error_and_never_as_a_completed_reply() {
+        let text = || StreamChunk::Text {
+            content: "partial".into(),
+            parent_tool_use_id: None,
+        };
+        let done = forwarded(vec![
+            text(),
+            StreamChunk::provider_terminal(StopReason::EndTurn),
+        ])
+        .await;
+        assert!(
+            done.last().is_some_and(StreamChunk::completes_reply),
+            "{done:?}"
+        );
+
+        let failed = forwarded(vec![
+            text(),
+            StreamChunk::Error {
+                content: "Stream disconnected unexpectedly".into(),
+            },
+            StreamChunk::inferred_terminal(StopReason::Cancelled),
+        ])
+        .await;
+        assert!(
+            failed
+                .iter()
+                .any(|c| matches!(c, StreamChunk::Error { .. })),
+            "{failed:?}"
+        );
+        assert!(
+            !failed.iter().any(StreamChunk::completes_reply),
+            "{failed:?}"
+        );
+        assert!(matches!(
+            failed.last(),
+            Some(StreamChunk::TurnComplete {
+                stop_reason: StopReason::Cancelled,
+                explicit_terminal: false
+            })
         ));
     }
 

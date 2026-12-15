@@ -69,10 +69,13 @@ pub(super) fn spawn_turn_collector(
                     level: crate::domain::models::NoticeLevel::Error,
                     ..
                 } => errored = true,
-                AppEvent::ProviderChunk {
-                    chunk: StreamChunk::TurnComplete { stop_reason },
-                    ..
-                } if *stop_reason != StopReason::ToolUse => completed = true,
+                AppEvent::ProviderChunk { chunk, .. }
+                    if chunk.effective_stop_reason() == Some(StopReason::EndTurn) =>
+                {
+                    // Only the provider's own end of turn is a completed peer reply: a
+                    // truncated (MaxTokens), refused (Cancelled) or inferred terminal is not.
+                    completed = true
+                }
                 AppEvent::ProviderChunk {
                     chunk: StreamChunk::Text { content, .. },
                     ..
@@ -284,9 +287,7 @@ impl InboundTurnContext {
                     let reset = AppEvent::PeerProviderChunk {
                         node: peer_node.clone(),
                         conversation_id,
-                        chunk: StreamChunk::TurnComplete {
-                            stop_reason: StopReason::Cancelled,
-                        },
+                        chunk: StreamChunk::inferred_terminal(StopReason::Cancelled),
                     };
                     let _ = self.domain_tx.send(reset); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 18-1b AC6b — ordered cancel reset via the daemon forwarder channel
                 }
@@ -303,9 +304,7 @@ impl InboundTurnContext {
                         let reset = AppEvent::PeerProviderChunk {
                             node: peer_node.clone(),
                             conversation_id,
-                            chunk: StreamChunk::TurnComplete {
-                                stop_reason: StopReason::Cancelled,
-                            },
+                            chunk: StreamChunk::inferred_terminal(StopReason::Cancelled),
                         };
                         let _ = self.domain_tx.send(reset); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 18-1b AC6b — ordered cancel reset via the daemon forwarder channel
                     }

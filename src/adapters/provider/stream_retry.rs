@@ -380,7 +380,8 @@ impl State {
             matches!(
                 chunk,
                 StreamChunk::TurnComplete {
-                    stop_reason: StopReason::EndTurn
+                    stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 }
             )
         });
@@ -664,6 +665,7 @@ mod tests {
     fn stop() -> StreamChunk {
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         }
     }
 

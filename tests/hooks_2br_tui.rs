@@ -154,6 +154,7 @@ fn call(ws: &Path, id: &str, name: &str) -> StreamChunk {
 fn ends(reason: StopReason) -> StreamChunk {
     StreamChunk::TurnComplete {
         stop_reason: reason,
+        explicit_terminal: true,
     }
 }
 
@@ -411,6 +412,7 @@ impl Tui {
                         } => self.seen.tool_results.push((content.clone(), *is_error)),
                         StreamChunk::TurnComplete {
                             stop_reason: StopReason::EndTurn,
+                            explicit_terminal: true,
                         } => self.seen.completed = true,
                         _ => {}
                     }

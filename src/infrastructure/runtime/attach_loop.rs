@@ -7689,6 +7689,7 @@ mod tests {
                     inputs.apply(
                         wrap(StreamChunk::TurnComplete {
                             stop_reason: StopReason::EndTurn,
+                            explicit_terminal: true,
                         }),
                         None,
                         &mut conversation,
@@ -7758,6 +7759,7 @@ mod tests {
             inputs.apply(
                 provider(StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 }),
                 None,
                 &mut conversation,
@@ -7996,6 +7998,7 @@ mod tests {
         apply_client_event(
             provider(StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             }),
             &mut conversation,
             &mut streaming,
@@ -8160,6 +8163,7 @@ mod tests {
         apply_client_event(
             provider(StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             }),
             &mut conversation,
             &mut streaming,
