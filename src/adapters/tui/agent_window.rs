@@ -1541,4 +1541,37 @@ mod tests {
         assert_ne!(third.correlation, second.correlation);
         main_untouched(&state);
     }
+
+    /// The production chord (no test seam) never leaves the instruction on disk: with the file
+    /// strategy forced and a clipboard file already there, the file is unchanged and no file
+    /// appears, whether or not the terminal took the OSC 52 write.
+    #[cfg(feature = "local-engage")]
+    #[test]
+    #[serial_test::serial(rustain_data_dir)]
+    fn engage_unknown_copy_uses_the_private_osc52_only_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let existing = tmp.path().join("clipboard.txt");
+        std::fs::write(&existing, b"earlier clipboard").unwrap();
+        let _env = crate::adapters::tui::clipboard::tests::EnvRestore::set(tmp.path());
+        let (mut state, key, command) = sent("PRIVATE-INSTRUCTION-TEXT");
+        assert!(state.clipboard_copier.is_none(), "the production path");
+        engage::set_status(
+            &mut state,
+            &key,
+            &command.correlation,
+            LocalEngageStatus::Unknown,
+        );
+        paint_agent(&state);
+        press(&mut state, Key::Ctrl('x'));
+        assert_eq!(press(&mut state, Key::Char('c')), InputAction::Consumed);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"earlier clipboard");
+        assert_eq!(
+            std::fs::read_dir(tmp.path()).unwrap().count(),
+            1,
+            "no new file"
+        );
+        for record in state.notifications.records() {
+            assert!(!record.message.contains("PRIVATE-INSTRUCTION-TEXT"));
+        }
+    }
 }

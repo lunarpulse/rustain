@@ -495,10 +495,12 @@ fn copy_sent(state: &mut TuiState) {
                 state, &text, &*copier, COPY_DONE,
             );
         }
+        // The operator's private instruction goes to the terminal's clipboard ONLY (OSC 52):
+        // never to the clipboard file, whatever `RUSTAIN_CLIPBOARD` says.
         None => crate::adapters::tui::handlers::clipboard::notify_copy_with(
             state,
             &text,
-            &crate::adapters::tui::clipboard::copy_to_clipboard,
+            &crate::adapters::tui::clipboard::copy_private,
             COPY_DONE,
         ),
     }
