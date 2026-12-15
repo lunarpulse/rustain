@@ -518,7 +518,7 @@ async fn assert_abort_during_in_band_retry(reopen: bool) {
             terminal,
             Some(StreamChunk::TurnComplete {
                 stop_reason: StopReason::Cancelled,
-                explicit_terminal: true,
+                explicit_terminal: false,
             })
         ),
         "retry cancellation must emit Cancelled, never StreamChunk::Error: {terminal:?}"

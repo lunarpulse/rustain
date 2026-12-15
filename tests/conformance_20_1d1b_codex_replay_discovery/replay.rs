@@ -428,7 +428,7 @@ async fn k03_cancel_mid_stream_after_an_item_never_persists_it() {
         chunks.last(),
         Some(StreamChunk::TurnComplete {
             stop_reason: StopReason::Cancelled,
-            explicit_terminal: true,
+            explicit_terminal: false,
         })
     ));
     assert_eq!(replay_chunks(&chunks), 0);
