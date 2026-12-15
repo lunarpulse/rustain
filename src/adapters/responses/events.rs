@@ -267,14 +267,14 @@ impl EventMapper {
                 // need `completed` (or `incomplete`), `incomplete` needs `incomplete` (or none);
                 // an absent, unknown or `in_progress` status is a failed stream, never a success.
                 let status = response["status"].as_str();
-                let consistent = match (value["type"].as_str(), status) {
-                    (Some("response.incomplete"), None | Some("incomplete")) => true,
-                    (
-                        Some("response.completed" | "response.done"),
-                        Some("completed" | "incomplete"),
-                    ) => true,
-                    _ => false,
-                };
+                let consistent = matches!(
+                    (value["type"].as_str(), status),
+                    (Some("response.incomplete"), None | Some("incomplete"))
+                        | (
+                            Some("response.completed" | "response.done"),
+                            Some("completed" | "incomplete")
+                        )
+                );
                 if !consistent {
                     return Err(EventError {
                         message:
