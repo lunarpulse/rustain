@@ -533,7 +533,22 @@ impl Env {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        Proc::new(command.spawn().expect("spawn rustain"))
+        // A freshly copied executable can still be open for writing in a sibling test's forked child
+        // (a classic `ETXTBSY` race); the window closes as soon as that child execs, so retry briefly.
+        let mut attempts = 0u32;
+        let child = loop {
+            match command.spawn() {
+                Ok(child) => break child,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 100 =>
+                {
+                    attempts += 1;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(error) => panic!("spawn rustain: {error:?}"),
+            }
+        };
+        Proc::new(child)
     }
 
     /// Run `rustain <args>` to completion within `deadline`.
