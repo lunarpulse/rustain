@@ -263,6 +263,27 @@ impl EventMapper {
                     return Err(failure(&value, self.dialect));
                 }
                 let response = &value["response"];
+                // Only an affirmative, non-contradictory status ends a turn: `completed`/`done`
+                // need `completed` (or `incomplete`), `incomplete` needs `incomplete` (or none);
+                // an absent, unknown or `in_progress` status is a failed stream, never a success.
+                let status = response["status"].as_str();
+                let consistent = matches!(
+                    (value["type"].as_str(), status),
+                    (Some("response.incomplete"), None | Some("incomplete"))
+                        | (
+                            Some("response.completed" | "response.done"),
+                            Some("completed" | "incomplete")
+                        )
+                );
+                if !consistent {
+                    return Err(EventError {
+                        message:
+                            "the stream ended with an unrecognised or unfinished response status"
+                                .into(),
+                        retryable: false,
+                        whitespace_loop: false,
+                    });
+                }
                 let incomplete =
                     value["type"] == "response.incomplete" || response["status"] == "incomplete";
                 let reason = response["incomplete_details"]["reason"]
@@ -304,16 +325,22 @@ impl EventMapper {
                         session_id: None,
                     });
                 }
-                let completed =
-                    !incomplete || (self.dialect == Dialect::Codex && reason == "steered");
-                let stop_reason =
-                    if self.tool_emitted && (completed || reason == "max_output_tokens") {
-                        StopReason::ToolUse
-                    } else if completed {
-                        StopReason::EndTurn
-                    } else {
-                        StopReason::MaxTokens
-                    };
+                let steered = self.dialect == Dialect::Codex && reason == "steered";
+                let completed = !incomplete || steered;
+                // A steered, filtered or length-stopped reply is not a completed one: it never
+                // reports `EndTurn` (a steered turn still continues through its tools).
+                let stop_reason = if self.tool_emitted
+                    && (completed || reason == "max_output_tokens")
+                {
+                    StopReason::ToolUse
+                } else if !incomplete {
+                    StopReason::EndTurn
+                } else if steered || (self.dialect == Dialect::Codex && reason == "content_filter")
+                {
+                    StopReason::Cancelled
+                } else {
+                    StopReason::MaxTokens
+                };
                 chunks.push(StreamChunk::TurnComplete { stop_reason });
             }
             "response.failed" | "error" => return Err(failure(&value, self.dialect)),

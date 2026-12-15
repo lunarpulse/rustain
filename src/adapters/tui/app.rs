@@ -34,6 +34,9 @@ pub enum InputAction {
     CopySessionVisit,
     #[cfg(feature = "session-visit")]
     SearchSessionVisit,
+    /// Send the operator's private instruction to its exact local attempt (one receipt).
+    #[cfg(feature = "local-engage")]
+    SendLocalEngagement(crate::infrastructure::subagent::LocalEngageCommand),
     /// Inspect the render-focused tool; the runtime resolves the live conversation.
     InspectTool,
     /// Resolve a same-turn step against canonical sources before the next paint.
@@ -499,6 +502,23 @@ impl InputAction {
 /// frame's deciding keys and the thread frame's writer letters require a plain press.
 pub fn frame_ignores_raw_key(state: &TuiState, event: &crossterm::event::Event) -> bool {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+    // The parked private view lets only a plain press of its way back through; the editor
+    // takes presses only (its send key completes on a plain physical `Enter`).
+    #[cfg(feature = "local-engage")]
+    if crate::adapters::tui::agent_window::is_top(state)
+        && crate::adapters::tui::agent_engagement::shielded(state)
+        && let Event::Key(key) = event
+    {
+        return key.code == KeyCode::Esc
+            && (key.kind != KeyEventKind::Press || !key.modifiers.is_empty());
+    }
+    #[cfg(feature = "local-engage")]
+    if state.pending_leader.is_none()
+        && crate::adapters::tui::agent_engagement::editing(state)
+        && let Event::Key(key) = event
+    {
+        return crate::adapters::tui::agent_engagement::ignores_raw_key(key);
+    }
     // Conversion loses kind and modifiers. Only the permission's deciding keys
     // (and the feedback field's Send) require a plain press.
     if state
@@ -642,6 +662,10 @@ pub fn try_with_card_focus_reconcile<T>(
 
 fn finish_input_boundary(state: &mut TuiState, owner_before: (Option<u64>, Option<Context>)) {
     crate::adapters::tui::decision_queue::settle(state);
+    #[cfg(feature = "local-engage")]
+    if state.pending_leader.is_some() || !crate::adapters::tui::agent_window::is_top(state) {
+        crate::adapters::tui::agent_engagement::disarm(state);
+    }
     if owner_before
         != (
             state.modal_stack.top().map(|frame| frame.id),
@@ -718,6 +742,14 @@ pub fn status_tail(state: &TuiState) -> crate::adapters::tui::keymap::render::St
         .modal_stack
         .top()
         .is_some_and(|frame| frame.surface == Surface::QuitConfirm)
+    {
+        return StatusTail::Hidden;
+    }
+    // The instruction editor and its shield own `Ctrl+X`: the menu is not offered there.
+    #[cfg(feature = "local-engage")]
+    if state.pending_leader.is_none()
+        && crate::adapters::tui::agent_window::is_top(state)
+        && crate::adapters::tui::agent_engagement::covers_window(state)
     {
         return StatusTail::Hidden;
     }

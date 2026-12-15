@@ -341,6 +341,17 @@ pub struct ChildRouting {
     /// Set by the runner once the child has delivered any fragment: no switch
     /// follows it.
     pub latched: bool,
+    /// Set around the open of a request that carries an operator instruction: that text is
+    /// only ever offered to the provider the operator saw (the current target), never to a
+    /// replacement after a failed open.
+    #[cfg(feature = "local-engage")]
+    pub pin_current_target: bool,
+    /// Tried immediately before the concrete provider is first called, AFTER window and
+    /// allowance admission; `false` means the dispatch was revoked and nothing is sent. It
+    /// is the proof of dispatch of an operator instruction: a refusal before this point
+    /// offered the text to no provider.
+    #[cfg(feature = "local-engage")]
+    pub dispatch_gate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     subject: String,
     session_id: String,
     ledger: Option<Arc<dyn UsageLedgerPort>>,
@@ -376,6 +387,10 @@ impl ChildRouting {
             plan: FailoverPlan { targets },
             cursor: 0,
             latched: false,
+            #[cfg(feature = "local-engage")]
+            pin_current_target: false,
+            #[cfg(feature = "local-engage")]
+            dispatch_gate: None,
             child: None,
             budget: None,
             operations: 0,
@@ -502,6 +517,18 @@ impl ChildRouting {
             self.operations = self.operations.saturating_add(1);
             let mut receipt = self.receipt(planned, &options.model);
             receipt.reservation = reservation;
+            #[cfg(feature = "local-engage")]
+            if let Some(gate) = &self.dispatch_gate
+                && !gate()
+            {
+                // Revoked before the first call: the admitted attempt settles unused.
+                receipt.fail_open();
+                receipt.settle().await?;
+                return Err(self.stop(
+                    events,
+                    &StopCause::Refused("the operator instruction was revoked before dispatch"),
+                ));
+            }
             match planned
                 .provider
                 .stream_completion(messages.to_vec(), options.clone())
@@ -513,6 +540,15 @@ impl ChildRouting {
                     // whose usage is unknown, never zero and never the winner's.
                     receipt.fail_open();
                     receipt.settle().await?;
+                    #[cfg(feature = "local-engage")]
+                    if self.pin_current_target {
+                        return Err(self.stop(
+                            events,
+                            &StopCause::Refused(
+                                "an operator instruction is never sent to a replacement provider",
+                            ),
+                        ));
+                    }
                     match self
                         .plan
                         .next(self.cursor, &error, self.latched, messages, options)
@@ -2080,6 +2116,124 @@ mod turn_tests {
         while let Ok(event) = rx.try_recv() {
             if let AppEvent::SystemNotice { message, .. } = event {
                 assert!(!message.contains("Provider switch"), "{message}");
+            }
+        }
+    }
+
+    /// R12 (RR-1): a request that carries an operator instruction is offered only to the
+    /// provider the operator saw: after a definite pre-send failure of the current target an
+    /// ordinary request moves to the replacement, a pinned (addressed) one stops.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn an_addressed_open_is_never_offered_to_a_replacement_provider() {
+        for pinned in [false, true] {
+            let a = Script::new(
+                "a",
+                vec![Err(|| ProviderError::ConnectFailed("refused".into()))],
+            );
+            let b = Script::new("b", vec![answer()]);
+            let plan = vec![
+                PlannedTarget {
+                    target: ModelTarget::new("a", "m"),
+                    provider: a.clone(),
+                    context_window: Some(100_000),
+                },
+                PlannedTarget {
+                    target: ModelTarget::new("b", "m"),
+                    provider: b.clone(),
+                    context_window: Some(100_000),
+                },
+            ];
+            let mut routing = ChildRouting::new(
+                plan,
+                &ChildRoute {
+                    role: "r".into(),
+                    session_id: "sess".into(),
+                    targets: Vec::new(),
+                },
+                None,
+                ModelTier::CheapAgentic,
+                0,
+                true,
+            );
+            routing.pin_current_target = pinned;
+            let (events, _rx) = crate::infrastructure::runtime::event_bus::EventBus::new(16);
+            let mut options = CompletionOptions {
+                reasoning: Default::default(),
+                session_id: None,
+                model: "m".into(),
+                max_tokens: 10,
+                system_prompt: String::new(),
+                temperature: None,
+                tools: Vec::new(),
+            };
+            let result = routing
+                .open(&[], &mut options, &events, &CancellationToken::new())
+                .await;
+            if pinned {
+                assert!(result.is_err(), "a pinned open stops at the first target");
+                assert_eq!(b.count(), 0, "the replacement never sees the instruction");
+            } else {
+                assert!(result.is_ok(), "an ordinary open fails over");
+                assert_eq!(b.count(), 1);
+            }
+        }
+    }
+
+    /// R14-M4: the dispatch gate is tried only after window and allowance admission, right
+    /// before the concrete provider call; an admission refusal never trips it.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn the_dispatch_gate_is_tried_after_admission_and_never_on_a_refusal() {
+        for window in [None, Some(100_000)] {
+            let a = Script::new("a", vec![answer()]);
+            let plan = vec![PlannedTarget {
+                target: ModelTarget::new("a", "m"),
+                provider: a.clone(),
+                context_window: window,
+            }];
+            let mut routing = ChildRouting::new(
+                plan,
+                &ChildRoute {
+                    role: "r".into(),
+                    session_id: "sess".into(),
+                    targets: Vec::new(),
+                },
+                None,
+                ModelTier::CheapAgentic,
+                0,
+                true,
+            );
+            let tried = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = tried.clone();
+            routing.dispatch_gate = Some(Arc::new(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                true
+            }));
+            let (events, _rx) = crate::infrastructure::runtime::event_bus::EventBus::new(16);
+            let mut options = CompletionOptions {
+                reasoning: Default::default(),
+                session_id: None,
+                model: "m".into(),
+                max_tokens: 10,
+                system_prompt: String::new(),
+                temperature: None,
+                tools: Vec::new(),
+            };
+            let result = routing
+                .open(&[], &mut options, &events, &CancellationToken::new())
+                .await;
+            match window {
+                None => {
+                    assert!(result.is_err(), "an unprovable window refuses the request");
+                    assert_eq!(tried.load(std::sync::atomic::Ordering::SeqCst), 0);
+                    assert_eq!(a.count(), 0);
+                }
+                Some(_) => {
+                    assert!(result.is_ok());
+                    assert_eq!(tried.load(std::sync::atomic::Ordering::SeqCst), 1);
+                    assert_eq!(a.count(), 1);
+                }
             }
         }
     }

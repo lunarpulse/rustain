@@ -69,9 +69,22 @@ impl<T> Envelope<T> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "local-engage"), derive(Debug))]
 pub struct AgentMessage {
     pub content: String,
+}
+
+/// Local Engage only: the content is private to the sender and the recipient (an operator
+/// instruction can carry a pasted credential): formatting an envelope or delivery must never
+/// print it. Other builds keep the derived `Debug`, exactly as trunk.
+#[cfg(feature = "local-engage")]
+impl std::fmt::Debug for AgentMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentMessage")
+            .field("content", &"[redacted]")
+            .finish()
+    }
 }
 
 impl AgentMessage {
@@ -289,5 +302,21 @@ mod tests {
         let round: Envelope<AgentMessage> = serde_json::from_str(&json).unwrap();
         assert_eq!(round.header.correlation_id, CorrelationId::new("c-1"));
         assert_eq!(round.header.sequence, None);
+    }
+}
+
+#[cfg(all(test, not(feature = "local-engage")))]
+mod default_identity_tests {
+    use super::*;
+
+    /// A build without `local-engage` formats an `AgentMessage` exactly as trunk's derived
+    /// `Debug` does (default-off identity is behavioural, not only symbolic).
+    #[test]
+    fn a_default_build_formats_agent_message_exactly_as_the_derived_debug() {
+        let message = AgentMessage::new("visible content");
+        assert_eq!(
+            format!("{message:?}"),
+            "AgentMessage { content: \"visible content\" }"
+        );
     }
 }

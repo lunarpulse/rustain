@@ -307,6 +307,9 @@ pub fn compose(
         let show_breadcrumb = depth > 0 && modal.surface != Surface::Search;
         #[cfg(feature = "session-visit")]
         let show_breadcrumb = show_breadcrumb && modal.surface != Surface::SessionVisit;
+        #[cfg(feature = "local-engage")]
+        let show_breadcrumb = show_breadcrumb
+            && !crate::adapters::tui::agent_engagement::covers_frame(state, modal.surface);
         if show_breadcrumb {
             let ancestor = Style::default().fg(theme.colors.fg_secondary);
             let current = Style::default().fg(theme.colors.fg_primary);

@@ -37,6 +37,22 @@ pub enum MissionCmd {
     PreviousVisit,
     #[cfg(feature = "session-visit")]
     NextVisit,
+    /// `e` (agent window, local): open the protected local instruction editor for the exact
+    /// bound attempt.
+    #[cfg(feature = "local-engage")]
+    Engage,
+    /// The instruction editor (local): `Enter` inserts a newline, `Esc` parks the draft,
+    /// `PgUp`/`PgDn` page the receipt details, `Ctrl+X Enter` sends the draft once.
+    #[cfg(feature = "local-engage")]
+    EngageNewline,
+    #[cfg(feature = "local-engage")]
+    EngagePark,
+    #[cfg(feature = "local-engage")]
+    EngageDetailsUp,
+    #[cfg(feature = "local-engage")]
+    EngageDetailsDown,
+    #[cfg(feature = "local-engage")]
+    EngageSend,
     /// `c` (task window, local): copy the task's result (or its error / skip reason).
     CopyResult,
     /// `p` (Agents and Tasks tabs, agent and task windows, local): pause a running agent or
@@ -108,6 +124,18 @@ const fn visit(keys: &'static [Key], command: MissionCmd, label: &'static str) -
     .feature("session-visit")
 }
 
+#[cfg(feature = "local-engage")]
+const fn engage(keys: &'static [Key], command: MissionCmd, label: &'static str) -> Binding {
+    bind(
+        Context::EngageEditor,
+        keys,
+        CommandId::Mission(command),
+        label,
+    )
+    .local()
+    .feature("local-engage")
+}
+
 /// Both hosts: attached, the window shows the daemon's channel link (Story C-12 AC4).
 const fn ad(keys: &'static [Key], command: MissionCmd, label: &'static str) -> Binding {
     bind(Context::Adapters, keys, CommandId::Mission(command), label)
@@ -164,6 +192,8 @@ pub const ROWS: &[Binding] = &[
     bind(Context::ArtifactWindow, &[Key::Ctrl('p')], CommandId::Input(InputCmd::OpenPalette), "").local().does("Open the command palette above the artifact window"),
     bind(Context::ArtifactWindow, &[Key::Ctrl('q')], CommandId::Overlay(OverlayCmd::QuitRequest), "Quit").local().does("Ask to quit without closing the artifact window"),
     // ── the agent window (local) ──
+    #[cfg(feature = "local-engage")]
+    g(&[Key::Char('e')], MissionCmd::Engage, "Engage").feature("local-engage").does("Edit a private local instruction for this exact owned attempt; viewing never sends"),
     g(&[Key::Char('p')], MissionCmd::Pause, "Pause/Resume").does("Pause the agent, or resume it when suspended"),
     g(&[Key::Char('x')], MissionCmd::Kill, "Kill").does("Ask to kill the agent and its subtree; a decision confirms it"),
     g(&[Key::Char('c')], MissionCmd::CopyTranscript, "Copy").copy().does("Copy the agent transcript's original text (refused above 8 MiB), never the sanitized display"),
@@ -186,6 +216,17 @@ pub const ROWS: &[Binding] = &[
     visit(&[Key::Esc], MissionCmd::Back, "Back").help(HelpCat::Navigation, "Esc (Visit)", "Session Visit: clear a kept filter, else back to the original frame").does("Clear a kept filter, else return to the original frame"),
     #[cfg(feature = "session-visit")]
     visit(&[Key::Ctrl('c')], MissionCmd::Back, "").help(HelpCat::Navigation, "^C (Visit)", "Session Visit: back without cancelling work").does("Back without cancelling work"),
+    // The instruction editor owns every key: typed text and caret edits go to the private draft.
+    #[cfg(feature = "local-engage")]
+    engage(&[Key::Enter], MissionCmd::EngageNewline, "Newline").does("Insert a newline into the private instruction draft"),
+    #[cfg(feature = "local-engage")]
+    engage(&[Key::Esc], MissionCmd::EngagePark, "Park").does("Park the private draft and return to the agent window; the draft is kept"),
+    #[cfg(feature = "local-engage")]
+    engage(&[Key::PageUp], MissionCmd::EngageDetailsUp, "Details").does("Page the receipt details up"),
+    #[cfg(feature = "local-engage")]
+    engage(&[Key::PageDown], MissionCmd::EngageDetailsDown, "Details").does("Page the receipt details down"),
+    #[cfg(feature = "local-engage")]
+    engage(&[Key::Ctrl('x'), Key::Enter], MissionCmd::EngageSend, "Send").does("Send the private instruction to this exact attempt once, only while its send hint is painted"),
     // ── the task window (local) ──
     t(&[Key::Char('p')], MissionCmd::Pause, "Pause/Resume").does("Pause the task, or resume it when paused"),
     t(&[Key::Char('s')], MissionCmd::Skip, "Skip").does("Skip the task; a decision confirms it when other tasks depend on it"),

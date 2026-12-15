@@ -299,6 +299,26 @@ fn session_visit_is_named_on_the_features_or_not_built_line() {
     }
 }
 
+/// `local-engage` is named like `session-visit`: on `features:` when built, otherwise on
+/// `not built:`, so the default build reports the default-off Engage as not built.
+#[test]
+fn local_engage_is_named_on_the_features_or_not_built_line() {
+    let text = binary_version_output();
+    let (built, not_built) = (name_set(&text, "features"), name_set(&text, "not built"));
+    let name = "local-engage".to_string();
+    if cfg!(feature = "local-engage") {
+        assert!(
+            built.contains(&name) && !not_built.contains(&name),
+            "{text}"
+        );
+    } else {
+        assert!(
+            not_built.contains(&name) && !built.contains(&name),
+            "{text}"
+        );
+    }
+}
+
 /// K4: the protocols line lists the four names in order; `agent-skills` carries no
 /// version; `acp` carries the constant `initialize` answers with; `mcp` and `a2a`
 /// carry their handshake constants iff the feature is built.
@@ -421,5 +441,48 @@ fn k8_rustc_line_is_the_compiler_cargo_selected() {
     assert_eq!(
         value_of(&binary_version_output(), "rustc"),
         cargo_selected_rustc_version()
+    );
+}
+
+/// engage-landing AC1 (off identity): a build without `local-engage` (the default build and
+/// `--features session-visit`) compiles none of the Engage items. The binary is read as bytes:
+/// a debug binary keeps symbol and source-path strings, and a positive control proves they
+/// are present, so an empty result cannot come from a stripped file.
+#[cfg(not(feature = "local-engage"))]
+#[test]
+fn a_build_without_local_engage_contains_no_engage_symbol() {
+    let bytes = std::fs::read(env!("CARGO_BIN_EXE_rustain")).expect("the rustain binary");
+    let contains = |needle: &str| {
+        bytes
+            .windows(needle.len())
+            .any(|window| window == needle.as_bytes())
+    };
+    assert!(
+        contains("mark_tainted") && contains("NodeTree"),
+        "positive control: the binary must keep symbol names (build it with the test profile)"
+    );
+    for symbol in [
+        "agent_engagement",
+        "subagent/local_engagement",
+        "EngageEditor",
+        "deliver_operator_instruction",
+        "ChildEngagement",
+        "SendLocalEngagement",
+        "OperatorDispatchGate",
+        "LocalEngagementView",
+        "EngageRegistry",
+        "engage_submit",
+    ] {
+        assert!(
+            !contains(symbol),
+            "{symbol} is compiled into a build without local-engage"
+        );
+    }
+    let version = binary_version_output();
+    assert!(
+        value_of(&version, "not built")
+            .split(", ")
+            .any(|name| name == "local-engage"),
+        "{version}"
     );
 }

@@ -398,6 +398,10 @@ impl StreamingProvider for OllamaAdapter {
                     if let Some(chunk) = transformer.pop_pending() {
                         return Some((chunk, (byte_stream, ndjson_buf, transformer)));
                     }
+                    // After a read error the stream is over: nothing more is read or flushed.
+                    if transformer.aborted {
+                        return None;
+                    }
 
                     // Get next bytes from HTTP stream
                     match byte_stream.next().await {
@@ -409,6 +413,7 @@ impl StreamingProvider for OllamaAdapter {
                             // Loop back to drain pending
                         }
                         Some(Err(_)) => {
+                            transformer.abort();
                             return Some((
                                 StreamChunk::Error {
                                     content:
@@ -419,8 +424,9 @@ impl StreamingProvider for OllamaAdapter {
                             ));
                         }
                         None => {
-                            // Stream ended — emit any remaining TurnComplete
-                            if let Some(chunk) = transformer.take_turn_complete() {
+                            // Stream ended without `done:true`: a truncated reply is reported
+                            // as an error, never presented as a completed turn.
+                            if let Some(chunk) = transformer.take_truncation_error() {
                                 return Some((chunk, (byte_stream, ndjson_buf, transformer)));
                             }
                             return None;
@@ -623,6 +629,7 @@ struct OllamaStreamTransformer {
     pending: std::collections::VecDeque<StreamChunk>,
     tool_call_counter: usize,
     turn_complete_emitted: bool,
+    aborted: bool,
 }
 
 impl OllamaStreamTransformer {
@@ -632,6 +639,7 @@ impl OllamaStreamTransformer {
             pending: std::collections::VecDeque::new(),
             tool_call_counter: 0,
             turn_complete_emitted: false,
+            aborted: false,
         }
     }
 
@@ -639,13 +647,21 @@ impl OllamaStreamTransformer {
         self.pending.pop_front()
     }
 
-    fn take_turn_complete(&mut self) -> Option<StreamChunk> {
+    /// A read error ends the stream: no completion is ever synthesized after it.
+    fn abort(&mut self) {
+        self.aborted = true;
+        self.turn_complete_emitted = true;
+    }
+
+    /// EOF without an explicit `done:true` record: an error chunk (the runner treats a
+    /// stream without a terminal as failed), never a synthetic successful `EndTurn`.
+    fn take_truncation_error(&mut self) -> Option<StreamChunk> {
         if self.turn_complete_emitted {
             return None;
         }
         self.turn_complete_emitted = true;
-        Some(StreamChunk::TurnComplete {
-            stop_reason: crate::domain::models::StopReason::EndTurn,
+        Some(StreamChunk::Error {
+            content: "Stream ended before the model reported completion".to_string(),
         })
     }
 
@@ -714,7 +730,11 @@ impl OllamaStreamTransformer {
             self.turn_complete_emitted = true;
             let stop_reason = match response.done_reason.as_deref().unwrap_or("stop") {
                 "tool_calls" => crate::domain::models::StopReason::ToolUse,
-                _ => crate::domain::models::StopReason::EndTurn,
+                "stop" => crate::domain::models::StopReason::EndTurn,
+                // An explicitly truncated reply is not a completed one.
+                "length" => crate::domain::models::StopReason::MaxTokens,
+                // Any other reason (`load`, `unload`, unknown) is not an explicit success.
+                _ => crate::domain::models::StopReason::Cancelled,
             };
             self.pending
                 .push_back(StreamChunk::TurnComplete { stop_reason });
@@ -1110,6 +1130,63 @@ mod tests {
         }
     }
 
+    /// R17: EOF without `done:true` is an error, never a synthetic EndTurn; a read error ends
+    /// the stream without a completion; a `done:true` stream is unchanged (no extra chunk).
+    #[test]
+    fn a_truncated_stream_never_synthesizes_a_successful_completion() {
+        let mut t = OllamaStreamTransformer::new("llama3".to_string());
+        t.process_line(
+            r#"{"model":"llama3","message":{"role":"assistant","content":"partial"},"done":false}"#,
+        );
+        assert!(matches!(t.pop_pending(), Some(StreamChunk::Text { .. })));
+        assert!(matches!(
+            t.take_truncation_error(),
+            Some(StreamChunk::Error { .. })
+        ));
+        assert!(t.take_truncation_error().is_none());
+
+        let mut t = OllamaStreamTransformer::new("llama3".to_string());
+        t.abort();
+        assert!(t.aborted);
+        assert!(
+            t.take_truncation_error().is_none(),
+            "no completion after a read error"
+        );
+
+        let mut t = OllamaStreamTransformer::new("llama3".to_string());
+        t.process_line(r#"{"model":"llama3","done":true,"done_reason":"stop"}"#);
+        assert!(matches!(
+            t.pop_pending(),
+            Some(StreamChunk::TurnComplete { .. })
+        ));
+        assert!(
+            t.take_truncation_error().is_none(),
+            "a completed stream adds nothing"
+        );
+    }
+
+    /// R18: `length` is `MaxTokens`; only `stop` (or absent) is `EndTurn`; any other reason is
+    /// not an explicit success.
+    #[test]
+    fn an_incomplete_done_reason_is_never_reported_as_a_completed_turn() {
+        use crate::domain::models::StopReason;
+        for (reason, expected) in [
+            (r#","done_reason":"stop""#, StopReason::EndTurn),
+            ("", StopReason::EndTurn),
+            (r#","done_reason":"tool_calls""#, StopReason::ToolUse),
+            (r#","done_reason":"length""#, StopReason::MaxTokens),
+            (r#","done_reason":"load""#, StopReason::Cancelled),
+            (r#","done_reason":"novel""#, StopReason::Cancelled),
+        ] {
+            let mut t = OllamaStreamTransformer::new("llama3".to_string());
+            t.process_line(&format!(r#"{{"model":"llama3","done":true{reason}}}"#));
+            assert!(
+                matches!(t.pop_pending(), Some(StreamChunk::TurnComplete { stop_reason }) if stop_reason == expected),
+                "{reason}"
+            );
+        }
+    }
+
     #[test]
     fn test_ollama_stream_transformer_done() {
         let mut t = OllamaStreamTransformer::new("llama3".to_string());
@@ -1500,6 +1577,47 @@ mod thinking_goldens {
                 .iter()
                 .map(|b| b.get("think").cloned())
                 .collect()
+        }
+
+        /// R17: through the real adapter, a body that ends without `done:true` finishes with
+        /// an error and NO completion record; a `done:true` body still completes.
+        #[tokio::test]
+        async fn a_truncated_body_ends_in_an_error_and_never_a_completion() {
+            let truncated =
+                r#"{"model":"m","message":{"role":"assistant","content":"partial"},"done":false}"#;
+            let (server, _bodies) = serve(vec![
+                ResponseTemplate::new(200).set_body_string(format!("{truncated}\n")),
+                ok(),
+            ])
+            .await;
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(LearnedStore::open(Some(
+                dir.path().join("effort_learned.json"),
+            )));
+            let adapter = adapter(&server, &store);
+            let chunks = run(&adapter, Reasoning::ModelDefault).await.unwrap();
+            assert!(chunks.iter().any(|c| matches!(c, StreamChunk::Text { .. })));
+            assert!(
+                matches!(chunks.last(), Some(StreamChunk::Error { .. })),
+                "{chunks:?}"
+            );
+            assert!(
+                !chunks
+                    .iter()
+                    .any(|c| matches!(c, StreamChunk::TurnComplete { .. })),
+                "a truncated reply is never presented as complete"
+            );
+            let chunks = run(&adapter, Reasoning::ModelDefault).await.unwrap();
+            assert!(
+                chunks
+                    .iter()
+                    .any(|c| matches!(c, StreamChunk::TurnComplete { .. }))
+            );
+            assert!(
+                !chunks
+                    .iter()
+                    .any(|c| matches!(c, StreamChunk::Error { .. }))
+            );
         }
 
         #[tokio::test]

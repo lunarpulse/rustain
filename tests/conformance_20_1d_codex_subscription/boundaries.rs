@@ -1442,7 +1442,7 @@ async fn refusal_and_incomplete_terminal_statuses_reach_the_actual_stream_consum
     use rustain::domain::models::StopReason;
     for (reason, expected) in [
         ("max_output_tokens", StopReason::MaxTokens),
-        ("steered", StopReason::EndTurn),
+        ("steered", StopReason::Cancelled),
     ] {
         let server = MockServer::start().await;
         let dir = tempfile::tempdir().unwrap();

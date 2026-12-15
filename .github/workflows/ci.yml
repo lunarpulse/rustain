@@ -342,7 +342,7 @@ jobs:
         run: python3 .github/scripts/annotate-test-failures.py test-output.log
 
   session-visit:
-    name: Session Visit Feature (default-off)
+    name: Session Visit + Local Engage Features (default-off)
     runs-on: ubuntu-latest
     steps:
       # Full history, like the default `test` job: this lane runs the same whole suite, whose
@@ -362,18 +362,26 @@ jobs:
       - name: Install pinned source-metric parser
         run: python3 -m pip install -r tools/ci/requirements-metrics.txt
 
-      # Default-off feature (visit-candidate-landing): clippy and the whole suite with the
-      # feature on, so the gated Visit code, keymap rows and ratchets never rot. The lib guard
-      # `every_integration_test_root_runs_in_a_ci_lane_with_its_features` counts this
-      # invocation for any root gated on `session-visit`. Two compile jobs for the same
-      # memory reason as the a2a lane.
-      - name: Clippy (session-visit)
-        run: cargo clippy --all-targets --features session-visit -j 2 -- -D warnings
-      - name: Test with session-visit feature (lib + whole suite)
+      # Default-off features (visit-candidate-landing, engage-landing): clippy and the whole suite
+      # with `session-visit,local-engage` on, so the gated Visit and Engage code, keymap rows and
+      # ratchets never rot. `local-engage` implies `session-visit`; Visit alone must stay
+      # warning-free, which the `cargo check` step proves. The lib guard
+      # `every_integration_test_root_runs_in_a_ci_lane_with_its_features` counts these
+      # invocations for any root gated on either feature. Compile jobs run with `-j 2` for the
+      # same memory reason as the a2a lane.
+      - name: Check (session-visit alone)
+        run: cargo check --locked --all-targets --features session-visit -j 2
+      - name: Clippy (session-visit,local-engage)
+        run: cargo clippy --all-targets --features session-visit,local-engage -j 2 -- -D warnings
+      - name: Test with session-visit,local-engage features (lib + whole suite)
         run: |
           set -o pipefail
-          cargo test --features session-visit --all-targets --no-run -j 2 2>&1 | tee test-output.log
-          cargo test --features session-visit --all-targets --no-fail-fast 2>&1 | tee -a test-output.log
+          cargo test --features session-visit,local-engage --all-targets --no-run -j 2 2>&1 | tee test-output.log
+          cargo test --features session-visit,local-engage --all-targets --no-fail-fast 2>&1 | tee -a test-output.log
+      # The bounded-read counter is process-global, so its root keeps its own binary and
+      # needs `test-instrumentation`.
+      - name: Local Engage bounded reads (instrumented)
+        run: cargo test --locked --features session-visit,local-engage,test-instrumentation --test conformance_local_engage_reads -j 2
 
       # Default-off feature (Story 23.12, language-server diagnostics): clippy and the
       # feature's own lib witnesses (registration, framing, confinement, the scripted
