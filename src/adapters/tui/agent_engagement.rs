@@ -49,6 +49,8 @@ pub(crate) struct WindowEngagement {
     prefix: SendPrefix,
     pub(super) entry_painted: Cell<bool>,
     pub(super) send_painted: Cell<bool>,
+    /// The rail painted the copy hint whole on the last paint (the `send_painted` rule).
+    pub(super) copy_painted: Cell<bool>,
     pub(super) notice: Option<&'static str>,
     // Authorized display projection only. Parking/demotion drops the private body.
     pub(super) reply: Option<String>,
@@ -74,9 +76,32 @@ impl std::fmt::Debug for DraftBook {
     }
 }
 
+/// The exact text of a send whose outcome is unknown, kept read-only: visible and copyable,
+/// never editable, never sent again by itself and never persisted (session memory only).
+pub(super) struct SentUnknown {
+    pub(super) correlation: CorrelationId,
+    pub(super) text: String,
+}
+
+impl std::fmt::Debug for SentUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SentUnknown")
+            .field("correlation", &self.correlation)
+            .field("text", &"<redacted>")
+            .finish()
+    }
+}
+
+pub(super) const UNKNOWN_WARNING: &str =
+    "Warning: the earlier instruction may have been delivered.";
+pub(super) const SENT_UNKNOWN_LABEL: &str = "Sent (delivery unknown, read-only):";
+pub(super) const COPY_DONE: &str = "Sent instruction copied";
+
 pub(super) struct Draft {
     pub(super) target: LocalEngageTarget,
     pub(super) field: TextField,
+    /// The latest `Unknown` send of this attempt (one copy per attempt, replaced by a later one).
+    pub(super) sent_unknown: Option<SentUnknown>,
     // None status means issued by the UI, not yet acknowledged by the host.
     pub(super) receipt: Option<(CorrelationId, Option<LocalEngageStatus>)>,
 }
@@ -274,6 +299,7 @@ pub(super) fn open(state: &mut TuiState) {
         let draft = Draft {
             target: key.clone(),
             field: TextField::default(),
+            sent_unknown: None,
             receipt: None,
         };
         state.engagement_drafts.0.retain(Draft::kept);
@@ -358,8 +384,17 @@ pub(crate) fn set_status(
         | (Some(Accepted), Recorded) => return false,
         _ => {}
     }
-    if matches!(status, Replied { .. } | Unknown) {
-        slot.field = TextField::default();
+    match status {
+        Replied { .. } => slot.field = TextField::default(),
+        // Every edit is refused while pending, so the field is exactly the sent text: it moves
+        // into the read-only copy (never into the field again, never to any other place).
+        Unknown => {
+            slot.sent_unknown = Some(SentUnknown {
+                correlation: sent_id.clone(),
+                text: std::mem::take(&mut slot.field).as_str().to_owned(),
+            });
+        }
+        _ => {}
     }
     *old = Some(status);
     if let Some(window) = state.agent_window.as_mut()
@@ -439,6 +474,33 @@ pub(crate) fn disarm(state: &mut TuiState) {
     if let Some(window) = state.agent_window.as_mut() {
         state.needs_redraw |= std::mem::take(&mut window.engagement.prefix) != SendPrefix::None;
         window.engagement.send_painted.set(false);
+        window.engagement.copy_painted.set(false);
+    }
+}
+
+/// The read-only copy of the latest `Unknown` send of the shown attempt.
+pub(super) fn sent_unknown(state: &TuiState) -> Option<&SentUnknown> {
+    current(state)?.sent_unknown.as_ref()
+}
+
+/// Copy the retained text through the clipboard seam (`Ctrl+X c`). Never sends, never edits.
+fn copy_sent(state: &mut TuiState) {
+    let Some(text) = sent_unknown(state).map(|copy| copy.text.clone()) else {
+        return;
+    };
+    let copier = state.clipboard_copier.clone();
+    match copier {
+        Some(copier) => {
+            crate::adapters::tui::handlers::clipboard::notify_copy_with(
+                state, &text, &*copier, COPY_DONE,
+            );
+        }
+        None => crate::adapters::tui::handlers::clipboard::notify_copy_with(
+            state,
+            &text,
+            &crate::adapters::tui::clipboard::copy_to_clipboard,
+            COPY_DONE,
+        ),
     }
 }
 
@@ -466,6 +528,7 @@ fn clear_view(w: &mut WindowEngagement) {
     w.reply_note = None;
     w.prefix = SendPrefix::None;
     w.send_painted.set(false);
+    w.copy_painted.set(false);
     w.notice = None;
 }
 
@@ -542,24 +605,33 @@ pub(crate) fn on_key(state: &mut TuiState, key: Key) -> InputAction {
     if let Some(first) = first
         && let Resolved::Hit(row) = resolve_editor(&[first, key])
     {
-        let send = row.command == CommandId::Mission(MissionCmd::EngageSend);
-        if send && matches!(prefix, SendPrefix::Ready(_)) {
-            if let Some(reason) = blocked {
-                w.notice = Some(reason);
-            } else if w.send_painted.get() {
-                let slot = &mut state.engagement_drafts.0[i];
-                let correlation = CorrelationId::new(nanoid::nanoid!());
-                let command = LocalEngageCommand {
-                    target: slot.target.clone(),
-                    correlation: correlation.clone(),
-                    text: slot.field.as_str().to_owned(),
-                };
-                slot.receipt = Some((correlation, None));
-                clear_view(w);
-                return InputAction::SendLocalEngagement(command);
+        if row.command == CommandId::Mission(MissionCmd::EngageCopySent) {
+            // Acts only on a painted hint over a retained copy; otherwise `c` is typed text.
+            if w.copy_painted.get() && state.engagement_drafts.0[i].sent_unknown.is_some() {
+                w.notice = None;
+                copy_sent(state);
+                return InputAction::Consumed;
             }
+        } else {
+            let send = row.command == CommandId::Mission(MissionCmd::EngageSend);
+            if send && matches!(prefix, SendPrefix::Ready(_)) {
+                if let Some(reason) = blocked {
+                    w.notice = Some(reason);
+                } else if w.send_painted.get() {
+                    let slot = &mut state.engagement_drafts.0[i];
+                    let correlation = CorrelationId::new(nanoid::nanoid!());
+                    let command = LocalEngageCommand {
+                        target: slot.target.clone(),
+                        correlation: correlation.clone(),
+                        text: slot.field.as_str().to_owned(),
+                    };
+                    slot.receipt = Some((correlation, None));
+                    clear_view(w);
+                    return InputAction::SendLocalEngagement(command);
+                }
+            }
+            return InputAction::Consumed;
         }
-        return InputAction::Consumed;
     }
     match resolve_editor(&[key]) {
         Resolved::Hit(row) => match row.command {

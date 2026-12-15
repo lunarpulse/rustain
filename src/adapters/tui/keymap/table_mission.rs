@@ -53,6 +53,8 @@ pub enum MissionCmd {
     EngageDetailsDown,
     #[cfg(feature = "local-engage")]
     EngageSend,
+    #[cfg(feature = "local-engage")]
+    EngageCopySent,
     /// `c` (task window, local): copy the task's result (or its error / skip reason).
     CopyResult,
     /// `p` (Agents and Tasks tabs, agent and task windows, local): pause a running agent or
@@ -227,6 +229,8 @@ pub const ROWS: &[Binding] = &[
     engage(&[Key::PageDown], MissionCmd::EngageDetailsDown, "Details").does("Page the receipt details down"),
     #[cfg(feature = "local-engage")]
     engage(&[Key::Ctrl('x'), Key::Enter], MissionCmd::EngageSend, "Send").does("Send the private instruction to this exact attempt once, only while its send hint is painted"),
+    #[cfg(feature = "local-engage")]
+    engage(&[Key::Ctrl('x'), Key::Char('c')], MissionCmd::EngageCopySent, "Copy sent").does("Copy the read-only sent text of an unknown-outcome send, only while its copy hint is painted; never sends"),
     // ── the task window (local) ──
     t(&[Key::Char('p')], MissionCmd::Pause, "Pause/Resume").does("Pause the task, or resume it when paused"),
     t(&[Key::Char('s')], MissionCmd::Skip, "Skip").does("Skip the task; a decision confirms it when other tasks depend on it"),

@@ -250,7 +250,8 @@ pub fn fold_room_read(
             crate::domain::models::JournalRecord::Room(
                 RoomEvent::VisitTurnRecorded { .. }
                 | RoomEvent::VisitLinked { .. }
-                | RoomEvent::LocalEngagement { .. },
+                | RoomEvent::LocalEngagement { .. }
+                | RoomEvent::ObligationUncertain { .. },
             ) => None,
             crate::domain::models::JournalRecord::Room(event) => {
                 if event == RoomEvent::Unrecognized {

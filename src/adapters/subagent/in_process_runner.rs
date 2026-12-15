@@ -12732,6 +12732,9 @@ mod tests {
                 RoomEvent::LocalEngagement { .. } => {
                     lines.push("journal LocalEngagement".to_owned());
                 }
+                RoomEvent::ObligationUncertain { .. } => {
+                    lines.push("journal ObligationUncertain".to_owned());
+                }
                 RoomEvent::Unrecognized => {
                     lines.push("journal Unrecognized".to_owned());
                 }

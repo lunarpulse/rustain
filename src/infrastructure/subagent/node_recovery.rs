@@ -290,6 +290,13 @@ impl NodeRecovery {
                         },
                     );
                 }
+                // An operator obligation that ended uncertain is resolved, like a violation.
+                JournalRecord::Room(RoomEvent::ObligationUncertain {
+                    node,
+                    correlation_id,
+                }) => {
+                    resolved.entry(node).or_default().insert(correlation_id);
+                }
                 JournalRecord::Room(_) => {}
                 JournalRecord::AliasBound { node, alias } => {
                     alias_links.push(AliasLink::Bound { node, alias });
@@ -552,7 +559,22 @@ impl NodeRecovery {
                     })
                 })
                 .collect::<Vec<_>>();
-            tree.restore_pending_obligations(node, pending).await;
+            // A restored obligation whose durable receipt chain names this very attempt is an
+            // operator instruction: it ends as an uncertainty notice, not a violation.
+            #[cfg(feature = "local-engage")]
+            let operator = pending
+                .iter()
+                .filter(|id| {
+                    engage_rows
+                        .get(*id)
+                        .is_some_and(|rows| rows.iter().any(|row| row.attempt == node))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            tree.restore_pending_obligations(node.clone(), pending)
+                .await;
+            #[cfg(feature = "local-engage")]
+            tree.restore_operator_obligations(&node, operator).await;
         }
 
         // 17.2d-b (AC-b1/b3): expose the durable parked set (`Parked −
@@ -1191,17 +1213,25 @@ mod tests {
             .map(|id| id.0)
             .collect::<Vec<_>>();
         restored.sort();
-        assert_eq!(
-            restored,
-            [
-                "ambiguous",
-                "attached-only",
-                "attached-unknown",
-                "ordinary",
-                "other-attempt"
-            ]
-        );
+        // Only what is not an operator instruction of THIS attempt is a violation.
+        assert_eq!(restored, ["ordinary", "other-attempt"]);
         let after = journal.load().await.expect("load reconciled journal");
+        let mut notices = after[before..]
+            .iter()
+            .filter_map(|entry| match &entry.record {
+                JournalRecord::Room(RoomEvent::ObligationUncertain {
+                    node: owner,
+                    correlation_id,
+                }) if *owner == node.id => Some(correlation_id.0.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        notices.sort();
+        assert_eq!(
+            notices,
+            ["ambiguous", "attached-only", "attached-unknown"],
+            "a restored operator instruction ends as a notice"
+        );
         assert!(
             after[before..]
                 .iter()
