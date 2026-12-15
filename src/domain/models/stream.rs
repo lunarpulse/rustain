@@ -433,4 +433,45 @@ mod tests {
         assert!(!rendered.contains("0123456789abcdef"), "{rendered}");
         assert!(!rendered.contains("ENC-private"), "{rendered}");
     }
+
+    /// Wire compatibility with v0.8.0 (protocol 17): its frames carry no `explicitTerminal`
+    /// and read as explicit; an explicit chunk serializes exactly as v0.8.0 did; only an
+    /// inferred terminal adds the field (an unknown field to a v0.8.0 reader, which ignores it).
+    #[test]
+    fn the_explicit_terminal_field_is_additive_on_the_wire() {
+        use super::{StopReason, StreamChunk};
+        let old: StreamChunk =
+            serde_json::from_value(json!({"turnComplete": {"stop_reason": "endTurn"}})).unwrap();
+        assert!(old.completes_reply());
+        assert_eq!(
+            serde_json::to_value(StreamChunk::provider_terminal(StopReason::EndTurn)).unwrap(),
+            json!({"turnComplete": {"stop_reason": "endTurn"}})
+        );
+        let inferred =
+            serde_json::to_value(StreamChunk::inferred_terminal(StopReason::Cancelled)).unwrap();
+        assert_eq!(
+            inferred,
+            json!({"turnComplete": {"stop_reason": "cancelled", "explicit_terminal": false}})
+        );
+        let back: StreamChunk = serde_json::from_value(inferred).unwrap();
+        assert_eq!(back.effective_stop_reason(), Some(StopReason::Cancelled));
+        assert!(!back.completes_reply());
+        // Every pinned journal line decodes as before.
+        for fixture in [
+            include_str!("../../../tests/fixtures/conformance/interleaved_streaming.jsonl"),
+            include_str!("../../../tests/fixtures/regression/concat_prose_2026_04_22.jsonl"),
+        ] {
+            for line in fixture.lines().filter(|l| l.contains("turnComplete")) {
+                let value: serde_json::Value = serde_json::from_str(line).unwrap();
+                let chunk = value.get("chunk").cloned().unwrap_or(value);
+                let decoded: Result<StreamChunk, _> = serde_json::from_value(chunk);
+                if let Ok(StreamChunk::TurnComplete {
+                    explicit_terminal, ..
+                }) = decoded
+                {
+                    assert!(explicit_terminal, "{line}");
+                }
+            }
+        }
+    }
 }
