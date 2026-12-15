@@ -105,6 +105,7 @@ fn paint_editor(frame: &mut Frame<'_>, rect: Rect, state: &TuiState, show_caret:
     };
     let w = &window.engagement;
     w.send_painted.set(false);
+    w.copy_painted.set(false);
     let c = &state.theme.colors;
     let block = Block::default()
         .borders(Borders::ALL)
@@ -162,6 +163,11 @@ fn paint_editor(frame: &mut Frame<'_>, rect: Rect, state: &TuiState, show_caret:
     if let Some(line) = &note {
         detail_rows(&mut details, line, width);
     }
+    // The latest `Unknown` send stays visible, read-only, under a warning.
+    let sent = engage::sent_unknown(state);
+    if sent.is_some() {
+        detail_rows(&mut details, engage::UNKNOWN_WARNING, width);
+    }
     let reply;
     let request;
     let record;
@@ -182,6 +188,13 @@ fn paint_editor(frame: &mut Frame<'_>, rect: Rect, state: &TuiState, show_caret:
     {
         record = format!("Record: turn {ordinal} · {}", artifact.id);
         detail_rows(&mut details, &record, width);
+    }
+
+    let sent_text;
+    if let Some(copy) = sent {
+        sent_text = sanitize_tool_text_block(&copy.text);
+        detail_rows(&mut details, engage::SENT_UNKNOWN_LABEL, width);
+        detail_rows(&mut details, &sent_text, width);
     }
 
     let exact = attempt == slot.target.attempt.as_str() && root == slot.target.root;
@@ -211,11 +224,12 @@ fn paint_editor(frame: &mut Frame<'_>, rect: Rect, state: &TuiState, show_caret:
         } else {
             full.clone()
         };
-        let send = format!("{key} Send to {attempt}");
+        let verb = if sent.is_some() { "Send new" } else { "Send" };
+        let send = format!("{key} {verb} to {attempt}");
         let hint = if geom::cells(&send) <= width {
             send
         } else {
-            format!("{full} Send")
+            format!("{full} {verb}")
         };
         w.send_painted
             .set(geom::cells(&hint) <= width && show_caret);
@@ -223,7 +237,7 @@ fn paint_editor(frame: &mut Frame<'_>, rect: Rect, state: &TuiState, show_caret:
     }
     let newline = rail(editor, MissionCmd::EngageNewline);
     let park = rail(editor, MissionCmd::EngagePark);
-    let keys = if details.len() > page {
+    let mut keys = if details.len() > page {
         let pages = rail_pair(
             editor,
             MissionCmd::EngageDetailsUp,
@@ -233,6 +247,15 @@ fn paint_editor(frame: &mut Frame<'_>, rect: Rect, state: &TuiState, show_caret:
     } else {
         format!("{newline} Newline  {park} Park")
     };
+    if sent.is_some() {
+        keys.push_str(&format!(
+            "  {} Copy sent",
+            rail(editor, MissionCmd::EngageCopySent)
+        ));
+        // The chord acts only when its hint was painted whole (the send hint's rule).
+        w.copy_painted
+            .set(geom::cells(&keys) <= width && show_caret);
+    }
     frame.render_widget(Line::raw(keys), row(foot));
     let end = foot - u16::from(send_row);
     if y >= end {

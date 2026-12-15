@@ -1470,6 +1470,13 @@ pub enum RoomEvent {
         digest: ContentHash,
         receipt: LocalEngageReceipt,
     },
+    /// An operator instruction's `MustReport` obligation ended with no proven reply and no
+    /// proven non-delivery (satisfied with uncertainty); never a violation. Carries no body.
+    /// A build that predates it reads this line as [`RoomEvent::Unrecognized`].
+    ObligationUncertain {
+        node: AgentId,
+        correlation_id: crate::domain::models::CorrelationId,
+    },
     /// An `event` tag this build does not recognise.
     ///
     /// `RoomEvent` is `#[non_exhaustive]` and the journal is a durable
@@ -1903,7 +1910,8 @@ impl OrchestrationRoom {
             // Known local private custody never enters the ordinary room fold.
             RoomEvent::VisitTurnRecorded { .. }
             | RoomEvent::VisitLinked { .. }
-            | RoomEvent::LocalEngagement { .. } => {}
+            | RoomEvent::LocalEngagement { .. }
+            | RoomEvent::ObligationUncertain { .. } => {}
             // The room read model has nothing to fold an unknown tag into.
             // The transparency projection renders it as an explicit unknown
             // row instead (UX-DR-ROOM-01); dropping it here is not a silent

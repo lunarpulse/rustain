@@ -723,6 +723,8 @@ mod tests {
             (&[Key::PageUp], "Some(Consumed) | editing draft=Some(\"ab\") top=0 notice=None main=\"main draft\"@3"),
             (&[Key::PageDown], "Some(Consumed) | editing draft=Some(\"ab\") top=2 notice=None main=\"main draft\"@3"),
             (&[Key::Ctrl('x'), Key::Enter], "Send \"ab\" | editing draft=Some(\"ab\") top=0 notice=None main=\"main draft\"@3"),
+            // Without a retained copy the chord is typed text.
+            (&[Key::Ctrl('x'), Key::Char('c')], "Some(Consumed) | editing draft=Some(\"abc\") top=0 notice=None main=\"main draft\"@3"),
         ];
 
         let rows: Vec<&[Key]> = rows_of(Context::EngageEditor, Host::Local)
@@ -1239,5 +1241,337 @@ mod tests {
             screen.contains("ZZREPLY3") && !screen.contains("Journal changed"),
             "{screen}"
         );
+    }
+
+    // ── engage-unknown-sent-copy ──────────────────────────────────────────────────────────
+
+    /// The editor of a running worker after one explicit send of `text`; returns the state, the
+    /// target and the sent command (receipt `(id, None)`).
+    #[cfg(feature = "local-engage")]
+    fn sent(
+        text: &str,
+    ) -> (
+        TuiState,
+        LocalEngageTarget,
+        crate::infrastructure::subagent::local_engagement::LocalEngageCommand,
+    ) {
+        let mut state = granted();
+        let key = engage::current(&state).map(|slot| slot.target.clone());
+        assert!(key.is_none(), "no slot before the editor opens");
+        assert_eq!(door(&mut state, Key::Char('e')), "Some(Consumed)");
+        engage::paste(&mut state, text);
+        paint_agent(&state);
+        press(&mut state, Key::Ctrl('x'));
+        let InputAction::SendLocalEngagement(command) = press(&mut state, Key::Enter) else {
+            panic!("expected the explicit send");
+        };
+        let target = command.target.clone();
+        (state, target, command)
+    }
+
+    #[cfg(feature = "local-engage")]
+    fn copy_text(state: &TuiState) -> Option<String> {
+        engage::sent_unknown(state).map(|copy| copy.text.clone())
+    }
+
+    /// AC1: the outcome table (D1); the copy is exact (positive control: typing while pending
+    /// changes nothing), moved not duplicated, replaced by a later `Unknown`, never `dirty`.
+    #[cfg(feature = "local-engage")]
+    #[test]
+    fn engage_unknown_outcome_table_keeps_a_read_only_exact_copy() {
+        use LocalEngageStatus::{Accepted, Attached, Recorded, Unknown};
+        let text = "read only\nreport\nfacts";
+        for via in [
+            None,
+            Some(Recorded),
+            Some(Accepted),
+            Some(Attached {
+                request: "r".into(),
+            }),
+        ] {
+            let (mut state, key, command) = sent(text);
+            // Pending: every edit is refused, so the copy is the sent text byte for byte.
+            engage::paste(&mut state, "TYPED");
+            press(&mut state, Key::Char('z'));
+            press(&mut state, Key::Ctrl('u'));
+            assert_eq!(draft(&state), text, "edits are refused while pending");
+            if let Some(status) = via {
+                assert!(engage::set_status(
+                    &mut state,
+                    &key,
+                    &command.correlation,
+                    status
+                ));
+            }
+            assert!(engage::set_status(
+                &mut state,
+                &key,
+                &command.correlation,
+                Unknown
+            ));
+            let copy = engage::sent_unknown(&state).expect("a copy");
+            assert_eq!(copy.text, command.text, "byte-identical to the sent text");
+            assert_eq!(copy.correlation, command.correlation);
+            assert_eq!(draft(&state), "", "the field is empty");
+            assert!(!engage::current(&state).unwrap().pending());
+            assert!(
+                !engage::current(&state).unwrap().dirty(),
+                "the copy is not a draft"
+            );
+            // Nothing after a terminal status changes it.
+            assert!(!engage::set_status(
+                &mut state,
+                &key,
+                &command.correlation,
+                Accepted
+            ));
+            main_untouched(&state);
+        }
+        // Refused keeps the editable text and makes no copy; Replied clears and makes none.
+        let (mut state, key, command) = sent(text);
+        let refused = LocalEngageStatus::Refused {
+            reason: LocalEngageRefusal::Suspended,
+        };
+        engage::set_status(&mut state, &key, &command.correlation, refused);
+        assert_eq!(draft(&state), text);
+        assert!(engage::sent_unknown(&state).is_none());
+        // A later Unknown replaces the copy (one per attempt).
+        let (mut state, key, first) = sent("first");
+        engage::set_status(&mut state, &key, &first.correlation, Unknown);
+        engage::paste(&mut state, "second");
+        paint_agent(&state);
+        press(&mut state, Key::Ctrl('x'));
+        let InputAction::SendLocalEngagement(second) = press(&mut state, Key::Enter) else {
+            panic!("the explicit new send");
+        };
+        engage::set_status(&mut state, &key, &second.correlation, Unknown);
+        assert_eq!(copy_text(&state).as_deref(), Some("second"));
+        assert_eq!(
+            engage::sent_unknown(&state).unwrap().correlation,
+            second.correlation
+        );
+    }
+
+    /// The redacting `Debug` never prints the text.
+    #[cfg(feature = "local-engage")]
+    #[test]
+    fn engage_unknown_copy_debug_redacts_the_text() {
+        let copy = engage::SentUnknown {
+            correlation: crate::domain::models::CorrelationId::new("c"),
+            text: "SECRET-INSTRUCTION".into(),
+        };
+        assert!(!format!("{copy:?}").contains("SECRET-INSTRUCTION"));
+    }
+
+    /// AC2: the 80x24 rows, in order; the label and rail; no copy, no warning (positive control).
+    #[cfg(feature = "local-engage")]
+    #[test]
+    fn engage_unknown_screen_shows_receipt_warning_copy_send_new_and_rail() {
+        let (mut state, key, command) = sent("read only\nreport\nfacts");
+        let plain = agent_screen(&state, 80, 24);
+        assert!(!plain.contains("Warning:") && !plain.contains("Copy sent"));
+        engage::set_status(
+            &mut state,
+            &key,
+            &command.correlation,
+            LocalEngageStatus::Unknown,
+        );
+        let screen = agent_screen(&state, 80, 24);
+        let rows: Vec<&str> = (0..24).map(|y| painted_row(&screen, y)).collect();
+        let at = |needle: &str| {
+            rows.iter()
+                .position(|row| row.starts_with(needle))
+                .unwrap_or_else(|| panic!("{needle:?} not painted:\n{screen}"))
+        };
+        let receipt = at("Receipt: Unknown · unconfirmed; not retried");
+        let note = at("Send unavailable: Write an instruction first");
+        let warning = at("Warning: the earlier instruction may have been delivered.");
+        let label = at("Sent (delivery unknown, read-only):");
+        assert!(receipt < note && note < warning && warning < label);
+        assert_eq!(rows[label + 1..label + 4], ["read only", "report", "facts"]);
+        let send = rows
+            .iter()
+            .position(|row| row.contains(" Send new to "))
+            .expect("send row");
+        assert!(rows[send].starts_with("[Ctrl+X Enter] Send new to "));
+        let rail = rows
+            .iter()
+            .rposition(|row| row.starts_with("[Enter] Newline"))
+            .unwrap();
+        assert_eq!(
+            rows[rail],
+            "[Enter] Newline  [Esc] Park  [Ctrl+X c] Copy sent"
+        );
+        assert!(view(&state).copy_painted.get());
+        // 60x16: the 49-cell rail is whole; clipped at 40 columns it is not painted whole.
+        assert!(agent_screen(&state, 60, 16).contains("[Ctrl+X c] Copy sent"));
+        assert!(view(&state).copy_painted.get());
+        let _ = agent_screen(&state, 40, 16);
+        assert!(
+            !view(&state).copy_painted.get(),
+            "a clipped hint is not actionable"
+        );
+    }
+
+    /// The copy is painted sanitized; a shielded window paints only the shield.
+    #[cfg(feature = "local-engage")]
+    #[test]
+    fn engage_unknown_copy_is_sanitized_and_shielded() {
+        let (mut state, key, command) = sent("a\u{1b}[31mred\u{202e}x");
+        engage::set_status(
+            &mut state,
+            &key,
+            &command.correlation,
+            LocalEngageStatus::Unknown,
+        );
+        let screen = agent_screen(&state, 80, 24);
+        assert!(
+            !screen.contains('\u{1b}') && !screen.contains('\u{202e}'),
+            "{screen}"
+        );
+        state.local_read_only = true;
+        let screen = agent_screen(&state, 80, 24);
+        assert!(screen.contains("Source unavailable"), "{screen}");
+        assert!(!screen.contains("Sent (delivery unknown"), "{screen}");
+    }
+
+    /// AC3: the chord copies exactly the retained text through the clipboard seam, once, only
+    /// when painted; it neither edits nor sends; otherwise `c` is text.
+    #[cfg(feature = "local-engage")]
+    #[test]
+    fn engage_unknown_copy_chord_copies_only_the_painted_retained_text() {
+        use parking_lot::Mutex;
+        use std::sync::Arc;
+        let copied: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seam = {
+            let copied = copied.clone();
+            Arc::new(move |text: &str| {
+                copied.lock().push(text.to_owned());
+                crate::adapters::tui::clipboard::ClipboardResult::Osc52Success
+            })
+        };
+        let (mut state, key, command) = sent("one\ntwo");
+        state.clipboard_copier = Some(seam);
+        engage::set_status(
+            &mut state,
+            &key,
+            &command.correlation,
+            LocalEngageStatus::Unknown,
+        );
+        paint_agent(&state);
+        // With an empty field the prefix is `Blocked`; the chord still copies.
+        press(&mut state, Key::Ctrl('x'));
+        assert_eq!(press(&mut state, Key::Char('c')), InputAction::Consumed);
+        assert_eq!(*copied.lock(), ["one\ntwo"]);
+        assert_eq!(draft(&state), "", "the chord never edits");
+        assert_eq!(copy_text(&state).as_deref(), Some("one\ntwo"));
+        let notice = state.notifications.visible().next().expect("a notice");
+        assert_eq!(notice.message, "Sent instruction copied");
+        main_untouched(&state);
+        // After a Ready prefix (text typed, hint painted) the chord still only copies.
+        engage::paste(&mut state, "next");
+        paint_agent(&state);
+        press(&mut state, Key::Ctrl('x'));
+        assert_eq!(press(&mut state, Key::Char('c')), InputAction::Consumed);
+        assert_eq!(copied.lock().len(), 2);
+        assert_eq!(draft(&state), "next", "not typed, not sent");
+        // Not painted: the chord types `c`.
+        view(&state).copy_painted.set(false);
+        press(&mut state, Key::Ctrl('x'));
+        press(&mut state, Key::Char('c'));
+        assert_eq!(copied.lock().len(), 2);
+        assert_eq!(draft(&state), "nextc");
+        // A plain `c` is always text.
+        press(&mut state, Key::Char('c'));
+        assert_eq!(draft(&state), "nextcc");
+        // No copy at all: `c` after the prefix is text.
+        let mut fresh = editor("ab");
+        press(&mut fresh, Key::Ctrl('x'));
+        press(&mut fresh, Key::Char('c'));
+        assert_eq!(draft(&fresh), "abc");
+    }
+
+    /// AC4: a new send is explicit, non-empty, a new correlation, and never the copy.
+    #[cfg(feature = "local-engage")]
+    #[test]
+    fn engage_unknown_new_send_is_explicit_new_and_never_the_copy() {
+        let (mut state, key, first) = sent("first\ninstruction");
+        engage::set_status(
+            &mut state,
+            &key,
+            &first.correlation,
+            LocalEngageStatus::Unknown,
+        );
+        paint_agent(&state);
+        press(&mut state, Key::Ctrl('x'));
+        assert_eq!(
+            press(&mut state, Key::Enter),
+            InputAction::Consumed,
+            "empty field: no send"
+        );
+        assert!(
+            agent_screen(&state, 80, 24).contains("Send unavailable: Write an instruction first")
+        );
+        engage::paste(&mut state, "second\nline");
+        paint_agent(&state);
+        press(&mut state, Key::Ctrl('x'));
+        let InputAction::SendLocalEngagement(second) = press(&mut state, Key::Enter) else {
+            panic!("one explicit send");
+        };
+        assert_eq!(second.text, "second\nline");
+        assert_ne!(second.correlation, first.correlation);
+        assert!(engage::issued(&state, &second));
+        assert!(!engage::issued(&state, &first));
+        let screen = agent_screen(&state, 80, 24);
+        assert!(screen.contains("Warning: the earlier instruction may have been delivered."));
+        // Pasting the copied text back and sending is the explicit resend, as a new correlation.
+        engage::set_status(
+            &mut state,
+            &key,
+            &second.correlation,
+            LocalEngageStatus::Unknown,
+        );
+        engage::paste(&mut state, "first\ninstruction");
+        paint_agent(&state);
+        press(&mut state, Key::Ctrl('x'));
+        let InputAction::SendLocalEngagement(third) = press(&mut state, Key::Enter) else {
+            panic!("explicit resend");
+        };
+        assert_ne!(third.correlation, first.correlation);
+        assert_ne!(third.correlation, second.correlation);
+        main_untouched(&state);
+    }
+
+    /// The production chord (no test seam) never leaves the instruction on disk: with the file
+    /// strategy forced and a clipboard file already there, the file is unchanged and no file
+    /// appears, whether or not the terminal took the OSC 52 write.
+    #[cfg(feature = "local-engage")]
+    #[test]
+    #[serial_test::serial(rustain_data_dir)]
+    fn engage_unknown_copy_uses_the_private_osc52_only_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let existing = tmp.path().join("clipboard.txt");
+        std::fs::write(&existing, b"earlier clipboard").unwrap();
+        let _env = crate::adapters::tui::clipboard::tests::EnvRestore::set(tmp.path());
+        let (mut state, key, command) = sent("PRIVATE-INSTRUCTION-TEXT");
+        assert!(state.clipboard_copier.is_none(), "the production path");
+        engage::set_status(
+            &mut state,
+            &key,
+            &command.correlation,
+            LocalEngageStatus::Unknown,
+        );
+        paint_agent(&state);
+        press(&mut state, Key::Ctrl('x'));
+        assert_eq!(press(&mut state, Key::Char('c')), InputAction::Consumed);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"earlier clipboard");
+        assert_eq!(
+            std::fs::read_dir(tmp.path()).unwrap().count(),
+            1,
+            "no new file"
+        );
+        for record in state.notifications.records() {
+            assert!(!record.message.contains("PRIVATE-INSTRUCTION-TEXT"));
+        }
     }
 }

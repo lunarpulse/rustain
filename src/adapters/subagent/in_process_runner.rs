@@ -8800,8 +8800,20 @@ mod tests {
                     } => node == &rig.attempt && correlation_id == &rig.correlation,
                     _ => false,
                 });
+                // A dispatched instruction has no proven reply and no proven non-delivery: it
+                // ends as an uncertainty notice, never a violation.
+                let uncertain = records.iter().any(|entry| match &entry.record {
+                    JournalRecord::Room(
+                        crate::domain::models::RoomEvent::ObligationUncertain {
+                            node,
+                            correlation_id,
+                        },
+                    ) => node == &rig.attempt && correlation_id == &rig.correlation,
+                    _ => false,
+                });
                 assert_eq!(discharged, !dispatched, "dispatched={dispatched}");
-                assert_eq!(violated, dispatched, "dispatched={dispatched}");
+                assert_eq!(uncertain, dispatched, "dispatched={dispatched}");
+                assert!(!violated, "an operator instruction is never a violation");
             }
         })
         .await
@@ -8918,7 +8930,7 @@ mod tests {
     /// the obligation is violated at the kill boundary and the runner does not discharge it.
     #[cfg(feature = "local-engage")]
     #[tokio::test]
-    async fn kill_after_the_first_poll_violates_and_is_not_discharged() {
+    async fn kill_after_the_first_poll_ends_as_a_notice_and_is_not_discharged() {
         use crate::infrastructure::subagent::LocalEngageStatus;
 
         tokio::time::timeout(HANG_BACKSTOP, async {
@@ -8938,7 +8950,22 @@ mod tests {
             );
             let (discharged, violated) = obligation_rows(&rig).await;
             assert_eq!(discharged, 0);
-            assert!(violated >= 1);
+            assert_eq!(violated, 0, "never a violation");
+            let uncertain = rig
+                .journal
+                .load()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        &entry.record,
+                        crate::domain::models::JournalRecord::Room(crate::domain::models::RoomEvent::ObligationUncertain { node, correlation_id })
+                            if node == &rig.attempt && correlation_id == &rig.correlation
+                    )
+                })
+                .count();
+            assert_eq!(uncertain, 1, "the kill ends the dispatched instruction as a notice");
         })
         .await
         .unwrap();
@@ -12731,6 +12758,9 @@ mod tests {
                 }
                 RoomEvent::LocalEngagement { .. } => {
                     lines.push("journal LocalEngagement".to_owned());
+                }
+                RoomEvent::ObligationUncertain { .. } => {
+                    lines.push("journal ObligationUncertain".to_owned());
                 }
                 RoomEvent::Unrecognized => {
                     lines.push("journal Unrecognized".to_owned());

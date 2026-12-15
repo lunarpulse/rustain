@@ -43,6 +43,23 @@ pub fn copy_to_clipboard(content: &str) -> ClipboardResult {
     }
 }
 
+/// Copy PRIVATE text (an operator instruction) with OSC 52 ONLY. It never falls back to the
+/// clipboard file, whatever `RUSTAIN_CLIPBOARD` says: a failure writes nothing anywhere and the
+/// result names no text.
+pub fn copy_private(content: &str) -> ClipboardResult {
+    copy_private_with(content, write_osc52)
+}
+
+fn copy_private_with(content: &str, write: impl FnOnce(&str) -> io::Result<()>) -> ClipboardResult {
+    match write(content) {
+        Ok(()) => ClipboardResult::Osc52Success,
+        Err(_) => ClipboardResult::Failed(PRIVATE_COPY_UNAVAILABLE.to_string()),
+    }
+}
+
+/// Shown when a private copy cannot be made: no file was written and the text is not repeated.
+pub const PRIVATE_COPY_UNAVAILABLE: &str = "copy unavailable: this terminal did not take an OSC 52 clipboard write (nothing was saved to a file)";
+
 /// Write content to the system clipboard via OSC 52 escape sequence.
 /// Writes to /dev/tty to avoid contention with ratatui's stdout buffer.
 pub fn write_osc52(content: &str) -> io::Result<()> {
@@ -103,6 +120,53 @@ fn clipboard_strategy() -> Strategy {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The private copy never touches the clipboard file, even when the operator forces the
+    /// file strategy, and a failed terminal write is an honest notice that repeats no text.
+    #[test]
+    #[serial_test::serial(rustain_data_dir)]
+    fn a_private_copy_never_writes_the_clipboard_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let existing = tmp.path().join("clipboard.txt");
+        std::fs::write(&existing, b"earlier clipboard").unwrap();
+        let _env = EnvRestore::set(tmp.path());
+        let failed = copy_private_with("SECRET-INSTRUCTION", |_| {
+            Err(io::Error::other("tty write failed: SECRET-INSTRUCTION"))
+        });
+        let ClipboardResult::Failed(reason) = failed else {
+            panic!("a failed terminal write is a failure");
+        };
+        assert!(!reason.contains("SECRET-INSTRUCTION"), "{reason}");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"earlier clipboard");
+        let names: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().flatten().collect();
+        assert_eq!(names.len(), 1, "no new file anywhere under the data dir");
+        // The general helper under the same env DOES use the file (positive control).
+        assert!(matches!(
+            copy_to_clipboard("general text"),
+            ClipboardResult::FallbackSuccess(_)
+        ));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"general text");
+    }
+
+    /// A normal private copy emits exactly one OSC 52 sequence carrying the text.
+    #[test]
+    fn a_private_copy_emits_exactly_one_osc52_with_the_text() {
+        use base64::Engine;
+        let mut bytes = Vec::new();
+        let result = copy_private_with("line one\nline two", |text| {
+            write_osc52_to(&mut bytes, text)
+        });
+        assert_eq!(result, ClipboardResult::Osc52Success);
+        let wire = String::from_utf8(bytes).unwrap();
+        assert_eq!(wire.matches("\x1b]52;c;").count(), 1);
+        let payload = wire
+            .trim_start_matches("\x1b]52;c;")
+            .trim_end_matches('\x07');
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .unwrap();
+        assert_eq!(decoded, b"line one\nline two");
+    }
 
     #[test]
     fn story21_5_review_osc52_writes_framing_without_a_second_payload_copy() {

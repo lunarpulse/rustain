@@ -796,7 +796,9 @@ pub fn transparency_row(entry: &JournalEntry) -> Option<TransparencyRow> {
         // record, including when the Visit reader is disabled.
         RoomEvent::VisitTurnRecorded { .. }
         | RoomEvent::VisitLinked { .. }
-        | RoomEvent::LocalEngagement { .. } => return None,
+        | RoomEvent::LocalEngagement { .. }
+        // An operator instruction's obligation that ended uncertain: private custody, no row.
+        | RoomEvent::ObligationUncertain { .. } => return None,
         RoomEvent::Unrecognized => (
             TransparencyKind::Unknown,
             Direction::Unknown,

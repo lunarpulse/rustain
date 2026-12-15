@@ -570,9 +570,9 @@ fn feature_marked_rows_name_a_default_off_cargo_feature() {
     assert_eq!(feature_defects(table()), Vec::<String>::new());
     let marked = table().iter().filter(|row| !row.feature.is_empty()).count();
     // The default build has no marked row; `session-visit` marks exactly the 7 Visit rows and
-    // `local-engage` adds the 6 Engage rows (the window's `e` and the 5 editor rows).
+    // `local-engage` adds the 7 Engage rows (the window's `e` and the 6 editor rows).
     let visit = 7 * usize::from(cfg!(feature = "session-visit"));
-    let engage = 6 * usize::from(cfg!(feature = "local-engage"));
+    let engage = 7 * usize::from(cfg!(feature = "local-engage"));
     assert_eq!(marked, visit + engage);
 
     // Positive control: in-memory rows carrying each defect are refused, a good one is not.
@@ -620,8 +620,12 @@ fn the_feature_build_keeps_the_engage_rows_in_the_registry() {
         .filter(|row| row.context == cx)
         .map(|row| row.label)
         .collect();
-    assert_eq!(labels, ["Newline", "Park", "Details", "Details", "Send"]);
+    assert_eq!(
+        labels,
+        ["Newline", "Park", "Details", "Details", "Send", "Copy sent"]
+    );
     assert_eq!(rail(cx, MissionCmd::EngageSend), "[Ctrl+X Enter]");
+    assert_eq!(rail(cx, MissionCmd::EngageCopySent), "[Ctrl+X c]");
     let pages = rail_pair(
         cx,
         MissionCmd::EngageDetailsUp,

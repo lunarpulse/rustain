@@ -293,6 +293,9 @@ struct OperatorObligation {
     /// A bounded discharge row could not be written; the next terminal accounting writes
     /// that discharge instead of a violation.
     discharge_at_terminal: bool,
+    /// Rebuilt by recovery from the durable receipt chain: no gate decides it (the instruction
+    /// can no longer be dispatched), so at the terminal it is always uncertain.
+    restored: bool,
 }
 
 impl NodeTreeInner {
@@ -356,11 +359,24 @@ impl NodeTreeInner {
             .into_iter()
             .map(|correlation_id| {
                 #[cfg(feature = "local-engage")]
-                if self.operator_non_dispatch(node, &correlation_id, revoke) {
-                    return JournalRecord::ObligationDischarged {
+                if let Some(entry) = self
+                    .operator_obligations
+                    .get(node)
+                    .and_then(|entries| entries.get(&correlation_id))
+                {
+                    if !entry.restored && self.operator_non_dispatch(node, &correlation_id, revoke)
+                    {
+                        return JournalRecord::ObligationDischarged {
+                            node: node.clone(),
+                            correlation_id,
+                        };
+                    }
+                    // An operator instruction still pending here has no proven reply and no
+                    // proven non-delivery: an uncertainty notice, never a violation.
+                    return JournalRecord::Room(RoomEvent::ObligationUncertain {
                         node: node.clone(),
                         correlation_id,
-                    };
+                    });
                 }
                 JournalRecord::ObligationViolation {
                     node: node.clone(),
@@ -980,6 +996,7 @@ impl NodeTree {
                 OperatorObligation {
                     gate: Arc::new(OperatorDispatchGate::default()),
                     discharge_at_terminal: false,
+                    restored: false,
                 },
             );
         Ok(())
@@ -1106,24 +1123,67 @@ impl NodeTree {
             .extend(correlation_ids);
     }
 
-    /// Journal every outstanding `MustReport` obligation for a node as a
-    /// durable violation and clear them. Returns the violated correlation ids.
+    /// Recovery: mark these restored pending obligations as operator instructions (their
+    /// durable receipt chain names this attempt). No gate decides them: they end uncertain.
+    #[cfg(feature = "local-engage")]
+    pub(crate) async fn restore_operator_obligations(
+        &self,
+        node: &AgentId,
+        correlation_ids: Vec<CorrelationId>,
+    ) {
+        if correlation_ids.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.write().await;
+        let entries = guard.operator_obligations.entry(node.clone()).or_default();
+        for correlation in correlation_ids {
+            entries.insert(
+                correlation,
+                OperatorObligation {
+                    gate: Arc::new(OperatorDispatchGate::default()),
+                    discharge_at_terminal: false,
+                    restored: true,
+                },
+            );
+        }
+    }
+
+    /// Journal every outstanding `MustReport` obligation for a node and clear them: an
+    /// ordinary one as a durable violation, an operator instruction (no proven reply, no
+    /// proven non-delivery) as an uncertainty notice. Returns the VIOLATED correlation ids.
     pub async fn journal_obligation_violations(
         &self,
         node: &AgentId,
     ) -> Result<Vec<CorrelationId>, crate::infrastructure::subagent::JournalError> {
-        let outstanding: Vec<CorrelationId> = {
+        let (outstanding, uncertain): (Vec<CorrelationId>, Vec<CorrelationId>) = {
             let mut guard = self.inner.write().await;
-            guard
+            let all: Vec<CorrelationId> = guard
                 .pending_obligations
                 .remove(node)
                 .map(|set| set.into_iter().collect())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            #[cfg(feature = "local-engage")]
+            let operator = guard.operator_obligations.remove(node).unwrap_or_default();
+            #[cfg(feature = "local-engage")]
+            let split = all
+                .into_iter()
+                .partition(|correlation| !operator.contains_key(correlation));
+            #[cfg(not(feature = "local-engage"))]
+            let split = (all, Vec::new());
+            split
         };
         if let Some(journal) = &self.journal {
             for correlation_id in &outstanding {
                 journal
                     .append_obligation_violation(node.clone(), correlation_id.clone())
+                    .await?;
+            }
+            for correlation_id in &uncertain {
+                journal
+                    .append_room(RoomEvent::ObligationUncertain {
+                        node: node.clone(),
+                        correlation_id: correlation_id.clone(),
+                    })
                     .await?;
             }
         }
@@ -4490,6 +4550,23 @@ mod tests {
         journal.obligation_violations().await.unwrap().len()
     }
 
+    /// `ObligationUncertain` notices in the journal.
+    #[cfg(feature = "local-engage")]
+    async fn uncertain(journal: &NodeJournal) -> usize {
+        journal
+            .load()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.record,
+                    JournalRecord::Room(RoomEvent::ObligationUncertain { .. })
+                )
+            })
+            .count()
+    }
+
     #[cfg(feature = "local-engage")]
     async fn operator_entries_gone(tree: &NodeTree, node: &AgentId) -> bool {
         let guard = tree.inner.read().await;
@@ -4529,9 +4606,12 @@ mod tests {
     /// obligation and violates it as before.
     #[cfg(feature = "local-engage")]
     #[tokio::test]
-    async fn cascade_kill_violates_a_dispatched_operator_obligation() {
+    async fn cascade_kill_ends_a_dispatched_operator_obligation_as_a_notice() {
         let (_dir, journal, tree, node, commands) = kill_rig().await;
         answer_kill(&tree, &node, commands);
+        // Positive control: an ordinary obligation still violates in the same batch.
+        tree.note_obligation(&node, CorrelationId::new("ordinary"))
+            .await;
         let corr = CorrelationId::new("dispatched");
         tree.note_obligation_bounded(&node, corr.clone(), usize::MAX)
             .await
@@ -4541,8 +4621,14 @@ mod tests {
         tree.cascade_kill(&node, Duration::from_secs(5))
             .await
             .unwrap();
-        assert_eq!(obligation_counts(&journal.load().await.unwrap()), (1, 0));
-        assert_eq!(violations(&journal).await, 1);
+        assert_eq!(obligation_counts(&journal.load().await.unwrap()).1, 0);
+        assert_eq!(
+            uncertain(&journal).await,
+            1,
+            "the operator instruction is a notice"
+        );
+        let violated = journal.obligation_violations().await.unwrap();
+        assert_eq!(violated.len(), 1, "only the ordinary obligation violates");
         assert!(!gate.revoke(), "a dispatched gate cannot be revoked");
     }
 
@@ -4566,7 +4652,8 @@ mod tests {
                 .unwrap();
             let expected = if dispatched { (1, 0) } else { (1, 1) };
             assert_eq!(obligation_counts(&journal.load().await.unwrap()), expected);
-            assert_eq!(violations(&journal).await, usize::from(dispatched));
+            assert_eq!(violations(&journal).await, 0, "never a violation");
+            assert_eq!(uncertain(&journal).await, usize::from(dispatched));
             assert!(operator_entries_gone(&tree, &node).await);
             assert!(!gate.try_dispatch(), "no dispatch after the terminal");
         }
@@ -4886,7 +4973,8 @@ mod tests {
                     !ran.load(Ordering::SeqCst),
                     "nothing is committed after the kill"
                 );
-                assert_eq!(violations(&journal).await, 1);
+                assert_eq!(violations(&journal).await, 0);
+                assert_eq!(uncertain(&journal).await, 1);
                 assert_eq!(obligation_counts(&journal.load().await.unwrap()), (1, 0));
             }
             assert!(operator_entries_gone(&tree, &node).await);

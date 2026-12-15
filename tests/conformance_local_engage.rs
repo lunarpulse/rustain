@@ -911,6 +911,14 @@ impl Prefix {
                 {
                     prefix.settled_obligation = true;
                 }
+                // The uncertainty notice settles an operator obligation like a violation does.
+                Some("room")
+                    if payload["event"] == "obligation_uncertain"
+                        && payload["correlation_id"] == correlation
+                        && payload["node"] == attempt =>
+                {
+                    prefix.settled_obligation = true;
+                }
                 Some("room")
                     if payload["event"] == "local_engagement"
                         && payload["correlation"] == correlation
@@ -1054,11 +1062,20 @@ impl Rig {
                 }
 
                 // The obligation: pending exactly when nothing settled it.
-                let pending = tree
+                let before = journal.load().await.expect("rows").len();
+                let violated = tree
                     .journal_obligation_violations(&self.target.attempt)
                     .await
-                    .unwrap()
-                    .contains(&command.correlation);
+                    .unwrap();
+                assert!(
+                    !violated.contains(&command.correlation),
+                    "{label}: an operator instruction is never a violation"
+                );
+                let rows = journal.load().await.expect("rows");
+                let pending =
+                    obligation_rows(&rows[before..], &self.target.attempt, &command.correlation)
+                        .uncertain
+                        == 1;
                 pending_seen |= pending;
                 assert_eq!(
                     pending,
@@ -1445,4 +1462,183 @@ async fn an_addressed_stream_failure_overrides_the_stop_reason() {
         .await
         .unwrap();
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// engage-unknown-sent-copy: an operator instruction that ends Unknown ends its obligation as
+// an uncertainty notice, never a violation.
+// ---------------------------------------------------------------------------------------
+
+/// The obligation facts of one correlation in the journal.
+struct ObligationRows {
+    accepted: usize,
+    discharged: usize,
+    violated: usize,
+    uncertain: usize,
+}
+
+fn obligation_rows(
+    rows: &[JournalEntry],
+    attempt: &AgentId,
+    correlation: &CorrelationId,
+) -> ObligationRows {
+    let mut seen = ObligationRows {
+        accepted: 0,
+        discharged: 0,
+        violated: 0,
+        uncertain: 0,
+    };
+    for row in rows {
+        match &row.record {
+            JournalRecord::ObligationAccepted {
+                node,
+                correlation_id,
+            } if node == attempt && correlation_id == correlation => seen.accepted += 1,
+            JournalRecord::ObligationDischarged {
+                node,
+                correlation_id,
+            } if node == attempt && correlation_id == correlation => seen.discharged += 1,
+            JournalRecord::ObligationViolation {
+                node,
+                correlation_id,
+            } if node == attempt && correlation_id == correlation => seen.violated += 1,
+            JournalRecord::Room(rustain::domain::models::RoomEvent::ObligationUncertain {
+                node,
+                correlation_id,
+            }) if node == attempt && correlation_id == correlation => seen.uncertain += 1,
+            _ => {}
+        }
+    }
+    seen
+}
+
+/// AC7: after a real dispatch whose turn ends partial (`Unknown`), the obligation of the
+/// worker's terminal transition is the notice; an exact reply (positive control) discharges it
+/// instead; a second explicit instruction is a new correlation and the first is never resent.
+#[tokio::test]
+async fn an_unknown_operator_instruction_ends_as_a_notice_and_a_reply_as_a_discharge() {
+    for (stop, name) in [
+        (StopReason::MaxTokens, "unknown"),
+        (StopReason::EndTurn, "replied"),
+    ] {
+        tokio::time::timeout(HANG_BACKSTOP, async {
+            let (mut rig, first) = Rig::start().await;
+            let command = rig.command(name);
+            let second = rig.attach(&command, first).await;
+            let text = if stop == StopReason::EndTurn {
+                REPLY
+            } else {
+                "partial"
+            };
+            second
+                .send(vec![
+                    StreamChunk::Text {
+                        content: text.into(),
+                        parent_tool_use_id: None,
+                    },
+                    StreamChunk::TurnComplete {
+                        stop_reason: stop.clone(),
+                    },
+                ])
+                .unwrap();
+            rig.worker_ended().await;
+            let rows = rig.journal.load().await.expect("journal parses");
+            let seen = obligation_rows(&rows, &rig.target.attempt, &command.correlation);
+            assert_eq!(seen.accepted, 1, "{name}");
+            assert_eq!(seen.violated, 0, "{name}: never a violation");
+            if stop == StopReason::EndTurn {
+                assert_eq!((seen.discharged, seen.uncertain), (1, 0), "{name}");
+            } else {
+                assert_eq!((seen.discharged, seen.uncertain), (0, 1), "{name}");
+                let status = rig
+                    .history
+                    .engage_status(&rig.target, &command.correlation)
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(status, Some(LocalEngageStatus::Unknown)),
+                    "{status:?}"
+                );
+            }
+            rig.assert_journal_holds_no_instruction();
+        })
+        .await
+        .unwrap();
+    }
+}
+
+/// AC7 (second instruction): after an `Unknown` the worker still runs; a second explicit
+/// instruction is a NEW correlation, is attached to the next boundary exactly once, and the
+/// first instruction's text is never sent again.
+#[tokio::test]
+async fn a_second_instruction_after_unknown_is_a_new_correlation_and_the_first_is_never_resent() {
+    tokio::time::timeout(HANG_BACKSTOP, async {
+        let (mut rig, first) = Rig::start().await;
+        let command = rig.command("first-unknown");
+        let second = rig.attach(&command, first).await;
+        // The addressed turn ends with a tool call: the receipt settles Unknown.
+        second.send(tool_batch()).unwrap();
+        let third = rig.next_request().await;
+        let status = rig
+            .history
+            .engage_status(&rig.target, &command.correlation)
+            .await
+            .unwrap();
+        assert!(
+            matches!(status, Some(LocalEngageStatus::Unknown)),
+            "{status:?}"
+        );
+        // A new explicit instruction while the worker still runs.
+        let again = LocalEngageCommand {
+            target: rig.target.clone(),
+            correlation: CorrelationId::new("second-explicit"),
+            text: "Second instruction: name the file.".into(),
+        };
+        let submitted = rig
+            .history
+            .engage_submit(again.clone(), &rig.registry, &rig.bus, &rig.writer)
+            .await;
+        assert_eq!(submitted.unwrap(), LocalEngageStatus::Accepted);
+        third.send(tool_batch()).unwrap();
+        let fourth = rig.next_request().await;
+        let carrying = rig
+            .seen
+            .iter()
+            .filter(|request| {
+                request
+                    .iter()
+                    .any(|m| m.content.contains("Second instruction"))
+            })
+            .count();
+        assert_eq!(
+            carrying, 1,
+            "the second instruction rides exactly one request"
+        );
+        fourth.send(final_reply()).unwrap();
+        rig.worker_ended().await;
+        let second_status = rig
+            .history
+            .engage_status(&rig.target, &again.correlation)
+            .await
+            .unwrap();
+        assert!(
+            matches!(second_status, Some(LocalEngageStatus::Replied { .. })),
+            "{second_status:?}"
+        );
+        let rows = rig.journal.load().await.unwrap();
+        let first_rows = obligation_rows(&rows, &rig.target.attempt, &command.correlation);
+        let second_rows = obligation_rows(&rows, &rig.target.attempt, &again.correlation);
+        assert_eq!((first_rows.uncertain, first_rows.violated), (1, 0));
+        assert_eq!(
+            (
+                second_rows.discharged,
+                second_rows.violated,
+                second_rows.uncertain
+            ),
+            (1, 0, 0)
+        );
+        assert_ne!(command.correlation, again.correlation);
+    })
+    .await
+    .unwrap();
 }
