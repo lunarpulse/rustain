@@ -1008,9 +1008,12 @@ fn spawn_deadline_watchdog(
 /// `Cancelled` (a refusal mapped to it) or `MaxTokens` ends one with a partial reply, which an
 /// addressed turn never publishes (spool, yield or Visit record): the receipt settles Unknown.
 #[cfg(feature = "local-engage")]
-fn addressed_turn_completed(stop_reason: &crate::domain::models::StopReason) -> bool {
+fn addressed_turn_completed(
+    stop_reason: &crate::domain::models::StopReason,
+    explicit_terminal: bool,
+) -> bool {
     use crate::domain::models::StopReason;
-    matches!(stop_reason, StopReason::EndTurn | StopReason::ToolUse)
+    explicit_terminal && matches!(stop_reason, StopReason::EndTurn | StopReason::ToolUse)
 }
 
 fn salvageable(addressed: bool, buffered: &str) -> &str {
@@ -2622,8 +2625,13 @@ async fn run_child(
         #[cfg(feature = "session-visit")]
         let mut visit_stream_failed = false;
         let mut received_turn_complete = false;
+        // A stream error is final: whatever terminal or tool call came before it is discarded.
+        let mut stream_errored = false;
         let mut terminal_deadline: Option<tokio::time::Instant> = None;
         let mut stop_reason = StopReason::EndTurn;
+        // The terminal was the provider's own record (never a runtime inference).
+        #[cfg(feature = "local-engage")]
+        let mut terminal_explicit = false;
 
         loop {
             let chunk = tokio::select! {
@@ -2841,8 +2849,18 @@ async fn run_child(
                 routing.latched = true;
             }
             match &chunk {
-                StreamChunk::TurnComplete { stop_reason: sr } => {
+                // The provider's own terminal record, or the runtime's inferred
+                // cancellation. Any other inferred completion is no terminal at all:
+                // the stream is treated as ended without one.
+                StreamChunk::TurnComplete {
+                    stop_reason: sr,
+                    explicit_terminal,
+                } if *explicit_terminal || *sr == StopReason::Cancelled => {
                     received_turn_complete = true;
+                    #[cfg(feature = "local-engage")]
+                    {
+                        terminal_explicit = *explicit_terminal;
+                    }
                     stop_reason = sr.clone();
                     if routing.is_some() && terminal_deadline.is_none() {
                         terminal_deadline = Some(
@@ -2895,6 +2913,7 @@ async fn run_child(
                     provider_replay.push(item.clone());
                 }
                 StreamChunk::Error { content } => {
+                    stream_errored = true;
                     #[cfg(feature = "session-visit")]
                     {
                         visit_stream_failed = true;
@@ -2935,7 +2954,7 @@ async fn run_child(
             continue;
         }
 
-        if !received_turn_complete {
+        if !received_turn_complete || stream_errored {
             close_engagement!(LocalEngageRefusal::Interrupted);
             if let Some(attempt) = receipt.as_mut() {
                 attempt.incomplete();
@@ -2981,7 +3000,7 @@ async fn run_child(
         if addressed_request {
             // Completed only with an explicit terminal record and NO error in the stream: any
             // failure signal overrides whatever stop reason follows it.
-            if !addressed_turn_completed(&stop_reason)
+            if !addressed_turn_completed(&stop_reason, terminal_explicit)
                 || visit_stream_failed
                 || addressed_secret
                     .as_deref()
@@ -3971,6 +3990,7 @@ mod tests {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: crate::domain::models::StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ];
             Ok(Box::pin(futures::stream::iter(chunks)))
@@ -4053,6 +4073,7 @@ mod tests {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: crate::domain::models::StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ];
             Ok(Box::pin(futures::stream::iter(chunks)))
@@ -4242,6 +4263,7 @@ mod tests {
             },
             StreamChunk::TurnComplete {
                 stop_reason: crate::domain::models::StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ];
         let truncated = vec![StreamChunk::Text {
@@ -5381,10 +5403,34 @@ mod tests {
         );
     }
 
+    /// The addressed-turn rule reads the explicit-terminal flag, never the reason alone: only the
+    /// provider's own `EndTurn` or `ToolUse` completes; an inferred one, an output-limit stop and
+    /// a cancellation do not.
+    #[cfg(feature = "local-engage")]
+    #[test]
+    fn an_addressed_turn_completes_only_with_the_providers_own_terminal() {
+        use crate::domain::models::StopReason;
+        for (reason, explicit, completed) in [
+            (StopReason::EndTurn, true, true),
+            (StopReason::ToolUse, true, true),
+            (StopReason::EndTurn, false, false),
+            (StopReason::ToolUse, false, false),
+            (StopReason::MaxTokens, true, false),
+            (StopReason::Cancelled, true, false),
+            (StopReason::Cancelled, false, false),
+        ] {
+            assert_eq!(
+                addressed_turn_completed(&reason, explicit),
+                completed,
+                "{reason:?} explicit={explicit}"
+            );
+        }
+    }
+
     // T5: Provider abnormal end (no Pause) still yields Failed — positive control
     #[tokio::test]
     async fn t5_provider_abnormal_end_without_pause_still_fails() {
-        struct AbnormalEndProvider;
+        struct AbnormalEndProvider(Vec<StreamChunk>);
 
         #[async_trait::async_trait]
         impl StreamingProvider for AbnormalEndProvider {
@@ -5394,12 +5440,8 @@ mod tests {
                 _options: CompletionOptions,
             ) -> Result<BoxStream<'static, StreamChunk>, crate::domain::errors::ProviderError>
             {
-                let chunks = vec![StreamChunk::Text {
-                    content: "partial...".into(),
-                    parent_tool_use_id: None,
-                }];
-                // Stream ends after one chunk — no TurnComplete
-                Ok(Box::pin(futures::stream::iter(chunks)))
+                // The stream ends after these chunks: never the provider's own terminal.
+                Ok(Box::pin(futures::stream::iter(self.0.clone())))
             }
 
             async fn abort(&self) -> Result<(), crate::domain::errors::ProviderError> {
@@ -5427,101 +5469,147 @@ mod tests {
             }
         }
 
-        let tmp = tempfile::tempdir().unwrap();
-        let provider = Arc::new(AbnormalEndProvider) as Arc<dyn StreamingProvider>;
-        let storage = Arc::new(crate::adapters::filesystem::FileSystemStorage::new(
-            tmp.path().to_path_buf(),
-        )) as Arc<dyn crate::domain::ports::StoragePort>;
-        let security = Arc::new(crate::adapters::security_adapter::SecurityAdapter::new(
-            PathBuf::from("."),
-        )) as Arc<dyn crate::domain::ports::SecurityPort>;
-        let sandbox = Arc::new(ArcSwap::from_pointee(
-            Arc::new(crate::adapters::sandbox::NoOpSandbox)
-                as Arc<dyn crate::domain::ports::SandboxManager>,
-        ));
-        let tools = Arc::new(crate::adapters::toolset_adapter::ToolSetAdapter::new(
-            PathBuf::from("."),
-            storage.clone(),
-            sandbox,
-            Arc::new(tokio::sync::RwLock::new(
-                crate::domain::models::SandboxPolicy::Permissive,
-            )),
-        )) as Arc<dyn crate::domain::ports::ToolSetPort>;
-        let approval = crate::domain::services::approval_runtime::ApprovalRuntime::new(
-            1024,
-            Arc::new(crate::adapters::noop::NoOpApprovalPersistence),
-        );
-        let scheduler = crate::domain::services::tool_scheduler::ToolScheduler::new(
-            security.clone(),
-            tools.clone(),
-            approval.clone(),
-            1024,
-        );
-        let (event_bus, _event_rx) = crate::infrastructure::runtime::event_bus::EventBus::new(1024);
-        let event_bus = Arc::new(event_bus);
-        let registry = Arc::new(NodeTree::new());
-        let parent_sandbox = Arc::new(tokio::sync::RwLock::new(
-            crate::domain::models::SandboxPolicy::Permissive,
-        ));
-        let spool = Arc::new(SubagentSpool::new(tmp.path().join("spool")).await.unwrap());
-        let (authority, root_authority) = authority_pair();
-
-        let runner = InProcessSubagentRunner::new(
-            provider,
-            storage,
-            security,
-            tools,
-            approval,
-            scheduler,
-            event_bus,
-            registry,
-            parent_sandbox,
-            spool,
-            authority,
-            root_authority,
-        );
-
-        let spec = AgentLaunchSpec {
-            prompt: String::from("hello"),
-            effective_model: String::from("test-model"),
-            tier: crate::domain::models::ModelTier::CheapAgentic,
-            tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
-            parent_ctx_tokens: 0,
-            sandbox_override: None,
-            parent_trace: None,
-            isolated: false,
-            delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
-            inherited_skill_restriction: None,
-            model_route: None,
-            agent_definition: None,
-            effort: None,
+        // A stream with no terminal, and one whose only "terminal" is a completion the decoder
+        // inferred (never the provider's own record), both fail the child.
+        let partial = || StreamChunk::Text {
+            content: "partial...".into(),
+            parent_tool_use_id: None,
         };
-        let cancel = CancellationToken::new();
-        let handle = runner
-            .launch(spec, cancel, None, crate::domain::models::AgentId::new())
-            .await
-            .unwrap();
-        let mut status_rx = handle.status_rx;
+        for (label, chunks) in [
+            ("no terminal", vec![partial()]),
+            (
+                "inferred end of turn",
+                vec![
+                    partial(),
+                    StreamChunk::inferred_terminal(crate::domain::models::StopReason::EndTurn),
+                ],
+            ),
+            // A stream error after the provider's own terminal voids it: the call is never
+            // dispatched (the same stream replayed for a continuation would never fail).
+            (
+                "tool call, terminal, then a stream error",
+                vec![
+                    StreamChunk::ToolUse {
+                        id: "t1".into(),
+                        name: "Read".into(),
+                        input: serde_json::json!({}),
+                    },
+                    StreamChunk::provider_terminal(crate::domain::models::StopReason::ToolUse),
+                    StreamChunk::Error {
+                        content: "read error".into(),
+                    },
+                ],
+            ),
+            (
+                "end of turn, then a stream error",
+                vec![
+                    partial(),
+                    StreamChunk::provider_terminal(crate::domain::models::StopReason::EndTurn),
+                    StreamChunk::Error {
+                        content: "read error".into(),
+                    },
+                ],
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let provider = Arc::new(AbnormalEndProvider(chunks)) as Arc<dyn StreamingProvider>;
+            let storage = Arc::new(crate::adapters::filesystem::FileSystemStorage::new(
+                tmp.path().to_path_buf(),
+            )) as Arc<dyn crate::domain::ports::StoragePort>;
+            let security = Arc::new(crate::adapters::security_adapter::SecurityAdapter::new(
+                PathBuf::from("."),
+            )) as Arc<dyn crate::domain::ports::SecurityPort>;
+            let sandbox = Arc::new(ArcSwap::from_pointee(Arc::new(
+                crate::adapters::sandbox::NoOpSandbox,
+            )
+                as Arc<dyn crate::domain::ports::SandboxManager>));
+            let tools = Arc::new(crate::adapters::toolset_adapter::ToolSetAdapter::new(
+                PathBuf::from("."),
+                storage.clone(),
+                sandbox,
+                Arc::new(tokio::sync::RwLock::new(
+                    crate::domain::models::SandboxPolicy::Permissive,
+                )),
+            )) as Arc<dyn crate::domain::ports::ToolSetPort>;
+            let approval = crate::domain::services::approval_runtime::ApprovalRuntime::new(
+                1024,
+                Arc::new(crate::adapters::noop::NoOpApprovalPersistence),
+            );
+            let scheduler = crate::domain::services::tool_scheduler::ToolScheduler::new(
+                security.clone(),
+                tools.clone(),
+                approval.clone(),
+                1024,
+            );
+            let (event_bus, _event_rx) =
+                crate::infrastructure::runtime::event_bus::EventBus::new(1024);
+            let event_bus = Arc::new(event_bus);
+            let registry = Arc::new(NodeTree::new());
+            let parent_sandbox = Arc::new(tokio::sync::RwLock::new(
+                crate::domain::models::SandboxPolicy::Permissive,
+            ));
+            let spool = Arc::new(SubagentSpool::new(tmp.path().join("spool")).await.unwrap());
+            let (authority, root_authority) = authority_pair();
 
-        let terminal = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                match status_rx.recv().await {
-                    Some(s @ (NodeState::Completed | NodeState::Failed | NodeState::Cancelled)) => {
-                        break s;
+            let runner = InProcessSubagentRunner::new(
+                provider,
+                storage,
+                security,
+                tools,
+                approval,
+                scheduler,
+                event_bus,
+                registry,
+                parent_sandbox,
+                spool,
+                authority,
+                root_authority,
+            );
+
+            let spec = AgentLaunchSpec {
+                prompt: String::from("hello"),
+                effective_model: String::from("test-model"),
+                tier: crate::domain::models::ModelTier::CheapAgentic,
+                tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
+                parent_ctx_tokens: 0,
+                sandbox_override: None,
+                parent_trace: None,
+                isolated: false,
+                delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
+                inherited_skill_restriction: None,
+                model_route: None,
+                agent_definition: None,
+                effort: None,
+            };
+            let cancel = CancellationToken::new();
+            let handle = runner
+                .launch(spec, cancel, None, crate::domain::models::AgentId::new())
+                .await
+                .unwrap();
+            let mut status_rx = handle.status_rx;
+
+            let terminal = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    match status_rx.recv().await {
+                        Some(
+                            s @ (NodeState::Completed | NodeState::Failed | NodeState::Cancelled),
+                        ) => {
+                            break s;
+                        }
+                        Some(_) => continue,
+                        None => break NodeState::Failed,
                     }
-                    Some(_) => continue,
-                    None => break NodeState::Failed,
                 }
-            }
-        })
-        .await
-        .expect("terminal state within timeout");
+            })
+            .await
+            .expect("terminal state within timeout");
 
-        assert_eq!(
-            terminal,
-            NodeState::Failed,
-            "Provider stream ending without TurnComplete (and no Pause) must yield Failed"
-        );
+            assert_eq!(
+                terminal,
+                NodeState::Failed,
+                "{label}: a provider stream without its own TurnComplete (and no Pause) must yield Failed"
+            );
+        }
     }
 
     #[tokio::test]
@@ -5899,6 +5987,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: crate::domain::models::StopReason::ToolUse,
+                        explicit_terminal: true,
                     },
                 ]
             } else {
@@ -5909,6 +5998,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: crate::domain::models::StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 ]
             };
@@ -6665,6 +6755,7 @@ mod tests {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: crate::domain::models::StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ])))
         }
@@ -6723,6 +6814,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: crate::domain::models::StopReason::ToolUse,
+                        explicit_terminal: true,
                     },
                 ]
             } else {
@@ -6733,6 +6825,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: crate::domain::models::StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 ]
             };
@@ -6799,6 +6892,7 @@ mod tests {
                         },
                         StreamChunk::TurnComplete {
                             stop_reason: crate::domain::models::StopReason::EndTurn,
+                            explicit_terminal: true,
                         },
                     ]
                 }
@@ -6818,6 +6912,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: crate::domain::models::StopReason::ToolUse,
+                        explicit_terminal: true,
                     },
                 ],
             };
@@ -7197,6 +7292,7 @@ mod tests {
                         },
                         StreamChunk::TurnComplete {
                             stop_reason: StopReason::ToolUse,
+                            explicit_terminal: true,
                         },
                     ];
                     release_first.send(tool_batch).unwrap();
@@ -7241,7 +7337,7 @@ mod tests {
                         content: "The cause is fixture evidence.".into(),
                         parent_tool_use_id: None,
                     },
-                    StreamChunk::TurnComplete { stop_reason },
+                    StreamChunk::provider_terminal(stop_reason),
                 ];
                 release_next.send(reply).unwrap();
                 let mut completed = false;
@@ -7518,6 +7614,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::ToolUse,
+                        explicit_terminal: true,
                     },
                 ])
                 .unwrap();
@@ -7634,6 +7731,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::ToolUse,
+                        explicit_terminal: true,
                     },
                 ])
                 .unwrap();
@@ -7888,6 +7986,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::ToolUse,
+                        explicit_terminal: true,
                     },
                 ])
                 .unwrap();
@@ -7913,6 +8012,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 ])
                 .unwrap();
@@ -8013,6 +8113,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::ToolUse,
+                        explicit_terminal: true,
                     },
                 ])
                 .unwrap();
@@ -8034,6 +8135,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 ])
                 .unwrap();
@@ -8127,6 +8229,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::ToolUse,
+                        explicit_terminal: true,
                     },
                 ])
                 .unwrap();
@@ -8144,6 +8247,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 ])
                 .unwrap();
@@ -8255,6 +8359,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::ToolUse,
+                        explicit_terminal: true,
                     },
                 ])
                 .unwrap();
@@ -8272,6 +8377,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 ])
                 .unwrap();
@@ -8430,6 +8536,7 @@ mod tests {
                         },
                         StreamChunk::TurnComplete {
                             stop_reason: StopReason::ToolUse,
+                            explicit_terminal: true,
                         },
                     ]))
                     .unwrap();
@@ -8550,6 +8657,7 @@ mod tests {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ];
             release_first.send(answer).unwrap();
@@ -10762,6 +10870,7 @@ mod tests {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: crate::domain::models::StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ];
             Ok(Box::pin(futures::stream::iter(chunks)))
@@ -12257,6 +12366,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: crate::domain::models::StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 ]
             } else {
@@ -12271,6 +12381,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: crate::domain::models::StopReason::ToolUse,
+                        explicit_terminal: true,
                     },
                 ]
             };
@@ -13289,6 +13400,7 @@ mod tests {
                 }
                 chunks.push(StreamChunk::TurnComplete {
                     stop_reason: crate::domain::models::StopReason::ToolUse,
+                    explicit_terminal: true,
                 });
                 Ok(Box::pin(futures::stream::iter(chunks)))
             } else {
@@ -13310,6 +13422,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: crate::domain::models::StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 ])))
             }
@@ -14040,6 +14153,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: crate::domain::models::StopReason::ToolUse,
+                        explicit_terminal: true,
                     },
                 ])) as BoxStream<'static, StreamChunk>
             };
@@ -14061,6 +14175,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: crate::domain::models::StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 ]))),
             }
@@ -14297,6 +14412,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: crate::domain::models::StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 ];
                 Ok(Box::pin(

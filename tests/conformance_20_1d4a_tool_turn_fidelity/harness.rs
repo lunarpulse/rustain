@@ -515,7 +515,7 @@ pub(crate) async fn until_end_turn(stream: &mut UnixStream) -> Vec<DaemonFrame> 
             &next,
             DaemonFrame::Event(event) if matches!(
                 &event.kind,
-                RawEventKind::Provider(StreamChunk::TurnComplete { stop_reason: StopReason::EndTurn })
+                RawEventKind::Provider(StreamChunk::TurnComplete { stop_reason: StopReason::EndTurn, explicit_terminal: true,})
             )
         );
         frames.push(next);

@@ -86,6 +86,7 @@ impl rustain::domain::ports::StreamingProvider for CatalogProvider {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ])
         .boxed())
@@ -763,6 +764,7 @@ impl rustain::domain::ports::StreamingProvider for SystemPromptCapturingProvider
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ])
         .boxed())
@@ -2252,6 +2254,7 @@ impl StreamingProvider for ScriptedToolUseProvider {
         } else {
             vec![StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             }]
         };
         Ok(futures::stream::iter(chunks).boxed())
@@ -2623,6 +2626,7 @@ async fn acp_prompt_tool_kind_guard_read_edit_bash_over_wire() {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::ToolUse,
+            explicit_terminal: true,
         },
     ];
     let tools: Arc<dyn rustain::domain::ports::ToolSetPort> =
@@ -2651,6 +2655,7 @@ async fn acp_prompt_tool_kind_guard_read_edit_bash_over_wire() {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::ToolUse,
+            explicit_terminal: true,
         },
     ];
     let tools: Arc<dyn rustain::domain::ports::ToolSetPort> =
@@ -2677,6 +2682,7 @@ async fn acp_prompt_tool_kind_guard_read_edit_bash_over_wire() {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::ToolUse,
+            explicit_terminal: true,
         },
     ];
     let tools: Arc<dyn rustain::domain::ports::ToolSetPort> =
@@ -2727,6 +2733,7 @@ async fn acp_prompt_edit_mutates_file_and_surfaces_edit_kind_hunk_diff() {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::ToolUse,
+            explicit_terminal: true,
         },
     ];
     let tools: Arc<dyn rustain::domain::ports::ToolSetPort> = Arc::new(make_real_toolset(&ws_path));
@@ -2833,6 +2840,7 @@ async fn acp_prompt_apply_patch_mutates_two_files_and_surfaces_edit_kind_two_dif
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::ToolUse,
+            explicit_terminal: true,
         },
     ];
     let tools: Arc<dyn rustain::domain::ports::ToolSetPort> = Arc::new(make_real_toolset(&ws_path));
@@ -2934,6 +2942,7 @@ async fn acp_prompt_apply_patch_malformed_emits_text_fallback_without_mutating()
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::ToolUse,
+            explicit_terminal: true,
         },
     ];
     let tools: Arc<dyn rustain::domain::ports::ToolSetPort> = Arc::new(make_real_toolset(&ws_path));
@@ -3007,6 +3016,7 @@ async fn acp_prompt_edit_with_non_unique_old_string_surfaces_failed_status_witho
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::ToolUse,
+            explicit_terminal: true,
         },
     ];
     let tools: Arc<dyn rustain::domain::ports::ToolSetPort> = Arc::new(make_real_toolset(&ws_path));
@@ -3065,6 +3075,7 @@ impl rustain::domain::ports::StreamingProvider for EffortProbeProvider {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ])
         .boxed())

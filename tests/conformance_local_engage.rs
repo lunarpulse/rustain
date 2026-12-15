@@ -221,6 +221,7 @@ fn tool_batch() -> Vec<StreamChunk> {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::ToolUse,
+            explicit_terminal: true,
         },
     ]
 }
@@ -234,6 +235,7 @@ fn final_reply() -> Vec<StreamChunk> {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
     ]
 }
@@ -1234,6 +1236,7 @@ async fn a_reply_that_quotes_the_private_instruction_reaches_no_public_sink() {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ])
             .unwrap();
@@ -1345,6 +1348,7 @@ async fn a_provider_reported_non_completing_stop_publishes_no_addressed_text() {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: stop.clone(),
+                        explicit_terminal: true,
                     },
                 ])
                 .unwrap();
@@ -1413,6 +1417,7 @@ async fn an_addressed_stream_failure_overrides_the_stop_reason() {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ],
         ),
@@ -1538,6 +1543,7 @@ async fn an_unknown_operator_instruction_ends_as_a_notice_and_a_reply_as_a_disch
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: stop.clone(),
+                        explicit_terminal: true,
                     },
                 ])
                 .unwrap();

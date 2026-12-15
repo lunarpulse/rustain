@@ -32,6 +32,7 @@ impl StreamingProvider for ExactLifecycleProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::ToolUse,
+                    explicit_terminal: true,
                 },
             ])
             .boxed());

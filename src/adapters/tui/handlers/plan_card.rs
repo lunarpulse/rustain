@@ -310,6 +310,7 @@ mod tests {
                     &mut reducer,
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                     &clock,
                 );
@@ -371,6 +372,7 @@ mod tests {
                 &mut reducer,
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
                 &clock,
             );

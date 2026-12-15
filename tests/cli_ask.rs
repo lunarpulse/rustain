@@ -23,6 +23,8 @@ use sha2::{Digest, Sha256};
 
 #[cfg(feature = "ollama")]
 include!("cli_ask/eval5_limits.rs");
+#[cfg(feature = "ollama")]
+include!("cli_ask/completion_fidelity.rs");
 
 #[path = "cli_ask/eval5_interruption.rs"]
 mod eval5_interruption;
@@ -101,6 +103,7 @@ impl StreamingProvider for SimpleTextProvider {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ];
         Ok(Box::pin(stream::iter(chunks)))
@@ -163,6 +166,7 @@ impl StreamingProvider for ModelCaptureProvider {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ];
         Ok(Box::pin(stream::iter(chunks)))
@@ -226,6 +230,7 @@ impl StreamingProvider for MessageCaptureProvider {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ];
         Ok(Box::pin(stream::iter(chunks)))
@@ -612,6 +617,7 @@ impl StreamingProvider for ToolUseProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::ToolUse,
+                    explicit_terminal: true,
                 },
             ]
         } else {
@@ -622,6 +628,7 @@ impl StreamingProvider for ToolUseProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ]
         };
@@ -687,6 +694,7 @@ impl StreamingProvider for BashToolUseProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::ToolUse,
+                    explicit_terminal: true,
                 },
             ]
         } else {
@@ -697,6 +705,7 @@ impl StreamingProvider for BashToolUseProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ]
         };
@@ -1107,6 +1116,7 @@ fn tool_requesting_call(usage: StreamChunk) -> Vec<StreamChunk> {
         usage,
         StreamChunk::TurnComplete {
             stop_reason: StopReason::ToolUse,
+            explicit_terminal: true,
         },
     ]
 }
@@ -1198,6 +1208,7 @@ async fn p0_13_1b_json_shape() {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
     ]));
     let mut opts = make_opts_with_format("test", OutputFormat::Json);
@@ -1258,6 +1269,7 @@ async fn p0_13_1b_g1_usage_matrix() {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
                 StreamChunk::Usage {
                     usage: usage.clone(),
@@ -1278,6 +1290,7 @@ async fn p0_13_1b_g1_usage_matrix() {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ],
         ),
@@ -1298,6 +1311,7 @@ async fn p0_13_1b_g1_usage_matrix() {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ],
         ),
@@ -1310,6 +1324,7 @@ async fn p0_13_1b_g1_usage_matrix() {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ],
         ),
@@ -1344,6 +1359,7 @@ async fn p0_13_1b_g1_usage_matrix() {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ],
         ),
@@ -1397,6 +1413,7 @@ async fn ask_usage_sums_every_provider_call() {
                 usage_chunk(150, 20, None),
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ],
         ]
@@ -1678,6 +1695,7 @@ async fn eval2_ask_two_calls_agree_with_the_ledger_and_price_linearly() {
             usage_chunk_full(7282, 6396, 71424, 4744),
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ],
     ]));
@@ -1809,6 +1827,7 @@ async fn ask_usage_reports_exactly_the_calls_that_sent_usage() {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::ToolUse,
+            explicit_terminal: true,
         },
     ];
     let script = vec![
@@ -1821,6 +1840,7 @@ async fn ask_usage_reports_exactly_the_calls_that_sent_usage() {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
             // OpenAI-style streams send usage after the stop reason.
             usage_chunk(5, 7, None),
@@ -1853,6 +1873,7 @@ async fn ask_usage_reports_exactly_the_calls_that_sent_usage() {
         usage_chunk(0, 0, None),
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
     ]];
     let opts = make_opts_with_format("test", OutputFormat::Json);
@@ -1900,6 +1921,7 @@ async fn p0_13_1b_g3_stream_ndjson_and_midstream_error() {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
     ]));
     let mut opts = make_opts_with_format("test", OutputFormat::StreamJson);
@@ -2190,6 +2212,7 @@ async fn p0_13_1b_g4_schema_fingerprint() {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
     ]));
     let mut opts = make_opts_with_format("test", OutputFormat::Json);
@@ -2283,6 +2306,7 @@ async fn p0_13_1b_g5_snake_case_lint() {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
     ]));
 
@@ -2330,6 +2354,7 @@ async fn p0_13_1b_final_message_json() {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
     ]));
     let mut opts = make_opts_with_format("test", OutputFormat::Json);
@@ -2371,6 +2396,7 @@ async fn p1_13_1b_g7_empty_response() {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
     ]));
     let mut opts = make_opts_with_format("test", OutputFormat::Json);
@@ -2398,6 +2424,7 @@ async fn p1_13_1b_g8_escaping() {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
     ]));
     let opts = make_opts_with_format("test", OutputFormat::Json);
@@ -2651,6 +2678,7 @@ impl StreamingProvider for ProposePlanProvider {
             });
             v.push(StreamChunk::TurnComplete {
                 stop_reason: StopReason::ToolUse,
+                explicit_terminal: true,
             });
             v
         } else {
@@ -2661,6 +2689,7 @@ impl StreamingProvider for ProposePlanProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ]
         };
@@ -2730,6 +2759,7 @@ async fn p0_13_1c_always_present() {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
     ]));
     let opts = make_opts_with_format("test", OutputFormat::Json);
@@ -2761,6 +2791,7 @@ async fn p0_13_1c_no_plan_fallback() {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
     ]));
 
@@ -2907,6 +2938,7 @@ async fn p0_13_1c_read_only() {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
     ]));
     let opts = make_dry_run_opts("test read only", OutputFormat::Text);
@@ -3076,6 +3108,7 @@ async fn p0_13_1c_last_plan_wins() {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::ToolUse,
+                        explicit_terminal: true,
                     },
                 ]
             } else if n == 1 {
@@ -3087,6 +3120,7 @@ async fn p0_13_1c_last_plan_wins() {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::ToolUse,
+                        explicit_terminal: true,
                     },
                 ]
             } else {
@@ -3097,6 +3131,7 @@ async fn p0_13_1c_last_plan_wins() {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 ]
             };
@@ -3181,6 +3216,7 @@ async fn p0_13_1c_addendum_present() {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ];
             Ok(Box::pin(stream::iter(chunks)))
@@ -3409,6 +3445,7 @@ async fn p0_13_1c_final_message_only_dry_run() {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
     ]));
     let mut opts = make_dry_run_opts("plan refactor", OutputFormat::Text);
@@ -3446,6 +3483,7 @@ async fn p0_13_1c_13_1b_regression() {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
     ]));
     let opts = make_opts_with_format("test", OutputFormat::Json);
@@ -3629,6 +3667,7 @@ fn eval3_two_call_script() -> Vec<Vec<StreamChunk>> {
             usage_chunk_full(7282, 6396, 71424, 4744),
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ],
     ]
@@ -3858,6 +3897,7 @@ async fn eval3_ask_dry_run_records_its_provider_calls() {
         usage_chunk(100, 7, None),
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
     ]]));
     let mut opts = make_opts_with_format("plan it", OutputFormat::StreamJson);
@@ -3966,6 +4006,7 @@ async fn eval3_ask_keeps_the_row_when_stdout_fails_mid_turn() {
         usage_chunk(100, 7, None),
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
     ]]));
     let opts = make_opts_with_format("test", OutputFormat::StreamJson);
@@ -3997,6 +4038,7 @@ async fn eval3_ask_starts_no_provider_call_after_it_gives_up() {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::ToolUse,
+            explicit_terminal: true,
         },
     ]]);
     let provider = Arc::new(provider);
@@ -4127,6 +4169,7 @@ async fn eval3_ask_cancels_the_turn_before_it_releases_the_boundary() {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::ToolUse,
+                explicit_terminal: true,
             },
         ],
         vec![
@@ -4136,6 +4179,7 @@ async fn eval3_ask_cancels_the_turn_before_it_releases_the_boundary() {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ],
     ]));
@@ -4267,6 +4311,7 @@ async fn fr41_ask_system_prompt_is_the_bare_persona_with_skills_on_disk() {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ])))
         }

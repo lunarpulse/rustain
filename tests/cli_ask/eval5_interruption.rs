@@ -187,6 +187,7 @@ fn text(content: &str) -> StreamChunk {
 fn end() -> StreamChunk {
     StreamChunk::TurnComplete {
         stop_reason: StopReason::EndTurn,
+        explicit_terminal: true,
     }
 }
 
@@ -215,6 +216,7 @@ fn with_tool(usage: StreamChunk) -> Vec<StreamChunk> {
         usage,
         StreamChunk::TurnComplete {
             stop_reason: StopReason::ToolUse,
+            explicit_terminal: true,
         },
     ]
 }

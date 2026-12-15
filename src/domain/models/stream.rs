@@ -14,6 +14,19 @@ pub enum StopReason {
     Cancelled,
 }
 
+impl StopReason {
+    /// The reason a consumer may act on: a reason the provider did not itself
+    /// terminate with (`explicit_terminal == false`) is never a completion, so
+    /// it reads as `Cancelled`.
+    pub fn when_explicit(self, explicit_terminal: bool) -> Self {
+        if explicit_terminal {
+            self
+        } else {
+            Self::Cancelled
+        }
+    }
+}
+
 /// A single chunk in a streaming response from a provider.
 /// The adapter converts wire-format events into these domain chunks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,8 +73,26 @@ pub enum StreamChunk {
     Blocked {
         content: String,
     },
+    /// End of one model response.
+    ///
+    /// `explicit_terminal` is set ONLY by a provider decoder that read the
+    /// provider's own affirmative terminal record (a stop reason on
+    /// `message_stop`, a recognised `finish_reason` or `[DONE]`, `done:true`, a
+    /// consistent `response.completed`, a Gemini `STOP`). A completion the
+    /// runtime inferred (end of stream, abort, an empty tool-use) carries
+    /// `false`. A consumer treats a reply as complete only when the flag is set
+    /// and the stop reason is `EndTurn` or `ToolUse`; see [`StreamChunk::completes_reply`].
+    ///
+    /// Wire: a chunk that was accepted as explicit omits the field, and a chunk
+    /// without it (a journal or peer written before the field existed) reads as
+    /// explicit, because only an already accepted chunk was ever journaled or relayed.
     TurnComplete {
         stop_reason: StopReason,
+        #[serde(
+            default = "explicit_terminal_default",
+            skip_serializing_if = "is_explicit_terminal"
+        )]
+        explicit_terminal: bool,
     },
     Usage {
         usage: UsageInfo,
@@ -96,7 +127,55 @@ pub enum StreamChunk {
     // ContextWindowUpdate { context_window: u32 },
 }
 
+fn explicit_terminal_default() -> bool {
+    true
+}
+
+fn is_explicit_terminal(explicit: &bool) -> bool {
+    *explicit
+}
+
 impl StreamChunk {
+    /// A completion read from the provider's own terminal record.
+    pub fn provider_terminal(stop_reason: StopReason) -> Self {
+        Self::TurnComplete {
+            stop_reason,
+            explicit_terminal: true,
+        }
+    }
+
+    /// A completion the runtime inferred (never a provider's own word).
+    pub fn inferred_terminal(stop_reason: StopReason) -> Self {
+        Self::TurnComplete {
+            stop_reason,
+            explicit_terminal: false,
+        }
+    }
+
+    /// The stop reason of a terminal chunk as a consumer must read it: an
+    /// inferred (non-explicit) terminal is `Cancelled`, whatever it carries.
+    pub fn effective_stop_reason(&self) -> Option<StopReason> {
+        match self {
+            Self::TurnComplete {
+                stop_reason,
+                explicit_terminal,
+            } => Some(stop_reason.clone().when_explicit(*explicit_terminal)),
+            _ => None,
+        }
+    }
+
+    /// Whether this chunk proves the response completed: the provider's own
+    /// terminal record with a reason that finishes a reply or hands off tools.
+    pub fn completes_reply(&self) -> bool {
+        matches!(
+            self,
+            Self::TurnComplete {
+                stop_reason: StopReason::EndTurn | StopReason::ToolUse,
+                explicit_terminal: true,
+            }
+        )
+    }
+
     /// Proposal arguments and results belong to the operator review surface,
     /// not the tier-agnostic observer stream. Provider replay state and
     /// runtime-only accounting are likewise excluded from observers.
@@ -353,5 +432,46 @@ mod tests {
         assert!(rendered.contains("scoped: true"), "{rendered}");
         assert!(!rendered.contains("0123456789abcdef"), "{rendered}");
         assert!(!rendered.contains("ENC-private"), "{rendered}");
+    }
+
+    /// Wire compatibility with v0.8.0 (protocol 17): its frames carry no `explicitTerminal`
+    /// and read as explicit; an explicit chunk serializes exactly as v0.8.0 did; only an
+    /// inferred terminal adds the field (an unknown field to a v0.8.0 reader, which ignores it).
+    #[test]
+    fn the_explicit_terminal_field_is_additive_on_the_wire() {
+        use super::{StopReason, StreamChunk};
+        let old: StreamChunk =
+            serde_json::from_value(json!({"turnComplete": {"stop_reason": "endTurn"}})).unwrap();
+        assert!(old.completes_reply());
+        assert_eq!(
+            serde_json::to_value(StreamChunk::provider_terminal(StopReason::EndTurn)).unwrap(),
+            json!({"turnComplete": {"stop_reason": "endTurn"}})
+        );
+        let inferred =
+            serde_json::to_value(StreamChunk::inferred_terminal(StopReason::Cancelled)).unwrap();
+        assert_eq!(
+            inferred,
+            json!({"turnComplete": {"stop_reason": "cancelled", "explicit_terminal": false}})
+        );
+        let back: StreamChunk = serde_json::from_value(inferred).unwrap();
+        assert_eq!(back.effective_stop_reason(), Some(StopReason::Cancelled));
+        assert!(!back.completes_reply());
+        // Every pinned journal line decodes as before.
+        for fixture in [
+            include_str!("../../../tests/fixtures/conformance/interleaved_streaming.jsonl"),
+            include_str!("../../../tests/fixtures/regression/concat_prose_2026_04_22.jsonl"),
+        ] {
+            for line in fixture.lines().filter(|l| l.contains("turnComplete")) {
+                let value: serde_json::Value = serde_json::from_str(line).unwrap();
+                let chunk = value.get("chunk").cloned().unwrap_or(value);
+                let decoded: Result<StreamChunk, _> = serde_json::from_value(chunk);
+                if let Ok(StreamChunk::TurnComplete {
+                    explicit_terminal, ..
+                }) = decoded
+                {
+                    assert!(explicit_terminal, "{line}");
+                }
+            }
+        }
     }
 }

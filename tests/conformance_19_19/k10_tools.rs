@@ -57,6 +57,7 @@ impl StreamingProvider for ToolProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::ToolUse,
+                    explicit_terminal: true,
                 },
             ],
             1 => match self.terminal {
@@ -67,6 +68,7 @@ impl StreamingProvider for ToolProvider {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 ],
                 ToolTerminal::Error => vec![StreamChunk::Error {
@@ -74,6 +76,7 @@ impl StreamingProvider for ToolProvider {
                 }],
                 ToolTerminal::Cancelled => vec![StreamChunk::TurnComplete {
                     stop_reason: StopReason::Cancelled,
+                    explicit_terminal: true,
                 }],
                 ToolTerminal::Eof => Vec::new(),
             },
@@ -85,6 +88,7 @@ impl StreamingProvider for ToolProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::ToolUse,
+                    explicit_terminal: true,
                 },
             ],
             _ => vec![
@@ -94,6 +98,7 @@ impl StreamingProvider for ToolProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ],
         };
@@ -238,6 +243,7 @@ impl StreamingProvider for PermissionProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::ToolUse,
+                    explicit_terminal: true,
                 },
             ]
         } else {
@@ -248,6 +254,7 @@ impl StreamingProvider for PermissionProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ]
         };

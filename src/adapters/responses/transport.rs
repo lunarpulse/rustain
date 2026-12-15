@@ -704,8 +704,8 @@ impl<H: Host, W: Wire> StreamState<H, W> {
                 matches!(
                     chunk,
                     StreamChunk::TurnComplete {
-                        stop_reason: StopReason::EndTurn
-                    }
+                        stop_reason: StopReason::EndTurn,
+                        explicit_terminal: true,}
                 )
             })
             && !terminal_batch.iter().any(
@@ -726,7 +726,7 @@ impl<H: Host, W: Wire> StreamState<H, W> {
                 continue;
             }
             let texts = self.ctx.policy.texts();
-            let received = tokio::select! {biased;()=self.ctx.cancel.cancelled()=>{self.finished=true;self.response.take();return Some(StreamChunk::TurnComplete{stop_reason:StopReason::Cancelled});},value=tokio::time::timeout_at(self.deadline,self.response.as_mut().expect("live response").chunk())=>value};
+            let received = tokio::select! {biased;()=self.ctx.cancel.cancelled()=>{self.finished=true;self.response.take();return Some(StreamChunk::inferred_terminal(StopReason::Cancelled));},value=tokio::time::timeout_at(self.deadline,self.response.as_mut().expect("live response").chunk())=>value};
             let mut failure = None;
             let (frames, eof) = match received {
                 Ok(Ok(Some(bytes))) => (self.buffer.feed(&bytes), false),
@@ -915,9 +915,8 @@ impl<H: Host, W: Wire> StreamState<H, W> {
 
     fn finish_cancelled(&mut self) {
         self.finished = true;
-        self.pending.push_back(StreamChunk::TurnComplete {
-            stop_reason: StopReason::Cancelled,
-        });
+        self.pending
+            .push_back(StreamChunk::inferred_terminal(StopReason::Cancelled));
     }
 }
 
@@ -1425,6 +1424,90 @@ mod tests {
             0,
             "finished streams leave no stale token"
         );
+    }
+
+    /// Completion fidelity through the real transport: only a terminal event with a status
+    /// consistent with its type completes; EOF, an unreadable frame, an unfinished status and
+    /// after committed output end in an error and NO completion.
+    #[tokio::test]
+    async fn only_a_consistent_terminal_event_completes_the_stream() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        async fn chunks(body: String) -> Vec<StreamChunk> {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/responses"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .mount(&server)
+                .await;
+            let host = TestHost::new(runtime_handle());
+            let cancel = host.abort_slot().arm();
+            let resolved = host.handle.current().await.unwrap();
+            within(
+                within(stream(
+                    host,
+                    &format!("{}/responses", server.uri()),
+                    cancel,
+                    resolved,
+                    TestWire(Dialect::Generic),
+                    vec![user("hi")],
+                    options("m"),
+                ))
+                .await
+                .unwrap()
+                .collect::<Vec<_>>(),
+            )
+            .await
+        }
+        let delta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n";
+        let completed = |status: &str| {
+            format!(
+                "data: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"{status}\"}}}}\n\n"
+            )
+        };
+        let terminals = |chunks: &[StreamChunk]| {
+            chunks
+                .iter()
+                .filter_map(|c| match c {
+                    StreamChunk::TurnComplete {
+                        stop_reason,
+                        explicit_terminal,
+                    } => Some((stop_reason.clone(), *explicit_terminal)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let errored = |chunks: &[StreamChunk]| {
+            chunks
+                .iter()
+                .any(|c| matches!(c, StreamChunk::Error { .. }))
+        };
+
+        let done = chunks(format!("{delta}{}", completed("completed"))).await;
+        assert_eq!(terminals(&done), [(StopReason::EndTurn, true)], "{done:?}");
+        assert!(!errored(&done), "{done:?}");
+
+        // Output, then the body ends: a truncated stream.
+        let cut = chunks(delta.to_owned()).await;
+        assert!(terminals(&cut).is_empty(), "{cut:?}");
+        assert!(errored(&cut), "{cut:?}");
+
+        // Output, then an unreadable frame, then a terminal event that must never count.
+        let broken = chunks(format!(
+            "{delta}data: {{\"type\":\n\n{}",
+            completed("completed")
+        ))
+        .await;
+        assert!(terminals(&broken).is_empty(), "{broken:?}");
+        assert!(errored(&broken), "{broken:?}");
+
+        // An unfinished or unknown status in a terminal event is not a completion.
+        for status in ["in_progress", "queued", "novel"] {
+            let chunks = chunks(format!("{delta}{}", completed(status))).await;
+            assert!(terminals(&chunks).is_empty(), "{status}: {chunks:?}");
+            assert!(errored(&chunks), "{status}: {chunks:?}");
+        }
     }
 
     #[tokio::test]

@@ -61,6 +61,7 @@ impl StreamingProvider for CountingProvider {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ])
         .boxed())

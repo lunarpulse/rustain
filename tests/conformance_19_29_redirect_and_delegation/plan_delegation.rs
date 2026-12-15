@@ -678,6 +678,7 @@ impl StreamingProvider for ScriptedChildProvider {
                 .collect();
             chunks.push(StreamChunk::TurnComplete {
                 stop_reason: StopReason::ToolUse,
+                explicit_terminal: true,
             });
             Ok(futures::stream::iter(chunks).boxed())
         } else {
@@ -699,6 +700,7 @@ impl StreamingProvider for ScriptedChildProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ])
             .boxed())

@@ -109,6 +109,7 @@ impl StreamingProvider for RecordingProvider {
         Ok(Box::pin(futures::stream::iter(vec![
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ])))
     }

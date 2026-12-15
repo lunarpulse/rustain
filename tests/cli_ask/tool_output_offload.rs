@@ -249,6 +249,7 @@ fn tool_uses(calls: &[(&str, &str, serde_json::Value)]) -> Vec<StreamChunk> {
         .collect();
     chunks.push(StreamChunk::TurnComplete {
         stop_reason: StopReason::ToolUse,
+        explicit_terminal: true,
     });
     chunks
 }
@@ -261,6 +262,7 @@ fn done() -> Vec<StreamChunk> {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
     ]
 }

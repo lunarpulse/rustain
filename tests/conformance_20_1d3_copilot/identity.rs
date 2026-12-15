@@ -915,7 +915,8 @@ fn assert_empty_turn(chunks: &[StreamChunk], route: &str) {
         chunks.iter().any(|chunk| matches!(
             chunk,
             StreamChunk::TurnComplete {
-                stop_reason: StopReason::EndTurn
+                stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             }
         )),
         "{route}: the empty turn completes: {chunks:?}"

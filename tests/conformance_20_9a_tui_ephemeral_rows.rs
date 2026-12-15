@@ -108,6 +108,7 @@ async fn ingress_fences_enqueued_old_chunks_and_preserves_other_owners() {
         &mut reducer,
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
         &clock,
     );
@@ -125,6 +126,7 @@ async fn ingress_fences_enqueued_old_chunks_and_preserves_other_owners() {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::ToolUse,
+            explicit_terminal: true,
         },
         StreamChunk::ToolResult {
             id: "finished".into(),
@@ -191,9 +193,11 @@ async fn ingress_fences_enqueued_old_chunks_and_preserves_other_owners() {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::MaxTokens,
+            explicit_terminal: true,
         },
     ] {
         send(&old, "a", chunk);
@@ -210,7 +214,8 @@ async fn ingress_fences_enqueued_old_chunks_and_preserves_other_owners() {
         queued.last(),
         Some(AppEvent::LocalProviderChunk {
             chunk: StreamChunk::TurnComplete {
-                stop_reason: StopReason::EndTurn
+                stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
             ..
         })
@@ -284,6 +289,7 @@ async fn ingress_fences_enqueued_old_chunks_and_preserves_other_owners() {
         "other",
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
     );
     drop(other);
@@ -296,6 +302,7 @@ async fn ingress_fences_enqueued_old_chunks_and_preserves_other_owners() {
         "a",
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
     );
     drop(replacement);
@@ -368,9 +375,11 @@ async fn new_tab_background_rejects_all_old_chunk_kinds_before_side_effects() {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::MaxTokens,
+            explicit_terminal: true,
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
     ];
     for chunk in stale {
@@ -385,7 +394,8 @@ async fn new_tab_background_rejects_all_old_chunk_kinds_before_side_effects() {
         enqueued.last(),
         Some(AppEvent::LocalProviderChunk {
             chunk: StreamChunk::TurnComplete {
-                stop_reason: StopReason::MaxTokens
+                stop_reason: StopReason::MaxTokens,
+                explicit_terminal: true,
             },
             ..
         })
@@ -421,6 +431,7 @@ async fn new_tab_background_rejects_all_old_chunk_kinds_before_side_effects() {
         &new_owner,
         StreamChunk::TurnComplete {
             stop_reason: StopReason::MaxTokens,
+            explicit_terminal: true,
         },
     );
     drop(current);
@@ -624,6 +635,7 @@ async fn conversation_owned_interrupt_and_quit_stop_only_their_tasks() {
                 &b,
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             );
             drop(senders.remove(1));
@@ -1017,8 +1029,8 @@ async fn real_submission_excludes_cancelled_display_from_next_request_and_rebuil
                 let terminal = matches!(
                     &chunk,
                     StreamChunk::TurnComplete {
-                        stop_reason: StopReason::EndTurn
-                    }
+                        stop_reason: StopReason::EndTurn,
+                        explicit_terminal: true,}
                 );
                 reduce(&mut reducer, chunk, &clock);
                 if cancel_here {

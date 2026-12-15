@@ -4519,7 +4519,7 @@ pub async fn run(
                         #[cfg(feature = "session-visit")]
                         let owned_completion = completed_model.is_some();
                         let bg_failed = turn_lifecycle.settled_failed();
-                        if matches!(&chunk, StreamChunk::TurnComplete { stop_reason: crate::domain::models::StopReason::Cancelled }) {
+                        if matches!(&chunk, StreamChunk::TurnComplete { stop_reason: crate::domain::models::StopReason::Cancelled, .. }) {
                             if conversation_id == conversation.id {
                                 turn_lifecycle.interrupt_active(&mut tab_manager, &mut conversation, &mut streaming, &mut state.pending_resolved_model);
                                 state.status = StatusState::Idle;
@@ -7640,7 +7640,9 @@ async fn generate_title(
     };
 
     let stream = provider.stream_completion(messages, options).await?;
-    let title = crate::domain::services::streaming_collect::collect_text(stream).await?;
+    let title =
+        crate::domain::services::streaming_collect::collect_text_allowing_truncation(stream)
+            .await?;
 
     // Post-process: trim, strip surrounding quotes, enforce 60-char max
     let title = post_process_title(&title);

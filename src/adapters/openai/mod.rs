@@ -2222,7 +2222,7 @@ mod open_tests {
                     StreamChunk::ToolUse { id, name, input } => {
                         format!("U:{id}:{name}:{input}")
                     }
-                    StreamChunk::TurnComplete { stop_reason } => format!("END:{stop_reason:?}"),
+                    StreamChunk::TurnComplete { stop_reason, .. } => format!("END:{stop_reason:?}"),
                     other => panic!("unexpected chunk {other:?}"),
                 })
                 .collect()

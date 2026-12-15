@@ -104,27 +104,56 @@ impl OpenAiStreamTransformer {
     /// `ToolUse`: a tool call always means "execute and continue" (omp
     /// openai-completions promotes `stop` → `toolUse`).
     fn finish(&mut self, reason: StopReason, chunks: &mut Vec<StreamChunk>) {
+        self.finish_with(reason, false, chunks);
+    }
+
+    /// `without_reason`: the end came from `[DONE]` alone, with no `finish_reason`. Tool
+    /// arguments that do not parse then belong to a call the stream cut off, so the stream
+    /// fails instead of running the call with an empty input. Under a `finish_reason` the
+    /// arguments are the model's complete output and keep the lenient empty-input fallback.
+    fn finish_with(
+        &mut self,
+        reason: StopReason,
+        without_reason: bool,
+        chunks: &mut Vec<StreamChunk>,
+    ) {
         self.finished = true;
         let mut tools: Vec<_> = self.active_tools.drain().collect();
         tools.sort_unstable_by_key(|(index, _)| *index);
         let called = !tools.is_empty();
+        let mut calls = Vec::with_capacity(tools.len());
         for (_, tool) in tools {
-            let input = serde_json::from_str(&tool.arguments_json).unwrap_or_else(|e| {
-                tracing::warn!(category = ?e.classify(), "Failed to parse tool arguments JSON");
-                serde_json::Value::Object(serde_json::Map::new())
-            });
-            chunks.push(StreamChunk::ToolUse {
+            let input = match serde_json::from_str(&tool.arguments_json) {
+                Ok(input) => input,
+                Err(_) if tool.arguments_json.trim().is_empty() => {
+                    serde_json::Value::Object(serde_json::Map::new())
+                }
+                Err(e) if without_reason => {
+                    tracing::warn!(category = ?e.classify(), "Failed to parse tool arguments JSON");
+                    self.failed = true;
+                    chunks.push(StreamChunk::Error {
+                        content: "A tool call in the response stream was cut off".to_owned(),
+                    });
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(category = ?e.classify(), "Failed to parse tool arguments JSON");
+                    serde_json::Value::Object(serde_json::Map::new())
+                }
+            };
+            calls.push(StreamChunk::ToolUse {
                 id: tool.id,
                 name: tool.name,
                 input,
             });
         }
+        chunks.extend(calls);
         let stop_reason = if called && reason == StopReason::EndTurn {
             StopReason::ToolUse
         } else {
             reason
         };
-        chunks.push(StreamChunk::TurnComplete { stop_reason });
+        chunks.push(StreamChunk::provider_terminal(stop_reason));
     }
 
     /// An error the provider sent inside the stream: a payload whose decoded
@@ -179,7 +208,7 @@ impl OpenAiStreamTransformer {
                 chunks.push(StreamChunk::AccountingUsage { usage });
             }
             if self.output && !self.finished {
-                self.finish(StopReason::EndTurn, &mut chunks);
+                self.finish_with(StopReason::EndTurn, true, &mut chunks);
             }
             return chunks;
         }
@@ -211,6 +240,23 @@ impl OpenAiStreamTransformer {
                     column = e.column(),
                     "Failed to parse OpenAI SSE event data"
                 );
+                // A frame that is not JSON, or is a chunk with choices that does not read as
+                // one, may have held text, a tool call or the finish reason: the stream fails
+                // instead of completing without it. A JSON event without choices (a
+                // keepalive, a usage-only frame missing a counter) stays ignorable.
+                let may_carry_output = value.as_ref().is_none_or(|v| {
+                    v["choices"]
+                        .as_array()
+                        .is_some_and(|choices| !choices.is_empty())
+                        || (v.get("choices").is_some() && !v["choices"].is_array())
+                });
+                if may_carry_output {
+                    self.failed = true;
+                    self.active_tools.clear();
+                    return vec![StreamChunk::Error {
+                        content: "An unreadable frame in the response stream".to_owned(),
+                    }];
+                }
                 return vec![];
             }
         };
@@ -317,6 +363,7 @@ impl OpenAiStreamTransformer {
                         self.finished = true;
                         chunks.push(StreamChunk::TurnComplete {
                             stop_reason: StopReason::MaxTokens,
+                            explicit_terminal: true,
                         });
                     }
                     // `content_filter` (a refusal-like stop) and any unknown reason are not a
@@ -326,6 +373,7 @@ impl OpenAiStreamTransformer {
                         self.finished = true;
                         chunks.push(StreamChunk::TurnComplete {
                             stop_reason: StopReason::Cancelled,
+                            explicit_terminal: true,
                         });
                     }
                 }
@@ -571,7 +619,8 @@ mod tests {
             chunks.iter().any(|c| matches!(
                 c,
                 StreamChunk::TurnComplete {
-                    stop_reason: crate::domain::models::StopReason::ToolUse
+                    stop_reason: crate::domain::models::StopReason::ToolUse,
+                    explicit_terminal: true,
                 }
             )),
             "expected TurnComplete with ToolUse stop reason"
@@ -628,7 +677,8 @@ mod tests {
             chunks.iter().any(|c| matches!(
                 c,
                 StreamChunk::TurnComplete {
-                    stop_reason: crate::domain::models::StopReason::ToolUse
+                    stop_reason: crate::domain::models::StopReason::ToolUse,
+                    explicit_terminal: true,
                 }
             )),
             "expected TurnComplete with ToolUse stop reason"
@@ -672,7 +722,8 @@ mod tests {
             chunks.iter().any(|c| matches!(
                 c,
                 StreamChunk::TurnComplete {
-                    stop_reason: crate::domain::models::StopReason::ToolUse
+                    stop_reason: crate::domain::models::StopReason::ToolUse,
+                    explicit_terminal: true,
                 }
             )),
             "expected TurnComplete with ToolUse stop reason"
@@ -705,7 +756,8 @@ mod tests {
             chunks.iter().any(|c| matches!(
                 c,
                 StreamChunk::TurnComplete {
-                    stop_reason: crate::domain::models::StopReason::ToolUse
+                    stop_reason: crate::domain::models::StopReason::ToolUse,
+                    explicit_terminal: true,
                 }
             )),
             "terminal tool_calls still completes the turn"
@@ -795,7 +847,9 @@ mod tests {
             .filter_map(|chunk| match chunk {
                 StreamChunk::Text { content, .. } => Some(format!("text:{content}")),
                 StreamChunk::ToolUse { id, input, .. } => Some(format!("tool:{id}:{input}")),
-                StreamChunk::TurnComplete { stop_reason } => Some(format!("stop:{stop_reason:?}")),
+                StreamChunk::TurnComplete { stop_reason, .. } => {
+                    Some(format!("stop:{stop_reason:?}"))
+                }
                 _ => None,
             })
             .collect()
@@ -942,7 +996,8 @@ mod tests {
             matches!(
                 &chunks[1],
                 StreamChunk::TurnComplete {
-                    stop_reason: StopReason::EndTurn
+                    stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 }
             ),
             "{chunks:?}"
@@ -1187,7 +1242,13 @@ mod tests {
     fn the_parse_warning_never_logs_the_bearer() {
         let mut t = bound();
         let split = format!("{{\"choices\":[ {}\u{1b}[0m{}", &TOKEN[..6], &TOKEN[6..]);
-        assert!(t.transform(&data_frame(&split)).is_empty());
+        // An unreadable frame is a stream error with fixed text: no part of the frame.
+        let chunks = t.transform(&data_frame(&split));
+        assert!(
+            matches!(chunks.as_slice(), [StreamChunk::Error { content }]
+                if !content.contains(&TOKEN[..6])),
+            "{chunks:?}"
+        );
         assert!(logs_contain("Failed to parse OpenAI SSE event data"));
         assert!(!logs_contain(TOKEN));
         assert!(!logs_contain(&TOKEN[..6]), "no part of the frame is logged");
@@ -1199,15 +1260,20 @@ mod tests {
     #[tracing_test::traced_test]
     #[test]
     fn an_ansi_prefix_cannot_push_a_credential_across_a_cut() {
-        let mut t = bound();
         // The credential starts at character 4,090 of the raw payload (77) or far past it.
         for pad in [77, 5000] {
+            let mut t = bound();
             let payload = format!(
                 "{{\"choices\":[ {}{}{TOKEN}",
                 "\u{1b}[0m".repeat(1000),
                 "x".repeat(pad)
             );
-            assert!(t.transform(&data_frame(&payload)).is_empty());
+            let chunks = t.transform(&data_frame(&payload));
+            assert!(
+                matches!(chunks.as_slice(), [StreamChunk::Error { content }]
+                    if !content.contains("SECRET")),
+                "{chunks:?}"
+            );
         }
         assert!(logs_contain("Failed to parse OpenAI SSE event data"));
         assert!(
@@ -1293,5 +1359,153 @@ mod tests {
             [StreamChunk::Error { .. }]
         ));
         assert_eq!(FALLBACK_PARSES.with(|n| n.get()), before + 1);
+    }
+}
+
+/// Completion fidelity: the decoder completes only from a recognised `finish_reason` or the
+/// protocol's `[DONE]`; EOF, an unreadable chunk and a cut-off tool call never complete a turn.
+#[cfg(test)]
+mod completion_fidelity {
+    use super::*;
+
+    fn frame(data: &str) -> SseFrame {
+        SseFrame {
+            event: String::new(),
+            data: data.to_string(),
+        }
+    }
+
+    fn text(content: &str) -> String {
+        serde_json::json!({"object":"chat.completion.chunk","choices":[
+            {"index":0,"delta":{"content":content},"finish_reason":null}]})
+        .to_string()
+    }
+
+    fn finish(reason: &str) -> String {
+        serde_json::json!({"object":"chat.completion.chunk","choices":[
+            {"index":0,"delta":{},"finish_reason":reason}]})
+        .to_string()
+    }
+
+    fn tool(arguments: &str) -> String {
+        serde_json::json!({"object":"chat.completion.chunk","choices":[
+            {"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function",
+            "function":{"name":"read","arguments":arguments}}]},"finish_reason":null}]})
+        .to_string()
+    }
+
+    fn run(frames: &[&str]) -> Vec<StreamChunk> {
+        let mut t = OpenAiStreamTransformer::new();
+        frames.iter().flat_map(|f| t.transform(&frame(f))).collect()
+    }
+
+    fn terminals(chunks: &[StreamChunk]) -> Vec<(StopReason, bool)> {
+        chunks
+            .iter()
+            .filter_map(|c| match c {
+                StreamChunk::TurnComplete {
+                    stop_reason,
+                    explicit_terminal,
+                } => Some((stop_reason.clone(), *explicit_terminal)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn errors(chunks: &[StreamChunk]) -> usize {
+        chunks
+            .iter()
+            .filter(|c| matches!(c, StreamChunk::Error { .. }))
+            .count()
+    }
+
+    #[test]
+    fn a_recognised_finish_reason_or_done_is_an_explicit_completion() {
+        let (hi, stop, calls, length) = (
+            text("hi"),
+            finish("stop"),
+            finish("tool_calls"),
+            finish("length"),
+        );
+        assert_eq!(
+            terminals(&run(&[&hi, &stop, "[DONE]"])),
+            [(StopReason::EndTurn, true)]
+        );
+        assert_eq!(
+            terminals(&run(&[&tool("{}"), &calls])),
+            [(StopReason::ToolUse, true)]
+        );
+        assert_eq!(
+            terminals(&run(&[&hi, &length])),
+            [(StopReason::MaxTokens, true)]
+        );
+        assert_eq!(
+            terminals(&run(&[&hi, "[DONE]"])),
+            [(StopReason::EndTurn, true)],
+            "[DONE] is the protocol's own terminal"
+        );
+    }
+
+    #[test]
+    fn a_truncated_stream_yields_no_completion() {
+        let hi = text("partial");
+        let empty = finish("");
+        for frames in [vec![hi.as_str()], vec![hi.as_str(), empty.as_str()], vec![]] {
+            assert!(terminals(&run(&frames)).is_empty(), "{frames:?}");
+        }
+        // [DONE] with no output at all completes nothing either.
+        assert!(terminals(&run(&["[DONE]"])).is_empty());
+    }
+
+    #[test]
+    fn a_malformed_chunk_is_a_stream_error_and_nothing_completes_after_it() {
+        let (hi, stop) = (text("hi"), finish("stop"));
+        for broken in [
+            r#"{"choices":[{"index":0,"delta":{"content":"cut"#,
+            "not json at all",
+            r#"{"choices":"not a list"}"#,
+        ] {
+            let chunks = run(&[&hi, broken, &stop, "[DONE]"]);
+            assert_eq!(errors(&chunks), 1, "{broken}: {chunks:?}");
+            assert!(terminals(&chunks).is_empty(), "{broken}: {chunks:?}");
+        }
+        // A well-formed JSON event that is not a chunk stays ignorable.
+        let chunks = run(&[&hi, r#"{"object":"keepalive"}"#, &stop]);
+        assert_eq!(errors(&chunks), 0);
+        assert_eq!(terminals(&chunks), [(StopReason::EndTurn, true)]);
+    }
+
+    #[test]
+    fn unknown_and_filtered_reasons_are_not_completed_replies() {
+        let hi = text("hi");
+        for reason in ["content_filter", "novel_reason", "model_length"] {
+            let chunks = run(&[&hi, &finish(reason), "[DONE]"]);
+            assert_eq!(
+                terminals(&chunks),
+                [(StopReason::Cancelled, true)],
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tool_call_cut_off_before_any_finish_reason_is_an_error_never_an_empty_call() {
+        // `[DONE]` with no finish reason and half a call: the call was cut off.
+        let chunks = run(&[&tool(r#"{"path":"a"#), "[DONE]"]);
+        assert!(
+            !chunks
+                .iter()
+                .any(|c| matches!(c, StreamChunk::ToolUse { .. })),
+            "{chunks:?}"
+        );
+        assert_eq!(errors(&chunks), 1, "{chunks:?}");
+        assert!(terminals(&chunks).is_empty(), "{chunks:?}");
+        // A finish reason ends a complete call; no arguments at all is an empty object.
+        let chunks = run(&[&tool(""), &finish("tool_calls")]);
+        assert!(matches!(
+            &chunks[0],
+            StreamChunk::ToolUse { input, .. } if input == &serde_json::json!({})
+        ));
+        assert_eq!(terminals(&chunks), [(StopReason::ToolUse, true)]);
     }
 }

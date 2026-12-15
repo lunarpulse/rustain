@@ -116,6 +116,7 @@ impl StreamingProvider for ScriptedProvider {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ])
         .boxed())

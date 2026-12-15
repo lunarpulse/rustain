@@ -65,6 +65,7 @@ impl StreamingProvider for Scripted {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::ToolUse,
+                    explicit_terminal: true,
                 },
             ]
         } else {
@@ -75,6 +76,7 @@ impl StreamingProvider for Scripted {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ]
         };

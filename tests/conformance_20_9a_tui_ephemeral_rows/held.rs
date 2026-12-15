@@ -127,11 +127,11 @@ async fn submitted_tab_producers_are_cancelled_by_owner_and_quit_closes_both() {
                 let control = provider_rx.recv().await.unwrap();
                 control.send(text("completed control")).unwrap();
                 control.send(replay("control replay")).unwrap();
-                control.send(StreamChunk::TurnComplete { stop_reason: StopReason::EndTurn }).unwrap();
+                control.send(StreamChunk::TurnComplete { stop_reason: StopReason::EndTurn, explicit_terminal: true,}).unwrap();
                 drop(control);
                 loop {
                     let Some((AppEvent::ProviderChunk { chunk, .. }, _)) = lifecycle.admit(events.recv().await.unwrap()) else { continue };
-                    let terminal = matches!(&chunk, StreamChunk::TurnComplete { stop_reason: StopReason::EndTurn });
+                    let terminal = matches!(&chunk, StreamChunk::TurnComplete { stop_reason: StopReason::EndTurn, explicit_terminal: true,});
                     reduce(&mut tab.reducer, chunk, &*tab.clock);
                     if terminal { break; }
                 }
@@ -152,7 +152,7 @@ async fn submitted_tab_producers_are_cancelled_by_owner_and_quit_closes_both() {
             }
             if index == 0 {
                 stream.send(StreamChunk::ToolUse { id: "finished".into(), name: "echo".into(), input: serde_json::json!({}) }).unwrap();
-                stream.send(StreamChunk::TurnComplete { stop_reason: StopReason::ToolUse }).unwrap();
+                stream.send(StreamChunk::TurnComplete { stop_reason: StopReason::ToolUse, explicit_terminal: true,}).unwrap();
                 // A provider response ends at EOF; ToolUse alone is not EOF.
                 // Close this response so run_turn can execute the real scheduler.
                 drop(stream);
@@ -227,11 +227,11 @@ async fn submitted_tab_producers_are_cancelled_by_owner_and_quit_closes_both() {
         } else {
             assert!(lifecycle.is_live(&ids[1]));
             streams[1].send(text("other finishes")).unwrap();
-            streams[1].send(StreamChunk::TurnComplete { stop_reason: StopReason::EndTurn }).unwrap();
+            streams[1].send(StreamChunk::TurnComplete { stop_reason: StopReason::EndTurn, explicit_terminal: true,}).unwrap();
             drop(streams.remove(1));
             loop {
                 let Some((AppEvent::ProviderChunk { chunk, .. }, _)) = lifecycle.admit(events.recv().await.unwrap()) else { continue };
-                let terminal = matches!(&chunk, StreamChunk::TurnComplete { stop_reason: StopReason::EndTurn });
+                let terminal = matches!(&chunk, StreamChunk::TurnComplete { stop_reason: StopReason::EndTurn, explicit_terminal: true,});
                 let tab = tabs.find_by_conversation_mut(&ids[1]).unwrap();
                 reduce(&mut tab.reducer, chunk, &*tab.clock);
                 if terminal { assert!(tab.reducer.committed_turn.is_some()); break; }
@@ -244,11 +244,11 @@ async fn submitted_tab_producers_are_cancelled_by_owner_and_quit_closes_both() {
             let replacement = provider_rx.recv().await.unwrap();
             replacement.send(text("replacement response")).unwrap();
             replacement.send(replay("replacement replay")).unwrap();
-            replacement.send(StreamChunk::TurnComplete { stop_reason: StopReason::EndTurn }).unwrap();
+            replacement.send(StreamChunk::TurnComplete { stop_reason: StopReason::EndTurn, explicit_terminal: true,}).unwrap();
             drop(replacement);
             loop {
                 let Some((AppEvent::ProviderChunk { chunk, .. }, _)) = lifecycle.admit(events.recv().await.unwrap()) else { continue };
-                let terminal = matches!(&chunk, StreamChunk::TurnComplete { stop_reason: StopReason::EndTurn });
+                let terminal = matches!(&chunk, StreamChunk::TurnComplete { stop_reason: StopReason::EndTurn, explicit_terminal: true,});
                 reduce(&mut tab.reducer, chunk, &*tab.clock);
                 if terminal { break; }
             }

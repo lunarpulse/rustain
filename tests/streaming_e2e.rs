@@ -185,6 +185,7 @@ fn test_e2e_message_to_streaming_response() {
     // Step 4: Turn complete
     let chunk3 = StreamChunk::TurnComplete {
         stop_reason: StopReason::EndTurn,
+        explicit_terminal: true,
     };
     let action3 = apply_chunk_for_tests(
         &mut conversation,

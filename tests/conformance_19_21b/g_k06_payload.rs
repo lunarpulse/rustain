@@ -122,6 +122,7 @@ async fn interleaved_cron_keeps_attached_proposal_on_invoking_conversation() {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::ToolUse,
+            explicit_terminal: true,
         },
     ]);
     writer

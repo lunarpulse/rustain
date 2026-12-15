@@ -562,7 +562,10 @@ pub fn reduce(state: &mut ReducerState, chunk: StreamChunk, clock: &dyn Clock) -
         }
 
         // ── TurnComplete ─────────────────────────────────────────────────
-        StreamChunk::TurnComplete { stop_reason } => match stop_reason {
+        StreamChunk::TurnComplete {
+            stop_reason,
+            explicit_terminal,
+        } => match stop_reason.when_explicit(explicit_terminal) {
             StopReason::ToolUse => {
                 state.ensure_open_turn(clock);
                 state.flush_all(clock);
@@ -570,14 +573,16 @@ pub fn reduce(state: &mut ReducerState, chunk: StreamChunk, clock: &dyn Clock) -
                 // Do NOT commit — turn continues for tool results
                 ChunkAction::TurnContinuing
             }
-            StopReason::EndTurn | StopReason::MaxTokens | StopReason::Cancelled => {
+            stop_reason_now @ (StopReason::EndTurn
+            | StopReason::MaxTokens
+            | StopReason::Cancelled) => {
                 if state.open_turn.is_none() {
                     state.ensure_open_turn(clock);
                 }
                 state.flush_all(clock);
                 state.mark_response();
                 if let Some(turn) = state.open_turn.as_mut() {
-                    turn.stop_reason = Some(stop_reason.clone());
+                    turn.stop_reason = Some(stop_reason_now);
                 }
 
                 // Move the open turn to committed_turn for the caller to drain
@@ -848,6 +853,7 @@ mod tests {
             &mut state,
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::ToolUse,
+                explicit_terminal: true,
             },
             &clock,
         );
@@ -861,6 +867,7 @@ mod tests {
             &mut state,
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
             &clock,
         );
@@ -871,6 +878,39 @@ mod tests {
         assert!(state.committed_turn.is_some());
     }
 
+    /// A terminal the provider did not itself send is never a completed turn: whatever reason
+    /// it carries, the committed turn reads as cancelled and tool use does not continue.
+    #[test]
+    fn an_inferred_terminal_never_commits_a_completed_turn() {
+        for reason in [StopReason::EndTurn, StopReason::MaxTokens] {
+            let (mut state, clock) = make_state(1000);
+            let action = reduce(
+                &mut state,
+                StreamChunk::inferred_terminal(reason.clone()),
+                &clock,
+            );
+            assert!(
+                matches!(action, ChunkAction::TurnComplete { persist: true, .. }),
+                "{reason:?}"
+            );
+            assert_eq!(
+                state
+                    .committed_turn
+                    .as_ref()
+                    .and_then(|t| t.stop_reason.clone()),
+                Some(StopReason::Cancelled),
+                "{reason:?}"
+            );
+        }
+        let (mut state, clock) = make_state(1000);
+        let action = reduce(
+            &mut state,
+            StreamChunk::inferred_terminal(StopReason::ToolUse),
+            &clock,
+        );
+        assert_ne!(action, ChunkAction::TurnContinuing);
+    }
+
     #[test]
     fn reducer_chunk_action_max_tokens_returns_turn_complete() {
         let (mut state, clock) = make_state(1000);
@@ -878,6 +918,7 @@ mod tests {
             &mut state,
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::MaxTokens,
+                explicit_terminal: true,
             },
             &clock,
         );
@@ -894,6 +935,7 @@ mod tests {
             &mut state,
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::Cancelled,
+                explicit_terminal: true,
             },
             &clock,
         );
@@ -947,6 +989,7 @@ mod tests {
                 label: "turn_complete_end_turn",
                 chunks: vec![StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 }],
                 expected: vec![ChunkAction::TurnComplete {
                     persist: true,
@@ -958,6 +1001,7 @@ mod tests {
                 label: "turn_complete_tool_use",
                 chunks: vec![StreamChunk::TurnComplete {
                     stop_reason: StopReason::ToolUse,
+                    explicit_terminal: true,
                 }],
                 expected: vec![ChunkAction::TurnContinuing],
             },
@@ -1052,6 +1096,7 @@ mod tests {
                 label: "turn_complete_max_tokens",
                 chunks: vec![StreamChunk::TurnComplete {
                     stop_reason: StopReason::MaxTokens,
+                    explicit_terminal: true,
                 }],
                 expected: vec![ChunkAction::TurnComplete {
                     persist: true,
@@ -1068,6 +1113,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 ],
                 expected: vec![
@@ -1084,6 +1130,7 @@ mod tests {
                 label: "title_generation_logic",
                 chunks: vec![StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 }],
                 expected: vec![ChunkAction::TurnComplete {
                     persist: true,
@@ -1141,6 +1188,7 @@ mod tests {
             (
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
                 "TurnComplete",
             ),
@@ -1332,6 +1380,7 @@ mod tests {
             &mut state,
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
             &clock,
         );
@@ -1397,6 +1446,7 @@ mod tests {
             &mut state,
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
             &clock,
         );
@@ -1440,6 +1490,7 @@ mod tests {
             &mut state,
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
             &clock,
         );
@@ -1487,6 +1538,7 @@ mod tests {
             &mut state,
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
             &clock,
         );
@@ -1911,6 +1963,7 @@ mod tests {
             &mut state,
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
             &clock,
         );
@@ -2046,7 +2099,7 @@ mod tests {
     }
 
     fn complete(stop_reason: StopReason) -> StreamChunk {
-        StreamChunk::TurnComplete { stop_reason }
+        StreamChunk::provider_terminal(stop_reason)
     }
 
     #[test]

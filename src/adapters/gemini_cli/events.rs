@@ -316,7 +316,7 @@ impl Mapper {
                 session_id: None,
             });
         }
-        out.push(StreamChunk::TurnComplete { stop_reason });
+        out.push(StreamChunk::provider_terminal(stop_reason));
         Finish::Done(out)
     }
 
@@ -835,7 +835,7 @@ mod tests {
 
     fn stop_reason(chunks: &[StreamChunk]) -> Option<StopReason> {
         chunks.iter().find_map(|c| match c {
-            StreamChunk::TurnComplete { stop_reason } => Some(stop_reason.clone()),
+            StreamChunk::TurnComplete { stop_reason, .. } => Some(stop_reason.clone()),
             _ => None,
         })
     }
@@ -1264,7 +1264,8 @@ mod tests {
         assert!(matches!(
             &tail[2],
             StreamChunk::TurnComplete {
-                stop_reason: StopReason::ToolUse
+                stop_reason: StopReason::ToolUse,
+                explicit_terminal: true,
             }
         ));
     }

@@ -173,6 +173,7 @@ impl StreamingProvider for ScriptedProvider {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ])
         .boxed())
@@ -223,6 +224,7 @@ impl StreamingProvider for GatedProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ])
         })

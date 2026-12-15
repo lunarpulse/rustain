@@ -117,11 +117,12 @@ impl StreamingProvider for JobProvider {
                 content: REPLY_CANARY.into(),
                 parent_tool_use_id: None,
             },
-            StreamChunk::TurnComplete { stop_reason },
+            StreamChunk::provider_terminal(stop_reason),
         ];
         if prompt.contains("twice") {
             chunks.push(StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             });
         }
         Ok(futures::stream::iter(chunks).boxed())

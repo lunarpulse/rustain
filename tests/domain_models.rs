@@ -39,6 +39,7 @@ fn test_stream_chunk_tool_use_roundtrip() {
 fn test_stream_chunk_turn_complete_roundtrip() {
     let chunk = StreamChunk::TurnComplete {
         stop_reason: StopReason::EndTurn,
+        explicit_terminal: true,
     };
     let json = serde_json::to_string(&chunk).unwrap();
     let deserialized: StreamChunk = serde_json::from_str(&json).unwrap();

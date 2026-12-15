@@ -6675,8 +6675,8 @@ mod tests {
                     }
                     DaemonFrame::Event(RawEvent {
                         kind:
-                            RawEventKind::Provider(StreamChunk::TurnComplete { stop_reason: StopReason::EndTurn })
-                            | RawEventKind::PeerProvider(StreamChunk::TurnComplete { stop_reason: StopReason::EndTurn }),
+                            RawEventKind::Provider(StreamChunk::TurnComplete { stop_reason: StopReason::EndTurn, explicit_terminal: true,})
+                            | RawEventKind::PeerProvider(StreamChunk::TurnComplete { stop_reason: StopReason::EndTurn, explicit_terminal: true,}),
                         ..
                     }) => break,
                     _ => {}
@@ -6772,8 +6772,8 @@ mod tests {
                                 assert!(!is_error);
                                 results += 1;
                             }
-                            RawEventKind::Provider(StreamChunk::TurnComplete { stop_reason: StopReason::EndTurn })
-                            | RawEventKind::PeerProvider(StreamChunk::TurnComplete { stop_reason: StopReason::EndTurn }) => break,
+                            RawEventKind::Provider(StreamChunk::TurnComplete { stop_reason: StopReason::EndTurn, explicit_terminal: true,})
+                            | RawEventKind::PeerProvider(StreamChunk::TurnComplete { stop_reason: StopReason::EndTurn, explicit_terminal: true,}) => break,
                             _ => {}
                         }
                     }
@@ -6884,7 +6884,7 @@ mod tests {
                             request_id, outcome: crate::domain::models::ApprovalOutcome::Once,
                         }).await.unwrap();
                     }
-                    DaemonFrame::Event(RawEvent { kind: RawEventKind::Provider(StreamChunk::TurnComplete { stop_reason: StopReason::EndTurn }), .. }) => break,
+                    DaemonFrame::Event(RawEvent { kind: RawEventKind::Provider(StreamChunk::TurnComplete { stop_reason: StopReason::EndTurn, explicit_terminal: true,}), .. }) => break,
                     _ => {}
                 }
             }
@@ -7986,6 +7986,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::ToolUse,
+                        explicit_terminal: true,
                     },
                 ]
             } else {
@@ -7996,6 +7997,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 ]
             };
@@ -8067,6 +8069,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 ])
                 .boxed())
@@ -8386,6 +8389,7 @@ mod tests {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ],
         )
@@ -11957,6 +11961,7 @@ mod tests {
                     conversation_id: "queue-test".to_owned(),
                     chunk: StreamChunk::TurnComplete {
                         stop_reason: StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 },
                 &mut assistant_buf,
@@ -12683,6 +12688,7 @@ mod tests {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ];
         let (core, storage) = mock_core(ws, chunks);
@@ -12802,6 +12808,7 @@ mod tests {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ];
         let (core, storage) = mock_core(ws, chunks);
@@ -12887,6 +12894,7 @@ mod tests {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ];
 
@@ -13092,6 +13100,7 @@ mod tests {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ];
         let (core, storage) = mock_core(ws, chunks);
@@ -14709,6 +14718,7 @@ mod tests {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ],
         )
@@ -14839,6 +14849,7 @@ mod tests {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ],
         });
@@ -15276,6 +15287,7 @@ mod tests {
                     conversation_id: "forwarder-reset".to_owned(),
                     chunk: StreamChunk::TurnComplete {
                         stop_reason: StopReason::Cancelled,
+                        explicit_terminal: true,
                     },
                 },
                 &mut assistant_buf,
@@ -15301,6 +15313,7 @@ mod tests {
                     conversation_id: "forwarder-reset".to_owned(),
                     chunk: StreamChunk::TurnComplete {
                         stop_reason: StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 },
                 &mut assistant_buf,
@@ -15395,6 +15408,7 @@ mod tests {
                     release.notified().await;
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::EndTurn,
+                        explicit_terminal: true,
                     }
                 }))
                 .boxed())

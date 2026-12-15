@@ -102,6 +102,7 @@ impl StreamingProvider for Replies {
                 } else {
                     self.later_stop.clone()
                 },
+                explicit_terminal: true,
             },
         ])))
     }

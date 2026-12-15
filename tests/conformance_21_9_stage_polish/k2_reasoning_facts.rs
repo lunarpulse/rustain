@@ -60,6 +60,7 @@ fn tool_result(id: &str) -> StreamChunk {
 fn end(reason: StopReason) -> StreamChunk {
     StreamChunk::TurnComplete {
         stop_reason: reason,
+        explicit_terminal: true,
     }
 }
 

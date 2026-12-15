@@ -424,7 +424,11 @@ impl CronRecorder {
                     save_cron_session(conversation, storage).await;
                 }
             }
-            StreamChunk::TurnComplete { stop_reason } if *stop_reason != StopReason::Cancelled => {
+            // An inferred terminal reads as a cancellation: never a committed reply.
+            StreamChunk::TurnComplete {
+                stop_reason,
+                explicit_terminal: true,
+            } if *stop_reason != StopReason::Cancelled => {
                 if !self.span.is_empty() || !self.calls.is_empty() || !self.replay.is_empty() {
                     let span = self.span.finish();
                     let mut blocks = Vec::with_capacity(self.replay.len() + 2);
@@ -714,10 +718,10 @@ async fn run_job(task: CronJobTask) {
                             tracing::warn!(job = %task.job.name, %content, "cron: turn stream error");
                             errored = true;
                         }
-                        if let StreamChunk::TurnComplete { stop_reason } = &chunk {
-                            if *stop_reason != StopReason::ToolUse {
-                                terminal = Some(stop_reason.clone());
-                            }
+                        if let Some(stop_reason) = chunk.effective_stop_reason()
+                            && stop_reason != StopReason::ToolUse
+                        {
+                            terminal = Some(stop_reason);
                         }
                         recorder
                             .push(&chunk, &mut conversation, task.storage.as_ref())
@@ -1003,6 +1007,7 @@ mod tests {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ])
             .boxed())
@@ -1108,6 +1113,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::ToolUse,
+                        explicit_terminal: true,
                     },
                 ])
                 .boxed())
@@ -1119,6 +1125,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 ])
                 .boxed())
@@ -1180,6 +1187,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::ToolUse,
+                        explicit_terminal: true,
                     },
                 ])
                 .boxed())
@@ -1191,6 +1199,7 @@ mod tests {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 ])
                 .boxed())
@@ -1903,6 +1912,7 @@ prompt = "nope"
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ],
         });
@@ -1973,6 +1983,7 @@ prompt = "nope"
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ],
         });
@@ -2005,6 +2016,79 @@ prompt = "nope"
         assert!(channel.sent.lock().await.is_empty());
     }
 
+    /// A reply without the provider's own terminal record (a cut-off stream, a refusal, a
+    /// completion a decoder inferred) is a failed job: never forwarded as a finished report
+    /// and never stored as a completed assistant message.
+    #[tokio::test]
+    async fn an_incomplete_provider_stream_is_a_failed_job_never_a_finished_report() {
+        let text = || StreamChunk::Text {
+            content: "PARTIAL-REPORT".into(),
+            parent_tool_use_id: None,
+        };
+        let scripts: Vec<(&str, Vec<StreamChunk>)> = vec![
+            ("truncated", vec![text()]),
+            (
+                "inferred end of turn",
+                vec![text(), StreamChunk::inferred_terminal(StopReason::EndTurn)],
+            ),
+            (
+                "refused",
+                vec![
+                    text(),
+                    StreamChunk::provider_terminal(StopReason::Cancelled),
+                ],
+            ),
+        ];
+        for (label, chunks) in scripts {
+            let tmp = tempfile::tempdir().unwrap();
+            let provider: Arc<dyn StreamingProvider> = Arc::new(StaticProvider { chunks });
+            let (core, storage) = scripted_core(tmp.path(), provider);
+            let (completion_tx, mut completion_rx) = mpsc::unbounded_channel();
+            let running = Arc::new(Mutex::new(std::collections::HashSet::new()));
+            running.lock().await.insert("report".into());
+            let job = CronJobTask {
+                job: ScheduledJob {
+                    name: "report".into(),
+                    cron: Cron::from_str("0 9 * * *").unwrap(),
+                    prompt: "report".into(),
+                    forward: true,
+                    timeout_secs: None,
+                },
+                fired_at_unix: 700,
+                core,
+                completion_tx,
+                channel: Arc::new(RecordingChannel::default()),
+                storage: storage.clone(),
+                shutdown: CancellationToken::new(),
+                job_timeout: Duration::from_secs(1),
+                running,
+                _permit: Arc::new(tokio::sync::Semaphore::new(1))
+                    .acquire_owned()
+                    .await
+                    .unwrap(),
+            };
+            run_job(job).await;
+            let completion = completion_rx.recv().await.unwrap();
+            assert_eq!(completion.outcome, CronOutcome::Failed, "{label}");
+            let session_id = format!("cron-{}-700", sanitize_session_component("report"));
+            let conv = storage
+                .load_conversation(&session_id)
+                .await
+                .unwrap()
+                .expect("stored cron session");
+            assert!(
+                !conv.messages.iter().any(|m| {
+                    m.role == MessageRole::Assistant
+                        && matches!(
+                            m.stop_reason,
+                            Some(StopReason::EndTurn | StopReason::MaxTokens)
+                        )
+                }),
+                "{label}: no completed assistant message is stored"
+            );
+        }
+    }
+
     /// Story C-12 AC5: a hand-authored Slack + cron profile with `forward = true`
     /// completes and persists the job, but the Slack adapter has no unattended
     /// route, so nothing is posted. The Telegram-style recording channel in
@@ -2024,6 +2108,7 @@ prompt = "nope"
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ],
         });
@@ -2432,6 +2517,7 @@ prompt = "nope"
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::ToolUse,
+                        explicit_terminal: true,
                     },
                 ]
             } else {
@@ -2442,6 +2528,7 @@ prompt = "nope"
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 ]
             };
@@ -2488,6 +2575,7 @@ prompt = "nope"
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ])
             .boxed())
@@ -2879,6 +2967,7 @@ prompt = "nope"
                         },
                         StreamChunk::TurnComplete {
                             stop_reason: StopReason::ToolUse,
+                            explicit_terminal: true,
                         },
                     ]
                 }
@@ -3254,6 +3343,7 @@ prompt = "nope"
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::ToolUse,
+                        explicit_terminal: true,
                     },
                 ])
                 .boxed());
@@ -3448,6 +3538,7 @@ prompt = "nope"
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 ],
             }),
@@ -3536,6 +3627,7 @@ prompt = "nope"
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ],
         });
@@ -3652,6 +3744,7 @@ prompt = "nope"
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 ])
                 .boxed())

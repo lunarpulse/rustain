@@ -69,7 +69,7 @@ fn terminals(chunks: &[StreamChunk]) -> Vec<StopReason> {
     chunks
         .iter()
         .filter_map(|chunk| match chunk {
-            StreamChunk::TurnComplete { stop_reason } => Some(stop_reason.clone()),
+            StreamChunk::TurnComplete { stop_reason, .. } => Some(stop_reason.clone()),
             _ => None,
         })
         .collect()

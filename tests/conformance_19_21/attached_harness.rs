@@ -80,6 +80,7 @@ impl ToolScript {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::ToolUse,
+                explicit_terminal: true,
             },
         ]);
         exchanges.push_back(vec![
@@ -89,6 +90,7 @@ impl ToolScript {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ]);
         id
@@ -122,6 +124,7 @@ impl StreamingProvider for ObservedProvider {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ])
         .boxed())

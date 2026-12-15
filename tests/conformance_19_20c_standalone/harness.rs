@@ -79,6 +79,7 @@ impl StreamingProvider for ScriptedProvider {
             } else {
                 StopReason::EndTurn
             },
+            explicit_terminal: true,
         });
         Ok(Box::pin(futures::stream::iter(chunks)))
     }

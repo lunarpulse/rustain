@@ -120,6 +120,7 @@ mod tests {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ];
             Ok(Box::pin(stream::iter(chunks)))

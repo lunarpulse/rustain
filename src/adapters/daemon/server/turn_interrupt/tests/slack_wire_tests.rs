@@ -75,6 +75,7 @@ impl StreamingProvider for RecordingProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::ToolUse,
+                    explicit_terminal: true,
                 },
             ]
         } else {
@@ -85,6 +86,7 @@ impl StreamingProvider for RecordingProvider {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ]
         };
@@ -594,7 +596,8 @@ async fn attached_foreground_turn_gets_no_background_completion_notice() {
     // The turn is over when its terminal (non-tool-use) event arrives.
     loop {
         if let DaemonFrame::Event(raw) = frame(&mut local).await {
-            if let RawEventKind::Provider(StreamChunk::TurnComplete { stop_reason }) = raw.kind {
+            if let RawEventKind::Provider(StreamChunk::TurnComplete { stop_reason, .. }) = raw.kind
+            {
                 if stop_reason != StopReason::ToolUse {
                     break;
                 }

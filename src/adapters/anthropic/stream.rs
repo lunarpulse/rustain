@@ -14,6 +14,9 @@ struct ToolAccumulator {
     input_json: String,
 }
 
+const PAUSE_TURN_NOTICE: &str = "The provider paused the turn (pause_turn) before finishing; rustain does not continue paused turns, so the reply is incomplete.";
+const CONTEXT_WINDOW_EXCEEDED_NOTICE: &str = "The model's context window was exceeded before the reply finished; the reply is incomplete. Run /compact or start a new session, then ask again.";
+
 /// What a response's replay items are stamped with (Story 22.3): the model that
 /// produced them, the sending credential's replay scope and the prefix digest
 /// the request was bound to.
@@ -232,6 +235,10 @@ pub struct StreamTransformer {
     /// The provider ended the message with `stop_reason: "refusal"` (Story 23.6):
     /// a distinct terminal, never an answer and never a provider fault.
     refused: bool,
+    /// The provider ended the message with a stop reason that left the reply
+    /// incomplete (`pause_turn`, `model_context_window_exceeded`): the notice
+    /// that says why, emitted with the terminal.
+    incomplete: Option<&'static str>,
     claude_code: bool,
     /// Signed thinking, captured only when the request had thinking on.
     capture: Option<Capture>,
@@ -251,6 +258,7 @@ impl StreamTransformer {
             output_tokens: None,
             pending_stop_reason: None,
             refused: false,
+            incomplete: None,
             claude_code: false,
             capture: None,
         }
@@ -473,8 +481,18 @@ impl StreamTransformer {
                         "end_turn" => StopReason::EndTurn,
                         "tool_use" => StopReason::ToolUse,
                         "stop_sequence" => StopReason::EndTurn,
-                        "max_tokens" | "pause_turn" | "model_context_window_exceeded" => {
-                            StopReason::MaxTokens
+                        "max_tokens" => StopReason::MaxTokens,
+                        // The model did not finish: a paused server-tool turn (rustain
+                        // sends no server tools and never continues one) or a context
+                        // window that ran out. Neither is a reply, so each ends the
+                        // turn as incomplete with a notice that says why.
+                        "pause_turn" => {
+                            self.incomplete = Some(PAUSE_TURN_NOTICE);
+                            StopReason::Cancelled
+                        }
+                        "model_context_window_exceeded" => {
+                            self.incomplete = Some(CONTEXT_WINDOW_EXCEEDED_NOTICE);
+                            StopReason::Cancelled
                         }
                         "refusal" => {
                             self.refused = true;
@@ -500,6 +518,27 @@ impl StreamTransformer {
                         content: "The response stream ended without a stop reason".to_owned(),
                     }];
                 };
+                // A content block still open at the end held an unfinished tool call.
+                if !self.active_tools.is_empty() {
+                    self.active_tools.clear();
+                    if let Some(capture) = &mut self.capture {
+                        capture.fail();
+                    }
+                    return vec![StreamChunk::Error {
+                        content: "The response ended inside an unfinished tool call".to_owned(),
+                    }];
+                }
+                if let Some(notice) = self.incomplete {
+                    if let Some(capture) = &mut self.capture {
+                        capture.fail();
+                    }
+                    return vec![
+                        StreamChunk::Error {
+                            content: notice.to_owned(),
+                        },
+                        StreamChunk::provider_terminal(stop_reason),
+                    ];
+                }
                 if self.refused {
                     return vec![
                         StreamChunk::Error {
@@ -507,13 +546,13 @@ impl StreamTransformer {
                                 "The provider declined this request (refusal); it is not an answer."
                                     .to_owned(),
                         },
-                        StreamChunk::TurnComplete { stop_reason },
+                        StreamChunk::provider_terminal(stop_reason),
                     ];
                 }
                 // Released only with the completed message: a failed or
                 // truncated response stores no thinking.
                 let mut chunks = self.replay_items();
-                chunks.push(StreamChunk::TurnComplete { stop_reason });
+                chunks.push(StreamChunk::provider_terminal(stop_reason));
                 chunks
             }
 
@@ -674,7 +713,8 @@ mod tests {
         assert!(matches!(
             stop[1],
             StreamChunk::TurnComplete {
-                stop_reason: StopReason::Cancelled
+                stop_reason: StopReason::Cancelled,
+                explicit_terminal: true,
             }
         ));
     }
@@ -702,7 +742,7 @@ mod tests {
         let c2 = t.transform(&frame("message_stop", r#"{"type":"message_stop"}"#));
         assert_eq!(c2.len(), 1);
         match &c2[0] {
-            StreamChunk::TurnComplete { stop_reason } => {
+            StreamChunk::TurnComplete { stop_reason, .. } => {
                 assert_eq!(*stop_reason, StopReason::EndTurn);
             }
             _ => panic!("Expected TurnComplete"),
@@ -755,7 +795,7 @@ mod tests {
         ));
         let chunks = t.transform(&frame("message_stop", r#"{"type":"message_stop"}"#));
         match &chunks[0] {
-            StreamChunk::TurnComplete { stop_reason } => {
+            StreamChunk::TurnComplete { stop_reason, .. } => {
                 assert_eq!(*stop_reason, StopReason::ToolUse);
             }
             _ => panic!("Expected TurnComplete"),
@@ -967,5 +1007,183 @@ mod tests {
                     .any(|c| matches!(c, StreamChunk::Thinking { .. }))
             );
         }
+    }
+}
+
+/// Completion fidelity: the decoder marks a completion explicit only from the provider's own
+/// `message_stop` with a recognised stop reason; everything else is a stream error or no
+/// completion at all (never a synthetic one).
+#[cfg(test)]
+mod completion_fidelity {
+    use super::*;
+
+    fn frame(event: &str, data: &str) -> SseFrame {
+        SseFrame {
+            event: event.to_string(),
+            data: data.to_string(),
+        }
+    }
+
+    fn delta(reason: &str) -> SseFrame {
+        frame(
+            "message_delta",
+            &format!(
+                r#"{{"type":"message_delta","delta":{{"stop_reason":"{reason}"}},"usage":{{"output_tokens":3}}}}"#
+            ),
+        )
+    }
+
+    fn stop() -> SseFrame {
+        frame("message_stop", r#"{"type":"message_stop"}"#)
+    }
+
+    fn text(content: &str) -> SseFrame {
+        frame(
+            "content_block_delta",
+            &format!(
+                r#"{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"{content}"}}}}"#
+            ),
+        )
+    }
+
+    fn run(frames: &[SseFrame]) -> Vec<StreamChunk> {
+        let mut t = StreamTransformer::new();
+        frames.iter().flat_map(|f| t.transform(f)).collect()
+    }
+
+    fn terminals(chunks: &[StreamChunk]) -> Vec<(StopReason, bool)> {
+        chunks
+            .iter()
+            .filter_map(|c| match c {
+                StreamChunk::TurnComplete {
+                    stop_reason,
+                    explicit_terminal,
+                } => Some((stop_reason.clone(), *explicit_terminal)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn errors(chunks: &[StreamChunk]) -> Vec<&str> {
+        chunks
+            .iter()
+            .filter_map(|c| match c {
+                StreamChunk::Error { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_message_stop_with_a_stop_reason_is_an_explicit_completion() {
+        for (reason, expected) in [
+            ("end_turn", StopReason::EndTurn),
+            ("stop_sequence", StopReason::EndTurn),
+            ("tool_use", StopReason::ToolUse),
+            ("max_tokens", StopReason::MaxTokens),
+        ] {
+            let chunks = run(&[text("hi"), delta(reason), stop()]);
+            assert_eq!(terminals(&chunks), [(expected, true)], "{reason}");
+            assert!(errors(&chunks).is_empty(), "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_stream_cut_before_message_stop_yields_no_completion() {
+        // EOF after text, after the stop reason, and mid tool call: never a terminal.
+        for frames in [
+            vec![text("partial")],
+            vec![text("partial"), delta("end_turn")],
+        ] {
+            let chunks = run(&frames);
+            assert!(terminals(&chunks).is_empty(), "{chunks:?}");
+        }
+    }
+
+    #[test]
+    fn a_message_stop_inside_an_unfinished_tool_call_is_an_error_not_a_completion() {
+        let chunks = run(&[
+            frame(
+                "content_block_start",
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"bash"}}"#,
+            ),
+            frame(
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":"}}"#,
+            ),
+            delta("tool_use"),
+            stop(),
+        ]);
+        assert!(terminals(&chunks).is_empty(), "{chunks:?}");
+        assert_eq!(errors(&chunks).len(), 1, "{chunks:?}");
+    }
+
+    #[test]
+    fn a_malformed_frame_is_a_stream_error() {
+        let chunks = run(&[
+            text("x"),
+            frame(
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":"#,
+            ),
+            delta("end_turn"),
+            stop(),
+        ]);
+        assert_eq!(errors(&chunks).len(), 1, "{chunks:?}");
+    }
+
+    #[test]
+    fn an_argument_free_tool_call_is_an_empty_object() {
+        let chunks = run(&[
+            frame(
+                "content_block_start",
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"now"}}"#,
+            ),
+            frame(
+                "content_block_stop",
+                r#"{"type":"content_block_stop","index":0}"#,
+            ),
+            delta("tool_use"),
+            stop(),
+        ]);
+        assert!(matches!(
+            &chunks[0],
+            StreamChunk::ToolUse { input, .. } if input == &serde_json::json!({})
+        ));
+        assert_eq!(terminals(&chunks), [(StopReason::ToolUse, true)]);
+    }
+
+    #[test]
+    fn an_unknown_stop_reason_is_not_a_completed_reply() {
+        let chunks = run(&[text("x"), delta("brand_new_reason"), stop()]);
+        assert_eq!(terminals(&chunks), [(StopReason::Cancelled, true)]);
+    }
+
+    /// `pause_turn` continues only when the caller sends server tools and resubmits the paused
+    /// content; rustain sends none, so a pause is an incomplete outcome with a stated cause.
+    #[test]
+    fn pause_turn_is_an_incomplete_outcome_with_a_user_visible_notice() {
+        let chunks = run(&[text("partial"), delta("pause_turn"), stop()]);
+        assert_eq!(terminals(&chunks), [(StopReason::Cancelled, true)]);
+        let [message] = errors(&chunks)[..] else {
+            panic!("one notice expected: {chunks:?}");
+        };
+        assert!(message.contains("pause_turn"), "{message}");
+    }
+
+    /// A context window that ran out is incomplete (never `max_tokens`, never a reply) and the
+    /// notice names compaction; the runtime does not compact on its own.
+    #[test]
+    fn a_context_window_stop_is_incomplete_and_points_at_compaction() {
+        let chunks = run(&[
+            text("partial"),
+            delta("model_context_window_exceeded"),
+            stop(),
+        ]);
+        assert_eq!(terminals(&chunks), [(StopReason::Cancelled, true)]);
+        let [message] = errors(&chunks)[..] else {
+            panic!("one notice expected: {chunks:?}");
+        };
+        assert!(message.contains("/compact"), "{message}");
     }
 }

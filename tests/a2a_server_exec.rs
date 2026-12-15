@@ -155,6 +155,7 @@ fn answer_chunks(text: &str) -> Vec<StreamChunk> {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
     ]
 }
@@ -176,6 +177,7 @@ impl StreamingProvider for HangingProvider {
             tokio::time::sleep(Duration::from_secs(3600)).await;
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             }
         });
         Ok(stream.boxed())
@@ -1461,6 +1463,7 @@ async fn a_turn_that_errors_reports_failed_without_disclosing_why() {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ],
             gate: Some(gate.clone()),
@@ -1501,6 +1504,72 @@ async fn a_turn_that_errors_reports_failed_without_disclosing_why() {
     attach_shutdown.cancel();
 
     h.stop().await;
+}
+
+/// A turn whose provider stream is incomplete (cut off, refused, or ended by a completion a
+/// decoder inferred) is a failed task, never a completed one carrying the partial text.
+#[tokio::test]
+async fn an_incomplete_provider_stream_reports_failed_never_completed() {
+    const PARTIAL: &str = "PARTIAL-A2A-REPLY";
+    let text = || StreamChunk::Text {
+        content: PARTIAL.to_owned(),
+        parent_tool_use_id: None,
+    };
+    let scripts: Vec<(&str, Vec<StreamChunk>)> = vec![
+        ("truncated", vec![text()]),
+        (
+            "refused",
+            vec![
+                text(),
+                StreamChunk::provider_terminal(StopReason::Cancelled),
+            ],
+        ),
+        (
+            "inferred",
+            vec![text(), StreamChunk::inferred_terminal(StopReason::EndTurn)],
+        ),
+        (
+            "output limit",
+            vec![
+                text(),
+                StreamChunk::provider_terminal(StopReason::MaxTokens),
+            ],
+        ),
+    ];
+    for (index, (label, chunks)) in scripts.into_iter().enumerate() {
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let mut h = harness_mode(
+            A2aAdmissionPolicy::Allow,
+            Arc::new(ScriptedProvider {
+                chunks,
+                gate: Some(gate.clone()),
+            }),
+            rustain::domain::models::ResponseMode::NotifyAndDraft,
+        )
+        .await;
+        let workspace = h._workspace.path().to_path_buf();
+        let domain_rx = std::mem::replace(&mut h._domain_rx, {
+            let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            rx
+        });
+        let (_operator, attach_shutdown) =
+            attach_operator(h.server.clone(), &workspace, domain_rx).await;
+        let client = reqwest::Client::new();
+        let endpoint = h.endpoint();
+        let task = format!("t-incomplete-{index}");
+
+        rpc(&client, &endpoint, &send_body(1, "summarize", &task), None).await;
+        let node_rx = inbound_status_rx(&h.node_tree).await;
+        gate.notify_one();
+        let (failed, _) = poll_until(&client, &endpoint, &task, None, "failed").await;
+        assert!(
+            !failed.to_string().contains(PARTIAL),
+            "{label}: the partial text is not served as a result: {failed}"
+        );
+        assert_node_terminal(node_rx, NodeState::Failed).await;
+        attach_shutdown.cancel();
+        h.stop().await;
+    }
 }
 
 // ── [K2b] + [K2b-ratchet] refuse by policy, zero core mutation ──────────────

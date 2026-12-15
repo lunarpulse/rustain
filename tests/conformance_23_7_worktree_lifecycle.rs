@@ -323,6 +323,7 @@ fn done_chunks() -> Vec<StreamChunk> {
         },
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
     ]
 }
@@ -390,6 +391,7 @@ impl StreamingProvider for Scripted {
                         .collect();
                     chunks.push(StreamChunk::TurnComplete {
                         stop_reason: StopReason::ToolUse,
+                        explicit_terminal: true,
                     });
                     return Ok(Box::pin(futures::stream::iter(chunks)));
                 }

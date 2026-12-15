@@ -606,6 +606,7 @@ impl Observed {
             // tool result and the continuation still follow, so it is not the turn's end.
             RawEventKind::Provider(StreamChunk::TurnComplete {
                 stop_reason: StopReason::ToolUse,
+                explicit_terminal: true,
             }) => return,
             RawEventKind::Provider(StreamChunk::TurnComplete { .. }) => Seen::Complete,
             RawEventKind::Provider(StreamChunk::Error { content }) => Seen::Error(content.clone()),

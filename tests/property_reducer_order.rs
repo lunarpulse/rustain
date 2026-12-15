@@ -78,6 +78,7 @@ fn property_arrival_order_preserved() {
             &mut state,
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
             &clock,
         );

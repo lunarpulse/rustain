@@ -36,6 +36,7 @@ impl StreamingProvider for MockTitleProvider {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ];
         Ok(Box::pin(stream::iter(chunks)))
@@ -174,6 +175,7 @@ fn test_trigger_title_generation_only_at_two_messages() {
         &mut state,
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
         &clock,
     );
@@ -210,6 +212,7 @@ fn test_trigger_title_generation_only_at_two_messages() {
         &mut state2,
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
         &clock2,
     );
@@ -421,6 +424,7 @@ fn test_no_title_generation_for_subsequent_turns() {
         &mut state,
         StreamChunk::TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
         &clock,
     );

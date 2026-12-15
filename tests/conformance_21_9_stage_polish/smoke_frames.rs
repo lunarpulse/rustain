@@ -59,6 +59,7 @@ pub fn smoke_conversation() -> Conversation {
     });
     feed(StreamChunk::TurnComplete {
         stop_reason: StopReason::ToolUse,
+        explicit_terminal: true,
     });
     feed(StreamChunk::ToolResult {
         id: "toolu_smoke".into(),
@@ -71,6 +72,7 @@ pub fn smoke_conversation() -> Conversation {
     feed(chunk_text(SMOKE_ANSWER));
     feed(StreamChunk::TurnComplete {
         stop_reason: StopReason::EndTurn,
+        explicit_terminal: true,
     });
     let turn = state.committed_turn.take().expect("the turn committed");
     let mut user = make_msg("u1", MessageRole::User);

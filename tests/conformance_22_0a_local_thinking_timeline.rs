@@ -109,6 +109,7 @@ pub fn usage(reasoning_tokens: u32) -> StreamChunk {
 pub fn done(reason: StopReason) -> StreamChunk {
     StreamChunk::TurnComplete {
         stop_reason: reason,
+        explicit_terminal: true,
     }
 }
 

@@ -87,6 +87,14 @@ pub async fn with_hooks<F: Future>(scope: Option<HookScope>, turn: F) -> F::Outp
 /// Maximum number of tool execution loop iterations before forcing termination.
 const MAX_TOOL_ITERATIONS: usize = 256;
 
+/// Shown when the provider stopped for tool use but sent no tool call.
+const TOOL_USE_WITHOUT_CALL_ERROR: &str =
+    "The provider stopped for tool use but sent no tool call; the reply is incomplete.";
+
+/// Shown when a decoder hands over a completion the provider never itself
+/// terminated with: the response is incomplete, not a finished reply.
+const INFERRED_TERMINAL_ERROR: &str = "The provider stream ended without the provider's own completion record; the reply is incomplete.";
+
 fn checked_add_attempt_usage(a: &UsageInfo, b: &UsageInfo) -> Option<UsageInfo> {
     fn add_optional(a: Option<u32>, b: Option<u32>) -> Option<Option<u32>> {
         match (a, b) {
@@ -972,9 +980,7 @@ async fn run_turn_body(
         if ask_execution.is_none() && iteration > 0 && turn_cancel.is_cancelled() {
             let _ = event_tx.send(AppEvent::ProviderChunk {
                 conversation_id: conversation_id.clone(),
-                chunk: StreamChunk::TurnComplete {
-                    stop_reason: StopReason::Cancelled,
-                },
+                chunk: StreamChunk::inferred_terminal(StopReason::Cancelled),
             });
             return;
         }
@@ -1003,9 +1009,7 @@ async fn run_turn_body(
             });
             let _ = event_tx.send(AppEvent::ProviderChunk {
                 conversation_id: conversation_id.clone(),
-                chunk: StreamChunk::TurnComplete {
-                    stop_reason: StopReason::Cancelled,
-                },
+                chunk: StreamChunk::inferred_terminal(StopReason::Cancelled),
             });
             return;
         }
@@ -1193,7 +1197,9 @@ async fn run_turn_body(
                             return Ok(false);
                         }
                     }
-                    let next = if plan.is_some() && received_turn_complete {
+                    // Every provider terminal is held until the stream has closed (or its
+                    // grace has run out): an error after it makes the whole response a failure.
+                    let next = if received_turn_complete {
                         let drain_by = *drain_deadline
                             .get_or_insert_with(|| tokio::time::Instant::now() + TERMINAL_GRACE);
                         match tokio::time::timeout_at(drain_by, stream.next()).await {
@@ -1216,8 +1222,27 @@ async fn run_turn_body(
                         },
                         other => other,
                     };
+                    // The one admission gate for a provider's terminal: only the
+                    // provider's own terminal record (or a runtime-inferred
+                    // cancellation) ends a response. A decoder that hands over any
+                    // other completion is a stream failure, never a finished reply.
+                    let chunk = match chunk {
+                        StreamChunk::TurnComplete {
+                            explicit_terminal: false,
+                            ref stop_reason,
+                        } if *stop_reason != StopReason::Cancelled => StreamChunk::Error {
+                            content: if plan.is_some() {
+                                crate::domain::models::failover::SAFE_STREAM_ERROR.to_owned()
+                            } else {
+                                INFERRED_TERMINAL_ERROR.to_owned()
+                            },
+                        },
+                        other => other,
+                    };
                     match &chunk {
-                        StreamChunk::TurnComplete { stop_reason: sr } => {
+                        StreamChunk::TurnComplete {
+                            stop_reason: sr, ..
+                        } => {
                             received_turn_complete = true;
                             stop_reason = sr.clone();
                         }
@@ -1283,16 +1308,16 @@ async fn run_turn_body(
                         StreamChunk::Error { .. } => forwarded_error = true,
                         _ => {}
                     }
-                    // A routed turn holds every terminal until its receipt settled; a gated turn
-                    // holds a genuine end until the operator's stop check has run.
+                    // Every provider terminal is held: a routed turn until its receipt settled,
+                    // a gated turn until the operator's stop check has run, and any other until
+                    // the stream closed without an error (an error after a terminal voids it).
+                    // Only the runtime's own inferred cancellation passes straight through.
                     if matches!(
                         &chunk,
-                        StreamChunk::TurnComplete { stop_reason: held_reason }
-                            if plan.is_some()
-                                || (stop_hooks.is_some() && *held_reason == StopReason::EndTurn)
-                                || (stop_hooks.is_some()
-                                    && repaired
-                                    && *held_reason == StopReason::MaxTokens)
+                        StreamChunk::TurnComplete {
+                            explicit_terminal: true,
+                            ..
+                        }
                     ) {
                         held_terminal = Some(chunk);
                         continue;
@@ -1310,6 +1335,28 @@ async fn run_turn_body(
             Ok(provider_call.await)
         };
         latched |= fragment_seen;
+        // A plain turn (no route, no operator stop check) shows its terminal as soon as the
+        // stream closed without an error, independent of the ledger write. An error anywhere
+        // in the stream voids the terminal.
+        // An operator-gated end of turn still waits for its stop check below.
+        let gated = |chunk: &StreamChunk| {
+            stop_hooks.is_some()
+                && matches!(
+                    chunk,
+                    StreamChunk::TurnComplete { stop_reason: reason, .. }
+                        if *reason == StopReason::EndTurn
+                            || (repaired && *reason == StopReason::MaxTokens)
+                )
+        };
+        if plan.is_none() {
+            if let Some(terminal) = held_terminal
+                .take_if(|held| !gated(held))
+                .filter(|_| !forwarded_error)
+            {
+                #[rustfmt::skip]
+                let _ = event_tx.send(AppEvent::ProviderChunk { conversation_id: conversation_id.clone(), chunk: terminal }); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: adapter-completion-audit AC1 — the turn producer's own channel releases the held provider terminal once the stream closed clean
+            }
+        }
         if drain_expired {
             // The tail was cut off: an earlier snapshot is not the call's final
             // usage, so nothing is proved and a capped run stops conservatively.
@@ -1445,7 +1492,6 @@ async fn run_turn_body(
         // cut off) is not continued under a possible limit: no tool is dispatched
         // and no further paid call is admitted.
         if drain_expired
-            && plan.is_some()
             && stop_reason == StopReason::ToolUse
             && accounting.is_ok()
             && ask_execution
@@ -1481,13 +1527,14 @@ async fn run_turn_body(
         // Hook-gated turn (2br): a held end whose usage could not be settled, or a repaired response that
         // did not end cleanly, can never be a success: the stop check could not run / did not re-check.
         if stop_hooks.is_some()
-            && let Some(held) = &held_terminal
+            && let Some(held) = held_terminal.as_ref().filter(|held| gated(held))
             && (accounting.is_err()
                 || (repaired
                     && !matches!(
                         held,
                         StreamChunk::TurnComplete {
-                            stop_reason: StopReason::EndTurn
+                            stop_reason: StopReason::EndTurn,
+                            explicit_terminal: true,
                         }
                     )))
         {
@@ -1500,6 +1547,12 @@ async fn run_turn_body(
             let _ = event_tx.send(AppEvent::SystemNotice { conversation_id: Some(conversation_id.clone()), level: NoticeLevel::Error, message: format!("The end-of-turn check did not run ({why}); the turn is not reported as completed.") }); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.2b 2br AC3 — the turn producer's own channel carries its single stop-check notice
             return;
         }
+        // A stream error is final: it voids every terminal and tool call that preceded it.
+        // Nothing is dispatched and nothing continues; the held success is discarded and
+        // the turn closes as an inferred cancellation (the error was already published).
+        if forwarded_error {
+            held_terminal = None;
+        }
         if let Some(terminal) = held_terminal.take()
             && accounting.is_ok()
         {
@@ -1510,7 +1563,8 @@ async fn run_turn_body(
                 matches!(
                     &terminal,
                     StreamChunk::TurnComplete {
-                        stop_reason: StopReason::EndTurn
+                        stop_reason: StopReason::EndTurn,
+                        explicit_terminal: true,
                     }
                 ) && stream_closed
                     && received_turn_complete
@@ -1671,8 +1725,10 @@ async fn run_turn_body(
                 // Safety: synthesize TurnComplete if stream ended without one. A
                 // provider error already forwarded says what happened; the
                 // generic disconnect text would only repeat it.
-                if !received_turn_complete {
-                    tracing::warn!("Provider stream ended without TurnComplete — synthesizing end");
+                // (An error anywhere in the stream makes the response a failure even after
+                // a terminal: nothing below this point dispatches a tool or continues.)
+                if !received_turn_complete || forwarded_error {
+                    tracing::warn!("Provider stream failed or ended without TurnComplete");
                     if !forwarded_error {
                         let event = if matches!(&turn_origin, TurnOrigin::Cron) {
                             AppEvent::CronStreamDisconnected
@@ -1688,9 +1744,7 @@ async fn run_turn_body(
                     }
                     let _ = event_tx.send(AppEvent::ProviderChunk {
                         conversation_id: conversation_id.clone(),
-                        chunk: StreamChunk::TurnComplete {
-                            stop_reason: StopReason::Cancelled,
-                        },
+                        chunk: StreamChunk::inferred_terminal(StopReason::Cancelled),
                     });
                     return;
                 }
@@ -1728,15 +1782,20 @@ async fn run_turn_body(
                     let tool_work = async {
                         // Execute tool calls and continue the loop
                         if tool_calls.is_empty() {
-                            tracing::warn!(
-                                "TurnComplete(ToolUse) but no tool calls collected — synthesizing EndTurn"
-                            );
-                            let _ = event_tx.send(AppEvent::ProviderChunk {
-                                conversation_id: conversation_id.clone(),
-                                chunk: StreamChunk::TurnComplete {
-                                    stop_reason: StopReason::EndTurn,
+                            // A tool-use stop without a tool call lost the call: the
+                            // reply is incomplete, never a synthesized end of turn.
+                            tracing::warn!("TurnComplete(ToolUse) but no tool calls collected");
+                            for chunk in [
+                                StreamChunk::Error {
+                                    content: TOOL_USE_WITHOUT_CALL_ERROR.to_owned(),
                                 },
-                            });
+                                StreamChunk::inferred_terminal(StopReason::Cancelled),
+                            ] {
+                                let _ = event_tx.send(AppEvent::ProviderChunk {
+                                    conversation_id: conversation_id.clone(),
+                                    chunk,
+                                });
+                            }
                             return false;
                         }
 
@@ -1783,9 +1842,7 @@ async fn run_turn_body(
                                     StreamChunk::Error {
                                         content: "This conversation changed elsewhere while the turn was starting, so its tools were not run. Try again.".to_string(),
                                     },
-                                    StreamChunk::TurnComplete {
-                                        stop_reason: StopReason::Cancelled,
-                                    },
+                                    StreamChunk::inferred_terminal(StopReason::Cancelled),
                                 ] {
                                     let event = AppEvent::ProviderChunk {
                                         conversation_id: conversation_id.clone(),
@@ -1868,9 +1925,7 @@ async fn run_turn_body(
                                         }
                                         let _ = event_tx.send(AppEvent::ProviderChunk {
                                             conversation_id: conversation_id.clone(),
-                                            chunk: StreamChunk::TurnComplete {
-                                                stop_reason: StopReason::Cancelled,
-                                            },
+                                            chunk: StreamChunk::inferred_terminal(StopReason::Cancelled),
                                         });
                                         return false;
                                     }
@@ -1892,9 +1947,7 @@ async fn run_turn_body(
                                     });
                                     let _ = event_tx.send(AppEvent::ProviderChunk {
                                         conversation_id: conversation_id.clone(),
-                                        chunk: StreamChunk::TurnComplete {
-                                            stop_reason: StopReason::Cancelled,
-                                        },
+                                        chunk: StreamChunk::inferred_terminal(StopReason::Cancelled),
                                     });
                                     return false;
                                 }
@@ -2179,9 +2232,9 @@ async fn run_turn_body(
                                     }
                                     let _ = event_tx.send(AppEvent::ProviderChunk {
                                         conversation_id: conversation_id.clone(),
-                                        chunk: StreamChunk::TurnComplete {
-                                            stop_reason: StopReason::Cancelled,
-                                        },
+                                        chunk: StreamChunk::inferred_terminal(
+                                            StopReason::Cancelled,
+                                        ),
                                     });
                                     return false;
                                 }
@@ -3059,7 +3112,7 @@ mod local_trace_tests {
     }
 
     fn terminal(stop_reason: StopReason) -> StreamChunk {
-        StreamChunk::TurnComplete { stop_reason }
+        StreamChunk::provider_terminal(stop_reason)
     }
 
     fn text() -> StreamChunk {
@@ -3128,6 +3181,119 @@ mod local_trace_tests {
         assert!(rx.try_recv().is_ok(), "the provider chunk was forwarded");
     }
 
+    /// The one admission gate: a completion the provider never itself terminated with is a
+    /// stream error followed by the runtime's inferred cancellation, never a finished reply.
+    #[tokio::test]
+    async fn an_inferred_completion_is_a_stream_error_never_a_finished_reply() {
+        for reason in [
+            StopReason::EndTurn,
+            StopReason::ToolUse,
+            StopReason::MaxTokens,
+        ] {
+            let recorder = Arc::new(Recorder::default());
+            let (fut, mut rx) = turn(
+                Open::Stream(vec![text(), StreamChunk::inferred_terminal(reason.clone())]),
+                false,
+                &recorder,
+                true,
+            );
+            fut.await;
+            let mut seen = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                if let AppEvent::ProviderChunk { chunk, .. } = event {
+                    seen.push(chunk);
+                }
+            }
+            assert!(
+                seen.iter().any(|c| matches!(c, StreamChunk::Error { .. })),
+                "{reason:?}: {seen:?}"
+            );
+            assert!(
+                !seen.iter().any(StreamChunk::completes_reply),
+                "{reason:?}: nothing completes the reply: {seen:?}"
+            );
+            let [.., last] = seen.as_slice() else {
+                panic!("{seen:?}")
+            };
+            assert!(
+                matches!(
+                    last,
+                    StreamChunk::TurnComplete {
+                        stop_reason: StopReason::Cancelled,
+                        explicit_terminal: false
+                    }
+                ),
+                "{reason:?}: the turn closes as an inferred cancellation: {seen:?}"
+            );
+            let spans = recorder.spans();
+            assert_eq!(
+                spans[0].1.outcome(),
+                OperationOutcome::ProviderError,
+                "{reason:?}"
+            );
+        }
+    }
+
+    /// A tool-use stop that carries no tool call lost the call: an error and an inferred
+    /// cancellation, never a synthesized end of turn.
+    #[tokio::test]
+    async fn a_tool_use_stop_without_a_tool_call_is_incomplete() {
+        let recorder = Arc::new(Recorder::default());
+        let (fut, mut rx) = turn(
+            Open::Stream(vec![terminal(StopReason::ToolUse)]),
+            false,
+            &recorder,
+            true,
+        );
+        fut.await;
+        assert_eq!(
+            labels(&mut rx),
+            ["done:ToolUse", "error", "done:Cancelled"],
+            "no EndTurn is synthesized"
+        );
+    }
+
+    /// A stream error after the provider's own terminal voids it: the tool call is never
+    /// dispatched and no continuation is requested (a continuation would replay the script
+    /// and add chunks), and a held end of turn is discarded, never published.
+    #[tokio::test]
+    async fn an_error_after_a_terminal_voids_the_terminal_and_dispatches_nothing() {
+        for chunks in [
+            vec![
+                StreamChunk::ToolUse {
+                    id: "t1".into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({}),
+                },
+                terminal(StopReason::ToolUse),
+                StreamChunk::Error {
+                    content: "read error".into(),
+                },
+            ],
+            vec![
+                text(),
+                terminal(StopReason::EndTurn),
+                StreamChunk::Error {
+                    content: "read error".into(),
+                },
+            ],
+        ] {
+            let first = if matches!(chunks[0], StreamChunk::ToolUse { .. }) {
+                "tool_use"
+            } else {
+                "text"
+            };
+            let recorder = Arc::new(Recorder::default());
+            let (fut, mut rx) = turn(Open::Stream(chunks), false, &recorder, true);
+            fut.await;
+            assert_eq!(
+                labels(&mut rx),
+                [first, "error", "done:Cancelled"],
+                "no tool result, no continuation, no published terminal"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn drop_during_the_stream_records_aborted_once() {
         let recorder = Arc::new(Recorder::default());
@@ -3187,7 +3353,9 @@ mod local_trace_tests {
                     StreamChunk::Usage { .. } => "usage".to_string(),
                     StreamChunk::ToolUse { .. } => "tool_use".to_string(),
                     StreamChunk::ToolResult { .. } => "tool_result".to_string(),
-                    StreamChunk::TurnComplete { stop_reason } => format!("done:{stop_reason:?}"),
+                    StreamChunk::TurnComplete { stop_reason, .. } => {
+                        format!("done:{stop_reason:?}")
+                    }
                     _ => "other".to_string(),
                 });
             }
@@ -3246,6 +3414,95 @@ mod local_trace_tests {
             rows[0].2,
             Some(UsageProvenance::Unknown),
             "an earlier snapshot is never priced as final"
+        );
+    }
+
+    /// Unrouted turns too: usage that arrives inside the terminal grace is the call's final
+    /// usage and books normally; usage after it leaves the call unproved.
+    #[tokio::test]
+    async fn an_unrouted_turn_books_usage_inside_the_grace_and_not_after_it() {
+        for (delay, expected) in [
+            (Duration::from_millis(5), Some(UsageProvenance::Observed)),
+            (Duration::from_secs(30), Some(UsageProvenance::Unknown)),
+        ] {
+            let recorder = Arc::new(Recorder::default());
+            let (fut, _rx) = turn(
+                Open::Late(
+                    vec![usage_chunk(5, 1), text(), terminal(StopReason::EndTurn)],
+                    delay,
+                    usage_chunk(7, 3),
+                ),
+                false,
+                &recorder,
+                false,
+            );
+            tokio::time::timeout(Duration::from_secs(5), fut)
+                .await
+                .expect("the turn settles");
+            let rows = held(&recorder.rows).clone();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].2, expected, "delay {delay:?}");
+        }
+    }
+
+    /// A capped unrouted turn whose final usage arrives after the grace dispatches no tool
+    /// and requests no continuation: the earlier snapshot is not the call's usage.
+    #[tokio::test]
+    async fn a_capped_unrouted_tool_turn_with_late_usage_dispatches_no_tool() {
+        let recorder = Arc::new(Recorder::default());
+        let provider: Arc<dyn StreamingProvider> = Arc::new(Scripted(Open::Late(
+            vec![
+                usage_chunk(5, 1),
+                StreamChunk::ToolUse {
+                    id: "t1".into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({}),
+                },
+                terminal(StopReason::ToolUse),
+            ],
+            Duration::from_secs(30),
+            usage_chunk(7, 3),
+        )));
+        let (limit_tx, _limit_rx) = tokio::sync::oneshot::channel();
+        let config = crate::domain::models::AppConfig {
+            pricing: crate::domain::services::cost_calculator::test_support::pricing(
+                "test", 2.0, 3.0, 1.0, None,
+            ),
+            ..crate::domain::models::AppConfig::default()
+        };
+        let ask = AskExecution::new(None, None, Some(1000.0), &config, limit_tx).unwrap();
+        let (fut, mut rx) = turn_with(
+            Wiring {
+                provider,
+                security: Arc::new(crate::adapters::noop::NoOpSecurity),
+                tools: Arc::new(crate::adapters::noop::NoOpToolSet),
+                gate: Gate::Open,
+                ask: Some(ask),
+                cancel: CancellationToken::new(),
+            },
+            &recorder,
+            false,
+        );
+        tokio::time::timeout(Duration::from_secs(8), fut)
+            .await
+            .expect("the turn stops");
+        let mut tool_ran = false;
+        while let Ok(event) = rx.try_recv() {
+            tool_ran |= matches!(
+                event,
+                AppEvent::ProviderChunk {
+                    chunk: StreamChunk::ToolResult { .. },
+                    ..
+                }
+            );
+        }
+        assert!(!tool_ran, "no tool is dispatched on unproved usage");
+        let rows = held(&recorder.rows).clone();
+        assert_eq!(rows.len(), 1, "one row, no second paid call");
+        assert_ne!(
+            rows[0].2,
+            Some(UsageProvenance::Observed),
+            "not booked as clean"
         );
     }
 

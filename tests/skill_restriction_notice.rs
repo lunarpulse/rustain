@@ -99,6 +99,7 @@ impl StreamingProvider for OfferCapturingProvider {
         Ok(Box::pin(futures::stream::iter(vec![
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ])))
     }
@@ -159,6 +160,7 @@ impl StreamingProvider for ToolCallProvider {
                 })
                 .chain(std::iter::once(StreamChunk::TurnComplete {
                     stop_reason: StopReason::ToolUse,
+                    explicit_terminal: true,
                 }))
                 .collect()
         } else {
@@ -168,6 +170,7 @@ impl StreamingProvider for ToolCallProvider {
                 .collect();
             vec![StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             }]
         };
         Ok(Box::pin(futures::stream::iter(chunks)))

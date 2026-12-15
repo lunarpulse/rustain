@@ -112,6 +112,7 @@ mod scripted {
                     },
                     StreamChunk::TurnComplete {
                         stop_reason: rustain::domain::models::StopReason::EndTurn,
+                        explicit_terminal: true,
                     },
                 ],
             }

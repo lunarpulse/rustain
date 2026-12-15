@@ -750,8 +750,13 @@ impl AttemptReceipt {
 
     pub fn observe(&mut self, chunk: &StreamChunk) {
         match chunk {
-            StreamChunk::TurnComplete { stop_reason } => self.freeze_span(
-                if *stop_reason == crate::domain::models::StopReason::Cancelled {
+            StreamChunk::TurnComplete {
+                stop_reason,
+                explicit_terminal,
+            } => self.freeze_span(
+                if stop_reason.clone().when_explicit(*explicit_terminal)
+                    == crate::domain::models::StopReason::Cancelled
+                {
                     OperationOutcome::Cancelled
                 } else {
                     OperationOutcome::Ok
@@ -1406,6 +1411,7 @@ mod turn_tests {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ])
     }
@@ -1651,6 +1657,7 @@ mod turn_tests {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::ToolUse,
+                explicit_terminal: true,
             },
         ]);
         let a = Script::new("a", vec![tool_call, Err(connect)]);
@@ -1810,6 +1817,7 @@ mod turn_tests {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ])],
         );
@@ -1917,6 +1925,7 @@ mod turn_tests {
         let mut done = traced_receipt(&recorder, trace);
         done.observe(&StreamChunk::TurnComplete {
             stop_reason: crate::domain::models::StopReason::EndTurn,
+            explicit_terminal: true,
         });
         drop(done);
         let mut failed = traced_receipt(&recorder, trace);
@@ -2257,6 +2266,7 @@ mod turn_tests {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::EndTurn,
+                explicit_terminal: true,
             },
         ])
     }

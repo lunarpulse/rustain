@@ -183,6 +183,7 @@ fn regression_chunks() -> Vec<StreamChunk> {
         },
         TurnComplete {
             stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
         },
     ]
 }

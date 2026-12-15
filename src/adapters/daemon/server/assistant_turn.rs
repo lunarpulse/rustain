@@ -137,13 +137,8 @@ impl AttachServer {
             }
         }
         if !turn.is_empty() {
-            self.fold_operator_chunk(
-                &StreamChunk::TurnComplete {
-                    stop_reason: StopReason::Cancelled,
-                },
-                turn,
-            )
-            .await;
+            self.fold_operator_chunk(&StreamChunk::inferred_terminal(StopReason::Cancelled), turn)
+                .await;
         }
         if let Some(reply) = self.pending_channel_response_tx.lock().await.take() {
             let text = reply.fold.into_string();
@@ -186,8 +181,13 @@ impl AttachServer {
             StreamChunk::Thinking { content, .. } => {
                 turn.span.reasoning(content);
             }
-            StreamChunk::TurnComplete { stop_reason } => {
+            StreamChunk::TurnComplete {
+                stop_reason,
+                explicit_terminal,
+            } => {
                 self.operator_turn_active.store(false, Ordering::Release);
+                // An inferred terminal is never a committed answer.
+                let stop_reason = &stop_reason.clone().when_explicit(*explicit_terminal);
                 if *stop_reason == StopReason::Cancelled {
                     // A cancelled turn has no committed assistant answer. In
                     // particular, an aborted inbound turn can have already
@@ -435,7 +435,7 @@ mod tests {
     }
 
     fn complete(stop_reason: StopReason) -> StreamChunk {
-        StreamChunk::TurnComplete { stop_reason }
+        StreamChunk::provider_terminal(stop_reason)
     }
 
     fn replay(marker: &str) -> StreamChunk {
@@ -472,6 +472,41 @@ mod tests {
             .iter()
             .map(|call| call.result.as_ref().map(|r| r.content.clone()))
             .collect()
+    }
+
+    /// The daemon's operator turn commits a reply only from the provider's own terminal: an
+    /// inferred end of turn (whatever reason it carries) commits nothing and clears the buffer.
+    #[tokio::test]
+    async fn an_inferred_terminal_commits_no_assistant_message() {
+        for reason in [StopReason::EndTurn, StopReason::MaxTokens] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (server, _storage) = server(tmp.path());
+            let mut turn = AssistantTurnBuffer::default();
+            fold(
+                &server,
+                &mut turn,
+                vec![
+                    text("PARTIAL"),
+                    StreamChunk::inferred_terminal(reason.clone()),
+                ],
+            )
+            .await;
+            assert!(turn.is_empty(), "{reason:?}");
+            assert!(
+                server.conversation.lock().await.messages.is_empty(),
+                "{reason:?}: nothing is committed as a reply"
+            );
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, _storage) = server(tmp.path());
+        let mut turn = AssistantTurnBuffer::default();
+        fold(
+            &server,
+            &mut turn,
+            vec![text("DONE"), complete(StopReason::EndTurn)],
+        )
+        .await;
+        assert_eq!(server.conversation.lock().await.messages.len(), 1);
     }
 
     /// Each provider response remains separate while the reply spans the turn.

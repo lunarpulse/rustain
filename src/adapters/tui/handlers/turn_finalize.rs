@@ -84,9 +84,7 @@ pub fn finalize_streaming_turn(
     if reducer.open_turn.is_some() {
         reduce(
             reducer,
-            StreamChunk::TurnComplete {
-                stop_reason: StopReason::Cancelled,
-            },
+            StreamChunk::inferred_terminal(StopReason::Cancelled),
             clock,
         );
         if let Some((turn, row)) = reducer
@@ -292,6 +290,7 @@ mod tests {
             },
             StreamChunk::TurnComplete {
                 stop_reason: StopReason::ToolUse,
+                explicit_terminal: true,
             },
             StreamChunk::ToolResult {
                 id: "wire".into(),

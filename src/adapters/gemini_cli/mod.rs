@@ -578,7 +578,7 @@ impl StreamState {
                     tokio::select! {biased;
                         () = self.call.cancel.cancelled() => {
                             self.finished = true;
-                            return Some(StreamChunk::TurnComplete { stop_reason: StopReason::Cancelled });
+                            return Some(StreamChunk::inferred_terminal(StopReason::Cancelled));
                         }
                         () = tokio::time::sleep_until(retry_at) => {
                             return Some(StreamChunk::AccountingRetry {
@@ -591,9 +591,8 @@ impl StreamState {
                     Ok((response, _)) => self.start(response),
                     Err(ProviderError::Cancelled) => {
                         self.finished = true;
-                        self.pending.push_back(StreamChunk::TurnComplete {
-                            stop_reason: StopReason::Cancelled,
-                        });
+                        self.pending
+                            .push_back(StreamChunk::inferred_terminal(StopReason::Cancelled));
                     }
                     Err(error) => self.fail(error.to_string()),
                 }
@@ -613,9 +612,7 @@ impl StreamState {
             let Some(received) = received else {
                 self.finished = true;
                 self.response.take();
-                return Some(StreamChunk::TurnComplete {
-                    stop_reason: StopReason::Cancelled,
-                });
+                return Some(StreamChunk::inferred_terminal(StopReason::Cancelled));
             };
             let (frames, eof) = match received {
                 Ok(Ok(None)) => (self.buffer.finish(), true),
@@ -987,7 +984,8 @@ mod tests {
         assert!(matches!(
             within(stream.next()).await,
             Some(StreamChunk::TurnComplete {
-                stop_reason: StopReason::Cancelled
+                stop_reason: StopReason::Cancelled,
+                explicit_terminal: false,
             })
         ));
         assert!(within(stream.next()).await.is_none());
@@ -1069,6 +1067,109 @@ mod tests {
         assert_eq!(base_url(Some("  ")), base_url(None));
     }
 
+    /// Completion fidelity: the stream completes only from Gemini's own `finishReason`
+    /// (`STOP`, `MAX_TOKENS`); a missing finish, any other reason and a broken frame are
+    /// stream errors, and never a completion.
+    mod completion_fidelity {
+        use super::*;
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        fn text_frame(text: &str) -> String {
+            let frame =
+                json!({"response": {"candidates": [{"content": {"parts": [{"text": text}]}}]}});
+            format!("data: {frame}\n\n")
+        }
+
+        fn finish_frame(reason: &str) -> String {
+            let frame = json!({"response": {"candidates": [{"finishReason": reason}]}});
+            format!("data: {frame}\n\n")
+        }
+
+        async fn chunks(body: String) -> Vec<StreamChunk> {
+            let (handle, _refresh, _dir) = stored_oauth(PROVIDER_KIND, false, identity()).await;
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1internal:streamGenerateContent"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .mount(&server)
+                .await;
+            let adapter = GeminiCliAdapter::new(handle, server.uri()).unwrap();
+            within(async {
+                adapter
+                    .stream_completion(vec![user("hi")], options("gemini-2.5-pro"))
+                    .await
+                    .unwrap()
+                    .collect::<Vec<_>>()
+                    .await
+            })
+            .await
+        }
+
+        fn terminals(chunks: &[StreamChunk]) -> Vec<(StopReason, bool)> {
+            chunks
+                .iter()
+                .filter_map(|c| match c {
+                    StreamChunk::TurnComplete {
+                        stop_reason,
+                        explicit_terminal,
+                    } => Some((stop_reason.clone(), *explicit_terminal)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn errored(chunks: &[StreamChunk]) -> bool {
+            chunks
+                .iter()
+                .any(|c| matches!(c, StreamChunk::Error { .. }))
+        }
+
+        #[tokio::test]
+        async fn stop_and_max_tokens_are_explicit_completions() {
+            let done = chunks(format!("{}{}", text_frame("hi"), finish_frame("STOP"))).await;
+            assert_eq!(terminals(&done), [(StopReason::EndTurn, true)], "{done:?}");
+            assert!(!errored(&done));
+            let cut = chunks(format!(
+                "{}{}",
+                text_frame("hi"),
+                finish_frame("MAX_TOKENS")
+            ))
+            .await;
+            assert_eq!(terminals(&cut), [(StopReason::MaxTokens, true)], "{cut:?}");
+        }
+
+        #[tokio::test]
+        async fn a_body_that_ends_without_a_finish_reason_is_an_error_not_a_completion() {
+            let cut = chunks(text_frame("partial")).await;
+            assert!(terminals(&cut).is_empty(), "{cut:?}");
+            assert!(errored(&cut), "{cut:?}");
+        }
+
+        #[tokio::test]
+        async fn a_malformed_frame_is_an_error_not_a_completion() {
+            let body = format!(
+                "{}data: {{\"response\": not json\n\n{}",
+                text_frame("hi"),
+                finish_frame("STOP")
+            );
+            let broken = chunks(body).await;
+            assert!(terminals(&broken).is_empty(), "{broken:?}");
+            assert!(errored(&broken), "{broken:?}");
+        }
+
+        #[tokio::test]
+        async fn any_other_finish_reason_is_an_error_not_a_completion() {
+            for reason in ["SAFETY", "RECITATION", "OTHER", "BLOCKLIST", "NOVEL_REASON"] {
+                let body = format!("{}{}", text_frame("hi"), finish_frame(reason));
+                let out = chunks(body).await;
+                assert!(terminals(&out).is_empty(), "{reason}: {out:?}");
+                assert!(errored(&out), "{reason}: {out:?}");
+            }
+        }
+    }
+
     /// 22-0a AC6: a thought, call, EOF or `[DONE]` closes the contiguous visible
     /// run before it. Every case enters through `stream_completion` over a
     /// loopback SSE server, so framing, EOF/`[DONE]`, retry and replay are the
@@ -1142,7 +1243,7 @@ mod tests {
                     StreamChunk::Thinking { content, .. } => shape.push(format!("T:{content}")),
                     StreamChunk::ToolUse { id, .. } => shape.push(format!("U:{id}")),
                     StreamChunk::Error { content } => shape.push(format!("E:{content}")),
-                    StreamChunk::TurnComplete { stop_reason } => {
+                    StreamChunk::TurnComplete { stop_reason, .. } => {
                         shape.push(format!("END:{stop_reason:?}"));
                     }
                     StreamChunk::ProviderReplay { item } => {

@@ -459,7 +459,8 @@ async fn k05_interleaved_final_tool_arguments_usage_and_missing_terminal() {
     assert!(matches!(
         out.last(),
         Some(StreamChunk::TurnComplete {
-            stop_reason: rustain::domain::models::StopReason::ToolUse
+            stop_reason: rustain::domain::models::StopReason::ToolUse,
+            explicit_terminal: true,
         })
     ));
     server.reset().await;
@@ -481,7 +482,8 @@ async fn k05_interleaved_final_tool_arguments_usage_and_missing_terminal() {
     assert!(matches!(
         out.last(),
         Some(StreamChunk::TurnComplete {
-            stop_reason: rustain::domain::models::StopReason::EndTurn
+            stop_reason: rustain::domain::models::StopReason::EndTurn,
+            explicit_terminal: true,
         })
     ));
     assert_eq!(posts(&server.received_requests().await.unwrap()).len(), 1);

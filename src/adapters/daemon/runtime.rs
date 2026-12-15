@@ -777,9 +777,7 @@ impl DaemonTurnRuntime {
             if matches!(&turn_origin, TurnOrigin::Cron) && turn_cancel.is_cancelled() {
                 let _ = domain_tx.send(AppEvent::ProviderChunk {
                     conversation_id: conversation_id.clone(),
-                    chunk: StreamChunk::TurnComplete {
-                        stop_reason: StopReason::Cancelled,
-                    },
+                    chunk: StreamChunk::inferred_terminal(StopReason::Cancelled),
                 });
                 return;
             }
@@ -896,9 +894,7 @@ async fn settle_mcp_before_tools(
     let close_cancelled = || {
         let _ = domain_tx.send(AppEvent::ProviderChunk {
             conversation_id: conversation_id.to_string(),
-            chunk: StreamChunk::TurnComplete {
-                stop_reason: StopReason::Cancelled,
-            },
+            chunk: StreamChunk::inferred_terminal(StopReason::Cancelled),
         });
         false
     };
@@ -1220,6 +1216,7 @@ mod tests {
                 conversation_id,
                 chunk: StreamChunk::TurnComplete {
                     stop_reason: StopReason::Cancelled,
+                    explicit_terminal: false,
                 },
             } if conversation_id == conversation.id
         ));
@@ -1359,6 +1356,7 @@ mod tests {
                 chunk:
                     StreamChunk::TurnComplete {
                         stop_reason: StopReason::Cancelled,
+                        explicit_terminal: false,
                     },
             } = event
             {
@@ -1432,7 +1430,8 @@ mod tests {
                 event,
                 AppEvent::ProviderChunk {
                     chunk: StreamChunk::TurnComplete {
-                        stop_reason: StopReason::Cancelled
+                        stop_reason: StopReason::Cancelled,
+                        explicit_terminal: false,
                     },
                     ..
                 }
@@ -1809,6 +1808,7 @@ mod tests {
                 },
                 StreamChunk::TurnComplete {
                     stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
                 },
             ])))
         }
