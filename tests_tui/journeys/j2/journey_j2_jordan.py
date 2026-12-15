@@ -158,6 +158,9 @@ def env_block(stub_url: str, home: Path) -> dict[str, str]:
         "SCENE_API_KEY": PERSONA,
         "OPENROUTER_API_KEY": OR_PERSONA,
         "HOME": str(home),
+        # D-44/D-106: the session store must lie outside the workspace and /tmp; the shell driver
+        # reads the ledger and `session list` from the same private directory.
+        "RUSTAIN_DATA_DIR": str(home / "data"),
         "NO_COLOR": "1",
     }
 

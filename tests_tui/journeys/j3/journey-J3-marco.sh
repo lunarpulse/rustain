@@ -77,7 +77,9 @@ SCENE_PROVIDER="$RUSTAIN_ROOT/tests_tui/fixtures/scene_provider.py"
 RUN="$(mktemp -d)"
 WS="$RUN/workspace"
 WS_DECLINE="$RUN/workspace-decline"
-HOME_DIR="$RUN/home"
+# D-106/D-107: the per-user config location under HOME must lie outside every root the agent can
+# write (the workspace, the temp dirs), so the scratch HOME is a private dir under the real home.
+HOME_DIR="$(mktemp -d "${HOME:?}/.rustain-journey-home.XXXXXX")"
 SCRATCH="$RUN/scratch"
 STUB_LOG="$RUN/requests.jsonl"
 STUB_OUT="$RUN/stub.out"
@@ -130,7 +132,7 @@ cleanup() {
   say "cleanup"
   [ -n "$CAPTURED" ] || say "aborted before capture — partial output at $PENDING"
   if [ -n "$CAPTURED" ] && [ -d "$RUN" ]; then
-    rm -rf "$RUN"
+    rm -rf "$RUN" "$HOME_DIR"
   fi
   sleep 1
 }
@@ -179,9 +181,9 @@ fi
 
 # ── The three receipt-integrity trailers, in this order ─────────────────────
 say "--- ledger --- (product-minted milliseconds, one row per stream POST; the title call writes none)"
-cat "$WS"/.rustain_data/usage/*.jsonl 2>/dev/null || echo "(no ledger rows)"
+cat "$HOME_DIR"/data/usage/*.jsonl 2>/dev/null || echo "(no ledger rows)"
 say "--- sessions --- (ids, titles, is_default_resume — session list is cwd-bound)"
-if ( cd "$WS" && "$BIN" session list --json ); then
+if ( cd "$WS" && RUSTAIN_DATA_DIR="$HOME_DIR/data" "$BIN" session list --json ); then
   SESSION_STATUS=0
 else
   SESSION_STATUS=$?

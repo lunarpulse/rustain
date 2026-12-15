@@ -48,6 +48,9 @@ class World:
         self.data = self._mk("data")
         self.home = self._mk("home")
         self.logs = self._mk("logs")
+        # D-106/D-107: the child's temp dir is a writable root; it must not contain the config,
+        # data or home directories, so it is its own subdirectory of the run root.
+        self.tmp = self._mk("tmp")
         self.tg = lt.LoopbackTelegram(TOKEN)
         self.env_overrides = env_overrides or {}
         self.env_remove = env_remove
@@ -64,6 +67,8 @@ class World:
         return path
 
     def _install_fixtures(self) -> None:
+        # D-106: an operator-named config directory must hold a config.toml (configure_budget fills it).
+        (self.cfg / "config.toml").touch()
         (self.cfg / "profiles").mkdir()
         (self.cfg / "personas").mkdir()
         shutil.copyfile(J7 / "profiles" / f"{PROFILE}.toml", self.cfg / "profiles" / f"{PROFILE}.toml")
@@ -118,7 +123,7 @@ class World:
             "XDG_CONFIG_HOME": str(self.home / ".config"),
             "XDG_DATA_HOME": str(self.home / ".local/share"),
             "XDG_CACHE_HOME": str(self.home / ".cache"),
-            "TMPDIR": str(self.root),
+            "TMPDIR": str(self.tmp),
             "TERM": "xterm-256color",
             "NO_COLOR": "1",
             "TZ": "UTC",

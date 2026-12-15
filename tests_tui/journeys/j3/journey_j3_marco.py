@@ -156,6 +156,9 @@ def env_block(stub_url: str, home: Path, persona: str, shim_dir: Path) -> dict[s
         "RUSTAIN_MODELS_DEV_URL": stub_url,
         "OPENROUTER_API_KEY": "",
         "HOME": str(home),
+        # D-44/D-106: the session store must lie outside the workspace and /tmp; the shell driver
+        # reads the ledger and `session list` from the same private directory.
+        "RUSTAIN_DATA_DIR": str(home / "data"),
         "NO_COLOR": "1",
         "PATH": f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '')}",
     }
@@ -170,12 +173,17 @@ def launch(
     *,
     fresh: bool,
 ) -> RustainTUI:
+    env = env_block(stub_url, home, persona, shim_dir)
+    if persona == DECLINE_PERSONA:
+        # The decline leg keeps its own session store, as it did when each workspace carried its
+        # own `.rustain_data`: the gate's ledger count covers the main workspace only.
+        env["RUSTAIN_DATA_DIR"] = str(home / "data-decline")
     tui = RustainTUI(
         fresh=fresh,
         build=False,
         workspace=workspace,
         allowed_tools=[],  # A8 — nothing pre-allowed
-        env_overrides=env_block(stub_url, home, persona, shim_dir),
+        env_overrides=env,
         timeout=60,
     ).start()
     # A8 / 19.9 preflight: the harness copied `rustain/.env` — a real credential

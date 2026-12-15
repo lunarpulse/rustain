@@ -165,6 +165,9 @@ def env_block(stub_url: str, home: Path) -> dict[str, str]:
         "RUSTAIN_MODELS_DEV_URL": stub_url,
         "OPENROUTER_API_KEY": "",
         "HOME": str(home),
+        # D-44/D-106: the session store must lie outside the workspace and /tmp; the shell driver
+        # reads the ledger and `session list` from the same private directory.
+        "RUSTAIN_DATA_DIR": str(home / "data"),
         "NO_COLOR": "1",
         "RUSTAIN_PROFILE": "devops",
     }
@@ -183,8 +186,14 @@ def main() -> int:
     # THE config dir: exactly the path `harness.py:217` will force on the TUI in
     # beat 10. Both halves of this capture share it, or the turn falls back to
     # `coding` in silence (A23c).
-    config_dir = workspace / ".rustain"
+    #
+    # D-106/D-107: the product refuses an operator config directory inside the workspace or a
+    # temp directory, so the shared directory is a private one beside the scratch HOME (also
+    # outside both) and the TUI half names it through `env_overrides` instead of taking the
+    # harness's workspace copy. A named config directory must hold a `config.toml`.
+    config_dir = home / ".rustain"
     config_dir.mkdir(parents=True, exist_ok=True)
+    (config_dir / "config.toml").touch()
 
     print(f"[witness] config dir shared by both halves: {config_dir}", flush=True)
     print(f"[witness] committed fixture sha256: {sha256_of(FIXTURE)}", flush=True)
@@ -400,7 +409,7 @@ def main() -> int:
         build=False,
         workspace=workspace,
         allowed_tools=[],  # nothing pre-allowed
-        env_overrides=env_block(stub_url, home),
+        env_overrides={**env_block(stub_url, home), "RUSTAIN_CONFIG_DIR": str(config_dir)},
         timeout=60,
     ).start()
     # The harness copied `rustain/.env` — a real credential one `Read` away from
