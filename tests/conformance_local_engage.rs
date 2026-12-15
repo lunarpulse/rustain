@@ -1566,3 +1566,79 @@ async fn an_unknown_operator_instruction_ends_as_a_notice_and_a_reply_as_a_disch
         .unwrap();
     }
 }
+
+/// AC7 (second instruction): after an `Unknown` the worker still runs; a second explicit
+/// instruction is a NEW correlation, is attached to the next boundary exactly once, and the
+/// first instruction's text is never sent again.
+#[tokio::test]
+async fn a_second_instruction_after_unknown_is_a_new_correlation_and_the_first_is_never_resent() {
+    tokio::time::timeout(HANG_BACKSTOP, async {
+        let (mut rig, first) = Rig::start().await;
+        let command = rig.command("first-unknown");
+        let second = rig.attach(&command, first).await;
+        // The addressed turn ends with a tool call: the receipt settles Unknown.
+        second.send(tool_batch()).unwrap();
+        let third = rig.next_request().await;
+        let status = rig
+            .history
+            .engage_status(&rig.target, &command.correlation)
+            .await
+            .unwrap();
+        assert!(
+            matches!(status, Some(LocalEngageStatus::Unknown)),
+            "{status:?}"
+        );
+        // A new explicit instruction while the worker still runs.
+        let again = LocalEngageCommand {
+            target: rig.target.clone(),
+            correlation: CorrelationId::new("second-explicit"),
+            text: "Second instruction: name the file.".into(),
+        };
+        let submitted = rig
+            .history
+            .engage_submit(again.clone(), &rig.registry, &rig.bus, &rig.writer)
+            .await;
+        assert_eq!(submitted.unwrap(), LocalEngageStatus::Accepted);
+        third.send(tool_batch()).unwrap();
+        let fourth = rig.next_request().await;
+        let carrying = rig
+            .seen
+            .iter()
+            .filter(|request| {
+                request
+                    .iter()
+                    .any(|m| m.content.contains("Second instruction"))
+            })
+            .count();
+        assert_eq!(
+            carrying, 1,
+            "the second instruction rides exactly one request"
+        );
+        fourth.send(final_reply()).unwrap();
+        rig.worker_ended().await;
+        let second_status = rig
+            .history
+            .engage_status(&rig.target, &again.correlation)
+            .await
+            .unwrap();
+        assert!(
+            matches!(second_status, Some(LocalEngageStatus::Replied { .. })),
+            "{second_status:?}"
+        );
+        let rows = rig.journal.load().await.unwrap();
+        let first_rows = obligation_rows(&rows, &rig.target.attempt, &command.correlation);
+        let second_rows = obligation_rows(&rows, &rig.target.attempt, &again.correlation);
+        assert_eq!((first_rows.uncertain, first_rows.violated), (1, 0));
+        assert_eq!(
+            (
+                second_rows.discharged,
+                second_rows.violated,
+                second_rows.uncertain
+            ),
+            (1, 0, 0)
+        );
+        assert_ne!(command.correlation, again.correlation);
+    })
+    .await
+    .unwrap();
+}
