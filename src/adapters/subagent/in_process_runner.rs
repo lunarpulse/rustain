@@ -2625,6 +2625,8 @@ async fn run_child(
         #[cfg(feature = "session-visit")]
         let mut visit_stream_failed = false;
         let mut received_turn_complete = false;
+        // A stream error is final: whatever terminal or tool call came before it is discarded.
+        let mut stream_errored = false;
         let mut terminal_deadline: Option<tokio::time::Instant> = None;
         let mut stop_reason = StopReason::EndTurn;
         // The terminal was the provider's own record (never a runtime inference).
@@ -2911,6 +2913,7 @@ async fn run_child(
                     provider_replay.push(item.clone());
                 }
                 StreamChunk::Error { content } => {
+                    stream_errored = true;
                     #[cfg(feature = "session-visit")]
                     {
                         visit_stream_failed = true;
@@ -2951,7 +2954,7 @@ async fn run_child(
             continue;
         }
 
-        if !received_turn_complete {
+        if !received_turn_complete || stream_errored {
             close_engagement!(LocalEngageRefusal::Interrupted);
             if let Some(attempt) = receipt.as_mut() {
                 attempt.incomplete();
@@ -5479,6 +5482,32 @@ mod tests {
                 vec![
                     partial(),
                     StreamChunk::inferred_terminal(crate::domain::models::StopReason::EndTurn),
+                ],
+            ),
+            // A stream error after the provider's own terminal voids it: the call is never
+            // dispatched (the same stream replayed for a continuation would never fail).
+            (
+                "tool call, terminal, then a stream error",
+                vec![
+                    StreamChunk::ToolUse {
+                        id: "t1".into(),
+                        name: "Read".into(),
+                        input: serde_json::json!({}),
+                    },
+                    StreamChunk::provider_terminal(crate::domain::models::StopReason::ToolUse),
+                    StreamChunk::Error {
+                        content: "read error".into(),
+                    },
+                ],
+            ),
+            (
+                "end of turn, then a stream error",
+                vec![
+                    partial(),
+                    StreamChunk::provider_terminal(crate::domain::models::StopReason::EndTurn),
+                    StreamChunk::Error {
+                        content: "read error".into(),
+                    },
                 ],
             ),
         ] {

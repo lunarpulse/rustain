@@ -1197,13 +1197,15 @@ async fn run_turn_body(
                             return Ok(false);
                         }
                     }
-                    let next = if plan.is_some() && received_turn_complete {
+                    // Every provider terminal is held until the stream has closed (or its
+                    // grace has run out): an error after it makes the whole response a failure.
+                    let next = if received_turn_complete {
                         let drain_by = *drain_deadline
                             .get_or_insert_with(|| tokio::time::Instant::now() + TERMINAL_GRACE);
                         match tokio::time::timeout_at(drain_by, stream.next()).await {
                             Ok(next) => next,
                             Err(_) => {
-                                drain_expired = true;
+                                drain_expired = plan.is_some();
                                 return Ok::<_, crate::domain::errors::ProviderError>(true);
                             }
                         }
@@ -1306,16 +1308,16 @@ async fn run_turn_body(
                         StreamChunk::Error { .. } => forwarded_error = true,
                         _ => {}
                     }
-                    // A routed turn holds every terminal until its receipt settled; a gated turn
-                    // holds a genuine end until the operator's stop check has run.
+                    // Every provider terminal is held: a routed turn until its receipt settled,
+                    // a gated turn until the operator's stop check has run, and any other until
+                    // the stream closed without an error (an error after a terminal voids it).
+                    // Only the runtime's own inferred cancellation passes straight through.
                     if matches!(
                         &chunk,
-                        StreamChunk::TurnComplete { stop_reason: held_reason, .. }
-                            if plan.is_some()
-                                || (stop_hooks.is_some() && *held_reason == StopReason::EndTurn)
-                                || (stop_hooks.is_some()
-                                    && repaired
-                                    && *held_reason == StopReason::MaxTokens)
+                        StreamChunk::TurnComplete {
+                            explicit_terminal: true,
+                            ..
+                        }
                     ) {
                         held_terminal = Some(chunk);
                         continue;
@@ -1333,6 +1335,28 @@ async fn run_turn_body(
             Ok(provider_call.await)
         };
         latched |= fragment_seen;
+        // A plain turn (no route, no operator stop check) shows its terminal as soon as the
+        // stream closed without an error, independent of the ledger write. An error anywhere
+        // in the stream voids the terminal.
+        // An operator-gated end of turn still waits for its stop check below.
+        let gated = |chunk: &StreamChunk| {
+            stop_hooks.is_some()
+                && matches!(
+                    chunk,
+                    StreamChunk::TurnComplete { stop_reason: reason, .. }
+                        if *reason == StopReason::EndTurn
+                            || (repaired && *reason == StopReason::MaxTokens)
+                )
+        };
+        if plan.is_none() {
+            if let Some(terminal) = held_terminal
+                .take_if(|held| !gated(held))
+                .filter(|_| !forwarded_error)
+            {
+                #[rustfmt::skip]
+                let _ = event_tx.send(AppEvent::ProviderChunk { conversation_id: conversation_id.clone(), chunk: terminal }); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: adapter-completion-audit AC1 — the turn producer's own channel releases the held provider terminal once the stream closed clean
+            }
+        }
         if drain_expired {
             // The tail was cut off: an earlier snapshot is not the call's final
             // usage, so nothing is proved and a capped run stops conservatively.
@@ -1504,7 +1528,7 @@ async fn run_turn_body(
         // Hook-gated turn (2br): a held end whose usage could not be settled, or a repaired response that
         // did not end cleanly, can never be a success: the stop check could not run / did not re-check.
         if stop_hooks.is_some()
-            && let Some(held) = &held_terminal
+            && let Some(held) = held_terminal.as_ref().filter(|held| gated(held))
             && (accounting.is_err()
                 || (repaired
                     && !matches!(
@@ -1523,6 +1547,12 @@ async fn run_turn_body(
             #[rustfmt::skip]
             let _ = event_tx.send(AppEvent::SystemNotice { conversation_id: Some(conversation_id.clone()), level: NoticeLevel::Error, message: format!("The end-of-turn check did not run ({why}); the turn is not reported as completed.") }); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.2b 2br AC3 — the turn producer's own channel carries its single stop-check notice
             return;
+        }
+        // A stream error is final: it voids every terminal and tool call that preceded it.
+        // Nothing is dispatched and nothing continues; the held success is discarded and
+        // the turn closes as an inferred cancellation (the error was already published).
+        if forwarded_error {
+            held_terminal = None;
         }
         if let Some(terminal) = held_terminal.take()
             && accounting.is_ok()
@@ -1696,8 +1726,10 @@ async fn run_turn_body(
                 // Safety: synthesize TurnComplete if stream ended without one. A
                 // provider error already forwarded says what happened; the
                 // generic disconnect text would only repeat it.
-                if !received_turn_complete {
-                    tracing::warn!("Provider stream ended without TurnComplete — synthesizing end");
+                // (An error anywhere in the stream makes the response a failure even after
+                // a terminal: nothing below this point dispatches a tool or continues.)
+                if !received_turn_complete || forwarded_error {
+                    tracing::warn!("Provider stream failed or ended without TurnComplete");
                     if !forwarded_error {
                         let event = if matches!(&turn_origin, TurnOrigin::Cron) {
                             AppEvent::CronStreamDisconnected
@@ -3220,6 +3252,47 @@ mod local_trace_tests {
             ["done:ToolUse", "error", "done:Cancelled"],
             "no EndTurn is synthesized"
         );
+    }
+
+    /// A stream error after the provider's own terminal voids it: the tool call is never
+    /// dispatched and no continuation is requested (a continuation would replay the script
+    /// and add chunks), and a held end of turn is discarded, never published.
+    #[tokio::test]
+    async fn an_error_after_a_terminal_voids_the_terminal_and_dispatches_nothing() {
+        for chunks in [
+            vec![
+                StreamChunk::ToolUse {
+                    id: "t1".into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({}),
+                },
+                terminal(StopReason::ToolUse),
+                StreamChunk::Error {
+                    content: "read error".into(),
+                },
+            ],
+            vec![
+                text(),
+                terminal(StopReason::EndTurn),
+                StreamChunk::Error {
+                    content: "read error".into(),
+                },
+            ],
+        ] {
+            let first = if matches!(chunks[0], StreamChunk::ToolUse { .. }) {
+                "tool_use"
+            } else {
+                "text"
+            };
+            let recorder = Arc::new(Recorder::default());
+            let (fut, mut rx) = turn(Open::Stream(chunks), false, &recorder, true);
+            fut.await;
+            assert_eq!(
+                labels(&mut rx),
+                [first, "error", "done:Cancelled"],
+                "no tool result, no continuation, no published terminal"
+            );
+        }
     }
 
     #[tokio::test]
