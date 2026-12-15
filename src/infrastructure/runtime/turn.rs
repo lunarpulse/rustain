@@ -1205,7 +1205,7 @@ async fn run_turn_body(
                         match tokio::time::timeout_at(drain_by, stream.next()).await {
                             Ok(next) => next,
                             Err(_) => {
-                                drain_expired = plan.is_some();
+                                drain_expired = true;
                                 return Ok::<_, crate::domain::errors::ProviderError>(true);
                             }
                         }
@@ -1492,7 +1492,6 @@ async fn run_turn_body(
         // cut off) is not continued under a possible limit: no tool is dispatched
         // and no further paid call is admitted.
         if drain_expired
-            && plan.is_some()
             && stop_reason == StopReason::ToolUse
             && accounting.is_ok()
             && ask_execution
@@ -3415,6 +3414,95 @@ mod local_trace_tests {
             rows[0].2,
             Some(UsageProvenance::Unknown),
             "an earlier snapshot is never priced as final"
+        );
+    }
+
+    /// Unrouted turns too: usage that arrives inside the terminal grace is the call's final
+    /// usage and books normally; usage after it leaves the call unproved.
+    #[tokio::test]
+    async fn an_unrouted_turn_books_usage_inside_the_grace_and_not_after_it() {
+        for (delay, expected) in [
+            (Duration::from_millis(5), Some(UsageProvenance::Observed)),
+            (Duration::from_secs(30), Some(UsageProvenance::Unknown)),
+        ] {
+            let recorder = Arc::new(Recorder::default());
+            let (fut, _rx) = turn(
+                Open::Late(
+                    vec![usage_chunk(5, 1), text(), terminal(StopReason::EndTurn)],
+                    delay,
+                    usage_chunk(7, 3),
+                ),
+                false,
+                &recorder,
+                false,
+            );
+            tokio::time::timeout(Duration::from_secs(5), fut)
+                .await
+                .expect("the turn settles");
+            let rows = held(&recorder.rows).clone();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].2, expected, "delay {delay:?}");
+        }
+    }
+
+    /// A capped unrouted turn whose final usage arrives after the grace dispatches no tool
+    /// and requests no continuation: the earlier snapshot is not the call's usage.
+    #[tokio::test]
+    async fn a_capped_unrouted_tool_turn_with_late_usage_dispatches_no_tool() {
+        let recorder = Arc::new(Recorder::default());
+        let provider: Arc<dyn StreamingProvider> = Arc::new(Scripted(Open::Late(
+            vec![
+                usage_chunk(5, 1),
+                StreamChunk::ToolUse {
+                    id: "t1".into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({}),
+                },
+                terminal(StopReason::ToolUse),
+            ],
+            Duration::from_secs(30),
+            usage_chunk(7, 3),
+        )));
+        let (limit_tx, _limit_rx) = tokio::sync::oneshot::channel();
+        let config = crate::domain::models::AppConfig {
+            pricing: crate::domain::services::cost_calculator::test_support::pricing(
+                "test", 2.0, 3.0, 1.0, None,
+            ),
+            ..crate::domain::models::AppConfig::default()
+        };
+        let ask = AskExecution::new(None, None, Some(1000.0), &config, limit_tx).unwrap();
+        let (fut, mut rx) = turn_with(
+            Wiring {
+                provider,
+                security: Arc::new(crate::adapters::noop::NoOpSecurity),
+                tools: Arc::new(crate::adapters::noop::NoOpToolSet),
+                gate: Gate::Open,
+                ask: Some(ask),
+                cancel: CancellationToken::new(),
+            },
+            &recorder,
+            false,
+        );
+        tokio::time::timeout(Duration::from_secs(8), fut)
+            .await
+            .expect("the turn stops");
+        let mut tool_ran = false;
+        while let Ok(event) = rx.try_recv() {
+            tool_ran |= matches!(
+                event,
+                AppEvent::ProviderChunk {
+                    chunk: StreamChunk::ToolResult { .. },
+                    ..
+                }
+            );
+        }
+        assert!(!tool_ran, "no tool is dispatched on unproved usage");
+        let rows = held(&recorder.rows).clone();
+        assert_eq!(rows.len(), 1, "one row, no second paid call");
+        assert_ne!(
+            rows[0].2,
+            Some(UsageProvenance::Observed),
+            "not booked as clean"
         );
     }
 
