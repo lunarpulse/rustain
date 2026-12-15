@@ -81,7 +81,9 @@ RUSTAIN_ROOT="${RUSTAIN_ROOT:-$(cd "$(dirname "$BIN")/../.." && pwd)}"
 SCENE_PROVIDER="$RUSTAIN_ROOT/tests_tui/fixtures/scene_provider.py"
 RUN="$(mktemp -d)"
 WS="$RUN/workspace"
-HOME_DIR="$RUN/home"
+# D-106/D-107: the per-user config location under HOME must lie outside every root the agent can
+# write (the workspace, the temp dirs), so the scratch HOME is a private dir under the real home.
+HOME_DIR="$(mktemp -d "${HOME:?}/.rustain-journey-home.XXXXXX")"
 STUB_LOG="$RUN/requests.jsonl"
 STUB_OUT="$RUN/stub.out"
 STUB_PID=""
@@ -132,7 +134,7 @@ cleanup() {
   say "cleanup"
   [ -n "$CAPTURED" ] || say "aborted before capture — partial output at $PENDING"
   if [ -n "$CAPTURED" ] && [ -d "$RUN" ]; then
-    rm -rf "$RUN"
+    rm -rf "$RUN" "$HOME_DIR"
   fi
   sleep 1
 }
@@ -186,9 +188,9 @@ fi
 
 # ── The four receipt-integrity trailers, in this order ──────────────────────
 say "--- ledger --- (product-minted milliseconds; one row per stream POST — the CLI beats mint none)"
-cat "$WS"/.rustain_data/usage/*.jsonl 2>/dev/null || echo "(no ledger rows)"
+cat "$HOME_DIR"/data/usage/*.jsonl 2>/dev/null || echo "(no ledger rows)"
 say "--- sessions --- (ids, titles, is_default_resume — session list is cwd-bound)"
-if ( cd "$WS" && "$BIN" session list --json ); then
+if ( cd "$WS" && RUSTAIN_DATA_DIR="$HOME_DIR/data" "$BIN" session list --json ); then
   SESSION_STATUS=0
 else
   SESSION_STATUS=$?
@@ -206,8 +208,8 @@ fi
 # `.toml` files the beats really wrote.
 say "--- disk artifacts --- (every .toml and .md under the run dir, after the walk)"
 printf -- '--- pane: disk-artifacts ---\n'
-find "$RUN" -type f \( -name '*.toml' -o -name '*.md' \) 2>/dev/null \
-  | sed "s#^$RUN#<run>#" | sort || echo "(nothing on disk)"
+find "$RUN" "$HOME_DIR" -type f \( -name '*.toml' -o -name '*.md' \) 2>/dev/null \
+  | sed -e "s#^$RUN#<run>#" -e "s#^$HOME_DIR#<home>#" | sort || echo "(nothing on disk)"
 printf -- '--- end pane ---\n'
 say "--- requests --- (every request the binary made, in order)"
 cat "$STUB_LOG"
@@ -278,7 +280,7 @@ THE TURN'S REPLY IS STUB-SERVED AND IS ASSERTED NOWHERE. The scene decides what
 the model says. What the gate asserts about beat 10 is that the turn HAPPENED
 under the installed profile: a scene-turn row on the request log under the
 declared persona, the ledger millisecond the product minted, and the FILTERED
-wire tool count (12, against the default `coding`'s 15) that only
+wire tool count (13, against the default `coding`'s 17) that only
 `[tools] adapter = "builtin-only"` can produce. Without that third conjunct the
 marker could not go red, because `devops` extends `coding` and `coding` is the
 product default — dropping `RUSTAIN_PROFILE` would compose an agent that is
