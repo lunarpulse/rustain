@@ -8960,7 +8960,7 @@ mod tests {
                 .filter(|entry| {
                     matches!(
                         &entry.record,
-                        JournalRecord::Room(crate::domain::models::RoomEvent::ObligationUncertain { node, correlation_id })
+                        crate::domain::models::JournalRecord::Room(crate::domain::models::RoomEvent::ObligationUncertain { node, correlation_id })
                             if node == &rig.attempt && correlation_id == &rig.correlation
                     )
                 })
