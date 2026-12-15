@@ -319,6 +319,29 @@ impl StreamTransformer {
                 if let Some(capture) = &mut self.capture {
                     capture.fail();
                 }
+                // An unreadable frame of a known event type (or not JSON at all) may have
+                // held the stop reason or text: a stream failure, never silently dropped.
+                // A well-formed event of an unknown type stays ignorable.
+                let known = serde_json::from_str::<serde_json::Value>(&frame.data)
+                    .ok()
+                    .and_then(|value| value["type"].as_str().map(str::to_owned))
+                    .is_none_or(|kind| {
+                        matches!(
+                            kind.as_str(),
+                            "message_start"
+                                | "content_block_start"
+                                | "content_block_delta"
+                                | "content_block_stop"
+                                | "message_delta"
+                                | "message_stop"
+                                | "error"
+                        )
+                    });
+                if known {
+                    return vec![StreamChunk::Error {
+                        content: "An unreadable frame in the response stream".to_owned(),
+                    }];
+                }
                 return vec![];
             }
         };
@@ -467,10 +490,16 @@ impl StreamTransformer {
             }
 
             AnthropicEvent::MessageStop {} => {
-                let stop_reason = self
-                    .pending_stop_reason
-                    .take()
-                    .unwrap_or(StopReason::EndTurn);
+                // `message_stop` completes a turn only after a recognised stop reason: a lost
+                // `message_delta` leaves partial text, which is a failed stream.
+                let Some(stop_reason) = self.pending_stop_reason.take() else {
+                    if let Some(capture) = &mut self.capture {
+                        capture.fail();
+                    }
+                    return vec![StreamChunk::Error {
+                        content: "The response stream ended without a stop reason".to_owned(),
+                    }];
+                };
                 if self.refused {
                     return vec![
                         StreamChunk::Error {
@@ -595,6 +624,42 @@ mod tests {
             }
             _ => panic!("Expected Usage chunk"),
         }
+    }
+
+    /// R20: `message_stop` without a recognised stop reason, and an unreadable frame of a known
+    /// type, are stream failures; a well-formed event of an unknown type stays ignorable.
+    #[test]
+    fn a_lost_stop_reason_or_unreadable_frame_never_completes_a_turn() {
+        let has_complete = |chunks: &[StreamChunk]| {
+            chunks
+                .iter()
+                .any(|c| matches!(c, StreamChunk::TurnComplete { .. }))
+        };
+        let mut t = StreamTransformer::new();
+        let stop = t.transform(&frame("message_stop", r#"{"type":"message_stop"}"#));
+        assert!(matches!(stop[..], [StreamChunk::Error { .. }]), "{stop:?}");
+
+        let mut t = StreamTransformer::new();
+        let broken = t.transform(&frame(
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn""#,
+        ));
+        assert!(
+            matches!(broken[..], [StreamChunk::Error { .. }]),
+            "{broken:?}"
+        );
+        let not_json = t.transform(&frame("message_delta", "garbage"));
+        assert!(matches!(not_json[..], [StreamChunk::Error { .. }]));
+        let unknown = t.transform(&frame("future_event", r#"{"type":"future_event","x":1}"#));
+        assert!(unknown.is_empty(), "{unknown:?}");
+
+        let mut t = StreamTransformer::new();
+        t.transform(&frame(
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#,
+        ));
+        let stop = t.transform(&frame("message_stop", r#"{"type":"message_stop"}"#));
+        assert!(has_complete(&stop), "a normal stop still completes");
     }
 
     #[test]
@@ -813,6 +878,7 @@ mod tests {
         fn clean(blocks: Vec<Value>) -> Vec<Value> {
             let mut events = vec![start()];
             events.extend(blocks);
+            events.push(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}));
             events.push(stop());
             events
         }

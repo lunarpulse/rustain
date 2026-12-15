@@ -263,6 +263,27 @@ impl EventMapper {
                     return Err(failure(&value, self.dialect));
                 }
                 let response = &value["response"];
+                // Only an affirmative, non-contradictory status ends a turn: `completed`/`done`
+                // need `completed` (or `incomplete`), `incomplete` needs `incomplete` (or none);
+                // an absent, unknown or `in_progress` status is a failed stream, never a success.
+                let status = response["status"].as_str();
+                let consistent = match (value["type"].as_str(), status) {
+                    (Some("response.incomplete"), None | Some("incomplete")) => true,
+                    (
+                        Some("response.completed" | "response.done"),
+                        Some("completed" | "incomplete"),
+                    ) => true,
+                    _ => false,
+                };
+                if !consistent {
+                    return Err(EventError {
+                        message:
+                            "the stream ended with an unrecognised or unfinished response status"
+                                .into(),
+                        retryable: false,
+                        whitespace_loop: false,
+                    });
+                }
                 let incomplete =
                     value["type"] == "response.incomplete" || response["status"] == "incomplete";
                 let reason = response["incomplete_details"]["reason"]

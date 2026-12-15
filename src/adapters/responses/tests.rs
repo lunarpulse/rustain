@@ -416,7 +416,7 @@ fn events_interleaved_final_arguments_are_authoritative_and_emit_once() {
     assert!(feed(&mut mapper, json!({"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"hidden"}})).is_empty());
     let chunks = feed(
         &mut mapper,
-        json!({"type":"response.completed","response":{"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40,"cache_write_tokens":10},"output_tokens":7,"output_tokens_details":{"reasoning_tokens":5}}}}),
+        json!({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40,"cache_write_tokens":10},"output_tokens":7,"output_tokens_details":{"reasoning_tokens":5}}}}),
     );
     assert!(
         matches!(&chunks[0], StreamChunk::Usage {usage,..} if usage.input_tokens==50 && usage.cache_read_input_tokens==Some(40) && usage.cache_creation_input_tokens==Some(10) && usage.output_tokens==7 && usage.reasoning_tokens==Some(5))
@@ -518,7 +518,10 @@ fn events_unfinished_arguments_do_not_execute_and_incomplete_tools_keep_stop_rea
         &mut mapper,
         json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"partial\":"}),
     );
-    let chunks = feed(&mut mapper, json!({"type":"response.completed"}));
+    let chunks = feed(
+        &mut mapper,
+        json!({"type":"response.completed","response":{"status":"completed"}}),
+    );
     assert!(matches!(
         &chunks[..],
         [StreamChunk::TurnComplete {
@@ -575,13 +578,44 @@ fn events_text_refusal_thinking_stop_and_usage_floor() {
     }
 }
 
+/// R20: a terminal event completes a turn only with an affirmative, consistent status.
+#[test]
+fn an_unfinished_or_unknown_response_status_is_a_failed_stream() {
+    for event in [
+        json!({"type":"response.done"}),
+        json!({"type":"response.done","response":{}}),
+        json!({"type":"response.done","response":{"status":"in_progress"}}),
+        json!({"type":"response.completed","response":{"status":"queued"}}),
+        json!({"type":"response.completed","response":{"status":"mystery"}}),
+        json!({"type":"response.incomplete","response":{"status":"completed"}}),
+    ] {
+        let mut mapper = EventMapper::new();
+        assert!(mapper.event(event.clone()).is_err(), "{event}");
+        assert!(!mapper.terminal(), "{event}");
+    }
+    for event in [
+        json!({"type":"response.done","response":{"status":"completed"}}),
+        json!({"type":"response.completed","response":{"status":"completed"}}),
+        json!({"type":"response.incomplete","response":{"status":"incomplete"}}),
+    ] {
+        let mut mapper = EventMapper::new();
+        let chunks = mapper.event(event.clone()).unwrap();
+        assert!(
+            chunks
+                .iter()
+                .any(|c| matches!(c, StreamChunk::TurnComplete { .. })),
+            "{event}"
+        );
+    }
+}
+
 /// R18: a Codex `steered` or `content_filter` incomplete reply never reports `EndTurn`; a
 /// normal `response.completed` still does.
 #[test]
 fn an_incomplete_codex_reply_is_never_reported_as_a_completed_turn() {
     let completed = feed(
         &mut EventMapper::new(),
-        json!({"type":"response.completed","response":{}}),
+        json!({"type":"response.completed","response":{"status":"completed"}}),
     );
     assert!(matches!(
         completed.last(),
@@ -1321,7 +1355,7 @@ fn usage_orchestration_subtraction_only_when_the_total_includes_it() {
         }
         let chunks = feed(
             &mut EventMapper::new().with_dialect(Dialect::Generic),
-            json!({"type":"response.completed","response":{"usage":usage}}),
+            json!({"type":"response.completed","response":{"status":"completed","usage":usage}}),
         );
         match &chunks[0] {
             StreamChunk::Usage { usage, .. } => (
@@ -1346,7 +1380,7 @@ fn eval2_usage_prices_each_token_once() {
     use crate::domain::services::cost_calculator::test_support::{assert_usd, cost_of, pricing};
     let chunks = feed(
         &mut EventMapper::new(),
-        json!({"type":"response.completed","response":{"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40,"cache_write_tokens":10},"output_tokens":7,"output_tokens_details":{"reasoning_tokens":5}}}}),
+        json!({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40,"cache_write_tokens":10},"output_tokens":7,"output_tokens_details":{"reasoning_tokens":5}}}}),
     );
     let StreamChunk::Usage { usage, .. } = &chunks[0] else {
         panic!("{:?}", chunks[0]);

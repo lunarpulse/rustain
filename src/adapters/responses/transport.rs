@@ -1449,6 +1449,11 @@ mod tests {
             let server = MockServer::start().await;
             let first = json!({
                 "type": kind, "response": {
+                    "status": match kind {
+                        "response.completed" => "completed",
+                        "response.incomplete" => "incomplete",
+                        _ => "failed",
+                    },
                     "usage": usage,
                     "error": {"code": "server_error", "message": "temporarily overloaded"}
                 }
