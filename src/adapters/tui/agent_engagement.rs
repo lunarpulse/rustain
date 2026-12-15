@@ -107,7 +107,7 @@ pub(super) struct Draft {
 }
 
 impl Draft {
-    fn pending(&self) -> bool {
+    pub(super) fn pending(&self) -> bool {
         use LocalEngageStatus::{Accepted, Attached, Recorded};
         matches!(
             &self.receipt,
@@ -115,7 +115,7 @@ impl Draft {
         )
     }
 
-    fn dirty(&self) -> bool {
+    pub(super) fn dirty(&self) -> bool {
         !self.field.is_empty() || self.pending()
     }
 

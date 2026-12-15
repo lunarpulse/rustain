@@ -1232,6 +1232,24 @@ mod tests {
             ["ambiguous", "attached-only", "attached-unknown"],
             "a restored operator instruction ends as a notice"
         );
+        // Replay: the notices and violations are durable, so a second recovery restores none.
+        let rows_before = journal.load().await.expect("load").len();
+        let again = recovery_tree(&journal);
+        NodeRecovery::reconcile(&journal, &again, &singleton, LOCAL_HOST)
+            .await
+            .expect("replay reconcile");
+        assert!(
+            again
+                .journal_obligation_violations(&node.id)
+                .await
+                .expect("drain")
+                .is_empty()
+        );
+        assert_eq!(
+            journal.load().await.expect("load").len(),
+            rows_before,
+            "a replayed recovery appends nothing"
+        );
         assert!(
             after[before..]
                 .iter()

@@ -1248,7 +1248,13 @@ mod tests {
     /// The editor of a running worker after one explicit send of `text`; returns the state, the
     /// target and the sent command (receipt `(id, None)`).
     #[cfg(feature = "local-engage")]
-    fn sent(text: &str) -> (TuiState, LocalEngageTarget, LocalEngageCommand) {
+    fn sent(
+        text: &str,
+    ) -> (
+        TuiState,
+        LocalEngageTarget,
+        crate::infrastructure::subagent::local_engagement::LocalEngageCommand,
+    ) {
         let mut state = granted();
         let key = engage::current(&state).map(|slot| slot.target.clone());
         assert!(key.is_none(), "no slot before the editor opens");
@@ -1351,7 +1357,7 @@ mod tests {
     #[test]
     fn engage_unknown_copy_debug_redacts_the_text() {
         let copy = engage::SentUnknown {
-            correlation: CorrelationId::new("c"),
+            correlation: crate::domain::models::CorrelationId::new("c"),
             text: "SECRET-INSTRUCTION".into(),
         };
         assert!(!format!("{copy:?}").contains("SECRET-INSTRUCTION"));
