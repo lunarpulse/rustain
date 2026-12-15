@@ -1440,12 +1440,13 @@ mod tests {
     #[cfg(feature = "local-engage")]
     #[test]
     fn engage_unknown_copy_chord_copies_only_the_painted_retained_text() {
-        use std::sync::{Arc, Mutex};
+        use parking_lot::Mutex;
+        use std::sync::Arc;
         let copied: Arc<Mutex<Vec<String>>> = Arc::default();
         let seam = {
             let copied = copied.clone();
             Arc::new(move |text: &str| {
-                copied.lock().unwrap().push(text.to_owned());
+                copied.lock().push(text.to_owned());
                 crate::adapters::tui::clipboard::ClipboardResult::Osc52Success
             })
         };
@@ -1461,7 +1462,7 @@ mod tests {
         // With an empty field the prefix is `Blocked`; the chord still copies.
         press(&mut state, Key::Ctrl('x'));
         assert_eq!(press(&mut state, Key::Char('c')), InputAction::Consumed);
-        assert_eq!(*copied.lock().unwrap(), ["one\ntwo"]);
+        assert_eq!(*copied.lock(), ["one\ntwo"]);
         assert_eq!(draft(&state), "", "the chord never edits");
         assert_eq!(copy_text(&state).as_deref(), Some("one\ntwo"));
         let notice = state.notifications.visible().next().expect("a notice");
@@ -1472,13 +1473,13 @@ mod tests {
         paint_agent(&state);
         press(&mut state, Key::Ctrl('x'));
         assert_eq!(press(&mut state, Key::Char('c')), InputAction::Consumed);
-        assert_eq!(copied.lock().unwrap().len(), 2);
+        assert_eq!(copied.lock().len(), 2);
         assert_eq!(draft(&state), "next", "not typed, not sent");
         // Not painted: the chord types `c`.
         view(&state).copy_painted.set(false);
         press(&mut state, Key::Ctrl('x'));
         press(&mut state, Key::Char('c'));
-        assert_eq!(copied.lock().unwrap().len(), 2);
+        assert_eq!(copied.lock().len(), 2);
         assert_eq!(draft(&state), "nextc");
         // A plain `c` is always text.
         press(&mut state, Key::Char('c'));
