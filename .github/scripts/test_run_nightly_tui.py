@@ -17,7 +17,7 @@ import venv
 PRODUCT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(".github/scripts/run-nightly-tui.py")
 WORKFLOW = PRODUCT / ".github/workflows/nightly-tui.yml"
-PLAIN = "anthropic, clipboard, mcp, meta-search, models-dev, ollama, openai, otlp-http, sandbox, web-fetch"
+PLAIN = "anthropic, clipboard, mcp, meta-search, models-dev, ollama, openai, otlp-http, sandbox, syntax-highlight, web-fetch"
 FEATURE = "a2a, " + PLAIN + ", p2p"
 LEDGER = {
     "plain": ["tests_tui/test_plain.py::test_history", "tests_tui/sub/test_plain.py::TestRoute::test_size[80x24]"],
@@ -87,7 +87,8 @@ class NightlyRunner(unittest.TestCase):
             shutil.copyfile(PRODUCT / SCRIPT.parent / script, self.product / SCRIPT.parent / script)
         (self.product / "tests_tui").mkdir()
         (self.product / "tests_tui/nightly-cases.json").write_text(json.dumps(LEDGER))
-        (self.product / "tests_tui/skip-allowlist.json").write_text("{}")
+        # The CI allowlist names whole-suite skips; nightly must not treat them as stale.
+        (self.product / "tests_tui/skip-allowlist.json").write_text(json.dumps({"other_suite::skipped_in_ci": "CI-only skip"}))
         (self.product / "pytest.py").write_text(PYTEST_STUB)
         self.shims = self.base / "bin"
         self.shims.mkdir()
@@ -219,6 +220,11 @@ class NightlyRunner(unittest.TestCase):
                     self.assertIn("Unlisted Python TUI skip", (root / "pytest.log").read_text())
         self.assert_red(self.run_lane(root=self.root / "malformed", malformed=True), "skip checker exited 2")
         self.assert_red(self.run_lane(root=self.root / "red-exit", exit=3), "pytest exited 3")
+
+    def test_default_feature_profile_matches_cargo_default(self):
+        manifest = (PRODUCT / "Cargo.toml").read_text()
+        default = re.search(r"^default = \[(.*?)\]", manifest, re.MULTILINE | re.DOTALL)[1]
+        self.assertEqual(sorted(re.findall(r'"([^"]+)"', default)), sorted(PLAIN.split(", ")))
 
     def test_wrong_debug_features_release_profile_and_changed_bytes_fail(self):
         self.assert_red(self.run_lane("federation", features="a2a, " + PLAIN, root=self.root / "feature"),

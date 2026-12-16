@@ -18,15 +18,29 @@ def _tool_write(name, content):
     return {"type": "tool_use", "name": "Write", "input": {"file_path": name, "content": content}}
 
 
-def _persisted_messages(workspace):
+def _found(tui, *names):
+    """Files named ``names`` in this run's protected external session store (none until it is published)."""
+    sessions = tui.sessions_dir()
+    return [] if sessions is None else [path for name in names for path in sessions.rglob(name)]
+
+
+def _persisted_messages(tui):
     """The durable transcript: the directory-layout conversation, else the flat one."""
-    found = list(workspace.rglob("conversation.json")) or list(workspace.rglob("*.meta.json"))
+    found = _found(tui, "conversation.json") or _found(tui, "*.meta.json")
     assert len(found) == 1, found
     return json.loads(found[0].read_text(encoding="utf-8"))["messages"]
 
 
-def _checkpoint_dirs(workspace):
-    return [path.parent for path in workspace.rglob("checkpoints.json")]
+def _persisted_tail(tui):
+    """The last persisted message's content, or None while the transcript is not (yet) one readable file."""
+    try:
+        return _persisted_messages(tui)[-1]["content"]
+    except (AssertionError, ValueError, OSError):
+        return None
+
+
+def _checkpoint_dirs(tui):
+    return [path.parent for path in _found(tui, "checkpoints.json")]
 
 
 def test_scene_rewind_restores_and_conflict_preserves_external_bytes(tmp_path, monkeypatch):
@@ -80,7 +94,7 @@ def test_scene_rewind_restores_and_conflict_preserves_external_bytes(tmp_path, m
                 lambda screen: "scene pong" in screen and "Ready" in harness.status_row(screen),
                 "the scripted first reply and ready status", timeout=30,
             )
-            assert not _checkpoint_dirs(workspace)
+            assert not _checkpoint_dirs(tui)
             assert (changed.read_bytes(), conflict.read_bytes(), created.exists()) == (original_a, original_c, False)
 
             # One tool-executing turn: three distinct real Write calls.
@@ -90,21 +104,21 @@ def test_scene_rewind_restores_and_conflict_preserves_external_bytes(tmp_path, m
                 "the scripted final reply after the three Write results", timeout=30,
             )
             tui.wait_until(
-                lambda screen: final_text in _persisted_messages(workspace)[-1]["content"],
+                lambda screen: final_text in (_persisted_tail(tui) or ""),
                 "the final reply persisted", timeout=30,
             )
             assert changed.read_bytes() == tool_a
             assert created.read_bytes() == tool_b
             assert conflict.read_bytes() == tool_c
 
-            before = _persisted_messages(workspace)
+            before = _persisted_messages(tui)
             assert [(m["role"], m["content"]) for m in before[:3]] == [
                 ("user", first_text), ("assistant", "scene pong"), ("user", second_text),
             ], before
             assert len(before) > 3
 
             # Real checkpoint and one real snapshot per Write, bound to that checkpoint.
-            (session,) = _checkpoint_dirs(workspace)
+            (session,) = _checkpoint_dirs(tui)
             entries = json.loads((session / "checkpoints.json").read_text(encoding="utf-8"))["entries"]
             assert len(entries) == 1 and entries[0]["message_index"] == 2, entries
             checkpoint = entries[0]["id"]
@@ -146,11 +160,11 @@ def test_scene_rewind_restores_and_conflict_preserves_external_bytes(tmp_path, m
             assert {"• a.txt", "• b.txt", "⚠ c.txt (modified externally)"} <= set(card), card
             # Opening the card changed nothing.
             assert (changed.read_bytes(), created.read_bytes(), conflict.read_bytes()) == (tool_a, tool_b, external_c)
-            assert _persisted_messages(workspace) == before
+            assert _persisted_messages(tui) == before
 
             tui.send("y")
             tui.wait_until(
-                lambda screen: len(_persisted_messages(workspace)) == 1,
+                lambda screen: len(_persisted_messages(tui)) == 1,
                 "the durable transcript truncated to the first user message", timeout=30,
             )
             tui.wait_until(
@@ -166,7 +180,7 @@ def test_scene_rewind_restores_and_conflict_preserves_external_bytes(tmp_path, m
             assert changed.read_bytes() == original_a
             assert not created.exists()
             assert conflict.read_bytes() == external_c
-            assert _persisted_messages(workspace) == before[:1]
+            assert _persisted_messages(tui) == before[:1]
             assert json.loads((session / "checkpoints.json").read_text(encoding="utf-8"))["entries"] == []
             tui.assert_log_contains(r"rewind: file=\S*a\.txt → Restored")
             tui.assert_log_contains(r"rewind: file=\S*b\.txt → Restored")

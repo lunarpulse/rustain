@@ -22,7 +22,7 @@ SCRIPTS = PRODUCT / ".github" / "scripts"
 TUI = PRODUCT / "tests_tui"
 DEFAULT_FEATURES = {
     "anthropic", "clipboard", "mcp", "meta-search", "models-dev", "ollama",
-    "openai", "otlp-http", "sandbox", "web-fetch",
+    "openai", "otlp-http", "sandbox", "syntax-highlight", "web-fetch",
 }
 LANES = {
     "plain": ("native_nightly and not a2a_binary and not p2p_binary", "auto", 300, "j21", "RUSTAIN_J21_RECEIPT_DIR"),
@@ -188,13 +188,15 @@ def run_lane(lane, binary, root, interrupted):
             print(text, file=log, flush=True)
 
         try:
-            # Keep Unix socket paths short, but keep D-44 session authority
-            # outside the sandbox's writable /tmp ceiling and the checkout.
+            # Keep Unix socket paths short (the J21 attach leg budgets 100 bytes for
+            # <home>/j21-attach-XXXXXXXX/ws/.rustain_data/daemons/<16 hex>.sock, which a
+            # long HOME prefix overruns on a hosted runner), but keep D-44 session
+            # authority outside the sandbox's writable /tmp ceiling and the checkout.
             parent = Path.home().resolve(strict=True)
             if parent.is_relative_to(Path("/tmp").resolve()) or parent.is_relative_to(PRODUCT):
                 raise ValueError("nightly TUI HOME must be outside /tmp and the checkout")
             with (tempfile.TemporaryDirectory(prefix="nt-", dir="/tmp") as tmp,
-                  tempfile.TemporaryDirectory(prefix=".rustain-nightly-", dir=parent) as home):
+                  tempfile.TemporaryDirectory(prefix=".rn-", dir=parent) as home):
                 scratch = Path(tmp)
                 env = child_environment(lane, binary, root, scratch, Path(home))
                 expected = expected_cases(lane)
@@ -235,8 +237,12 @@ def run_lane(lane, binary, root, interrupted):
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
                     failures.append(str(error))
                 if physical_path(report).is_file():
+                    # Nightly selects a marker subset and tolerates no skip at all, so the CI
+                    # allowlist (whole-suite skips, all "stale" here) is replaced by an empty one.
+                    no_skips = scratch / "no-skips.json"
+                    no_skips.write_text("{}", encoding="utf-8")
                     skips = subprocess.run([sys.executable, str(SCRIPTS / "check-tui-skips.py"), str(report),
-                                            str(TUI / "skip-allowlist.json")], cwd=PRODUCT, env=env,
+                                            str(no_skips)], cwd=PRODUCT, env=env,
                                            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT).returncode
                     if skips:
                         failures.append(f"TUI skip checker exited {skips}")

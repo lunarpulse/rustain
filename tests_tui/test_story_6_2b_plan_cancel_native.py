@@ -94,9 +94,11 @@ def _read_sessions(tui):
 
 
 def test_native_cancel_plan_reaps_plan_task_while_held_sibling_survives(tmp_path, monkeypatch):
-    sibling_gate = _Gate(tmp_path / "sibling-gate", SIBLING_TAIL)
+    held = []  # the sibling's gate lives in the workspace: a sandboxed Bash can write nowhere else
 
     def turns(workspace, gate):
+        sibling_gate = _Gate(workspace / "sibling-gate", SIBLING_TAIL)
+        held.append(sibling_gate)
         return [
             _turn("sibling seed", _text("sibling seed reply")),
             _turn("sibling held run", _bash(sibling_gate.command)),
@@ -122,6 +124,7 @@ def test_native_cancel_plan_reaps_plan_task_while_held_sibling_survives(tmp_path
             tui.wait_until(lambda s: len(_tab_bar(s)) == 2 and "Welcome to Rustain" in s, "fresh plan tab 2", timeout=10)
             _select(tui, "1", lambda s: "sibling seed reply" in s and "Welcome to Rustain" not in s, "sibling tab 1 selected")
             tui.send("i")
+            (sibling_gate,) = held
             sibling_pid = _send_and_wait_started(tui, sibling_gate, "sibling held run")
             _select(tui, "2", lambda s: "Welcome to Rustain" in s and "sibling held run" not in s, "fresh plan tab 2 selected")
             tui.send("i")
@@ -211,7 +214,8 @@ def test_native_cancel_plan_reaps_plan_task_while_held_sibling_survives(tmp_path
             assert all(task.get("result") is None for task in found[0]["tasks"][1:]), found[0]
             assert "Now executing task 3" not in json.dumps(payloads, ensure_ascii=False)
     finally:
-        sibling_gate.close()
+        for sibling_gate in held:
+            sibling_gate.close()
 
 
 def test_native_keep_running_n_lets_the_released_plan_finish_normally(tmp_path, monkeypatch):
