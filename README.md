@@ -5,7 +5,7 @@
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](#license)
 [![Rust](https://img.shields.io/badge/rust-edition_2024-orange.svg)](Cargo.toml)
-[![Status](https://img.shields.io/badge/status-v0.8.0--alpha-yellow.svg)](#project-status--roadmap)
+[![Status](https://img.shields.io/badge/status-v1.0.0-green.svg)](#project-status--roadmap)
 
 Rustain is a standalone Rust terminal application. By default it's an AI coding
 agent — streaming responses, tool execution, collapsible content blocks,
@@ -614,7 +614,7 @@ stays confined to the workspace by the [sandbox](#sandbox)), and Plan
 
 ## Project status & roadmap
 
-**Status: v0.8.0 is the latest published release; v1.0.0 is the next milestone and remains an untagged candidate.** Epics 1–18 and 21 are closed in
+**Status: v1.0.0.** The previous published release is v0.8.0. Epics 1–18 and 21 are closed in
 the sprint ledger; Epics 19 (team journeys) and 20 (OAuth sign-in for the
 supported providers) are still open there for their remaining rows. The release
 assets carry the `self-update`, `relay-server`, `a2a`, `p2p`, `telegram`,
@@ -631,8 +631,8 @@ assets carry the `self-update`, `relay-server`, `a2a`, `p2p`, `telegram`,
 | **v0.5.0** | Completion lane: Telegram and cron in the release assets; persona loaded from the profile's `config.file`; config-resolved MCP servers in the daemon; Tier-1 skill catalog in the TUI and ACP system prompts; turn, duration and cost limits for `rustain ask`; usage counted once and recorded for `ask` and ACP; signed `install.sh` installer; per-session write authority and owned rewind; provider credentials kept out of MCP server and bash tool environments; whole-plan cancel; Agents-tab delegation rows open the peer thread for follow-ups | Shipped |
 | **v0.6.0** | Slack channel (C-12) in the release assets: Socket Mode direct messages from allowlisted users, a `rustain init` channel step and attached adapter link health; startup sweep of orphaned session temp files (d-24b); the daemon child and service unit use the CLI-resolved `--profile` | Shipped |
 | **v0.7.0** | Signed release assets for Linux and macOS | Shipped |
-| **v0.8.0** | Confined default-off hooks, reasoning-effort controls across providers and surfaces, mid-turn steering, per-child spend allowances, loopback-only OAuth for MCP HTTP servers | Current release |
-| **v1.0.0** | Hardening: containment and cost control | Candidate (untagged; owner sign-off pending) |
+| **v0.8.0** | Confined default-off hooks, reasoning-effort controls across providers and surfaces, mid-turn steering, per-child spend allowances, loopback-only OAuth for MCP HTTP servers | Shipped |
+| **v1.0.0** | Hardening: containment and cost control; hooks on the TUI, ACP and daemon surfaces, syntax-highlighted code blocks, provider stream-completion fidelity (an incomplete reply is never reported as complete) | Current release |
 | **v2.0** | Dynamic adapter loading, community hub | Planned |
 
 Detailed sprint tracking in
