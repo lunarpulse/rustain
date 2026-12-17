@@ -572,3 +572,174 @@ pub(crate) fn v1_capture(name: &str) -> V1Capture {
         response_body: http_body(response),
     }
 }
+
+// ── Story 26.6 slice 2: a scripted loopback peer ────────────────────────────
+
+/// One request a [`ScriptedPeer`] received, with every header.
+#[derive(Debug, Clone)]
+pub(crate) struct Seen {
+    pub method: String,
+    pub path: String,
+    /// Lower-cased header names.
+    pub headers: HashMap<String, String>,
+    pub body: String,
+}
+
+impl Seen {
+    /// The JSON-RPC `method` of a POST body.
+    pub(crate) fn rpc_method(&self) -> Option<String> {
+        serde_json::from_str::<serde_json::Value>(&self.body)
+            .ok()
+            .and_then(|body| body["method"].as_str().map(str::to_owned))
+    }
+
+    pub(crate) fn rpc_id(&self) -> u64 {
+        request_id(&self.body)
+    }
+
+    pub(crate) fn json(&self) -> serde_json::Value {
+        serde_json::from_str(&self.body).unwrap_or(serde_json::Value::Null)
+    }
+}
+
+/// What a scripted peer does with one request.
+pub(crate) enum Reply {
+    /// An HTTP 200 JSON body (a card or a JSON-RPC answer).
+    Json(String),
+    /// A bare HTTP status with a body the client must not read.
+    Status(u16),
+    /// Accept the request, then close the connection with no reply: a lost
+    /// answer after the peer may have started work.
+    Drop,
+}
+
+type ScriptedHandler = Box<dyn Fn(&Seen) -> Reply + Send + Sync>;
+
+/// A plaintext loopback peer whose answers are decided by a closure and which
+/// records every request with its headers. Unlike [`PeerFixture`] it can serve
+/// byte-exact capture bodies and answer by method, which the dialect keystones
+/// need.
+pub(crate) struct ScriptedPeer {
+    /// `http://127.0.0.1:<port>`.
+    pub origin: String,
+    seen: Arc<parking_lot::Mutex<Vec<Seen>>>,
+    cancel: CancellationToken,
+}
+
+impl Drop for ScriptedPeer {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl ScriptedPeer {
+    /// `make` receives this peer's origin (so a card can name its own URL) and
+    /// returns the handler.
+    pub(crate) async fn start<F>(make: impl FnOnce(&str) -> F) -> Self
+    where
+        F: Fn(&Seen) -> Reply + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind scripted peer");
+        let port = listener.local_addr().expect("scripted port").port();
+        let origin = format!("http://127.0.0.1:{port}");
+        let handler: Arc<ScriptedHandler> = Arc::new(Box::new(make(&origin)));
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let cancel = CancellationToken::new();
+        let (accept_seen, accept_cancel) = (seen.clone(), cancel.clone());
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = accept_cancel.cancelled() => return,
+                    accepted = listener.accept() => accepted,
+                };
+                let Ok((stream, _)) = accepted else { continue };
+                let (handler, seen) = (handler.clone(), accept_seen.clone());
+                tokio::spawn(async move {
+                    let _ = serve_scripted(stream, &handler, &seen).await;
+                });
+            }
+        });
+        Self {
+            origin,
+            seen,
+            cancel,
+        }
+    }
+
+    pub(crate) fn requests(&self) -> Vec<Seen> {
+        self.seen.lock().clone()
+    }
+
+    pub(crate) fn posts(&self) -> Vec<Seen> {
+        self.requests()
+            .into_iter()
+            .filter(|seen| seen.method == "POST")
+            .collect()
+    }
+
+    /// The POST bodies whose JSON-RPC method is `method`.
+    pub(crate) fn calls(&self, method: &str) -> Vec<Seen> {
+        self.posts()
+            .into_iter()
+            .filter(|seen| seen.rpc_method().as_deref() == Some(method))
+            .collect()
+    }
+}
+
+async fn serve_scripted(
+    mut stream: tokio::net::TcpStream,
+    handler: &ScriptedHandler,
+    seen: &parking_lot::Mutex<Vec<Seen>>,
+) -> std::io::Result<()> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(index) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break index;
+        }
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    };
+    let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or_default().to_owned();
+    let headers: HashMap<String, String> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
+        .collect();
+    let length = headers
+        .get("content-length")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let body_start = head_end + 4;
+    while buffer.len() < body_start + length {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            break;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    }
+    let body_end = buffer.len().min(body_start + length);
+    let mut fields = request_line.split_whitespace();
+    let request = Seen {
+        method: fields.next().unwrap_or_default().to_owned(),
+        path: fields.next().unwrap_or_default().to_owned(),
+        headers,
+        body: String::from_utf8_lossy(&buffer[body_start..body_end]).into_owned(),
+    };
+    seen.lock()
+        .expect("scripted peer log")
+        .push(request.clone());
+    let response = match handler(&request) {
+        Reply::Json(body) => http_response(200, "application/json", &body),
+        Reply::Status(status) => http_response(status, "application/json", "{}"),
+        Reply::Drop => return Ok(()),
+    };
+    stream.write_all(response.as_bytes()).await?;
+    stream.flush().await
+}

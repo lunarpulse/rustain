@@ -414,10 +414,19 @@ pub fn send_message_params(
     Ok(params)
 }
 
-/// `GetTask` / `CancelTask` params. Carries only the id: where a rustain
-/// capability rides on a native task request is not captured yet.
-pub fn task_params(task_id: &str) -> Value {
-    json!({ "id": task_id })
+/// `GetTask` / `CancelTask` params: the id, plus `metadata` carrying the
+/// rustain item capability when the caller holds one for exactly this id
+/// (ADR-26-6-01 Amendment 1, captures 31–35). `CancelTaskRequest` defines
+/// `metadata`; `GetTaskRequest` does not, and a peer that ignores or rejects
+/// the undefined member answers through the ordinary error path. The caller
+/// passes a capability only for the id of the message it sent, so a foreign or
+/// server-assigned id never carries one.
+pub fn task_params(task_id: &str, capability: Option<&str>) -> Value {
+    let mut params = json!({ "id": task_id });
+    if let Some(capability) = capability {
+        params["metadata"] = json!({ super::ITEM_CAPABILITY_METADATA_KEY: capability });
+    }
+    params
 }
 
 /// Inbound `SendMessage` params, translated for the shared dispatch.
@@ -759,12 +768,23 @@ mod tests {
             request_params("03-send-input")
         );
         assert_eq!(
-            task_params("46812762-adee-4cb4-a058-811ed7e35909"),
+            task_params("46812762-adee-4cb4-a058-811ed7e35909", None),
             request_params("04-get-input")
         );
         assert_eq!(
-            task_params("46812762-adee-4cb4-a058-811ed7e35909"),
+            task_params("46812762-adee-4cb4-a058-811ed7e35909", None),
             request_params("05-cancel-input")
+        );
+        // The capability carrier, byte for byte the captured requests 32 and 33.
+        let capability = "Zm9yLWZpeHR1cmUtb25seS1ub3QtYS1yZWFsLWNhcGFiaWw";
+        let task = "facc0ac1-e32c-445f-bb5a-2e6dff96c5c9";
+        assert_eq!(
+            task_params(task, Some(capability)),
+            request_params("32-get-with-metadata")
+        );
+        assert_eq!(
+            task_params(task, Some(capability)),
+            request_params("33-cancel-with-metadata")
         );
     }
 

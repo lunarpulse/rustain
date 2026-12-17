@@ -1,0 +1,1106 @@
+//! Story 26.6, slice 2: the native client, through production composition.
+//!
+//! Every test boots `A2aEgress::compose` from real roster specs, lets the boot
+//! card fetch run, and drives sends through the operator entry
+//! (`coordinate_send`, `deliver_text`) or the registered model tool
+//! (`A2aProvider::invoke_with_permission_resolution`). The peers are scripted
+//! loopback servers that answer with the retained Task 0b capture bytes (ids
+//! substituted) or with a fixture signature over a card naming themselves.
+//! ⛔ No test hands a resolved URL or a ready card to the sender, and no test
+//! calls the selection function to stand in for discovery.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde_json::{Value, json};
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio_util::sync::CancellationToken;
+
+use super::client::CardSlot;
+use super::egress::A2aEgress;
+use super::jws::sign_card_value;
+use super::send::{SendRequest, coordinate_send, deliver_text, validate_send_request};
+use super::test_fixtures::{Reply, ScriptedPeer, Seen, v1_capture, v1_capture_file};
+use crate::adapters::rap::{AgentSigner, IdentityKeyStore};
+use crate::domain::events::AppEvent;
+use crate::domain::models::capability_id::CapabilityId;
+use crate::domain::models::{
+    A2aPeerSource, A2aPeerSpec, Authorship, PinnedKey, PinnedKeyAlgorithm, RecipientOutcome,
+    RedactedUrl, RoomEvent, SendAuthorization, TrustTier,
+};
+use crate::domain::ports::CapabilityProvider as _;
+use crate::domain::ports::{RoomJournal, RoomJournalError};
+
+const SETTLE: Duration = Duration::from_secs(20);
+
+struct AcceptingJournal;
+
+#[async_trait::async_trait]
+impl RoomJournal for AcceptingJournal {
+    async fn record_event(&self, _event: RoomEvent) -> Result<(), RoomJournalError> {
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::domain::ports::RoomJournalReader for AcceptingJournal {
+    async fn load_entries(
+        &self,
+    ) -> Result<Vec<crate::domain::models::JournalEntry>, RoomJournalError> {
+        Ok(Vec::new())
+    }
+
+    async fn latest_seq(&self) -> Result<u64, RoomJournalError> {
+        Ok(0)
+    }
+}
+
+/// A composed egress, its operator notices, and the key directory it needs.
+struct Rig {
+    egress: A2aEgress,
+    notices: UnboundedReceiver<AppEvent>,
+    _keys: tempfile::TempDir,
+}
+
+async fn boot(peers: Vec<A2aPeerSpec>) -> Rig {
+    let (event_tx, notices) = tokio::sync::mpsc::unbounded_channel();
+    let keys = tempfile::tempdir().expect("item capability key dir");
+    let egress = A2aEgress::compose(
+        peers,
+        Default::default(),
+        Arc::new(AcceptingJournal),
+        Arc::new(AcceptingJournal),
+        event_tx,
+        super::item_capability::load_item_capability_key(Ok(keys.path().to_path_buf())),
+    )
+    .expect("compose");
+    tokio::time::timeout(SETTLE, egress.await_cards_settled())
+        .await
+        .expect("boot card fetches settled");
+    Rig {
+        egress,
+        notices,
+        _keys: keys,
+    }
+}
+
+impl Rig {
+    fn client(&self, alias: &str) -> Arc<super::client::A2aClientAdapter> {
+        self.egress
+            .provider()
+            .peer_bindings()
+            .iter()
+            .find(|(spec, _)| spec.id == alias)
+            .map(|(_, client)| client.clone())
+            .expect("peer is bound")
+    }
+
+    async fn slot(&self, alias: &str) -> CardSlot {
+        self.client(alias).card_slot().await
+    }
+
+    async fn ready(&self, alias: &str) -> bool {
+        matches!(self.slot(alias).await, CardSlot::Ready(..))
+    }
+
+    async fn send(&self, alias: &str, text: &str) -> RecipientOutcome {
+        deliver_text(self.egress.runtime(), alias, text, None, None).await
+    }
+
+    /// Operator notices (task observations), in arrival order, without waiting.
+    fn drain_notices(&mut self) -> Vec<String> {
+        let mut lines = Vec::new();
+        while let Ok(event) = self.notices.try_recv() {
+            if let AppEvent::SystemNotice { message, .. } = event {
+                lines.push(message);
+            }
+        }
+        lines
+    }
+
+    /// The next operator notice, or a failure after the settle bound.
+    async fn next_notice(&mut self) -> String {
+        tokio::time::timeout(SETTLE, async {
+            loop {
+                match self.notices.recv().await.expect("notice channel open") {
+                    AppEvent::SystemNotice { message, .. } => return message,
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("an operator notice arrived")
+    }
+}
+
+fn spec(alias: &str, origin: &str, allow_v1: bool) -> A2aPeerSpec {
+    A2aPeerSpec::new(alias, RedactedUrl::from(origin), A2aPeerSource::Workspace)
+        .with_allow_v1(allow_v1)
+}
+
+struct Signer {
+    signer: AgentSigner,
+    _dir: tempfile::TempDir,
+}
+
+fn signer() -> Signer {
+    let dir = tempfile::tempdir().expect("key dir");
+    let signer = IdentityKeyStore::new(dir.path())
+        .load_or_generate()
+        .expect("signer");
+    Signer { signer, _dir: dir }
+}
+
+impl Signer {
+    fn pin(&self) -> PinnedKey {
+        PinnedKey::new(
+            PinnedKeyAlgorithm::EdDsa,
+            URL_SAFE_NO_PAD.encode(&self.signer.identity().public_key),
+            Some(self.signer.identity().peer_id.to_string()),
+        )
+    }
+
+    fn sign(&self, card: &Value) -> String {
+        sign_card_value(card, &self.signer).expect("sign card")
+    }
+}
+
+fn pin_from(file: &str) -> PinnedKey {
+    let jwk: Value = serde_json::from_str(&v1_capture_file(file)).expect("jwk");
+    PinnedKey::new(
+        PinnedKeyAlgorithm::EdDsa,
+        jwk["x"].as_str().expect("x").to_owned(),
+        jwk["kid"].as_str().map(str::to_owned),
+    )
+}
+
+fn skills() -> Value {
+    json!([{"id": "task", "name": "Task", "description": "Local task", "tags": ["text"]}])
+}
+
+fn native_card(url: &str) -> Value {
+    json!({
+        "name": "Loopback", "description": "Local task", "version": "1",
+        "supportedInterfaces": [
+            {"url": url, "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}],
+        "capabilities": {"streaming": false},
+        "defaultInputModes": ["text/plain"], "defaultOutputModes": ["text/plain"],
+        "skills": skills(),
+    })
+}
+
+fn hybrid_card(native: &str, legacy: &str) -> Value {
+    let mut card = native_card(native);
+    card["supportedInterfaces"] = json!([
+        {"url": native, "protocolBinding": "JSONRPC", "protocolVersion": "1.0"},
+        {"url": legacy, "protocolBinding": "JSONRPC", "protocolVersion": "0.3"},
+    ]);
+    card
+}
+
+fn legacy_card(url: &str) -> Value {
+    json!({
+        "name": "Loopback", "description": "Local task", "version": "1",
+        "protocolVersion": "0.3.0", "preferredTransport": "JSONRPC", "url": url,
+        "capabilities": {"streaming": false},
+        "defaultInputModes": ["text/plain"], "defaultOutputModes": ["text/plain"],
+        "skills": skills(),
+    })
+}
+
+const CARD_PATH: &str = "/.well-known/agent-card.json";
+
+/// A peer serving `card(origin)` verbatim and answering POSTs with `rpc`.
+async fn peer_serving(
+    card: impl FnOnce(&str) -> String,
+    rpc: impl Fn(&Seen) -> Reply + Send + Sync + 'static,
+) -> ScriptedPeer {
+    ScriptedPeer::start(move |origin| {
+        let body = card(origin);
+        move |seen: &Seen| {
+            if seen.method == "GET" && seen.path == CARD_PATH {
+                Reply::Json(body.clone())
+            } else if seen.method == "POST" {
+                rpc(seen)
+            } else {
+                Reply::Status(404)
+            }
+        }
+    })
+    .await
+}
+
+fn rpc_ok(seen: &Seen, result: Value) -> Reply {
+    Reply::Json(json!({"jsonrpc": "2.0", "id": seen.rpc_id(), "result": result}).to_string())
+}
+
+fn rpc_err(seen: &Seen, code: i64, message: &str) -> Reply {
+    Reply::Json(
+        json!({"jsonrpc": "2.0", "id": seen.rpc_id(),
+               "error": {"code": code, "message": message}})
+        .to_string(),
+    )
+}
+
+/// A captured response body with the request's own JSON-RPC id substituted.
+fn captured(name: &str, seen: &Seen) -> Reply {
+    let mut body: Value = serde_json::from_str(&v1_capture(name).response_body).expect("capture");
+    body["id"] = seen.rpc_id().into();
+    Reply::Json(body.to_string())
+}
+
+fn native_task(id: &str, state: &str) -> Value {
+    json!({"id": id, "contextId": "ctx-1", "status": {"state": state}})
+}
+
+fn send_task(seen: &Seen, id: &str, state: &str) -> Reply {
+    rpc_ok(seen, json!({"task": native_task(id, state)}))
+}
+
+fn sent_text(seen: &Seen) -> String {
+    seen.json()["params"]["message"]["parts"][0]["text"]
+        .as_str()
+        .expect("native text part")
+        .to_owned()
+}
+
+fn sent_message_id(seen: &Seen) -> String {
+    seen.json()["params"]["message"]["messageId"]
+        .as_str()
+        .expect("message id")
+        .to_owned()
+}
+
+fn signed_card(key: &Signer, origin: &str) -> String {
+    key.sign(&native_card(&format!("{origin}/rpc")))
+}
+
+fn is_card(seen: &Seen) -> bool {
+    seen.method == "GET" && seen.path == CARD_PATH
+}
+
+// ── AC1: nothing changes without the setting ────────────────────────────────
+
+#[tokio::test]
+async fn a_peer_that_is_not_opted_in_keeps_todays_wire_even_for_a_native_card() {
+    let native_only = v1_capture("01-card-v1").response_body;
+    let (opted_out, opted_in) = (
+        peer_serving(
+            |origin| native_only.replace("http://127.0.0.1:36466", origin),
+            |seen| captured("10-v03-completed", seen),
+        )
+        .await,
+        peer_serving(
+            |origin| native_card(&format!("{origin}/rpc")).to_string(),
+            |seen| send_task(seen, "t-1", "TASK_STATE_COMPLETED"),
+        )
+        .await,
+    );
+    let rig = boot(vec![
+        spec("old", &opted_out.origin, false),
+        spec("new", &opted_in.origin, true),
+    ])
+    .await;
+
+    // Today's discovery request: no version header. Opted in: asks for 1.0.
+    assert_eq!(
+        opted_out
+            .requests()
+            .iter()
+            .find(|seen| is_card(seen))
+            .unwrap()
+            .headers
+            .get("a2a-version"),
+        None
+    );
+    assert_eq!(
+        opted_in
+            .requests()
+            .iter()
+            .find(|seen| is_card(seen))
+            .unwrap()
+            .headers
+            .get("a2a-version")
+            .map(String::as_str),
+        Some("1.0")
+    );
+    // The un-opted peer resolves the native-only card the legacy way (its
+    // JSON-RPC interface url) and speaks the legacy method with no header.
+    assert!(rig.ready("old").await);
+    let _ = rig.send("old", "hello").await;
+    let posts = opted_out.posts();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].rpc_method().as_deref(), Some("message/send"));
+    assert_eq!(posts[0].headers.get("a2a-version"), None);
+    assert_eq!(posts[0].path, "/rpc");
+    assert_eq!(
+        posts[0].json()["params"]["message"]["kind"],
+        "message",
+        "the legacy message shape"
+    );
+}
+
+// ── AC2: select once, per allowlisted peer ──────────────────────────────────
+
+#[tokio::test]
+async fn mixed_roster_selects_only_the_advertised_safe_jsonrpc_interface() {
+    let native = peer_serving(
+        |origin| native_card(&format!("{origin}/rpc-n")).to_string(),
+        |seen| send_task(seen, "native-task", "TASK_STATE_COMPLETED"),
+    )
+    .await;
+    let legacy = peer_serving(
+        |origin| legacy_card(&format!("{origin}/rpc-l")).to_string(),
+        |seen| captured("10-v03-completed", seen),
+    )
+    .await;
+    let unknown_version = peer_serving(
+        |origin| {
+            let mut card = native_card(&format!("{origin}/rpc"));
+            card["supportedInterfaces"][0]["protocolVersion"] = "2.0".into();
+            card.to_string()
+        },
+        |seen| rpc_err(seen, -32603, "must not be reached"),
+    )
+    .await;
+    let rest_only = peer_serving(
+        |origin| {
+            let mut card = native_card(&format!("{origin}/rest"));
+            card["supportedInterfaces"][0]["protocolBinding"] = "HTTP+JSON".into();
+            card.to_string()
+        },
+        |seen| rpc_err(seen, -32603, "must not be reached"),
+    )
+    .await;
+    let unsafe_url = peer_serving(
+        |_| native_card("http://203.0.113.9/rpc").to_string(),
+        |seen| rpc_err(seen, -32603, "must not be reached"),
+    )
+    .await;
+    // A card that names another origin than the roster entry the credential is
+    // bound to.
+    let foreign = peer_serving(|_| String::new(), |seen| rpc_err(seen, -32603, "foreign")).await;
+    let wrong_origin = peer_serving(
+        |_| native_card(&format!("{}/rpc", foreign.origin)).to_string(),
+        |seen| rpc_err(seen, -32603, "must not be reached"),
+    )
+    .await;
+
+    let mut wrong_origin_spec = spec("origin", &wrong_origin.origin, true);
+    wrong_origin_spec.auth = Some("RUSTAIN_26_6_UNSET_KEY".to_owned());
+    let rig = boot(vec![
+        spec("native", &native.origin, true),
+        spec("legacy", &legacy.origin, false),
+        spec("unknown", &unknown_version.origin, true),
+        spec("rest", &rest_only.origin, true),
+        spec("unsafe", &unsafe_url.origin, true),
+        wrong_origin_spec,
+    ])
+    .await;
+
+    let recipients: Vec<String> = ["native", "legacy", "unknown", "rest", "unsafe", "origin"]
+        .map(str::to_owned)
+        .to_vec();
+    let request = SendRequest {
+        recipients: &recipients,
+        text: "finish",
+        message_type: None,
+        reply_to: None,
+        subject: None,
+        stories: None,
+        selection: None,
+        authorship: Authorship::HumanWritten,
+        send_authorization: SendAuthorization::HumanDecided,
+    };
+    let mut settled: Vec<(usize, RecipientOutcome)> = Vec::new();
+    coordinate_send(
+        rig.egress.runtime(),
+        request,
+        CancellationToken::new(),
+        |_| {},
+        |index, outcome| settled.push((index, outcome)),
+    )
+    .await
+    .expect("the send runs");
+    settled.sort_by_key(|(index, _)| *index);
+
+    // One work POST each for the two addressed dialects, at their own URL.
+    let sent = native.calls("SendMessage");
+    assert_eq!(native.posts().len(), 1, "one POST in total");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].path, "/rpc-n");
+    assert_eq!(
+        sent[0].headers.get("a2a-version").map(String::as_str),
+        Some("1.0")
+    );
+    assert_eq!(sent_text(&sent[0]), "finish");
+    let old = legacy.calls("message/send");
+    assert_eq!(legacy.posts().len(), 1);
+    assert_eq!(old.len(), 1);
+    assert_eq!(old[0].path, "/rpc-l");
+    assert_eq!(old[0].headers.get("a2a-version"), None);
+    // Nothing else was dialled with work, and no credential travelled.
+    for refused in [
+        &unknown_version,
+        &rest_only,
+        &unsafe_url,
+        &wrong_origin,
+        &foreign,
+    ] {
+        assert!(refused.posts().is_empty(), "no POST to a refused selection");
+    }
+    assert!(
+        foreign
+            .requests()
+            .iter()
+            .all(|seen| !seen.headers.contains_key("x-api-key")),
+        "no credential reaches another origin"
+    );
+    assert_eq!(settled.len(), 6);
+    assert_eq!(settled[0].1, RecipientOutcome::AcceptedWithoutItem);
+    assert_eq!(settled[1].1, RecipientOutcome::AcceptedWithoutItem);
+    for (index, outcome) in &settled[2..] {
+        assert!(
+            matches!(outcome, RecipientOutcome::Unreachable { .. }),
+            "recipient {index} was refused before any request: {outcome:?}"
+        );
+    }
+
+    // An unlisted recipient is refused before any I/O at all.
+    let ghost = vec!["ghost".to_owned()];
+    let request = SendRequest {
+        recipients: &ghost,
+        ..request
+    };
+    assert!(validate_send_request(rig.egress.runtime(), &request).is_err());
+    assert_eq!(native.posts().len(), 1);
+}
+
+// ── AC7: the pin covers the representation that selects the endpoint ────────
+
+#[tokio::test]
+async fn real_discovery_requires_a_signature_over_the_selected_native_card() {
+    // Positive: capture 20 verbatim and its own public key.
+    let populated = v1_capture("20-card-populated").response_body;
+    let good = peer_serving(|_| populated.clone(), |seen| rpc_err(seen, -32603, "x")).await;
+    // Reordered keys and insignificant whitespace keep verifying.
+    let reordered_body = {
+        let value: Value = serde_json::from_str(&populated).unwrap();
+        let mut members: Vec<(String, Value)> =
+            value.as_object().unwrap().clone().into_iter().collect();
+        members.reverse();
+        let members: Vec<String> = members
+            .iter()
+            .map(|(key, member)| format!("{} : {}", Value::from(key.as_str()), member))
+            .collect();
+        format!("{{ {} }}", members.join(" ,\n "))
+    };
+    let reordered = peer_serving(
+        |_| reordered_body.clone(),
+        |seen| rpc_err(seen, -32603, "x"),
+    )
+    .await;
+
+    // Refusals: each card names its own peer so a POST would be visible.
+    let key = signer();
+    let other = signer();
+    let tampered = peer_serving(
+        |origin| signed_card(&key, origin).replace("/rpc\"", "/rpc-evil\""),
+        |seen| {
+            rpc_ok(
+                seen,
+                json!({"task": native_task("t", "TASK_STATE_COMPLETED")}),
+            )
+        },
+    )
+    .await;
+    let wrong_key = peer_serving(
+        |origin| signed_card(&other, origin),
+        |seen| rpc_err(seen, -32603, "x"),
+    )
+    .await;
+    let wrong_kid = peer_serving(
+        |origin| signed_card(&key, origin),
+        |seen| rpc_err(seen, -32603, "x"),
+    )
+    .await;
+    let stripped = peer_serving(
+        |origin| {
+            let mut card: Value = serde_json::from_str(&signed_card(&key, origin)).unwrap();
+            card.as_object_mut().unwrap().remove("signatures");
+            card.to_string()
+        },
+        |seen| rpc_err(seen, -32603, "x"),
+    )
+    .await;
+    let cleaned_form = v1_capture("01-card-v1").response_body;
+    let capture_01 =
+        peer_serving(|_| cleaned_form.clone(), |seen| rpc_err(seen, -32603, "x")).await;
+    let unpinned = peer_serving(|_| cleaned_form.clone(), |seen| rpc_err(seen, -32603, "x")).await;
+
+    let mut wrong_kid_pin = key.pin();
+    wrong_kid_pin.kid = Some("someone-else".to_owned());
+    let rig = boot(vec![
+        spec("good", &good.origin, true)
+            .with_pinned_key(Some(pin_from("public-jwk-populated.json"))),
+        spec("reordered", &reordered.origin, true)
+            .with_pinned_key(Some(pin_from("public-jwk-populated.json"))),
+        spec("tampered", &tampered.origin, true).with_pinned_key(Some(key.pin())),
+        spec("wrongkey", &wrong_key.origin, true).with_pinned_key(Some(key.pin())),
+        spec("wrongkid", &wrong_kid.origin, true).with_pinned_key(Some(wrong_kid_pin)),
+        spec("stripped", &stripped.origin, true).with_pinned_key(Some(key.pin())),
+        spec("capture01", &capture_01.origin, true)
+            .with_pinned_key(Some(pin_from("public-jwk.json"))),
+        spec("unpinned", &unpinned.origin, true),
+    ])
+    .await;
+
+    // Verified and usable, from the verified value.
+    for alias in ["good", "reordered"] {
+        let CardSlot::Ready(card, TrustTier::Verified) = rig.slot(alias).await else {
+            panic!("{alias} must be a verified ready card");
+        };
+        let selected = rig.client(alias).endpoint_for(&card).expect("selected");
+        assert_eq!(selected.url, "http://127.0.0.1:36467/rpc");
+        assert_eq!(selected.dialect, super::v1_select::Dialect::V1);
+    }
+    // Every refusal: no registration of any kind, no POST.
+    for alias in ["tampered", "wrongkey", "wrongkid", "stripped", "capture01"] {
+        assert!(
+            !rig.ready(alias).await,
+            "{alias}: neither a verified nor an unverified registration"
+        );
+        assert!(rig.client(alias).ready_card().await.is_none(), "{alias}");
+        let outcome = rig.send(alias, "work").await;
+        assert!(
+            matches!(outcome, RecipientOutcome::Unreachable { .. }),
+            "{alias}: {outcome:?}"
+        );
+    }
+    for refused in [&tampered, &wrong_key, &wrong_kid, &stripped, &capture_01] {
+        assert!(
+            refused.posts().is_empty(),
+            "no work POST after a refused pin"
+        );
+    }
+    // The catalogue lists the two verified peers as verified, the deliberately
+    // unpinned one as unverified, and none of the refused.
+    let discovered = rig.egress.provider().discover().await.expect("discover");
+    let trust_of = |alias: &str| {
+        discovered
+            .iter()
+            .find(|capability| capability.id.server == alias)
+            .map(|capability| capability.trust)
+    };
+    assert_eq!(trust_of("good"), Some(TrustTier::Verified));
+    assert_eq!(trust_of("reordered"), Some(TrustTier::Verified));
+    assert_eq!(trust_of("unpinned"), Some(TrustTier::Unverified));
+    for alias in ["tampered", "wrongkey", "wrongkid", "stripped", "capture01"] {
+        assert_eq!(trust_of(alias), None, "{alias} is not in the catalogue");
+    }
+    // The unpinned peer is selected from its served card, and says so.
+    let CardSlot::Ready(card, TrustTier::Unverified) = rig.slot("unpinned").await else {
+        panic!("unpinned stays an unverified ready card");
+    };
+    assert_eq!(
+        rig.client("unpinned").endpoint_for(&card).unwrap().dialect,
+        super::v1_select::Dialect::V1
+    );
+}
+
+// ── AC8: a downgrade never buys another attempt or less authority ───────────
+
+#[tokio::test]
+async fn a_failed_native_send_never_replays_or_weakens_a_pin() {
+    #[derive(Clone, Copy)]
+    enum Native {
+        VersionRefused,
+        ReplyLost,
+        LegacyShapedResult,
+    }
+    for failure in [
+        Native::VersionRefused,
+        Native::ReplyLost,
+        Native::LegacyShapedResult,
+    ] {
+        let hybrid = peer_serving(
+            |origin| {
+                hybrid_card(&format!("{origin}/native"), &format!("{origin}/legacy")).to_string()
+            },
+            move |seen| match (seen.path.as_str(), failure) {
+                ("/native", Native::VersionRefused) => captured("11-unknown-version", seen),
+                ("/native", Native::ReplyLost) => Reply::Drop,
+                ("/native", Native::LegacyShapedResult) => captured("10-v03-completed", seen),
+                // The legacy interface would happily accept the work.
+                _ => captured("10-v03-completed", seen),
+            },
+        )
+        .await;
+        let rig = boot(vec![spec("hybrid", &hybrid.origin, true)]).await;
+        let outcome = rig.send("hybrid", "work").await;
+        assert_eq!(outcome, RecipientOutcome::NoUsableAnswer);
+        let native_posts: Vec<_> = hybrid
+            .posts()
+            .into_iter()
+            .filter(|s| s.path == "/native")
+            .collect();
+        let legacy_posts: Vec<_> = hybrid
+            .posts()
+            .into_iter()
+            .filter(|s| s.path == "/legacy")
+            .collect();
+        assert_eq!(native_posts.len(), 1, "at most one work dispatch");
+        assert_eq!(native_posts[0].rpc_method().as_deref(), Some("SendMessage"));
+        assert!(
+            legacy_posts.is_empty(),
+            "no legacy retry after a native failure"
+        );
+        assert!(hybrid.calls("message/send").is_empty());
+        assert_eq!(
+            hybrid
+                .requests()
+                .iter()
+                .filter(|seen| is_card(seen))
+                .count(),
+            1,
+            "no discovery on the write path"
+        );
+    }
+
+    // A bad pin on the hybrid: zero dispatches in either dialect. A separately
+    // configured, correctly pinned legacy peer still completes.
+    let (key, other) = (signer(), signer());
+    let bad_pin = peer_serving(
+        |origin| {
+            other.sign(&hybrid_card(
+                &format!("{origin}/native"),
+                &format!("{origin}/legacy"),
+            ))
+        },
+        |seen| captured("10-v03-completed", seen),
+    )
+    .await;
+    let pinned_legacy = peer_serving(
+        |origin| key.sign(&legacy_card(&format!("{origin}/rpc"))),
+        |seen| captured("10-v03-completed", seen),
+    )
+    .await;
+    let rig = boot(vec![
+        spec("badpin", &bad_pin.origin, true).with_pinned_key(Some(key.pin())),
+        spec("legacypin", &pinned_legacy.origin, false).with_pinned_key(Some(key.pin())),
+    ])
+    .await;
+    assert!(!rig.ready("badpin").await);
+    assert!(matches!(
+        rig.send("badpin", "work").await,
+        RecipientOutcome::Unreachable { .. }
+    ));
+    assert!(bad_pin.posts().is_empty(), "no dispatch in either dialect");
+    assert_eq!(
+        rig.send("legacypin", "work").await,
+        RecipientOutcome::AcceptedWithoutItem
+    );
+    assert_eq!(pinned_legacy.calls("message/send").len(), 1);
+}
+
+// ── AC3 / AC4: observation beside the receipt, outcomes keep their meaning ──
+
+#[tokio::test]
+async fn a_native_task_is_watched_beside_a_receipt_that_does_not_wait_for_it() {
+    let released = Arc::new(AtomicBool::new(false));
+    let gate = released.clone();
+    let task = "f73d4d94-f79f-420d-bfd0-bca87122505e";
+    let peer = peer_serving(
+        |origin| native_card(&format!("{origin}/rpc")).to_string(),
+        move |seen| match seen.rpc_method().as_deref() {
+            Some("SendMessage") => captured("14-working", seen),
+            Some("GetTask") if gate.load(Ordering::SeqCst) => {
+                rpc_ok(seen, native_task(task, "TASK_STATE_COMPLETED"))
+            }
+            Some("GetTask") => captured("15-get-working", seen),
+            _ => rpc_err(seen, -32601, "no such method"),
+        },
+    )
+    .await;
+    let mut rig = boot(vec![spec("native", &peer.origin, true)]).await;
+
+    // The receipt is settled by the first answer alone, before the task ends.
+    assert_eq!(
+        rig.send("native", "finish").await,
+        RecipientOutcome::AcceptedWithoutItem
+    );
+    assert_eq!(
+        rig.next_notice().await,
+        format!("· A2A task on `native`: submitted (task {task})")
+    );
+    assert_eq!(
+        rig.next_notice().await,
+        format!("· A2A task on `native`: working (task {task})")
+    );
+    assert!(
+        rig.drain_notices().is_empty(),
+        "nothing is claimed while the peer works"
+    );
+    released.store(true, Ordering::SeqCst);
+    assert_eq!(
+        rig.next_notice().await,
+        format!("· A2A task on `native`: completed (task {task})")
+    );
+
+    // Exactly one send, exactly the text, then bare polls on the returned id.
+    let sends = peer.calls("SendMessage");
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sent_text(&sends[0]), "finish");
+    assert_eq!(
+        sends[0].json()["params"]["configuration"],
+        json!({"returnImmediately": true})
+    );
+    let polls = peer.calls("GetTask");
+    assert!(polls.len() >= 2);
+    for poll in &polls {
+        assert_eq!(
+            poll.json()["params"],
+            json!({"id": task}),
+            "a server-assigned id carries no capability"
+        );
+        assert_eq!(
+            poll.headers.get("a2a-version").map(String::as_str),
+            Some("1.0")
+        );
+    }
+    // The terminal state ends the observation: no further polls.
+    let settled = peer.calls("GetTask").len();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(peer.calls("GetTask").len(), settled);
+}
+
+#[tokio::test]
+async fn an_immediate_answer_is_never_polled_and_a_default_peer_is_never_observed() {
+    let completed = peer_serving(
+        |origin| native_card(&format!("{origin}/rpc")).to_string(),
+        |seen| captured("06-send-completed", seen),
+    )
+    .await;
+    let answered = peer_serving(
+        |origin| native_card(&format!("{origin}/rpc")).to_string(),
+        |seen| captured("29-answer", seen),
+    )
+    .await;
+    let legacy_working = peer_serving(
+        |origin| legacy_card(&format!("{origin}/rpc")).to_string(),
+        |seen| {
+            rpc_ok(
+                seen,
+                json!({"kind": "task", "id": "legacy-task", "status": {"state": "working"}}),
+            )
+        },
+    )
+    .await;
+    // A native card, but the peer is not opted in: the legacy send gets a
+    // working task and nothing watches it.
+    let mut rig = boot(vec![
+        spec("done", &completed.origin, true),
+        spec("message", &answered.origin, true),
+        spec("default", &legacy_working.origin, false),
+    ])
+    .await;
+    for alias in ["done", "message", "default"] {
+        assert_eq!(
+            rig.send(alias, "go").await,
+            RecipientOutcome::AcceptedWithoutItem,
+            "{alias}"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        rig.drain_notices().is_empty(),
+        "no invented task, no spurious poll"
+    );
+    assert!(completed.calls("GetTask").is_empty());
+    assert!(answered.calls("GetTask").is_empty());
+    assert!(legacy_working.calls("tasks/get").is_empty());
+}
+
+#[tokio::test]
+async fn a_watched_task_that_is_lost_ends_as_unknown_never_as_completed() {
+    #[derive(Clone, Copy)]
+    enum Loss {
+        PeerGone,
+        TaskForgotten,
+        IllegalSequence,
+        OtherTask,
+        StrictParserRejectsMetadata,
+    }
+    for loss in [
+        Loss::PeerGone,
+        Loss::TaskForgotten,
+        Loss::IllegalSequence,
+        Loss::OtherTask,
+        Loss::StrictParserRejectsMetadata,
+    ] {
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = polls.clone();
+        let peer = peer_serving(
+            |origin| native_card(&format!("{origin}/rpc")).to_string(),
+            move |seen| match seen.rpc_method().as_deref() {
+                Some("SendMessage") => match loss {
+                    // A rustain-shaped peer: its task id is the message id.
+                    Loss::StrictParserRejectsMetadata => {
+                        send_task(seen, &sent_message_id(seen), "TASK_STATE_WORKING")
+                    }
+                    _ => send_task(seen, "t-1", "TASK_STATE_WORKING"),
+                },
+                Some("GetTask") => match loss {
+                    Loss::PeerGone => Reply::Drop,
+                    Loss::TaskForgotten => captured("07-get-missing", seen),
+                    Loss::IllegalSequence => {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        rpc_ok(seen, native_task("t-1", "TASK_STATE_SUBMITTED"))
+                    }
+                    Loss::OtherTask => rpc_ok(seen, native_task("another", "TASK_STATE_COMPLETED")),
+                    // A strict third-party parser refuses the undefined member.
+                    Loss::StrictParserRejectsMetadata => {
+                        if seen.json()["params"].get("metadata").is_some() {
+                            rpc_err(seen, -32602, "unknown field metadata")
+                        } else {
+                            rpc_ok(
+                                seen,
+                                native_task(&sent_message_id(seen), "TASK_STATE_COMPLETED"),
+                            )
+                        }
+                    }
+                },
+                _ => rpc_err(seen, -32601, "no such method"),
+            },
+        )
+        .await;
+        let mut rig = boot(vec![spec("native", &peer.origin, true)]).await;
+        assert_eq!(
+            rig.send("native", "go").await,
+            RecipientOutcome::AcceptedWithoutItem
+        );
+        let first = rig.next_notice().await;
+        assert!(first.contains("`native`: working ("), "{first}");
+        let last = rig.next_notice().await;
+        assert!(!loss_completed(&last), "{last}");
+        assert!(last.contains("outcome unknown"), "{last}");
+        if matches!(loss, Loss::IllegalSequence) {
+            assert!(last.contains("illegal state sequence"), "{last}");
+        }
+        assert_eq!(peer.calls("SendMessage").len(), 1, "never re-sent");
+        if matches!(loss, Loss::StrictParserRejectsMetadata) {
+            let get = &peer.calls("GetTask")[0].json()["params"];
+            assert_eq!(
+                get["metadata"][super::ITEM_CAPABILITY_METADATA_KEY]
+                    .as_str()
+                    .map(str::len),
+                Some(43),
+                "the sender's own message id carries its capability on a native get"
+            );
+        }
+        assert!(
+            peer.calls("message/send").is_empty() && peer.calls("tasks/get").is_empty(),
+            "no request in the other dialect after a native failure"
+        );
+    }
+}
+
+fn loss_completed(line: &str) -> bool {
+    line.contains("`native`: completed (")
+}
+
+#[tokio::test]
+async fn task_outcomes_and_followups_retain_their_meaning() {
+    // (a) An item-less question on an operator send cancels the returned task
+    // only, confirmed by a canceled state: the question is not an answer.
+    let asked = peer_serving(
+        |origin| native_card(&format!("{origin}/rpc")).to_string(),
+        |seen| match seen.rpc_method().as_deref() {
+            Some("SendMessage") => captured("03-send-input", seen),
+            Some("CancelTask") => captured("05-cancel-input", seen),
+            _ => rpc_err(seen, -32601, "no such method"),
+        },
+    )
+    .await;
+    // (b) A cancel that is refused, or answered with a still-working task, is
+    // never reported as canceled.
+    let refused_cancel = peer_serving(
+        |origin| native_card(&format!("{origin}/rpc")).to_string(),
+        |seen| match seen.rpc_method().as_deref() {
+            Some("SendMessage") => captured("03-send-input", seen),
+            _ => rpc_err(seen, -32603, "cannot cancel"),
+        },
+    )
+    .await;
+    let uncanceled = peer_serving(
+        |origin| native_card(&format!("{origin}/rpc")).to_string(),
+        |seen| match seen.rpc_method().as_deref() {
+            Some("SendMessage") => captured("03-send-input", seen),
+            _ => captured("15-get-working", seen),
+        },
+    )
+    .await;
+    let mut rig = boot(vec![
+        spec("asked", &asked.origin, true),
+        spec("refused", &refused_cancel.origin, true),
+        spec("uncanceled", &uncanceled.origin, true),
+    ])
+    .await;
+    let remote = "46812762-adee-4cb4-a058-811ed7e35909";
+    assert_eq!(
+        rig.send("asked", "hold").await,
+        RecipientOutcome::AskedQuestion {
+            task_id: remote.to_owned()
+        }
+    );
+    let cancels = asked.calls("CancelTask");
+    assert_eq!(cancels.len(), 1);
+    assert_eq!(
+        cancels[0].json()["params"],
+        json!({"id": remote}),
+        "a task id the peer assigned never carries this host's item capability"
+    );
+    assert_eq!(
+        rig.send("refused", "hold").await,
+        RecipientOutcome::NoUsableAnswer
+    );
+    assert_eq!(
+        rig.send("uncanceled", "hold").await,
+        RecipientOutcome::NoUsableAnswer
+    );
+    assert!(
+        rig.drain_notices().is_empty(),
+        "an interrupted task is not observed"
+    );
+
+    // (c) Malformed, mixed, mis-correlated and other-dialect replies are no
+    // success and never a second send.
+    for (label, reply) in [
+        (
+            "wrong rpc id",
+            (|seen: &Seen| {
+                let mut body: Value =
+                    serde_json::from_str(&v1_capture("06-send-completed").response_body).unwrap();
+                body["id"] = (seen.rpc_id() + 1).into();
+                Reply::Json(body.to_string())
+            }) as fn(&Seen) -> Reply,
+        ),
+        ("both result arms", |seen| {
+            rpc_ok(
+                seen,
+                json!({"task": native_task("t", "TASK_STATE_COMPLETED"),
+                       "message": {"messageId": "m", "role": "ROLE_AGENT", "parts": [{"text": "x"}]}}),
+            )
+        }),
+        ("unknown state", |seen| {
+            send_task(seen, "t", "TASK_STATE_LOST")
+        }),
+        ("legacy state spelling", |seen| {
+            send_task(seen, "t", "completed")
+        }),
+        ("bare legacy task", |seen| {
+            rpc_ok(
+                seen,
+                json!({"kind": "task", "id": "t", "status": {"state": "completed"}}),
+            )
+        }),
+        ("no task id", |seen| {
+            rpc_ok(
+                seen,
+                json!({"task": {"status": {"state": "TASK_STATE_COMPLETED"}}}),
+            )
+        }),
+    ] {
+        let peer = peer_serving(
+            |origin| native_card(&format!("{origin}/rpc")).to_string(),
+            reply,
+        )
+        .await;
+        let rig = boot(vec![spec("bad", &peer.origin, true)]).await;
+        assert_eq!(
+            rig.send("bad", "work").await,
+            RecipientOutcome::NoUsableAnswer,
+            "{label}"
+        );
+        assert_eq!(peer.posts().len(), 1, "{label}: one send, no retry");
+    }
+}
+
+#[tokio::test]
+async fn the_registered_model_tool_parks_a_question_and_continues_the_remote_task() {
+    let remote = "46812762-adee-4cb4-a058-811ed7e35909";
+    let peer = peer_serving(
+        |origin| native_card(&format!("{origin}/rpc")).to_string(),
+        move |seen| match seen.rpc_method().as_deref() {
+            Some("SendMessage") if seen.json()["params"]["message"].get("taskId").is_some() => {
+                send_task(seen, remote, "TASK_STATE_COMPLETED")
+            }
+            Some("SendMessage") => captured("03-send-input", seen),
+            Some("CancelTask") => captured("05-cancel-input", seen),
+            _ => rpc_err(seen, -32601, "no such method"),
+        },
+    )
+    .await;
+    let rig = boot(vec![spec("native", &peer.origin, true)]).await;
+    let provider = rig.egress.provider();
+    let capability = CapabilityId {
+        protocol: "a2a".to_owned(),
+        server: "native".to_owned(),
+        tool: "task".to_owned(),
+    };
+    let first = provider
+        .invoke_with_permission_resolution(
+            &capability,
+            json!({"message": "which one?"}),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("the question parks, it does not fail");
+    let parked: Value = serde_json::from_str(&first.content).expect("result json");
+    let handle = parked["continue"].as_str().expect("a continuation handle");
+    assert!(
+        peer.calls("CancelTask").is_empty(),
+        "the question is kept open for an answer"
+    );
+
+    let second = provider
+        .invoke_with_permission_resolution(
+            &capability,
+            json!({"continue": handle, "message": "the second"}),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("the continuation completes");
+    assert!(second.content.contains("completed"), "{}", second.content);
+    let sends = peer.calls("SendMessage");
+    assert_eq!(sends.len(), 2);
+    let followup = sends[1].json();
+    assert_eq!(followup["params"]["message"]["taskId"], remote);
+    assert_eq!(
+        followup["params"]["message"]["contextId"],
+        "86950ca7-03a3-4a4f-9762-e6b4b6ad3f99"
+    );
+    assert_ne!(followup["params"]["message"]["messageId"], remote);
+    for send in &sends {
+        assert_eq!(
+            send.headers.get("a2a-version").map(String::as_str),
+            Some("1.0")
+        );
+    }
+    // The handle is single-use.
+    let again = provider
+        .invoke_with_permission_resolution(
+            &capability,
+            json!({"continue": handle, "message": "again"}),
+            CancellationToken::new(),
+            None,
+        )
+        .await;
+    assert!(again.is_err());
+    assert_eq!(peer.calls("SendMessage").len(), 2);
+}

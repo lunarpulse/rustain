@@ -17,6 +17,7 @@ const HOSTS: &[(&str, &str)] = &[
     ),
 ];
 const TEST_FILES: &[&str] = &[
+    "src/adapters/a2a/v1_client_tests.rs",
     "src/adapters/auth/flows/api_key/tests.rs",
     "src/adapters/channel/slack/fixture_tests.rs",
     "src/adapters/channel/slack/tests.rs",

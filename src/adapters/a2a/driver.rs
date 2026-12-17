@@ -53,6 +53,8 @@ use super::lifecycle::{
     A2aTaskTransport, LifecycleOutcome, PollConfig, TaskSnapshot, poll_from_snapshot,
 };
 use super::task::A2aTaskState;
+use super::v1_select::{Dialect, Selected};
+use super::v1_wire;
 
 /// Story 19.18c `A9` — the one `(messageId, capability)` a [`TaskClient`] may
 /// present: the message it just sent. ⛔ Never derived for a peer-supplied id.
@@ -76,6 +78,10 @@ pub struct TaskClient {
     endpoint: String,
     next_id: AtomicU64,
     own_task: Option<OwnTask>,
+    /// Story 26.6: the dialect selected once from the trust-checked card.
+    /// Fixed for the transport's whole life, so a send, its polls, its cancel
+    /// and a parked continuation all speak the same one.
+    dialect: Dialect,
 }
 
 /// Story 19.18c — `params` of an `x-rustain-items/*` verb: `{"itemId"}` plus
@@ -99,6 +105,26 @@ impl TaskClient {
             endpoint,
             next_id: AtomicU64::new(1),
             own_task: None,
+            dialect: Dialect::Legacy,
+        }
+    }
+
+    /// A transport at the endpoint and in the dialect the client selected.
+    pub(crate) fn selected(client: Arc<A2aClientAdapter>, selected: Selected) -> Self {
+        let mut transport = Self::new(client, selected.url);
+        transport.dialect = selected.dialect;
+        transport
+    }
+
+    /// The same transport (endpoint, dialect, own-task binding) with a fresh
+    /// id sequence, for a background observer that must not share a counter.
+    pub(crate) fn duplicate(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            endpoint: self.endpoint.clone(),
+            next_id: AtomicU64::new(1_000_000),
+            own_task: self.own_task.clone(),
+            dialect: self.dialect,
         }
     }
 
@@ -120,15 +146,65 @@ impl TaskClient {
     /// (`P8`: the A2A extension slot) iff `task_id` is this transport's own
     /// message id (`A9`). A hostile peer that answers another id gets nothing.
     fn task_params(&self, task_id: &str) -> serde_json::Value {
+        let own = self
+            .own_task
+            .as_ref()
+            .filter(|own| own.message_id == task_id);
+        if self.dialect == Dialect::V1 {
+            return v1_wire::task_params(task_id, own.map(|own| own.capability.as_wire_str()));
+        }
         let mut params = serde_json::json!({ "id": task_id });
-        if let Some(own) = &self.own_task
-            && own.message_id == task_id
-        {
+        if let Some(own) = own {
             params["metadata"] = serde_json::json!({
                 super::ITEM_CAPABILITY_METADATA_KEY: own.capability.as_wire_str(),
             });
         }
         params
+    }
+
+    /// One task-lifecycle call in this transport's dialect. The native result
+    /// is decoded into the 0.3-shaped value the one lifecycle consumes; a
+    /// reply of the other dialect is a typed refusal, never a success.
+    async fn call<F, Fut>(
+        &self,
+        legacy_method: &'static str,
+        native_method: &'static str,
+        params: serde_json::Value,
+        before_send: F,
+    ) -> Result<serde_json::Value, A2aError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<(), A2aError>>,
+    {
+        let method = match self.dialect {
+            Dialect::Legacy => legacy_method,
+            Dialect::V1 => native_method,
+        };
+        let request = JsonRpcRequest::new(self.next_id(), method, params);
+        let result = self
+            .client
+            .post_dialect_after(&self.endpoint, &request, self.dialect, before_send)
+            .await?;
+        match self.dialect {
+            Dialect::Legacy => Ok(result),
+            Dialect::V1 if native_method == v1_wire::SEND_MESSAGE_METHOD => {
+                Ok(match v1_wire::decode_send_result(&result)? {
+                    v1_wire::SendOutcome::Task(value) | v1_wire::SendOutcome::Message(value) => {
+                        value
+                    }
+                })
+            }
+            Dialect::V1 => v1_wire::decode_task_result(&result),
+        }
+    }
+
+    /// The `message/send` params in this transport's dialect.
+    fn send_params(&self, message: serde_json::Value) -> Result<serde_json::Value, A2aError> {
+        match self.dialect {
+            Dialect::Legacy => Ok(message),
+            // A native task send asks for the first snapshot (ADR decision 4).
+            Dialect::V1 => v1_wire::send_message_params(&message, true),
+        }
     }
 
     /// Story 19.18 `AC6` — read one thread on the peer's host
@@ -210,10 +286,14 @@ impl TaskClient {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(), A2aError>>,
     {
-        let request = JsonRpcRequest::new(self.next_id(), "message/send", message);
-        self.client
-            .post_jsonrpc_after(&self.endpoint, &request, before_send)
-            .await
+        let params = self.send_params(message)?;
+        self.call(
+            "message/send",
+            v1_wire::SEND_MESSAGE_METHOD,
+            params,
+            before_send,
+        )
+        .await
     }
 }
 
@@ -227,19 +307,34 @@ impl A2aTaskTransport for TaskClient {
         &self,
         message: serde_json::Value,
     ) -> Result<serde_json::Value, A2aError> {
-        let request = JsonRpcRequest::new(self.next_id(), "message/send", message);
-        self.client.post_jsonrpc(&self.endpoint, &request).await
+        let params = self.send_params(message)?;
+        self.call(
+            "message/send",
+            v1_wire::SEND_MESSAGE_METHOD,
+            params,
+            || async { Ok(()) },
+        )
+        .await
     }
 
     async fn tasks_get(&self, task_id: &str) -> Result<serde_json::Value, A2aError> {
-        let request = JsonRpcRequest::new(self.next_id(), "tasks/get", self.task_params(task_id));
-        self.client.post_jsonrpc(&self.endpoint, &request).await
+        self.call(
+            "tasks/get",
+            v1_wire::GET_TASK_METHOD,
+            self.task_params(task_id),
+            || async { Ok(()) },
+        )
+        .await
     }
 
     async fn tasks_cancel(&self, task_id: &str) -> Result<serde_json::Value, A2aError> {
-        let request =
-            JsonRpcRequest::new(self.next_id(), "tasks/cancel", self.task_params(task_id));
-        self.client.post_jsonrpc(&self.endpoint, &request).await
+        self.call(
+            "tasks/cancel",
+            v1_wire::CANCEL_TASK_METHOD,
+            self.task_params(task_id),
+            || async { Ok(()) },
+        )
+        .await
     }
 }
 
@@ -530,6 +625,8 @@ pub struct A2aDelegationRuntime {
     /// against: the **injected `now`** (`A14`). Defaults to the system clock;
     /// a test seam supplies a controllable one, never a sleep.
     clock: Arc<dyn crate::domain::clock::Clock>,
+    /// Story 26.6 — the bound of one task observation beside a receipt.
+    observe_policy: super::observe::ObservePolicy,
 }
 
 /// One own task dispatch: peer/origin correlation and the hash of the text it
@@ -708,8 +805,25 @@ impl A2aDelegationRuntime {
             live_send_actions: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             recorded_action_ids: Arc::new(tokio::sync::Mutex::new(None)),
             clock: Arc::new(crate::domain::clock::SystemClock::default()),
+            observe_policy: super::observe::ObservePolicy::default(),
         }
     }
+
+    /// Story 26.6 — start the bounded observation of a task an opted-in peer
+    /// returned beside an item-less receipt. Detached: the receipt has already
+    /// been decided by the first answer and is never waited on or revised by
+    /// this. The observer holds its own copy of the one selected transport, so
+    /// it polls in the dialect the send used and nowhere else.
+    pub(crate) fn observe_task(&self, transport: &TaskClient, first: TaskSnapshot, alias: &str) {
+        tokio::spawn(super::observe::observe(
+            transport.duplicate(),
+            first,
+            alias.to_owned(),
+            self.event_tx.clone(),
+            self.observe_policy,
+        ));
+    }
+
     /// Supply the journal's read side for the board's dispatch-ledger probe
     /// (19.16b `AC3(g)`). Optional: without it the board degrades to
     /// uncorrelated rows rather than reporting nothing.

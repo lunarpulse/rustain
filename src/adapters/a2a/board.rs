@@ -58,7 +58,6 @@ use futures::future::join_all;
 
 use super::client::CardSlot;
 use super::driver::{A2aDelegationRuntime, TaskClient};
-use super::endpoint::resolve_jsonrpc_endpoint;
 use super::lifecycle::PollConfig;
 use crate::domain::services::relative_time::format_relative_time;
 use crate::domain::services::send_action_ledger::SendActionView;
@@ -478,8 +477,8 @@ async fn list_peer_items(
     let CardSlot::Ready(card, _trust) = client.card_slot().await else {
         return Err(());
     };
-    let endpoint = resolve_jsonrpc_endpoint(&card).map_err(|_| ())?;
-    let transport = TaskClient::new(client, endpoint.url().to_owned());
+    let endpoint = client.endpoint_for(&card).map_err(|_| ())?;
+    let transport = TaskClient::new(client, endpoint.url);
     transport.list_items().await.map_err(|_| ())
 }
 

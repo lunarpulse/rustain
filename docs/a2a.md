@@ -1155,6 +1155,58 @@ When the transparency log holds rows newer than your last visit, the right edge 
 - **What it counts.** Rows newer than the durable boundary your last presented visit recorded; rows that arrive after a view was read stay counted until the next visit. On first use every existing row counts. The boundary lives in `.rustain/transparency-seen.json`, is shared by the standalone and attached clients of this workspace, survives restarts, and is never written by polling.
 - **`log: ?`** means the reminder cannot currently be trusted — the journal or the preference could not be read, a visit could not be saved, or the journal's head fell below the saved boundary (a reset, which the client confirms and then counts from zero). It is never shown as an apparently current zero; open the log for details.
 
+## Talking to A2A 1.0 peers (`allowV1`, Story 26.6)
+
+Rustain speaks A2A 0.3 to every peer unless you say otherwise. To talk to a peer
+that serves the native A2A 1.0 JSON-RPC dialect, opt that peer in:
+
+```json
+{ "agents": { "reviewer": { "url": "https://reviewer.example", "allowV1": true } } }
+```
+
+In a profile the table key is `allow_v1 = true`. The setting is read at startup
+from your roster or profile only; a card, header or task can never turn it on,
+and a value that is not a boolean is a configuration error. Without it nothing
+changes: the card request, the send, its receipt and every refusal are today's.
+
+**Discovery and selection.** An opted-in peer's card is requested with
+`A2A-Version: 1.0`. After the usual trust check (a pinned peer's signature must
+verify over the **whole** served card; see "Pinning an Ed25519 peer"), the dialect
+and the one endpoint are chosen once from that checked card: the first JSON-RPC
+interface that says `1.0`, else a JSON-RPC interface that says `0.3` or a legacy
+`url`/`preferredTransport` declaration. The application `version`, a REST or gRPC
+interface, and a blank or unknown interface version are never chosen. A card with
+no supported interface, an unsafe selected URL, or an endpoint on another origin
+than the one a credential is bound to gets no request. Nothing is chosen again
+after a failed send.
+
+A pinned native card is refused, with no registration and no request, when its
+signature does not cover the whole card as served. This includes the cards a
+current SDK signs after dropping empty members; the remedy is a faithfully signed
+card, never removing the pin. A deliberately unpinned peer stays unverified.
+
+**Sending and the receipt.** `/team send`, the model's `a2a` tools, follow-ups and
+cancellation speak the selected dialect for the whole exchange. A native task send
+asks for the first snapshot (`returnImmediately`). A failed native send is never
+retried in another dialect or sent twice: you get the same refusal or "no usable
+answer" as for any peer, and the legacy interface of a hybrid card is never tried.
+The receipt is still decided by the first answer alone.
+
+**Watching the task.** When an opted-in peer's answer to an item-less send is a task
+that is still `submitted` or `working`, rustain also polls `GetTask` for that task
+and shows each state it reports as a notice, for at most two minutes. This is
+separate from the receipt: it never changes what the send reported, an immediate
+completed task or a message answer is never polled, and a lost peer, a forgotten
+task or a contradictory state ends the watch as "outcome unknown", never as
+completed. 0.3 timing is unchanged, so a 0.3 peer's blocking send returns its
+final state in the receipt and nothing is watched.
+
+**Task capabilities.** A native `GetTask` or `CancelTask` carries the sender's
+per-item capability in `params.metadata` only for the id of the message this host
+just sent. A task id the peer assigned never carries it. (`CancelTask` defines
+`metadata`; `GetTask` does not, so a strict third-party server may reject the
+member, which surfaces as an ordinary error and is not retried.)
+
 ## Trust tiers
 
 Trust comes only from configuration; an AgentCard cannot promote itself.

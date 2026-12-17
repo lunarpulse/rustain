@@ -185,6 +185,10 @@ struct PeerInput {
     /// the client loads it, so a missing file refuses at send time (`A27`).
     #[serde(default, rename = "caCert", alias = "ca_cert")]
     ca_cert: Option<String>,
+    /// Story 26.6: speak the native 1.0 dialect to this peer when its verified
+    /// card selects it. Absent means off.
+    #[serde(default, rename = "allowV1", alias = "allow_v1")]
+    allow_v1: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -305,6 +309,17 @@ pub fn extract_profile_a2a_peers(
                 })?),
             };
 
+            // A present value of the wrong type is a malformed setting, never
+            // a silent "off" (or "on").
+            let allow_v1 = match table.get("allow_v1").or_else(|| table.get("allowV1")) {
+                None => false,
+                Some(value) => value
+                    .as_bool()
+                    .ok_or_else(|| A2aConfigError::MalformedPeer {
+                        peer: id.clone(),
+                        reason: "allow_v1/allowV1 must be a boolean".to_owned(),
+                    })?,
+            };
             let peer_url = RedactedUrl::from(url);
             refuse_plaintext_anchor(id, &peer_url, ca_cert.is_some())?;
             let spec = A2aPeerSpec::new(
@@ -316,7 +331,8 @@ pub fn extract_profile_a2a_peers(
             )
             .with_pinned_key(pinned_key)
             .with_auth(auth)
-            .with_ca_cert(ca_cert);
+            .with_ca_cert(ca_cert)
+            .with_allow_v1(allow_v1);
             spec.validate_id()
                 .map_err(|source| A2aConfigError::InvalidPeer {
                     peer: id.clone(),
@@ -396,7 +412,8 @@ fn build_spec(
     let spec = A2aPeerSpec::new(id.clone(), input.url, source)
         .with_pinned_key(pinned_key)
         .with_auth(input.auth)
-        .with_ca_cert(input.ca_cert.map(PathBuf::from));
+        .with_ca_cert(input.ca_cert.map(PathBuf::from))
+        .with_allow_v1(input.allow_v1);
     spec.validate_id()
         .map_err(|source| A2aConfigError::InvalidPeer { peer: id, source })?;
     Ok(spec)
@@ -434,6 +451,79 @@ fn parse_profile_pin(id: &str, value: &toml::Value) -> Result<PinnedKey, A2aConf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allow_v1_is_off_unless_the_roster_or_profile_says_so() {
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let path = dir.path().join("a2a.json");
+        std::fs::write(
+            &path,
+            r#"{"agents":{
+                "plain":{"url":"https://a.example/a2a"},
+                "camel":{"url":"https://b.example/a2a","allowV1":true},
+                "snake":{"url":"https://c.example/a2a","allow_v1":true},
+                "off":{"url":"https://d.example/a2a","allowV1":false}
+            }}"#,
+        )
+        .expect("write roster");
+        let peers = parse_workspace_a2a_config(&path).expect("roster parses");
+        let flags: Vec<(&str, bool)> = peers
+            .iter()
+            .map(|peer| (peer.id.as_str(), peer.allow_v1))
+            .collect();
+        assert_eq!(
+            flags,
+            vec![
+                ("camel", true),
+                ("off", false),
+                ("plain", false),
+                ("snake", true)
+            ]
+        );
+        // A roster entry that never mentions the setting serializes exactly as
+        // before the setting existed.
+        let plain = peers.iter().find(|peer| peer.id == "plain").unwrap();
+        assert!(!serde_json::to_string(plain).unwrap().contains("allow_v1"));
+
+        std::fs::write(
+            &path,
+            r#"{"agents":{"bad":{"url":"https://a.example/a2a","allowV1":"yes"}}}"#,
+        )
+        .expect("write roster");
+        assert!(
+            matches!(
+                parse_workspace_a2a_config(&path),
+                Err(A2aConfigError::Json { .. })
+            ),
+            "a mistyped switch is a loud refusal, never a silent default"
+        );
+
+        let profile: toml::Value = toml::from_str(
+            r#"
+            [a2a.on]
+            url = "https://a.example/a2a"
+            allow_v1 = true
+            [a2a.off]
+            url = "https://b.example/a2a"
+            "#,
+        )
+        .unwrap();
+        let peers = extract_profile_a2a_peers(Some(&profile), "dev").expect("profile parses");
+        assert_eq!(
+            peers
+                .iter()
+                .map(|peer| (peer.id.as_str(), peer.allow_v1))
+                .collect::<Vec<_>>(),
+            vec![("off", false), ("on", true)]
+        );
+        let bad: toml::Value =
+            toml::from_str("[a2a.bad]\nurl = \"https://a.example/a2a\"\nallow_v1 = \"true\"\n")
+                .unwrap();
+        assert!(matches!(
+            extract_profile_a2a_peers(Some(&bad), "dev"),
+            Err(A2aConfigError::MalformedPeer { .. })
+        ));
+    }
 
     #[test]
     fn server_config_unions_legacy_and_additional_key_environment_names() {

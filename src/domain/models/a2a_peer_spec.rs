@@ -99,6 +99,11 @@ pub struct A2aPeerSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_cert: Option<PathBuf>,
     pub source: A2aPeerSource,
+    /// Story 26.6: this peer may be spoken to in the native A2A 1.0 dialect.
+    /// A startup setting only (`agents.<id>.allowV1`, `allow_v1` in a profile
+    /// table): ⛔ no card, header or task can turn it on. Off is today's wire.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_v1: bool,
 }
 
 impl A2aPeerSpec {
@@ -115,7 +120,14 @@ impl A2aPeerSpec {
             auth: None,
             ca_cert: None,
             source,
+            allow_v1: false,
         }
+    }
+
+    #[must_use]
+    pub fn with_allow_v1(mut self, allow_v1: bool) -> Self {
+        self.allow_v1 = allow_v1;
+        self
     }
 
     #[must_use]

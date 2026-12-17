@@ -22,11 +22,13 @@ use reqwest::header::{CONTENT_TYPE, HeaderValue, LOCATION};
 use crate::domain::models::{A2aPeerSpec, SecretString, TrustTier};
 
 use super::auth::API_KEY_HEADER;
-use super::card::{AgentCardView, decode_and_validate};
+use super::card::{AgentCardView, decode_and_validate, validate_required};
 use super::error::{
     A2aError, AnchorCause, anchor_error, anchor_failure_label, anchor_failure_of, find_rustls_error,
 };
-use super::jws::{decode_verifying_key, verify_card};
+use super::jws::{decode_verifying_key, verify_card, verify_card_value};
+use super::v1_select::{Dialect, Selected, select};
+use super::v1_wire::A2A_V1_PROTOCOL_VERSION;
 
 const MAX_REDIRECTS: usize = 5;
 const MAX_CARD_BYTES: usize = 1024 * 1024;
@@ -163,6 +165,15 @@ pub struct A2aClientAdapter {
     /// Whether this peer's client forces rustls, which is the only backend whose
     /// error chain carries a typed `rustls::Error` to classify (`A21`).
     anchored: bool,
+    /// Story 26.6: the per-peer opt-in, copied from the roster entry at
+    /// construction. ⛔ Nothing read from a card, header or task can set it.
+    allow_v1: bool,
+    /// For an opted-in peer, the trust-checked card value the dialect and
+    /// endpoint are selected from: the verified JSON for a pinned peer (strict
+    /// signature, `signatures` removed), the served JSON for an unpinned one.
+    /// Set by the boot fetch together with the slot, never refreshed on the
+    /// write path.
+    checked_card: parking_lot::RwLock<Option<std::sync::Arc<serde_json::Value>>>,
     card: tokio::sync::RwLock<CardSlot>,
     #[cfg(any(test, feature = "test-instrumentation"))]
     trust_record: Vec<TrustStepKind>,
@@ -254,6 +265,8 @@ impl A2aClientAdapter {
             auth_env: spec.auth.clone(),
             credential_origin: parsed.origin(),
             anchored: spec.ca_cert.is_some(),
+            allow_v1: spec.allow_v1,
+            checked_card: parking_lot::RwLock::new(None),
             card: tokio::sync::RwLock::new(slot),
             #[cfg(any(test, feature = "test-instrumentation"))]
             trust_record,
@@ -284,12 +297,38 @@ impl A2aClientAdapter {
         {
             let mut slot = self.card.write().await;
             *slot = match &result {
-                Ok((card, trust)) => CardSlot::Ready(card.clone(), *trust),
+                Ok((card, trust, _)) => CardSlot::Ready(card.clone(), *trust),
                 Err(error) => slot_for_error(error),
+            };
+            *self.checked_card.write() = match &result {
+                Ok((_, _, checked)) => checked.clone(),
+                Err(_) => None,
             };
         }
         self.mark_settled();
         result.map(|_| ())
+    }
+
+    /// The one endpoint and dialect this peer is spoken to in.
+    ///
+    /// A peer that is not opted in resolves exactly as before (the legacy
+    /// resolver, the legacy dialect). An opted-in peer is selected from the
+    /// trust-checked card value kept by the boot fetch: the verified JSON for a
+    /// pinned peer, so the endpoint can only come from bytes the signature
+    /// covers. ⛔ No second fetch, no fallback to another dialect.
+    pub(crate) fn endpoint_for(&self, card: &AgentCardView) -> Result<Selected, A2aError> {
+        if !self.allow_v1 {
+            return super::endpoint::resolve_jsonrpc_endpoint(card).map(|endpoint| Selected {
+                url: endpoint.url().to_owned(),
+                dialect: Dialect::Legacy,
+            });
+        }
+        match self.checked_card.read().as_deref() {
+            Some(value) => select(value),
+            None => Err(A2aError::NoJsonRpcEndpoint {
+                reason: "no trust-checked card is retained for this peer".to_owned(),
+            }),
+        }
     }
 
     /// The retained boot outcome.
@@ -387,11 +426,34 @@ impl A2aClientAdapter {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(), A2aError>>,
     {
+        self.post_dialect_after(endpoint_url, request, Dialect::Legacy, before_send)
+            .await
+    }
+
+    /// [`Self::post_jsonrpc_after`] in the selected dialect. The native dialect
+    /// adds `A2A-Version: 1.0` and demuxes with the stricter native response
+    /// parser; the legacy dialect is byte-for-byte the call above. The dialect
+    /// is the caller's one selection (`endpoint_for`): this method never
+    /// chooses, retries or falls back.
+    pub(crate) async fn post_dialect_after<F, Fut>(
+        &self,
+        endpoint_url: &str,
+        request: &super::jsonrpc::JsonRpcRequest,
+        dialect: Dialect,
+        before_send: F,
+    ) -> Result<serde_json::Value, A2aError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<(), A2aError>>,
+    {
         let url = parse_and_validate_url(endpoint_url)?;
         let client = self.http()?;
         let mut outbound = client
             .post(url.clone())
             .header(CONTENT_TYPE, "application/json");
+        if dialect == Dialect::V1 {
+            outbound = outbound.header(super::jsonrpc::A2A_VERSION_HEADER, A2A_V1_PROTOCOL_VERSION);
+        }
         // ⛔ Per request, never `ClientBuilder::default_headers`: a default header
         // would ride the unauthenticated card GET and live for the client's whole
         // lifetime.
@@ -412,7 +474,10 @@ impl A2aClientAdapter {
         }
         let body = read_capped_body(response, MAX_CARD_BYTES).await?;
         let raw = std::str::from_utf8(&body).map_err(|_| A2aError::InvalidUtf8)?;
-        super::jsonrpc::parse_response(raw, request.id)
+        match dialect {
+            Dialect::Legacy => super::jsonrpc::parse_response(raw, request.id),
+            Dialect::V1 => super::v1_wire::parse_response(raw, request.id),
+        }
     }
 
     /// The `x-api-key` value for this call, or the refusal that replaces it.
@@ -521,13 +586,23 @@ impl A2aClientAdapter {
     async fn fetch_agent_card(
         &self,
         spec: &A2aPeerSpec,
-    ) -> Result<(AgentCardView, TrustTier), A2aError> {
+    ) -> Result<
+        (
+            AgentCardView,
+            TrustTier,
+            Option<std::sync::Arc<serde_json::Value>>,
+        ),
+        A2aError,
+    > {
         let base = self
             .base_url_override
             .as_deref()
             .unwrap_or_else(|| spec.url.expose_url());
         let url = agent_card_url(base)?;
-        let response = self.follow_redirects(url).await?;
+        // Only an opted-in peer asks for the native card; every other peer's
+        // card GET is today's request.
+        let version = spec.allow_v1.then_some(A2A_V1_PROTOCOL_VERSION);
+        let response = self.follow_redirects(url, version).await?;
         let content_type = response
             .headers()
             .get(CONTENT_TYPE)
@@ -541,20 +616,41 @@ impl A2aClientAdapter {
         let raw = std::str::from_utf8(&body).map_err(|_| A2aError::InvalidUtf8)?;
         let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         let trust = spec.trust_tier();
+        if spec.allow_v1 {
+            // The pin is checked over the whole served representation BEFORE
+            // any routing field is read, and the card view is taken from the
+            // value the check returned, never from a second parse of `raw`.
+            let checked = match trust {
+                TrustTier::Verified => {
+                    let pinned = spec.pinned_key.as_ref().ok_or(A2aError::InvalidPinnedKey)?;
+                    verify_card_value(raw, pinned)?
+                }
+                TrustTier::Unverified => serde_json::from_str(raw)?,
+            };
+            let card: AgentCardView = serde_json::from_value(checked.clone())?;
+            validate_required(&card)?;
+            return Ok((card, trust, Some(std::sync::Arc::new(checked))));
+        }
         if let TrustTier::Verified = trust {
             let pinned = spec.pinned_key.as_ref().ok_or(A2aError::InvalidPinnedKey)?;
             verify_card(raw, pinned)?;
         }
         let card = decode_and_validate(raw)?;
-        Ok((card, trust))
+        Ok((card, trust, None))
     }
 
-    async fn follow_redirects(&self, mut url: url::Url) -> Result<reqwest::Response, A2aError> {
+    async fn follow_redirects(
+        &self,
+        mut url: url::Url,
+        version: Option<&'static str>,
+    ) -> Result<reqwest::Response, A2aError> {
         for redirect_count in 0..=MAX_REDIRECTS {
             validate_url(&url)?;
-            let response = self
-                .http()?
-                .get(url.clone())
+            let mut request = self.http()?.get(url.clone());
+            if let Some(version) = version {
+                request = request.header(super::jsonrpc::A2A_VERSION_HEADER, version);
+            }
+            let response = request
                 .send()
                 .await
                 // The boot card GET is the FIRST TLS handshake a peer ever

@@ -1,0 +1,15 @@
+>>> REQUEST
+GET /.well-known/agent-card.json HTTP/1.1
+Host: 127.0.0.1:36465
+Connection: close
+
+
+<<< RESPONSE
+HTTP/1.1 200 OK
+date: Thu, 17 Dec 2026 15:38:28 GMT
+server: uvicorn
+content-length: 329
+content-type: application/json
+Connection: close
+
+{"capabilities":{},"defaultInputModes":["text/plain"],"defaultOutputModes":["text/plain"],"description":"Local café task","name":"Loopback","preferredTransport":"JSONRPC","protocolVersion":"0.3.0","skills":[{"description":"Local task","id":"task","name":"Task","tags":["text"]}],"url":"http://127.0.0.1:36465/rpc","version":"1"}

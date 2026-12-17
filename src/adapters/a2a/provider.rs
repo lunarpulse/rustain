@@ -103,7 +103,7 @@ impl A2aProvider {
                 "A2A peer AgentCard is not cached; refresh discovery first".to_owned(),
             )
         })?;
-        let endpoint = super::endpoint::resolve_jsonrpc_endpoint(&card).map_err(|error| {
+        let selected = client.endpoint_for(&card).map_err(|error| {
             CapabilityError::InvocationFailed(capability_id.to_string(), error.to_string())
         })?;
 
@@ -129,7 +129,7 @@ impl A2aProvider {
                 send_authorization,
             },
         );
-        let transport = super::driver::TaskClient::new(client.clone(), endpoint.url().to_owned());
+        let transport = super::driver::TaskClient::selected(client.clone(), selected);
         let transport = Arc::new(match own_task {
             Some(own_task) => transport.with_own_task(own_task),
             None => transport,

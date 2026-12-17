@@ -459,6 +459,7 @@ fn test_only_name(path: &Path) -> bool {
 
 /// The only files the scan skips (test-only by name): a new one must be named here.
 const SKIPPED_TEST_FILES: &[&str] = &[
+    "src/adapters/a2a/v1_client_tests.rs",
     "src/adapters/auth/flows/api_key/tests.rs",
     "src/adapters/channel/slack/fixture_tests.rs",
     "src/adapters/channel/slack/tests.rs",
