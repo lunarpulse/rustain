@@ -280,24 +280,40 @@ impl ObjectDir {
             return Err(error);
         }
         let mut names = Vec::new();
+        let mut failure = None;
         // SAFETY: `stream` is a valid open directory stream until `closedir`.
         unsafe {
             libc::rewinddir(stream);
             loop {
+                // A null return is end of directory only if errno stayed clear.
+                *libc::__errno_location() = 0;
                 let entry = libc::readdir(stream);
                 if entry.is_null() {
+                    let errno = *libc::__errno_location();
+                    if errno != 0 {
+                        failure = Some(std::io::Error::from_raw_os_error(errno));
+                    }
                     break;
                 }
                 let name = std::ffi::CStr::from_ptr((*entry).d_name.as_ptr())
                     .to_string_lossy()
                     .into_owned();
+                #[cfg(test)]
+                if name == ".inject-readdir-failure" {
+                    failure = Some(std::io::Error::other("injected enumeration failure"));
+                    break;
+                }
                 if name != "." && name != ".." {
                     names.push(name);
                 }
             }
             libc::closedir(stream);
         }
-        Ok(names)
+        match failure {
+            // An incomplete listing is never returned as a complete one.
+            Some(error) => Err(error),
+            None => Ok(names),
+        }
     }
 
     /// The session's cut generation (0 before any cut); anything unreadable never matches.

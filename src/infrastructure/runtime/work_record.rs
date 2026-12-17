@@ -117,6 +117,42 @@ pub(crate) fn claims_held(session: &str) -> usize {
     CLAIMS.lock().get(session).map_or(0, Vec::len)
 }
 
+/// Sessions whose finishing worker (sync, cut, notice) is still running, by count.
+static SETTLING: std::sync::LazyLock<Mutex<HashMap<String, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Held by the blocking worker that makes an appended `end` durable or cuts it off.
+struct SettleToken(String);
+
+impl SettleToken {
+    fn take(session: &str) -> Self {
+        *SETTLING.lock().entry(session.to_owned()).or_insert(0) += 1;
+        Self(session.to_owned())
+    }
+}
+
+impl Drop for SettleToken {
+    fn drop(&mut self) {
+        let mut settling = SETTLING.lock();
+        if let Some(n) = settling.get_mut(&self.0) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                settling.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// Wait until no finishing worker of `session` is still making its `end` durable or cutting it
+/// off. The owner of an interrupt calls this between joining the aborted turn and publishing its
+/// own terminal, so no observer sees the record mid-sync. Immediate when nothing is settling
+/// (recording off, or already settled).
+pub async fn settle_records(session: &str) {
+    while SETTLING.lock().contains_key(session) {
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+}
+
 /// One task of `session` is recording (or opening its record). Taken before `open_task` is
 /// awaited, so a task that finishes meanwhile cannot close the session's claims window under it;
 /// released on refusal, on cancellation, or by `write_end` once the task is recording.
@@ -160,6 +196,14 @@ fn leave_session(session: &str) {
         }
     }
 }
+
+/// Test seam: called right after a task samples its window start, by session.
+#[cfg(test)]
+type BeginHookMap = Mutex<HashMap<String, Arc<dyn Fn() + Send + Sync>>>;
+#[cfg(test)]
+use std::sync::LazyLock;
+#[cfg(test)]
+pub(crate) static BEGIN_HOOKS: LazyLock<BeginHookMap> = LazyLock::new(Default::default);
 
 fn fingerprint(entry: &UsageLedgerEntry) -> String {
     wr::line_digest(&serde_json::to_vec(entry).unwrap_or_default())
@@ -345,12 +389,26 @@ impl TaskRecorder {
     /// cannot be recorded (nonpersisting, or no capacity) proceeds unrecorded; a write failure
     /// raises the one notice.
     pub async fn begin(self: &Arc<Self>, info: BeginInfo) {
+        if self.inner.lock().phase != Phase::New {
+            return;
+        }
+        // Before the window starts: a task that finishes from here on leaves this session's
+        // claims to this one. Released on every early exit and on cancellation.
+        let slot = OpenSlot::take(&self.session);
         let line = {
             let mut inner = self.inner.lock();
             if inner.phase != Phase::New {
                 return;
             }
             inner.started_ms = now_ms();
+            #[cfg(test)]
+            {
+                // Released before the hook runs: the hook blocks.
+                let hook = BEGIN_HOOKS.lock().get(&self.session).cloned();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             inner.mode = info.mode;
             let body = wr::Body::Begin(wr::BeginBody {
                 agent: wr::Agent {
@@ -411,7 +469,6 @@ impl TaskRecorder {
             (line, closing)
         };
         let (line, closing) = line;
-        let slot = OpenSlot::take(&self.session);
         match self
             .port
             .open_task(&self.session, &self.task, &line, &closing)
@@ -613,10 +670,15 @@ impl TaskRecorder {
             if appended {
                 let notify = self.notifier();
                 let worker = Arc::clone(&sink);
+                // Registered before the first await: an interrupt owner can wait for it.
+                let token = SettleToken::take(&self.session);
                 // The worker owns the sync, the cut and the notice: dropping this future while it
                 // runs changes nothing.
-                let _ =
-                    tokio::task::spawn_blocking(move || sync_or_retract(&*worker, &notify)).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _token = token;
+                    sync_or_retract(&*worker, &notify)
+                })
+                .await;
             } else {
                 // Nothing was appended: there is nothing to sync or cut, and the frames before
                 // stay as they are.
@@ -887,7 +949,7 @@ fn sync_or_retract(sink: &dyn TaskSink, notify: &dyn Fn(&str)) {
             notify("the end of the task could not be made durable");
         } else {
             notify(
-                "the end of the task could not be made durable and may still be visible, unsynced",
+                "the end of the task could not be made durable and its removal could not be synced, so it may still be visible or reappear after a crash",
             );
         }
     }

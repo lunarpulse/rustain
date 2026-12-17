@@ -81,6 +81,19 @@ pub(super) fn session_quota() -> u64 {
     SESSION_MAX_BYTES
 }
 
+/// Marks a begin refused for want of capacity, so it cannot be confused with a filesystem
+/// `EDQUOT` (`ErrorKind::QuotaExceeded`), which is a write failure.
+#[derive(Debug)]
+struct NoReserveMarker;
+
+impl std::fmt::Display for NoReserveMarker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no reserve")
+    }
+}
+
+impl std::error::Error for NoReserveMarker {}
+
 /// What one session's record files hold and have reserved, kept in the session's quota file.
 ///
 /// The one authority is the `flock` on that file: every writer of the session (a task of this
@@ -340,7 +353,13 @@ impl TaskSink for FileSink {
                 counters.disk = counters.disk.saturating_sub(removed);
                 let _ = guard.write(counters);
             }
-            true
+            // The shorter length must itself reach the disk, or a crash can bring the cut-off
+            // `end` back.
+            #[cfg(test)]
+            if tests::FAIL_TRUNC_SYNC.lock().contains(&self.session) {
+                return false;
+            }
+            self.file.sync_all().is_ok()
         } else {
             state.broken = true;
             false
@@ -475,10 +494,11 @@ impl WorkRecordPort for FileSystemStorage {
                     }
                     // A failed repair is not a capacity refusal: say so.
                     quota_guard.write(counters)?;
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::QuotaExceeded,
-                        "no reserve",
-                    ));
+                    return Err(std::io::Error::other(NoReserveMarker));
+                }
+                #[cfg(test)]
+                if tests::FAIL_BEGIN_EDQUOT.lock().contains(&id) {
+                    return Err(std::io::Error::from(std::io::ErrorKind::QuotaExceeded));
                 }
                 // Created exclusively, append-only from the first open, and locked as an open
                 // task before the lock on the quota file is given up.
@@ -538,7 +558,10 @@ impl WorkRecordPort for FileSystemStorage {
             drop(guard);
             match opened {
                 Ok(sink) => Ok(Ok(sink)),
-                Err(e) if e.kind() == std::io::ErrorKind::QuotaExceeded => {
+                Err(e)
+                    if e.get_ref()
+                        .is_some_and(|inner| inner.is::<NoReserveMarker>()) =>
+                {
                     Ok(Err(WorkRecordError::NoReserve))
                 }
                 Err(e) => Err(io_error("failed to open the work record", e)),
@@ -639,6 +662,16 @@ mod tests {
 
     /// Sessions whose terminal write fails (the end that cannot persist).
     pub(super) static FAIL_TERMINAL: std::sync::LazyLock<
+        parking_lot::Mutex<std::collections::HashSet<String>>,
+    > = std::sync::LazyLock::new(Default::default);
+
+    /// Sessions whose retraction cannot be synced.
+    pub(super) static FAIL_TRUNC_SYNC: std::sync::LazyLock<
+        parking_lot::Mutex<std::collections::HashSet<String>>,
+    > = std::sync::LazyLock::new(Default::default);
+
+    /// Sessions whose begin hits a filesystem `EDQUOT` after the capacity check.
+    pub(super) static FAIL_BEGIN_EDQUOT: std::sync::LazyLock<
         parking_lot::Mutex<std::collections::HashSet<String>>,
     > = std::sync::LazyLock::new(Default::default);
 
@@ -1360,6 +1393,244 @@ mod tests {
         );
         let mut chain = chain;
         live.append(&model_line(&mut chain, 0), false).unwrap();
+    }
+
+    /// A ledger holding one row.
+    struct OneRow(crate::domain::models::UsageLedgerEntry);
+
+    #[async_trait::async_trait]
+    impl crate::domain::ports::UsageLedgerPort for OneRow {
+        async fn append(
+            &self,
+            _: crate::domain::models::UsageLedgerEntry,
+        ) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn read_session(
+            &self,
+            _: &str,
+        ) -> Result<Vec<crate::domain::models::UsageLedgerEntry>, StorageError> {
+            Ok(vec![self.0.clone()])
+        }
+        async fn read_since(
+            &self,
+            _: i64,
+            _: crate::domain::ports::LedgerReadMode,
+        ) -> Result<Vec<crate::domain::models::UsageLedgerEntry>, StorageError> {
+            Ok(vec![self.0.clone()])
+        }
+    }
+
+    fn row_at(timestamp_ms: i64) -> crate::domain::models::UsageLedgerEntry {
+        crate::domain::models::UsageLedgerEntry {
+            timestamp_ms,
+            session_id: "s".into(),
+            conversation_id: "s".into(),
+            provider_id: "p".into(),
+            model: "m".into(),
+            tier: crate::domain::models::ModelTier::Flagship,
+            step_kind: None,
+            escalation_reason: crate::domain::models::EscalationReason::None,
+            usage: crate::domain::models::TokenUsage {
+                tokens_in: 1,
+                tokens_out: 1,
+                parent_ctx: 0,
+                cache_creation_tokens: None,
+                cache_read_tokens: None,
+                reasoning_tokens: None,
+            },
+            provenance: None,
+            child: None,
+        }
+    }
+
+    /// P1: an interrupt owner that waits for record settlement never sees the record mid-sync:
+    /// the turn is aborted while its worker syncs, and once settlement returns the record is
+    /// settled (the unsynced `end` cut off and the notice raised).
+    #[tokio::test]
+    async fn settling_waits_for_the_sync_worker_of_an_aborted_turn() {
+        let rig = rig("s-settle", 1).await;
+        let port: Arc<dyn WorkRecordPort> = Arc::new(rig.store.clone());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let recorder = TaskRecorder::new(
+            scope(std::path::Path::new("/w")),
+            port,
+            "s-settle".into(),
+            tx,
+        );
+        recorder.begin(info()).await;
+        SLOW_SYNC.lock().insert("s-settle".into());
+        let finishing = tokio::spawn({
+            let recorder = recorder.clone();
+            async move {
+                recorder
+                    .finish(false, "s-settle", &crate::adapters::noop::NoOpUsageLedger)
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        finishing.abort();
+        assert!(
+            finishing.await.unwrap_err().is_cancelled(),
+            "the turn was really aborted"
+        );
+        crate::infrastructure::runtime::work_record::settle_records("s-settle").await;
+        SLOW_SYNC.lock().remove("s-settle");
+        // Read at the moment settlement returns: no `end` visible, the notice already raised.
+        let dir = rig.sessions.join("s-settle/work-record");
+        let record = wr::read(&std::fs::read(record_paths(&dir).remove(0)).unwrap()).unwrap();
+        assert_eq!(record.status, wr::Status::Open);
+        assert_eq!(notices(&mut rx), 1);
+        // Nothing settling: immediate.
+        crate::infrastructure::runtime::work_record::settle_records("s-never-recorded").await;
+    }
+
+    /// P2a: a task that claims a row and finishes between another's window start and its
+    /// registration must not close the claims window under it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_task_finishing_right_after_anothers_window_start_leaves_it_its_claims() {
+        use crate::infrastructure::runtime::work_record::BEGIN_HOOKS;
+        let rig = rig("s-start", 1).await;
+        let port: Arc<dyn WorkRecordPort> = Arc::new(rig.store.clone());
+        let new_task = || {
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            TaskRecorder::new(
+                scope(std::path::Path::new("/w")),
+                port.clone(),
+                "s-start".into(),
+                tx,
+            )
+        };
+        let (a, b) = (new_task(), new_task());
+        a.begin(info()).await;
+        let (sampled_tx, sampled_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (sampled_tx, go_rx) = (
+            parking_lot::Mutex::new(sampled_tx),
+            parking_lot::Mutex::new(go_rx),
+        );
+        BEGIN_HOOKS.lock().insert(
+            "s-start".into(),
+            Arc::new(move || {
+                let _ = sampled_tx.lock().send(());
+                let _ = go_rx.lock().recv();
+            }),
+        );
+        let opening = tokio::spawn({
+            let b = b.clone();
+            async move { b.begin(info()).await }
+        });
+        tokio::task::spawn_blocking(move || sampled_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        BEGIN_HOOKS.lock().remove("s-start");
+        let entry = row_at(chrono::Utc::now().timestamp_millis() + 1);
+        a.claim_row(&entry);
+        a.finish(false, "s-start", &OneRow(entry.clone())).await;
+        go_tx.send(()).unwrap();
+        opening.await.unwrap();
+        b.finish(false, "s-start", &OneRow(entry)).await;
+        let dir = rig.sessions.join("s-start/work-record");
+        for path in record_paths(&dir) {
+            let record = wr::read(&std::fs::read(path).unwrap()).unwrap();
+            let end = record.end().expect("ended");
+            assert!(
+                end.complete,
+                "another task's row is not a gap: {:?}",
+                end.gaps
+            );
+        }
+    }
+
+    /// P2b: a filesystem `EDQUOT` is a write failure; only the capacity comparison is `NoReserve`.
+    #[tokio::test]
+    async fn a_filesystem_quota_error_is_a_write_failure_not_no_reserve() {
+        let mut rig = rig("s-edquot", 1).await;
+        rig.store.work_record_quota = TERMINAL_RESERVE_BYTES + 1500;
+        let mut chain = wr::Chain::new(task(1));
+        let line = begin_line(&mut chain);
+        let closing = interrupted_end_line(&mut chain.clone());
+        FAIL_BEGIN_EDQUOT.lock().insert("s-edquot".into());
+        let refused = rig
+            .store
+            .open_task("s-edquot", &task(1), &line, &closing)
+            .await;
+        FAIL_BEGIN_EDQUOT.lock().remove("s-edquot");
+        assert!(
+            matches!(refused, Err(WorkRecordError::Io(_))),
+            "{:?}",
+            refused.err()
+        );
+        // A genuine capacity refusal stays `NoReserve`.
+        rig.store.work_record_quota = 10;
+        let refused = rig
+            .store
+            .open_task("s-edquot", &task(1), &line, &closing)
+            .await;
+        assert!(
+            matches!(refused, Err(WorkRecordError::NoReserve)),
+            "{:?}",
+            refused.err()
+        );
+    }
+
+    /// P2c: a directory enumeration that fails part-way fails the begin and leaves the quota
+    /// counters as they were.
+    #[tokio::test]
+    async fn an_incomplete_directory_scan_fails_the_begin_and_changes_no_counter() {
+        let rig = rig("s-scan", 1).await;
+        let (_live, _) = open(&rig.store, "s-scan", 1).await;
+        let dir = rig.sessions.join("s-scan/work-record");
+        std::fs::write(dir.join(".inject-readdir-failure"), b"").unwrap();
+        let before = std::fs::read(dir.join(QUOTA_FILE)).unwrap();
+        let mut chain = wr::Chain::new(task(2));
+        let line = begin_line(&mut chain);
+        let closing = interrupted_end_line(&mut chain.clone());
+        let refused = rig
+            .store
+            .open_task("s-scan", &task(2), &line, &closing)
+            .await;
+        assert!(
+            matches!(refused, Err(WorkRecordError::Io(_))),
+            "{:?}",
+            refused.err()
+        );
+        assert_eq!(std::fs::read(dir.join(QUOTA_FILE)).unwrap(), before);
+        assert_eq!(record_paths(&dir).len(), 1, "no second record was made");
+    }
+
+    /// P2d: when the cut-off of an unsynced `end` cannot itself be synced, the notice says the
+    /// `end` may reappear after a crash.
+    #[tokio::test]
+    async fn an_unsynced_retraction_is_named_in_the_notice() {
+        let rig = rig("s-truncsync", 1).await;
+        let port: Arc<dyn WorkRecordPort> = Arc::new(rig.store.clone());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let recorder = TaskRecorder::new(
+            scope(std::path::Path::new("/w")),
+            port,
+            "s-truncsync".into(),
+            tx,
+        );
+        recorder.begin(info()).await;
+        FAIL_SYNC.lock().insert("s-truncsync".into());
+        FAIL_TRUNC_SYNC.lock().insert("s-truncsync".into());
+        recorder
+            .finish(
+                false,
+                "s-truncsync",
+                &crate::adapters::noop::NoOpUsageLedger,
+            )
+            .await;
+        FAIL_SYNC.lock().remove("s-truncsync");
+        FAIL_TRUNC_SYNC.lock().remove("s-truncsync");
+        match rx.try_recv() {
+            Ok(crate::domain::events::AppEvent::SystemNotice { message, .. }) => {
+                assert!(message.contains("reappear after a crash"), "{message}")
+            }
+            other => panic!("one notice expected: {other:?}"),
+        }
     }
 
     /// C4: a refused `begin` whose counter repair cannot be written is a write failure, not a
