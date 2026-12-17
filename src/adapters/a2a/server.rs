@@ -48,6 +48,7 @@
 //! These rules are pinned by the envelope unit tests and the real-listener
 //! `tests/conformance_19_16e_a2a_version_boundary.rs` behavioural tests.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -56,7 +57,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Extension, RawQuery, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, VARY};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -83,7 +84,7 @@ use super::auth::{
     A2aServerAuth, A2aServerSecurity, API_KEY_HEADER, AuthOutcome, BindDecision, BindEvidence,
     evaluate_bind_safety,
 };
-use super::card_cache::SignedCardCache;
+use super::card_cache::{CardRepresentation, SignedCardCache};
 use super::client::is_json_content_type;
 use super::exec::{
     CANCEL_DETAIL, FAILURE_DETAIL, INBOUND_SUBAGENT_TYPE, InboundTaskStore, PendingAuth,
@@ -102,6 +103,11 @@ use super::jsonrpc::{
 use super::projection::{RemotePeerViewer, RoomProjection};
 use super::story_carrier::{parse_selection_carrier, parse_story_carrier};
 use super::transparency::{InboundOutcome, TransparencySink};
+use super::v1_wire::{
+    A2A_V1_PROTOCOL_VERSION, CANCEL_TASK_METHOD, ErrorReason, GET_TASK_METHOD, SEND_MESSAGE_METHOD,
+    SendOutcome, decode_send_params, decode_task_capability, decode_task_id, encode_send_result,
+    error_object, task_to_native,
+};
 use crate::adapters::policy::JournalRecipientItemProjection;
 
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
@@ -122,16 +128,27 @@ const TASK_NOT_FOUND: &str = "Task not found";
 /// (`ADR-17-4a-01` R21). ⛔ `TASK_NOT_FOUND`'s noun is wrong for an item.
 const ITEM_NOT_FOUND: &str = "Item not found";
 
+/// The A2A dialect one request selects on this listener (ADR-26-6-01
+/// decision 2). A listener without `server.allowV1` only ever has `Legacy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dialect {
+    Legacy,
+    Native,
+}
+
 /// Spec §3.6: header first, then the first form-decoded query match, else
-/// the interface's default. A header outside visible ASCII (RFC 9110 OWS is
-/// SP/HTAB only) is unsupported and never falls through.
-fn a2a_version_supported(header: Option<&HeaderValue>, query: Option<&str>) -> bool {
+/// the interface's default (`None`). A header outside visible ASCII (RFC 9110
+/// OWS is SP/HTAB only) is unsupported and never falls through (`Err`).
+fn explicit_a2a_version<'a>(
+    header: Option<&'a HeaderValue>,
+    query: Option<&'a str>,
+) -> Result<Option<Cow<'a, str>>, ()> {
     if let Some(header) = header {
         let Ok(value) = header.to_str() else {
-            return false;
+            return Err(());
         };
         if !value.trim().is_empty() {
-            return a2a_version_pair(value.trim()) == a2a_version_pair(A2A_PROTOCOL_VERSION);
+            return Ok(Some(Cow::Borrowed(value.trim())));
         }
     }
     if let Some((_, value)) = query.and_then(|query| {
@@ -140,10 +157,37 @@ fn a2a_version_supported(header: Option<&HeaderValue>, query: Option<&str>) -> b
     }) {
         let value = value.trim();
         if !value.is_empty() {
-            return a2a_version_pair(value) == a2a_version_pair(A2A_PROTOCOL_VERSION);
+            return Ok(Some(Cow::Owned(value.to_owned())));
         }
     }
-    true
+    Ok(None)
+}
+
+/// Which dialect the request selects, or `None` when its version is not served
+/// here. Missing or empty is 0.3; `1.0` is served only when `allow_v1`.
+fn request_dialect(
+    header: Option<&HeaderValue>,
+    query: Option<&str>,
+    allow_v1: bool,
+) -> Option<Dialect> {
+    let Ok(version) = explicit_a2a_version(header, query) else {
+        return None;
+    };
+    let Some(version) = version else {
+        return Some(Dialect::Legacy);
+    };
+    let pair = a2a_version_pair(&version)?;
+    if Some(pair) == a2a_version_pair(A2A_PROTOCOL_VERSION) {
+        Some(Dialect::Legacy)
+    } else if allow_v1 && Some(pair) == a2a_version_pair(A2A_V1_PROTOCOL_VERSION) {
+        Some(Dialect::Native)
+    } else {
+        None
+    }
+}
+
+fn a2a_version_supported(header: Option<&HeaderValue>, query: Option<&str>) -> bool {
+    request_dialect(header, query, false).is_some()
 }
 
 /// Major.Minor membership; patch is digit-checked, never parsed (spec §3.6).
@@ -170,6 +214,25 @@ fn version_not_supported(id: serde_json::Value) -> JsonRpcErrorResponse {
          this interface; send `A2A-Version: {A2A_PROTOCOL_VERSION}` or omit it"
     );
     JsonRpcErrorResponse::new(id, CODE_VERSION_NOT_SUPPORTED, message)
+}
+
+/// The refusal of a listener that serves both dialects: names both, and carries
+/// the `ErrorInfo` a native client decodes (capture 11). Unchanged listeners
+/// keep [`version_not_supported`].
+fn version_not_supported_negotiated(id: serde_json::Value) -> JsonRpcErrorResponse {
+    let message = format!(
+        "A2A protocol version not supported: this agent serves A2A {A2A_PROTOCOL_VERSION} and \
+         {A2A_V1_PROTOCOL_VERSION} on this interface; send `A2A-Version: \
+         {A2A_V1_PROTOCOL_VERSION}`, `A2A-Version: {A2A_PROTOCOL_VERSION}` or omit it"
+    );
+    let mut response = JsonRpcErrorResponse::new(id, CODE_VERSION_NOT_SUPPORTED, message);
+    response.error.data = error_object(
+        CODE_VERSION_NOT_SUPPORTED,
+        "",
+        Some(ErrorReason::VersionNotSupported),
+    )
+    .data;
+    response
 }
 
 /// Story 19.16d `Q3` — the caller's own item is a tombstone. ⛔ Not
@@ -231,6 +294,16 @@ struct ServerState {
     pending_tasks: Arc<Mutex<()>>,
     /// Whether requests arriving here already cleared a credential gate.
     requires_credential: bool,
+    /// Story 26.6 `server.allowV1`: serve A2A 1.0 beside 0.3 on this listener.
+    allow_v1: bool,
+}
+
+/// Per-listener settings that are not part of the shared composition inputs.
+/// The default is today's listener: 0.3 only, every byte unchanged.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ListenerOptions {
+    /// Serve A2A 1.0 beside 0.3 (`server.allowV1` in `.rustain/a2a.json`).
+    pub allow_v1: bool,
 }
 
 /// Composition inputs for [`serve`]. A struct rather than eleven positional
@@ -295,6 +368,16 @@ impl ServeConfig {
 pub async fn serve(
     listener: tokio::net::TcpListener,
     config: ServeConfig,
+    cancel: CancellationToken,
+) -> anyhow::Result<()> {
+    serve_with_options(listener, config, ListenerOptions::default(), cancel).await
+}
+
+/// [`serve`] with the per-listener settings (Story 26.6 `server.allowV1`).
+pub async fn serve_with_options(
+    listener: tokio::net::TcpListener,
+    config: ServeConfig,
+    options: ListenerOptions,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
     let bound = listener.local_addr()?;
@@ -370,6 +453,7 @@ pub async fn serve(
         // credential is mandatory, and `serve` has already refused to run
         // without one configured.
         requires_credential: !loopback,
+        allow_v1: options.allow_v1,
         security: config.security,
     };
 
@@ -703,10 +787,32 @@ async fn enforce_request_deadline(
 /// — and empirically 53 of 141 live cards publish their `securitySchemes` in the
 /// public card. What protects this endpoint instead is that it is *cheap*: the
 /// signed bytes are cached per catalogue generation.
-async fn serve_agent_card(State(state): State<ServerState>) -> Response {
+///
+/// Story 26.6: a listener with `server.allowV1` negotiates the representation
+/// (`A2A-Version: 1.0` gets the native card, nothing or 0.3 the legacy card
+/// with the 0.3 `url`, anything else HTTP 406 with no card) and says so with
+/// `Vary: A2A-Version`. Without the setting the request's version is not read
+/// and the answer is today's bytes.
+async fn serve_agent_card(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let representation = if state.allow_v1 {
+        match request_dialect(headers.get(A2A_VERSION_HEADER), query.as_deref(), true) {
+            Some(Dialect::Native) => CardRepresentation::Native,
+            Some(Dialect::Legacy) => CardRepresentation::LegacyDual,
+            None => {
+                return (StatusCode::NOT_ACCEPTABLE, [(VARY, A2A_VERSION_HEADER)]).into_response();
+            }
+        }
+    } else {
+        CardRepresentation::Legacy
+    };
     match state
         .cards
-        .signed(
+        .signed_representation(
+            representation,
             &state.registry,
             &state.signer,
             &state.endpoint_url,
@@ -718,6 +824,15 @@ async fn serve_agent_card(State(state): State<ServerState>) -> Response {
         )
         .await
     {
+        Ok(raw) if state.allow_v1 => (
+            StatusCode::OK,
+            [
+                (CONTENT_TYPE, "application/json"),
+                (VARY, A2A_VERSION_HEADER),
+            ],
+            raw.to_string(),
+        )
+            .into_response(),
         Ok(raw) => (
             StatusCode::OK,
             [(CONTENT_TYPE, "application/json")],
@@ -840,24 +955,34 @@ async fn handle_jsonrpc(
     RawQuery(query): RawQuery,
     body: Bytes,
 ) -> Response {
-    match parse_envelope(&body) {
-        Err(response) => json_response(&response, StatusCode::OK),
-        Ok(envelope)
-            if !a2a_version_supported(headers.get(A2A_VERSION_HEADER), query.as_deref()) =>
-        {
-            let id = match envelope {
-                Envelope::Call { id, .. } => id,
-                Envelope::Notification { .. } => serde_json::Value::Null,
-            };
-            json_response(&version_not_supported(id), StatusCode::OK)
-        }
-        Ok(Envelope::Notification { method, params }) => {
+    let envelope = match parse_envelope(&body) {
+        Err(response) => return json_response(&response, StatusCode::OK),
+        Ok(envelope) => envelope,
+    };
+    let Some(dialect) = request_dialect(
+        headers.get(A2A_VERSION_HEADER),
+        query.as_deref(),
+        state.allow_v1,
+    ) else {
+        let id = match envelope {
+            Envelope::Call { id, .. } => id,
+            Envelope::Notification { .. } => serde_json::Value::Null,
+        };
+        let refusal = if state.allow_v1 {
+            version_not_supported_negotiated(id)
+        } else {
+            version_not_supported(id)
+        };
+        return json_response(&refusal, StatusCode::OK);
+    };
+    match envelope {
+        Envelope::Notification { method, params } => {
             // Story 19.16d `P3` — the one method that refuses the notification
             // form. A retract is a write whose collapse disclosure
             // (`principalCollapsed`) rides the response; answered as a 204,
             // the disclosure would be undeliverable by the caller's choice.
             // ⛔ Refused BEFORE `dispatch`, so nothing is written.
-            if method == super::ITEMS_RETRACT_METHOD {
+            if dialect == Dialect::Legacy && method == super::ITEMS_RETRACT_METHOD {
                 return json_response(
                     &JsonRpcErrorResponse::new(
                         serde_json::Value::Null,
@@ -869,11 +994,22 @@ async fn handle_jsonrpc(
             }
             // Spec: a notification receives no response. Run it for effect and
             // answer 204 — the previous cut returned an HTTP-200 `-32600`.
-            let _ = dispatch(&state, &caller, &method, params, None).await;
+            let _ = match dialect {
+                Dialect::Legacy => dispatch(&state, &caller, &method, params, None).await,
+                Dialect::Native => dispatch_native(&state, &caller, &method, params, None).await,
+            };
             StatusCode::NO_CONTENT.into_response()
         }
-        Ok(Envelope::Call { id, method, params }) => {
-            match dispatch(&state, &caller, &method, params, Some(id.clone())).await {
+        Envelope::Call { id, method, params } => {
+            let outcome = match dialect {
+                Dialect::Legacy => {
+                    dispatch(&state, &caller, &method, params, Some(id.clone())).await
+                }
+                Dialect::Native => {
+                    dispatch_native(&state, &caller, &method, params, Some(id.clone())).await
+                }
+            };
+            match outcome {
                 Ok(result) => json_response(&JsonRpcResponse::new(id, result), StatusCode::OK),
                 Err(error) => json_response(&error, StatusCode::OK),
             }
@@ -1132,7 +1268,10 @@ async fn message_send(
                     reason: reason.clone(),
                 })
                 .await;
-            Ok(rejected_task_json(&task_id, &reason, &state.signer))
+            Ok(with_required_members(
+                state,
+                rejected_task_json(&task_id, &reason, &state.signer),
+            ))
         }
         AdmissionVerdict::Accept => {
             start_task(state, caller, task_id, message, message_type, facts, false)
@@ -2001,6 +2140,19 @@ async fn scoped_task(
         }
         Some(_) => return Err(invalid()),
     };
+    scoped_task_for(state, caller, id, presented.as_ref(), echo).await
+}
+
+/// The scope and capability gate both dialects share: the task must be the
+/// caller's own, and a capability-bearing task is served only with its
+/// capability. A miss on either is the one `TASK_NOT_FOUND`.
+async fn scoped_task_for(
+    state: &ServerState,
+    caller: &Caller,
+    id: &str,
+    presented: Option<&PresentedCapability>,
+    echo: &serde_json::Value,
+) -> Result<Arc<super::exec::InboundTask>, JsonRpcErrorResponse> {
     let not_found = || JsonRpcErrorResponse::new(echo.clone(), CODE_TASK_NOT_FOUND, TASK_NOT_FOUND);
     let task = state
         .tasks
@@ -2012,7 +2164,7 @@ async fn scoped_task(
         caller.trust,
         CapabilityGatedVerb::RetractOrTask,
         hash,
-        presented_matches(hash, presented.as_ref()),
+        presented_matches(hash, presented),
         state.security.thread_reads,
     ) {
         CapabilityVerdict::Serve => Ok(task),
@@ -2027,6 +2179,16 @@ async fn tasks_get(
     echo: serde_json::Value,
 ) -> Result<serde_json::Value, JsonRpcErrorResponse> {
     let task = scoped_task(state, caller, params, &echo).await?;
+    get_task(state, caller, &task, echo).await
+}
+
+/// The read both dialects share, after the scope gate.
+async fn get_task(
+    state: &ServerState,
+    caller: &Caller,
+    task: &Arc<super::exec::InboundTask>,
+    echo: serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcErrorResponse> {
     let principal = caller.key.policy_principal();
     // FR92 (P-5): journal the FIRST status query observed for a task and
     // nothing thereafter. The task-local state has an in-flight claim, not a
@@ -2046,7 +2208,7 @@ async fn tasks_get(
             task.release_status_query();
         }
     }
-    task_projection(state, &task, principal.peer())
+    task_projection(state, task, principal.peer())
         .await
         .map_err(|error| {
             tracing::error!(%error, task = %task.id, "withholding unjournaled A2A result");
@@ -2061,6 +2223,16 @@ async fn tasks_cancel(
     echo: serde_json::Value,
 ) -> Result<serde_json::Value, JsonRpcErrorResponse> {
     let task = scoped_task(state, caller, params, &echo).await?;
+    cancel_task(state, caller, &task, echo).await
+}
+
+/// The cancel both dialects share, after the scope gate.
+async fn cancel_task(
+    state: &ServerState,
+    caller: &Caller,
+    task: &Arc<super::exec::InboundTask>,
+    echo: serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcErrorResponse> {
     if !task.is_terminal().await {
         // The real seam: `drive_preloaded_turn` already takes this token, so
         // cancelling it interrupts the running turn rather than merely relabelling
@@ -2071,12 +2243,174 @@ async fn tasks_cancel(
     }
     // Story 19.18d `F5` — the same display peer `tasks_get` shows.
     let peer_id = caller.key.policy_principal().peer().clone();
-    task_projection(state, &task, &peer_id)
+    task_projection(state, task, &peer_id)
         .await
         .map_err(|error| {
             tracing::error!(%error, task = %task.id, "withholding unjournaled A2A result");
             JsonRpcErrorResponse::new(echo, CODE_INTERNAL_ERROR, "Internal error")
         })
+}
+
+// ── A2A 1.0: SendMessage, GetTask, CancelTask ───────────────────────────────
+
+/// How long a native `SendMessage` without `returnImmediately` waits for a
+/// terminal or interrupted state: inside the 30 s request deadline, so the
+/// deadline never wins silently.
+const NATIVE_BLOCK_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Dispatch one request of the native dialect (ADR-26-6-01 decisions 2, 3, 5).
+///
+/// The selected dialect decides alone: a method of the other dialect, and every
+/// rustain extension verb (they stay on the legacy profile), is `-32601` with
+/// the request id and no effect. The three native methods translate their
+/// params and then run the SAME admission, consent, scope and projection code
+/// as their 0.3 twins; only the wire vocabulary differs.
+async fn dispatch_native(
+    state: &ServerState,
+    caller: &Caller,
+    method: &str,
+    params: serde_json::Value,
+    id: Option<serde_json::Value>,
+) -> Result<serde_json::Value, JsonRpcErrorResponse> {
+    let notification = id.is_none();
+    let echo = id.unwrap_or(serde_json::Value::Null);
+    let outcome = match method {
+        SEND_MESSAGE_METHOD => native_send(state, caller, &params, echo, notification).await,
+        GET_TASK_METHOD => native_get(state, caller, &params, echo).await,
+        CANCEL_TASK_METHOD => native_cancel(state, caller, &params, echo).await,
+        _ => {
+            return Err(JsonRpcErrorResponse::new(
+                echo,
+                CODE_METHOD_NOT_FOUND,
+                "Method not found",
+            ));
+        }
+    };
+    outcome.map_err(native_error)
+}
+
+/// The `ErrorInfo` the native clients decode for a missing task (capture 07).
+fn native_error(mut response: JsonRpcErrorResponse) -> JsonRpcErrorResponse {
+    if response.error.code == CODE_TASK_NOT_FOUND {
+        response.error.data =
+            error_object(CODE_TASK_NOT_FOUND, "", Some(ErrorReason::TaskNotFound)).data;
+    }
+    response
+}
+
+fn native_internal(echo: serde_json::Value) -> JsonRpcErrorResponse {
+    JsonRpcErrorResponse::new(echo, CODE_INTERNAL_ERROR, "Internal error")
+}
+
+fn native_task(
+    task: serde_json::Value,
+    echo: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcErrorResponse> {
+    task_to_native(&task).map_err(|error| {
+        tracing::error!(%error, "a served task has no native projection");
+        native_internal(echo.clone())
+    })
+}
+
+async fn native_send(
+    state: &ServerState,
+    caller: &Caller,
+    params: &serde_json::Value,
+    echo: serde_json::Value,
+    notification: bool,
+) -> Result<serde_json::Value, JsonRpcErrorResponse> {
+    let send = decode_send_params(params).map_err(|_| {
+        JsonRpcErrorResponse::new(echo.clone(), CODE_INVALID_PARAMS, "Invalid params")
+    })?;
+    let mut task = message_send(
+        state,
+        caller,
+        &send.legacy_params,
+        echo.clone(),
+        notification,
+    )
+    .await?;
+    if !send.return_immediately && !notification {
+        task = settle_native_send(state, caller, task, &echo).await?;
+    }
+    encode_send_result(&SendOutcome::Task(task)).map_err(|error| {
+        tracing::error!(%error, "a served task has no native projection");
+        native_internal(echo)
+    })
+}
+
+/// A native `SendMessage` without `returnImmediately` answers with the task's
+/// terminal or interrupted state. If the deadline wins the snapshot already
+/// taken stands: no invented terminal result and no second dispatch.
+async fn settle_native_send(
+    state: &ServerState,
+    caller: &Caller,
+    task: serde_json::Value,
+    echo: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcErrorResponse> {
+    let id = task
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let handle = match id {
+        Some(id) => state.tasks.get(&id, &caller.key).await,
+        None => None,
+    };
+    let Some(handle) = handle else {
+        return Ok(task);
+    };
+    if tokio::time::timeout(NATIVE_BLOCK_TIMEOUT, handle.wait_until_settled())
+        .await
+        .is_err()
+    {
+        return Ok(task);
+    }
+    let peer_id = caller.key.policy_principal().peer().clone();
+    task_projection(state, &handle, &peer_id)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, task = %handle.id, "withholding unjournaled A2A result");
+            native_internal(echo.clone())
+        })
+}
+
+/// The task a native `GetTask` or `CancelTask` names, through the same scope
+/// and capability gate as `tasks/get` and `tasks/cancel`. The capability rides
+/// `params.metadata["x-rustain-item-capability"]` on both (Amendment 1); a
+/// malformed carrier is `-32602`, a missing or wrong one the one not-found.
+async fn native_scoped_task(
+    state: &ServerState,
+    caller: &Caller,
+    params: &serde_json::Value,
+    echo: &serde_json::Value,
+) -> Result<Arc<super::exec::InboundTask>, JsonRpcErrorResponse> {
+    let invalid = || JsonRpcErrorResponse::new(echo.clone(), CODE_INVALID_PARAMS, "Invalid params");
+    let id = decode_task_id(params).map_err(|_| invalid())?;
+    let carrier = decode_task_capability(params).map_err(|_| invalid())?;
+    let presented = parse_presented_capability(carrier).map_err(|_| invalid())?;
+    scoped_task_for(state, caller, id, presented.as_ref(), echo).await
+}
+
+async fn native_get(
+    state: &ServerState,
+    caller: &Caller,
+    params: &serde_json::Value,
+    echo: serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcErrorResponse> {
+    let task = native_scoped_task(state, caller, params, &echo).await?;
+    let projected = get_task(state, caller, &task, echo.clone()).await?;
+    native_task(projected, &echo)
+}
+
+async fn native_cancel(
+    state: &ServerState,
+    caller: &Caller,
+    params: &serde_json::Value,
+    echo: serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcErrorResponse> {
+    let task = native_scoped_task(state, caller, params, &echo).await?;
+    let projected = cancel_task(state, caller, &task, echo.clone()).await?;
+    native_task(projected, &echo)
 }
 
 // ── x-rustain-items/list ────────────────────────────────────────────────────
@@ -2725,8 +3059,50 @@ async fn fold_journal_growth(
 
 // ── projection helpers ──────────────────────────────────────────────────────
 
+/// A dual listener completes every task it serves with the members the 0.3 and
+/// 1.0 `Task` require and the 0.3 projection never carried: the task's
+/// `contextId` (its own id) and a `messageId` on the status message (`<id>-status`).
+/// The 0.3.24 reference SDK refuses a task or message without them, so a legacy
+/// client could not use the listener. Added only with `server.allowV1`; a
+/// listener without it serves today's bytes.
+fn with_required_members(state: &ServerState, mut task: serde_json::Value) -> serde_json::Value {
+    if !state.allow_v1 {
+        return task;
+    }
+    let Some(id) = task
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+    else {
+        return task;
+    };
+    if let Some(message) = task
+        .pointer_mut("/status/message")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        message
+            .entry("messageId")
+            .or_insert_with(|| serde_json::Value::String(format!("{id}-status")));
+    }
+    task["contextId"] = serde_json::Value::String(id);
+    task
+}
+
 /// Every served task payload goes through the one redaction boundary.
 async fn projection_for(
+    state: &ServerState,
+    task_id: &str,
+    task_state: RapTaskState,
+    text: Option<&str>,
+    item_address: Option<&crate::domain::models::ItemAddress>,
+) -> serde_json::Value {
+    with_required_members(
+        state,
+        projection_for_wire(state, task_id, task_state, text, item_address),
+    )
+}
+
+fn projection_for_wire(
     state: &ServerState,
     task_id: &str,
     task_state: RapTaskState,
@@ -3017,6 +3393,7 @@ async fn run_inner(
     let advertised_host = server_config
         .as_ref()
         .and_then(|config| config.advertised_host.clone());
+    let allow_v1 = server_config.as_ref().is_some_and(|config| config.allow_v1);
 
     // Story 19.18d `A16` — the one production resolver: names → roster
     // validation (`R1`–`R5`) → values → digest slots. `env_var_trimmed` is the
@@ -3150,7 +3527,7 @@ async fn run_inner(
     }
 
     let cancel = CancellationToken::new();
-    let server = serve(
+    let server = serve_with_options(
         listener,
         ServeConfig {
             registry,
@@ -3163,6 +3540,7 @@ async fn run_inner(
             advertised_host,
             cards: Arc::new(SignedCardCache::new()),
         },
+        ListenerOptions { allow_v1 },
         cancel.child_token(),
     );
     tokio::pin!(server);
@@ -3202,6 +3580,7 @@ mod tests {
             scrub_fragments: vec!["private-host-fragment".to_owned()],
             pending_tasks: Arc::new(Mutex::new(())),
             requires_credential: false,
+            allow_v1: false,
         };
         (workspace, state)
     }

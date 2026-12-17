@@ -230,6 +230,9 @@ pub struct InboundTask {
     /// Wakes a durable-cancel request once a lifecycle watcher terminalizes the
     /// task. This is task-local async coordination, never a host-thread lock.
     terminal: Notify,
+    /// Woken on every state transition, so a native blocking send can wait for
+    /// a terminal or interrupted state without polling.
+    transitions: Notify,
     state: RwLock<TaskState>,
 }
 
@@ -280,6 +283,7 @@ impl InboundTask {
             disclosure_state: AtomicU8::new(Self::DISCLOSURE_UNSEEN),
             disclosure_settled: Notify::new(),
             terminal: Notify::new(),
+            transitions: Notify::new(),
             state: RwLock::new(TaskState {
                 rap: initial,
                 pending: PendingAuth::None,
@@ -410,6 +414,9 @@ impl InboundTask {
             }
         };
         drop(state);
+        if transitioned {
+            self.transitions.notify_waiters();
+        }
         if transitioned && target.is_terminal() {
             self.terminal.notify_waiters();
         }
@@ -438,6 +445,7 @@ impl InboundTask {
         state.pending = PendingAuth::None;
         state.detail = Some(detail.into());
         drop(state);
+        self.transitions.notify_waiters();
         self.terminal.notify_waiters();
         true
     }
@@ -477,6 +485,28 @@ impl InboundTask {
             tokio::pin!(notified);
             notified.as_mut().enable();
             if self.is_terminal().await {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Wait until the task is terminal or interrupted (`input-required` or
+    /// `auth-required`): the states in which a native blocking `SendMessage`
+    /// has an answer to give. Never holds across an approval once
+    /// `auth-required` is recorded. Callers bound this with a deadline.
+    pub async fn wait_until_settled(&self) {
+        loop {
+            let notified = self.transitions.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let state = self.state.read().await.rap;
+            if state.is_terminal()
+                || matches!(
+                    state,
+                    RapTaskState::InputRequired | RapTaskState::AuthRequired
+                )
+            {
                 return;
             }
             notified.await;

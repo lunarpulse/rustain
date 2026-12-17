@@ -1312,6 +1312,7 @@ The `server` block of `.rustain/a2a.json`:
 | `peerKeys` / `peer_keys` | map of env var **name** to a roster alias, or to `{ "peer": "<alias>", "adoptPreBinding": bool }` (`adopt_pre_binding`, default `false`) | Binds an inbound API key to one **pinned** roster peer. Several names may bind one alias. A name is either bound here or unbound in `apiKeyEnv`/`apiKeys`, never both. See *Binding API keys to pinned peers* |
 | `requirePeerBinding` / `require_peer_binding` | `false` (default), `true` | Startup validation: every configured key must be bound in `peerKeys`, so no unbound caller can exist |
 | `threadReads` / `thread_reads` | `off` (default), `credential-scoped` | Thread and follow-up access for legacy items from API-key callers |
+| `allowV1` / `allow_v1` | `false` (default), `true` | Serve A2A 1.0 beside 0.3 on this listener. See *Serving A2A 1.0 beside 0.3*. Independent of any roster peer's `allowV1` |
 | `advertisedHost` / `advertised_host` | public `host[:port]` authority | Authority published in the AgentCard. Required for `0.0.0.0` or `::` binds |
 | `tls.cert` / `tls.key` | workspace-relative PEM paths | Certificate chain and private key |
 
@@ -1530,7 +1531,48 @@ is not implemented (`DF-18-1-HOSTRECONCILE`).
   Content`.
 - An explicit `"id": null` is rejected with `-32600`.
 - **Batch arrays are not supported**; send one request object per HTTP POST.
-- The interface speaks A2A 0.3, and the AgentCard advertises 0.3. An absent or empty `A2A-Version` (header, or query parameter when the header is absent or empty) means 0.3, and a valid patch component is ignored. Any other or malformed version returns JSON-RPC `-32009` over HTTP 200, and this is answered even for a notification.
+- The interface speaks A2A 0.3, and the AgentCard advertises 0.3. An absent or empty `A2A-Version` (header, or query parameter when the header is absent or empty) means 0.3, and a valid patch component is ignored. Any other or malformed version returns JSON-RPC `-32009` over HTTP 200, and this is answered even for a notification. (With `server.allowV1` the interface also serves 1.0; see below.)
+
+### Serving A2A 1.0 beside 0.3 (`server.allowV1`, Story 26.6)
+
+Off by default and read only from the `server` block at startup; a card, header or
+task can never turn it on, and a roster peer's `allowV1` does not touch the
+listener. With it off the listener's card, its refusals (a `1.0` request is `-32009`)
+and every byte of an answer are exactly as above.
+
+With `"allowV1": true` the same listener, endpoint and credentials serve both
+dialects, chosen per request by `A2A-Version`:
+
+- **Discovery.** `GET /.well-known/agent-card.json` with `A2A-Version: 1.0` returns a
+  **native** card whose first interface is `JSONRPC`/`1.0` and whose second is
+  `JSONRPC`/`0.3`, both at the same URL, with the active API-key scheme in the 1.0
+  vocabulary. Without a version, or with `0.3`, it returns the legacy card with the
+  0.3 top-level `url` and `preferredTransport: JSONRPC`, so an 0.3 SDK can discover
+  it. Any other version gets HTTP 406 and no card. Each representation is signed
+  once over exactly what is served and cached separately; every card answer says
+  `Vary: A2A-Version`. A pinned client verifies either card with the one server key.
+- **Methods.** A `1.0` request speaks `SendMessage`, `GetTask` and `CancelTask`; an
+  absent, empty or `0.3` version speaks `message/send`, `tasks/get` and
+  `tasks/cancel`. A method of the other dialect, and every rustain extension verb
+  (`x-rustain-items/*`, which stay on the 0.3 profile), answers `-32601` with your
+  request id and does nothing. An unsupported or malformed version is `-32009`,
+  even for a notification, and does nothing.
+- **Same policy.** Both dialects run the same admission, sender consent and
+  approval, scope and projection code: `deny` starts nothing, `ask` and a consent
+  gate start nothing until the operator approves, and the wire version never
+  changes who may read or cancel a task. A task's item capability rides
+  `params.metadata["x-rustain-item-capability"]` on `GetTask` and `CancelTask`
+  exactly as on `tasks/get` and `tasks/cancel`; a co-holder of the key without it,
+  or another credential, gets the same "Task not found" as for an id that never
+  existed.
+- **Timing.** A `SendMessage` with `configuration.returnImmediately: true` answers
+  with the first snapshot; without it the request waits, within the 30 s request
+  deadline, for a terminal or interrupted (`input-required`, `auth-required`) state
+  and never holds across an approval. If the deadline wins you get the snapshot
+  as it stands, not an invented result. The 0.3 `message/send` timing is unchanged.
+- **Limits.** The 1.0 answers are always tasks (never a bare message); a task has no
+  `contextId`; `CancelTask` on an already finished task returns that task rather than
+  the spec's not-cancelable error, as `tasks/cancel` does. No streaming, REST or gRPC.
 
 ### What a remote peer can see
 

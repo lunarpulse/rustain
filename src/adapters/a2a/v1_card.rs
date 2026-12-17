@@ -11,9 +11,9 @@
 //!
 //! Signing covers exactly the projected value that is served
 //! ([`super::jws::sign_card_value`]); a pinning client verifies the same value
-//! with [`super::jws::verify_card_value`]. Nothing here is reachable from the
-//! default build: no caller exists until the server slice selects a
-//! representation.
+//! with [`super::jws::verify_card_value`]. The listener's card cache serves the
+//! native card, and the legacy card with its 0.3 `url`, only when the listener
+//! opted in (`server.allowV1`); a listener without it never calls this module.
 
 use serde_json::{Map, Value, json};
 
@@ -138,6 +138,36 @@ fn enforce_byte_budget(object: &mut Map<String, Value>) {
             json!({ "disclosedSkills": disclosed, "totalSkills": total }),
         );
     }
+}
+
+/// The legacy representation an opted-in listener serves to a client that did
+/// not ask for 1.0 (decision 2): today's card plus the 0.3 top-level `url` and
+/// `preferredTransport: JSONRPC`, so an 0.3 SDK, which requires `url`, can
+/// discover it. Same budget rule as the native card.
+pub fn legacy_dual_card_value(card: &ServedAgentCard) -> Result<Value, A2aError> {
+    let mut value = serde_json::to_value(card)?;
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| refuse("card is not an object"))?;
+    let url = object
+        .get("supportedInterfaces")
+        .and_then(|interfaces| interfaces.get(0))
+        .and_then(|interface| interface.get("url"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| refuse("supportedInterfaces[0].url"))?
+        .to_owned();
+    object.insert("url".to_owned(), Value::String(url));
+    object.insert("preferredTransport".to_owned(), "JSONRPC".into());
+    enforce_byte_budget(object);
+    Ok(value)
+}
+
+/// The served bytes of the dual listener's legacy card.
+pub fn signed_legacy_dual_card(
+    card: &ServedAgentCard,
+    signer: &AgentSigner,
+) -> Result<String, A2aError> {
+    sign_card_value(&legacy_dual_card_value(card)?, signer)
 }
 
 /// The served bytes of the native card: projected, then signed over exactly

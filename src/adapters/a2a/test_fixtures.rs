@@ -732,9 +732,7 @@ async fn serve_scripted(
         headers,
         body: String::from_utf8_lossy(&buffer[body_start..body_end]).into_owned(),
     };
-    seen.lock()
-        .expect("scripted peer log")
-        .push(request.clone());
+    seen.lock().push(request.clone());
     let response = match handler(&request) {
         Reply::Json(body) => http_response(200, "application/json", &body),
         Reply::Status(status) => http_response(status, "application/json", "{}"),

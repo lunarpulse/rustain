@@ -463,6 +463,20 @@ pub fn decode_task_id(params: &Value) -> Result<&str, A2aError> {
     identity(object(params, "task params")?, "id", "task params")
 }
 
+/// The raw item-capability carrier of an inbound `GetTask` / `CancelTask`:
+/// `params.metadata["x-rustain-item-capability"]` (ADR-26-6-01 Amendment 1).
+/// An absent or `null` `metadata`, or an absent member, is `None`; a
+/// `metadata` that is not an object is refused, exactly like the legacy
+/// `tasks/get` and `tasks/cancel`. The value stays raw: the one capability
+/// parser and the one scope check decide what it means.
+pub fn decode_task_capability(params: &Value) -> Result<Option<&Value>, A2aError> {
+    match object(params, "task params")?.get("metadata") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(metadata)) => Ok(metadata.get(super::ITEM_CAPABILITY_METADATA_KEY)),
+        Some(_) => Err(malformed("task params metadata is not an object")),
+    }
+}
+
 // ── errors and responses ────────────────────────────────────────────────────
 
 /// What a native error means to a caller. Open: the code space is not closed.

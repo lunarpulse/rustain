@@ -120,6 +120,11 @@ pub struct A2aServerConfig {
     /// refusal.
     #[serde(default, rename = "requirePeerBinding", alias = "require_peer_binding")]
     pub require_peer_binding: bool,
+    /// Story 26.6: serve A2A 1.0 beside 0.3 on this listener (negotiated
+    /// discovery, native JSON-RPC methods). Absent or false leaves every byte
+    /// and refusal exactly as it was; independent of any roster `allowV1`.
+    #[serde(default, rename = "allowV1", alias = "allow_v1")]
+    pub allow_v1: bool,
 }
 
 /// Story 19.18d `A9` — one `server.peerKeys` value: a roster alias, or an
