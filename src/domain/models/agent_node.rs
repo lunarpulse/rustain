@@ -72,6 +72,10 @@ pub struct AgentNode {
     pub tokens_in: u32,
     /// Cumulative output tokens (AC11 inspector).
     pub tokens_out: u32,
+    /// Cache-write, cache-read and reasoning counts of the latest usage report (24.3).
+    pub cache_creation_tokens: Option<u32>,
+    pub cache_read_tokens: Option<u32>,
+    pub reasoning_tokens: Option<u32>,
     /// Cumulative turns taken (AC11 inspector).
     pub turns: u32,
     /// Subagent type label, carried from `RegistryEntry`.
@@ -99,6 +103,12 @@ pub struct AgentMetrics {
     pub tools_summary: String,
     pub tokens_in: u32,
     pub tokens_out: u32,
+    /// Cache-write, cache-read and reasoning counts of the latest provider usage report, as a
+    /// ledger row carries them (`None`: not reported). Disjoint from `tokens_in`; reasoning is a
+    /// part of `tokens_out`.
+    pub cache_creation_tokens: Option<u32>,
+    pub cache_read_tokens: Option<u32>,
+    pub reasoning_tokens: Option<u32>,
     pub turns: u32,
 }
 
@@ -223,6 +233,10 @@ impl NodeCheckpoint {
             effective_model: self.effective_model,
             tokens_in: self.tokens_in,
             tokens_out: self.tokens_out,
+            // Live telemetry, not part of the persisted checkpoint.
+            cache_creation_tokens: None,
+            cache_read_tokens: None,
+            reasoning_tokens: None,
             turns: self.turns,
             subagent_type: self.subagent_type,
             spawned_at: self.spawned_at,
@@ -327,6 +341,9 @@ mod tests {
             effective_model: "claude-opus-4".into(),
             tokens_in: 1234,
             tokens_out: 5678,
+            cache_creation_tokens: None,
+            cache_read_tokens: None,
+            reasoning_tokens: None,
             turns: 7,
             subagent_type: "code-reviewer".into(),
             spawned_at: 1_700_000_000_000,

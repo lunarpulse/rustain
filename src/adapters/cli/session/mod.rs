@@ -10,6 +10,7 @@ use clap::Subcommand;
 pub mod delete;
 pub mod list;
 pub mod rows;
+pub mod work_record;
 
 /// Session subcommand actions.
 #[derive(Subcommand, Debug, Clone)]
@@ -24,6 +25,20 @@ pub enum SessionAction {
         /// Include sessions from every registered workspace.
         #[arg(long)]
         all: bool,
+    },
+    /// Show a session's durable work records: one per task, with the agent, model, authority,
+    /// sandbox, hook results, cost and approval decisions. Read-only. The record is unsigned:
+    /// a process with the same user id can delete or cut it.
+    WorkRecord {
+        /// Session id.
+        #[arg(allow_hyphen_values = true)]
+        session: String,
+        /// Show this task in full instead of listing the session's tasks.
+        #[arg(long)]
+        task: Option<String>,
+        /// Machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
     },
     /// Upgrade legacy sessions after all existing writers have been stopped.
     UpgradeStore {

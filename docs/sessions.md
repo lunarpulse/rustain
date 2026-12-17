@@ -262,6 +262,42 @@ Emits a versioned snake_case envelope:
 `id` is the stable address; `index` is snapshot-relative and valid only within
 one listing output.
 
+## The work record (`rustain session work-record`)
+
+Every admitted turn (an `ask`, an ACP prompt, an attached daemon turn, a local TUI turn)
+leaves one append-only record of its own, `<sessions>/<id>/work-record/<task>.jsonl`, in the
+same protected session store as the conversation. It names the agent and surface, the resolved
+model, the sandbox policy (said plainly: enforcing, off or unavailable, with each writable root
+as a kind, a depth and a digest, never a path), whether a hook runner was installed and each hook
+result as a class (never its output), each provider call's counts and integer micro-USD cost
+(an unpriced model is `priced: false`, never `0`), each approval decision, and how the task
+ended. It holds no prompt, tool input or output, hook text, environment value or credential; a
+channel approver is a digest and a length, never the id.
+
+```sh
+rustain session work-record <session>                 # the session's tasks
+rustain session work-record <session> --task <id>     # one task, every frame
+rustain session work-record <session> --json
+```
+
+The command is read-only and bounded. A session without a `work-record/` directory reads
+"none recorded", not an empty history. A corrupt or unsupported record is an error that names the
+file (exit 1). A task whose process died mid-way reads `open`.
+
+The record is **unsigned**. A frame edited in place breaks the hash chain, but a process running
+as your user can delete a record or cut its tail, and that is not detectable here; signing and
+verification are a later story. Recording is on by default and only an operator-owned
+configuration layer can turn it off (`[work_record] enabled = false` in your user config, an
+explicit `--config-file`, or the environment): a workspace file or a profile cannot. A failed
+write never stops or changes the turn; you see one notice per session (`ask` prints it on
+stderr, ACP sends it as a notice, the TUI shows a warning row) and the record's `end` names the
+gap (or, if `end` itself cannot be written or made durable, the record reads `open`, as after a
+crash). The turn's final completion reaches the surface only after its record is finished. Each
+task costs three file syncs (four for a session's first). The directory also holds a small
+`.quota` state file that every writer of the session locks to keep the 16 MiB bound; it is not a
+record. Deleting a session removes its records, a fork starts with none, and rewinding keeps
+them.
+
 ## `rustain session delete`
 
 Delete a session by its stable `id`. The positional argument is always an id

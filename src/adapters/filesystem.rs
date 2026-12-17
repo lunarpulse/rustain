@@ -19,6 +19,9 @@ mod scratch;
 mod session_authority;
 mod tool_output;
 mod txn;
+mod work_record;
+#[cfg(any(test, feature = "test-instrumentation"))]
+pub use work_record::record_syncs;
 
 pub(crate) use legacy_validation::validate_legacy_staging;
 
@@ -193,6 +196,8 @@ pub struct FileSystemStorage {
     /// length, mtime).
     tool_output_verified:
         Arc<parking_lot::Mutex<std::collections::HashSet<(String, String, u64, u64, i64)>>>,
+    /// Upper bound on one session's work-record bytes.
+    work_record_quota: u64,
 }
 
 impl fmt::Debug for FileSystemStorage {
@@ -231,6 +236,7 @@ impl FileSystemStorage {
             tool_output_base: Arc::default(),
             tool_output_quota: default_tool_output_quota(),
             tool_output_verified: Arc::default(),
+            work_record_quota: work_record::session_quota(),
         }
     }
 
@@ -253,6 +259,7 @@ impl FileSystemStorage {
             tool_output_base: Arc::default(),
             tool_output_quota: default_tool_output_quota(),
             tool_output_verified: Arc::default(),
+            work_record_quota: work_record::session_quota(),
         }
     }
 
@@ -2345,6 +2352,10 @@ impl StoragePort for FileSystemStorage {
 
     fn tool_output_threshold(&self) -> Option<usize> {
         self.tool_output_threshold
+    }
+
+    fn work_records(&self) -> Option<Arc<dyn crate::domain::ports::WorkRecordPort>> {
+        Some(Arc::new(self.clone()))
     }
 
     async fn offload_tool_output(

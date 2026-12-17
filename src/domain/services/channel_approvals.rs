@@ -524,11 +524,30 @@ impl ChannelApprovalBroker {
                 feedback: Some("denied from a channel".into()),
             }
         };
-        if !self
-            .runtime
-            .resolve(&request, outcome, PermissionResolution::Channel)
-            .await
-        {
+        let name = match from.kind {
+            ChannelKind::Telegram => {
+                Some(crate::domain::models::work_record::ChannelName::Telegram)
+            }
+            ChannelKind::Slack => Some(crate::domain::models::work_record::ChannelName::Slack),
+            ChannelKind::Terminal | ChannelKind::Cron => None,
+        };
+        let resolved = match name {
+            Some(name) => {
+                self.runtime
+                    .resolve_from_channel(
+                        &request,
+                        outcome,
+                        crate::domain::models::work_record::sender_ref(name, &from.sender),
+                    )
+                    .await
+            }
+            None => {
+                self.runtime
+                    .resolve(&request, outcome, PermissionResolution::Channel)
+                    .await
+            }
+        };
+        if !resolved {
             return ReplyOutcome::Ignored(IgnoreReason::Stale);
         }
         let record = ChannelDecisionRecord {
@@ -879,6 +898,28 @@ mod tests {
             (log[0].tool.as_str(), &log[0].identity),
             ("Write", &alice())
         );
+    }
+
+    #[tokio::test]
+    async fn story24_3_a_channel_decision_carries_the_sender_as_digest_and_length_only() {
+        use crate::domain::models::work_record::{ChannelName, sender_ref};
+        let (rt, broker) = mk(two_allowed());
+        let (id, rx) = pend(&rt, "Write", ToolRisk::Standard).await;
+        let c = broker.offer(&id, &alice(), now()).await.unwrap();
+        let out = broker
+            .handle_reply(&alice(), &format!("!approve {}", code_in(&c.prompt)), now())
+            .await;
+        assert!(matches!(out, ReplyOutcome::Decided(_)));
+        let resolved = rx.await.unwrap();
+        assert_eq!(resolved.resolution, PermissionResolution::Channel);
+        let channel = resolved.channel.expect("the sender rides the resolution");
+        let alice_id = alice();
+        let name = match alice_id.kind {
+            ChannelKind::Slack => ChannelName::Slack,
+            _ => ChannelName::Telegram,
+        };
+        assert_eq!(channel, sender_ref(name, &alice_id.sender));
+        assert!(!format!("{channel:?}").contains(&alice_id.sender));
     }
 
     #[tokio::test]

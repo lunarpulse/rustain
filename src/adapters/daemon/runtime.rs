@@ -763,6 +763,18 @@ impl DaemonTurnRuntime {
         // Story 23.2b (2br): the operator's hooks run only for an attended operator turn (a writer
         // typing into the daemon's terminal conversation). Channel, cron, peer and A2A turns are
         // unattended and run none, whatever is registered.
+        // Story 24.3: the task's durable work record, on the surface its origin names.
+        let work_scope = self.hooks.as_ref().map(|host| {
+            use crate::domain::models::work_record::Surface;
+            let surface = match &turn_origin {
+                TurnOrigin::Cron => Surface::Cron,
+                TurnOrigin::Channel => Surface::Channel,
+                TurnOrigin::Subagent => Surface::Subagent,
+                TurnOrigin::Acp { .. } => Surface::Acp,
+                TurnOrigin::Interactive | TurnOrigin::RemotePeer { .. } => Surface::Daemon,
+            };
+            host.work_scope(surface, &config)
+        });
         let hook_scope = if attended {
             self.hooks
                 .as_ref()
@@ -799,46 +811,49 @@ impl DaemonTurnRuntime {
             let route = if limited_daily { route.pinned() } else { route };
             let run = turn::REQUESTED_EFFORT.scope(
                 requested,
-                turn::with_hooks(
-                    hook_scope,
-                    turn::run_turn_recorded(
-                        provider,
-                        messages,
-                        options,
-                        domain_tx,
-                        security,
-                        tools,
-                        tool_scheduler,
-                        conversation_id,
-                        storage,
-                        conversation,
-                        None,
-                        // Story 19.28 AC5 / A16 item 1 — proven-correct `None`, stated
-                        // rather than left silent. Measured at implementation and
-                        // re-measured at the 2026-09-13 code review: `grep -n
-                        // "ActiveAgent\|agent_snapshot\|active_agent"
-                        // adapters/daemon/runtime.rs` returns ZERO hits — a daemon turn
-                        // carries no custom-agent context and the wire protocol has no
-                        // field to carry one, so there is no restriction to thread.
-                        // ⛔ Not an oversight — the absence is structural.
-                        // Load-bearing-ness is proved by mutant AC5(b), not by this comment.
-                        None,
-                        turn_cancel,
-                        usage_ledger,
-                        resolved,
-                        None,
-                        0,
-                        None,
-                        session_id,
-                        turn_origin,
-                        context_tainted,
-                        None,
-                        None,
-                        // 23-8: the per-turn local-trace authority. `Some` only for a turn
-                        // the server granted from a direct trusted-local `UserMessage` on
-                        // an explicitly enabled daemon; every other path is `None`.
-                        recording,
-                        route,
+                crate::infrastructure::runtime::work_record::with_work_record(
+                    work_scope,
+                    turn::with_hooks(
+                        hook_scope,
+                        turn::run_turn_recorded(
+                            provider,
+                            messages,
+                            options,
+                            domain_tx,
+                            security,
+                            tools,
+                            tool_scheduler,
+                            conversation_id,
+                            storage,
+                            conversation,
+                            None,
+                            // Story 19.28 AC5 / A16 item 1 — proven-correct `None`, stated
+                            // rather than left silent. Measured at implementation and
+                            // re-measured at the 2026-09-13 code review: `grep -n
+                            // "ActiveAgent\|agent_snapshot\|active_agent"
+                            // adapters/daemon/runtime.rs` returns ZERO hits — a daemon turn
+                            // carries no custom-agent context and the wire protocol has no
+                            // field to carry one, so there is no restriction to thread.
+                            // ⛔ Not an oversight — the absence is structural.
+                            // Load-bearing-ness is proved by mutant AC5(b), not by this comment.
+                            None,
+                            turn_cancel,
+                            usage_ledger,
+                            resolved,
+                            None,
+                            0,
+                            None,
+                            session_id,
+                            turn_origin,
+                            context_tainted,
+                            None,
+                            None,
+                            // 23-8: the per-turn local-trace authority. `Some` only for a turn
+                            // the server granted from a direct trusted-local `UserMessage` on
+                            // an explicitly enabled daemon; every other path is `None`.
+                            recording,
+                            route,
+                        ),
                     ),
                 ),
             );

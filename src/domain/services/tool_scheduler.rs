@@ -105,7 +105,13 @@ impl TurnHooks {
         }
         self.running.lock().unwrap().push(request.phase);
         let _in_flight = InFlight(&self.running, request.phase);
-        self.runner.run(request).await
+        let (phase, call_id) = (request.phase, request.call_id.clone());
+        let outcome = self.runner.run(request).await;
+        // The task's work record learns the settled outcome class (Story 24.3), never its text.
+        if let Some(events) = crate::domain::ports::work_events() {
+            events.hook(phase, &outcome, call_id.as_deref());
+        }
+        outcome
     }
 
     /// The phases of the checks running at this instant.
@@ -591,6 +597,17 @@ impl ToolScheduler {
                     }
                 }
 
+                // The task's work record learns who decided what (Story 24.3): tool, risk,
+                // outcome class and resolver, never the input.
+                if let Some(events) = crate::domain::ports::work_events() {
+                    events.decision(
+                        &req.tool_name,
+                        risk,
+                        &resolved.outcome,
+                        resolved.resolution,
+                        resolved.channel.as_ref(),
+                    );
+                }
                 match resolved.outcome {
                     crate::domain::models::ApprovalOutcome::Once
                     | crate::domain::models::ApprovalOutcome::AlwaysTool { .. }
@@ -658,6 +675,7 @@ impl ToolScheduler {
                                 cancel: cancel.clone(),
                                 deadline: bound.and_then(|bound| bound.deadline),
                                 admission: Arc::clone(&hook_admission),
+                                call_id: Some(req.id.clone()),
                             })
                             .await;
                         match outcome {
@@ -866,6 +884,7 @@ impl ToolScheduler {
                     cancel: cancel.clone(),
                     deadline: bound.and_then(|bound| bound.deadline),
                     admission: Arc::clone(&hook_admission),
+                    call_id: Some(req.id.clone()),
                 })
                 .await;
             if !matches!(
@@ -1132,6 +1151,158 @@ mod tests {
             captures.get("cascade"),
             Some(&Some(PermissionResolution::Policy)),
             "cascade-released request must execute with Policy"
+        );
+    }
+
+    /// Story 24.3 AC7: every resolved tool approval is reported to the current task's record
+    /// with its tool, risk, outcome and resolver; a channel decision carries the sender as a
+    /// digest and length only; a call a session grant released is a policy decision.
+    #[tokio::test]
+    async fn story24_3_each_resolved_approval_is_reported_to_the_task_record() {
+        use crate::domain::models::work_record::{ChannelName, ChannelRef, sender_ref};
+        use crate::domain::models::{
+            ApprovalOutcome, PermissionMode, PermissionResolution, ToolRisk,
+        };
+        use crate::domain::ports::WorkEvents;
+        use crate::domain::services::approval_runtime::ApprovalRuntimeEvent;
+        type Decision = (
+            String,
+            ToolRisk,
+            bool,
+            PermissionResolution,
+            Option<ChannelRef>,
+        );
+        #[derive(Debug, Default)]
+        struct Seen(std::sync::Mutex<Vec<Decision>>);
+        impl WorkEvents for Seen {
+            fn hook(&self, _: HookPhase, _: &HookOutcome, _: Option<&str>) {}
+            fn decision(
+                &self,
+                tool: &str,
+                risk: ToolRisk,
+                outcome: &ApprovalOutcome,
+                resolution: PermissionResolution,
+                channel: Option<&ChannelRef>,
+            ) {
+                self.0.lock().unwrap().push((
+                    tool.to_owned(),
+                    risk,
+                    matches!(outcome, ApprovalOutcome::Reject { .. }),
+                    resolution,
+                    channel.cloned(),
+                ));
+            }
+            fn child(&self, _: crate::domain::ports::ChildSettlement) {}
+            fn limit(&self, _: bool) {}
+        }
+        let approval =
+            ApprovalRuntime::new(16, Arc::new(crate::adapters::noop::NoOpApprovalPersistence));
+        let mut requests = approval.subscribe();
+        let scheduler = ToolScheduler::new(
+            Arc::new(MockSecurity {
+                mode: PermissionMode::Normal,
+            }),
+            Arc::new(MockToolSet {
+                parallel_safe: false,
+                delay_ms: 0,
+            }),
+            approval.clone(),
+            16,
+        );
+        let seen = Arc::new(Seen::default());
+        let sender = "U0SECRETSENDER";
+        for step in 0..4 {
+            let scheduler = scheduler.clone();
+            let events: Arc<dyn WorkEvents> = seen.clone();
+            let call = tokio::spawn(crate::domain::ports::WORK_EVENTS.scope(events, async move {
+                scheduler
+                    .schedule(
+                        ApprovalSource::ForegroundTurn {
+                            conversation_id: "c".into(),
+                        },
+                        vec![ToolCallRequest {
+                            id: format!("call-{step}"),
+                            tool_name: "Bash".into(),
+                            input: serde_json::json!({"command": format!("echo {step}")}),
+                        }],
+                        CancellationToken::new(),
+                        None,
+                    )
+                    .await
+            }));
+            if step < 3 {
+                let id = loop {
+                    if let ApprovalRuntimeEvent::Requested { id, .. } =
+                        tokio::time::timeout(Duration::from_secs(3), requests.recv())
+                            .await
+                            .unwrap()
+                            .unwrap()
+                    {
+                        break id;
+                    }
+                };
+                match step {
+                    0 => {
+                        approval
+                            .resolve(&id, ApprovalOutcome::Once, PermissionResolution::Operator)
+                            .await;
+                    }
+                    1 => {
+                        approval
+                            .resolve_from_channel(
+                                &id,
+                                ApprovalOutcome::Reject { feedback: None },
+                                sender_ref(ChannelName::Slack, sender),
+                            )
+                            .await;
+                    }
+                    _ => {
+                        approval
+                            .resolve(
+                                &id,
+                                ApprovalOutcome::AlwaysTool {
+                                    tool_name: "Bash".into(),
+                                },
+                                PermissionResolution::Operator,
+                            )
+                            .await;
+                    }
+                }
+            }
+            call.await.unwrap();
+        }
+        let seen = seen.0.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        let risk = ToolRisk::Elevated;
+        assert_eq!(
+            seen[0],
+            (
+                "Bash".into(),
+                risk,
+                false,
+                PermissionResolution::Operator,
+                None
+            )
+        );
+        assert!(seen[1].2, "the channel user rejected");
+        assert_eq!(seen[1].3, PermissionResolution::Channel);
+        let channel = seen[1]
+            .4
+            .as_ref()
+            .expect("a channel decision names its sender");
+        assert_eq!(
+            (channel.kind, channel.sender_len),
+            (ChannelName::Slack, sender.len() as u8)
+        );
+        assert!(
+            !format!("{channel:?}").contains(sender),
+            "the raw sender id is never carried"
+        );
+        assert_eq!(seen[2].3, PermissionResolution::Operator);
+        assert_eq!(
+            (seen[3].3, seen[3].4.as_ref()),
+            (PermissionResolution::Policy, None),
+            "released by the session grant: a policy decision"
         );
     }
 

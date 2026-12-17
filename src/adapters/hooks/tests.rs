@@ -413,6 +413,7 @@ fn request(cancel: &CancellationToken) -> HookRequest {
         cancel: cancel.clone(),
         deadline: None,
         admission: Arc::new(|| HookAdmission::Eligible),
+        call_id: None,
     }
 }
 

@@ -79,6 +79,9 @@ mod conformance_sandbox_inheritance;
 #[path = "../conformance_23_1_sandbox_default.rs"]
 mod conformance_23_1_sandbox_default;
 
+#[path = "../work_record_24_3_containment.rs"]
+mod work_record_24_3_containment;
+
 #[path = "../conformance_23_1_config_trust.rs"]
 mod conformance_23_1_config_trust;
 

@@ -100,6 +100,7 @@ mod toolset;
 mod usage_ledger;
 #[allow(unused_imports)]
 pub mod wave_handle;
+mod work_record;
 #[allow(unused_imports)]
 mod workspace_registry;
 #[cfg(feature = "self-update")]
@@ -173,6 +174,10 @@ pub use storage::{AuthorizedSnapshotPath, FileRevisionProof, RewindStep, Rewound
 pub use tool_exposure::ToolExposurePort;
 pub use toolset::ToolSetPort;
 pub use usage_ledger::{LedgerReadMode, UsageLedgerPort};
+pub use work_record::{
+    ChildSettlement, TaskSink, WORK_EVENTS, WorkEvents, WorkRecordError, WorkRecordPort,
+    register_task_token, settle_child, unregister_task_token, work_events,
+};
 pub use workspace_registry::{
     WorkspaceEntry, WorkspaceRegistrarPort, WorkspaceRegistryError, WorkspaceRegistryReaderPort,
 };

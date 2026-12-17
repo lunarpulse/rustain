@@ -23,7 +23,7 @@ use rustain::infrastructure::sandbox::{
 
 use crate::common;
 
-fn outside() -> tempfile::TempDir {
+pub(crate) fn outside() -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix("sandbox-23-1-mcp-out")
         .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
@@ -60,7 +60,7 @@ fn resolved(workspace: &Path, out: &Path) -> ResolvedSandbox {
     resolved
 }
 
-fn wrapper(id: &str, script: &str) -> McpServerSpec {
+pub(crate) fn wrapper(id: &str, script: &str) -> McpServerSpec {
     let mut env = BTreeMap::new();
     env.insert(
         "FAKE_MCP".to_string(),
@@ -78,7 +78,11 @@ fn wrapper(id: &str, script: &str) -> McpServerSpec {
     }
 }
 
-fn ctx(workspace: &Path, sandbox: &ResolvedSandbox, spec: McpServerSpec) -> ComposeContext {
+pub(crate) fn ctx(
+    workspace: &Path,
+    sandbox: &ResolvedSandbox,
+    spec: McpServerSpec,
+) -> ComposeContext {
     ComposeContext {
         workspace_path: workspace.to_path_buf(),
         config_dir: std::path::PathBuf::new(),
@@ -112,7 +116,7 @@ fn ctx(workspace: &Path, sandbox: &ResolvedSandbox, spec: McpServerSpec) -> Comp
 }
 
 /// Compose, connect, and wait until the server's tools are listed.
-async fn connected(tools: &Arc<dyn ToolSetPort>, id: &str) -> bool {
+pub(crate) async fn connected(tools: &Arc<dyn ToolSetPort>, id: &str) -> bool {
     let composite = tools
         .as_any()
         .downcast_ref::<CompositeToolsetAdapter>()

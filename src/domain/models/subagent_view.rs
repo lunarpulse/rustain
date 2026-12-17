@@ -14,6 +14,11 @@ pub struct AgentRowView {
     pub tools_summary: String,
     pub tokens_in: u32,
     pub tokens_out: u32,
+    /// Cache-write, cache-read and reasoning counts of the latest usage report, priced like a
+    /// ledger row's (24.3).
+    pub cache_creation_tokens: Option<u32>,
+    pub cache_read_tokens: Option<u32>,
+    pub reasoning_tokens: Option<u32>,
     pub turns: u32,
     /// P9 (TUI): renders the ⊙ iso indicator when true.
     pub isolated: bool,
@@ -130,6 +135,9 @@ mod tests {
             tools_summary: String::new(),
             tokens_in: 0,
             tokens_out: 0,
+            cache_creation_tokens: None,
+            cache_read_tokens: None,
+            reasoning_tokens: None,
             turns: 0,
             isolated: false,
             wait_reason: None,

@@ -46,6 +46,8 @@ pub struct TaskCallContext {
     pub parent_ctx_tokens: u32,
     pub parent_trace: Option<super::trace_context::TraceContext>,
     pub parent_effort: super::reasoning::Reasoning,
+    /// The parent task's work record (Story 24.3): a settled delegated child is linked in it.
+    pub work: Option<std::sync::Arc<dyn crate::domain::ports::WorkEvents>>,
 }
 
 /// Tracking info for an in-progress or completed tool call.

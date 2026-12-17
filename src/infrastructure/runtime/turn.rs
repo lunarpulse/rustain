@@ -761,7 +761,27 @@ pub async fn run_turn_recorded(
     };
     let notices = event_tx.clone();
     let notice_conversation = conversation_id.clone();
-    run_turn_body(
+    // Story 24.3: one durable work record per admitted turn, when the host scoped a record scope
+    // around it and the store keeps one. Never alters the turn.
+    let work = super::work_record::WORK_SCOPE
+        .try_with(Clone::clone)
+        .ok()
+        .filter(|scope| scope.enabled)
+        .and_then(|scope| {
+            storage.work_records().map(|port| {
+                super::work_record::TaskRecorder::new(
+                    scope,
+                    port,
+                    conversation_id.clone(),
+                    event_tx.clone(),
+                )
+            })
+        });
+    let mut work_guard = super::work_record::WorkGuard::new(work.clone());
+    let finish_cancel = turn_cancel.clone();
+    let finish_ledger = Arc::clone(&ledger);
+    let finish_session = session_id.clone();
+    let body = run_turn_body(
         provider,
         messages,
         options,
@@ -788,11 +808,32 @@ pub async fn run_turn_recorded(
         recording,
         failover,
         hooks.clone(),
-    )
-    .await;
-    if let Some(hooks) = hooks
-        && let Err(unsettled) = hooks.runner().stop_and_join().await
-    {
+        work.clone(),
+    );
+    match &work {
+        Some(work) => {
+            let events: Arc<dyn crate::domain::ports::WorkEvents> = work.clone();
+            crate::domain::ports::WORK_EVENTS.scope(events, body).await
+        }
+        None => body.await,
+    }
+    let unsettled = match hooks {
+        Some(hooks) => hooks.runner().stop_and_join().await.err(),
+        None => None,
+    };
+    // Story 24.3: the final completion reaches the surface only once `end` is durable (or its
+    // failure was reported), so a reader that saw the terminal sees the finished record.
+    if let Some(work) = &work {
+        work.finish(
+            finish_cancel.is_cancelled(),
+            &finish_session,
+            finish_ledger.as_ref(),
+        )
+        .await;
+        work.release_final();
+    }
+    work_guard.disarm();
+    if let Some(unsettled) = unsettled {
         let _ = notices.send(AppEvent::SystemNotice { // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.2b AC6 — the turn producer's own channel carries its single hook-cleanup failure notice
             conversation_id: Some(notice_conversation),
             level: NoticeLevel::Error,
@@ -801,6 +842,22 @@ pub async fn run_turn_recorded(
                 unsettled.outstanding
             ),
         });
+    }
+}
+
+/// Release a provider terminal: a recorded task holds its final (non-`ToolUse`) completion until
+/// the work record's `end` is durable; every other event passes straight through.
+fn publish_terminal(
+    work: &Option<Arc<super::work_record::TaskRecorder>>,
+    event_tx: &mpsc::UnboundedSender<AppEvent>,
+    event: AppEvent,
+) {
+    match work {
+        Some(work) => work.publish_terminal(event),
+        None => {
+            #[rustfmt::skip]
+            let _ = event_tx.send(event); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: adapter-completion-audit AC1 — the turn producer's own channel releases the held provider terminal
+        }
     }
 }
 
@@ -847,6 +904,7 @@ async fn run_turn_body(
     recording: Option<TraceRecorder>,
     failover: TurnRoute,
     hooks: Option<Arc<TurnHooks>>,
+    work: Option<Arc<super::work_record::TaskRecorder>>,
 ) {
     if options.session_id.as_deref() != Some(conversation_id.as_str()) {
         options.session_id = Some(conversation_id.clone());
@@ -971,6 +1029,20 @@ async fn run_turn_body(
         .try_with(Clone::clone)
         .ok()
         .filter(|mailbox| ask_execution.is_none() && mailbox.claim(&conversation_id));
+    // Story 24.3: the task's `begin` frame is durable before the first provider request.
+    if let Some(work) = &work {
+        work.begin(super::work_record::BeginInfo {
+            provider: plan.as_ref().map_or_else(
+                || provider.provider_id(),
+                |plan| plan.targets()[0].provider.provider_id(),
+            ),
+            model: options.model.clone(),
+            tier: resolved.tier.into(),
+            mode: security.current_mode(),
+            hooks_installed: hooks.is_some(),
+        })
+        .await;
+    }
     loop {
         // Story 21.2 A4 (integrator-authorized): a cancelled turn must not start
         // another provider call. A tool that returns an error on cancellation
@@ -978,10 +1050,14 @@ async fn run_turn_body(
         // Like every other early exit, it closes the turn with a Cancelled
         // terminal (no await before `return`, so an abort cannot double it).
         if ask_execution.is_none() && iteration > 0 && turn_cancel.is_cancelled() {
-            let _ = event_tx.send(AppEvent::ProviderChunk {
-                conversation_id: conversation_id.clone(),
-                chunk: StreamChunk::inferred_terminal(StopReason::Cancelled),
-            });
+            publish_terminal(
+                &work,
+                &event_tx,
+                AppEvent::ProviderChunk {
+                    conversation_id: conversation_id.clone(),
+                    chunk: StreamChunk::inferred_terminal(StopReason::Cancelled),
+                },
+            );
             return;
         }
         let after_switch = std::mem::take(&mut switching);
@@ -993,6 +1069,9 @@ async fn run_turn_body(
                 if execution.stopped_before_work() || turn_cancel.is_cancelled() {
                     return;
                 }
+            }
+            if let Some(work) = &work {
+                work.note_iteration_cap();
             }
             tracing::warn!(
                 "Tool execution loop exceeded {} iterations — terminating",
@@ -1007,10 +1086,14 @@ async fn run_turn_body(
                     ),
                 },
             });
-            let _ = event_tx.send(AppEvent::ProviderChunk {
-                conversation_id: conversation_id.clone(),
-                chunk: StreamChunk::inferred_terminal(StopReason::Cancelled),
-            });
+            publish_terminal(
+                &work,
+                &event_tx,
+                AppEvent::ProviderChunk {
+                    conversation_id: conversation_id.clone(),
+                    chunk: StreamChunk::inferred_terminal(StopReason::Cancelled),
+                },
+            );
             return;
         }
         if let Some(execution) = &mut ask_execution {
@@ -1168,6 +1251,9 @@ async fn run_turn_body(
                 }
                 admitted = true;
                 unsettled.armed = true;
+                if let Some(work) = &work {
+                    work.call_admitted(security.current_mode());
+                }
                 if let Some(message) = pending_switch_notice.take() {
                     send_failover_notice(
                         &event_tx,
@@ -1322,10 +1408,16 @@ async fn run_turn_body(
                         held_terminal = Some(chunk);
                         continue;
                     }
-                    let _ = event_tx.send(AppEvent::ProviderChunk {
-                        conversation_id: conversation_id.clone(),
-                        chunk,
-                    });
+                    // A provider's own non-explicit completion (a cancellation the transport
+                    // reports) is a final too: it waits for the record like every other.
+                    publish_terminal(
+                        &work,
+                        &event_tx,
+                        AppEvent::ProviderChunk {
+                            conversation_id: conversation_id.clone(),
+                            chunk,
+                        },
+                    );
                 }
             },
         );
@@ -1353,8 +1445,19 @@ async fn run_turn_body(
                 .take_if(|held| !gated(held))
                 .filter(|_| !forwarded_error)
             {
-                #[rustfmt::skip]
-                let _ = event_tx.send(AppEvent::ProviderChunk { conversation_id: conversation_id.clone(), chunk: terminal }); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: adapter-completion-audit AC1 — the turn producer's own channel releases the held provider terminal once the stream closed clean
+                if let (Some(work), StreamChunk::TurnComplete { stop_reason, .. }) =
+                    (&work, &terminal)
+                {
+                    work.note_terminal(stop_reason.clone());
+                }
+                publish_terminal(
+                    &work,
+                    &event_tx,
+                    AppEvent::ProviderChunk {
+                        conversation_id: conversation_id.clone(),
+                        chunk: terminal,
+                    },
+                );
             }
         }
         if drain_expired {
@@ -1479,6 +1582,11 @@ async fn run_turn_body(
             }
             // Don't race the append against cancellation: once started, its
             // outcome must be known, and nothing else may be admitted first.
+            let claimed = work.as_ref().map(|work| {
+                work.claim_row(&ledger_entry);
+                ledger_entry.clone()
+            });
+            let mut appended = true;
             if let Err(e) = append_owned(&ledger, ledger_entry).await {
                 if open_failed {
                     tracing::warn!("Usage ledger append failed on error path: {e}");
@@ -1486,6 +1594,10 @@ async fn run_turn_body(
                     tracing::warn!("Usage ledger append failed: {e}");
                 }
                 accounting = Err("could not append the provider call's usage receipt");
+                appended = false;
+            }
+            if let (Some(work), Some(entry)) = (&work, &claimed) {
+                work.call_settled(entry, appended);
             }
         }
         // A tool-producing response whose usage could not be proved (its tail was
@@ -1617,6 +1729,7 @@ async fn run_turn_body(
                         cancel: turn_cancel.clone(),
                         deadline,
                         admission: Arc::clone(&admission),
+                        call_id: None,
                     })
                     .await;
                 use crate::domain::models::hooks::HookOutcome;
@@ -1710,11 +1823,15 @@ async fn run_turn_body(
                     }
                 }
             }
+            if let (Some(work), StreamChunk::TurnComplete { stop_reason, .. }) = (&work, &terminal)
+            {
+                work.note_terminal(stop_reason.clone());
+            }
             let released = AppEvent::ProviderChunk {
                 conversation_id: conversation_id.clone(),
                 chunk: terminal,
             };
-            let _ = event_tx.send(released);
+            publish_terminal(&work, &event_tx, released);
         }
         if stop_after_settlement {
             return;
@@ -1742,10 +1859,14 @@ async fn run_turn_body(
                         };
                         let _ = event_tx.send(event);
                     }
-                    let _ = event_tx.send(AppEvent::ProviderChunk {
-                        conversation_id: conversation_id.clone(),
-                        chunk: StreamChunk::inferred_terminal(StopReason::Cancelled),
-                    });
+                    publish_terminal(
+                        &work,
+                        &event_tx,
+                        AppEvent::ProviderChunk {
+                            conversation_id: conversation_id.clone(),
+                            chunk: StreamChunk::inferred_terminal(StopReason::Cancelled),
+                        },
+                    );
                     return;
                 }
 
@@ -1791,10 +1912,14 @@ async fn run_turn_body(
                                 },
                                 StreamChunk::inferred_terminal(StopReason::Cancelled),
                             ] {
-                                let _ = event_tx.send(AppEvent::ProviderChunk {
-                                    conversation_id: conversation_id.clone(),
-                                    chunk,
-                                });
+                                publish_terminal(
+                                    &work,
+                                    &event_tx,
+                                    AppEvent::ProviderChunk {
+                                        conversation_id: conversation_id.clone(),
+                                        chunk,
+                                    },
+                                );
                             }
                             return false;
                         }
@@ -1848,7 +1973,7 @@ async fn run_turn_body(
                                         conversation_id: conversation_id.clone(),
                                         chunk,
                                     };
-                                    let _ = event_tx.send(event);
+                                    publish_terminal(&work, &event_tx, event);
                                 }
                                 return false;
                             }
@@ -1890,6 +2015,7 @@ async fn run_turn_body(
                             parent_effort: REQUESTED_EFFORT
                                 .try_with(|effort| *effort)
                                 .unwrap_or_default(),
+                            work: crate::domain::ports::work_events(),
                         };
 
                         let indexed: Vec<(usize, ToolCallInfo)> =
@@ -1923,7 +2049,7 @@ async fn run_turn_body(
                                         if tool_interrupted() {
                                             return false;
                                         }
-                                        let _ = event_tx.send(AppEvent::ProviderChunk {
+                                        publish_terminal(&work, &event_tx, AppEvent::ProviderChunk {
                                             conversation_id: conversation_id.clone(),
                                             chunk: StreamChunk::inferred_terminal(StopReason::Cancelled),
                                         });
@@ -1945,7 +2071,7 @@ async fn run_turn_body(
                                             images: vec![],
                                         },
                                     });
-                                    let _ = event_tx.send(AppEvent::ProviderChunk {
+                                    publish_terminal(&work, &event_tx, AppEvent::ProviderChunk {
                                         conversation_id: conversation_id.clone(),
                                         chunk: StreamChunk::inferred_terminal(StopReason::Cancelled),
                                     });
@@ -2230,12 +2356,16 @@ async fn run_turn_body(
                                     if tool_interrupted() {
                                         return false;
                                     }
-                                    let _ = event_tx.send(AppEvent::ProviderChunk {
-                                        conversation_id: conversation_id.clone(),
-                                        chunk: StreamChunk::inferred_terminal(
-                                            StopReason::Cancelled,
-                                        ),
-                                    });
+                                    publish_terminal(
+                                        &work,
+                                        &event_tx,
+                                        AppEvent::ProviderChunk {
+                                            conversation_id: conversation_id.clone(),
+                                            chunk: StreamChunk::inferred_terminal(
+                                                StopReason::Cancelled,
+                                            ),
+                                        },
+                                    );
                                     return false;
                                 }
                             }
