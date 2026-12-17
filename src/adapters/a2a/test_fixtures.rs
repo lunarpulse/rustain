@@ -534,3 +534,41 @@ fn http_response(status: u16, content_type: &str, body: &str) -> String {
         body.len()
     )
 }
+
+// ── Story 26.6: the pinned A2A 1.0 captures ─────────────────────────────────
+
+/// One retained Task 0b exchange (`tests/fixtures/a2a-v1-capture-2026-12-17`):
+/// the bytes the reference SDK received and answered, not a hand-built double.
+pub(crate) struct V1Capture {
+    pub request_body: String,
+    pub response_body: String,
+}
+
+fn http_body(section: &str) -> String {
+    let body = section
+        .split_once("\r\n\r\n")
+        .or_else(|| section.split_once("\n\n"))
+        .map_or("", |(_, body)| body);
+    body.trim_end_matches('\n').to_owned()
+}
+
+pub(crate) fn v1_capture_file(file: &str) -> String {
+    std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/a2a-v1-capture-2026-12-17")
+            .join(file),
+    )
+    .unwrap_or_else(|error| panic!("read capture {file}: {error}"))
+}
+
+/// `name` is the capture's file stem, e.g. `"06-send-completed"`.
+pub(crate) fn v1_capture(name: &str) -> V1Capture {
+    let text = v1_capture_file(&format!("{name}.http"));
+    let (request, response) = text
+        .split_once("<<< RESPONSE\n")
+        .unwrap_or_else(|| panic!("capture {name} has no response marker"));
+    V1Capture {
+        request_body: http_body(request.trim_start_matches(">>> REQUEST\n")),
+        response_body: http_body(response),
+    }
+}

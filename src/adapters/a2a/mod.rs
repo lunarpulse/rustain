@@ -112,3 +112,7 @@ pub(crate) mod test_fixtures;
 #[cfg(feature = "a2a")]
 pub mod tls;
 pub mod transparency;
+#[cfg(feature = "a2a")]
+pub mod v1_card;
+#[cfg(feature = "a2a")]
+pub mod v1_wire;
