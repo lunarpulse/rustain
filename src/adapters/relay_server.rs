@@ -44,7 +44,8 @@ use iroh_relay::server::{
     ServerConfig as RelayServerServerConfig, TlsConfig as RelayServerTlsConfig,
 };
 
-use crate::adapters::cli::relay::serve::ServePlan;
+use crate::adapters::cli::relay::serve::{Admission, ServePlan};
+use crate::adapters::relay_admission::{RefusalReporter, RootRefusal, WorkspaceAdmission};
 
 /// A relay that could not be composed or could not start.
 #[derive(Debug)]
@@ -53,6 +54,8 @@ pub enum RelayServerError {
     Certificate(crate::adapters::pem_tls::PemTlsError),
     /// `iroh-relay` refused to start, usually because a socket was taken.
     Spawn(String),
+    /// The admission workspace is not a root this relay can trust.
+    Admission(RootRefusal),
 }
 
 impl std::fmt::Display for RelayServerError {
@@ -60,6 +63,7 @@ impl std::fmt::Display for RelayServerError {
         match self {
             Self::Certificate(error) => write!(f, "{error}"),
             Self::Spawn(reason) => write!(f, "{reason}"),
+            Self::Admission(refusal) => write!(f, "{refusal}"),
         }
     }
 }
@@ -135,12 +139,23 @@ pub fn build_server_config(plan: &ServePlan) -> Result<RelayServerServerConfig, 
         config.quic = None;
     }
 
-    // ⚑ Left at `iroh-relay`'s own default, `AllowAll`, in this cut: the relay
-    // carries traffic for anyone who has its URL, and the operator copy says so.
-    // ⛔ Not designed closed — `access` stays reachable from here, and
-    // `DF-18-4c-b-RELAY-ACCESS` records that when it opens it reuses the
-    // domain's `PinnedKey` / `peer_admission` vocabulary rather than minting a
-    // third allowlist encoding.
+    // ⚑ Who the relay carries is the operator's explicit choice (Story 26.1).
+    // `--open` keeps upstream's `AllowAll` and the operator copy says so; the
+    // admission workspace installs the roster-backed hook, and an unsafe root
+    // refuses here, before a socket is bound. ⛔ `RelayConfig::new` installs
+    // `AllowAll`, so a plan can never reach this point with the default
+    // silently still in place: `ServePlan` has no third state.
+    match &plan.admission {
+        Admission::Open => {}
+        Admission::Workspace(root) => {
+            crate::adapters::relay_admission::validate_root(root)
+                .map_err(RelayServerError::Admission)?;
+            relay.access = std::sync::Arc::new(WorkspaceAdmission::new(
+                root.clone(),
+                RefusalReporter::stderr(),
+            ));
+        }
+    }
     config.relay = Some(relay);
     Ok(config)
 }

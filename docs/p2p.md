@@ -73,6 +73,88 @@ and how much. Running your own relay moves that observer from the vendor to
 you; it does not remove it. A change to `.rustain/relay.json` takes effect
 when the daemon restarts.
 
+### Running your own relay: who it carries
+
+`rustain relay serve` (a build with the `relay-server` feature) makes you
+choose who may use its bandwidth. There is no default:
+
+```bash
+# Carry only endpoints you pinned in a directory you manage.
+rustain relay serve --admission-workspace /srv/rustain/relay-admission ...
+# Carry anyone who knows the relay's URL. It says so at start and in the unit.
+rustain relay serve --open ...
+```
+
+A `relay serve` with **neither** option exits before binding anything and names
+both, so an upgrade never opens or closes a relay without you picking one;
+both together are refused too. Only the literal `--open` flag opens a relay:
+no environment variable, config file or profile does.
+
+**The admission workspace** is a separate directory you manage, outside any
+agent's project. Inside it, use the ordinary commands:
+
+```bash
+cd /srv/rustain/relay-admission
+rustain peer add hq rustain-peer1.…      # compare the fingerprint, then confirm
+rustain peer revoke hq
+```
+
+The relay reads `.rustain/p2p.json` again at **every new connection**, so an
+added pin works on that endpoint's next connection and a revoked one is refused
+on its next connection, with no restart. A connection that is already open may
+finish; this is not an eviction. The decision uses the endpoint key the client
+proved it holds, never an alias, header or ticket, and an alias with no pin
+grants nothing. A missing, empty, malformed, oversized, unreadable or unsafe
+roster admits nobody, **including an endpoint admitted a moment earlier**, and
+admission returns only when a valid pin is restored. Never run a peer daemon in
+this directory and never use one of your hosts' own workspaces as it.
+
+**Provisioning.** The path must be absolute and canonical (no symlink on it);
+every directory on it and the roster must be owned by root or by the account
+running the relay, writable by neither group nor others, and carry **no extended
+POSIX ACL** (an ACL's entries are not visible in the mode bits, so a directory
+or roster with one is treated as unsafe; this is checked on Linux, the only
+platform where `--admission-workspace` is supported) and live on a **local
+filesystem with known ownership semantics** (ext2/3/4, xfs, btrfs, tmpfs,
+ramfs, overlayfs, f2fs, zfs, bcachefs). A network or FUSE mount (CIFS/SMB,
+NFS, FUSE, 9p, anything unknown) is refused, because there the absence of an
+ACL says nothing about who can write; run the relay's workspace on a local
+disk instead. Otherwise the relay will not
+start (and an unsafe roster admits nobody, reason `acl`, `fs` or `invalid`). The
+roster must be a JSON document of objects: an entry or pinned key written as an
+array closes admission. A root written into a generated unit may only use
+letters, digits and `/ . _ - + : @ ,`; any other path (spaces, `$`, `\`,
+quotes, `;`, `%`, non-ASCII) is refused when rendering rather than escaped.
+`peer add` and `peer revoke`
+write `.rustain/p2p.json` with mode `0600` the first time; a relay run by a
+**different** account (a systemd `DynamicUser`, for example) needs to read it:
+run the peer commands as root in a root-owned `0755` directory, `chmod 0644
+.rustain/p2p.json` once, and later `peer add` / `peer revoke` keep those read
+bits and the file's group (if the group cannot be kept, they stop and leave the
+file unchanged rather than replace it). The service gets read and traverse
+access, never write access, and nothing is copied at start.
+
+**What the operator sees.** The ready block says `admit  pinned endpoints
+only` and names the root. The first refusal in a quiet relay prints
+immediately on stderr as `relay admission refused: <peer id> (<class>)`, with
+a class of `not-pinned`, `empty`, `absent`, `invalid`, `unavailable`, `busy`,
+`acl` or `fs`.
+After that at most one such line and one `N more refused in the last second`
+summary are printed per second, so a burst of strangers cannot flood the log;
+the refused client is always refused. Lines never carry a ticket, header,
+address, alias or any text from the roster.
+
+**Upgrading an existing relay.** Your service started `relay serve` without a
+choice; it now refuses to start. Either add `--admission-workspace <dir>` to
+its `ExecStart` (provision the directory and pin your hosts first) or add
+`--open` to keep the previous behaviour knowingly. `relay serve
+--print-service-unit` renders a unit that requires and keeps the choice.
+
+**What admission is not.** It decides who may use *this* relay. It is not a
+pairing ceremony, not task or tool approval, and not a network firewall: a
+stranger can still reach the relay and be refused at the handshake, and the
+relay still sees which endpoints exchanged traffic.
+
 **A ticket without an address grants no reach.** If no address is configured
 for this host when you run `peer invite` (nothing in
 `.rustain/p2p-reach.json`), the ticket carries your key and an expiry only.

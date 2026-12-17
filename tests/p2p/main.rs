@@ -38,3 +38,6 @@ mod conformance_p2p_relay_server;
 
 #[path = "../conformance_p2p_transport.rs"]
 mod conformance_p2p_transport;
+
+#[path = "../conformance_p2p_relay_admission.rs"]
+mod conformance_p2p_relay_admission;

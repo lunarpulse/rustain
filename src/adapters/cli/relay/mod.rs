@@ -41,6 +41,14 @@ pub enum RelayAction {
     /// discovery. The URL printed is the one a rustain client will accept
     /// verbatim; peers must add it to their own `.rustain/relay.json` before
     /// anything reaches this host through it.
+    ///
+    /// Who may use the relay is your explicit choice, and there is no default:
+    /// `--admission-workspace <DIR>` carries only the endpoints pinned in that
+    /// directory (run `rustain peer add` and `rustain peer revoke` inside it;
+    /// the relay reads the list again at every new connection, so no restart is
+    /// needed), while `--open` carries anyone who knows the URL. An older
+    /// invocation with neither refuses to start. Give a service account read
+    /// and traverse access to the directory only, never write access.
     Serve {
         /// Plain-text TCP bind. Default `0.0.0.0:80` — or `127.0.0.1:3340`
         /// under `--dev`. Carries the captive-portal probe when TLS is on, and
@@ -76,6 +84,17 @@ pub enum RelayAction {
         /// nothing and writes no file.
         #[arg(long)]
         print_service_unit: bool,
+        /// Absolute path of the operator-managed directory whose
+        /// `.rustain/p2p.json` lists the endpoints this relay carries. Owned by
+        /// root or the account running the relay, not writable by group or
+        /// others, no symlink on the path. Not combinable with `--open`.
+        #[arg(long, value_name = "DIR")]
+        admission_workspace: Option<std::path::PathBuf>,
+        /// Carry any endpoint that knows this relay's URL. Prints a warning at
+        /// start and writes one into a rendered unit. Only this literal flag
+        /// opens a relay; not combinable with `--admission-workspace`.
+        #[arg(long)]
+        open: bool,
     },
 }
 
@@ -91,6 +110,8 @@ pub async fn run_cli(action: &RelayAction) -> anyhow::Result<()> {
         key,
         dev,
         print_service_unit,
+        admission_workspace,
+        open,
     } = action;
     let args = serve::ServeArgs {
         http_addr: http_addr.clone(),
@@ -101,6 +122,8 @@ pub async fn run_cli(action: &RelayAction) -> anyhow::Result<()> {
         key: key.clone(),
         dev: *dev,
         print_service_unit: *print_service_unit,
+        admission_workspace: admission_workspace.clone(),
+        open: *open,
     };
     match serve::run_serve(&args).await {
         Ok(0) => Ok(()),
