@@ -379,10 +379,7 @@ pub fn render(
     // present the whole row, model included, must fit beside them; otherwise the model stays
     // the flexible part, as before.
     if let Some((index, compact)) = effort_forms {
-        let extras = badges
-            .tail
-            .text()
-            .map_or(0, |tail| geom::cells(&tail) + 1)
+        let extras = badges.tail.text().map_or(0, |tail| geom::cells(&tail) + 1)
             + notice_badge_text(unseen_notices).map_or(0, |badge| geom::cells(&badge) + 1);
         let needed = |spans: &[Span], model: usize| {
             spans
@@ -1894,13 +1891,19 @@ mod tests {
         // J21 `notify`: a fresh session with one unseen warning keeps its badge and tail.
         let control = draw(1, false, false);
         assert!(control.contains("Log !1"), "control, badge fits: {control}");
-        assert!(control.trim_end().ends_with("^X menu"), "control: {control}");
+        assert!(
+            control.trim_end().ends_with("^X menu"),
+            "control: {control}"
+        );
         let row = draw(1, false, true);
         assert!(row.contains("Log !1"), "badge kept: {row}");
         assert!(row.trim_end().ends_with("^X menu"), "tail kept: {row}");
         // J21 `keys`: after a turn (token counts) the tail is still the rightmost segment.
         let control = draw(0, true, false);
-        assert!(control.trim_end().ends_with("^X menu"), "control: {control}");
+        assert!(
+            control.trim_end().ends_with("^X menu"),
+            "control: {control}"
+        );
         let row = draw(0, true, true);
         assert!(row.trim_end().ends_with("^X menu"), "tail kept: {row}");
     }
