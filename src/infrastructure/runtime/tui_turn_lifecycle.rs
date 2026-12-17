@@ -272,11 +272,33 @@ pub struct TuiTurnLifecycle {
     /// `/steer` commands submitted per conversation for the life of the process, across turns
     /// and producers. Owned by the single-threaded event loop (`&mut self`); no lock.
     steer_commands: HashMap<String, u32>,
+    /// The unacknowledged outcome of each conversation's last admitted turn, for the
+    /// terminal status report. Fed only by admitted chunks of the live producer.
+    outcomes: HashMap<String, crate::adapters::tui::terminal_status::OutcomeTracker>,
+    /// Outcome bookkeeping is opt-in with the terminal status gate (off: no allocation).
+    track_outcomes: bool,
     #[cfg(feature = "session-visit")]
     visit_history: Option<std::sync::Arc<SessionHistory>>,
 }
 
 impl TuiTurnLifecycle {
+    /// Turn outcome bookkeeping on or off for this session (the host passes whether terminal
+    /// status reporting is armed). Off, no outcome is ever recorded.
+    pub fn track_outcomes(&mut self, on: bool) {
+        self.track_outcomes = on;
+        if !on {
+            self.outcomes.clear();
+        }
+    }
+
+    /// The unacknowledged outcome of this conversation's last turn and its generation.
+    pub fn outcome(
+        &self,
+        conversation_id: &str,
+    ) -> Option<(crate::adapters::tui::terminal_status::Outcome, u64)> {
+        self.outcomes.get(conversation_id)?.outcome()
+    }
+
     /// A live local producer owns this conversation's turn.
     pub fn owns(&self, conversation_id: &str) -> bool {
         self.producers.contains_key(conversation_id)
@@ -432,6 +454,18 @@ impl TuiTurnLifecycle {
             .checked_add(1)
             .expect("producer identity exhausted");
         let identity = self.next_identity;
+        // Outcome bookkeeping exists only while terminal status reporting is armed, and only
+        // for conversations that still hold a live producer or an unacknowledged outcome.
+        if self.track_outcomes {
+            self.outcomes
+                .entry(conversation_id.clone())
+                .or_default()
+                .begin_turn();
+            let producers = &self.producers;
+            self.outcomes.retain(|id, tracker| {
+                *id == conversation_id || producers.contains_key(id) || tracker.outcome().is_some()
+            });
+        }
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let owner = conversation_id.clone();
         let steering = SteeringMailbox::new(owner.clone(), &domain_tx);
@@ -587,6 +621,9 @@ impl TuiTurnLifecycle {
 
     pub fn retire(&mut self, conversation_id: &str) {
         if let Some(producer) = self.producers.remove(conversation_id) {
+            if let Some(tracker) = self.outcomes.get_mut(conversation_id) {
+                tracker.retired();
+            }
             producer.steering.close();
             // Read before the task is dropped: which checks this interruption reached.
             let reached = producer
@@ -629,6 +666,9 @@ impl TuiTurnLifecycle {
                 {
                     producer.failed = true;
                 }
+                if let Some(tracker) = self.outcomes.get_mut(&conversation_id) {
+                    tracker.observe(&chunk);
+                }
                 let terminal = matches!(
                     &chunk,
                     StreamChunk::TurnComplete {
@@ -662,18 +702,23 @@ impl TuiTurnLifecycle {
                 conversation_id,
                 producer_id,
                 message,
-            } => self
-                .producers
-                .get(&conversation_id)
-                .is_some_and(|producer| producer.identity == producer_id)
-                .then_some((
+            } => {
+                let live = self
+                    .producers
+                    .get(&conversation_id)
+                    .is_some_and(|producer| producer.identity == producer_id);
+                if live && let Some(tracker) = self.outcomes.get_mut(&conversation_id) {
+                    tracker.open_failed();
+                }
+                live.then_some((
                     AppEvent::LocalProviderOpenFailure {
                         conversation_id,
                         producer_id,
                         message,
                     },
                     None,
-                )),
+                ))
+            }
             other => Some((other, None)),
         }
     }

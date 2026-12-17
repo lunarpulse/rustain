@@ -33,6 +33,7 @@ use super::event_loop_render::render;
 use super::mission_bridge::{self, get_subagent_provider};
 use super::model_fallback;
 use super::task_panel_bridge::{self, TaskCtx};
+use super::terminal_status_bridge;
 #[cfg(feature = "session-visit")]
 use super::visit_open;
 use crate::adapters::command_registry::CommandRegistry;
@@ -748,6 +749,7 @@ pub async fn run(
 
     // Local producer ownership survives tab switches; no global task handle.
     let mut turn_lifecycle = super::tui_turn_lifecycle::TuiTurnLifecycle::default();
+    turn_lifecycle.track_outcomes(crate::adapters::tui::terminal_status::armed());
     #[cfg(feature = "session-visit")]
     turn_lifecycle.set_visit_history(mission_bridge::session_history(&app_state.agent_core));
     // A finished Visit read travels on this private channel, never on the event bus.
@@ -983,6 +985,7 @@ pub async fn run(
     #[cfg(feature = "session-visit")]
     macro_rules! render_local {
         ($context_window:expr) => {{
+            terminal_status_bridge::local(&state, &turn_lifecycle, &conversation, &streaming);
             handlers::effort::refresh_view(
                 &mut state,
                 &AppContext::new(&app_state, &router),
@@ -1019,6 +1022,7 @@ pub async fn run(
     #[cfg(not(feature = "session-visit"))]
     macro_rules! render_local {
         ($context_window:expr) => {{
+            terminal_status_bridge::local(&state, &turn_lifecycle, &conversation, &streaming);
             handlers::effort::refresh_view(
                 &mut state,
                 &AppContext::new(&app_state, &router),
@@ -6731,6 +6735,7 @@ pub async fn run(
                 );
                 crate::infrastructure::runtime::panel_bridge::tick_live_reasoning(&mut state, &streaming);
                 crate::adapters::tui::tour::tick(&mut state, streaming.is_streaming);
+                terminal_status_bridge::local(&state, &turn_lifecycle, &conversation, &streaming);
                 #[cfg(feature = "session-visit")]
                 mission_bridge::expire_session_visit(&mut state);
                 #[cfg(feature = "local-engage")]

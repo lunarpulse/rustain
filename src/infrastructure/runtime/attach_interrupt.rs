@@ -106,6 +106,11 @@ impl AttachedInterrupt {
         })
     }
 
+    /// The daemon projected a live terminal-origin turn to this writer.
+    pub(crate) fn turn_projected(&self) -> bool {
+        self.generation.is_some()
+    }
+
     /// The stop control for the currently projected terminal turn, if any.
     /// Pure: sending it twice is answered honestly by the daemon.
     pub(crate) fn interrupt_frame(&self) -> Option<ClientFrame> {
