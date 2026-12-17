@@ -375,27 +375,43 @@ pub fn render(
     // way to the compact code, and then the whole chip (with its separator) to the facts
     // that must stay; a marker is never painted alone and the chip is never half clipped.
     // The chip is the lowest-priority fact: it also yields before the `^X menu` tail and the
-    // `Log !N` badge (UX addendum D5: menu and log facts keep priority). With either one
-    // present the whole row, model included, must fit beside them; otherwise the model stays
-    // the flexible part, as before.
+    // `Log !N` badge (UX addendum D5: menu and log facts keep priority). When those two fit
+    // beside the row without the chip (model at its full width), the chip may only take what
+    // is left of that room (the compact code or nothing); when they could not be painted anyway, the model stays the
+    // flexible part, as before.
     if let Some((index, compact)) = effort_forms {
-        let extras = badges.tail.text().map_or(0, |tail| geom::cells(&tail) + 1)
-            + notice_badge_text(unseen_notices).map_or(0, |badge| geom::cells(&badge) + 1);
-        let needed = |spans: &[Span], model: usize| {
-            spans
-                .iter()
-                .map(|span| geom::cells(&span.content))
-                .sum::<usize>()
-                - if extras == 0 { model } else { 0 }
-                + reserved_width
-                + extras
+        let tail_cells = badges.tail.text().map_or(0, |tail| geom::cells(&tail) + 1);
+        let badge_cells =
+            notice_badge_text(unseen_notices).map_or(0, |badge| geom::cells(&badge) + 1);
+        let total =
+            |spans: &[Span]| -> usize { spans.iter().map(|span| geom::cells(&span.content)).sum() };
+        let chip_cells =
+            geom::cells(&left_spans[index].content) + geom::cells(&left_spans[index - 1].content);
+        // The tail outranks the badge (the badge is admitted only if it still fits beside the
+        // tail), so protect both when both fit without the chip, else the tail alone.
+        let bare = total(&left_spans) - chip_cells + reserved_width;
+        let width = usize::from(area.width);
+        let extras = if bare + tail_cells + badge_cells <= width {
+            tail_cells + badge_cells
+        } else if bare + tail_cells <= width {
+            tail_cells
+        } else {
+            0
         };
+        let guarded = extras > 0;
+        let needed = |spans: &[Span], model: usize| total(spans) - model + reserved_width;
+        // The spelled-out form only ever gave way to the facts beside it, never to the tail.
         if needed(&left_spans, model_width) > usize::from(area.width) {
             let before = geom::cells(&left_spans[index].content);
-            left_spans[index].content = compact.into();
+            left_spans[index].content = compact.clone().into();
             left_width -= before - geom::cells(&left_spans[index].content);
         }
-        if needed(&left_spans, model_width) > usize::from(area.width) {
+        let over = if guarded && left_spans[index].content == compact {
+            total(&left_spans) + reserved_width + extras > usize::from(area.width)
+        } else {
+            needed(&left_spans, model_width) > usize::from(area.width)
+        };
+        if over {
             let dropped = geom::cells(&left_spans[index].content)
                 + geom::cells(&left_spans[index - 1].content);
             left_spans[index].content = "".into();
@@ -1905,6 +1921,9 @@ mod tests {
             "control: {control}"
         );
         let row = draw(0, true, true);
+        assert!(row.trim_end().ends_with("^X menu"), "tail kept: {row}");
+        // ... even while an unseen warning (whose badge cannot fit beside it) is counted.
+        let row = draw(1, true, true);
         assert!(row.trim_end().ends_with("^X menu"), "tail kept: {row}");
     }
 
