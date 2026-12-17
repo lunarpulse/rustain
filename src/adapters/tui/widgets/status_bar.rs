@@ -374,14 +374,24 @@ pub fn render(
     // Story 22.2: the effort chip is whole or absent. Under pressure its full words give
     // way to the compact code, and then the whole chip (with its separator) to the facts
     // that must stay; a marker is never painted alone and the chip is never half clipped.
+    // The chip is the lowest-priority fact: it also yields before the `^X menu` tail and the
+    // `Log !N` badge (UX addendum D5: menu and log facts keep priority). With either one
+    // present the whole row, model included, must fit beside them; otherwise the model stays
+    // the flexible part, as before.
     if let Some((index, compact)) = effort_forms {
+        let extras = badges
+            .tail
+            .text()
+            .map_or(0, |tail| geom::cells(&tail) + 1)
+            + notice_badge_text(unseen_notices).map_or(0, |badge| geom::cells(&badge) + 1);
         let needed = |spans: &[Span], model: usize| {
             spans
                 .iter()
                 .map(|span| geom::cells(&span.content))
                 .sum::<usize>()
-                - model
+                - if extras == 0 { model } else { 0 }
                 + reserved_width
+                + extras
         };
         if needed(&left_spans, model_width) > usize::from(area.width) {
             let before = geom::cells(&left_spans[index].content);
@@ -1796,6 +1806,103 @@ mod tests {
                 "{width}: a lone marker: {row}"
             );
         }
+    }
+
+    /// Story 22.2 (D5): the chip is the lowest-priority fact. The real 80x24 default session
+    /// (model, token counts, profile, a model that offers no tier so the chip reads `effort D`)
+    /// must still paint the `Log !N` badge and the `^X menu` tail: the chip yields first.
+    #[test]
+    fn story22_2_the_effort_chip_yields_before_the_log_badge_and_the_menu_tail_at_80() {
+        use crate::adapters::tui::effort::{EffortView, ViewFacts};
+        use crate::domain::models::profile::ProfileIdentityColor;
+        use crate::domain::models::reasoning::{Adjustment, ResolvedReasoning};
+        let mut view = EffortView::default();
+        view.store(
+            ViewFacts {
+                conversation: "c".into(),
+                own: None,
+                configured: Default::default(),
+                provider: "anthropic".into(),
+                model: "claude-sonnet-4-6".into(),
+                sent: None,
+                running: false,
+            },
+            ResolvedReasoning {
+                requested: Default::default(),
+                effective: Default::default(),
+                adjustment: None,
+            },
+            Some(Adjustment::NotYetSupported),
+        );
+        let usage = UsageInfo {
+            input_tokens: 190,
+            output_tokens: 8,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+            reasoning_tokens: None,
+            counters_observed: false,
+        };
+        let profile = ActiveProfileSnapshot {
+            name: "coding".into(),
+            identity_color: ProfileIdentityColor(4),
+            preview: false,
+        };
+        let draw = |unseen: u64, turned: bool, chip: bool| {
+            let mut t = Terminal::new(TestBackend::new(80, 1)).unwrap();
+            let theme = Theme::dark();
+            t.draw(|frame| {
+                render(
+                    frame,
+                    frame.area(),
+                    "anthropic/claude-sonnet-4-6",
+                    None,
+                    &StatusState::Idle,
+                    &theme,
+                    0,
+                    &[],
+                    0,
+                    20,
+                    PermissionMode::Normal,
+                    turned.then_some(&usage),
+                    0,
+                    false,
+                    None,
+                    false,
+                    true,
+                    0,
+                    None,
+                    0,
+                    None,
+                    None,
+                    None,
+                    false,
+                    None,
+                    Some(&profile),
+                    false,
+                    None,
+                    LogAwareness::Hidden,
+                    NoticeBadges {
+                        unseen,
+                        effort: if chip { view.chip() } else { None },
+                        ..Default::default()
+                    },
+                );
+            })
+            .unwrap();
+            row_text(t.backend().buffer())
+        };
+        // J21 `notify`: a fresh session with one unseen warning keeps its badge and tail.
+        let control = draw(1, false, false);
+        assert!(control.contains("Log !1"), "control, badge fits: {control}");
+        assert!(control.trim_end().ends_with("^X menu"), "control: {control}");
+        let row = draw(1, false, true);
+        assert!(row.contains("Log !1"), "badge kept: {row}");
+        assert!(row.trim_end().ends_with("^X menu"), "tail kept: {row}");
+        // J21 `keys`: after a turn (token counts) the tail is still the rightmost segment.
+        let control = draw(0, true, false);
+        assert!(control.trim_end().ends_with("^X menu"), "control: {control}");
+        let row = draw(0, true, true);
+        assert!(row.trim_end().ends_with("^X menu"), "tail kept: {row}");
     }
 
     #[test]
