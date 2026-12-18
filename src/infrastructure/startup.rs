@@ -309,6 +309,8 @@ pub async fn run() -> Result<()> {
     let ParsedCli {
         cli,
         record_local_traces,
+        pair_local_run,
+        pair_local_ca_fd,
     } = {
         // Leak the version string to get a 'static str required by clap's API.
         // This runs once at startup; the allocation is intentionally permanent.
@@ -323,6 +325,18 @@ pub async fn run() -> Result<()> {
             }
         }
     };
+
+    // Story 26.2 (ADR-26-2-01 Amendment 1) — the two local-run flags are checked
+    // against the live supervisor here, before logging, config or any network
+    // I/O, so no client is ever built on trust that was not confirmed.
+    if let Err(message) = crate::adapters::cli::relay::pair_cli::join_local_run(
+        pair_local_run.as_deref(),
+        pair_local_ca_fd,
+        cli.command.as_ref(),
+    ) {
+        eprintln!("rustain: {message}");
+        return Err(SubcommandExit(2).into());
+    }
 
     // Story 23.8 AC4 — `export` dispatches before logging, config, paths,
     // provider or UI setup, and never records.

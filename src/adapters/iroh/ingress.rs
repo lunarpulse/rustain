@@ -531,10 +531,178 @@ fn refusal_error(reason: PeerDialRefusal) -> PeerTransportError {
     }
 }
 
+/// The receiver-side probe decision: the **same** per-frame pin check an ordinary
+/// frame gets (the roster is re-read on every probe, so a revoked peer is refused
+/// on a warm connection), then a cap of
+/// [`PROBES_PER_PEER_PER_SECOND`](super::probe::PROBES_PER_PEER_PER_SECOND)
+/// answers per peer per second.
+///
+/// Only an admitted peer ever gets a rate entry, so the table is bounded by the
+/// roster, and a stranger can neither grow it nor spend an admitted peer's budget.
+pub struct WorkspaceProbeGate {
+    workspace: PathBuf,
+    windows: parking_lot::Mutex<HashMap<PeerId, (std::time::Instant, u32)>>,
+}
+
+impl WorkspaceProbeGate {
+    /// A gate over `workspace`'s `.rustain/p2p.json`.
+    #[must_use]
+    pub fn new(workspace: PathBuf) -> Self {
+        Self {
+            workspace,
+            windows: parking_lot::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn within_rate(&self, peer: &PeerId) -> bool {
+        let mut windows = self.windows.lock();
+        let now = std::time::Instant::now();
+        windows.retain(|_, (started, _)| now.duration_since(*started) < Duration::from_secs(60));
+        let slot = windows.entry(peer.clone()).or_insert((now, 0));
+        if now.duration_since(slot.0) >= Duration::from_secs(1) {
+            *slot = (now, 0);
+        }
+        if slot.1 >= super::probe::PROBES_PER_PEER_PER_SECOND {
+            return false;
+        }
+        slot.1 += 1;
+        true
+    }
+}
+
+#[async_trait::async_trait]
+impl super::probe::ProbeGate for WorkspaceProbeGate {
+    async fn admit(&self, peer: &PeerId) -> super::probe::ProbeAdmission {
+        let workspace = self.workspace.clone();
+        let presented = peer.clone();
+        // Blocking file I/O off the async worker thread, as `admit_frame` does.
+        let verdict = tokio::task::spawn_blocking(move || {
+            peer_dial_verdict_from_workspace(&workspace, &presented)
+        })
+        .await;
+        match verdict {
+            Ok(PeerDialVerdict::Admit) if self.within_rate(peer) => {
+                super::probe::ProbeAdmission::Admit
+            }
+            Ok(PeerDialVerdict::Admit) => super::probe::ProbeAdmission::Busy,
+            _ => super::probe::ProbeAdmission::NotAdmitted,
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum PeerIngressError {
     #[error(transparent)]
     Transport(#[from] PeerTransportError),
     #[error(transparent)]
     Delivery(#[from] PeerDeliveryError),
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+    use crate::adapters::iroh::probe::{ProbeAdmission, ProbeGate};
+    use crate::adapters::p2p_config::{
+        pin_peer_in_workspace_config, remove_peer_from_workspace_config,
+    };
+    use crate::domain::models::{PeerTicket, PinnedKey};
+
+    fn key(seed: u8) -> PinnedKey {
+        PeerTicket::mint(
+            &ed25519_dalek::SigningKey::from_bytes(&[seed; 32]),
+            Vec::new(),
+            i64::MAX,
+            None,
+        )
+        .expect("ticket")
+        .offered_key
+    }
+
+    fn peer(seed: u8) -> PeerId {
+        key(seed).peer_id().expect("peer id")
+    }
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        gate: WorkspaceProbeGate,
+    }
+
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().expect("dir");
+        pin_peer_in_workspace_config(
+            &crate::infrastructure::paths::workspace_p2p_config_path(dir.path()),
+            "srv",
+            &key(3),
+        )
+        .expect("pin");
+        let gate = WorkspaceProbeGate::new(dir.path().to_path_buf());
+        Fixture { dir, gate }
+    }
+
+    #[tokio::test]
+    async fn a_pinned_peer_is_answered_and_a_stranger_is_not() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            let f = fixture();
+            assert_eq!(f.gate.admit(&peer(3)).await, ProbeAdmission::Admit);
+            assert_eq!(f.gate.admit(&peer(9)).await, ProbeAdmission::NotAdmitted);
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
+
+    /// The same per-frame pin check as an ordinary frame: read again on every
+    /// probe, so a revoke takes effect on a connection that is already warm.
+    #[tokio::test]
+    async fn a_revoke_between_two_probes_refuses_the_second() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            let f = fixture();
+            assert_eq!(f.gate.admit(&peer(3)).await, ProbeAdmission::Admit);
+            remove_peer_from_workspace_config(
+                &crate::infrastructure::paths::workspace_p2p_config_path(f.dir.path()),
+                "srv",
+            )
+            .expect("revoke");
+            assert_eq!(f.gate.admit(&peer(3)).await, ProbeAdmission::NotAdmitted);
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
+
+    #[tokio::test]
+    async fn an_admitted_peer_gets_four_answers_a_second_and_a_stranger_spends_none_of_them() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            let f = fixture();
+            for _ in 0..200 {
+                assert_eq!(f.gate.admit(&peer(9)).await, ProbeAdmission::NotAdmitted);
+            }
+            let answers = [
+                f.gate.admit(&peer(3)).await,
+                f.gate.admit(&peer(3)).await,
+                f.gate.admit(&peer(3)).await,
+                f.gate.admit(&peer(3)).await,
+                f.gate.admit(&peer(3)).await,
+            ];
+            assert_eq!(answers[..4], [ProbeAdmission::Admit; 4]);
+            assert_eq!(answers[4], ProbeAdmission::Busy);
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            assert_eq!(f.gate.admit(&peer(3)).await, ProbeAdmission::Admit);
+            assert!(
+                f.gate.windows.lock().len() <= 1,
+                "only the admitted peer ever has a rate entry"
+            );
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
+
+    #[tokio::test]
+    async fn no_roster_admits_nobody() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            let dir = tempfile::tempdir().expect("dir");
+            let gate = WorkspaceProbeGate::new(dir.path().to_path_buf());
+            assert_eq!(gate.admit(&peer(3)).await, ProbeAdmission::NotAdmitted);
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
 }

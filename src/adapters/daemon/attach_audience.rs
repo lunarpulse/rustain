@@ -44,6 +44,7 @@ pub(super) fn frame_variant_name(frame: &DaemonFrame) -> &'static str {
         DaemonFrame::ConsolidationProposed { .. } => "ConsolidationProposed",
         DaemonFrame::PeerAccepted { .. } => "PeerAccepted",
         DaemonFrame::PeerShareResult { .. } => "PeerShareResult",
+        DaemonFrame::PeerOwnerResult { .. } => "PeerOwnerResult",
         DaemonFrame::RecipientActionResult { .. } => "RecipientActionResult",
         DaemonFrame::RecipientContextState { .. } => "RecipientContextState",
         DaemonFrame::TeamProposal { .. } => "TeamProposal",

@@ -1120,6 +1120,16 @@ async fn spawn_p2p_listener(
             shutdown,
         )
         .await?;
+        // The transport's owner answers the local IPC (probe, ping, route steps)
+        // from this daemon's own transport and identity; it takes no writer lease.
+        let owner = crate::infrastructure::runtime::peer_bridge::TransportOwner::new(
+            listener.transport.clone(),
+            workspace.to_path_buf(),
+            signer.clone(),
+        );
+        if !server.set_peer_owner(std::sync::Arc::new(owner)) {
+            tracing::warn!("a peer transport owner was already set; this one was not installed");
+        }
         tracing::info!(
             address = listener.address,
             "{}",
@@ -1146,6 +1156,7 @@ struct P2pListener {
     address: String,
     relay: crate::domain::models::RelayConfigState,
     task: tokio::task::JoinHandle<()>,
+    transport: std::sync::Arc<crate::adapters::iroh::IrohPeerTransport>,
 }
 
 /// Everything the listener is, minus the two lookups that reach outside this
@@ -1162,6 +1173,23 @@ async fn compose_p2p_listener(
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<P2pListener> {
     use crate::domain::ports::PeerTransport;
+
+    // Story 26.2 — finish any interrupted pairing BEFORE this transport binds or
+    // admits a frame: an accepted decision whose pin and route were being staged is
+    // completed, and a revoke that was owed is finished before any finalizer. A
+    // workspace that never paired has no journal and this does nothing. An
+    // unreadable journal does not take the listener down: pairings recorded there
+    // simply stay unable to commit until it is repaired.
+    let pairing = crate::adapters::pair_journal::PairJournal::for_workspace(workspace);
+    if pairing.exists()
+        && let Err(error) = pairing.recover()
+    {
+        tracing::warn!(
+            %error,
+            "pairing state could not be recovered; pairings still waiting stay refused until \
+             it is repaired"
+        );
+    }
 
     // ⚑ The relay mode is read **before** the bind and reaches the composition
     // itself, not a log line about it. Absent means `disabled`, which is
@@ -1202,6 +1230,14 @@ async fn compose_p2p_listener(
         .await
         .context("binding the P2P listener")?,
     );
+    // Probes are answered only on a host that has paired: the gate is the same
+    // per-frame pin check every frame gets, and a host with no pairing state has
+    // no probe responder at all (a probe is then an unreadable frame, as before).
+    if pairing.exists() {
+        transport.set_probe_gate(std::sync::Arc::new(
+            crate::adapters::iroh::WorkspaceProbeGate::new(workspace.to_path_buf()),
+        ));
+    }
     let local_address = transport.local_address()?;
     let address = String::from_utf8(local_address.as_bytes().to_vec())
         .context("rendering the P2P listener address")?;
@@ -1310,6 +1346,7 @@ async fn compose_p2p_listener(
         handler,
         workspace.to_path_buf(),
     )?);
+    let owned = transport.clone();
     let task = tokio::spawn(async move {
         if let Err(error) = ingress.run(shutdown).await {
             tracing::error!(error = %error, "P2P listener stopped");
@@ -1322,6 +1359,7 @@ async fn compose_p2p_listener(
         address,
         relay,
         task,
+        transport: owned,
     })
 }
 

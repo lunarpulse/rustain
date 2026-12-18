@@ -787,6 +787,13 @@ pub enum ClientFrame {
         /// A ≤240-byte human summary; `None` derives one from the artifact.
         summary: Option<String>,
     },
+    /// Ask the running transport owner to act for a paired peer (Story 26.2,
+    /// ADR-26-2-01 §5): probe it, send an ordinary consent-bearing ping through the
+    /// owner's own connection, stage its route, or take it back. TrustedLocal, in
+    /// **any** mode: it is not a writer operation, takes no lease, and answers no
+    /// dialog. An observer's connection may carry it; nothing it can do needs, or
+    /// grants, write access.
+    PeerOwner { request: PeerOwnerRequest },
     /// Deliberately acknowledge one recipient-owned durable item.
     /// Trusted-local + read-write; the daemon also enforces the room-content role.
     AcknowledgeRecipientItem { item_id: String },
@@ -1030,6 +1037,46 @@ impl From<TeamSendOutcome> for crate::domain::models::RecipientOutcome {
     }
 }
 
+/// What a CLI process may ask the transport owner to do (Story 26.2). Every
+/// request names a peer by the operator's alias (or, for a removal, by the
+/// identity the pin had); the owner resolves everything else from the files on
+/// disk, so nothing here can name a path, an address or a relay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PeerOwnerRequest {
+    /// A content-free liveness probe: no message, no consent, no model.
+    Probe { alias: String },
+    /// The ordinary `peer ping` frame, sent through the owner's transport. It
+    /// carries real message semantics and still needs the receiver's consent.
+    Ping {
+        alias: String,
+        /// Frames on one connection (the owner bounds it).
+        count: u32,
+        /// Milliseconds between frames (the owner bounds it).
+        interval_ms: u64,
+    },
+    /// Persisted route to live route: stage `alias`'s route in the running owner.
+    StageRoute { alias: String },
+    /// Drop the route and any warm connection of a peer whose pin was removed.
+    RemoveRoute { peer: String },
+}
+
+/// The answer to a [`ClientFrame::PeerOwner`].
+///
+/// `Rendered` carries the operator text exactly as the CLI prints it, so the
+/// words are the same whichever process did the work. `Refused` is a refusal made
+/// **before** anything was sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PeerOwnerOutcome {
+    /// What happened, as text, and whether it is a failure.
+    Rendered { text: String, failed: bool },
+    /// The route step finished.
+    Done,
+    /// Nothing was sent; `reason` is the operator-ready line.
+    Refused { reason: String },
+}
+
 /// The outcome of a [`ClientFrame::PeerShare`] (Story 18.4a).
 ///
 /// ⛔ `Advertised` says the handle was advertised, ⛔ never that the peer took
@@ -1205,6 +1252,8 @@ pub enum DaemonFrame {
     PeerAccepted { sequence: u64 },
     /// The outcome of a [`ClientFrame::PeerShare`] (Story 18.4a).
     PeerShareResult { outcome: PeerShareOutcome },
+    /// The answer to a [`ClientFrame::PeerOwner`] (Story 26.2).
+    PeerOwnerResult { outcome: PeerOwnerOutcome },
     /// Correlated result of a deliberate recipient action. Every request is answered
     /// with its exact action and target, including refusals and idempotent no-ops.
     RecipientActionResult {

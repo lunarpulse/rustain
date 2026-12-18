@@ -65,6 +65,9 @@ struct ReachEntry {
     address: String,
     #[serde(rename = "capturedAt")]
     captured_at: i64,
+    /// Set only by a confirmed pairing; absent for every ticket import.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    paired: bool,
 }
 
 impl ReachEntry {
@@ -72,6 +75,7 @@ impl ReachEntry {
         Self {
             address: URL_SAFE_NO_PAD.encode(reach.address.as_bytes()),
             captured_at: reach.captured_at,
+            paired: reach.paired,
         }
     }
 
@@ -82,6 +86,7 @@ impl ReachEntry {
         Ok(PeerReach {
             address: PeerAddress::from_bytes(bytes).map_err(|error| error.to_string())?,
             captured_at: self.captured_at,
+            paired: self.paired,
         })
     }
 }
@@ -192,6 +197,7 @@ pub fn publish_self_reach(
         store.own = Some(PeerReach {
             address: address.clone(),
             captured_at,
+            paired: false,
         });
         Ok(true)
     })
@@ -244,6 +250,7 @@ pub fn publish_self_reach_on_change(
         store.own = Some(PeerReach {
             address: address.clone(),
             captured_at,
+            paired: false,
         });
         wrote = true;
         Ok(true)
@@ -274,7 +281,37 @@ pub fn record_peer_reach(
     if alias.trim().is_empty() {
         return Err("a reach alias must not be empty or whitespace".to_owned());
     }
-    let _config_lock = P2pConfigWriteLock::acquire(config_path)?;
+    let config_lock = P2pConfigWriteLock::acquire(config_path)?;
+    record_peer_reach_locked(
+        reach_path,
+        config_path,
+        alias,
+        expected,
+        address,
+        captured_at,
+        false,
+        &config_lock,
+    )
+}
+
+/// [`record_peer_reach`] for a caller that **already holds** the config lock (the
+/// pairing journal stages the pin and its route in one critical section).
+/// `paired` marks the record as agreed in a confirmed pairing: dialable for this
+/// peer without joining the operator's relay set.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_peer_reach_locked(
+    reach_path: &Path,
+    config_path: &Path,
+    alias: &str,
+    expected: &PeerId,
+    address: &PeerAddress,
+    captured_at: i64,
+    paired: bool,
+    _config_lock: &P2pConfigWriteLock,
+) -> Result<(), String> {
+    if alias.trim().is_empty() {
+        return Err("a reach alias must not be empty or whitespace".to_owned());
+    }
     rewrite_reach(reach_path, |store| {
         let pinned = match load_workspace_p2p_config(config_path) {
             P2pConfigState::Present(peers) => peers
@@ -306,6 +343,7 @@ pub fn record_peer_reach(
             PeerReach {
                 address: address.clone(),
                 captured_at,
+                paired,
             },
         );
         Ok(true)
@@ -378,6 +416,17 @@ impl PeerDialMap {
     }
 }
 
+/// The operator's relay set plus the relays one paired route names.
+fn relays_with(relays: &RelaySet, address: &PeerAddress) -> RelaySet {
+    let extra = crate::domain::services::peer_reach_filter::relay_urls_of(address);
+    relays
+        .urls()
+        .into_iter()
+        .map(str::to_owned)
+        .chain(extra)
+        .collect::<RelaySet>()
+}
+
 /// **The** dial map builder (Story 18.4d AC4; extended by 18.4c AC4).
 ///
 /// One symbol maps persisted reach to the `HashMap<PeerId, PeerAddress>` the
@@ -431,6 +480,15 @@ pub fn peer_dial_map_from_workspace(workspace: &Path, relays: &RelaySet) -> Peer
         let Some(reach) = store.peer(&peer.id) else {
             continue;
         };
+        // A route agreed in a confirmed pairing may use the relay it names, for this
+        // peer only; every other entry is judged against the operator's relay set.
+        let scoped;
+        let relays = if reach.paired {
+            scoped = relays_with(relays, &reach.address);
+            &scoped
+        } else {
+            relays
+        };
         match dialable_reach(&reach.address, relays) {
             DialableReach::Dialable(address) => {
                 map.dialable.insert(peer_id, address);
@@ -447,6 +505,41 @@ pub fn peer_dial_map_from_workspace(workspace: &Path, relays: &RelaySet) -> Peer
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reach file that carries a field a reader does not know is `Malformed`: the
+    /// loader degrades to "dial nobody" and `p2p.json` is untouched. That is what an
+    /// older binary does with the `paired` marker, so downgrading after a pairing
+    /// cannot widen anyone's reach or trust.
+    #[test]
+    fn an_unknown_reach_field_makes_the_store_malformed_and_dials_nobody() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = workspace_p2p_reach_path(dir.path());
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        let address = URL_SAFE_NO_PAD.encode(b"x");
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"version":1,"peers":{{"srv":{{"address":"{address}","capturedAt":1,"futureField":true}}}}}}"#
+            ),
+        )
+        .expect("write");
+        assert!(matches!(
+            load_workspace_p2p_reach(&path),
+            PeerReachState::Malformed { .. }
+        ));
+        assert!(peer_dial_map_from_workspace(dir.path(), &RelaySet::empty()).is_empty());
+        // And the new marker itself round-trips only where it is written.
+        let plain = ReachEntry {
+            address: address.clone(),
+            captured_at: 1,
+            paired: false,
+        };
+        assert!(
+            !serde_json::to_string(&plain)
+                .expect("json")
+                .contains("paired")
+        );
+    }
     use crate::adapters::p2p_config::pin_peer_in_workspace_config;
     use crate::domain::models::{PeerTicket, PinnedKey};
 

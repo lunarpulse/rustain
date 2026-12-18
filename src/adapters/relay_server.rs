@@ -160,6 +160,35 @@ pub fn build_server_config(plan: &ServePlan) -> Result<RelayServerServerConfig, 
     Ok(config)
 }
 
+/// A run-scoped relay for `relay pair-local` (Story 26.2, ADR-26-2-01
+/// Amendment 1): every listener on loopback with an OS-chosen port, TLS from the
+/// run's in-memory certificate, and the one admission root of this run. It is the
+/// same admission hook as `relay serve --admission-workspace`, and the root is
+/// validated by the same descriptor walk before a socket is bound.
+#[cfg(all(feature = "p2p", target_os = "linux"))]
+pub async fn spawn_scoped_relay(
+    root: &std::path::Path,
+    tls: rustls::ServerConfig,
+) -> Result<Server, RelayServerError> {
+    crate::adapters::relay_admission::validate_root(root).map_err(RelayServerError::Admission)?;
+    let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+    let mut config = RelayServerServerConfig::default();
+    let mut relay = RelayServerConfig::new(loopback);
+    relay.tls = Some(RelayServerTlsConfig::new(
+        loopback,
+        CertConfig::Manual { server_config: tls },
+    ));
+    config.quic = Some(RelayServerQuicConfig::new(loopback));
+    relay.access = std::sync::Arc::new(WorkspaceAdmission::new(
+        root.to_path_buf(),
+        RefusalReporter::stderr(),
+    ));
+    config.relay = Some(relay);
+    Server::spawn(config)
+        .await
+        .map_err(|error| RelayServerError::Spawn(error.to_string()))
+}
+
 /// Start the relay this plan describes.
 ///
 /// The production entry, and the front door for keystones. ⛔ The forbidden

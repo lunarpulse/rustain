@@ -1,0 +1,55 @@
+# Rustain pairing publisher — systemd unit template (Story 26.2, ADR-26-2-01 §1).
+#
+# The ONLY writer of the relay's roster, and nothing else. One of three separate
+# principals of the installed pairing deployment (see docs/relay-pairing.md):
+#
+#   relay    `relay serve --admission-workspace`   DynamicUser, reads the roster
+#   register `relay pair-register`                 unprivileged, no write access
+#   publish  `relay pair-publish`                  THIS unit, root, Unix socket only
+#
+# LOAD-BEARING TOKENS (each has a content assertion in the repository's tests):
+#
+#  * User=root — it must write a roster file the DynamicUser relay can read and
+#    nobody else can change: root-owned, mode 0644, inside a root-owned,
+#    traversable 0755 directory chain. Root is necessary here and ONLY here.
+#
+#  * PrivateNetwork=yes and RestrictAddressFamilies=AF_UNIX — no Internet socket
+#    of any kind. The only way in is the Unix socket below, which only the
+#    registrar account may open (group + peer credentials), and which accepts
+#    bounded typed requests only: no shell, no file copy, no generic key add.
+#
+#  * ReadWritePaths= names the admission workspace's `.rustain` directory and
+#    nothing else; ProtectSystem=strict makes everything else read-only.
+#
+#  * The roster must exist before this unit starts, empty, as `{"agents":{}}`,
+#    root-owned with mode 0644. A missing, unreadable or mis-owned roster stops
+#    this unit from starting: that is a failed deployment, never an empty
+#    invitation, and the publisher never creates the file as 0600.
+#
+# Placeholders ({...}) are substituted by the operator (or the single-pass
+# `adapters::template::render_template`). ⛔ Never `str::replace`.
+[Unit]
+Description=Rustain pairing publisher ({workspace})
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart={exe} relay pair-publish --admission-workspace {workspace} --issuer {issuer} --socket /run/rustain-pair/publish.sock --state-dir /var/lib/rustain-pair --registrar-user rustain-pair
+User=root
+RuntimeDirectory=rustain-pair
+RuntimeDirectoryMode=0755
+StateDirectory=rustain-pair
+StateDirectoryMode=0700
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths={workspace}/.rustain
+CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

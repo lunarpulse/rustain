@@ -45,6 +45,7 @@ pub mod add;
 pub mod invite;
 pub mod list;
 pub mod ping;
+pub mod probe;
 pub mod revoke;
 pub mod rows;
 pub mod share;
@@ -101,6 +102,10 @@ pub enum PeerAction {
     /// to its pinned key and its address on file, sends a frame, and prints the
     /// answer the peer gave — or says the outcome is unknown when none came
     /// back. It grants nothing and carries no authority.
+    ///
+    /// For a peer you have paired, the frames go through the running daemon's own
+    /// transport (it never opens a second endpoint), and the daemon accepts 1 to
+    /// 1000 frames at most 10 minutes apart; the receiver's consent still applies.
     Ping {
         /// The alias to reach, as recorded by `peer add`.
         alias: String,
@@ -114,6 +119,18 @@ pub enum PeerAction {
         /// count. Ignored when `--count` is 1.
         #[arg(long)]
         interval: Option<String>,
+    },
+    /// Ask whether a pinned peer is there, without sending it a message.
+    ///
+    /// Sends one fixed, content-free challenge through the running daemon's
+    /// transport and reports reach only for an answer the peer authenticated, with
+    /// its measured round trip and the relay path it took. No dialog opens, no
+    /// consent is asked and no model is involved; `peer ping` remains the ordinary
+    /// message. Needs the daemon running (it never opens a second endpoint) and
+    /// takes no writer lease.
+    Probe {
+        /// The alias to probe, as recorded by `peer add` or a pairing.
+        alias: String,
     },
     /// Share one room artifact's signed handle into a Topic with a pinned peer.
     ///

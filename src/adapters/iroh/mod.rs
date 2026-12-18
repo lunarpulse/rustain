@@ -1,6 +1,10 @@
 mod ingress;
+mod probe;
+#[cfg(test)]
+mod route_probe_cases;
 
-pub use ingress::{IrohPeerIngress, PeerIngressError};
+pub use ingress::{IrohPeerIngress, PeerIngressError, WorkspaceProbeGate};
+pub use probe::{PROBE_TIMEOUT, ProbeAdmission, ProbeFailure, ProbeGate, ProbeOutcome};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -47,6 +51,29 @@ const VERDICT_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_CONCURRENT_INBOUND_CONNECTIONS: usize = 64;
 /// Bounds a peer's handshake, stream wait, and frame read while it holds a slot.
 const INBOUND_CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What one endpoint of a `relay pair-local` run is confined to (Story 26.2,
+/// ADR-26-2-01 Amendment 1): the run's relay URL, and the run's CA as the only
+/// certificate authority its relay client trusts. Public material only.
+#[derive(Clone, Debug)]
+pub struct RunScope {
+    /// The one relay URL the run offers, canonical.
+    pub relay_url: String,
+    /// Trust exactly the run's CA (built from its public certificate).
+    pub ca: ::iroh::tls::CaTlsConfig,
+}
+
+/// The scope of the run this process joined at startup, if it joined one.
+fn process_run_scope() -> Option<RunScope> {
+    #[cfg(all(target_os = "linux", feature = "relay-server"))]
+    {
+        crate::adapters::cli::relay::pair_local::process_scope().map(|scope| scope.run_scope())
+    }
+    #[cfg(not(all(target_os = "linux", feature = "relay-server")))]
+    {
+        None
+    }
+}
 
 /// The two identities derived from one Ed25519 public key.
 ///
@@ -105,18 +132,32 @@ pub fn derive_peer_endpoint_identity(
 /// property and may claim none.
 pub struct IrohPeerTransport {
     endpoint: Endpoint,
-    peer_addresses: Arc<HashMap<PeerId, EndpointAddr>>,
+    /// Who this transport can dial, and where. Fixed at bind from the dial map and
+    /// grown or shrunk **per peer** by [`Self::stage_route`] / [`Self::remove_route`]:
+    /// a peer that was never staged has no entry and cannot be dialled, whatever
+    /// relays the endpoint knows.
+    peer_addresses: Arc<parking_lot::RwLock<HashMap<PeerId, EndpointAddr>>>,
+    /// Relays this transport added for a staged route (and for which peers), so a
+    /// removal takes back only what a route added and never a configured relay.
+    staged_relays: parking_lot::Mutex<HashMap<PeerId, Vec<::iroh::RelayUrl>>>,
+    /// Relays the endpoint was composed with; never removed.
+    composed_relays: Vec<::iroh::RelayUrl>,
     connections: Arc<RwLock<HashMap<PeerId, Connection>>>,
     inbound_rx: Mutex<Option<mpsc::Receiver<InboundFrame>>>,
     accept_cancel: CancellationToken,
     accept_task: Mutex<Option<JoinHandle<()>>>,
+    /// The receiver-side probe decision, installed by the daemon composition.
+    probe_gate: Arc<std::sync::OnceLock<Arc<dyn ProbeGate>>>,
+    /// One probe outstanding per peer.
+    probing: parking_lot::Mutex<std::collections::HashSet<PeerId>>,
+    signing: ed25519_dalek::SigningKey,
 }
 
 impl std::fmt::Debug for IrohPeerTransport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IrohPeerTransport")
             .field("endpoint_id", &self.endpoint.id())
-            .field("peer_count", &self.peer_addresses.len())
+            .field("peer_count", &self.peer_addresses.read().len())
             .field("closed", &self.endpoint.is_closed())
             .finish_non_exhaustive()
     }
@@ -135,7 +176,25 @@ impl IrohPeerTransport {
         peer_addresses: HashMap<PeerId, PeerAddress>,
         relay: &RelayMode,
     ) -> Result<Self, PeerTransportError> {
-        Self::compose(secret_key_bytes, peer_addresses, relay, true).await
+        Self::compose(
+            secret_key_bytes,
+            peer_addresses,
+            relay,
+            true,
+            process_run_scope().as_ref(),
+        )
+        .await
+    }
+
+    /// Bind inside one local pairing run (Story 26.2): the endpoint talks to that
+    /// run's relay only and trusts exactly that run's CA for it.
+    pub async fn bind_in_run(
+        secret_key_bytes: [u8; 32],
+        peer_addresses: HashMap<PeerId, PeerAddress>,
+        relay: &RelayMode,
+        scope: &RunScope,
+    ) -> Result<Self, PeerTransportError> {
+        Self::compose(secret_key_bytes, peer_addresses, relay, true, Some(scope)).await
     }
 
     /// Bind with the direct (IP) transport removed, so the only way out is the
@@ -161,7 +220,7 @@ impl IrohPeerTransport {
         peer_addresses: HashMap<PeerId, PeerAddress>,
         relay: &RelayMode,
     ) -> Result<Self, PeerTransportError> {
-        Self::compose(secret_key_bytes, peer_addresses, relay, false).await
+        Self::compose(secret_key_bytes, peer_addresses, relay, false, None).await
     }
 
     /// The one endpoint composition. `direct_paths` is `true` on every
@@ -171,6 +230,7 @@ impl IrohPeerTransport {
         peer_addresses: HashMap<PeerId, PeerAddress>,
         relay: &RelayMode,
         direct_paths: bool,
+        scope: Option<&RunScope>,
     ) -> Result<Self, PeerTransportError> {
         let mut decoded = HashMap::with_capacity(peer_addresses.len());
         for (peer_id, address) in peer_addresses {
@@ -206,6 +266,10 @@ impl IrohPeerTransport {
         let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(::iroh::SecretKey::from_bytes(&secret_key_bytes))
             .alpns(vec![PEER_ALPN.to_vec()]);
+        let composed_relays = match relay {
+            RelayMode::Configured { urls } => parse_relay_urls(urls)?,
+            _ => Vec::new(),
+        };
         builder = match relay {
             // The shipped composition, byte-identical: adding nothing is what
             // `disabled` means, and it is what an install with no `relay.json`
@@ -215,6 +279,31 @@ impl IrohPeerTransport {
             RelayMode::Configured { urls } => {
                 let parsed = parse_relay_urls(urls)?;
                 builder.relay_mode(IrohRelayMode::custom(parsed))
+            }
+        };
+        // Story 26.2 (ADR-26-2-01 Amendment 1): a process that joined a live
+        // `relay pair-local` run talks to that run's relay and nothing else, trusts
+        // exactly that run's CA for it (handed to this builder alone, no process
+        // default), and binds loopback only. Every other process is untouched.
+        let mut builder = match scope {
+            None => builder,
+            Some(scope) => {
+                let outside = |what: &str| {
+                    PeerTransportError::Address(format!(
+                        "{what} is not part of this local run; a local run talks only to its own \
+                         loopback relay"
+                    ))
+                };
+                match relay {
+                    RelayMode::Configured { urls }
+                        if !urls.is_empty() && urls.iter().all(|url| *url == scope.relay_url) => {}
+                    _ => return Err(outside("that relay configuration")),
+                }
+                builder
+                    .ca_tls_config(scope.ca.clone())
+                    .clear_ip_transports()
+                    .bind_addr("127.0.0.1:0")
+                    .map_err(|error| PeerTransportError::Address(error.to_string()))?
             }
         };
         if !direct_paths {
@@ -231,27 +320,207 @@ impl IrohPeerTransport {
         // serves a self-signed certificate, and without this the handshake
         // fails in a way that reads exactly like a relay bug.
         #[cfg(all(feature = "p2p-test-utils", debug_assertions))]
-        let builder = builder.ca_tls_config(::iroh::tls::CaTlsConfig::insecure_skip_verify());
+        let builder = if scope.is_some() {
+            // A local pairing run keeps its own verified trust even in a test build:
+            // the relay's certificate is checked against the run CA, never skipped.
+            builder
+        } else {
+            builder.ca_tls_config(::iroh::tls::CaTlsConfig::insecure_skip_verify())
+        };
         let endpoint = builder
             .bind()
             .await
             .map_err(|error| PeerTransportError::Address(error.to_string()))?;
+        // A route that names a relay the endpoint was not composed with (only a
+        // confirmed pairing can put one in the dial map) gets that relay for its own
+        // peer. An unpaired reach never does: the dial map filtered it to the
+        // operator's set, so for every legacy host this loop adds nothing.
+        let mut staged_relays = HashMap::new();
+        for (peer, address) in &decoded {
+            let extra: Vec<::iroh::RelayUrl> = relay_urls_of(address)
+                .into_iter()
+                .filter(|url| !composed_relays.contains(url))
+                .collect();
+            for url in &extra {
+                endpoint
+                    .insert_relay(
+                        url.clone(),
+                        Arc::new(::iroh::RelayConfig::from(url.clone())),
+                    )
+                    .await;
+            }
+            if !extra.is_empty() {
+                staged_relays.insert(peer.clone(), extra);
+            }
+        }
         let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_CAPACITY);
         let accept_cancel = CancellationToken::new();
+        let signing = ed25519_dalek::SigningKey::from_bytes(&secret_key_bytes);
+        let probe_gate = Arc::new(std::sync::OnceLock::new());
         let accept_task = tokio::spawn(accept_frames(
             endpoint.clone(),
             inbound_tx,
             accept_cancel.clone(),
+            Arc::clone(&probe_gate),
+            signing.clone(),
         ));
 
         Ok(Self {
             endpoint,
-            peer_addresses: Arc::new(decoded),
+            peer_addresses: Arc::new(parking_lot::RwLock::new(decoded)),
+            staged_relays: parking_lot::Mutex::new(staged_relays),
+            composed_relays,
             connections: Arc::new(RwLock::new(HashMap::new())),
             inbound_rx: Mutex::new(Some(inbound_rx)),
             accept_cancel,
             accept_task: Mutex::new(Some(accept_task)),
+            probe_gate,
+            probing: parking_lot::Mutex::new(std::collections::HashSet::new()),
+            signing,
         })
+    }
+
+    /// Install the receiver-side probe decision. Once, by the daemon composition;
+    /// without it a probe is just another unreadable frame and the connection is
+    /// closed, exactly as before probes existed.
+    pub fn set_probe_gate(&self, gate: Arc<dyn ProbeGate>) -> bool {
+        self.probe_gate.set(gate).is_ok()
+    }
+
+    /// Give this transport a route to one peer: where to dial them, and (for a
+    /// relay-only address) the one relay that route needs.
+    ///
+    /// The route is **that peer's alone**. Nothing is added to any other peer's
+    /// address, and a peer with no staged route still has no entry here, so
+    /// knowing a relay never makes it dialable. The address must derive the peer
+    /// it is staged for; one that does not is refused.
+    pub async fn stage_route(
+        &self,
+        peer: &PeerId,
+        address: &PeerAddress,
+    ) -> Result<(), PeerTransportError> {
+        let endpoint_addr = decode_address(address)?;
+        match derive_peer_endpoint_identity(endpoint_addr.id.as_bytes()) {
+            Ok(derived) if derived.peer_id == *peer => {}
+            _ => {
+                return Err(PeerTransportError::Address(
+                    "the route's endpoint does not derive the peer it was staged for".to_owned(),
+                ));
+            }
+        }
+        let relays: Vec<::iroh::RelayUrl> = relay_urls_of(&endpoint_addr)
+            .into_iter()
+            .filter(|url| !self.composed_relays.contains(url))
+            .collect();
+        for url in &relays {
+            self.endpoint
+                .insert_relay(
+                    url.clone(),
+                    Arc::new(::iroh::RelayConfig::from(url.clone())),
+                )
+                .await;
+        }
+        // A changed address replaces the old route and drops its connection, so
+        // nothing keeps using where this peer used to be.
+        self.connections.write().await.remove(peer);
+        self.peer_addresses
+            .write()
+            .insert(peer.clone(), endpoint_addr);
+        self.staged_relays.lock().insert(peer.clone(), relays);
+        Ok(())
+    }
+
+    /// Take a peer's route back: forget where to dial them, close any connection
+    /// to them, and withdraw the relays only their route had added.
+    pub async fn remove_route(&self, peer: &PeerId) {
+        self.peer_addresses.write().remove(peer);
+        if let Some(connection) = self.connections.write().await.remove(peer) {
+            connection.close(0u32.into(), b"route removed");
+        }
+        let freed = self.staged_relays.lock().remove(peer).unwrap_or_default();
+        for url in freed {
+            let still_used = self
+                .staged_relays
+                .lock()
+                .values()
+                .any(|relays| relays.contains(&url));
+            if !still_used && !self.composed_relays.contains(&url) {
+                self.endpoint.remove_relay(&url).await;
+            }
+        }
+    }
+
+    /// The relay this endpoint holds a **connected** session with right now, if any:
+    /// the observation that the relay's TLS handshake verified and its admission
+    /// check admitted this key.
+    #[must_use]
+    pub fn connected_home_relay(&self) -> Option<String> {
+        use ::iroh::Watcher as _;
+
+        self.endpoint
+            .home_relay_status()
+            .get()
+            .into_iter()
+            .find(|status| status.is_connected())
+            .map(|status| status.url().to_string())
+    }
+
+    /// Whether this transport holds a route to `peer`.
+    #[must_use]
+    pub fn has_route(&self, peer: &PeerId) -> bool {
+        self.peer_addresses.read().contains_key(peer)
+    }
+
+    /// Probe `peer`: one fixed, content-free challenge and its authenticated,
+    /// correlated answer.
+    ///
+    /// Reach is reported **only** for an answer that echoes this challenge's nonce
+    /// and carries the peer's own signature over it, and the path comes from the
+    /// connection that carried the challenge. One probe per peer at a time, and
+    /// two seconds for the answer once the challenge is written.
+    pub async fn probe(&self, peer: &PeerId) -> Result<ProbeOutcome, ProbeFailure> {
+        struct Slot<'a>(
+            &'a parking_lot::Mutex<std::collections::HashSet<PeerId>>,
+            PeerId,
+        );
+        impl Drop for Slot<'_> {
+            fn drop(&mut self) {
+                self.0.lock().remove(&self.1);
+            }
+        }
+        if !self.probing.lock().insert(peer.clone()) {
+            return Err(ProbeFailure::Outstanding);
+        }
+        let _slot = Slot(&self.probing, peer.clone());
+        let connection = tokio::time::timeout(Duration::from_secs(15), self.connection(peer))
+            .await
+            .map_err(|_| ProbeFailure::Unreachable("the dial timed out".to_owned()))?
+            .map_err(|error| ProbeFailure::Unreachable(error.to_string()))?;
+        let mut nonce = [0_u8; 16];
+        rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut nonce)
+            .map_err(|error| ProbeFailure::Unreachable(error.to_string()))?;
+        let started = std::time::Instant::now();
+        let (mut send, mut recv) = connection
+            .open_bi()
+            .await
+            .map_err(|error| ProbeFailure::Unreachable(error.to_string()))?;
+        send.write_all(&probe::challenge_bytes(&nonce))
+            .await
+            .map_err(|error| ProbeFailure::Unreachable(error.to_string()))?;
+        send.finish()
+            .map_err(|error| ProbeFailure::Unreachable(error.to_string()))?;
+        let path = observe_path(&connection);
+        let reply =
+            tokio::time::timeout(PROBE_TIMEOUT, recv.read_to_end(probe::MAX_PROBE_BYTES)).await;
+        let rtt = started.elapsed();
+        let bytes = match reply {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(_)) | Err(_) => return Err(ProbeFailure::NoReply),
+        };
+        let challenger = self.signing.verifying_key().to_bytes();
+        let responder: [u8; 32] = *connection.remote_id().as_bytes();
+        probe::judge_answer(&bytes, &nonce, &challenger, &responder)?;
+        Ok(ProbeOutcome { rtt, path })
     }
 
     async fn connection(&self, peer: &PeerId) -> Result<Connection, PeerTransportError> {
@@ -474,6 +743,7 @@ impl PeerTransport for IrohPeerTransport {
         }
         let address = self
             .peer_addresses
+            .read()
             .get(peer)
             .cloned()
             .ok_or_else(|| PeerTransportError::Unreachable(peer.clone()))?;
@@ -637,6 +907,35 @@ impl PeerTransport for IrohPeerTransport {
         self.connections.write().await.clear();
         Ok(())
     }
+}
+
+/// The address of a peer reached **only** through one relay: its endpoint key and
+/// that relay, nothing else. This is the route a confirmed pairing stages; it names
+/// no direct socket, so staging it can never aim this host at an IP the peer did
+/// not choose.
+pub fn relay_only_address(
+    key: &[u8; 32],
+    relay_url: &str,
+) -> Result<PeerAddress, PeerTransportError> {
+    let id = EndpointId::from_bytes(key)
+        .map_err(|error| PeerTransportError::Address(error.to_string()))?;
+    let url = relay_url
+        .parse::<::iroh::RelayUrl>()
+        .map_err(|error| PeerTransportError::Address(error.to_string()))?;
+    let bytes = serde_json::to_vec(&EndpointAddr::new(id).with_relay_url(url))
+        .map_err(|error| PeerTransportError::Address(error.to_string()))?;
+    PeerAddress::from_bytes(bytes)
+}
+
+fn relay_urls_of(address: &EndpointAddr) -> Vec<::iroh::RelayUrl> {
+    address
+        .addrs
+        .iter()
+        .filter_map(|addr| match addr {
+            TransportAddr::Relay(url) => Some(url.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn decode_address(address: &PeerAddress) -> Result<EndpointAddr, PeerTransportError> {
@@ -823,6 +1122,8 @@ async fn accept_frames(
     endpoint: Endpoint,
     inbound_tx: mpsc::Sender<InboundFrame>,
     accept_cancel: CancellationToken,
+    probe_gate: Arc<std::sync::OnceLock<Arc<dyn ProbeGate>>>,
+    signing: ed25519_dalek::SigningKey,
 ) {
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_INBOUND_CONNECTIONS));
     loop {
@@ -839,6 +1140,8 @@ async fn accept_frames(
         };
         let inbound_tx = inbound_tx.clone();
         let accept_cancel = accept_cancel.clone();
+        let probe_gate = Arc::clone(&probe_gate);
+        let signing = signing.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let connection = tokio::select! {
@@ -894,6 +1197,19 @@ async fn accept_frames(
                     },
                 };
                 let Ok(envelope) = serde_json::from_slice(&bytes) else {
+                    // A probe is answered here, from the gate's verdict alone: it is
+                    // never queued to the frame channel, so nothing it carries can
+                    // reach ingress, consent, the conversation or the model.
+                    if let (Some(nonce), Some(gate)) =
+                        (probe::parse_challenge(&bytes), probe_gate.get())
+                    {
+                        let admission = gate.admit(&identity.peer_id).await;
+                        let challenger: [u8; 32] = *connection.remote_id().as_bytes();
+                        let answer = probe::answer_bytes(admission, &nonce, &challenger, &signing);
+                        let _ = send.write_all(&answer).await;
+                        let _ = send.finish();
+                        continue;
+                    }
                     connection.close(0u32.into(), b"invalid peer frame");
                     return;
                 };

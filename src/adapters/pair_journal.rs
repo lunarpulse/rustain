@@ -50,6 +50,7 @@ pub enum JournalError {
 pub struct PairJournal {
     path: PathBuf,
     config_path: PathBuf,
+    reach_path: PathBuf,
 }
 
 impl PairJournal {
@@ -59,6 +60,7 @@ impl PairJournal {
         Self {
             path: workspace_p2p_pairing_path(workspace),
             config_path: crate::infrastructure::paths::workspace_p2p_config_path(workspace),
+            reach_path: crate::infrastructure::paths::workspace_p2p_reach_path(workspace),
         }
     }
 
@@ -160,6 +162,11 @@ impl PairJournal {
             PeerImportVerdict::Pin | PeerImportVerdict::AlreadyPinned => {
                 pin_peer_locked(&self.config_path, &grant.alias, &key, lock)
                     .map_err(JournalError::Write)?;
+                // The route is staged with the pin, in the same critical section: a
+                // grant is `Committed` (paired and reachable) only when both are
+                // persisted. An interrupted stage leaves it `Committing`, and the
+                // next recovery repeats both idempotently.
+                self.stage_route(grant, lock)?;
                 ledger.finish_commit(&grant.ceremony);
             }
             PeerImportVerdict::RefuseUnreadable { reason } => {
@@ -172,6 +179,32 @@ impl PairJournal {
         Ok(())
     }
 
+    /// Persist the peer-scoped route a grant names, beside its pin. A grant that
+    /// names no relay stages nothing.
+    fn stage_route(&self, grant: &Grant, lock: &P2pConfigWriteLock) -> Result<(), JournalError> {
+        #[cfg(feature = "p2p")]
+        if let Some(relay) = &grant.relay {
+            let address = crate::adapters::iroh::relay_only_address(&grant.key.0, relay)
+                .map_err(|error| JournalError::Write(error.to_string()))?;
+            let peer = crate::domain::models::PeerId::from_public_key(&grant.key.0)
+                .map_err(|error| JournalError::Write(error.to_string()))?;
+            crate::adapters::p2p_reach::record_peer_reach_locked(
+                &self.reach_path,
+                &self.config_path,
+                &grant.alias,
+                &peer,
+                &address,
+                chrono::Utc::now().timestamp(),
+                true,
+                lock,
+            )
+            .map_err(JournalError::Write)?;
+        }
+        #[cfg(not(feature = "p2p"))]
+        let _ = (grant, lock);
+        Ok(())
+    }
+
     /// Record a pending grant **before** the local *yes* is sent.
     pub fn begin_pending(
         &self,
@@ -179,11 +212,31 @@ impl PairJournal {
         alias: &str,
         remote: PublicKey,
     ) -> Result<(), JournalError> {
+        self.begin_pending_routed(ceremony, alias, remote, None)
+    }
+
+    /// [`Self::begin_pending`] for a peer reached through `relay`: the route is
+    /// staged with the pin when the decision commits.
+    pub fn begin_pending_routed(
+        &self,
+        ceremony: CeremonyId,
+        alias: &str,
+        remote: PublicKey,
+        relay: Option<String>,
+    ) -> Result<(), JournalError> {
         self.transact(true, |ledger| {
             ledger
-                .begin_pending(ceremony, alias, remote)
+                .begin_pending_routed(ceremony, alias, remote, relay)
                 .map_err(JournalError::Ledger)
         })
+    }
+
+    /// Whether `alias` is a confirmed pairing: a committed grant (pin and route
+    /// both persisted) for it exists. A workspace that never paired is not asked
+    /// anything and creates nothing.
+    #[must_use]
+    pub fn is_paired(&self, alias: &str) -> bool {
+        self.exists() && self.load().is_ok_and(|ledger| ledger.is_paired(alias))
     }
 
     /// Accept the publisher's decision: durable intent to pin. Refused if a
@@ -635,5 +688,177 @@ mod tests {
         assert!(first.nanos > 0 && second.nanos >= first.nanos);
         assert_eq!(first.boot, second.boot);
         assert_ne!(first.boot, Hex([0; 16]));
+    }
+}
+
+/// Story 26.2 slice 4: a confirmed pairing stages its peer-scoped route **with** its
+/// pin, and the two are the only thing "paired" means.
+#[cfg(all(test, feature = "p2p"))]
+mod route_tests {
+    use ed25519_dalek::SigningKey;
+
+    use super::*;
+    use crate::adapters::p2p_config::remove_peer_from_workspace_config;
+    use crate::adapters::p2p_reach::{
+        load_workspace_p2p_reach, peer_dial_map_from_workspace, record_peer_reach,
+    };
+    use crate::domain::models::{PeerId, PeerReachState, RelaySet};
+    use crate::domain::ports::PeerAddress;
+    use crate::domain::services::pairing::Hex;
+
+    const RELAY: &str = "https://relay.example/";
+
+    fn key_bytes(seed: u8) -> PublicKey {
+        Hex(SigningKey::from_bytes(&[seed; 32])
+            .verifying_key()
+            .to_bytes())
+    }
+
+    fn peer(seed: u8) -> PeerId {
+        PeerId::from_public_key(&key_bytes(seed).0).unwrap()
+    }
+
+    fn id(byte: u8) -> CeremonyId {
+        Hex([byte; 16])
+    }
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        journal: PairJournal,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let journal = PairJournal::for_workspace(dir.path());
+            Self { dir, journal }
+        }
+
+        fn reach_path(&self) -> PathBuf {
+            crate::infrastructure::paths::workspace_p2p_reach_path(self.dir.path())
+        }
+
+        fn config_path(&self) -> PathBuf {
+            crate::infrastructure::paths::workspace_p2p_config_path(self.dir.path())
+        }
+
+        fn dialable(&self, seed: u8, relays: &RelaySet) -> bool {
+            peer_dial_map_from_workspace(self.dir.path(), relays)
+                .get(&peer(seed))
+                .is_some()
+        }
+    }
+
+    #[test]
+    fn a_confirmed_pairing_persists_the_pin_and_a_relay_only_route_together() {
+        let f = Fixture::new();
+        f.journal
+            .begin_pending_routed(id(1), "srv", key_bytes(3), Some(RELAY.to_owned()))
+            .unwrap();
+        assert!(!f.journal.is_paired("srv"), "pending is not paired");
+        assert_eq!(f.journal.commit(&id(1)).unwrap(), GrantState::Committed);
+        assert!(f.journal.is_paired("srv"));
+        let PeerReachState::Present(store) = load_workspace_p2p_reach(&f.reach_path()) else {
+            panic!("the route was not persisted");
+        };
+        let reach = store.peer("srv").expect("route for srv");
+        assert!(reach.paired);
+        let text = String::from_utf8(reach.address.as_bytes().to_vec()).unwrap();
+        assert!(
+            text.contains(RELAY) && !text.contains("\"Ip\""),
+            "relay only: {text}"
+        );
+        // Reachable through the relay the operator never configured, for this peer.
+        assert!(f.dialable(3, &RelaySet::empty()));
+    }
+
+    #[test]
+    fn a_pairing_that_names_no_relay_stages_no_route_and_is_still_a_pin() {
+        let f = Fixture::new();
+        f.journal.begin_pending(id(1), "srv", key_bytes(3)).unwrap();
+        assert_eq!(f.journal.commit(&id(1)).unwrap(), GrantState::Committed);
+        assert!(!f.reach_path().exists(), "no route, no reach file");
+        assert!(!f.dialable(3, &RelaySet::empty()));
+    }
+
+    /// RR-262-7: the pin lands before the route can, so a route that cannot be
+    /// written must leave the grant short of `Committed` rather than claim a pairing
+    /// that is admitted but unreachable.
+    #[test]
+    fn a_route_that_cannot_be_staged_keeps_the_grant_uncommitted_until_repaired() {
+        let f = Fixture::new();
+        std::fs::create_dir_all(f.reach_path().parent().unwrap()).unwrap();
+        std::fs::write(f.reach_path(), "not json").unwrap();
+        f.journal
+            .begin_pending_routed(id(1), "srv", key_bytes(3), Some(RELAY.to_owned()))
+            .unwrap();
+        assert!(f.journal.commit(&id(1)).is_err());
+        assert_eq!(
+            f.journal.grant(&id(1)).unwrap().unwrap().state,
+            GrantState::Committing
+        );
+        assert!(
+            !f.journal.is_paired("srv"),
+            "not paired until both are persisted"
+        );
+        std::fs::remove_file(f.reach_path()).unwrap();
+        f.journal.recover().unwrap();
+        assert!(f.journal.is_paired("srv"));
+        assert!(f.dialable(3, &RelaySet::empty()));
+    }
+
+    #[test]
+    fn a_ticket_import_naming_the_same_relay_stays_outside_the_operators_set() {
+        let f = Fixture::new();
+        f.journal
+            .begin_pending_routed(id(1), "srv", key_bytes(3), Some(RELAY.to_owned()))
+            .unwrap();
+        f.journal.commit(&id(1)).unwrap();
+        // Another peer, pinned and reached through the same relay, but by ticket.
+        f.journal
+            .begin_pending(id(2), "other", key_bytes(5))
+            .unwrap();
+        f.journal.commit(&id(2)).unwrap();
+        let address = crate::adapters::iroh::relay_only_address(&key_bytes(5).0, RELAY).unwrap();
+        record_peer_reach(
+            &f.reach_path(),
+            &f.config_path(),
+            "other",
+            &peer(5),
+            &address,
+            1,
+        )
+        .unwrap();
+        assert!(
+            f.dialable(3, &RelaySet::empty()),
+            "the paired route is peer-scoped"
+        );
+        assert!(
+            !f.dialable(5, &RelaySet::empty()),
+            "an imported address is judged against the operator's relays, as before"
+        );
+        let configured: RelaySet = [RELAY.to_owned()].into_iter().collect();
+        assert!(f.dialable(5, &configured));
+        let _: &PeerAddress = &address;
+    }
+
+    #[test]
+    fn revoking_a_paired_peer_ends_its_route_with_its_pin() {
+        let f = Fixture::new();
+        f.journal
+            .begin_pending_routed(id(1), "srv", key_bytes(3), Some(RELAY.to_owned()))
+            .unwrap();
+        f.journal.commit(&id(1)).unwrap();
+        assert!(f.dialable(3, &RelaySet::empty()));
+        remove_peer_from_workspace_config(&f.config_path(), "srv").unwrap();
+        assert!(!f.dialable(3, &RelaySet::empty()), "no pin, no route");
+    }
+
+    #[test]
+    fn a_workspace_that_never_paired_is_asked_nothing_and_creates_nothing() {
+        let f = Fixture::new();
+        assert!(!f.journal.is_paired("srv"));
+        assert!(!f.journal.exists());
+        assert!(!f.dir.path().join(".rustain").exists());
     }
 }

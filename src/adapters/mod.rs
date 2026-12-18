@@ -44,6 +44,19 @@ pub mod noop;
 pub mod p2p_config;
 pub mod p2p_reach;
 pub mod pair_journal;
+// Story 26.2 — the pairing rendezvous: wire types, TLS scopes, the registrar and
+// publisher services, the endpoint client. Linux-only (peer credentials, the
+// suspend-inclusive clock) and only in a build that can both serve a relay and
+// speak the peer transport, so default, relay-only and p2p-only builds contain no
+// registrar.
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+pub mod pair_client;
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+pub mod pair_rendezvous;
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+pub mod pair_tls;
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+pub mod pair_wire;
 pub mod palette_registry;
 pub mod path_confinement;
 pub mod pem_tls;

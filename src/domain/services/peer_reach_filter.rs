@@ -567,6 +567,25 @@ pub enum DialableReach {
     Nothing,
 }
 
+/// The canonical relay URLs a stored reach bundle names (none for an unreadable
+/// bundle or one that names only direct sockets).
+#[must_use]
+pub fn relay_urls_of(address: &PeerAddress) -> Vec<String> {
+    serde_json::from_slice::<WireBundle>(address.as_bytes()).map_or_else(
+        |_| Vec::new(),
+        |bundle| {
+            bundle
+                .addrs
+                .into_iter()
+                .filter_map(|wire| match wire {
+                    WireTransport::Relay(url) => canonical_relay_url(&url),
+                    WireTransport::Ip(_) => None,
+                })
+                .collect()
+        },
+    )
+}
+
 /// Project a stored reach bundle onto the relays this host configured.
 ///
 /// # Why membership and ⛔ not sanitisation

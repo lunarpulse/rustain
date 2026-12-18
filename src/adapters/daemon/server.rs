@@ -34,9 +34,9 @@ pub struct CronCompletion;
 use super::attach_audience::frame_variant_name;
 use super::protocol::{
     AttachMode, AttachSnapshot, ClientFrame, ConnectionTier, DaemonFrame, FrameError,
-    MAX_FRAME_BYTES, PROTOCOL_VERSION, ProposalToken, ProtocolError, RecipientAction,
-    RecipientActionOutcome, RecipientActionTarget, RecipientReplyReceipt, ToolInputWithheld,
-    WithheldToolInput, read_frame, write_frame,
+    MAX_FRAME_BYTES, PROTOCOL_VERSION, PeerOwnerOutcome, PeerOwnerRequest, ProposalToken,
+    ProtocolError, RecipientAction, RecipientActionOutcome, RecipientActionTarget,
+    RecipientReplyReceipt, ToolInputWithheld, WithheldToolInput, read_frame, write_frame,
 };
 use super::runtime::DaemonCore;
 use crate::adapters::rap::{
@@ -596,6 +596,7 @@ impl TeamSendTestHooks {
             | DaemonFrame::SteerOutcome { .. }
             | DaemonFrame::PeerAccepted { .. }
             | DaemonFrame::PeerShareResult { .. }
+            | DaemonFrame::PeerOwnerResult { .. }
             | DaemonFrame::RecipientActionResult { .. }
             | DaemonFrame::RecipientContextState { .. }
             | DaemonFrame::Detached
@@ -1282,6 +1283,14 @@ const RECIPIENT_ITEM_REMOVED: &str = "recipient item already removed";
 #[cfg(feature = "a2a")]
 const PEER_RESPONSE_ROW_PREFIX: &str = "peer-response-";
 
+/// The live peer transport as the daemon's IPC sees it: it answers one
+/// [`PeerOwnerRequest`] at a time, bounded, and never from a writer lease.
+#[async_trait::async_trait]
+pub trait PeerOwnerPort: Send + Sync {
+    /// Act for one request.
+    async fn handle(&self, request: PeerOwnerRequest) -> PeerOwnerOutcome;
+}
+
 pub struct AttachServer {
     core: Arc<DaemonCore>,
     conversation: Arc<Mutex<Conversation>>,
@@ -1358,6 +1367,10 @@ pub struct AttachServer {
     /// Serializes card resolutions with direct replies so the node-to-turn
     /// check and append cannot race another operator connection.
     peer_reply_serial: Arc<Mutex<()>>,
+    /// The running peer transport's owner, set once by the daemon composition when
+    /// the peer listener is up (Story 26.2). Absent: owner requests are refused
+    /// and nothing is sent.
+    peer_owner: std::sync::OnceLock<Arc<dyn PeerOwnerPort>>,
     pending_consent: Option<Arc<super::consent::PendingConsentManager>>,
     pending_consent_cards:
         Arc<Mutex<std::collections::HashMap<crate::domain::models::RequestId, DaemonFrame>>>,
@@ -1974,6 +1987,7 @@ impl AttachServer {
             pending_drafts: Arc::new(super::response_modes::PendingDraftController::default()),
             peer_row_serial: Arc::new(Mutex::new(())),
             peer_reply_serial: Arc::new(Mutex::new(())),
+            peer_owner: std::sync::OnceLock::new(),
             pending_consent,
             pending_consent_cards: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pending_peer_nodes: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -2101,6 +2115,11 @@ impl AttachServer {
             .with_topics(topics),
         );
         *self.peer_delivery.write().await = Some(handler);
+    }
+
+    /// Hand the daemon the owner of its live peer transport (Story 26.2). Once.
+    pub fn set_peer_owner(&self, owner: Arc<dyn PeerOwnerPort>) -> bool {
+        self.peer_owner.set(owner).is_ok()
     }
 
     /// Clone the configured peer front door for sibling network listeners.
@@ -4279,6 +4298,30 @@ impl AttachServer {
                     .execute_peer_share(&alias, &artifact, &topic, summary)
                     .await;
                 self.send_to(conn_id, DaemonFrame::PeerShareResult { outcome })
+                    .await;
+            }
+            ClientFrame::PeerOwner { request } => {
+                // Not an operator write: no mode check, so an observer's connection
+                // carries it and no writer lease is ever needed, taken or held. The
+                // handshake already proved the host identity key (TrustedLocal), and
+                // the owner itself bounds how many of these run at once.
+                if tier != ConnectionTier::TrustedLocal {
+                    self.send_to(
+                        conn_id,
+                        DaemonFrame::Error(ProtocolError::PeerVerification(
+                            "peer transport requests are same-host trusted-local only".to_owned(),
+                        )),
+                    )
+                    .await;
+                    return false;
+                }
+                let outcome = match self.peer_owner.get() {
+                    Some(owner) => owner.handle(request).await,
+                    None => PeerOwnerOutcome::Refused {
+                        reason: crate::adapters::cli::peer::probe::no_owner_text(),
+                    },
+                };
+                self.send_to(conn_id, DaemonFrame::PeerOwnerResult { outcome })
                     .await;
             }
             ClientFrame::Attach { .. } => {
@@ -13534,6 +13577,90 @@ mod tests {
             rx.recv().await,
             Some(DaemonFrame::Error(ProtocolError::ReadOnly))
         ));
+    }
+
+    struct EchoOwner(Arc<parking_lot::Mutex<Vec<PeerOwnerRequest>>>);
+
+    #[async_trait::async_trait]
+    impl PeerOwnerPort for EchoOwner {
+        async fn handle(&self, request: PeerOwnerRequest) -> PeerOwnerOutcome {
+            self.0.lock().push(request);
+            PeerOwnerOutcome::Rendered {
+                text: "answered".to_owned(),
+                failed: false,
+            }
+        }
+    }
+
+    /// Story 26.2: the transport owner's IPC is not a writer operation. A read-only
+    /// connection (no lease) is answered, a peer-tier connection is not, and with no
+    /// owner running the answer is a refusal that says nothing was sent.
+    #[tokio::test]
+    async fn peer_owner_requests_need_no_writer_lease_and_only_a_trusted_local_connection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, mut rx, conn_id) = setup_consolidation_test(tmp.path()).await;
+        let request = PeerOwnerRequest::Probe {
+            alias: "srv".into(),
+        };
+
+        // No owner yet.
+        server
+            .handle_client_frame_tiered(
+                ClientFrame::PeerOwner {
+                    request: request.clone(),
+                },
+                AttachMode::ReadOnly,
+                ConnectionTier::TrustedLocal,
+                conn_id,
+            )
+            .await;
+        match rx.recv().await {
+            Some(DaemonFrame::PeerOwnerResult {
+                outcome: PeerOwnerOutcome::Refused { reason },
+            }) => assert!(reason.contains("nothing was sent"), "{reason}"),
+            other => panic!("expected a refusal with no owner, got {other:?}"),
+        }
+
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        assert!(server.set_peer_owner(Arc::new(EchoOwner(seen.clone()))));
+        assert!(
+            !server.set_peer_owner(Arc::new(EchoOwner(seen.clone()))),
+            "the owner is set once"
+        );
+        for mode in [AttachMode::ReadOnly, AttachMode::ReadWrite] {
+            server
+                .handle_client_frame_tiered(
+                    ClientFrame::PeerOwner {
+                        request: request.clone(),
+                    },
+                    mode,
+                    ConnectionTier::TrustedLocal,
+                    conn_id,
+                )
+                .await;
+            assert!(matches!(
+                rx.recv().await,
+                Some(DaemonFrame::PeerOwnerResult {
+                    outcome: PeerOwnerOutcome::Rendered { failed: false, .. }
+                })
+            ));
+        }
+        assert_eq!(seen.lock().len(), 2);
+
+        // A peer-tier connection (a remote, signed-envelope client) cannot use it.
+        server
+            .handle_client_frame_tiered(
+                ClientFrame::PeerOwner { request },
+                AttachMode::ReadOnly,
+                ConnectionTier::Peer,
+                conn_id,
+            )
+            .await;
+        assert!(matches!(
+            rx.recv().await,
+            Some(DaemonFrame::Error(ProtocolError::PeerVerification(_)))
+        ));
+        assert_eq!(seen.lock().len(), 2, "nothing reached the owner");
     }
 
     /// Wrap bare `MemoryFact`s into the wire `ProposedFact` shape (Story 12.2d Fork-C),

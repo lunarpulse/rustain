@@ -26,6 +26,13 @@
 
 use clap::Subcommand;
 
+pub mod pair_cli;
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+pub mod pair_local;
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+pub mod pair_publish;
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+pub mod pair_register;
 pub mod serve;
 
 use crate::infrastructure::startup::SubcommandExit;
@@ -96,11 +103,35 @@ pub enum RelayAction {
         #[arg(long)]
         open: bool,
     },
+    /// Run the pairing registrar (installed deployment; never started by default).
+    ///
+    /// The unprivileged half of one-exchange pairing: a fixed, pairing-only HTTP
+    /// route set behind your existing TLS origin. It cannot write the relay's
+    /// roster. Needs `relay pair-publish` beside it.
+    PairRegister(pair_cli::PairRegisterArgs),
+    /// Run the pairing publisher (installed deployment; never started by default).
+    ///
+    /// The root half: listens only on a Unix socket, independently verifies a
+    /// ceremony's two confirmations, and is the only writer of the relay's roster.
+    PairPublish(pair_cli::PairPublishArgs),
+    /// LOCAL ONLY, single OS user: a run-owned relay, registrar and publisher.
+    ///
+    /// Needs no privilege and installs nothing. Everything runs as you, so it is
+    /// not isolated from other processes of your account and is never the
+    /// installed or two-machine setup. Stops with Ctrl-C and removes its directory.
+    PairLocal(pair_cli::PairLocalArgs),
 }
 
 /// Dispatch a `relay` verb. Errors are reported here, inside the module the
 /// wording ceiling covers.
 pub async fn run_cli(action: &RelayAction) -> anyhow::Result<()> {
+    let pairing_exit = |code: i32| -> anyhow::Result<()> {
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(SubcommandExit(code).into())
+        }
+    };
     let RelayAction::Serve {
         http_addr,
         https_addr,
@@ -112,7 +143,15 @@ pub async fn run_cli(action: &RelayAction) -> anyhow::Result<()> {
         print_service_unit,
         admission_workspace,
         open,
-    } = action;
+    } = action
+    else {
+        return match action {
+            RelayAction::PairRegister(args) => pairing_exit(pair_cli::run_register(args).await),
+            RelayAction::PairPublish(args) => pairing_exit(pair_cli::run_publish(args).await),
+            RelayAction::PairLocal(args) => pairing_exit(pair_cli::run_local(args).await),
+            RelayAction::Serve { .. } => Ok(()),
+        };
+    };
     let args = serve::ServeArgs {
         http_addr: http_addr.clone(),
         https_addr: https_addr.clone(),

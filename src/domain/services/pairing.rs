@@ -165,6 +165,14 @@ impl Deadline {
     pub fn is_live(&self, now: &ClockReading) -> bool {
         now.boot == self.boot && now.nanos < self.expires_nanos
     }
+
+    /// How long is left, or `None` when it is dead (at or after the deadline, or
+    /// another boot).
+    #[must_use]
+    pub fn remaining(&self, now: &ClockReading) -> Option<Duration> {
+        self.is_live(now)
+            .then(|| Duration::from_nanos(self.expires_nanos - now.nanos))
+    }
 }
 
 // ─── digests, commitments, transcript, words ────────────────────────────────
@@ -212,6 +220,26 @@ pub fn commitment_message(ceremony: &CeremonyId, role: Role, commitment: &[u8; 3
 #[must_use]
 pub fn vote_message(role: Role, transcript: &[u8; 32]) -> [u8; 32] {
     digest("vote-yes", &[&role.tag(), transcript])
+}
+
+/// What the issuer signs to ask for one invitation: this origin, this
+/// registrar-chosen nonce, nothing reusable.
+#[must_use]
+pub fn mint_message(origin: &str, nonce: &[u8; 32]) -> [u8; 32] {
+    digest("mint", &[origin.as_bytes(), nonce])
+}
+
+/// What a presenter signs to prove it holds the key it presents: this ceremony,
+/// this link (by digest), this key.
+#[must_use]
+pub fn claim_message(ceremony: &CeremonyId, link: &[u8; 32], presenter: &PublicKey) -> [u8; 32] {
+    digest("claim", &[&ceremony.0, link, &presenter.0])
+}
+
+/// What a participant signs to end an undecided ceremony.
+#[must_use]
+pub fn cancel_message(ceremony: &CeremonyId, role: Role) -> [u8; 32] {
+    digest("cancel", &[&ceremony.0, &role.tag()])
 }
 
 /// Everything the three words are derived from.
@@ -270,7 +298,9 @@ pub fn words_of(transcript: &[u8; 32]) -> [&'static str; 3] {
     [0, 1, 2].map(|slot| word_list().nth(index(slot)).unwrap_or("?"))
 }
 
-fn verify(key: &PublicKey, message: &[u8], signature: &Hex<64>) -> bool {
+/// Whether `signature` is `key`'s strict Ed25519 signature over `message`.
+#[must_use]
+pub fn verify(key: &PublicKey, message: &[u8], signature: &Hex<64>) -> bool {
     VerifyingKey::from_bytes(&key.0)
         .and_then(|key| key.verify_strict(message, &Signature::from_bytes(&signature.0)))
         .is_ok()
@@ -444,6 +474,36 @@ impl Ceremony {
     #[must_use]
     pub fn issuer(&self) -> &PublicKey {
         &self.issuer
+    }
+
+    /// The origin the link names.
+    #[must_use]
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    /// When the invitation dies, on the registrar's clock.
+    #[must_use]
+    pub fn deadline(&self) -> Deadline {
+        self.deadline
+    }
+
+    /// The published commitments, issuer then presenter.
+    #[must_use]
+    pub fn commitments(&self) -> [Option<SignedCommitment>; 2] {
+        self.commitments
+    }
+
+    /// The verified openings, issuer then presenter.
+    #[must_use]
+    pub fn openings(&self) -> [Option<Hex<32>>; 2] {
+        self.openings
+    }
+
+    /// The counted votes, issuer then presenter.
+    #[must_use]
+    pub fn votes(&self) -> [Option<Vote>; 2] {
+        self.votes
     }
 
     /// The presenter bound by the first valid claim.
@@ -862,6 +922,12 @@ impl Registry {
     pub fn get_mut(&mut self, id: &CeremonyId) -> Option<&mut Ceremony> {
         self.ceremonies.get_mut(&hex::encode(id.0))
     }
+
+    /// A ceremony by ID, read-only.
+    #[must_use]
+    pub fn peek(&self, id: &CeremonyId) -> Option<&Ceremony> {
+        self.ceremonies.get(&hex::encode(id.0))
+    }
 }
 
 // ─── the endpoint's durable ledger ──────────────────────────────────────────
@@ -894,6 +960,10 @@ pub struct Grant {
     pub generation: u64,
     /// Where it stands.
     pub state: GrantState,
+    /// The one relay this peer's route needs, when the pairing named one. The route
+    /// is staged with the pin and belongs to this peer alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
     seq: u64,
 }
 
@@ -965,6 +1035,19 @@ impl EndpointLedger {
         alias: &str,
         key: PublicKey,
     ) -> Result<(), LedgerRefusal> {
+        self.begin_pending_routed(ceremony, alias, key, None)
+    }
+
+    /// [`Self::begin_pending`] for a pairing whose peer is reached through
+    /// `relay`: the route is staged together with the pin (never before it, never
+    /// without it).
+    pub fn begin_pending_routed(
+        &mut self,
+        ceremony: CeremonyId,
+        alias: &str,
+        key: PublicKey,
+        relay: Option<String>,
+    ) -> Result<(), LedgerRefusal> {
         if alias.trim().is_empty() {
             return Err(LedgerRefusal::InvalidAlias);
         }
@@ -986,6 +1069,7 @@ impl EndpointLedger {
                 key,
                 generation: self.generation,
                 state: GrantState::Pending,
+                relay,
                 seq: self.next_seq,
             },
         );
@@ -1072,6 +1156,15 @@ impl EndpointLedger {
             .filter(|g| g.state == GrantState::Committing)
             .cloned()
             .collect()
+    }
+
+    /// Whether `alias` has a committed grant: its pin and route were both
+    /// persisted by a confirmed pairing.
+    #[must_use]
+    pub fn is_paired(&self, alias: &str) -> bool {
+        self.grants
+            .values()
+            .any(|g| g.state == GrantState::Committed && g.alias == alias)
     }
 
     /// One grant by ID.
