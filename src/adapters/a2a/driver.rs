@@ -354,7 +354,14 @@ fn bind_requested_task(
     let has_state = result
         .pointer("/status/state")
         .is_some_and(serde_json::Value::is_string);
-    if !has_state || result.get("kind").and_then(serde_json::Value::as_str) == Some("message") {
+    // An absent `kind` stays accepted (0.3 compatibility); a present one must be
+    // the string "task". Any other kind, with a matching id and a terminal state,
+    // is still not a task.
+    let task_kind = match result.get("kind") {
+        None => true,
+        Some(kind) => kind.as_str() == Some("task"),
+    };
+    if !has_state || !task_kind {
         return Err(A2aError::MalformedResponse {
             reason: "the answer to a task get or cancel is not a task".to_owned(),
         });
@@ -656,6 +663,10 @@ pub struct A2aDelegationRuntime {
     clock: Arc<dyn crate::domain::clock::Clock>,
     /// Story 26.6 — the bound of one task observation beside a receipt.
     observe_policy: super::observe::ObservePolicy,
+    /// How many observers this runtime ever spawned: the structural witness
+    /// that an opted-out peer or an item-bearing first answer starts none.
+    #[cfg(any(test, feature = "test-instrumentation"))]
+    observers_started: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// One own task dispatch: peer/origin correlation and the hash of the text it
@@ -835,6 +846,8 @@ impl A2aDelegationRuntime {
             recorded_action_ids: Arc::new(tokio::sync::Mutex::new(None)),
             clock: Arc::new(crate::domain::clock::SystemClock::default()),
             observe_policy: super::observe::ObservePolicy::default(),
+            #[cfg(any(test, feature = "test-instrumentation"))]
+            observers_started: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -844,6 +857,9 @@ impl A2aDelegationRuntime {
     /// this. The observer holds its own copy of the one selected transport, so
     /// it polls in the dialect the send used and nowhere else.
     pub(crate) fn observe_task(&self, transport: &TaskClient, first: TaskSnapshot, alias: &str) {
+        #[cfg(any(test, feature = "test-instrumentation"))]
+        self.observers_started
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         tokio::spawn(super::observe::observe(
             transport.duplicate(),
             first,
@@ -851,6 +867,13 @@ impl A2aDelegationRuntime {
             self.event_tx.clone(),
             self.observe_policy,
         ));
+    }
+
+    /// Observers spawned so far (witness only).
+    #[cfg(any(test, feature = "test-instrumentation"))]
+    pub(crate) fn observers_started(&self) -> usize {
+        self.observers_started
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Supply the journal's read side for the board's dispatch-ledger probe

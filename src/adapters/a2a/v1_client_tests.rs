@@ -1481,3 +1481,196 @@ async fn the_selection_is_made_once_at_discovery_and_retained() {
     other.url = Some("http://127.0.0.1:9/elsewhere".to_owned());
     assert_eq!(client.endpoint_for(&other).unwrap(), first);
 }
+
+// ── Review round 2 ──────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_reply_of_another_kind_is_no_task_for_get_and_cancel_in_both_dialects() {
+    // SEC-04 remainder. A present `kind` must be "task"; an absent one stays
+    // accepted (0.3 compatibility). Another kind with the right id and a terminal
+    // state is no task, and it ends a watch as unknown.
+    let legacy = peer_serving(
+        |origin| legacy_card(&format!("{origin}/rpc")).to_string(),
+        move |seen| match seen.rpc_method().as_deref() {
+            Some("message/send") => rpc_ok(seen, legacy_task("t-1", "working")),
+            Some("tasks/get" | "tasks/cancel") => rpc_ok(
+                seen,
+                json!({"kind": "status-update", "id": "t-1", "contextId": "c",
+                       "status": {"state": "completed"}}),
+            ),
+            _ => rpc_err(seen, -32601, "no such method"),
+        },
+    )
+    .await;
+    let native = peer_serving(
+        |origin| native_card(&format!("{origin}/rpc")).to_string(),
+        move |seen| match seen.rpc_method().as_deref() {
+            Some("SendMessage") => send_task(seen, "t-1", "TASK_STATE_WORKING"),
+            _ => rpc_ok(
+                seen,
+                json!({"kind": "status-update", "id": "t-1", "contextId": "c",
+                       "status": {"state": "TASK_STATE_COMPLETED"}}),
+            ),
+        },
+    )
+    .await;
+    // Control: no `kind` at all is a legacy task.
+    let kindless = peer_serving(
+        |origin| legacy_card(&format!("{origin}/rpc")).to_string(),
+        |seen| {
+            rpc_ok(
+                seen,
+                json!({"id": "t-1", "contextId": "c", "status": {"state": "working"}}),
+            )
+        },
+    )
+    .await;
+    let mut rig = boot(vec![
+        spec("legacy", &legacy.origin, false),
+        spec("native", &native.origin, true),
+        spec("watched", &legacy.origin, true),
+        spec("kindless", &kindless.origin, false),
+    ])
+    .await;
+    for alias in ["legacy", "native", "watched"] {
+        let transport = transport(&rig, alias).await;
+        assert!(transport.tasks_get("t-1").await.is_err(), "{alias} get");
+        assert!(
+            transport.tasks_cancel("t-1").await.is_err(),
+            "{alias} cancel"
+        );
+    }
+    let transport_ok = transport(&rig, "kindless").await;
+    assert!(
+        transport_ok.tasks_get("t-1").await.is_ok(),
+        "an absent kind is accepted"
+    );
+    assert!(transport_ok.tasks_cancel("t-1").await.is_ok());
+    assert_eq!(
+        rig.send("watched", "go").await,
+        RecipientOutcome::AcceptedWithoutItem
+    );
+    assert!(rig.next_notice().await.contains("working ("));
+    let last = rig.next_notice().await;
+    assert!(
+        last.contains("outcome unknown") && !last.contains("completed"),
+        "{last}"
+    );
+}
+
+#[tokio::test]
+async fn a_pinned_legacy_card_with_a_repeated_member_name_is_refused() {
+    // Round-1 finding SEC-05, as it reaches an UNOPTED 0.3 peer: the shared card
+    // verifier refuses a repeated member name at any depth, so a pinned legacy
+    // card that used to verify under last-name-wins parsing is now refused. The
+    // wire bytes to a well-formed peer are unchanged; this is a hardening refusal.
+    let key = signer();
+    let signed = key.sign(&legacy_card("http://127.0.0.1:1/rpc"));
+    let repeated = signed.replacen('{', "{\"name\":\"EVIL\",", 1);
+    assert_ne!(repeated, signed);
+    let good = peer_serving(
+        {
+            let signed = signed.clone();
+            move |_| signed.clone()
+        },
+        |seen| rpc_err(seen, -32603, "x"),
+    )
+    .await;
+    let bad = peer_serving(move |_| repeated.clone(), |seen| rpc_err(seen, -32603, "x")).await;
+    let rig = boot(vec![
+        spec("good", &good.origin, false).with_pinned_key(Some(key.pin())),
+        spec("bad", &bad.origin, false).with_pinned_key(Some(key.pin())),
+    ])
+    .await;
+    assert!(
+        rig.ready("good").await,
+        "control: the same card without the repeat verifies"
+    );
+    assert!(!rig.ready("bad").await, "a repeated member name is refused");
+}
+
+#[tokio::test]
+async fn a_legacy_get_or_cancel_reply_for_another_task_or_kind_is_refused() {
+    // Round-1 findings CE-01/SEC-03/SEC-04, as they reach an UNOPTED 0.3 peer:
+    // the answer to tasks/get and tasks/cancel must be a task, of the requested
+    // id. A legacy peer that answered something else used to be believed.
+    let peer = peer_serving(
+        |origin| legacy_card(&format!("{origin}/rpc")).to_string(),
+        |seen| {
+            let asked = seen.json()["params"]["id"].as_str().unwrap_or_default().to_owned();
+            match asked.as_str() {
+                "right" => rpc_ok(seen, legacy_task("right", "completed")),
+                "no-kind" => rpc_ok(seen, json!({"id": "no-kind", "status": {"state": "completed"}})),
+                "other-id" => rpc_ok(seen, legacy_task("someone-else", "completed")),
+                "other-kind" => rpc_ok(
+                    seen,
+                    json!({"kind": "message", "id": "other-kind", "status": {"state": "completed"}}),
+                ),
+                _ => rpc_err(seen, -32001, "Task not found"),
+            }
+        },
+    )
+    .await;
+    let rig = boot(vec![spec("legacy", &peer.origin, false)]).await;
+    let transport = transport(&rig, "legacy").await;
+    for id in ["right", "no-kind"] {
+        assert!(transport.tasks_get(id).await.is_ok(), "control {id}");
+        assert!(transport.tasks_cancel(id).await.is_ok(), "control {id}");
+    }
+    for id in ["other-id", "other-kind"] {
+        assert!(transport.tasks_get(id).await.is_err(), "{id} get");
+        assert!(transport.tasks_cancel(id).await.is_err(), "{id} cancel");
+    }
+}
+
+#[tokio::test]
+async fn an_opted_out_peer_and_an_item_bearing_answer_never_start_an_observer() {
+    // CE-06 remainder, structural: the observer is counted where it is spawned,
+    // so "never started" is read from a counter, not from a quiet interval.
+    let working_legacy = peer_serving(
+        |origin| legacy_card(&format!("{origin}/rpc")).to_string(),
+        |seen| rpc_ok(seen, legacy_task("t-legacy", "working")),
+    )
+    .await;
+    let item_bearing = peer_serving(
+        |origin| native_card(&format!("{origin}/rpc")).to_string(),
+        |seen| {
+            rpc_ok(
+                seen,
+                json!({"task": {"id": "t-item", "contextId": "c",
+                                "status": {"state": "TASK_STATE_WORKING"},
+                                "metadata": {"x-rustain-item-id": "ri_abcdefghijklmnopqrstuvwxyz012345"}}}),
+            )
+        },
+    )
+    .await;
+    let item_less = peer_serving(
+        |origin| native_card(&format!("{origin}/rpc")).to_string(),
+        |seen| send_task(seen, "t-plain", "TASK_STATE_WORKING"),
+    )
+    .await;
+    let rig = boot(vec![
+        spec("opted-out", &working_legacy.origin, false),
+        spec("item", &item_bearing.origin, true),
+        spec("plain", &item_less.origin, true),
+    ])
+    .await;
+    let started = || rig.egress.runtime().observers_started();
+    assert_eq!(
+        rig.send("opted-out", "go").await,
+        RecipientOutcome::AcceptedWithoutItem
+    );
+    assert_eq!(
+        started(),
+        0,
+        "a peer that is not opted in is never observed"
+    );
+    assert_eq!(rig.send("item", "go").await, RecipientOutcome::Delivered);
+    assert_eq!(started(), 0, "an item-bearing send is never observed");
+    // Positive control: the counter does move for an opted-in, item-less task.
+    assert_eq!(
+        rig.send("plain", "go").await,
+        RecipientOutcome::AcceptedWithoutItem
+    );
+    assert_eq!(started(), 1);
+}

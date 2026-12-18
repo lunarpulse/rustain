@@ -1578,6 +1578,7 @@ dialects, chosen per request by `A2A-Version`:
   `Message` models require them and the 0.3.24 reference SDK refuses a task without
   them. A client that is strict about unknown members or compares whole answers will
   see these additions. With `allowV1` off none of this applies.
+- **What stays the same, exactly, with `allowV1` off (listener and peers).** Every byte on the wire and every well-formed exchange is unchanged. Two hardening refusals from Story 26.6 apply to the 0.3 path as well and are not opt-in: (a) a pinned card whose JSON repeats an object member name (at any depth) is refused, where it used to verify under last-name-wins parsing; (b) a `tasks/get` or `tasks/cancel` reply is believed only if it is a task (a present `kind` must be `"task"`; an absent `kind` is still accepted) with the id that was asked for; a reply for another id or of another kind is an error and no state is applied.
 - **Limits.** The 1.0 answers are always tasks (never a bare message); `CancelTask` on an
   already finished task returns that task rather than the spec's not-cancelable error,
   as `tasks/cancel` does. No streaming, REST or gRPC.

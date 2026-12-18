@@ -229,9 +229,10 @@ def test_an_immediate_task_and_a_message_answer_are_not_observed(peer_kind, tmp_
         _wait(lambda: watch.seen("accepted"), lambda: "\n---\n".join(watch.screens[-2:]))
         _command(tui, "/team send ref answer")
         _wait(lambda: peer.texts_received() == ["now", "answer"], tui.get_screen_text)
-        # A third send is a full round trip through the same event path as any
-        # observation notice, so once the peer has it, a notice for the first two
-        # would already have been shown. No wall-clock settle.
+        # The structural witness that no observer starts for an immediate task or a
+        # message answer is the Rust counter (`an_opted_out_peer_and_an_item_bearing_
+        # answer_never_start_an_observer`); this screen check is bounded evidence only:
+        # a third send is not an ordering barrier for a spawned observer.
         _command(tui, "/team send ref answer")
         _wait(lambda: peer.texts_received() == ["now", "answer", "answer"], tui.get_screen_text)
         watch.poll()
