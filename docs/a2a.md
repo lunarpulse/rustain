@@ -35,7 +35,7 @@ Create `.rustain/a2a.json` in the workspace:
 }
 ```
 
-Workspace entries override profile entries with the same peer ID. Peer IDs must be non-empty and cannot contain `__`, which is reserved by the `a2a::<peer>::<skill>` capability name.
+Workspace entries override profile entries with the same peer ID for non-authority fields (URL, `auth`); the profile's `pinned_key`, `ca_cert` and `allow_v1` are kept (see "Talking to A2A 1.0 peers"). Peer IDs must be non-empty and cannot contain `__`, which is reserved by the `a2a::<peer>::<skill>` capability name.
 
 Profile configuration uses the active profile's tools config:
 
@@ -1158,16 +1158,29 @@ When the transparency log holds rows newer than your last visit, the right edge 
 ## Talking to A2A 1.0 peers (`allowV1`, Story 26.6)
 
 Rustain speaks A2A 0.3 to every peer unless you say otherwise. To talk to a peer
-that serves the native A2A 1.0 JSON-RPC dialect, opt that peer in:
+that serves the native A2A 1.0 JSON-RPC dialect, opt that peer in **in your user
+profile**:
 
-```json
-{ "agents": { "reviewer": { "url": "https://reviewer.example", "allowV1": true } } }
+```toml
+[tools.config.a2a.reviewer]
+url = "https://reviewer.example"
+allow_v1 = true
 ```
 
-In a profile the table key is `allow_v1 = true`. The setting is read at startup
-from your roster or profile only; a card, header or task can never turn it on,
-and a value that is not a boolean is a configuration error. Without it nothing
-changes: the card request, the send, its receipt and every refusal are today's.
+The setting is read at startup from your user profile only (D-133). A workspace
+`.rustain/a2a.json` is a file a cloned repository or an agent can write, so it can
+never turn `allowV1` on: a roster entry there that carries `allowV1` (or
+`allow_v1`) is ignored and one notice says so at load, without quoting the file.
+A card, header or task can never turn it on either, and a profile value that is
+not a boolean is a configuration error. Without it nothing changes: the card
+request, the send, its receipt and every refusal are today's.
+
+**Pins and trust anchors are the profile's too.** A same-alias entry in
+`.rustain/a2a.json` can still change non-authority fields (for example the URL or
+`auth`), but it can never remove or replace the `pinned_key`, the `ca_cert` or the
+`allow_v1` the profile fixed for that alias; the profile's values are kept and one
+notice says a workspace entry tried. A workspace entry for an alias the profile
+does not pin may still add a pin of its own: a pin only narrows trust.
 
 **Discovery and selection.** An opted-in peer's card is requested with
 `A2A-Version: 1.0`. After the usual trust check (a pinned peer's signature must
@@ -1312,7 +1325,6 @@ The `server` block of `.rustain/a2a.json`:
 | `peerKeys` / `peer_keys` | map of env var **name** to a roster alias, or to `{ "peer": "<alias>", "adoptPreBinding": bool }` (`adopt_pre_binding`, default `false`) | Binds an inbound API key to one **pinned** roster peer. Several names may bind one alias. A name is either bound here or unbound in `apiKeyEnv`/`apiKeys`, never both. See *Binding API keys to pinned peers* |
 | `requirePeerBinding` / `require_peer_binding` | `false` (default), `true` | Startup validation: every configured key must be bound in `peerKeys`, so no unbound caller can exist |
 | `threadReads` / `thread_reads` | `off` (default), `credential-scoped` | Thread and follow-up access for legacy items from API-key callers |
-| `allowV1` / `allow_v1` | `false` (default), `true` | Serve A2A 1.0 beside 0.3 on this listener. See *Serving A2A 1.0 beside 0.3*. Independent of any roster peer's `allowV1` |
 | `advertisedHost` / `advertised_host` | public `host[:port]` authority | Authority published in the AgentCard. Required for `0.0.0.0` or `::` binds |
 | `tls.cert` / `tls.key` | workspace-relative PEM paths | Certificate chain and private key |
 
@@ -1533,14 +1545,17 @@ is not implemented (`DF-18-1-HOSTRECONCILE`).
 - **Batch arrays are not supported**; send one request object per HTTP POST.
 - The interface speaks A2A 0.3, and the AgentCard advertises 0.3. An absent or empty `A2A-Version` (header, or query parameter when the header is absent or empty) means 0.3, and a valid patch component is ignored. Any other or malformed version returns JSON-RPC `-32009` over HTTP 200, and this is answered even for a notification. (With `server.allowV1` the interface also serves 1.0; see below.)
 
-### Serving A2A 1.0 beside 0.3 (`server.allowV1`, Story 26.6)
+### Serving A2A 1.0 beside 0.3 (`a2a_server.allow_v1`, Story 26.6)
 
-Off by default and read only from the `server` block at startup; a card, header or
-task can never turn it on, and a roster peer's `allowV1` does not touch the
-listener. With it off the listener's card, its refusals (a `1.0` request is `-32009`)
-and every byte of an answer are exactly as above.
+Off by default and read only from your **user profile** at startup
+(`[tools.config.a2a_server]` with `allow_v1 = true`, D-133); a `server.allowV1` in
+the workspace `.rustain/a2a.json` is never read (one startup notice says it is
+ignored), and a card, header or task can never turn it on. A roster peer's
+`allow_v1` does not touch the listener. With it off the listener's card, its
+refusals (a `1.0` request is `-32009`) and every byte of an answer are exactly as
+above.
 
-With `"allowV1": true` the same listener, endpoint and credentials serve both
+With `allow_v1 = true` the same listener, endpoint and credentials serve both
 dialects, chosen per request by `A2A-Version`:
 
 - **Discovery.** `GET /.well-known/agent-card.json` with `A2A-Version: 1.0` returns a

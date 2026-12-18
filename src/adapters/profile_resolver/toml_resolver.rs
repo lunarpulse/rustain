@@ -330,8 +330,25 @@ impl TomlProfileResolver {
             path: config_dir.join(format!("{active_name}.toml")),
             reason: error.to_string(),
         })?;
-        let mut a2a_peers =
-            crate::adapters::a2a::config::merge_a2a_specs(workspace_a2a, profile_a2a);
+        let (mut a2a_peers, a2a_merge_notices) =
+            crate::adapters::a2a::config::merge_a2a_specs_with_notices(workspace_a2a, profile_a2a);
+        // D-133: `allowV1` and the listener switch come from the profile only. A
+        // workspace file that carries them is told so once, without quoting it.
+        let mut mcp_config_notices: Vec<String> =
+            crate::adapters::a2a::config::workspace_ignored_authority_notices(&a2a_path);
+        mcp_config_notices.extend(a2a_merge_notices);
+        resolved.a2a_server_allow_v1 =
+            crate::adapters::a2a::config::extract_profile_a2a_server_allow_v1(
+                resolved
+                    .selection
+                    .dimensions
+                    .get(&crate::domain::models::PortDimension::Tools)
+                    .and_then(|reference| reference._config.as_ref()),
+            )
+            .map_err(|error| ProfileError::Parse {
+                path: config_dir.join(format!("{active_name}.toml")),
+                reason: error.to_string(),
+            })?;
         // Story 19.14 `A27`: the anchor path is resolved once, here, against the
         // root that located `a2a.json` — for workspace AND profile peers.
         // ⛔ Never in the A2A client adapter's constructor, which has no root and
@@ -346,8 +363,6 @@ impl TomlProfileResolver {
         register_profile_credential_names(&resolved);
 
         // Story 9.1: Parse MCP server configs from workspace + profile
-        #[allow(unused_mut)]
-        let mut mcp_config_notices: Vec<String> = Vec::new();
         #[cfg(feature = "mcp")]
         {
             let workspace_mcp_path = std::env::current_dir()

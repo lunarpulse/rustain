@@ -1,7 +1,7 @@
 """Story 26.6 slice 2: the operator's `/team send` to native A2A 1.0 peers, in a PTY.
 
 Front door: the real `rustain` binary (built with ``--features a2a``), a roster
-entry with ``allowV1``, the typed ``/team send <alias> <text>`` command. The peer
+entry with ``allowV1`` in the user profile, the typed ``/team send <alias> <text>`` command. The peer
 is either the stdlib stand-in (captured shapes, hermetic) or the official Python
 SDK 1.4.1 peer (``RUSTAIN_A2A_V1_REFERENCE_PYTHON`` = an interpreter with
 ``a2a-sdk[http-server,signing]==1.4.1`` and uvicorn). The lying-hybrid proof can only
@@ -106,6 +106,37 @@ class _Watch:
         return any(needle in screen for screen in self.screens)
 
 
+def _profile_roster(agents: dict) -> str:
+    """The user profile that holds the roster's authority settings (D-133).
+
+    ``allowV1`` and pins are read from the user profile only: a workspace
+    ``.rustain/a2a.json`` that carries them is ignored with a notice. The profile is the
+    built-in ``coding`` one plus one ``[tools.config.a2a.<alias>]`` table per peer."""
+    lines = [
+        'name = "coding"',
+        'extends = "base"',
+        "[persona]", 'adapter = "coding"',
+        "[memory]", 'adapter = "project-scoped"',
+        "[session]", 'adapter = "workspace"',
+        "[tools]", 'adapter = "composite"',
+        "[overrides]", "default_plan_mode = false",
+    ]
+    for alias, agent in agents.items():
+        lines += [f"[tools.config.a2a.{alias}]", f"url = {json.dumps(agent['url'])}"]
+        if agent.get("allowV1"):
+            lines.append("allow_v1 = true")
+        pin = agent.get("pinnedKey")
+        if pin:
+            lines += [f"[tools.config.a2a.{alias}.pinned_key]"]
+            lines += [f"{key} = {json.dumps(value)}" for key, value in pin.items()]
+    return "\n".join(lines) + "\n"
+
+
+def _write_profile_roster(config: Path, agents: dict) -> None:
+    (config / "profiles").mkdir(parents=True, exist_ok=True)
+    (config / "profiles" / "coding.toml").write_text(_profile_roster(agents))
+
+
 def _start(stack: ExitStack, tmp_path: Path, request, agents: dict):
     binary = Path(os.environ.get("RUSTAIN_TUI_BINARY", harness.BINARY)).resolve()
     sender = tmp_path / "sender"
@@ -124,7 +155,7 @@ def _start(stack: ExitStack, tmp_path: Path, request, agents: dict):
             ignore=shutil.ignore_patterns("*.sock", ".env")))
     (sender / ".env").write_text("")
     (sender / ".rustain").mkdir()
-    (sender / ".rustain/a2a.json").write_text(json.dumps({"agents": agents}))
+    _write_profile_roster(sender / ".rustain", agents)
     tui = stack.enter_context(RustainTUI(
         build=False, binary=binary, workspace=sender, allowed_tools=[],
         env_overrides={**stub.env("sender", home), "RUSTAIN_DATA_DIR": str(data / "sender"),
@@ -312,7 +343,9 @@ def test_an_attached_operator_sees_the_same_native_task_observation(tmp_path, re
         scene.write_text(json.dumps({"scene": "26-6-attached", "personas": {"sender": {"turns": []}}}))
         stub = stack.enter_context(SceneStub(scene, tmp_path / "requests.jsonl"))
         workspace, config, env = _world(tmp_path, "sender", stub, evidence)
-        (config / "a2a.json").write_text(json.dumps({"agents": {"ref": {"url": peer.origin, "allowV1": True}}}))
+        _write_profile_roster(config, {"ref": {"url": peer.origin, "allowV1": True}})
+        # The profile must live outside every root the agent can write.
+        env["RUSTAIN_CONFIG_DIR"] = harness.operator_config_copy(config)
         logfile = evidence / "daemon.log"
         log = stack.enter_context(logfile.open("w"))
         daemon = subprocess.Popen([str(binary), "daemon", "start", "--foreground"], cwd=workspace, env=env,

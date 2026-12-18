@@ -284,7 +284,8 @@ struct ServerState {
 /// The default is today's listener: 0.3 only, every byte unchanged.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ListenerOptions {
-    /// Serve A2A 1.0 beside 0.3 (`server.allowV1` in `.rustain/a2a.json`).
+    /// Serve A2A 1.0 beside 0.3 (the user profile's `a2a_server.allow_v1`, D-133;
+    /// never a workspace file).
     pub allow_v1: bool,
 }
 
@@ -3195,6 +3196,10 @@ fn json_response(value: &impl Serialize, status: StatusCode) -> Response {
 /// composed behind it (`rustain daemon start --serve-a2a=…`, or the standalone
 /// path once it has built its core). `roster` is the active profile's resolved
 /// A2A roster (Story 19.18d `A17`): `server.peerKeys` binds keys against it.
+/// `allow_v1` is the user profile's listener switch (D-133, Story 26.6): the
+/// caller passes `ResolvedProfile::a2a_server_allow_v1`; no workspace file can
+/// turn it on.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     addr: String,
     app_config: AppConfig,
@@ -3202,6 +3207,7 @@ pub async fn run(
     runtime: Option<Arc<dyn InboundPeerRuntime>>,
     transparency: Arc<TransparencySink>,
     roster: Vec<A2aPeerSpec>,
+    allow_v1: bool,
     ready: Option<oneshot::Sender<Result<(), String>>>,
 ) -> anyhow::Result<()> {
     let mut ready = ready;
@@ -3212,6 +3218,7 @@ pub async fn run(
         runtime,
         transparency,
         &roster,
+        allow_v1,
         &mut ready,
     )
     .await;
@@ -3379,11 +3386,15 @@ async fn run_inner(
     runtime: Option<Arc<dyn InboundPeerRuntime>>,
     transparency: Arc<TransparencySink>,
     roster: &[A2aPeerSpec],
+    allow_v1: bool,
     ready: &mut Option<oneshot::Sender<Result<(), String>>>,
 ) -> anyhow::Result<()> {
-    let server_config = super::config::parse_workspace_a2a_server_config(
-        &crate::infrastructure::paths::workspace_a2a_config_path(&workspace),
-    )?;
+    let a2a_config_path = crate::infrastructure::paths::workspace_a2a_config_path(&workspace);
+    // D-133: a workspace `allowV1` is never read; say so once at startup.
+    for line in super::config::workspace_ignored_authority_notices(&a2a_config_path) {
+        tracing::warn!("{line}");
+    }
+    let server_config = super::config::parse_workspace_a2a_server_config(&a2a_config_path)?;
     let policy = server_config
         .as_ref()
         .map(|config| config.admission)
@@ -3391,7 +3402,6 @@ async fn run_inner(
     let advertised_host = server_config
         .as_ref()
         .and_then(|config| config.advertised_host.clone());
-    let allow_v1 = server_config.as_ref().is_some_and(|config| config.allow_v1);
 
     // Story 19.18d `A16` — the one production resolver: names → roster
     // validation (`R1`–`R5`) → values → digest slots. `env_var_trimmed` is the

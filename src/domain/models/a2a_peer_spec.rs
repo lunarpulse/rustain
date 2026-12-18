@@ -100,8 +100,9 @@ pub struct A2aPeerSpec {
     pub ca_cert: Option<PathBuf>,
     pub source: A2aPeerSource,
     /// Story 26.6: this peer may be spoken to in the native A2A 1.0 dialect.
-    /// A startup setting only (`agents.<id>.allowV1`, `allow_v1` in a profile
-    /// table): ⛔ no card, header or task can turn it on. Off is today's wire.
+    /// A startup setting of the user profile only (`allow_v1` in a profile
+    /// `[tools.config.a2a.<id>]` table; D-133): ⛔ no card, header, task or
+    /// workspace file can turn it on. Off is today's wire.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_v1: bool,
 }

@@ -443,23 +443,37 @@ fn state_of(task: &Value) -> &str {
 
 #[tokio::test]
 async fn existing_roster_and_listener_stay_legacy_until_independently_enabled() {
-    // The setting is read from the workspace config, absent or false is off,
-    // and it is independent of any roster peer's `allowV1`.
+    // D-133 (2026-12-18): the switch is read from the USER PROFILE only
+    // (`[tools.config.a2a_server] allow_v1`), absent or false is off, and it is
+    // independent of any roster peer's `allow_v1`. A workspace `a2a.json` that
+    // carries `allowV1` (listener or peer) is never read.
+    use rustain::adapters::a2a::config::{
+        extract_profile_a2a_server_allow_v1, workspace_ignored_authority_notices,
+    };
+    let profile = |text: &str| {
+        let value: toml::Value = toml::from_str(text).unwrap();
+        extract_profile_a2a_server_allow_v1(Some(&value)).unwrap()
+    };
+    assert!(!profile(""));
+    assert!(!profile("[a2a_server]\nadmission = \"allow\"\n"));
+    assert!(!profile("[a2a_server]\nallow_v1 = false\n"));
+    assert!(profile("[a2a_server]\nallow_v1 = true\n"));
+    assert!(profile("[a2a_server]\nallowV1 = true\n"));
+    assert!(
+        !profile("[a2a.p]\nurl = \"https://p.example/a2a\"\nallow_v1 = true\n"),
+        "a roster peer's allow_v1 never turns the listener on"
+    );
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a2a.json");
-    let parse = |text: &str| {
-        std::fs::write(&path, text).unwrap();
-        rustain::adapters::a2a::config::parse_workspace_a2a_server_config(&path)
-            .unwrap()
-            .unwrap()
-    };
-    assert!(!parse(r#"{"server":{"admission":"allow"}}"#).allow_v1);
-    assert!(!parse(r#"{"server":{"allowV1":false}}"#).allow_v1);
-    assert!(parse(r#"{"server":{"allowV1":true}}"#).allow_v1);
-    assert!(
-        !parse(r#"{"agents":{"p":{"url":"https://p.example/a2a","allowV1":true}},"server":{}}"#)
-            .allow_v1,
-        "a roster peer's allowV1 never turns the listener on"
+    std::fs::write(&path, r#"{"server":{"admission":"allow","allowV1":true}}"#).unwrap();
+    let config = rustain::adapters::a2a::config::parse_workspace_a2a_server_config(&path)
+        .unwrap()
+        .unwrap();
+    assert_eq!(config.admission, A2aAdmissionPolicy::Allow);
+    assert_eq!(
+        workspace_ignored_authority_notices(&path).len(),
+        1,
+        "the ignored workspace switch is reported, once"
     );
 
     // Off: the listener's bytes and refusals are exactly today's.
@@ -1699,29 +1713,53 @@ async fn both_reference_clients_discover_and_drive_the_same_rustain_server() {
     h.stop().await;
 }
 
+/// D-133: the listener's `allow_v1` is a user-profile setting. Writes the profile
+/// `listenerv1` (the built-in coding dimensions plus `[tools.config.a2a_server]`)
+/// into `env`'s operator config and returns its name for `--profile`.
+fn listener_v1_profile(env: &common::daemon_proc::Env) -> &'static str {
+    env.write_profile(
+        "listenerv1",
+        &format!(
+            "{}\n[tools.config.a2a_server]\nallow_v1 = true\n",
+            common::daemon_proc::profile_toml("listenerv1", "coding", None)
+        ),
+    );
+    "listenerv1"
+}
+
 // ── AC1/AC5: startup through the built binary and its workspace config ──────
 
 #[tokio::test]
-async fn the_built_binary_reads_server_allow_v1_from_the_workspace_config() {
+async fn the_built_binary_reads_server_allow_v1_from_the_user_profile_only() {
     use common::daemon_proc::{Env, Stub, poll_until};
 
-    for allow_v1 in [false, true] {
+    // (workspace file sets allowV1, user profile sets allow_v1, listener serves 1.0)
+    // D-133: the hostile case (workspace only) must stay on today's 0.3 bytes.
+    for (workspace_allow_v1, profile_allow_v1) in [(false, false), (true, false), (false, true)] {
+        let allow_v1 = profile_allow_v1;
         let stub = Stub::start().await;
         let env = Env::new(&stub);
         std::fs::create_dir_all(env.workspace.join(".rustain")).unwrap();
-        let config = if allow_v1 {
+        let config = if workspace_allow_v1 {
             r#"{"server":{"admission":"allow","allowV1":true}}"#
         } else {
             r#"{"server":{"admission":"allow"}}"#
         };
         std::fs::write(env.workspace.join(".rustain/a2a.json"), config).unwrap();
+        let profile_args: Vec<&str> = if profile_allow_v1 {
+            vec!["--profile", listener_v1_profile(&env)]
+        } else {
+            Vec::new()
+        };
         let port = {
             let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             probe.local_addr().unwrap().port()
         };
         let address = format!("127.0.0.1:{port}");
         let flag = format!("--serve-a2a={address}");
-        let mut listener = env.spawn(&[flag.as_str()], false);
+        let mut listener_args = profile_args.clone();
+        listener_args.push(flag.as_str());
+        let mut listener = env.spawn(&listener_args, false);
         let client = reqwest::Client::new();
         let base = format!("http://{address}");
         poll_until(
@@ -1810,9 +1848,10 @@ async fn the_real_daemon_gives_both_dialects_the_same_admission_and_runs_nothing
         std::fs::create_dir_all(env.workspace.join(".rustain")).unwrap();
         std::fs::write(
             env.workspace.join(".rustain/a2a.json"),
-            format!(r#"{{"server":{{"admission":"{policy}","allowV1":true}}}}"#),
+            format!(r#"{{"server":{{"admission":"{policy}"}}}}"#),
         )
         .unwrap();
+        let profile = listener_v1_profile(&env);
         let port = {
             let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             probe.local_addr().unwrap().port()
@@ -1820,7 +1859,17 @@ async fn the_real_daemon_gives_both_dialects_the_same_admission_and_runs_nothing
         let address = format!("127.0.0.1:{port}");
         let flag = format!("--serve-a2a={address}");
         let mut daemon = DaemonProc {
-            proc: env.spawn(&[flag.as_str(), "daemon", "start", "--foreground"], false),
+            proc: env.spawn(
+                &[
+                    "--profile",
+                    profile,
+                    flag.as_str(),
+                    "daemon",
+                    "start",
+                    "--foreground",
+                ],
+                false,
+            ),
         };
         daemon.wait_ready(&env, Duration::from_secs(60)).await;
         poll_until(Duration::from_secs(60), "the A2A listener", || {
@@ -1964,9 +2013,10 @@ async fn an_approved_native_task_runs_on_the_real_daemon_and_its_result_is_fetch
     std::fs::create_dir_all(env.workspace.join(".rustain")).unwrap();
     std::fs::write(
         env.workspace.join(".rustain/a2a.json"),
-        r#"{"server":{"admission":"ask","allowV1":true}}"#,
+        r#"{"server":{"admission":"ask"}}"#,
     )
     .unwrap();
+    let profile = listener_v1_profile(&env);
     // Drafted replies run a real model turn (the default mode parks without one).
     std::fs::write(
         env.workspace.join(".rustain/a2a-interaction.toml"),
@@ -1980,7 +2030,17 @@ async fn an_approved_native_task_runs_on_the_real_daemon_and_its_result_is_fetch
     let address = format!("127.0.0.1:{port}");
     let flag = format!("--serve-a2a={address}");
     let mut daemon = DaemonProc {
-        proc: env.spawn(&[flag.as_str(), "daemon", "start", "--foreground"], false),
+        proc: env.spawn(
+            &[
+                "--profile",
+                profile,
+                flag.as_str(),
+                "daemon",
+                "start",
+                "--foreground",
+            ],
+            false,
+        ),
     };
     daemon.wait_ready(&env, Duration::from_secs(60)).await;
     poll_until(Duration::from_secs(60), "the A2A listener", || {

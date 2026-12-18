@@ -1462,6 +1462,9 @@ pub async fn run() -> Result<()> {
                 ),
             );
         }
+        let a2a_server_allow_v1 = resolved_profile
+            .as_ref()
+            .is_some_and(|profile| profile.a2a_server_allow_v1);
         let a2a_peers = active_a2a_roster(resolved_profile);
         // 18.9b-a review patch — refuse only the actions that BOOT a daemon
         // (AC3(a) demands refusing start). Gating every DaemonAction left a
@@ -1477,6 +1480,7 @@ pub async fn run() -> Result<()> {
             memory_adapter,
             selection,
             a2a_peers,
+            a2a_server_allow_v1,
             cli.serve_a2a.clone(),
             p2p_listen,
             resolved_mcp,
@@ -1535,7 +1539,13 @@ pub async fn run() -> Result<()> {
             );
             // Story 19.18d `A17` — the same roster derivation the daemon
             // branch uses, so `server.peerKeys` binds against it here too.
-            let roster = active_a2a_roster(profile_resolver_arc.resolve_active());
+            let resolved_profile = profile_resolver_arc.resolve_active();
+            // D-133: the listener's `allowV1` is the user profile's, never the
+            // workspace file's.
+            let allow_v1 = resolved_profile
+                .as_ref()
+                .is_some_and(|profile| profile.a2a_server_allow_v1);
+            let roster = active_a2a_roster(resolved_profile);
             return crate::adapters::a2a::server::run(
                 addr,
                 app_config,
@@ -1543,6 +1553,7 @@ pub async fn run() -> Result<()> {
                 None,
                 transparency,
                 roster,
+                allow_v1,
                 None,
             )
             .await
