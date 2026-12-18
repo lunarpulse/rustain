@@ -11,6 +11,87 @@ use crate::domain::models::{PinnedKey, PinnedKeyAlgorithm};
 use super::card::ServedAgentCard;
 use super::error::A2aError;
 
+/// A JSON value parsed with one more rule than `serde_json::Value`: an object
+/// that repeats a member name is an error, at any depth. The default parse keeps
+/// the last duplicate, so the signature (over the canonical form of that parse)
+/// and a reader that takes the first one would be looking at different cards.
+struct Strict(serde_json::Value);
+
+impl<'de> Deserialize<'de> for Strict {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+        use serde_json::{Map, Number, Value};
+
+        struct Walk;
+        impl<'de> Visitor<'de> for Walk {
+            type Value = Value;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON value")
+            }
+            fn visit_bool<E: Error>(self, value: bool) -> Result<Value, E> {
+                Ok(Value::Bool(value))
+            }
+            fn visit_i64<E: Error>(self, value: i64) -> Result<Value, E> {
+                Ok(Value::Number(value.into()))
+            }
+            fn visit_u64<E: Error>(self, value: u64) -> Result<Value, E> {
+                Ok(Value::Number(value.into()))
+            }
+            fn visit_f64<E: Error>(self, value: f64) -> Result<Value, E> {
+                Number::from_f64(value)
+                    .map(Value::Number)
+                    .ok_or_else(|| E::custom("number is not finite"))
+            }
+            fn visit_str<E: Error>(self, value: &str) -> Result<Value, E> {
+                Ok(Value::String(value.to_owned()))
+            }
+            fn visit_string<E: Error>(self, value: String) -> Result<Value, E> {
+                Ok(Value::String(value))
+            }
+            fn visit_unit<E: Error>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
+            fn visit_none<E: Error>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(Strict(item)) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(Value::Array(items))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+                let mut members = Map::new();
+                while let Some((name, Strict(value))) = map.next_entry::<String, Strict>()? {
+                    if members.insert(name.clone(), value).is_some() {
+                        return Err(A::Error::custom(format!(
+                            "duplicate object member name {name:?}"
+                        )));
+                    }
+                }
+                Ok(Value::Object(members))
+            }
+        }
+        deserializer.deserialize_any(Walk).map(Strict)
+    }
+}
+
+/// Parse a served card, refusing a repeated object member name at any depth.
+pub(crate) fn parse_card_strict(raw_bytes: &str) -> Result<serde_json::Value, A2aError> {
+    let parsed: Result<Strict, serde_json::Error> = serde_json::from_str(raw_bytes);
+    parsed.map(|Strict(value)| value).map_err(|error| {
+        if error.is_data() && error.to_string().starts_with("duplicate object member") {
+            A2aError::MalformedCard {
+                field: error.to_string(),
+            }
+        } else {
+            A2aError::from(error)
+        }
+    })
+}
+
 #[derive(Deserialize)]
 struct SignatureEntry {
     protected: String,
@@ -102,7 +183,7 @@ pub fn verify_card_value(
 ) -> Result<serde_json::Value, A2aError> {
     let verifying_key = decode_verifying_key(pinned)?;
 
-    let mut card: serde_json::Value = serde_json::from_str(raw_bytes)?;
+    let mut card = parse_card_strict(raw_bytes)?;
     let signatures = card
         .as_object_mut()
         .and_then(|object| object.remove("signatures"))

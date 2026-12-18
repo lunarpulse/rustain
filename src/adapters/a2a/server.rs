@@ -98,7 +98,7 @@ use super::jsonrpc::{
     A2A_PROTOCOL_VERSION, A2A_VERSION_HEADER, CODE_INTERNAL_ERROR, CODE_INVALID_PARAMS,
     CODE_INVALID_REQUEST, CODE_ITEM_REMOVED, CODE_METHOD_NOT_FOUND, CODE_PARSE_ERROR,
     CODE_REFUSED_BY_POLICY, CODE_TASK_NOT_FOUND, CODE_UNSUPPORTED_OPERATION,
-    CODE_VERSION_NOT_SUPPORTED, JsonRpcErrorResponse, JsonRpcResponse,
+    CODE_VERSION_NOT_SUPPORTED, JsonRpcErrorResponse, JsonRpcResponse, a2a_version_pair,
 };
 use super::projection::{RemotePeerViewer, RoomProjection};
 use super::story_carrier::{parse_selection_carrier, parse_story_carrier};
@@ -188,24 +188,6 @@ fn request_dialect(
 
 fn a2a_version_supported(header: Option<&HeaderValue>, query: Option<&str>) -> bool {
     request_dialect(header, query, false).is_some()
-}
-
-/// Major.Minor membership; patch is digit-checked, never parsed (spec §3.6).
-fn a2a_version_pair(value: &str) -> Option<(u32, u32)> {
-    fn digits(value: &str) -> bool {
-        !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
-    }
-
-    let mut parts = value.split('.');
-    let major = parts.next()?;
-    let minor = parts.next()?;
-    if !digits(major) || !digits(minor) {
-        return None;
-    }
-    if parts.next().is_some_and(|patch| !digits(patch)) || parts.next().is_some() {
-        return None;
-    }
-    Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
 fn version_not_supported(id: serde_json::Value) -> JsonRpcErrorResponse {
@@ -1140,6 +1122,22 @@ async fn message_send(
     echo: serde_json::Value,
     notification: bool,
 ) -> Result<serde_json::Value, JsonRpcErrorResponse> {
+    admit_message(state, caller, params, echo, notification)
+        .await
+        .map(|(projection, _)| projection)
+}
+
+/// `message/send` up to and including admission. Besides the projection it
+/// returns the handle of the task THIS invocation admitted and registered, or
+/// `None` when it registered nothing (a refusal): a blocking native send waits
+/// on that handle and on nothing found by id afterwards.
+async fn admit_message(
+    state: &ServerState,
+    caller: &Caller,
+    params: &serde_json::Value,
+    echo: serde_json::Value,
+    notification: bool,
+) -> Result<(serde_json::Value, Option<Arc<super::exec::InboundTask>>), JsonRpcErrorResponse> {
     // AC1(e) one-key-one-spelling: the receive side reads the carrier through
     // the shared const, so a one-side key respelling cannot compile silently.
     let message_type = SemanticMessageType::parse_optional(
@@ -1268,19 +1266,21 @@ async fn message_send(
                     reason: reason.clone(),
                 })
                 .await;
-            Ok(with_required_members(
-                state,
-                rejected_task_json(&task_id, &reason, &state.signer),
+            Ok((
+                with_required_members(state, rejected_task_json(&task_id, &reason, &state.signer)),
+                None,
             ))
         }
         AdmissionVerdict::Accept => {
             start_task(state, caller, task_id, message, message_type, facts, false)
                 .await
+                .map(|(projection, task)| (projection, Some(task)))
                 .map_err(|reason| JsonRpcErrorResponse::new(echo, CODE_INTERNAL_ERROR, &reason))
         }
         AdmissionVerdict::AcceptPendingApproval => {
             start_task(state, caller, task_id, message, message_type, facts, true)
                 .await
+                .map(|(projection, task)| (projection, Some(task)))
                 .map_err(|reason| JsonRpcErrorResponse::new(echo, CODE_INTERNAL_ERROR, &reason))
         }
     }
@@ -1554,7 +1554,7 @@ async fn start_task(
     message_type: SemanticMessageType,
     facts: IngressFacts,
     needs_approval: bool,
-) -> Result<serde_json::Value, String> {
+) -> Result<(serde_json::Value, Arc<super::exec::InboundTask>), String> {
     let runtime = state
         .runtime
         .clone()
@@ -1579,6 +1579,7 @@ async fn start_task(
     // placed immediately after insertion with no await between them.
     let (response_tx, response_rx) = oneshot::channel();
     let state_for_setup = ServerState::clone(state);
+    let admitted = task.clone();
     tokio::spawn(async move {
         let response = setup_task(
             state_for_setup,
@@ -1594,9 +1595,10 @@ async fn start_task(
         .await;
         let _ = response_tx.send(response);
     });
-    response_rx
+    let projection = response_rx
         .await
-        .map_err(|_| "A2A task setup ended before producing a task response".to_owned())?
+        .map_err(|_| "A2A task setup ended before producing a task response".to_owned())??;
+    Ok((projection, admitted))
 }
 
 /// Own the post-insert lifecycle independently of the HTTP handler.
@@ -2322,7 +2324,7 @@ async fn native_send(
     let send = decode_send_params(params).map_err(|_| {
         JsonRpcErrorResponse::new(echo.clone(), CODE_INVALID_PARAMS, "Invalid params")
     })?;
-    let mut task = message_send(
+    let (mut task, admitted) = admit_message(
         state,
         caller,
         &send.legacy_params,
@@ -2330,8 +2332,11 @@ async fn native_send(
         notification,
     )
     .await?;
-    if !send.return_immediately && !notification {
-        task = settle_native_send(state, caller, task, &echo).await?;
+    if !send.return_immediately
+        && !notification
+        && let Some(admitted) = admitted
+    {
+        task = settle_native_send(state, caller, task, &admitted, &echo).await?;
     }
     encode_send_result(&SendOutcome::Task(task)).map_err(|error| {
         tracing::error!(%error, "a served task has no native projection");
@@ -2339,26 +2344,19 @@ async fn native_send(
     })
 }
 
-/// A native `SendMessage` without `returnImmediately` answers with the task's
-/// terminal or interrupted state. If the deadline wins the snapshot already
-/// taken stands: no invented terminal result and no second dispatch.
+/// A native `SendMessage` without `returnImmediately` answers with the state of
+/// the task THIS invocation admitted: it waits on that handle, never on a task
+/// found by the echoed id (a refusal registers nothing, and the id may name an
+/// earlier, protected task). A send that admitted nothing never reaches here and
+/// returns its own projection unchanged. If the deadline wins the snapshot
+/// already taken stands: no invented terminal result and no second dispatch.
 async fn settle_native_send(
     state: &ServerState,
     caller: &Caller,
     task: serde_json::Value,
+    handle: &Arc<super::exec::InboundTask>,
     echo: &serde_json::Value,
 ) -> Result<serde_json::Value, JsonRpcErrorResponse> {
-    let id = task
-        .get("id")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    let handle = match id {
-        Some(id) => state.tasks.get(&id, &caller.key).await,
-        None => None,
-    };
-    let Some(handle) = handle else {
-        return Ok(task);
-    };
     if tokio::time::timeout(NATIVE_BLOCK_TIMEOUT, handle.wait_until_settled())
         .await
         .is_err()
@@ -2366,7 +2364,7 @@ async fn settle_native_send(
         return Ok(task);
     }
     let peer_id = caller.key.policy_principal().peer().clone();
-    task_projection(state, &handle, &peer_id)
+    task_projection(state, handle, &peer_id)
         .await
         .map_err(|error| {
             tracing::error!(%error, task = %handle.id, "withholding unjournaled A2A result");

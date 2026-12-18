@@ -507,12 +507,22 @@ fn request_id(request_body: &str) -> u64 {
 
 fn completed_task(request_body: &str) -> serde_json::Value {
     let id = request_id(request_body);
+    // A peer answers `tasks/get` and `tasks/cancel` about the task it was asked
+    // about; the client now refuses an answer for another id (Story 26.6 review).
+    let request: serde_json::Value = serde_json::from_str(request_body).unwrap_or_default();
+    let task_id = match request["method"].as_str() {
+        Some("tasks/get" | "tasks/cancel") => request["params"]["id"]
+            .as_str()
+            .unwrap_or("fixture-task")
+            .to_owned(),
+        _ => "fixture-task".to_owned(),
+    };
     serde_json::json!({
         "jsonrpc": "2.0",
         "id": id,
         "result": {
             "kind": "task",
-            "id": "fixture-task",
+            "id": task_id,
             "contextId": "fixture-context",
             "status": { "state": "completed", "timestamp": "2026-09-15T00:00:00+00:00" },
             "artifacts": [{ "parts": [{ "kind": "text", "text": "fixture reply" }] }],
@@ -611,6 +621,9 @@ pub(crate) enum Reply {
     /// Accept the request, then close the connection with no reply: a lost
     /// answer after the peer may have started work.
     Drop,
+    /// Accept the request and never answer, keeping the connection open: a
+    /// controlled pending call (the peer is alive but silent).
+    Hold,
 }
 
 type ScriptedHandler = Box<dyn Fn(&Seen) -> Reply + Send + Sync>;
@@ -737,6 +750,10 @@ async fn serve_scripted(
         Reply::Json(body) => http_response(200, "application/json", &body),
         Reply::Status(status) => http_response(status, "application/json", "{}"),
         Reply::Drop => return Ok(()),
+        Reply::Hold => {
+            std::future::pending::<()>().await;
+            return Ok(());
+        }
     };
     stream.write_all(response.as_bytes()).await?;
     stream.flush().await

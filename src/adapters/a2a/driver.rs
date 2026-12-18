@@ -318,24 +318,53 @@ impl A2aTaskTransport for TaskClient {
     }
 
     async fn tasks_get(&self, task_id: &str) -> Result<serde_json::Value, A2aError> {
-        self.call(
-            "tasks/get",
-            v1_wire::GET_TASK_METHOD,
-            self.task_params(task_id),
-            || async { Ok(()) },
-        )
-        .await
+        let result = self
+            .call(
+                "tasks/get",
+                v1_wire::GET_TASK_METHOD,
+                self.task_params(task_id),
+                || async { Ok(()) },
+            )
+            .await?;
+        bind_requested_task(result, task_id)
     }
 
     async fn tasks_cancel(&self, task_id: &str) -> Result<serde_json::Value, A2aError> {
-        self.call(
-            "tasks/cancel",
-            v1_wire::CANCEL_TASK_METHOD,
-            self.task_params(task_id),
-            || async { Ok(()) },
-        )
-        .await
+        let result = self
+            .call(
+                "tasks/cancel",
+                v1_wire::CANCEL_TASK_METHOD,
+                self.task_params(task_id),
+                || async { Ok(()) },
+            )
+            .await?;
+        bind_requested_task(result, task_id)
     }
+}
+
+/// The result of `tasks/get` or `tasks/cancel` (either dialect) is the task
+/// that was asked for, and a task: a message, a task without a state, or a task
+/// with another id (a valid envelope carrying someone else's `completed`) is a
+/// typed refusal and no state is applied. The initial send is not bound this
+/// way: the peer assigns that id.
+fn bind_requested_task(
+    result: serde_json::Value,
+    requested: &str,
+) -> Result<serde_json::Value, A2aError> {
+    let has_state = result
+        .pointer("/status/state")
+        .is_some_and(serde_json::Value::is_string);
+    if !has_state || result.get("kind").and_then(serde_json::Value::as_str) == Some("message") {
+        return Err(A2aError::MalformedResponse {
+            reason: "the answer to a task get or cancel is not a task".to_owned(),
+        });
+    }
+    if result.get("id").and_then(serde_json::Value::as_str) != Some(requested) {
+        return Err(A2aError::MalformedResponse {
+            reason: "the task returned is not the task requested".to_owned(),
+        });
+    }
+    Ok(result)
 }
 
 /// Typed failure surface of a delegation attempt.

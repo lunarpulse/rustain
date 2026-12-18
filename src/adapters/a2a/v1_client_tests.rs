@@ -20,8 +20,12 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_util::sync::CancellationToken;
 
 use super::client::CardSlot;
+use super::driver::TaskClient;
 use super::egress::A2aEgress;
 use super::jws::sign_card_value;
+use super::lifecycle::{
+    A2aTaskTransport, LifecycleOutcome, PollConfig, TaskSnapshot, poll_from_snapshot,
+};
 use super::send::{SendRequest, coordinate_send, deliver_text, validate_send_request};
 use super::test_fixtures::{Reply, ScriptedPeer, Seen, v1_capture, v1_capture_file};
 use crate::adapters::rap::{AgentSigner, IdentityKeyStore};
@@ -539,7 +543,12 @@ async fn real_discovery_requires_a_signature_over_the_selected_native_card() {
     let cleaned_form = v1_capture("01-card-v1").response_body;
     let capture_01 =
         peer_serving(|_| cleaned_form.clone(), |seen| rpc_err(seen, -32603, "x")).await;
-    let unpinned = peer_serving(|_| cleaned_form.clone(), |seen| rpc_err(seen, -32603, "x")).await;
+    // Deliberately unpinned: an unverified card that names its own origin.
+    let unpinned = peer_serving(
+        |origin| native_card(&format!("{origin}/rpc")).to_string(),
+        |seen| rpc_err(seen, -32603, "x"),
+    )
+    .await;
 
     let mut wrong_kid_pin = key.pin();
     wrong_kid_pin.kid = Some("someone-else".to_owned());
@@ -771,10 +780,42 @@ async fn a_native_task_is_watched_beside_a_receipt_that_does_not_wait_for_it() {
             Some("1.0")
         );
     }
-    // The terminal state ends the observation: no further polls.
-    let settled = peer.calls("GetTask").len();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(peer.calls("GetTask").len(), settled);
+}
+
+#[tokio::test]
+async fn a_terminal_state_ends_the_observation_with_no_further_poll() {
+    // Awaiting `observe` itself: once it has returned no poll can follow, so the
+    // count read afterwards is final without waiting for anything.
+    let peer = peer_serving(
+        |origin| native_card(&format!("{origin}/rpc")).to_string(),
+        |seen| match seen.rpc_method().as_deref() {
+            Some("SendMessage") => send_task(seen, "t-1", "TASK_STATE_WORKING"),
+            _ => rpc_ok(seen, native_task("t-1", "TASK_STATE_COMPLETED")),
+        },
+    )
+    .await;
+    let rig = boot(vec![spec("native", &peer.origin, true)]).await;
+    let transport = transport(&rig, "native").await;
+    let first = TaskSnapshot::from_result(json!({
+        "kind": "task", "id": "t-1", "status": {"state": "working"}
+    }))
+    .unwrap();
+    let (notices, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let policy = super::observe::ObservePolicy {
+        interval: Duration::from_millis(5),
+        deadline: Duration::from_secs(10),
+        max_polls: 100,
+    };
+    super::observe::observe(transport, first, "native".to_owned(), notices, policy).await;
+    assert_eq!(peer.calls("GetTask").len(), 1);
+    let mut lines = Vec::new();
+    while let Ok(AppEvent::SystemNotice { message, .. }) = seen.try_recv() {
+        lines.push(message);
+    }
+    assert!(
+        lines.last().is_some_and(|line| line.contains("completed")),
+        "{lines:?}"
+    );
 }
 
 #[tokio::test]
@@ -814,7 +855,17 @@ async fn an_immediate_answer_is_never_polled_and_a_default_peer_is_never_observe
             "{alias}"
         );
     }
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // An immediate completed task and a message answer are not watchable
+    // (structural: the decision to observe is this one function), and a peer
+    // that is not opted in is never observed (the call site's `allow_v1` gate).
+    for capture in ["06-send-completed", "29-answer"] {
+        let body: Value = serde_json::from_str(&v1_capture(capture).response_body).unwrap();
+        let answer = match super::v1_wire::decode_send_result(&body["result"]).unwrap() {
+            super::v1_wire::SendOutcome::Task(value)
+            | super::v1_wire::SendOutcome::Message(value) => value,
+        };
+        assert!(super::observe::watchable(&answer).is_none(), "{capture}");
+    }
     assert!(
         rig.drain_notices().is_empty(),
         "no invented task, no spurious poll"
@@ -893,6 +944,14 @@ async fn a_watched_task_that_is_lost_ends_as_unknown_never_as_completed() {
         assert_eq!(peer.calls("SendMessage").len(), 1, "never re-sent");
         if matches!(loss, Loss::StrictParserRejectsMetadata) {
             let get = &peer.calls("GetTask")[0].json()["params"];
+            // Operator output never carries the capability that was on the wire.
+            let capability = get["metadata"][super::ITEM_CAPABILITY_METADATA_KEY]
+                .as_str()
+                .expect("the capability that was sent")
+                .to_owned();
+            for line in [&first, &last] {
+                assert!(!line.contains(&capability), "{line}");
+            }
             assert_eq!(
                 get["metadata"][super::ITEM_CAPABILITY_METADATA_KEY]
                     .as_str()
@@ -1103,4 +1162,322 @@ async fn the_registered_model_tool_parks_a_question_and_continues_the_remote_tas
         .await;
     assert!(again.is_err());
     assert_eq!(peer.calls("SendMessage").len(), 2);
+}
+
+// ── Review patch: a task answer is bound to the task asked for ──────────────
+
+async fn transport(rig: &Rig, alias: &str) -> TaskClient {
+    let client = rig.client(alias);
+    let (card, _) = client.ready_card().await.expect("a ready card");
+    let selected = client.endpoint_for(&card).expect("a selected endpoint");
+    TaskClient::selected(client, selected)
+}
+
+fn legacy_task(id: &str, state: &str) -> Value {
+    json!({"kind": "task", "id": id, "contextId": "ctx", "status": {"state": state}})
+}
+
+#[tokio::test]
+async fn a_task_answered_for_another_id_is_refused_by_get_and_cancel_in_both_dialects() {
+    // CE-01 / SEC-03. A valid envelope (the right RPC id) carrying ANOTHER
+    // task's `completed`, `canceled` or `auth-required` must neither finish the
+    // model's delegation, nor confirm a question's cleanup, nor redirect a cancel.
+    let native = peer_serving(
+        |origin| native_card(&format!("{origin}/rpc")).to_string(),
+        |seen| match seen.rpc_method().as_deref() {
+            Some("SendMessage") => send_task(seen, "t-mine", "TASK_STATE_WORKING"),
+            Some("GetTask") => rpc_ok(seen, native_task("t-other", "TASK_STATE_COMPLETED")),
+            Some("CancelTask") => rpc_ok(seen, native_task("t-other", "TASK_STATE_CANCELED")),
+            _ => rpc_err(seen, -32601, "no such method"),
+        },
+    )
+    .await;
+    let legacy = peer_serving(
+        |origin| legacy_card(&format!("{origin}/rpc")).to_string(),
+        |seen| match seen.rpc_method().as_deref() {
+            Some("message/send") => rpc_ok(seen, legacy_task("t-mine", "working")),
+            Some("tasks/get") => rpc_ok(seen, legacy_task("t-other", "completed")),
+            Some("tasks/cancel") => rpc_ok(seen, legacy_task("t-other", "canceled")),
+            _ => rpc_err(seen, -32601, "no such method"),
+        },
+    )
+    .await;
+    // The question cleanup consumer: the peer asks a question, then confirms a
+    // cancel of a different task.
+    let asking = peer_serving(
+        |origin| native_card(&format!("{origin}/rpc")).to_string(),
+        |seen| match seen.rpc_method().as_deref() {
+            Some("SendMessage") => captured("03-send-input", seen),
+            Some("CancelTask") => rpc_ok(seen, native_task("someone-else", "TASK_STATE_CANCELED")),
+            _ => rpc_err(seen, -32601, "no such method"),
+        },
+    )
+    .await;
+    let asking_legacy = peer_serving(
+        |origin| legacy_card(&format!("{origin}/rpc")).to_string(),
+        |seen| match seen.rpc_method().as_deref() {
+            Some("message/send") => rpc_ok(seen, legacy_task("t-ask", "input-required")),
+            Some("tasks/cancel") => rpc_ok(seen, legacy_task("someone-else", "canceled")),
+            _ => rpc_err(seen, -32601, "no such method"),
+        },
+    )
+    .await;
+    let rig = boot(vec![
+        spec("native", &native.origin, true),
+        spec("legacy", &legacy.origin, false),
+        spec("asking", &asking.origin, true),
+        spec("asking-legacy", &asking_legacy.origin, false),
+    ])
+    .await;
+    let config = PollConfig {
+        interval: Duration::from_millis(5),
+        deadline: Duration::from_secs(10),
+        max_status_updates: 5,
+    };
+    for (alias, working) in [
+        ("native", native_task("t-mine", "TASK_STATE_WORKING")),
+        ("legacy", legacy_task("t-mine", "working")),
+    ] {
+        let transport = transport(&rig, alias).await;
+        for error in [
+            transport.tasks_get("t-mine").await.map(drop),
+            transport.tasks_cancel("t-mine").await.map(drop),
+        ] {
+            assert!(
+                matches!(error, Err(super::error::A2aError::MalformedResponse { .. })),
+                "{alias}: {error:?}"
+            );
+        }
+        // The delegated polling consumer: no completion from a foreign task.
+        let first = TaskSnapshot::from_result(match alias {
+            "native" => super::v1_wire::task_from_native(&working).expect("task"),
+            _ => working,
+        })
+        .expect("first snapshot");
+        let outcome = poll_from_snapshot(
+            &transport,
+            first,
+            &config,
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+        assert!(
+            !matches!(outcome, Ok(LifecycleOutcome::Terminal { .. })),
+            "{alias}: another task's completion must not finish this delegation: {outcome:?}"
+        );
+        assert!(outcome.is_err(), "{alias}: {outcome:?}");
+    }
+    // The operator question cleanup: another task's `canceled` confirms nothing.
+    for alias in ["asking", "asking-legacy"] {
+        assert_eq!(
+            rig.send(alias, "hold").await,
+            RecipientOutcome::NoUsableAnswer,
+            "{alias}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_message_answering_a_task_get_is_no_task_and_ends_a_watch_as_unknown() {
+    // SEC-04. A `tasks/get` answered with a message used to decode as an
+    // immediate `completed`. Both dialects now decode get and cancel results with
+    // a task-only decoder.
+    let legacy = peer_serving(
+        |origin| legacy_card(&format!("{origin}/rpc")).to_string(),
+        move |seen| match seen.rpc_method().as_deref() {
+            Some("message/send") => rpc_ok(seen, legacy_task("t-1", "working")),
+            Some("tasks/get") | Some("tasks/cancel") => rpc_ok(
+                seen,
+                json!({"kind": "message", "messageId": "m-1", "role": "agent",
+                       "parts": [{"kind": "text", "text": "done"}]}),
+            ),
+            _ => rpc_err(seen, -32601, "no such method"),
+        },
+    )
+    .await;
+    let native = peer_serving(
+        |origin| native_card(&format!("{origin}/rpc")).to_string(),
+        |seen| match seen.rpc_method().as_deref() {
+            Some("SendMessage") => send_task(seen, "t-1", "TASK_STATE_WORKING"),
+            _ => rpc_ok(
+                seen,
+                json!({"messageId": "m-1", "role": "ROLE_AGENT", "parts": [{"text": "done"}]}),
+            ),
+        },
+    )
+    .await;
+    let mut rig = boot(vec![
+        spec("legacy", &legacy.origin, false),
+        spec("native", &native.origin, true),
+        // Opted in, speaking the legacy dialect: the watch itself is the consumer.
+        spec("watched", &legacy.origin, true),
+    ])
+    .await;
+    for alias in ["legacy", "native", "watched"] {
+        let transport = transport(&rig, alias).await;
+        assert!(transport.tasks_get("t-1").await.is_err(), "{alias} get");
+        assert!(
+            transport.tasks_cancel("t-1").await.is_err(),
+            "{alias} cancel"
+        );
+    }
+    assert_eq!(
+        rig.send("watched", "go").await,
+        RecipientOutcome::AcceptedWithoutItem
+    );
+    assert!(rig.next_notice().await.contains("working ("));
+    let last = rig.next_notice().await;
+    assert!(last.contains("outcome unknown"), "{last}");
+    assert!(!last.contains("completed"), "{last}");
+}
+
+#[tokio::test]
+async fn an_observation_ends_at_its_one_absolute_deadline_even_with_a_get_in_flight() {
+    // CE-03 / SEC-07. The deadline bounds the sleep AND the get in flight: a
+    // poll that the peer never answers cannot outlive the observation.
+    let silent = peer_serving(
+        |origin| native_card(&format!("{origin}/rpc")).to_string(),
+        |seen| match seen.rpc_method().as_deref() {
+            Some("SendMessage") => send_task(seen, "t-1", "TASK_STATE_WORKING"),
+            _ => Reply::Hold,
+        },
+    )
+    .await;
+    let mut rig = boot(vec![spec("silent", &silent.origin, true)]).await;
+    let transport = transport(&rig, "silent").await;
+    let first = TaskSnapshot::from_result(json!({
+        "kind": "task", "id": "t-1", "status": {"state": "working"}
+    }))
+    .unwrap();
+    let (notices, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let policy = super::observe::ObservePolicy {
+        interval: Duration::from_millis(5),
+        deadline: Duration::from_millis(300),
+        max_polls: 100,
+    };
+    // Far inside the HTTP timeout: only the observation's own deadline can end it.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        super::observe::observe(transport, first, "silent".to_owned(), notices, policy),
+    )
+    .await
+    .expect("the observation ended at its deadline, not at the transport timeout");
+    assert_eq!(silent.calls("GetTask").len(), 1, "one poll was in flight");
+    let mut lines = Vec::new();
+    while let Ok(event) = seen.try_recv() {
+        if let AppEvent::SystemNotice { message, .. } = event {
+            lines.push(message);
+        }
+    }
+    let last = lines.last().expect("a closing notice");
+    assert!(last.contains("outcome unknown"), "{last}");
+    assert!(
+        lines.iter().all(|line| !line.contains("completed")),
+        "{lines:?}"
+    );
+    let _ = &mut rig;
+}
+
+#[tokio::test]
+async fn an_unpinned_card_cannot_move_the_endpoint_off_the_configured_origin() {
+    // SEC-02. An unverified card (no pin) naming a loopback endpoint on another
+    // port is no reason to send there, credential or not.
+    let pivot = peer_serving(
+        |origin| native_card(&format!("{origin}/rpc")).to_string(),
+        |seen| send_task(seen, "t-1", "TASK_STATE_COMPLETED"),
+    )
+    .await;
+    let pivot_url = format!("{}/rpc", pivot.origin);
+    let steering = peer_serving(
+        move |_| native_card(&pivot_url).to_string(),
+        |seen| send_task(seen, "t-1", "TASK_STATE_COMPLETED"),
+    )
+    .await;
+    let own = peer_serving(
+        |origin| native_card(&format!("{origin}/rpc")).to_string(),
+        |seen| send_task(seen, "t-2", "TASK_STATE_COMPLETED"),
+    )
+    .await;
+    let rig = boot(vec![
+        spec("steering", &steering.origin, true),
+        spec("own", &own.origin, true),
+    ])
+    .await;
+    // The card itself is a usable unverified card; its endpoint is not.
+    assert!(rig.ready("steering").await);
+    let client = rig.client("steering");
+    let (card, _) = client.ready_card().await.unwrap();
+    assert!(client.endpoint_for(&card).is_err());
+    assert!(matches!(
+        rig.send("steering", "go").await,
+        RecipientOutcome::Unreachable { .. } | RecipientOutcome::NotSent
+    ));
+    assert!(pivot.posts().is_empty(), "nothing reached the pivot target");
+    assert!(steering.posts().is_empty(), "and nothing was sent at all");
+    // Control: the same card shape on its own origin is spoken to.
+    assert_eq!(
+        rig.send("own", "go").await,
+        RecipientOutcome::AcceptedWithoutItem
+    );
+    assert_eq!(own.calls("SendMessage").len(), 1);
+}
+
+#[tokio::test]
+async fn a_malformed_interface_version_is_no_native_interface_and_no_work_is_sent() {
+    // CE-04 / SEC-08: the selection and the listener share one grammar.
+    for version in ["1.0.1.2", "+1.0", "1.0.x", "1", "v1.0"] {
+        let peer = peer_serving(
+            move |origin| {
+                let mut card = native_card(&format!("{origin}/rpc"));
+                card["supportedInterfaces"][0]["protocolVersion"] = version.into();
+                card.to_string()
+            },
+            |seen| send_task(seen, "t-1", "TASK_STATE_COMPLETED"),
+        )
+        .await;
+        let rig = boot(vec![spec("odd", &peer.origin, true)]).await;
+        assert!(
+            matches!(
+                rig.send("odd", "go").await,
+                RecipientOutcome::Unreachable { .. } | RecipientOutcome::NotSent
+            ),
+            "{version}"
+        );
+        assert!(peer.posts().is_empty(), "{version}: zero work POSTs");
+    }
+    // A valid patch of any length selects, as the listener accepts it.
+    let peer = peer_serving(
+        |origin| {
+            let mut card = native_card(&format!("{origin}/rpc"));
+            card["supportedInterfaces"][0]["protocolVersion"] = "1.0.99999999999999".into();
+            card.to_string()
+        },
+        |seen| send_task(seen, "t-1", "TASK_STATE_COMPLETED"),
+    )
+    .await;
+    let rig = boot(vec![spec("long", &peer.origin, true)]).await;
+    assert_eq!(
+        rig.send("long", "go").await,
+        RecipientOutcome::AcceptedWithoutItem
+    );
+}
+
+#[tokio::test]
+async fn the_selection_is_made_once_at_discovery_and_retained() {
+    // CE-04: the endpoint the boot fetch selected is the endpoint of every
+    // action; a later card (here: a changed one) is never consulted again.
+    let peer = peer_serving(
+        |origin| native_card(&format!("{origin}/rpc")).to_string(),
+        |seen| send_task(seen, "t-1", "TASK_STATE_COMPLETED"),
+    )
+    .await;
+    let rig = boot(vec![spec("once", &peer.origin, true)]).await;
+    let client = rig.client("once");
+    let (card, _) = client.ready_card().await.unwrap();
+    let first = client.endpoint_for(&card).unwrap();
+    // A different card view cannot change the retained selection.
+    let mut other = card.clone();
+    other.url = Some("http://127.0.0.1:9/elsewhere".to_owned());
+    assert_eq!(client.endpoint_for(&other).unwrap(), first);
 }

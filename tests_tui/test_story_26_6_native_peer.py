@@ -63,6 +63,31 @@ def _command(tui, text):
     tui.send("\r")
 
 
+NOT_READY = "may still be in flight"
+
+
+def _send_when_ready(tui, watch, command, delivered, timeout=60):
+    """Type `command` once the sender's roster can take it, without waiting a fixed time.
+
+    Boot discovery has no operator-visible ready signal, but a send that arrives before
+    it settled is refused *before any dispatch* with a fixed text (`NOT_READY`). So the
+    readiness gate is that observed refusal: type, wait for the peer to have received the
+    work or for the refusal, and type again only after the refusal."""
+    deadline = time.monotonic() + timeout
+    while True:
+        mark = len(watch.screens)
+        _command(tui, command)
+        while True:
+            watch.poll()
+            if delivered():
+                return
+            if any(NOT_READY in screen for screen in watch.screens[mark:]):
+                break
+            assert time.monotonic() < deadline, "\n---\n".join(watch.screens[-3:])
+            time.sleep(0.05)  # poll cadence only
+        assert time.monotonic() < deadline, "the roster never became ready"
+
+
 class _Watch:
     """Every screen the operator could have seen, so a transient notice is kept."""
 
@@ -147,11 +172,7 @@ def test_team_send_finishes_and_shows_reference_task_in_each_dialect(peer_kind, 
             assert card_gets[0]["headers"].get("a2a-version") == "1.0"
         else:
             _wait(lambda: "GET /.well-known/agent-card.json" in peer.wire, tui.get_screen_text)
-        # The boot discovery settles before the operator can send to the peer.
-        time.sleep(1.5)
-
-        _command(tui, "/team send ref finish")
-        _wait(lambda: peer.texts_received() == ["finish"], tui.get_screen_text)
+        _send_when_ready(tui, watch, "/team send ref finish", lambda: peer.texts_received() == ["finish"])
         # The receipt: an item-less peer's first answer is an accepted send.
         _wait(lambda: watch.seen("accepted"), lambda: "\n---\n".join(watch.screens[-3:]))
         # The observed states, correlated to the task the peer returned.
@@ -204,13 +225,15 @@ def test_an_immediate_task_and_a_message_answer_are_not_observed(peer_kind, tmp_
         stack.callback(peer.close)
         tui, _sender = _start(stack, tmp_path, request, {"ref": {"url": peer.origin, "allowV1": True}})
         watch = _Watch(tui)
-        time.sleep(2)
-        _command(tui, "/team send ref now")
-        _wait(lambda: peer.texts_received() == ["now"], tui.get_screen_text)
+        _send_when_ready(tui, watch, "/team send ref now", lambda: peer.texts_received() == ["now"])
         _wait(lambda: watch.seen("accepted"), lambda: "\n---\n".join(watch.screens[-2:]))
         _command(tui, "/team send ref answer")
         _wait(lambda: peer.texts_received() == ["now", "answer"], tui.get_screen_text)
-        time.sleep(2)
+        # A third send is a full round trip through the same event path as any
+        # observation notice, so once the peer has it, a notice for the first two
+        # would already have been shown. No wall-clock settle.
+        _command(tui, "/team send ref answer")
+        _wait(lambda: peer.texts_received() == ["now", "answer", "answer"], tui.get_screen_text)
         watch.poll()
         assert not watch.seen("A2A task on"), "no task is invented for an immediate answer"
         if peer_kind == "stand-in":
@@ -230,11 +253,10 @@ def test_a_lying_hybrid_gets_one_native_dispatch_and_no_legacy_replay(tmp_path, 
         tui, _sender = _start(stack, tmp_path, request, {"hybrid": {"url": peer.origin, "allowV1": True}})
         watch = _Watch(tui)
         _wait(lambda: any(r["method"] == "GET" for r in peer.requests), tui.get_screen_text)
-        time.sleep(1.5)
-        _command(tui, "/team send hybrid work")
-        _wait(lambda: len(peer.posts("/native")) == 1, tui.get_screen_text)
+        _send_when_ready(tui, watch, "/team send hybrid work", lambda: len(peer.posts("/native")) == 1)
+        # The outcome is shown only after the one send call ended, so no retry
+        # can follow it (a retry would be inside that call).
         _wait(lambda: watch.seen("no usable answer"), lambda: "\n---\n".join(watch.screens[-2:]))
-        time.sleep(2)
         assert len(peer.posts("/native")) == 1, "at most one work dispatch"
         assert peer.posts("/legacy") == [], "no legacy retry after a native failure"
         assert len([r for r in peer.requests if r["method"] == "GET"]) == 1, "no write-path discovery"
@@ -258,14 +280,11 @@ def test_a_legacy_reference_peer_with_the_setting_on_is_still_spoken_to_in_0_3(t
         tui, _sender = _start(stack, tmp_path, request, {"ref": {"url": peer.origin, "allowV1": True}})
         watch = _Watch(tui)
         _wait(lambda: "GET /.well-known/agent-card.json" in peer.wire, tui.get_screen_text)
-        time.sleep(1.5)
-        _command(tui, "/team send ref finish")
-        _wait(lambda: peer.texts_received() == ["finish"], tui.get_screen_text)
-        time.sleep(1)
+        _send_when_ready(tui, watch, "/team send ref finish", lambda: peer.texts_received() == ["finish"])
+        # The peer holds the request until released, so no receipt can exist yet.
         assert not watch.seen("accepted"), "a blocking 0.3 send has no receipt before the peer finishes"
         peer.release.write_text("go")
         _wait(lambda: watch.seen("accepted"), lambda: "\n---\n".join(watch.screens[-2:]))
-        time.sleep(2)
         wire = peer.wire
         assert peer.texts_received() == ["finish"]
         assert wire.count('"method":"message/send"') == 1
@@ -309,9 +328,7 @@ def test_an_attached_operator_sees_the_same_native_task_observation(tmp_path, re
         _wait(lambda: any(r["method"] == "GET" for r in peer.requests), logfile.read_text)
         tui = _attached_tui(stack, binary, workspace, env, evidence, "sender", attached=True)
         watch = _Watch(tui)
-        time.sleep(2)
-        _command(tui, "/team send ref finish")
-        _wait(lambda: peer.texts_received() == ["finish"], tui.get_screen_text)
+        _send_when_ready(tui, watch, "/team send ref finish", lambda: peer.texts_received() == ["finish"])
         _wait(lambda: watch.seen("accepted"), lambda: "\n---\n".join(watch.screens[-3:]))
         _wait(lambda: watch.seen("working"), lambda: "\n---\n".join(watch.screens[-3:]), timeout=30)
         assert not watch.seen("completed"), "nothing is claimed complete while the peer works"

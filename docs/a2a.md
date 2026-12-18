@@ -1570,9 +1570,17 @@ dialects, chosen per request by `A2A-Version`:
   deadline, for a terminal or interrupted (`input-required`, `auth-required`) state
   and never holds across an approval. If the deadline wins you get the snapshot
   as it stands, not an invented result. The 0.3 `message/send` timing is unchanged.
-- **Limits.** The 1.0 answers are always tasks (never a bare message); a task has no
-  `contextId`; `CancelTask` on an already finished task returns that task rather than
-  the spec's not-cancelable error, as `tasks/cancel` does. No streaming, REST or gRPC.
+- **What 0.3 clients see change.** With `allowV1` on, the legacy card gains the 0.3
+  `url` and `preferredTransport` members (so it is signed over different bytes and may
+  disclose slightly fewer skills at the card size cap), and **every task the listener
+  serves, in both dialects, gains a `contextId` (the task's own id) and, when it has a
+  status message, that message's `messageId` (`<task id>-status`)**. The 0.3 `Task` and
+  `Message` models require them and the 0.3.24 reference SDK refuses a task without
+  them. A client that is strict about unknown members or compares whole answers will
+  see these additions. With `allowV1` off none of this applies.
+- **Limits.** The 1.0 answers are always tasks (never a bare message); `CancelTask` on an
+  already finished task returns that task rather than the spec's not-cancelable error,
+  as `tasks/cancel` does. No streaming, REST or gRPC.
 
 ### What a remote peer can see
 

@@ -25,6 +25,7 @@ use serde_json::Value;
 
 use super::client::parse_and_validate_url;
 use super::error::A2aError;
+use super::jsonrpc::a2a_version_pair;
 
 /// The wire dialect one peer is spoken to in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,16 +61,11 @@ fn is_jsonrpc(raw: Option<&Value>) -> bool {
     })
 }
 
-/// `major.minor` of a version spelling, requiring both numbers: `1.0`, `1.0.2`
-/// and `0.3.0` parse; `1`, `v1.0`, `` and `1.x` do not.
+/// `major.minor` of a version spelling: the listener's grammar, shared
+/// ([`super::jsonrpc::a2a_version_pair`]). `1.0`, `1.0.2` and `0.3.0` parse; `1`,
+/// `v1.0`, `+1.0`, `1.0.1.2`, `` and `1.x` do not.
 fn major_minor(raw: &str) -> Option<(u32, u32)> {
-    let mut parts = raw.trim().split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    if parts.any(|part| part.parse::<u32>().is_err()) {
-        return None;
-    }
-    Some((major, minor))
+    a2a_version_pair(raw.trim())
 }
 
 fn is_version(raw: Option<&Value>, wanted: (u32, u32)) -> bool {
@@ -299,5 +295,27 @@ mod tests {
         let card = json!({"supportedInterfaces": [
             {"url": "https://agent.example/rpc", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}]});
         assert_eq!(select(&card).expect("https").dialect, Dialect::V1);
+    }
+
+    #[test]
+    fn selection_and_listener_share_one_version_grammar() {
+        for malformed in [
+            "1.0.1.2", "+1.0", "1.0.", "1.0.x", "1", "v1.0", "1.+0", "-1.0", " ",
+        ] {
+            let card = json!({"supportedInterfaces": [
+                {"url": "http://127.0.0.1:1/rpc", "protocolBinding": "JSONRPC",
+                 "protocolVersion": malformed}]});
+            assert!(
+                select(&card).is_err(),
+                "{malformed:?} is no interface version"
+            );
+            assert_eq!(a2a_version_pair(malformed.trim()), None, "{malformed:?}");
+        }
+        // A valid patch of any length is a patch, for both.
+        let card = json!({"supportedInterfaces": [
+            {"url": "http://127.0.0.1:1/rpc", "protocolBinding": "JSONRPC",
+             "protocolVersion": "1.0.99999999999999999999"}]});
+        assert_eq!(select(&card).expect("selects").dialect, Dialect::V1);
+        assert_eq!(a2a_version_pair("1.0.99999999999999999999"), Some((1, 0)));
     }
 }

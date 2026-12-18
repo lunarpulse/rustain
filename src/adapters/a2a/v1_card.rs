@@ -467,4 +467,51 @@ mod tests {
             serde_json::json!({"disclosedSkills": disclosed, "totalSkills": 40})
         );
     }
+
+    #[test]
+    fn a_card_that_repeats_a_member_name_is_refused_even_with_a_valid_signature() {
+        // SEC-05. The signature is over the canonical form of the LAST duplicate;
+        // a reader that takes the FIRST would route elsewhere. Neither is accepted.
+        let signer = IdentityKeyStore::new(tempfile::tempdir().unwrap().path())
+            .load_or_generate()
+            .unwrap();
+        let pin = PinnedKey::new(
+            PinnedKeyAlgorithm::EdDsa,
+            URL_SAFE_NO_PAD.encode(&signer.identity().public_key),
+            Some(signer.identity().peer_id.to_string()),
+        );
+        let card = serde_json::json!({
+            "name": "n", "supportedInterfaces": [
+                {"url": "http://127.0.0.1:1/good", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}]
+        });
+        let signed = sign_card_value(&card, &signer).unwrap();
+        assert!(
+            verify_card_value(&signed, &pin).is_ok(),
+            "control: the card verifies"
+        );
+        // Top level: a first `name` the last one overrides.
+        let top = signed.replacen("{", "{\"name\":\"EVIL\",", 1);
+        // Inside an interface: a first `url` the last one overrides.
+        let nested = signed.replacen(
+            "\"url\":\"http://127.0.0.1:1/good\"",
+            "\"url\":\"http://127.0.0.1:2/evil\",\"url\":\"http://127.0.0.1:1/good\"",
+            1,
+        );
+        assert_ne!(nested, signed);
+        for (label, raw) in [("top level", top), ("inside an interface", nested)] {
+            // Without the rule the last duplicate wins and the signature holds.
+            assert!(serde_json::from_str::<Value>(&raw).is_ok(), "{label}");
+            assert!(
+                matches!(
+                    verify_card_value(&raw, &pin),
+                    Err(A2aError::MalformedCard { .. })
+                ),
+                "{label}: {:?}",
+                verify_card_value(&raw, &pin)
+            );
+        }
+        // Reordering and whitespace stay fine.
+        let value: Value = serde_json::from_str(&signed).unwrap();
+        assert!(verify_card_value(&reversed(&value), &pin).is_ok());
+    }
 }

@@ -168,12 +168,12 @@ pub struct A2aClientAdapter {
     /// Story 26.6: the per-peer opt-in, copied from the roster entry at
     /// construction. ⛔ Nothing read from a card, header or task can set it.
     allow_v1: bool,
-    /// For an opted-in peer, the trust-checked card value the dialect and
-    /// endpoint are selected from: the verified JSON for a pinned peer (strict
-    /// signature, `signatures` removed), the served JSON for an unpinned one.
-    /// Set by the boot fetch together with the slot, never refreshed on the
-    /// write path.
-    checked_card: parking_lot::RwLock<Option<std::sync::Arc<serde_json::Value>>>,
+    /// For an opted-in peer, the ONE selection (or typed refusal) made at
+    /// discovery from the trust-checked card value: the verified JSON for a
+    /// pinned peer (strict signature, `signatures` removed), the served JSON for
+    /// an unpinned one. Set by the boot fetch together with the slot, never
+    /// refreshed on the write path and never re-derived per action.
+    selection: parking_lot::RwLock<Option<Result<Selected, StoredRefusal>>>,
     card: tokio::sync::RwLock<CardSlot>,
     #[cfg(any(test, feature = "test-instrumentation"))]
     trust_record: Vec<TrustStepKind>,
@@ -266,7 +266,7 @@ impl A2aClientAdapter {
             credential_origin: parsed.origin(),
             anchored: spec.ca_cert.is_some(),
             allow_v1: spec.allow_v1,
-            checked_card: parking_lot::RwLock::new(None),
+            selection: parking_lot::RwLock::new(None),
             card: tokio::sync::RwLock::new(slot),
             #[cfg(any(test, feature = "test-instrumentation"))]
             trust_record,
@@ -300,8 +300,8 @@ impl A2aClientAdapter {
                 Ok((card, trust, _)) => CardSlot::Ready(card.clone(), *trust),
                 Err(error) => slot_for_error(error),
             };
-            *self.checked_card.write() = match &result {
-                Ok((_, _, checked)) => checked.clone(),
+            *self.selection.write() = match &result {
+                Ok((_, _, selection)) => selection.clone(),
                 Err(_) => None,
             };
         }
@@ -323,8 +323,9 @@ impl A2aClientAdapter {
                 dialect: Dialect::Legacy,
             });
         }
-        match self.checked_card.read().as_deref() {
-            Some(value) => select(value),
+        match self.selection.read().as_ref() {
+            Some(Ok(selected)) => Ok(selected.clone()),
+            Some(Err(refusal)) => Err(refusal.to_error()),
             None => Err(A2aError::NoJsonRpcEndpoint {
                 reason: "no trust-checked card is retained for this peer".to_owned(),
             }),
@@ -590,7 +591,7 @@ impl A2aClientAdapter {
         (
             AgentCardView,
             TrustTier,
-            Option<std::sync::Arc<serde_json::Value>>,
+            Option<Result<Selected, StoredRefusal>>,
         ),
         A2aError,
     > {
@@ -625,11 +626,34 @@ impl A2aClientAdapter {
                     let pinned = spec.pinned_key.as_ref().ok_or(A2aError::InvalidPinnedKey)?;
                     verify_card_value(raw, pinned)?
                 }
-                TrustTier::Unverified => serde_json::from_str(raw)?,
+                TrustTier::Unverified => super::jws::parse_card_strict(raw)?,
             };
             let card: AgentCardView = serde_json::from_value(checked.clone())?;
             validate_required(&card)?;
-            return Ok((card, trust, Some(std::sync::Arc::new(checked))));
+            // The one selection, made now from the checked value. A card nobody
+            // vouched for (no pin) can only name an endpoint on the origin the
+            // operator configured: it must not move the RPC endpoint to another
+            // host, port or scheme (a loopback or internal pivot), with or
+            // without a credential. A verified card may name another origin; the
+            // credential's own origin binding still applies at send time.
+            let selection = select(&checked).and_then(|selected| {
+                if trust == TrustTier::Unverified {
+                    let origin = parse_and_validate_url(&selected.url)?.origin();
+                    if origin != self.credential_origin {
+                        return Err(A2aError::NoJsonRpcEndpoint {
+                            reason: "an unverified card may not move the endpoint off the \
+                                     configured origin"
+                                .to_owned(),
+                        });
+                    }
+                }
+                Ok(selected)
+            });
+            return Ok((
+                card,
+                trust,
+                Some(selection.map_err(|error| StoredRefusal::of(&error))),
+            ));
         }
         if let TrustTier::Verified = trust {
             let pinned = spec.pinned_key.as_ref().ok_or(A2aError::InvalidPinnedKey)?;
@@ -717,6 +741,35 @@ fn agent_card_url(base: &str) -> Result<url::Url, A2aError> {
     url.set_query(None);
     url.set_fragment(None);
     Ok(url)
+}
+
+/// A refusal retained with the one selection, so the same typed error comes
+/// back on every action without selecting again.
+#[derive(Debug, Clone)]
+pub(crate) enum StoredRefusal {
+    NoEndpoint(String),
+    Unsafe(String),
+}
+
+impl StoredRefusal {
+    fn of(error: &A2aError) -> Self {
+        match error {
+            A2aError::UnsafeUrl { reason } => Self::Unsafe(reason.clone()),
+            A2aError::NoJsonRpcEndpoint { reason } => Self::NoEndpoint(reason.clone()),
+            other => Self::NoEndpoint(other.to_string()),
+        }
+    }
+
+    fn to_error(&self) -> A2aError {
+        match self {
+            Self::NoEndpoint(reason) => A2aError::NoJsonRpcEndpoint {
+                reason: reason.clone(),
+            },
+            Self::Unsafe(reason) => A2aError::UnsafeUrl {
+                reason: reason.clone(),
+            },
+        }
+    }
 }
 
 pub(crate) fn parse_and_validate_url(raw: &str) -> Result<url::Url, A2aError> {

@@ -957,7 +957,18 @@ async fn switching_wire_version_preserves_admission_and_item_scope() {
             (0, 1),
             "{dialect}: approval raised, nothing started"
         );
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        // Still parked, observed through the listener itself (a request that
+        // crosses the server after the approval was raised), not by waiting.
+        let get = match dialect {
+            "legacy" => task_call(9, "tasks/get", "m-ask", None),
+            _ => task_call(9, "GetTask", "m-ask", None),
+        };
+        let parked = asked.post(Some(KEY_A), version, &get).await.json()["result"].clone();
+        assert!(
+            ["auth-required", "TASK_STATE_AUTH_REQUIRED"]
+                .contains(&parked["status"]["state"].as_str().unwrap()),
+            "{dialect}: {parked}"
+        );
         assert_eq!(
             runtime.starts(),
             0,
@@ -1169,6 +1180,153 @@ async fn switching_wire_version_preserves_admission_and_item_scope() {
     }
 }
 
+// ── CE-02: a refused blocking send never settles on an earlier task ─────────
+
+#[tokio::test]
+async fn a_refused_blocking_send_reveals_nothing_about_an_existing_task() {
+    // A protected task parked on approval (no item exists yet, so the item-class
+    // check passes) and a co-holder's oversized blocking `SendMessage` reusing
+    // its id. The refusal registers nothing; it must come back as its own
+    // `rejected` projection, byte for byte what a fresh id gets, never the
+    // existing task's pending or terminal state.
+    let runtime = ScriptRuntime::new(Script::Hold, false);
+    let h = host(Options {
+        policy: A2aAdmissionPolicy::Ask,
+        allow_v1: true,
+        runtime: Some(runtime.clone()),
+        credentialed: true,
+    })
+    .await;
+    let existing = "ZZ-existing";
+    let parked = h
+        .post(
+            Some(KEY_A),
+            Some("1.0"),
+            &native_send(1, existing, "do it", with_capability(existing), true),
+        )
+        .await
+        .json();
+    assert_eq!(
+        parked["result"]["task"]["status"]["state"], "TASK_STATE_AUTH_REQUIRED",
+        "{parked}"
+    );
+    let oversized = "x".repeat(70_000);
+    for blocking in [false, true] {
+        let reused = h
+            .post(
+                Some(KEY_A),
+                Some("1.0"),
+                &native_send(7, existing, &oversized, json!({}), !blocking),
+            )
+            .await;
+        let fresh = h
+            .post(
+                Some(KEY_A),
+                Some("1.0"),
+                &native_send(7, "ZZ-fresh", &oversized, json!({}), !blocking),
+            )
+            .await;
+        let task = &reused.json()["result"]["task"];
+        assert_eq!(
+            task["status"]["state"], "TASK_STATE_REJECTED",
+            "blocking={blocking}: {}",
+            reused.body
+        );
+        assert_eq!(
+            reused.body.replace(existing, "ZZ-fresh"),
+            fresh.body,
+            "blocking={blocking}: a refusal says nothing about the existing task"
+        );
+    }
+    // The parked task itself is untouched and still waits for the operator.
+    assert_eq!((runtime.starts(), runtime.approvals()), (0, 1));
+    h.stop().await;
+}
+
+// ── CE-05: a protected continuation is allowed with its capability only ─────
+
+#[tokio::test]
+async fn a_protected_task_is_continued_only_with_its_capability_in_either_dialect() {
+    let runtime = ScriptRuntime::new(Script::Hold, false);
+    let h = host(Options {
+        policy: A2aAdmissionPolicy::Allow,
+        allow_v1: true,
+        runtime: Some(runtime.clone()),
+        credentialed: true,
+    })
+    .await;
+    let base = "cont-base";
+    let cap = capability(base);
+    let sent = h
+        .post(
+            Some(KEY_A),
+            Some("1.0"),
+            &native_send(1, base, "start", with_capability(base), true),
+        )
+        .await
+        .json();
+    assert!(sent.get("error").is_none(), "{sent}");
+    assert_eq!(runtime.starts(), 1);
+    let continuation = |dialect: &str, id: &str, reply: Option<&str>| {
+        let mut metadata = json!({});
+        if let Some(reply) = reply {
+            metadata["x-rustain-reply-capability"] = reply.into();
+        }
+        let mut body = match dialect {
+            "legacy" => legacy_send(20, id, "more", metadata),
+            _ => native_send(20, id, "more", metadata, true),
+        };
+        body["params"]["message"]["taskId"] = base.into();
+        body
+    };
+    let version = |dialect: &str| (dialect == "native").then_some("1.0");
+    // Refusals: no reply capability, one a co-holder can mint, another credential
+    // holding the right one. Both dialects answer alike and nothing starts.
+    let mut codes = Vec::new();
+    for dialect in ["legacy", "native"] {
+        let stranger = stranger(base);
+        for (label, key, reply) in [
+            ("none", KEY_A, None),
+            ("stranger", KEY_A, Some(stranger.as_str())),
+            ("other credential", KEY_B, Some(cap.as_str())),
+        ] {
+            let answer = h
+                .post(
+                    Some(key),
+                    version(dialect),
+                    &continuation(dialect, &format!("{dialect}-{label}"), reply),
+                )
+                .await
+                .json();
+            let code = answer["error"]["code"].clone();
+            assert!(code.is_i64(), "{dialect} {label}: {answer}");
+            codes.push((label, dialect, code));
+        }
+    }
+    for label in ["none", "stranger", "other credential"] {
+        let for_label: Vec<_> = codes.iter().filter(|(l, _, _)| *l == label).collect();
+        assert_eq!(
+            for_label[0].2, for_label[1].2,
+            "{label}: same refusal in both dialects"
+        );
+    }
+    assert_eq!(runtime.starts(), 1, "no refused continuation started work");
+    // Allowed: the holder presents the capability; a new task starts, in each dialect.
+    for (index, dialect) in ["legacy", "native"].into_iter().enumerate() {
+        let answer = h
+            .post(
+                Some(KEY_A),
+                version(dialect),
+                &continuation(dialect, &format!("{dialect}-ok"), Some(&cap)),
+            )
+            .await
+            .json();
+        assert!(answer.get("error").is_none(), "{dialect}: {answer}");
+        assert_eq!(runtime.starts(), 2 + index, "{dialect}");
+    }
+    h.stop().await;
+}
+
 // ── AC5: native timing, cancel, errors ──────────────────────────────────────
 
 #[tokio::test]
@@ -1223,7 +1381,15 @@ async fn a_native_send_returns_immediately_or_after_the_work_and_a_cancel_sticks
             (runtime.starts() == 2).then_some(())
         })
         .await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The task is registered and working: the blocking request is waiting.
+        until("the blocking task to be working", async || {
+            let got = h
+                .post(None, Some("1.0"), &task_call(420, "GetTask", "blk", None))
+                .await
+                .json();
+            (got["result"]["status"]["state"] == "TASK_STATE_WORKING").then_some(())
+        })
+        .await;
         runtime.complete_held();
     };
     let (blocking, ()) = tokio::join!(blocking, release);
@@ -1434,7 +1600,7 @@ async fn both_reference_clients_discover_and_drive_the_same_rustain_server() {
                 );
                 fetched += 1;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
         fetched
     });
@@ -1683,8 +1849,23 @@ async fn the_real_daemon_gives_both_dialects_the_same_admission_and_runs_nothing
             native["result"]["task"]["status"]["state"], native_state,
             "{policy}: {native}"
         );
-        // Neither dialect started a model turn for work nobody approved.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Neither dialect started a model turn for work nobody approved. Each
+        // task is read back through the daemon (a request that crosses it after
+        // the admission decision): still rejected or parked, never working.
+        for (version, get) in [
+            (None, task_call(3, "tasks/get", "real-legacy", None)),
+            (Some("1.0"), task_call(4, "GetTask", "real-native", None)),
+        ] {
+            if policy == "deny" {
+                continue; // a refusal registers no task to read back
+            }
+            let got = post(version, get).await;
+            let state = got["result"]["status"]["state"].clone();
+            assert!(
+                ["auth-required", "TASK_STATE_AUTH_REQUIRED"].contains(&state.as_str().unwrap()),
+                "{policy}: {got}"
+            );
+        }
         assert!(
             stub.requests().is_empty(),
             "{policy}: no model turn without approval, saw {}",
@@ -1693,5 +1874,245 @@ async fn the_real_daemon_gives_both_dialects_the_same_admission_and_runs_nothing
         let stopped = env.daemon_stop().await;
         assert_eq!(stopped.code(), Some(0), "daemon stop: {stopped:?}");
         daemon.proc.wait_exit(Duration::from_secs(30)).await;
+    }
+}
+
+// ── AC5/AC9 on the shipped composition: an approved native task, end to end ──
+
+/// Attach a read-write trusted-local operator to the real daemon's socket and
+/// hand back its frames. The handshake is the production one.
+async fn attach_real_operator(
+    env: &common::daemon_proc::Env,
+) -> (
+    tokio::net::unix::OwnedWriteHalf,
+    tokio::sync::mpsc::UnboundedReceiver<rustain::adapters::daemon::protocol::DaemonFrame>,
+    tempfile::TempDir,
+) {
+    use rustain::adapters::daemon::protocol::{
+        AttachMode, ClientFrame, ConnectionTier, DaemonFrame, PROTOCOL_VERSION, read_frame,
+        write_frame,
+    };
+    let dir = env.data_dir.join("daemons");
+    let socket = until("the daemon socket", async || {
+        std::fs::read_dir(&dir).ok().and_then(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "sock"))
+        })
+    })
+    .await;
+    let mut stream = tokio::net::UnixStream::connect(&socket)
+        .await
+        .expect("connect");
+    let nonce = match read_frame::<_, DaemonFrame>(&mut stream)
+        .await
+        .expect("challenge")
+    {
+        Some(DaemonFrame::AttachChallenge { nonce }) => nonce,
+        other => panic!("expected AttachChallenge, got {other:?}"),
+    };
+    let keys = tempfile::tempdir().expect("operator keys");
+    let signer: AgentSigner = IdentityKeyStore::new(keys.path())
+        .load_or_generate()
+        .expect("operator identity");
+    let tier = ConnectionTier::TrustedLocal;
+    let proof = signer.attach_proof(&nonce, PROTOCOL_VERSION, tier.proof_tag(), false);
+    write_frame(
+        &mut stream,
+        &ClientFrame::Attach {
+            protocol_version: PROTOCOL_VERSION,
+            read_only_ok: false,
+            tier,
+            challenge_nonce: nonce,
+            identity: signer.identity().clone(),
+            proof,
+        },
+    )
+    .await
+    .expect("send attach");
+    match read_frame::<_, DaemonFrame>(&mut stream)
+        .await
+        .expect("ack")
+    {
+        Some(DaemonFrame::AttachAck { granted_mode, .. }) => {
+            assert_eq!(granted_mode, AttachMode::ReadWrite);
+        }
+        other => panic!("expected AttachAck, got {other:?}"),
+    }
+    let (mut read, write) = stream.into_split();
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok(Some(frame)) = read_frame::<_, DaemonFrame>(&mut read).await {
+            if sender.send(frame).is_err() {
+                break;
+            }
+        }
+    });
+    (write, receiver, keys)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approved_native_task_runs_on_the_real_daemon_and_its_result_is_fetched() {
+    use common::daemon_proc::{DaemonProc, Env, Reply as StubReply, Stub, poll_until};
+    use rustain::adapters::daemon::protocol::{ClientFrame, DaemonFrame};
+
+    const REAL_ANSWER: &str = "T266-REAL-DAEMON-ANSWER";
+    let stub = Stub::start().await;
+    stub.script(0, StubReply::text(REAL_ANSWER));
+    let env = Env::new(&stub);
+    std::fs::create_dir_all(env.workspace.join(".rustain")).unwrap();
+    std::fs::write(
+        env.workspace.join(".rustain/a2a.json"),
+        r#"{"server":{"admission":"ask","allowV1":true}}"#,
+    )
+    .unwrap();
+    // Drafted replies run a real model turn (the default mode parks without one).
+    std::fs::write(
+        env.workspace.join(".rustain/a2a-interaction.toml"),
+        "[interaction.defaults]\nresponse_mode = \"notify-and-draft\"\n",
+    )
+    .unwrap();
+    let port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let address = format!("127.0.0.1:{port}");
+    let flag = format!("--serve-a2a={address}");
+    let mut daemon = DaemonProc {
+        proc: env.spawn(&[flag.as_str(), "daemon", "start", "--foreground"], false),
+    };
+    daemon.wait_ready(&env, Duration::from_secs(60)).await;
+    poll_until(Duration::from_secs(60), "the A2A listener", || {
+        std::net::TcpStream::connect(&address).ok().map(|_| ())
+    })
+    .await;
+    let (mut operator, mut frames, _keys) = attach_real_operator(&env).await;
+    let client = reqwest::Client::new();
+    let post = |body: Value| {
+        let request = client
+            .post(format!("http://{address}/"))
+            .header("A2A-Version", "1.0")
+            .json(&body);
+        async move { request.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let id = "real-approved";
+    let protected = capability(id);
+    let sent = post(native_send(1, id, "summarize", with_capability(id), true)).await;
+    assert_eq!(
+        sent["result"]["task"]["status"]["state"], "TASK_STATE_AUTH_REQUIRED",
+        "{sent}"
+    );
+    assert!(stub.requests().is_empty(), "nothing ran before approval");
+
+    // The operator sees the approval through the real daemon and grants it.
+    let mut seen_frames = Vec::new();
+    let request_id = until("the approval request frame", async || {
+        while let Ok(frame) = frames.try_recv() {
+            seen_frames.push(format!("{frame:?}"));
+            if let DaemonFrame::ApprovalRequest { request_id, .. } = frame {
+                return Some(request_id);
+            }
+        }
+        None
+    })
+    .await;
+    operator
+        .write_all_frame(&ClientFrame::ApprovalResponse {
+            request_id,
+            outcome: rustain::domain::models::ApprovalOutcome::Once,
+        })
+        .await;
+
+    // Fetch the result with the protected capability until the task settles.
+    let mut states = Vec::new();
+    let end = Instant::now() + BUDGET;
+    let mut draft_approved = false;
+    let finished = loop {
+        let got = post(task_call(2, "GetTask", id, Some(&protected))).await;
+        let state = got["result"]["status"]["state"]
+            .as_str()
+            .unwrap_or("?")
+            .to_owned();
+        if states.last() != Some(&state) {
+            states.push(state.clone());
+        }
+        if state == "TASK_STATE_COMPLETED" {
+            break got;
+        }
+        // The model turn finished and its draft is parked for the operator.
+        if state == "TASK_STATE_AUTH_REQUIRED"
+            && !draft_approved
+            && !stub.requests().is_empty()
+            && states.len() > 1
+        {
+            draft_approved = true;
+            let node = rustain::adapters::a2a::exec::mint_inbound_node_id(
+                &rustain::adapters::a2a::exec::SubmitterKey::loopback(),
+                id,
+            );
+            operator
+                .write_all_frame(&ClientFrame::ResolvePeerDraft {
+                    node: node.as_str().to_owned(),
+                    action: rustain::adapters::daemon::protocol::PeerDraftAction::Approve,
+                })
+                .await;
+        }
+        while let Ok(frame) = frames.try_recv() {
+            seen_frames.push(format!("{frame:?}"));
+        }
+        assert!(
+            Instant::now() < end,
+            "the approved task never completed: states {states:?}, stub turns {}, frames {seen_frames:#?}",
+            stub.requests().len()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let text = finished["result"]["status"]["message"]["parts"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert_eq!(
+        text, REAL_ANSWER,
+        "the result is what the real turn produced"
+    );
+    assert_eq!(
+        stub.requests().len(),
+        1,
+        "exactly one model turn, after the approval"
+    );
+    assert!(draft_approved, "{states:?}");
+
+    // No capability material reaches the operator's frames, the daemon's output
+    // or its log: the host holds only a digest of what the sender presented.
+    while let Ok(frame) = frames.try_recv() {
+        seen_frames.push(format!("{frame:?}"));
+    }
+    let stopped = env.daemon_stop().await;
+    assert_eq!(stopped.code(), Some(0), "daemon stop: {stopped:?}");
+    daemon.proc.wait_exit(Duration::from_secs(30)).await;
+    let output = daemon.proc.diagnostics();
+    let log = std::fs::read_to_string(&env.log_path).unwrap_or_default();
+    for (what, haystack) in [
+        ("operator frames", seen_frames.join("\n")),
+        ("daemon output", output),
+        ("runtime log", log),
+    ] {
+        assert!(
+            !haystack.contains(&protected),
+            "{what} carries capability material"
+        );
+    }
+}
+
+/// A frame write that panics with context, so the test body stays linear.
+trait WriteFrame {
+    async fn write_all_frame(&mut self, frame: &rustain::adapters::daemon::protocol::ClientFrame);
+}
+
+impl WriteFrame for tokio::net::unix::OwnedWriteHalf {
+    async fn write_all_frame(&mut self, frame: &rustain::adapters::daemon::protocol::ClientFrame) {
+        rustain::adapters::daemon::protocol::write_frame(self, frame)
+            .await
+            .expect("write a client frame");
     }
 }

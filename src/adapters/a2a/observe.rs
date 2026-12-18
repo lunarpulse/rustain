@@ -104,13 +104,21 @@ pub(crate) async fn observe(
     ) {
         return;
     }
-    let started = tokio::time::Instant::now();
+    // One absolute deadline bounds the sleep and the get in flight alike: a
+    // poll started just before expiry cannot outlive the observation or report
+    // a state after it.
+    let deadline = tokio::time::Instant::now() + policy.deadline;
     for _ in 0..policy.max_polls {
-        tokio::time::sleep(policy.interval).await;
-        if started.elapsed() >= policy.deadline {
+        if tokio::time::timeout_at(deadline, tokio::time::sleep(policy.interval))
+            .await
+            .is_err()
+        {
             break;
         }
-        let snapshot = match transport.tasks_get(&id).await {
+        let Ok(polled) = tokio::time::timeout_at(deadline, transport.tasks_get(&id)).await else {
+            break;
+        };
+        let snapshot = match polled {
             Ok(result) => match TaskSnapshot::from_result(result) {
                 Ok(snapshot) if snapshot.id == id => snapshot,
                 _ => {
