@@ -27,6 +27,7 @@ fn resolved(workspace: &Path, data: &Path) -> ResolvedSandbox {
     let probe = SandboxProbe {
         landlock: LandlockProbe::detect(),
         host,
+        macos: Default::default(),
         inject_not_enforced: false,
     };
     let resolved = resolve_sandbox(
