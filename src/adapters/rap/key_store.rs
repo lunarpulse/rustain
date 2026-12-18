@@ -78,6 +78,43 @@ impl IdentityKeyStore {
         }
     }
 
+    /// Load an existing key for a one-shot, operator-requested use (the 24.4 export): the path
+    /// is opened **once**, without following a symlink and without blocking on a pipe, and every
+    /// check is made on that descriptor (a regular file of this user with mode `0600` and a
+    /// sane size) before a bounded read and the PKCS#8 decode. Never creates a key.
+    #[cfg(unix)]
+    pub fn load_checked(&self) -> Result<AgentSigner, KeyStoreError> {
+        use std::io::Read as _;
+        use std::os::unix::fs::MetadataExt as _;
+        /// A PKCS#8 Ed25519 key is 48 bytes; anything near this is not one.
+        const MAX_KEY_FILE: u64 = 1024;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(&self.path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(std::io::Error::other("the identity key is not a regular file").into());
+        }
+        if meta.mode() & 0o777 != 0o600 {
+            return Err(KeyStoreError::InsecurePermissions {
+                mode: meta.mode() & 0o777,
+            });
+        }
+        // SAFETY: `geteuid` has no preconditions.
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return Err(std::io::Error::other("the identity key is not owned by this user").into());
+        }
+        if meta.len() > MAX_KEY_FILE {
+            return Err(std::io::Error::other("the identity key file is too large").into());
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_KEY_FILE + 1).read_to_end(&mut bytes)?;
+        let decoded = SigningKey::from_pkcs8_der(&bytes);
+        bytes.zeroize();
+        Ok(AgentSigner::from_signing_key(decoded?))
+    }
+
     pub fn load(&self) -> Result<AgentSigner, KeyStoreError> {
         #[cfg(unix)]
         assert_key_perms_0600(&self.path)?;

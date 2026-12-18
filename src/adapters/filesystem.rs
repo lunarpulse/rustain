@@ -15,11 +15,16 @@ use crate::domain::models::{Conversation, ConversationSummary, ImageReference, S
 use crate::domain::ports::{StoragePort, WorkspaceRegistrarPort};
 
 mod legacy_validation;
+mod receipt_publish;
 mod scratch;
 mod session_authority;
+#[cfg(feature = "test-instrumentation")]
+mod settle_gate;
 mod tool_output;
 mod txn;
 mod work_record;
+pub use receipt_publish::{PublishError, publish_new_private_file};
+pub use work_record::SnapshotError;
 #[cfg(any(test, feature = "test-instrumentation"))]
 pub use work_record::record_syncs;
 

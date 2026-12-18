@@ -284,9 +284,9 @@ The command is read-only and bounded. A session without a `work-record/` directo
 "none recorded", not an empty history. A corrupt or unsupported record is an error that names the
 file (exit 1). A task whose process died mid-way reads `open`.
 
-The record is **unsigned**. A frame edited in place breaks the hash chain, but a process running
-as your user can delete a record or cut its tail, and that is not detectable here; signing and
-verification are a later story. Recording is on by default and only an operator-owned
+The stored record is **unsigned**. A frame edited in place breaks the hash chain, but a process
+running as your user can delete a record or cut its tail, and that is not detectable here; to
+hand one task to someone else, sign an export of it (next section). Recording is on by default and only an operator-owned
 configuration layer can turn it off (`[work_record] enabled = false` in your user config, an
 explicit `--config-file`, or the environment): a workspace file or a profile cannot. A failed
 write never stops or changes the turn; you see one notice per session (`ask` prints it on
@@ -297,6 +297,52 @@ task costs three file syncs (four for a session's first). The directory also hol
 `.quota` state file that every writer of the session locks to keep the 16 MiB bound; it is not a
 record. Deleting a session removes its records, a fork starts with none, and rewinding keeps
 them.
+
+### Signed work receipts (`export` and `verify`)
+
+```sh
+rustain session work-record export <session> --task <id> --output <new-file>
+rustain session work-record verify <file> --expect-peer <PeerId> [--json]
+```
+
+`export` writes one **ended** task as a new private (`0600`) file: the exact stored frames, then
+one `seal` line signed with this node's existing identity key
+(`<data dir>/peer-identity.pkcs8.der`, the key `rustain` already uses as its RAP peer identity).
+It never creates or repairs a key, and refuses an open task, a task whose end is still being
+made durable (try again), an unreadable or corrupt record, an existing output (nothing is
+replaced) and any destination inside the session-store area (`<data dir>/session-stores`: every
+workspace's store, however the path is spelled, linked or mounted; if that cannot be decided the
+export is refused). The key must be a private (`0600`) regular file of your user; a symlink or a
+pipe in its place is refused. The file is written unnamed and linked into place, so a filesystem
+without `O_TMPFILE` is refused rather than served by a name another process could swap. If the
+file is published but its directory entry cannot be synced, the command exits 1 and says the
+receipt was published (with its path): check it with `verify` before relying on it. Nothing is
+signed on a turn, and the stored record is not changed.
+
+**Before the first export, stop every `rustain` that was started before this release** (any
+TUI, `ask`, ACP or daemon process). A writer from before this release unlocks a task's record
+before its final sync and can still retract its `end` afterwards, so an export taken meanwhile
+could sign an `end` that later disappears. Writers from this release hold the record until the
+`end` is durable, and `export` refuses a task whose writer still holds it.
+
+`verify` needs only that file: no session store, key, configuration or network. It reads one
+named regular file, at most 257 frames of 4 KiB, and exits **0 only** when the chain is intact
+and the seal's signature is valid for the PeerId you pass with `--expect-peer`. Get that PeerId
+from the node's operator through a channel you trust; the key inside the file is not a trust
+anchor. Everything else exits 1, with one of these verdicts: `unsigned` (a valid record with no
+seal, open or ended), `untrusted_signer` (valid signature, no `--expect-peer`), `peer_mismatch`,
+`bad_signature`, `chain_broken`, `noncanonical_seal`, `malformed`, `torn`, `unsupported`,
+`too_large`, `not_a_regular_file`, `unreadable`, `invalid_pin`. `verified` reports the task, the
+head digest, the recorded outcome, completeness and gaps separately: a signature never turns a
+failed or incomplete task into a successful one.
+
+A receipt shows which node vouched for those bytes when it was exported. It does not show who
+asked for the export, that the recorded events are true or complete, or that the file is the
+latest one: an older receipt stays valid, and a receipt that is deleted or replaced by another
+genuine one cannot be told from the files alone (compare the task and head it reports). If the
+node key is stolen, receipts made after that cannot be told from real ones; give recipients the
+new PeerId after a key change. `session work-record -- export` selects a session whose id is
+literally `export` (or `verify`).
 
 ## `rustain session delete`
 

@@ -914,10 +914,9 @@ impl Held {
             Err(e) => return Err(io_err("read authority record", e)),
         };
         serde_json::from_slice(&bytes).map(Some).map_err(|e| {
-            StorageError::Indeterminate(format!(
-                "authority record for {} is unreadable: {e}",
-                self.id
-            ))
+            // The parse error can quote stored text; say only that the record is unusable.
+            let _ = e;
+            StorageError::Indeterminate(format!("authority record for {} is unreadable", self.id))
         })
     }
 
