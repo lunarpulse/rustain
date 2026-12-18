@@ -83,11 +83,30 @@ pub fn validate_nested_request(request: &ForkJoinRequest) -> Result<(), Orchestr
     // 4. Top-level concurrency bound.
     validate_concurrency(request.concurrency)?;
 
+    // 4b. Dispatch groups (Story 24.5): each names a non-empty set of this request's own
+    //     top-level spokes, and a spoke belongs to at most one group, so one spoke settles into
+    //     exactly one parent task.
+    let mut grouped = std::collections::HashSet::new();
+    for group in &request.groups {
+        if group.label.is_empty() || group.spokes.is_empty() {
+            return Err(OrchestrationError::Internal(
+                "a dispatch group needs a label and at least one spoke".into(),
+            ));
+        }
+        for member in &group.spokes {
+            if !request.spokes.iter().any(|spoke| &spoke.id == member) || !grouped.insert(member) {
+                return Err(OrchestrationError::Internal(
+                    "a dispatch group names an unknown spoke or one already grouped".into(),
+                ));
+            }
+        }
+    }
+
     // 5. Checked total nested node count.
     let nested_nodes = request.spokes.iter().try_fold(0usize, |total, spoke| {
         let descendants = match &spoke.role {
             SpokeRole::Coordinator { grandchildren, .. } => grandchildren.len(),
-            SpokeRole::Leaf => 0,
+            SpokeRole::Leaf | SpokeRole::External { .. } => 0,
         };
         total
             .checked_add(descendants)
@@ -239,6 +258,7 @@ mod tests {
             wait_policy: WaitPolicy::All,
             concurrency,
             session_id: None,
+            groups: Vec::new(),
         }
     }
 

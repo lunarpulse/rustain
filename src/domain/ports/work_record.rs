@@ -149,6 +149,85 @@ pub fn settle_child(parent: &crate::domain::models::CapabilityTokenId, child: Ch
     }
 }
 
+/// How an external ACP child attempt ended, as its own work record reports it (Story 24.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildTurnEnd {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// The host-observed facts the work record of one delegated external-agent turn starts with.
+/// Nothing here comes from the peer: the route label is the operator's profile name, the tier
+/// is the spoke's own (the record schema has no "unknown tier").
+#[derive(Clone, Debug)]
+pub struct ChildTurnFacts {
+    pub agent_id: String,
+    pub token: crate::domain::models::CapabilityToken,
+    pub profile: String,
+    pub tier: crate::domain::models::ModelTier,
+}
+
+/// The work record of one delegated external-agent turn (Story 24.5): exactly one `begin`
+/// before the peer runs and one `end` when it ends, linked to the exact parent task.
+#[async_trait]
+pub trait ChildTurnRecord: Send + Sync {
+    /// Write `begin` and make it durable, before the peer is started. A turn that cannot be
+    /// recorded proceeds unrecorded (existing 24.3 fail-open advisory).
+    /// `sandbox` states the confinement the host prepared for the peer and enforced before
+    /// this call (never the coordinator's own).
+    async fn begin(&self, sandbox: crate::domain::models::work_record::SandboxSnapshot);
+    /// The recorder the peer's brokered work (decisions, hooks) is written to.
+    fn events(&self) -> Arc<dyn WorkEvents>;
+    /// Write `end` (never refused for a bound), make it durable and release the final
+    /// completion. Idempotent.
+    async fn finish(&self, end: ChildTurnEnd);
+}
+
+/// One governed dispatch task (Story 24.5): a durable work-record task opened at a dispatch
+/// group's admission, before its first launch, and kept open until the group has settled.
+/// Carried explicitly (task-local around the launch), never looked up by token, so two
+/// overlapping dispatch tasks of one coordinator token never share a record.
+#[async_trait]
+pub trait DispatchTask: Send + Sync + std::fmt::Debug {
+    /// The parent task's id (the work record's own, not a conversation or wave id).
+    fn task_id(&self) -> H16;
+    /// The parent recorder's events: a settled child links into exactly this task.
+    fn events(&self) -> Arc<dyn WorkEvents>;
+    /// The record of one child's own turn, linked to this task as its parent.
+    fn child_turn(&self, facts: ChildTurnFacts) -> Arc<dyn ChildTurnRecord>;
+    /// Every spoke of the group has settled (or the group will never run): write the parent's
+    /// `end`. Idempotent.
+    async fn close(&self, cancelled: bool);
+}
+
+/// What the host needs to open the work-record task of one dispatch group.
+#[derive(Clone)]
+pub struct DispatchAdmission {
+    /// The group's label (the coordinator's assignment).
+    pub label: String,
+    /// The persistent session (conversation) the dispatch belongs to.
+    pub session: String,
+    /// The live coordinator grant every group of the request is admitted under, and the
+    /// ledger that tracks it: the actual authority, never a token minted per group.
+    pub token: crate::domain::models::CapabilityToken,
+    pub ledger: Arc<crate::domain::services::authority_ledger::AuthorityLedger>,
+}
+
+/// Admits the dispatch tasks of governed dispatch groups (Story 24.5). `None` means the group
+/// is not recorded (recording off, nonpersisting session, no work-record store): the group
+/// dispatches exactly as an ungrouped one, and no parent record is invented.
+#[async_trait]
+pub trait DispatchAdmitter: Send + Sync {
+    async fn admit(&self, admission: DispatchAdmission) -> Option<Arc<dyn DispatchTask>>;
+}
+
+tokio::task_local! {
+    /// The dispatch task a launch is made under: scoped by the executor around the launches
+    /// of one dispatch group.
+    pub static DISPATCH_TASK: Arc<dyn DispatchTask>;
+}
+
 tokio::task_local! {
     /// The recorder of the task whose future is running, scoped by `run_turn_recorded`. A
     /// spawned task does not inherit it.

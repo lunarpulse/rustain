@@ -2022,6 +2022,7 @@ async fn run_wave(world: &World, spokes: Vec<SpokeSpec>) -> Vec<AgentLaunchSpec>
                 wait_policy: WaitPolicy::All,
                 concurrency,
                 session_id: None,
+                groups: Vec::new(),
             },
             CancellationToken::new(),
             None,

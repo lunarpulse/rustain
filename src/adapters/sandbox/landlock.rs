@@ -42,7 +42,7 @@ use tokio::process::Command;
 use super::{SandboxAdapterKind, SandboxError};
 #[cfg(feature = "lsp-diagnostics")]
 use crate::domain::models::sandbox::DocumentOnlyProfile;
-use crate::domain::models::sandbox::{HookProfile, SandboxPolicy};
+use crate::domain::models::sandbox::{ExternalAgentProfile, HookProfile, SandboxPolicy};
 use crate::domain::ports::SandboxManager;
 
 /// The minimum Landlock ABI (Linux 6.2): `REFER` and `TRUNCATE`.
@@ -436,7 +436,7 @@ impl LandlockSandbox {
 }
 
 /// Device files a hook check may use, file-scoped (never `/dev` itself).
-const HOOK_DEVICE_FILES: [&str; 5] = [
+pub(crate) const HOOK_DEVICE_FILES: [&str; 5] = [
     "/dev/null",
     "/dev/zero",
     "/dev/full",
@@ -573,6 +573,123 @@ impl LandlockSandbox {
     }
 }
 
+impl LandlockSandbox {
+    /// The external-agent ruleset (Story 24.5): a positive allowlist. Everything the ruleset
+    /// handles is denied except read/execute beneath the profile's grants, read/write
+    /// beneath the private scratch directory (never executable) and a fixed set of device
+    /// files.
+    ///
+    /// - It requires Landlock ABI 6 (TCP denied, signals and abstract Unix sockets scoped to
+    ///   the child's own domain): a kernel that cannot give both gets no external agent.
+    /// - No grant may overlap the session deny set (credentials, session stores) or any
+    ///   root the session's tools can write: the peer cannot read what a tool could not, and
+    ///   cannot reach the brokered workspace except through the broker.
+    /// - Each grant is opened without following a symlink and must be the very object
+    ///   (device and inode) the caller validated.
+    fn build_external_agent_ruleset(
+        &self,
+        profile: &ExternalAgentProfile,
+    ) -> Result<RulesetCreated, SandboxError> {
+        use std::os::unix::fs::MetadataExt as _;
+        let unsupported = |reason: String| SandboxError::Unsupported {
+            adapter: SandboxAdapterKind::Landlock,
+            reason,
+        };
+        if self.abi < SCOPE_ABI {
+            return Err(unsupported(format!(
+                "an external agent needs Landlock ABI {SCOPE_ABI} (network denial and signal \
+                 scoping); this kernel has ABI {}",
+                self.abi
+            )));
+        }
+        let overlaps =
+            |path: &Path, other: &Path| path.starts_with(other) || other.starts_with(path);
+        for grant in profile
+            .read_paths
+            .iter()
+            .chain(std::iter::once(&profile.scratch))
+        {
+            let denied = self
+                .deny_read
+                .iter()
+                .any(|deny| overlaps(&grant.path, deny))
+                || self
+                    .roots
+                    .iter()
+                    .any(|root| overlaps(&grant.path, &root.path));
+            if denied {
+                return Err(unsupported(
+                    "an external-agent grant overlaps a denied path or a root the tools can \
+                     write"
+                        .into(),
+                ));
+            }
+        }
+        let err = |e: landlock::RulesetError| SandboxError::RulesetBuildFailed(e.to_string());
+        let ruleset = Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(handled_fs())
+            .and_then(|r| r.handle_access(AccessFs::IoctlDev))
+            .and_then(|r| r.handle_access(AccessNet::from_all(ABI::V4)))
+            .and_then(|r| r.scope(Scope::AbstractUnixSocket | Scope::Signal))
+            .map_err(err)?;
+        let mut created = ruleset.create().map_err(err)?;
+        let open_checked = |grant: &crate::domain::models::sandbox::DocumentGrant,
+                            directory: bool|
+         -> Result<OwnedFd, SandboxError> {
+            let open_error = |e: std::io::Error| {
+                SandboxError::RulesetBuildFailed(format!(
+                    "cannot open {}: {e}",
+                    grant.path.display()
+                ))
+            };
+            let fd = open_nofollow(&grant.path, directory).map_err(open_error)?;
+            let meta = std::fs::File::from(fd.try_clone().map_err(open_error)?)
+                .metadata()
+                .map_err(open_error)?;
+            if meta.dev() != grant.dev || meta.ino() != grant.ino {
+                return Err(SandboxError::RulesetBuildFailed(format!(
+                    "{} is not the object that was validated",
+                    grant.path.display()
+                )));
+            }
+            Ok(fd)
+        };
+        for grant in &profile.read_paths {
+            let directory = std::fs::symlink_metadata(&grant.path).is_ok_and(|m| m.is_dir());
+            let fd = open_checked(grant, directory)?;
+            let access = if directory {
+                AccessFs::ReadFile | AccessFs::ReadDir | AccessFs::Execute
+            } else {
+                AccessFs::ReadFile | AccessFs::Execute
+            };
+            created = created
+                .add_rule(PathBeneath::new(fd, access))
+                .map_err(err)?;
+        }
+        for device in HOOK_DEVICE_FILES {
+            // A device file the host does not have needs no grant.
+            let Ok(fd) = open_nofollow(Path::new(device), false) else {
+                continue;
+            };
+            created = created
+                .add_rule(PathBeneath::new(
+                    fd,
+                    AccessFs::ReadFile | AccessFs::WriteFile,
+                ))
+                .map_err(err)?;
+        }
+        let scratch = open_checked(&profile.scratch, true)?;
+        created = created
+            .add_rule(PathBeneath::new(
+                scratch,
+                handled_fs() & !BitFlags::from(AccessFs::Execute),
+            ))
+            .map_err(err)?;
+        Ok(created)
+    }
+}
+
 /// Mark every descriptor above stderr close-on-exec, so the confined command keeps only the
 /// descriptors its launch handed it. Landlock restricts what a process can *open*, not what it
 /// already holds: a descriptor of a protected file (a work record) that leaked into the child
@@ -702,6 +819,45 @@ impl SandboxManager for LandlockSandbox {
                 if libc::fchdir(workspace.as_raw_fd()) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
+                let Some(ruleset) = ruleset.take() else {
+                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+                };
+                let status = match ruleset.restrict_self() {
+                    Ok(status) => status.ruleset,
+                    Err(_) => return Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+                };
+                let observed = if inject {
+                    RulesetStatus::NotEnforced
+                } else {
+                    status
+                };
+                if observed != RulesetStatus::FullyEnforced {
+                    return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+                }
+                filter.install()
+            });
+        }
+        Ok(())
+    }
+
+    async fn apply_external_agent(
+        &self,
+        cmd: &mut Command,
+        profile: &ExternalAgentProfile,
+    ) -> Result<(), SandboxError> {
+        // Same rule as `apply`: a credential subtree that cannot be proved excluded from a
+        // child's reads means no child.
+        if let Some(reason) = crate::adapters::child_env::grant_guard_refusal() {
+            return Err(SandboxError::RulesetBuildFailed(reason.to_owned()));
+        }
+        // Built in the parent: the child only restricts itself.
+        let mut ruleset = Some(self.build_external_agent_ruleset(profile)?);
+        let filter = super::seccomp::DenyFilter::build()?;
+        let inject = self.inject_not_enforced;
+        // SAFETY: runs after fork, before exec. No allocation: `restrict_self` and
+        // `install` issue prctl/landlock syscalls, and every error is a raw errno.
+        unsafe {
+            cmd.pre_exec(move || {
                 let Some(ruleset) = ruleset.take() else {
                     return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
                 };

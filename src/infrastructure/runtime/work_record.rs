@@ -283,6 +283,11 @@ pub struct TaskRecorder {
     inner: Mutex<Inner>,
     /// The final completion held until the task's `end` is durable.
     held_final: Mutex<Option<AppEvent>>,
+    /// Whether a child delegated from this task's token finds the task by that token. A
+    /// dispatch task never is: two overlapping dispatch tasks of one coordinator token would
+    /// share the key, so a child reaches its parent only through the explicit handle its
+    /// launch carries (Story 24.5).
+    token_link: bool,
 }
 
 impl std::fmt::Debug for TaskRecorder {
@@ -328,7 +333,26 @@ impl TaskRecorder {
             task,
             notices,
             held_final: Mutex::new(None),
+            token_link: true,
         })
+    }
+
+    /// A recorder that is never registered under its authority token: a dispatch task, or
+    /// the turn of one delegated external agent (Story 24.5).
+    pub fn new_unlinked(
+        scope: Arc<WorkScope>,
+        port: Arc<dyn WorkRecordPort>,
+        session: String,
+        notices: mpsc::UnboundedSender<AppEvent>,
+    ) -> Arc<Self> {
+        let linked = Self::new(scope, port, session, notices);
+        match Arc::try_unwrap(linked) {
+            Ok(mut recorder) => {
+                recorder.token_link = false;
+                Arc::new(recorder)
+            }
+            Err(shared) => shared,
+        }
     }
 
     /// Publish a provider terminal: a final (not `ToolUse`) completion of a recording task is held
@@ -357,6 +381,11 @@ impl TaskRecorder {
 
     pub fn task_id(&self) -> &wr::H16 {
         &self.task
+    }
+
+    /// Whether `begin` made this task a recording one.
+    pub fn is_recording(&self) -> bool {
+        self.inner.lock().phase == Phase::Recording
     }
 
     fn notice_once(&self, why: &str) {
@@ -389,6 +418,16 @@ impl TaskRecorder {
     /// cannot be recorded (nonpersisting, or no capacity) proceeds unrecorded; a write failure
     /// raises the one notice.
     pub async fn begin(self: &Arc<Self>, info: BeginInfo) {
+        self.begin_with(info, None).await;
+    }
+
+    /// [`Self::begin`] recording `sandbox` as the task's own enforced facts (a delegated
+    /// peer's confinement) instead of the session's.
+    pub async fn begin_with(
+        self: &Arc<Self>,
+        info: BeginInfo,
+        sandbox: Option<wr::SandboxSnapshot>,
+    ) {
         if self.inner.lock().phase != Phase::New {
             return;
         }
@@ -427,7 +466,7 @@ impl TaskRecorder {
                     .authority
                     .as_ref()
                     .map(|a| wr::AuthoritySnapshot::from_token(&a.token)),
-                sandbox: self.snapshot(info.mode),
+                sandbox: sandbox.unwrap_or_else(|| self.snapshot(info.mode)),
                 hooks: if info.hooks_installed {
                     wr::HooksState::Installed
                 } else {
@@ -481,7 +520,9 @@ impl TaskRecorder {
                 drop(inner);
                 slot.keep();
                 // A child delegated from this task's token reports its settlement here.
-                if let Some(authority) = &self.scope.authority {
+                if self.token_link
+                    && let Some(authority) = &self.scope.authority
+                {
                     let task: Arc<dyn WorkEvents> = self.clone();
                     crate::domain::ports::register_task_token(authority.token.id, &task);
                 }
@@ -654,6 +695,25 @@ impl TaskRecorder {
             return;
         }
         let unattributed = self.unattributed_rows(session_ledger, ledger).await;
+        self.settle(cancelled, unattributed).await;
+    }
+
+    /// Story 24.5: end a task that made no provider call of its own (a dispatch task, or the
+    /// turn of an external agent whose usage Rustain cannot observe), so the session ledger
+    /// holds nothing to reconcile for it. `unmeasured` names the gap an external turn leaves:
+    /// its peer's own calls are unobserved, so its cost is not claimed complete.
+    pub async fn finish_unmetered(&self, cancelled: bool, unmeasured: bool) {
+        if self.inner.lock().phase != Phase::Recording {
+            self.inner.lock().phase = Phase::Done;
+            return;
+        }
+        if unmeasured {
+            self.inner.lock().gaps.insert(gap_key(wr::Gap::AuxCall));
+        }
+        self.settle(cancelled, false).await;
+    }
+
+    async fn settle(&self, cancelled: bool, unattributed: bool) {
         let (sink, appended) = {
             let mut inner = self.inner.lock();
             if inner.phase != Phase::Recording {
@@ -760,7 +820,9 @@ impl TaskRecorder {
         // The open count and the session's claims go together, under one lock: the last task out
         // closes the window, whichever way it ended.
         leave_session(&self.session);
-        if let Some(authority) = &self.scope.authority {
+        if self.token_link
+            && let Some(authority) = &self.scope.authority
+        {
             crate::domain::ports::unregister_task_token(&authority.token.id);
         }
         appended
@@ -1248,5 +1310,204 @@ mod tests {
             !String::from_utf8_lossy(&bytes).contains("U0ALICE01"),
             "the raw sender id never reaches the file"
         );
+    }
+}
+
+// ── Story 24.5: governed dispatch tasks and the turns of delegated external agents ─────────
+
+/// The host-side route facts a dispatch task begins with. Observed on the host, never taken
+/// from a peer.
+#[derive(Clone, Debug)]
+pub struct HostRoute {
+    pub provider: String,
+    pub model: String,
+    pub tier: wr::Tier,
+    pub mode: PermissionMode,
+}
+
+/// Opens the durable work-record task of each governed dispatch group on this host.
+pub struct HostDispatchAdmitter {
+    port: Arc<dyn WorkRecordPort>,
+    scope: WorkScope,
+    route: Arc<dyn Fn() -> HostRoute + Send + Sync>,
+    notices: mpsc::UnboundedSender<AppEvent>,
+}
+
+impl HostDispatchAdmitter {
+    pub fn new(
+        port: Arc<dyn WorkRecordPort>,
+        scope: WorkScope,
+        route: Arc<dyn Fn() -> HostRoute + Send + Sync>,
+        notices: mpsc::UnboundedSender<AppEvent>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            port,
+            scope,
+            route,
+            notices,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::domain::ports::DispatchAdmitter for HostDispatchAdmitter {
+    async fn admit(
+        &self,
+        admission: crate::domain::ports::DispatchAdmission,
+    ) -> Option<Arc<dyn crate::domain::ports::DispatchTask>> {
+        if !self.scope.enabled {
+            return None;
+        }
+        let mut scope = self.scope.clone();
+        scope.authority = Some(AuthorityBinding {
+            ledger: admission.ledger,
+            token: admission.token,
+        });
+        scope.parent_task = None;
+        let scope = Arc::new(scope);
+        let recorder = TaskRecorder::new_unlinked(
+            Arc::clone(&scope),
+            Arc::clone(&self.port),
+            admission.session.clone(),
+            self.notices.clone(),
+        );
+        let route = (self.route)();
+        recorder
+            .begin(BeginInfo {
+                provider: route.provider,
+                model: route.model,
+                tier: route.tier,
+                mode: route.mode,
+                hooks_installed: false,
+            })
+            .await;
+        // A task that cannot be recorded (nonpersisting session, no room) proceeds
+        // unrecorded and invents no parent: its children have none to link to.
+        if !recorder.is_recording() {
+            return None;
+        }
+        Some(Arc::new(DispatchTaskImpl {
+            recorder,
+            scope,
+            port: Arc::clone(&self.port),
+            session: admission.session,
+            notices: self.notices.clone(),
+            route: Arc::clone(&self.route),
+            label: admission.label,
+        }))
+    }
+}
+
+struct DispatchTaskImpl {
+    recorder: Arc<TaskRecorder>,
+    scope: Arc<WorkScope>,
+    port: Arc<dyn WorkRecordPort>,
+    session: String,
+    notices: mpsc::UnboundedSender<AppEvent>,
+    route: Arc<dyn Fn() -> HostRoute + Send + Sync>,
+    label: String,
+}
+
+impl std::fmt::Debug for DispatchTaskImpl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DispatchTask")
+            .field("task", self.recorder.task_id())
+            .field("label", &self.label)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::domain::ports::DispatchTask for DispatchTaskImpl {
+    fn task_id(&self) -> wr::H16 {
+        self.recorder.task_id().clone()
+    }
+
+    fn events(&self) -> Arc<dyn WorkEvents> {
+        self.recorder.clone()
+    }
+
+    fn child_turn(
+        &self,
+        facts: crate::domain::ports::ChildTurnFacts,
+    ) -> Arc<dyn crate::domain::ports::ChildTurnRecord> {
+        let mut scope = (*self.scope).clone();
+        scope.surface = wr::Surface::Subagent;
+        scope.agent_id = wr::bounded(&facts.agent_id, wr::AGENT_ID_MAX);
+        scope.parent_task = Some(self.recorder.task_id().clone());
+        scope.authority = self
+            .scope
+            .authority
+            .as_ref()
+            .map(|parent| AuthorityBinding {
+                ledger: Arc::clone(&parent.ledger),
+                token: facts.token.clone(),
+            });
+        let recorder = TaskRecorder::new_unlinked(
+            Arc::new(scope),
+            Arc::clone(&self.port),
+            self.session.clone(),
+            self.notices.clone(),
+        );
+        Arc::new(ExternalTurn {
+            recorder,
+            profile: facts.profile,
+            tier: facts.tier.into(),
+            mode: (self.route)().mode,
+        })
+    }
+
+    async fn close(&self, cancelled: bool) {
+        // A cancelled or abandoned group is recorded as such, never as a completed one.
+        self.recorder.note_terminal(if cancelled {
+            StopReason::Cancelled
+        } else {
+            StopReason::EndTurn
+        });
+        self.recorder.finish_unmetered(cancelled, false).await;
+    }
+}
+
+/// The record of one external agent's turn: begins before the peer starts, ends when it ends.
+struct ExternalTurn {
+    recorder: Arc<TaskRecorder>,
+    profile: String,
+    tier: wr::Tier,
+    mode: PermissionMode,
+}
+
+#[async_trait::async_trait]
+impl crate::domain::ports::ChildTurnRecord for ExternalTurn {
+    async fn begin(&self, sandbox: wr::SandboxSnapshot) {
+        // Host-observed route metadata: the operator's profile name, labelled as an external
+        // route. The peer's own model and provider are not known to the host and are not
+        // invented here. The sandbox facts are the prepared, enforced grants of the peer.
+        self.recorder
+            .begin_with(
+                BeginInfo {
+                    provider: "acp".to_owned(),
+                    model: format!("profile:{}", self.profile),
+                    tier: self.tier,
+                    mode: self.mode,
+                    hooks_installed: false,
+                },
+                Some(sandbox),
+            )
+            .await;
+    }
+
+    fn events(&self) -> Arc<dyn WorkEvents> {
+        self.recorder.clone()
+    }
+
+    async fn finish(&self, end: crate::domain::ports::ChildTurnEnd) {
+        use crate::domain::ports::ChildTurnEnd;
+        if end == ChildTurnEnd::Completed {
+            self.recorder.note_terminal(StopReason::EndTurn);
+        }
+        // The peer's own provider calls are never observed: its cost is not claimed complete.
+        self.recorder
+            .finish_unmetered(end == ChildTurnEnd::Cancelled, true)
+            .await;
     }
 }

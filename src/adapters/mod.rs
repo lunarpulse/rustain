@@ -1,5 +1,7 @@
 pub mod a2a;
 pub mod acp;
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+pub mod acp_client;
 pub mod agent_activation;
 pub mod agent_registry;
 pub mod apply_patch;

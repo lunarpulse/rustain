@@ -138,7 +138,7 @@ pub use inbound_peer_runtime::{
 pub use isolation_provider::IsolationProvider;
 pub use ledger_journal_sink::{LedgerJournalError, LedgerJournalSink};
 pub use memory::MemoryPort;
-pub use node_orchestrator::{ForkJoinRequest, Orchestrator};
+pub use node_orchestrator::{DispatchGroup, ForkJoinRequest, Orchestrator};
 pub use oauth_refresh::{OAuthRefreshPort, RefreshFailure, RefreshedTokens};
 pub use patch_applier::{PatchApplier, PatchApplyError};
 pub use patch_apply_executor::{PatchApplyExecutor, PatchApplyPortError};
@@ -172,11 +172,13 @@ pub use search::{IndexableItem, MetaSearchEngine, MetaSearchError};
 pub use skill_exposure::SkillExposurePort;
 pub use storage::{AuthorizedSnapshotPath, FileRevisionProof, RewindStep, Rewound, StoragePort};
 pub use tool_exposure::ToolExposurePort;
-pub use toolset::ToolSetPort;
+pub use toolset::{CONTAINMENT_UNPROVED, CommandCeilings, ToolSetPort};
 pub use usage_ledger::{LedgerReadMode, UsageLedgerPort};
 pub use work_record::{
-    ChildSettlement, TaskSink, WORK_EVENTS, WorkEvents, WorkRecordError, WorkRecordPort,
-    register_task_token, settle_child, unregister_task_token, work_events,
+    ChildSettlement, ChildTurnEnd, ChildTurnFacts, ChildTurnRecord, DISPATCH_TASK,
+    DispatchAdmission, DispatchAdmitter, DispatchTask, TaskSink, WORK_EVENTS, WorkEvents,
+    WorkRecordError, WorkRecordPort, register_task_token, settle_child, unregister_task_token,
+    work_events,
 };
 pub use workspace_registry::{
     WorkspaceEntry, WorkspaceRegistrarPort, WorkspaceRegistryError, WorkspaceRegistryReaderPort,
