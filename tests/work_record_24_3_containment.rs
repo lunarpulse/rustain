@@ -48,6 +48,7 @@ fn world() -> World {
     let probe = SandboxProbe {
         landlock: LandlockProbe::detect(),
         host,
+        macos: Default::default(),
         inject_not_enforced: false,
     };
     let (core, session) = build_cli_core_with_sandbox(

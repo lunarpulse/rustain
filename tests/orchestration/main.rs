@@ -85,6 +85,9 @@ mod work_record_24_3_containment;
 #[path = "../conformance_23_1_config_trust.rs"]
 mod conformance_23_1_config_trust;
 
+#[path = "../conformance_23_16_macos_refusal.rs"]
+mod conformance_23_16_macos_refusal;
+
 #[path = "../conformance_23_7_fanout_caps.rs"]
 mod conformance_23_7_fanout_caps;
 

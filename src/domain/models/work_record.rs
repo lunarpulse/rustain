@@ -395,7 +395,7 @@ fn root_of(path: &Path, session: &SandboxSession, ctx: &RootContext<'_>) -> Root
 impl SandboxSnapshot {
     /// The effective policy of `mode` under `session`, said plainly: an unavailable backend or a
     /// sandbox that is off is `enforcing: false`, never omitted. `backend` and `network` come
-    /// from the resolved status (`landlock`, `noop` or `none`; network open unless the backend
+    /// from the resolved status (`landlock`, `seatbelt`, `noop` or `none`; network open unless the backend
     /// enforces its restriction), never from the configured selector or the bare request.
     pub fn of(session: &SandboxSession, mode: PermissionMode, ctx: &RootContext<'_>) -> Self {
         let policy = SandboxPolicy::from_mode(mode, &session.scope);
@@ -443,7 +443,13 @@ impl SandboxSnapshot {
             backend: match &session.status {
                 SandboxStatus::Enforced { .. } => "landlock",
                 SandboxStatus::Off => "noop",
-                SandboxStatus::Unavailable { .. } | SandboxStatus::NotSupported { .. } => "none",
+                // 23.16 makes no enforcement claim before native macOS evidence (23.5), so the
+                // record names the mechanism but stays `enforcing: false`; a refused session
+                // runs no tool command at all and confines nothing.
+                SandboxStatus::MacosEnforced { .. } => "seatbelt",
+                SandboxStatus::Unavailable { .. }
+                | SandboxStatus::NotSupported { .. }
+                | SandboxStatus::MacosRefused { .. } => "none",
             }
             .to_owned(),
             enforcing,
