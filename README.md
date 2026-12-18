@@ -187,6 +187,8 @@ rustain session list              # show saved sessions in current workspace
 rustain session list --json       # structured output for scripts
 rustain session list --all        # merge sessions across registered workspaces
 rustain session work-record <id>  # the durable per-task record of what the agent did
+rustain session work-record export <id> --task T --output F  # one ended task, signed by this node
+rustain session work-record verify F --expect-peer PEER      # check such a file offline
 rustain session list --all --json # same, with absolute workspace addresses
 
 rustain session delete <id>       # delete by exact id or unique prefix

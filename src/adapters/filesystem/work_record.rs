@@ -27,7 +27,7 @@
 //! open task is one whose writer still holds the `flock` of its record file).
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read as _, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
@@ -39,7 +39,8 @@ use super::session_authority;
 use super::tool_output::{Capped, ObjectDir, blocking, cstring, invalid, io_error};
 use crate::domain::errors::StorageError;
 use crate::domain::models::work_record::{
-    H16, SESSION_MAX_BYTES, TASK_MAX_FRAMES, TERMINAL_RESERVE_BYTES, TERMINAL_RESERVE_FRAMES,
+    FRAME_MAX_BYTES, H16, SESSION_MAX_BYTES, TASK_MAX_FRAMES, TERMINAL_RESERVE_BYTES,
+    TERMINAL_RESERVE_FRAMES,
 };
 use crate::domain::ports::{TaskSink, WorkRecordError, WorkRecordPort};
 
@@ -165,16 +166,54 @@ fn recompute(dir: &ObjectDir) -> std::io::Result<Counters> {
         let Some(file) = dir.open_file(&name)? else {
             continue;
         };
-        counters.disk = counters.disk.saturating_add(file.metadata()?.len());
+        let len = file.metadata()?.len();
+        counters.disk = counters.disk.saturating_add(len);
         match flock(&file, libc::LOCK_SH | libc::LOCK_NB) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                counters.reserves = counters.reserves.saturating_add(TERMINAL_RESERVE_BYTES);
+                // A locked record whose last frame is its `end` is a task that is only
+                // settling: it has spent its reserve already, so it holds none.
+                if !ends_with_terminal(&file, len) {
+                    counters.reserves = counters.reserves.saturating_add(TERMINAL_RESERVE_BYTES);
+                }
             }
             Err(e) => return Err(e),
         }
     }
     Ok(counters)
+}
+
+/// Whether the last whole line of the record (`len` bytes) is an `end` frame.
+fn ends_with_terminal(file: &File, len: u64) -> bool {
+    let window = len.min(FRAME_MAX_BYTES as u64);
+    let mut tail = vec![0u8; window as usize];
+    if file.read_exact_at(&mut tail, len - window).is_err() || tail.last() != Some(&b'\n') {
+        return false;
+    }
+    tail.pop();
+    let line = match tail.iter().rposition(|b| *b == b'\n') {
+        Some(at) => &tail[at + 1..],
+        None => &tail[..],
+    };
+    serde_json::from_slice::<serde_json::Value>(line)
+        .is_ok_and(|v| v.get("kind").and_then(|k| k.as_str()) == Some("end"))
+}
+
+/// Why a task's record cannot be snapshotted for export.
+#[derive(Debug, thiserror::Error)]
+pub enum SnapshotError {
+    #[error("the session has no such work record")]
+    Absent,
+    #[error(
+        "the task's writer still holds its record (the task is running or settling); try again"
+    )]
+    Busy,
+    #[error("the work record is larger than the task bound")]
+    TooLarge,
+    #[error("the work record could not be made durable ({0})")]
+    NotDurable(String),
+    #[error("the work record could not be read ({0})")]
+    Io(String),
 }
 
 /// A task's open record file.
@@ -195,7 +234,13 @@ struct SinkState {
     len: u64,
     /// Length of the last whole line written.
     last_len: u64,
+    /// The task's terminal reserve is still counted in the session counters.
     reserve_held: bool,
+    /// The terminal line paid for itself from the reserve (undone if it is retracted).
+    spent: bool,
+    /// A terminal line was appended (it may since have been retracted): the task is closed and
+    /// nothing is appended for it again.
+    terminal: bool,
     broken: bool,
 }
 
@@ -208,13 +253,14 @@ impl FileSink {
         }
     }
 
-    /// Give back the task's reserve and its record lock under the quota lock.
+    /// Give back the task's reserve and its record lock under the quota lock. This is the
+    /// settlement point: the lock is released only after the terminal sync (or the retraction
+    /// of an `end` that could not be synced) has finished. The reserve is given back here only
+    /// if the task never spent it on its `end`.
     fn give_back_reserve(&self, state: &mut SinkState) {
-        if !std::mem::take(&mut state.reserve_held) {
-            return;
-        }
+        let held = std::mem::take(&mut state.reserve_held);
         if let Ok(guard) = QuotaGuard::lock(&self.quota_file) {
-            if let Ok(mut counters) = self.counters(&guard) {
+            if held && let Ok(mut counters) = self.counters(&guard) {
                 counters.reserves = counters.reserves.saturating_sub(TERMINAL_RESERVE_BYTES);
                 let _ = guard.write(counters);
             }
@@ -258,9 +304,13 @@ impl TaskSink for FileSink {
         {
             return Err(WorkRecordError::Capped);
         }
+        // The terminal frame is paid from this task's own reserve, in the same step as its
+        // bytes are charged, exactly as before 24.4. The record stays locked until the task
+        // settles (`release`): an `end` that is visible but not yet synced can still be
+        // retracted, so no other process may treat the record as finished. A recount does not
+        // count a locked record that ends in its `end` as holding a reserve.
         let mut charged = before;
         charged.disk = charged.disk.saturating_add(n);
-        // The terminal frame is paid from this task's own reserve.
         let spends_reserve = terminal && state.reserve_held;
         if spends_reserve {
             charged.reserves = charged.reserves.saturating_sub(TERMINAL_RESERVE_BYTES);
@@ -293,11 +343,10 @@ impl TaskSink for FileSink {
         state.frames += 1;
         state.len += n;
         state.last_len = n;
+        state.terminal |= terminal;
         if spends_reserve {
             state.reserve_held = false;
-            // The record lock goes with the reserve, still under the quota lock, so no
-            // recount can see a finished task as open.
-            let _ = flock(&self.file, libc::LOCK_UN);
+            state.spent = true;
         }
         Ok(())
     }
@@ -321,6 +370,8 @@ impl TaskSink for FileSink {
     }
 
     fn sync(&self) -> Result<(), WorkRecordError> {
+        #[cfg(feature = "test-instrumentation")]
+        super::settle_gate::settle_gate()?;
         #[cfg(test)]
         if tests::SLOW_SYNC.lock().contains(&self.session) {
             std::thread::sleep(std::time::Duration::from_millis(400));
@@ -341,29 +392,72 @@ impl TaskSink for FileSink {
         let mut state = self.state.lock();
         let keep = state.len.saturating_sub(state.last_len);
         // Under the quota lock, the bytes come back to the session too.
-        let guard = QuotaGuard::lock(&self.quota_file);
-        if self.file.set_len(keep).is_ok() {
-            let removed = state.last_len;
-            state.len = keep;
-            state.last_len = 0;
-            state.frames = state.frames.saturating_sub(1);
-            if let Ok(guard) = &guard
-                && let Ok(mut counters) = self.counters(guard)
-            {
-                counters.disk = counters.disk.saturating_sub(removed);
-                let _ = guard.write(counters);
-            }
-            // The shorter length must itself reach the disk, or a crash can bring the cut-off
-            // `end` back.
-            #[cfg(test)]
-            if tests::FAIL_TRUNC_SYNC.lock().contains(&self.session) {
-                return false;
-            }
-            self.file.sync_all().is_ok()
+        #[cfg(test)]
+        let guard = if tests::FAIL_QUOTA_LOCK.lock().contains(&self.session) {
+            Err(std::io::Error::other("injected quota lock failure"))
         } else {
-            state.broken = true;
-            false
+            QuotaGuard::lock(&self.quota_file)
+        };
+        #[cfg(not(test))]
+        let guard = QuotaGuard::lock(&self.quota_file);
+        // The retraction is settled in one quota transaction, so without the lock it cannot be
+        // made at all: the record is left as it is (the caller says the `end` may still be
+        // visible) rather than truncated with counters nobody can reconcile.
+        if guard.is_err() {
+            return false;
         }
+        if self.file.set_len(keep).is_err() {
+            state.broken = true;
+            return false;
+        }
+        let removed = state.last_len;
+        state.len = keep;
+        state.last_len = 0;
+        state.frames = state.frames.saturating_sub(1);
+        state.spent = false;
+        if let Ok(guard) = &guard {
+            // One quota transaction settles the whole retraction: the cut bytes go back, the
+            // task relinquishes what is left of its reserve (a retracted `end` is never
+            // appended again, so no reserve is restored for it) and its record lock is
+            // released. No recount can see a locked, open record of a task that will never write.
+            let had_reserve = std::mem::take(&mut state.reserve_held);
+            // The lock goes first, so a recount fallback below sees the truth (R1-UNLOCK).
+            let _ = flock(&self.file, libc::LOCK_UN);
+            #[cfg(test)]
+            let read = if tests::FAIL_QUOTA_READ.lock().contains(&self.session) {
+                None
+            } else {
+                guard.read()
+            };
+            #[cfg(not(test))]
+            let read = guard.read();
+            match read {
+                Some(mut counters) => {
+                    counters.disk = counters.disk.saturating_sub(removed);
+                    if had_reserve {
+                        counters.reserves =
+                            counters.reserves.saturating_sub(TERMINAL_RESERVE_BYTES);
+                    }
+                    let _ = guard.write(counters);
+                }
+                // Unreadable counters: the recount of the shortened, unlocked record is the
+                // truth as it stands; no delta is applied on top of it (R1-RECOUNT).
+                None => {
+                    if let Ok(counters) = recompute(&self.dir) {
+                        let _ = guard.write(counters);
+                    }
+                }
+            }
+        }
+        // The quota lock is not held over the fsync. The shorter length must itself reach the
+        // disk, or a crash can bring the cut-off `end` back; an export reads the file under its
+        // own lock and makes what it read durable, so it cannot sign the cut-off `end`.
+        drop(guard);
+        #[cfg(test)]
+        if tests::FAIL_TRUNC_SYNC.lock().contains(&self.session) {
+            return false;
+        }
+        self.file.sync_all().is_ok()
     }
 
     fn release(&self) {
@@ -375,7 +469,10 @@ impl TaskSink for FileSink {
 impl Drop for FileSink {
     fn drop(&mut self) {
         // No terminal line yet and nobody finishing the task: close it as interrupted.
-        let unfinished = self.state.lock().reserve_held;
+        let unfinished = {
+            let state = self.state.lock();
+            state.reserve_held && !state.terminal
+        };
         if unfinished && !self.closing.is_empty() {
             if self.append(&self.closing, true).is_ok() && self.sync().is_err() {
                 let _ = self.retract_last();
@@ -550,6 +647,8 @@ impl WorkRecordPort for FileSystemStorage {
                         len: begin.len() as u64,
                         last_len: begin.len() as u64,
                         reserve_held: true,
+                        spent: false,
+                        terminal: false,
                         broken: false,
                     }),
                 })
@@ -636,6 +735,60 @@ impl FileSystemStorage {
         }
     }
 
+    /// One task's bytes for export (24.4, ADR-24-4-01): taken from the authorized record
+    /// descriptor under a non-blocking shared `flock`, so a task whose writer has not finished
+    /// settling its `end` (a visible `end` can still be retracted) is refused as busy. The
+    /// bytes are read from, and made durable on, that same descriptor while the lock is held:
+    /// a record whose writer died without settling is exported only once its content has
+    /// reached the disk. At most one task's frames, never the session quota.
+    pub async fn snapshot_settled_work_record(
+        &self,
+        id: &str,
+        task: &str,
+    ) -> Result<Vec<u8>, SnapshotError> {
+        let Some(task) = H16::new(task.to_owned()) else {
+            return Err(SnapshotError::Absent);
+        };
+        let held = self
+            .work_record_reader(id)
+            .await
+            // A damaged authority record can carry stored text in its error: say only that it
+            // could not be read.
+            .map_err(|_| SnapshotError::Io("the session authority".into()))?
+            .ok_or(SnapshotError::Absent)?;
+        let (sessions, owned, name) = (self.sessions_dir.clone(), id.to_owned(), file_name(&task));
+        let found = blocking(move || {
+            let Some(dir) = ObjectDir::open_in(&sessions, &owned, RECORD_DIR, false)? else {
+                return Ok(Err(SnapshotError::Absent));
+            };
+            let Some(file) = dir.open_file(&name)? else {
+                return Ok(Err(SnapshotError::Absent));
+            };
+            match flock(&file, libc::LOCK_SH | libc::LOCK_NB) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    return Ok(Err(SnapshotError::Busy));
+                }
+                Err(e) => return Err(e),
+            }
+            let cap = u64::from(TASK_MAX_FRAMES) * FRAME_MAX_BYTES as u64;
+            let mut bytes = Vec::new();
+            (&file).take(cap + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > cap {
+                return Ok(Err(SnapshotError::TooLarge));
+            }
+            if let Err(e) = file.sync_all() {
+                return Ok(Err(SnapshotError::NotDurable(e.kind().to_string())));
+            }
+            // `file` (and its shared lock) are released here, after the bytes are durable.
+            Ok(Ok(bytes))
+        })
+        .await
+        .map_err(|e| SnapshotError::Io(e.kind().to_string()))?;
+        drop(held);
+        found
+    }
+
     async fn work_record_reader(
         &self,
         id: &str,
@@ -662,6 +815,16 @@ mod tests {
 
     /// Sessions whose terminal write fails (the end that cannot persist).
     pub(super) static FAIL_TERMINAL: std::sync::LazyLock<
+        parking_lot::Mutex<std::collections::HashSet<String>>,
+    > = std::sync::LazyLock::new(Default::default);
+
+    /// Sessions whose `.quota` lock cannot be taken by a retraction.
+    pub(super) static FAIL_QUOTA_LOCK: std::sync::LazyLock<
+        parking_lot::Mutex<std::collections::HashSet<String>>,
+    > = std::sync::LazyLock::new(Default::default);
+
+    /// Sessions whose quota counters cannot be read after a retraction truncated the record.
+    pub(super) static FAIL_QUOTA_READ: std::sync::LazyLock<
         parking_lot::Mutex<std::collections::HashSet<String>>,
     > = std::sync::LazyLock::new(Default::default);
 
@@ -1972,6 +2135,177 @@ mod tests {
             u64::from_le_bytes(raw[..8].try_into().unwrap()),
             u64::from_le_bytes(raw[8..16].try_into().unwrap()),
         )
+    }
+
+    /// 24.4 keystone: a visible `end` keeps its record locked (and its reserve counted) until the
+    /// task settles, so an export can never see an `end` that is still retractable; a settled
+    /// record is snapshotted, an unsettled one is refused as busy, and the quota stays exact.
+    #[tokio::test]
+    async fn a_visible_end_is_locked_until_it_settles_and_an_export_snapshot_waits() {
+        for retract in [false, true] {
+            let session = format!("s-settle-{retract}");
+            let rig = rig(&session, 1).await;
+            let (sink, mut chain) = open(&rig.store, &session, 1).await;
+            sink.append(&model_line(&mut chain, 0), false).unwrap();
+            sink.append(&end_line(&mut chain), true).unwrap();
+            let name = task(1).as_str().to_owned();
+            assert!(matches!(
+                rig.store
+                    .snapshot_settled_work_record(&session, &name)
+                    .await,
+                Err(SnapshotError::Busy)
+            ));
+            if retract {
+                assert!(sink.retract_last());
+                // The retraction settled the record in one transaction: its lock went with it.
+                assert!(
+                    rig.store
+                        .snapshot_settled_work_record(&session, &name)
+                        .await
+                        .is_ok()
+                );
+            } else {
+                sink.sync().unwrap();
+            }
+            sink.release();
+            let dir = rig.sessions.join(&session).join("work-record");
+            let on_disk = std::fs::read(record_paths(&dir).remove(0)).unwrap();
+            let snapshot = rig
+                .store
+                .snapshot_settled_work_record(&session, &name)
+                .await
+                .expect("settled");
+            assert_eq!(snapshot, on_disk);
+            assert_eq!(
+                wr::read(&snapshot).unwrap().status,
+                if retract {
+                    wr::Status::Open
+                } else {
+                    wr::Status::Ended(wr::EndOutcome::Completed)
+                }
+            );
+            assert_eq!(quota_counters(&dir), (on_disk.len() as u64, 0));
+            assert!(matches!(
+                rig.store
+                    .snapshot_settled_work_record(&session, "ffffffffffffffffffffffffffffffff")
+                    .await,
+                Err(SnapshotError::Absent)
+            ));
+        }
+    }
+
+    /// P3 (24.4 review): the `end` pays from the reserve in the same step as its bytes are
+    /// charged, as before 24.4, while the record stays locked. A second writer at the quota
+    /// boundary is admitted exactly as under 24.3, even though the first task has not settled.
+    #[tokio::test]
+    async fn an_unsettled_end_has_spent_its_reserve_so_the_quota_boundary_is_unchanged() {
+        let mut rig = rig("s-p3", 1).await;
+        let (a, mut chain_a) = open(&rig.store, "s-p3", 1).await;
+        a.append(&end_line(&mut chain_a), true).unwrap();
+        let dir = rig.sessions.join("s-p3").join("work-record");
+        let (disk, reserves) = quota_counters(&dir);
+        assert_eq!(reserves, 0, "the reserve went with the end's bytes");
+        // A quota with room for exactly the second task's begin and its reserve.
+        let begin_len = begin_line(&mut wr::Chain::new(task(2))).len() as u64;
+        rig.store.work_record_quota = disk + begin_len + TERMINAL_RESERVE_BYTES;
+        let (b, _) = open(&rig.store, "s-p3", 2).await;
+        // `A` is still locked (settling) while `B` began on a recount.
+        assert!(matches!(
+            rig.store
+                .snapshot_settled_work_record("s-p3", task(1).as_str())
+                .await,
+            Err(SnapshotError::Busy)
+        ));
+        a.sync().unwrap();
+        a.release();
+        b.release();
+        let (_, after) = quota_counters(&dir);
+        assert_eq!(after, 0, "nothing is held once both settled");
+    }
+
+    /// R1 (24.4 review round 2): a retraction settles in one quota transaction. A `begin` queued
+    /// right after `retract_last()` returns, before `release()`, is admitted at the exact quota
+    /// boundary: the retracted task holds neither a reserve nor the record lock.
+    #[tokio::test]
+    async fn a_retraction_settles_reserve_and_lock_before_any_queued_begin() {
+        let mut rig = rig("s-r1", 1).await;
+        let (a, mut chain_a) = open(&rig.store, "s-r1", 1).await;
+        a.append(&end_line(&mut chain_a), true).unwrap();
+        assert!(a.retract_last());
+        let dir = rig.sessions.join("s-r1").join("work-record");
+        let file_len = std::fs::metadata(record_paths(&dir).remove(0))
+            .unwrap()
+            .len();
+        assert_eq!(
+            quota_counters(&dir),
+            (file_len, 0),
+            "no reserve for a writer that is done"
+        );
+        let begin_len = begin_line(&mut wr::Chain::new(task(2))).len() as u64;
+        rig.store.work_record_quota = file_len + begin_len + TERMINAL_RESERVE_BYTES;
+        let (b, _) = open(&rig.store, "s-r1", 2).await;
+        assert!(
+            rig.store
+                .snapshot_settled_work_record("s-r1", task(1).as_str())
+                .await
+                .is_ok(),
+            "the record lock went with the retraction"
+        );
+        a.release();
+        b.release();
+        assert_eq!(quota_counters(&dir).1, 0);
+    }
+
+    /// R1(b): the counters are exact when they cannot be read after the truncation.
+    #[tokio::test]
+    async fn a_retraction_with_unreadable_counters_leaves_them_exact() {
+        let rig = rig("s-r1b", 1).await;
+        let (a, mut chain_a) = open(&rig.store, "s-r1b", 1).await;
+        a.append(&end_line(&mut chain_a), true).unwrap();
+        FAIL_QUOTA_READ.lock().insert("s-r1b".into());
+        let cut = a.retract_last();
+        FAIL_QUOTA_READ.lock().remove("s-r1b");
+        assert!(cut);
+        let dir = rig.sessions.join("s-r1b").join("work-record");
+        let file_len = std::fs::metadata(record_paths(&dir).remove(0))
+            .unwrap()
+            .len();
+        assert_eq!(quota_counters(&dir), (file_len, 0));
+        a.release();
+        assert_eq!(quota_counters(&dir), (file_len, 0));
+    }
+
+    /// F1 (24.4 review round 3): without the `.quota` lock a retraction truncates nothing, so no
+    /// queued `begin` can recount a shortened record that is still locked by its writer.
+    #[tokio::test]
+    async fn a_retraction_without_the_quota_lock_leaves_the_record_as_it_is() {
+        let mut rig = rig("s-f1", 1).await;
+        let (a, mut chain_a) = open(&rig.store, "s-f1", 1).await;
+        a.append(&end_line(&mut chain_a), true).unwrap();
+        let dir = rig.sessions.join("s-f1").join("work-record");
+        let file = record_paths(&dir).remove(0);
+        let before = std::fs::read(&file).unwrap();
+        let counters = quota_counters(&dir);
+        FAIL_QUOTA_LOCK.lock().insert("s-f1".into());
+        let cut = a.retract_last();
+        FAIL_QUOTA_LOCK.lock().remove("s-f1");
+        assert!(
+            !cut,
+            "a retraction that could not be settled is a failed one"
+        );
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            before,
+            "nothing was truncated"
+        );
+        assert_eq!(quota_counters(&dir), counters);
+        // A begin at the exact boundary is admitted exactly as with any unsettled `end`.
+        let begin_len = begin_line(&mut wr::Chain::new(task(2))).len() as u64;
+        rig.store.work_record_quota = counters.0 + begin_len + TERMINAL_RESERVE_BYTES;
+        let (b, _) = open(&rig.store, "s-f1", 2).await;
+        a.release();
+        b.release();
+        assert_eq!(quota_counters(&dir).1, 0);
     }
 
     fn syncs(session: &str) -> u64 {

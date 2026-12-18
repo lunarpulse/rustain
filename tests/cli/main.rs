@@ -39,6 +39,9 @@ mod work_record_24_3;
 #[path = "../cli_work_record_24_3.rs"]
 mod cli_work_record_24_3;
 
+#[path = "../work_receipt_24_4.rs"]
+mod work_receipt_24_4;
+
 #[path = "../conformance_20_1a_auth_store_v2.rs"]
 mod conformance_20_1a_auth_store_v2;
 
