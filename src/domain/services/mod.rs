@@ -34,6 +34,7 @@ pub(crate) mod thinking_fixture;
 pub use meta_search::compute_terse;
 pub mod delegation_decider;
 pub mod model_router;
+pub mod pairing;
 pub mod patch_review;
 pub mod peer_admission;
 pub mod peer_dial;

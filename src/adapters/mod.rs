@@ -43,6 +43,7 @@ pub mod models_dev;
 pub mod noop;
 pub mod p2p_config;
 pub mod p2p_reach;
+pub mod pair_journal;
 pub mod palette_registry;
 pub mod path_confinement;
 pub mod pem_tls;

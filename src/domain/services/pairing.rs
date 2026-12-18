@@ -1,0 +1,1826 @@
+//! The one-exchange pairing ceremony (Story 26.2, ADR-26-2-01 §§3 and 5).
+//!
+//! Pure decision logic and no I/O: the registrar and the publisher feed it
+//! authenticated events and a clock reading, and persist what it returns. Nothing
+//! here reads a file, a socket, the system clock or a random source, so every
+//! ordering, expiry and replay rule below is a deterministic function of its
+//! inputs.
+//!
+//! # What the ceremony decides
+//!
+//! * **One link, one presenter.** The first valid claim binds the link to one
+//!   presenter key and consumes it; nobody else can start a comparison with it.
+//! * **Commit before reveal.** Both endpoints sign a commitment to a fresh random
+//!   contribution before either contribution is opened, so neither can steer the
+//!   three words.
+//! * **The words bind everything.** [`transcript_digest`] covers the version,
+//!   ceremony, origin, expiry, both keys, both commitments and both openings; the
+//!   words are its first 33 bits ([`words_of`]).
+//! * **Two independent decisions.** Each side signs a role-specific *yes* for
+//!   exactly that transcript. [`Ceremony::decide`] commits only with both, inside
+//!   the deadline, on the registrar's own monotonic clock.
+//! * **Bounded.** Mints per issuer per 600 s, active ceremonies, and the number of
+//!   bad proofs one ceremony tolerates are all capped; a restart cannot refresh
+//!   any budget or revive a link.
+//!
+//! The words are not credentials and an endpoint clock authorizes nothing.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use ed25519_dalek::{Signature, VerifyingKey};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest as _, Sha256};
+
+use crate::domain::models::PeerId;
+
+/// Wire/transcript version bound into every digest and signature.
+pub const PROTOCOL_VERSION: u8 = 1;
+
+/// How long an invitation lives on the registrar's monotonic clock.
+pub const INVITATION_TTL: Duration = Duration::from_secs(600);
+
+/// Invitations one issuer may mint in any rolling [`MINT_WINDOW`].
+pub const MINTS_PER_WINDOW: usize = 6;
+
+/// The rolling window the mint budget is counted in.
+pub const MINT_WINDOW: Duration = Duration::from_secs(600);
+
+/// Live ceremonies one issuer may hold.
+pub const MAX_ACTIVE_PER_ISSUER: usize = 1;
+
+/// Live ceremonies the registrar holds in total.
+pub const MAX_ACTIVE_TOTAL: usize = 64;
+
+/// Bad proofs one ceremony absorbs before it is burnt.
+pub const MAX_BAD_PROOFS: u8 = 3;
+
+/// Terminal ceremonies kept for status; older ones are dropped and can never
+/// authorize anything (an unknown ID is refused, not trusted).
+pub const MAX_TERMINAL_KEPT: usize = 256;
+
+const WORDS_TEXT: &str = include_str!("pairing_words.txt");
+
+/// SHA-256 of the pinned English BIP-39 list exactly as `pairing_words.txt`
+/// carries it (2048 lowercase words, one per line, trailing newline).
+pub const WORD_LIST_SHA256: &str =
+    "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda";
+
+// ─── byte newtypes ──────────────────────────────────────────────────────────
+
+/// `N` bytes that serialize as lowercase hex.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Hex<const N: usize>(pub [u8; N]);
+
+impl<const N: usize> std::fmt::Debug for Hex<N> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", hex::encode(self.0))
+    }
+}
+
+impl<const N: usize> Serialize for Hex<N> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&hex::encode(self.0))
+    }
+}
+
+impl<'de, const N: usize> Deserialize<'de> for Hex<N> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let bytes = hex::decode(&text).map_err(serde::de::Error::custom)?;
+        <[u8; N]>::try_from(bytes)
+            .map(Self)
+            .map_err(|_| serde::de::Error::custom(format!("expected {N} bytes of hex")))
+    }
+}
+
+/// An Ed25519 endpoint key.
+pub type PublicKey = Hex<32>;
+/// A non-reusable ceremony identifier.
+pub type CeremonyId = Hex<16>;
+
+/// Which end of the ceremony a message belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Role {
+    /// The server that minted the link.
+    Issuer,
+    /// The endpoint that pasted it.
+    Presenter,
+}
+
+impl Role {
+    fn index(self) -> usize {
+        match self {
+            Self::Issuer => 0,
+            Self::Presenter => 1,
+        }
+    }
+    fn tag(self) -> [u8; 1] {
+        [self.index() as u8 + 1]
+    }
+}
+
+// ─── the registrar's clock ──────────────────────────────────────────────────
+
+/// One reading of the registrar service's suspend-inclusive monotonic clock,
+/// with the boot it belongs to. Readings from different boots are incomparable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClockReading {
+    /// The kernel boot identifier.
+    pub boot: Hex<16>,
+    /// Nanoseconds on that boot's monotonic clock.
+    pub nanos: u64,
+}
+
+/// The registrar's clock. The only expiry authority.
+pub trait RegistrarClock {
+    /// The current reading.
+    fn now(&self) -> ClockReading;
+}
+
+fn nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// When an invitation stops being usable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deadline {
+    boot: Hex<16>,
+    expires_nanos: u64,
+}
+
+impl Deadline {
+    /// `ttl` after `issued`.
+    #[must_use]
+    pub fn after(issued: &ClockReading, ttl: Duration) -> Self {
+        Self {
+            boot: issued.boot,
+            expires_nanos: issued.nanos.saturating_add(nanos(ttl)),
+        }
+    }
+
+    /// Strictly before the deadline, on the same boot. At the deadline, after it,
+    /// or on another boot the invitation is dead.
+    #[must_use]
+    pub fn is_live(&self, now: &ClockReading) -> bool {
+        now.boot == self.boot && now.nanos < self.expires_nanos
+    }
+}
+
+// ─── digests, commitments, transcript, words ────────────────────────────────
+
+/// SHA-256 over a domain tag and length-prefixed fields: no two different field
+/// lists, and no two domains, can produce the same input.
+fn digest(domain: &str, fields: &[&[u8]]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"rustain-pair-v1/");
+    hash.update(domain.as_bytes());
+    hash.update([0]);
+    hash.update([PROTOCOL_VERSION]);
+    for field in fields {
+        hash.update((field.len() as u32).to_be_bytes());
+        hash.update(field);
+    }
+    hash.finalize().into()
+}
+
+/// The hash a link secret is stored as; the registrar never keeps the secret.
+#[must_use]
+pub fn link_digest(secret: &[u8; 32]) -> [u8; 32] {
+    digest("link", &[secret])
+}
+
+/// The commitment to one endpoint's random contribution.
+#[must_use]
+pub fn commitment_of(
+    ceremony: &CeremonyId,
+    role: Role,
+    key: &PublicKey,
+    contribution: &[u8; 32],
+) -> [u8; 32] {
+    digest("commit", &[&ceremony.0, &role.tag(), &key.0, contribution])
+}
+
+/// What an endpoint signs to publish its commitment.
+#[must_use]
+pub fn commitment_message(ceremony: &CeremonyId, role: Role, commitment: &[u8; 32]) -> [u8; 32] {
+    digest("commitment-sig", &[&ceremony.0, &role.tag(), commitment])
+}
+
+/// What an endpoint signs to say *yes, the words match*: this role, exactly this
+/// transcript, nothing else.
+#[must_use]
+pub fn vote_message(role: Role, transcript: &[u8; 32]) -> [u8; 32] {
+    digest("vote-yes", &[&role.tag(), transcript])
+}
+
+/// Everything the three words are derived from.
+#[derive(Debug, Clone, Copy)]
+pub struct TranscriptInputs<'a> {
+    /// The ceremony.
+    pub ceremony: &'a CeremonyId,
+    /// The origin the link names.
+    pub origin: &'a str,
+    /// The registrar's deadline, so an extended lifetime changes the words.
+    pub deadline: &'a Deadline,
+    /// The issuer's key.
+    pub issuer: &'a PublicKey,
+    /// The presenter's key.
+    pub presenter: &'a PublicKey,
+    /// Both commitments, issuer then presenter.
+    pub commitments: [&'a [u8; 32]; 2],
+    /// Both openings, issuer then presenter.
+    pub contributions: [&'a [u8; 32]; 2],
+}
+
+/// The canonical, domain-separated transcript digest.
+#[must_use]
+pub fn transcript_digest(inputs: &TranscriptInputs<'_>) -> [u8; 32] {
+    digest(
+        "transcript",
+        &[
+            &inputs.ceremony.0,
+            inputs.origin.as_bytes(),
+            &inputs.deadline.boot.0,
+            &inputs.deadline.expires_nanos.to_be_bytes(),
+            &inputs.issuer.0,
+            &inputs.presenter.0,
+            inputs.commitments[0],
+            inputs.commitments[1],
+            inputs.contributions[0],
+            inputs.contributions[1],
+        ],
+    )
+}
+
+fn word_list() -> impl Iterator<Item = &'static str> {
+    WORDS_TEXT.lines()
+}
+
+/// The three words for a transcript: its first 33 bits as three 11-bit indices.
+///
+/// For uniform honest randomness a fixed attempt to make both screens match
+/// blindly succeeds with probability at most 2⁻³³.
+#[must_use]
+pub fn words_of(transcript: &[u8; 32]) -> [&'static str; 3] {
+    let bits = transcript[..5]
+        .iter()
+        .fold(0_u64, |acc, byte| (acc << 8) | u64::from(*byte));
+    let index = |slot: u32| ((bits >> (29 - 11 * slot)) & 0x7ff) as usize;
+    [0, 1, 2].map(|slot| word_list().nth(index(slot)).unwrap_or("?"))
+}
+
+fn verify(key: &PublicKey, message: &[u8], signature: &Hex<64>) -> bool {
+    VerifyingKey::from_bytes(&key.0)
+        .and_then(|key| key.verify_strict(message, &Signature::from_bytes(&signature.0)))
+        .is_ok()
+}
+
+// ─── the ceremony ───────────────────────────────────────────────────────────
+
+/// A published commitment with the endpoint's signature over it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedCommitment {
+    /// [`commitment_of`] the endpoint's contribution.
+    pub commitment: Hex<32>,
+    /// Signature over [`commitment_message`].
+    pub signature: Hex<64>,
+}
+
+/// An endpoint's signed *yes* for one transcript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Vote {
+    /// The role the voter claims.
+    pub role: Role,
+    /// The transcript voted on.
+    pub transcript: Hex<32>,
+    /// Signature over [`vote_message`].
+    pub signature: Hex<64>,
+}
+
+/// Why a ceremony ended without trust.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AbortReason {
+    /// A participant said the words differ.
+    Rejected(Role),
+    /// The deadline passed.
+    Expired,
+    /// Too many bad proofs.
+    AttemptBudget,
+    /// The registrar restarted before a decision.
+    Restart,
+    /// The session was lost or abandoned.
+    Abandoned,
+}
+
+/// Where a ceremony stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Phase {
+    /// Minted, not yet claimed.
+    Unclaimed,
+    /// A presenter is bound; commitments and reveals are being exchanged.
+    Claimed,
+    /// Both openings verified; the words are fixed and votes are being collected.
+    Comparing,
+    /// Both votes counted inside the deadline: publication is authorized.
+    Committed,
+    /// Ended with no trust, for good.
+    Aborted(AbortReason),
+}
+
+/// Why an event was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Refusal {
+    /// At or after the deadline (or on another boot).
+    Expired,
+    /// The link was already used, by the winner or anyone else.
+    AlreadyUsed,
+    /// The link secret does not match.
+    BadLink,
+    /// This event does not belong to the current phase.
+    WrongPhase,
+    /// A reveal before both commitments were published.
+    OutOfOrder,
+    /// The issuer cannot also present.
+    SelfPairing,
+    /// A signature does not verify under the key bound to that role.
+    BadSignature,
+    /// An opening does not match its commitment.
+    BadOpening,
+    /// A vote naming the other role.
+    ReflectedRole,
+    /// A vote for a different transcript (another ceremony, even with the same
+    /// keys and roles).
+    TranscriptMismatch,
+    /// A different vote for a role that already voted.
+    Duplicate,
+    /// The decision needs both votes.
+    Unconfirmed,
+    /// The bad-proof budget is spent; the ceremony is burnt.
+    BudgetSpent,
+    /// The ceremony already ended.
+    Terminal(AbortReason),
+}
+
+/// What [`Ceremony::decide`] authorizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// Publish this pair. The caller persists the irrevocable decision first.
+    Commit(CommitRecord),
+    /// Already committed: status only, never reapplied.
+    AlreadyCommitted,
+}
+
+/// The facts a publisher binds a decision to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitRecord {
+    /// The ceremony.
+    pub ceremony: CeremonyId,
+    /// The exact transcript both sides voted on.
+    pub transcript: Hex<32>,
+    /// The issuer's key.
+    pub issuer: PublicKey,
+    /// The presenter's key.
+    pub presenter: PublicKey,
+}
+
+/// One pairing attempt, as the registrar and publisher hold it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ceremony {
+    id: CeremonyId,
+    origin: String,
+    issuer: PublicKey,
+    deadline: Deadline,
+    link: Hex<32>,
+    phase: Phase,
+    presenter: Option<PublicKey>,
+    commitments: [Option<SignedCommitment>; 2],
+    openings: [Option<Hex<32>>; 2],
+    transcript: Option<Hex<32>>,
+    votes: [Option<Vote>; 2],
+    bad_proofs: u8,
+}
+
+impl Ceremony {
+    /// A fresh, unclaimed invitation. Only the link's digest is kept.
+    #[must_use]
+    pub fn mint(
+        id: CeremonyId,
+        origin: String,
+        issuer: PublicKey,
+        link_secret: &[u8; 32],
+        deadline: Deadline,
+    ) -> Self {
+        Self {
+            id,
+            origin,
+            issuer,
+            deadline,
+            link: Hex(link_digest(link_secret)),
+            phase: Phase::Unclaimed,
+            presenter: None,
+            commitments: [None; 2],
+            openings: [None; 2],
+            transcript: None,
+            votes: [None; 2],
+            bad_proofs: 0,
+        }
+    }
+
+    /// The ceremony identifier.
+    #[must_use]
+    pub fn id(&self) -> &CeremonyId {
+        &self.id
+    }
+
+    /// Where it stands.
+    #[must_use]
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    /// The issuer.
+    #[must_use]
+    pub fn issuer(&self) -> &PublicKey {
+        &self.issuer
+    }
+
+    /// The presenter bound by the first valid claim.
+    #[must_use]
+    pub fn presenter(&self) -> Option<&PublicKey> {
+        self.presenter.as_ref()
+    }
+
+    /// The transcript, once both openings are verified.
+    #[must_use]
+    pub fn transcript(&self) -> Option<&Hex<32>> {
+        self.transcript.as_ref()
+    }
+
+    /// The words both screens show, once the transcript is fixed.
+    #[must_use]
+    pub fn words(&self) -> Option<[&'static str; 3]> {
+        self.transcript.as_ref().map(|t| words_of(&t.0))
+    }
+
+    /// Still able to progress.
+    #[must_use]
+    pub fn is_active(&self, now: &ClockReading) -> bool {
+        matches!(
+            self.phase,
+            Phase::Unclaimed | Phase::Claimed | Phase::Comparing
+        ) && self.deadline.is_live(now)
+    }
+
+    fn key_of(&self, role: Role) -> Option<&PublicKey> {
+        match role {
+            Role::Issuer => Some(&self.issuer),
+            Role::Presenter => self.presenter.as_ref(),
+        }
+    }
+
+    fn abort(&mut self, reason: AbortReason) {
+        if !matches!(self.phase, Phase::Committed | Phase::Aborted(_)) {
+            self.phase = Phase::Aborted(reason);
+        }
+    }
+
+    /// Refuse anything on an ended ceremony, and end one whose deadline passed.
+    fn live(&mut self, now: &ClockReading) -> Result<(), Refusal> {
+        match self.phase {
+            Phase::Aborted(reason) => return Err(Refusal::Terminal(reason)),
+            Phase::Committed => return Err(Refusal::WrongPhase),
+            _ => {}
+        }
+        if !self.deadline.is_live(now) {
+            self.abort(AbortReason::Expired);
+            return Err(Refusal::Expired);
+        }
+        Ok(())
+    }
+
+    /// Count a bad proof; the last one the budget allows burns the ceremony.
+    fn bad(&mut self, refusal: Refusal) -> Refusal {
+        self.bad_proofs = self.bad_proofs.saturating_add(1);
+        if self.bad_proofs >= MAX_BAD_PROOFS {
+            self.abort(AbortReason::AttemptBudget);
+            return Refusal::BudgetSpent;
+        }
+        refusal
+    }
+
+    /// The first valid presentation binds the link to `presenter` and consumes
+    /// it. Anyone after, including the winner again, is refused.
+    pub fn claim(
+        &mut self,
+        link_secret: &[u8; 32],
+        presenter: PublicKey,
+        now: &ClockReading,
+    ) -> Result<(), Refusal> {
+        if self.phase != Phase::Unclaimed {
+            return match self.phase {
+                Phase::Aborted(reason) => Err(Refusal::Terminal(reason)),
+                _ => Err(Refusal::AlreadyUsed),
+            };
+        }
+        self.live(now)?;
+        if self.link.0 != link_digest(link_secret) {
+            return Err(Refusal::BadLink);
+        }
+        if presenter == self.issuer {
+            return Err(Refusal::SelfPairing);
+        }
+        self.presenter = Some(presenter);
+        self.phase = Phase::Claimed;
+        Ok(())
+    }
+
+    /// Publish `role`'s signed commitment.
+    pub fn commit(
+        &mut self,
+        role: Role,
+        signed: SignedCommitment,
+        now: &ClockReading,
+    ) -> Result<(), Refusal> {
+        self.live(now)?;
+        if self.phase != Phase::Claimed || self.commitments[role.index()].is_some() {
+            return Err(Refusal::WrongPhase);
+        }
+        let key = *self.key_of(role).ok_or(Refusal::WrongPhase)?;
+        let message = commitment_message(&self.id, role, &signed.commitment.0);
+        if !verify(&key, &message, &signed.signature) {
+            return Err(self.bad(Refusal::BadSignature));
+        }
+        self.commitments[role.index()] = Some(signed);
+        Ok(())
+    }
+
+    /// Open `role`'s contribution. Neither side may reveal until both
+    /// commitments are published, so neither can choose after seeing the other.
+    pub fn reveal(
+        &mut self,
+        role: Role,
+        contribution: [u8; 32],
+        now: &ClockReading,
+    ) -> Result<(), Refusal> {
+        self.live(now)?;
+        if self.phase != Phase::Claimed || self.openings[role.index()].is_some() {
+            return Err(Refusal::WrongPhase);
+        }
+        let (Some(issuer), Some(presenter)) = (self.commitments[0], self.commitments[1]) else {
+            return Err(Refusal::OutOfOrder);
+        };
+        let key = *self.key_of(role).ok_or(Refusal::WrongPhase)?;
+        let expected = [issuer, presenter][role.index()].commitment;
+        if commitment_of(&self.id, role, &key, &contribution) != expected.0 {
+            return Err(self.bad(Refusal::BadOpening));
+        }
+        self.openings[role.index()] = Some(Hex(contribution));
+        if let (Some(a), Some(b), Some(presenter_key)) =
+            (self.openings[0], self.openings[1], self.presenter)
+        {
+            self.transcript = Some(Hex(transcript_digest(&TranscriptInputs {
+                ceremony: &self.id,
+                origin: &self.origin,
+                deadline: &self.deadline,
+                issuer: &self.issuer,
+                presenter: &presenter_key,
+                commitments: [&issuer.commitment.0, &presenter.commitment.0],
+                contributions: [&a.0, &b.0],
+            })));
+            self.phase = Phase::Comparing;
+        }
+        Ok(())
+    }
+
+    /// Count `role`'s signed *yes*. It must name that role, this ceremony's
+    /// transcript, and verify under the key bound to that role.
+    pub fn vote(&mut self, role: Role, vote: Vote, now: &ClockReading) -> Result<(), Refusal> {
+        self.live(now)?;
+        if self.phase != Phase::Comparing {
+            return Err(Refusal::WrongPhase);
+        }
+        if vote.role != role {
+            return Err(self.bad(Refusal::ReflectedRole));
+        }
+        if self.transcript != Some(vote.transcript) {
+            return Err(self.bad(Refusal::TranscriptMismatch));
+        }
+        let key = *self.key_of(role).ok_or(Refusal::WrongPhase)?;
+        if !verify(
+            &key,
+            &vote_message(vote.role, &vote.transcript.0),
+            &vote.signature,
+        ) {
+            return Err(self.bad(Refusal::BadSignature));
+        }
+        match self.votes[role.index()] {
+            None => {
+                self.votes[role.index()] = Some(vote);
+                Ok(())
+            }
+            Some(existing) if existing == vote => Ok(()),
+            Some(_) => Err(Refusal::Duplicate),
+        }
+    }
+
+    /// A participant (authenticated by the caller's session) said the words
+    /// differ. Nothing is trusted and the link is used up.
+    pub fn reject(&mut self, role: Role) {
+        if matches!(self.phase, Phase::Claimed | Phase::Comparing) {
+            self.abort(AbortReason::Rejected(role));
+        }
+    }
+
+    /// The session was lost or abandoned before a decision.
+    pub fn abandon(&mut self) {
+        if matches!(self.phase, Phase::Claimed | Phase::Comparing) {
+            self.abort(AbortReason::Abandoned);
+        }
+    }
+
+    /// The registrar restarted: nothing undecided survives, a decision does.
+    pub fn restarted(&mut self) {
+        if !matches!(self.phase, Phase::Committed | Phase::Aborted(_)) {
+            self.abort(AbortReason::Restart);
+        }
+    }
+
+    /// The irrevocable decision: both roles voted yes on this transcript and the
+    /// deadline has not passed. Checked here, on the registrar's own clock, at
+    /// the moment of decision.
+    pub fn decide(&mut self, now: &ClockReading) -> Result<Decision, Refusal> {
+        if self.phase == Phase::Committed {
+            return Ok(Decision::AlreadyCommitted);
+        }
+        self.live(now)?;
+        if self.phase != Phase::Comparing {
+            return Err(Refusal::WrongPhase);
+        }
+        let (Some(transcript), Some(presenter)) = (self.transcript, self.presenter) else {
+            return Err(Refusal::WrongPhase);
+        };
+        if self.votes[0].is_none() || self.votes[1].is_none() {
+            return Err(Refusal::Unconfirmed);
+        }
+        self.phase = Phase::Committed;
+        Ok(Decision::Commit(CommitRecord {
+            ceremony: self.id,
+            transcript,
+            issuer: self.issuer,
+            presenter,
+        }))
+    }
+}
+
+// ─── the mint budget ────────────────────────────────────────────────────────
+
+/// Why a mint was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MintRefusal {
+    /// The issuer already minted [`MINTS_PER_WINDOW`] in the rolling window.
+    RateLimited {
+        /// When the oldest charge ages out.
+        retry_after: Duration,
+    },
+    /// After a restart on another boot, or with an unreadable ledger, no link is
+    /// issued until a full quiet window has passed.
+    Quiet {
+        /// How long is left.
+        retry_after: Duration,
+    },
+    /// The issuer already holds a live ceremony.
+    IssuerBusy,
+    /// The registrar holds [`MAX_ACTIVE_TOTAL`] live ceremonies.
+    AtCapacity,
+    /// This ceremony ID exists.
+    DuplicateId,
+}
+
+/// Mints charged per issuer, restart-safe.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MintLedger {
+    boot: Option<Hex<16>>,
+    charges: Vec<(PublicKey, u64)>,
+    quiet_until: Option<u64>,
+}
+
+impl MintLedger {
+    /// Charge one mint to `issuer`. Claim, reconnect and Later never call this
+    /// and nothing ever refunds it.
+    pub fn charge(&mut self, issuer: &PublicKey, now: &ClockReading) -> Result<(), MintRefusal> {
+        if self.boot != Some(now.boot) {
+            // First use on this boot: nothing earlier can be aged.
+            self.boot = Some(now.boot);
+            self.charges.clear();
+        }
+        if let Some(until) = self.quiet_until {
+            if now.nanos < until {
+                return Err(MintRefusal::Quiet {
+                    retry_after: Duration::from_nanos(until - now.nanos),
+                });
+            }
+            self.quiet_until = None;
+        }
+        let window = nanos(MINT_WINDOW);
+        self.charges
+            .retain(|(_, at)| now.nanos < at.saturating_add(window));
+        let mine: Vec<u64> = self
+            .charges
+            .iter()
+            .filter(|(key, _)| key == issuer)
+            .map(|(_, at)| *at)
+            .collect();
+        if mine.len() >= MINTS_PER_WINDOW {
+            let oldest = mine.into_iter().min().unwrap_or(now.nanos);
+            return Err(MintRefusal::RateLimited {
+                retry_after: Duration::from_nanos(
+                    oldest.saturating_add(window).saturating_sub(now.nanos),
+                ),
+            });
+        }
+        self.charges.push((*issuer, now.nanos));
+        Ok(())
+    }
+}
+
+/// What the store held when the registrar started.
+#[derive(Debug)]
+pub enum PreviousState {
+    /// There was no state: a first start.
+    Fresh,
+    /// State existed but could not be read: continuity is uncertain.
+    Unreadable,
+    /// The last persisted state.
+    Loaded(Registry),
+}
+
+/// The registrar's whole mutable state: the mint budget and every ceremony.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Registry {
+    ledger: MintLedger,
+    ceremonies: BTreeMap<String, Ceremony>,
+}
+
+impl Registry {
+    /// State for a (re)started registrar.
+    ///
+    /// Every undecided ceremony is burnt (a link cannot revive after a restart);
+    /// a committed one stays as status. The mint budget survives a restart on the
+    /// same boot. On another boot, or when the previous state is unreadable, the
+    /// clock continuity is uncertain, so no link is issued for a full quiet
+    /// window.
+    #[must_use]
+    pub fn recover(previous: PreviousState, now: &ClockReading) -> Self {
+        let quiet = Some(now.nanos.saturating_add(nanos(MINT_WINDOW)));
+        let mut registry = match previous {
+            PreviousState::Fresh => return Self::default(),
+            PreviousState::Unreadable => {
+                return Self {
+                    ledger: MintLedger {
+                        boot: Some(now.boot),
+                        charges: Vec::new(),
+                        quiet_until: quiet,
+                    },
+                    ceremonies: BTreeMap::new(),
+                };
+            }
+            PreviousState::Loaded(registry) => registry,
+        };
+        for ceremony in registry.ceremonies.values_mut() {
+            ceremony.restarted();
+        }
+        if registry.ledger.boot != Some(now.boot) {
+            registry.ledger = MintLedger {
+                boot: Some(now.boot),
+                charges: Vec::new(),
+                quiet_until: quiet,
+            };
+        }
+        registry.compact();
+        registry
+    }
+
+    /// Drop ended ceremonies beyond the status the registrar keeps. A dropped ID
+    /// is unknown, and unknown authorizes nothing.
+    pub fn compact(&mut self) {
+        self.ceremonies
+            .retain(|_, c| !matches!(c.phase, Phase::Aborted(_)));
+        let mut committed: Vec<(u64, String)> = self
+            .ceremonies
+            .iter()
+            .filter(|(_, c)| c.phase == Phase::Committed)
+            .map(|(key, c)| (c.deadline.expires_nanos, key.clone()))
+            .collect();
+        committed.sort();
+        let excess = committed.len().saturating_sub(MAX_TERMINAL_KEPT);
+        for (_, key) in committed.into_iter().take(excess) {
+            self.ceremonies.remove(&key);
+        }
+    }
+
+    /// Mint an invitation for `issuer`, charging its budget before the link
+    /// exists.
+    pub fn mint(
+        &mut self,
+        id: CeremonyId,
+        origin: String,
+        issuer: PublicKey,
+        link_secret: &[u8; 32],
+        now: &ClockReading,
+    ) -> Result<&Ceremony, MintRefusal> {
+        let key = hex::encode(id.0);
+        if self.ceremonies.contains_key(&key) {
+            return Err(MintRefusal::DuplicateId);
+        }
+        let active: Vec<&Ceremony> = self
+            .ceremonies
+            .values()
+            .filter(|c| c.is_active(now))
+            .collect();
+        if active.iter().filter(|c| c.issuer == issuer).count() >= MAX_ACTIVE_PER_ISSUER {
+            return Err(MintRefusal::IssuerBusy);
+        }
+        if active.len() >= MAX_ACTIVE_TOTAL {
+            return Err(MintRefusal::AtCapacity);
+        }
+        self.ledger.charge(&issuer, now)?;
+        let deadline = Deadline::after(now, INVITATION_TTL);
+        let ceremony = Ceremony::mint(id, origin, issuer, link_secret, deadline);
+        Ok(self.ceremonies.entry(key).or_insert(ceremony))
+    }
+
+    /// The ceremony a link secret belongs to, if any.
+    pub fn by_link(&mut self, link_secret: &[u8; 32]) -> Option<&mut Ceremony> {
+        let wanted = link_digest(link_secret);
+        self.ceremonies.values_mut().find(|c| c.link.0 == wanted)
+    }
+
+    /// A ceremony by ID.
+    pub fn get_mut(&mut self, id: &CeremonyId) -> Option<&mut Ceremony> {
+        self.ceremonies.get_mut(&hex::encode(id.0))
+    }
+}
+
+// ─── the endpoint's durable ledger ──────────────────────────────────────────
+
+/// Where one endpoint's grant for a ceremony stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GrantState {
+    /// Recorded before the local *yes*; nothing is pinned.
+    Pending,
+    /// The decision is accepted and the pin is being staged (durable intent).
+    Committing,
+    /// The pin is in place.
+    Committed,
+    /// Ended without a pin: revoked, superseded or refused. Terminal.
+    Cancelled,
+}
+
+/// One endpoint's record of one ceremony.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Grant {
+    /// The non-reusable ceremony ID.
+    pub ceremony: CeremonyId,
+    /// The local alias the peer would get.
+    pub alias: String,
+    /// The remote endpoint's peer identity.
+    pub remote: String,
+    /// The remote endpoint's key, which the pin is made from.
+    pub key: PublicKey,
+    /// The generation counter when this was recorded.
+    pub generation: u64,
+    /// Where it stands.
+    pub state: GrantState,
+    seq: u64,
+}
+
+/// What a revoke fenced: every grant recorded earlier for this alias or peer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fence {
+    /// The alias revoked, if one was named or resolved.
+    pub alias: Option<String>,
+    /// The peer identity revoked, if one was named or resolved.
+    pub peer: Option<String>,
+    /// The generation this revoke advanced to.
+    pub generation: u64,
+}
+
+impl Fence {
+    fn covers(&self, grant: &Grant) -> bool {
+        self.alias.as_deref() == Some(grant.alias.as_str())
+            || self.peer.as_deref() == Some(grant.remote.as_str())
+    }
+}
+
+/// Why the ledger refused a transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LedgerRefusal {
+    /// No pending grant has this ID. An unknown or pruned ID never commits.
+    Unknown,
+    /// The ID is already recorded.
+    Duplicate,
+    /// A revoke fenced this grant's alias or peer after it was recorded.
+    Superseded,
+    /// The grant already ended.
+    Terminal,
+    /// The alias is empty.
+    InvalidAlias,
+    /// The key is not a 32-byte endpoint key.
+    InvalidKey,
+}
+
+/// One endpoint's private pairing state: grants, the revoke fences that
+/// supersede them, and revokes whose pin removal may still be outstanding.
+///
+/// The adapter persists it under the same lock as `p2p.json`, so a finalizer and
+/// a revoke are ordered by one serialization.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndpointLedger {
+    generation: u64,
+    next_seq: u64,
+    fences: Vec<Fence>,
+    grants: BTreeMap<String, Grant>,
+    revoking: Vec<Fence>,
+}
+
+impl EndpointLedger {
+    fn superseded(&self, grant: &Grant) -> bool {
+        self.fences
+            .iter()
+            .any(|f| f.generation > grant.generation && f.covers(grant))
+    }
+
+    fn live(grant: &Grant) -> bool {
+        matches!(grant.state, GrantState::Pending | GrantState::Committing)
+    }
+
+    /// Record a pending grant, before the local operator's *yes* is sent.
+    pub fn begin_pending(
+        &mut self,
+        ceremony: CeremonyId,
+        alias: &str,
+        key: PublicKey,
+    ) -> Result<(), LedgerRefusal> {
+        if alias.trim().is_empty() {
+            return Err(LedgerRefusal::InvalidAlias);
+        }
+        let remote = PeerId::from_public_key(&key.0)
+            .map_err(|_| LedgerRefusal::InvalidKey)?
+            .as_str()
+            .to_owned();
+        let slot = hex::encode(ceremony.0);
+        if self.grants.contains_key(&slot) {
+            return Err(LedgerRefusal::Duplicate);
+        }
+        self.next_seq += 1;
+        self.grants.insert(
+            slot,
+            Grant {
+                ceremony,
+                alias: alias.to_owned(),
+                remote,
+                key,
+                generation: self.generation,
+                state: GrantState::Pending,
+                seq: self.next_seq,
+            },
+        );
+        self.compact();
+        Ok(())
+    }
+
+    /// Accept the publisher's decision for a pending grant: durable intent to
+    /// pin. Refused, and the grant ended, if a revoke fenced it since.
+    pub fn begin_commit(&mut self, ceremony: &CeremonyId) -> Result<Grant, LedgerRefusal> {
+        let key = hex::encode(ceremony.0);
+        let grant = self.grants.get(&key).ok_or(LedgerRefusal::Unknown)?;
+        match grant.state {
+            GrantState::Pending | GrantState::Committing => {}
+            GrantState::Committed | GrantState::Cancelled => return Err(LedgerRefusal::Terminal),
+        }
+        if self.superseded(grant) {
+            if let Some(grant) = self.grants.get_mut(&key) {
+                grant.state = GrantState::Cancelled;
+            }
+            return Err(LedgerRefusal::Superseded);
+        }
+        let grant = self.grants.get_mut(&key).ok_or(LedgerRefusal::Unknown)?;
+        grant.state = GrantState::Committing;
+        Ok(grant.clone())
+    }
+
+    /// The pin is in place.
+    pub fn finish_commit(&mut self, ceremony: &CeremonyId) {
+        if let Some(grant) = self.grants.get_mut(&hex::encode(ceremony.0))
+            && grant.state == GrantState::Committing
+        {
+            grant.state = GrantState::Committed;
+        }
+    }
+
+    /// End a live grant without a pin (declined, aborted, refused). A committed
+    /// grant is not touched: aborting never removes trust.
+    pub fn cancel(&mut self, ceremony: &CeremonyId) {
+        if let Some(grant) = self.grants.get_mut(&hex::encode(ceremony.0))
+            && Self::live(grant)
+        {
+            grant.state = GrantState::Cancelled;
+        }
+    }
+
+    /// A revoke by alias and/or peer: advance the generation, end **every**
+    /// live grant it covers (whether or not a pin exists), and note that the
+    /// requested pin's removal is still owed until [`Self::revoke_done`].
+    pub fn revoke(&mut self, alias: Option<&str>, peer: Option<&str>) -> u64 {
+        self.generation += 1;
+        let fence = Fence {
+            alias: alias.map(str::to_owned),
+            peer: peer.map(str::to_owned),
+            generation: self.generation,
+        };
+        for grant in self.grants.values_mut() {
+            if Self::live(grant) && fence.covers(grant) {
+                grant.state = GrantState::Cancelled;
+            }
+        }
+        self.fences.push(fence.clone());
+        self.revoking.push(fence);
+        self.compact();
+        self.generation
+    }
+
+    /// Revokes whose requested pin removal is not yet recorded as done.
+    #[must_use]
+    pub fn revoking(&self) -> &[Fence] {
+        &self.revoking
+    }
+
+    /// The pin removal for `generation` happened.
+    pub fn revoke_done(&mut self, generation: u64) {
+        self.revoking.retain(|fence| fence.generation != generation);
+    }
+
+    /// Grants whose pin staging was interrupted.
+    #[must_use]
+    pub fn committing(&self) -> Vec<Grant> {
+        self.grants
+            .values()
+            .filter(|g| g.state == GrantState::Committing)
+            .cloned()
+            .collect()
+    }
+
+    /// One grant by ID.
+    #[must_use]
+    pub fn grant(&self, ceremony: &CeremonyId) -> Option<&Grant> {
+        self.grants.get(&hex::encode(ceremony.0))
+    }
+
+    /// Bound the ledger: drop old ended grants and the fences no live grant can
+    /// still be older than. Dropping either never authorizes anything.
+    fn compact(&mut self) {
+        let mut ended: Vec<(u64, String)> = self
+            .grants
+            .iter()
+            .filter(|(_, g)| !Self::live(g))
+            .map(|(key, g)| (g.seq, key.clone()))
+            .collect();
+        ended.sort();
+        let excess = ended.len().saturating_sub(MAX_TERMINAL_KEPT);
+        for (_, key) in ended.into_iter().take(excess) {
+            self.grants.remove(&key);
+        }
+        let oldest_live = self
+            .grants
+            .values()
+            .filter(|g| Self::live(g))
+            .map(|g| g.generation)
+            .min();
+        let owed: Vec<u64> = self.revoking.iter().map(|f| f.generation).collect();
+        self.fences.retain(|fence| {
+            owed.contains(&fence.generation)
+                || oldest_live.is_some_and(|gen_| gen_ < fence.generation)
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ed25519_dalek::{Signer as _, SigningKey};
+
+    use super::*;
+
+    const BOOT: Hex<16> = Hex([7; 16]);
+
+    fn at(secs: u64) -> ClockReading {
+        ClockReading {
+            boot: BOOT,
+            nanos: secs * 1_000_000_000,
+        }
+    }
+
+    fn signing(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn public(key: &SigningKey) -> PublicKey {
+        Hex(key.verifying_key().to_bytes())
+    }
+
+    const LINK: [u8; 32] = [9; 32];
+
+    /// A ceremony between `srv` (issuer, seed 1) and `hq` (presenter, seed 2),
+    /// minted at t=0.
+    fn ceremony(id: u8) -> Ceremony {
+        Ceremony::mint(
+            Hex([id; 16]),
+            "https://relay.example".to_owned(),
+            public(&signing(1)),
+            &LINK,
+            Deadline::after(&at(0), INVITATION_TTL),
+        )
+    }
+
+    struct Side {
+        key: SigningKey,
+        role: Role,
+        contribution: [u8; 32],
+    }
+
+    impl Side {
+        fn new(seed: u8, role: Role) -> Self {
+            Self {
+                key: signing(seed),
+                role,
+                contribution: [seed.wrapping_mul(31).wrapping_add(5); 32],
+            }
+        }
+
+        fn commitment(&self, ceremony: &CeremonyId) -> SignedCommitment {
+            let commitment =
+                commitment_of(ceremony, self.role, &public(&self.key), &self.contribution);
+            SignedCommitment {
+                commitment: Hex(commitment),
+                signature: Hex(self
+                    .key
+                    .sign(&commitment_message(ceremony, self.role, &commitment))
+                    .to_bytes()),
+            }
+        }
+
+        fn vote(&self, transcript: &Hex<32>) -> Vote {
+            Vote {
+                role: self.role,
+                transcript: *transcript,
+                signature: Hex(self
+                    .key
+                    .sign(&vote_message(self.role, &transcript.0))
+                    .to_bytes()),
+            }
+        }
+    }
+
+    /// Run a ceremony to the Comparing phase.
+    fn compare(c: &mut Ceremony, srv: &Side, hq: &Side, now: &ClockReading) {
+        c.claim(&LINK, public(&hq.key), now).unwrap();
+        c.commit(Role::Issuer, srv.commitment(c.id()), now).unwrap();
+        c.commit(Role::Presenter, hq.commitment(c.id()), now)
+            .unwrap();
+        c.reveal(Role::Issuer, srv.contribution, now).unwrap();
+        c.reveal(Role::Presenter, hq.contribution, now).unwrap();
+        assert_eq!(c.phase(), Phase::Comparing);
+    }
+
+    fn sides() -> (Side, Side) {
+        (Side::new(1, Role::Issuer), Side::new(2, Role::Presenter))
+    }
+
+    // ── words ───────────────────────────────────────────────────────────────
+
+    #[test]
+    fn the_word_list_is_the_pinned_bip39_english_list() {
+        assert_eq!(
+            hex::encode(Sha256::digest(WORDS_TEXT.as_bytes())),
+            WORD_LIST_SHA256
+        );
+        let words: Vec<&str> = word_list().collect();
+        assert_eq!(words.len(), 2048);
+        assert_eq!((words[0], words[2047]), ("abandon", "zoo"));
+    }
+
+    #[test]
+    fn three_words_are_the_first_33_bits_in_three_11_bit_indices() {
+        assert_eq!(words_of(&[0; 32]), ["abandon"; 3]);
+        let mut ones = [0_u8; 32];
+        ones[..5].copy_from_slice(&[0xff, 0xff, 0xff, 0xff, 0x80]);
+        assert_eq!(words_of(&ones), ["zoo"; 3]);
+        // Bit 33 and beyond do not matter; bits 0..33 each do.
+        ones[5] = 0xff;
+        assert_eq!(words_of(&ones), ["zoo"; 3]);
+        // Bit 10 is the lowest bit of the first index; bit 11 the highest of the
+        // second; bit 22 the highest of the third.
+        let mut low = [0_u8; 32];
+        low[1] = 0x20;
+        assert_eq!(words_of(&low), ["ability", "abandon", "abandon"]);
+        let mut mid = [0_u8; 32];
+        mid[1] = 0x10;
+        assert_eq!(words_of(&mid)[1], word_list().nth(1024).unwrap());
+        let mut high = [0_u8; 32];
+        high[2] = 0x02;
+        assert_eq!(words_of(&high)[2], word_list().nth(1024).unwrap());
+    }
+
+    #[test]
+    fn both_endpoints_derive_the_same_words_independently() {
+        let (srv, hq) = sides();
+        let mut c = ceremony(1);
+        compare(&mut c, &srv, &hq, &at(5));
+        let id = *c.id();
+        let theirs = transcript_digest(&TranscriptInputs {
+            ceremony: &id,
+            origin: "https://relay.example",
+            deadline: &Deadline::after(&at(0), INVITATION_TTL),
+            issuer: &public(&srv.key),
+            presenter: &public(&hq.key),
+            commitments: [
+                &srv.commitment(&id).commitment.0,
+                &hq.commitment(&id).commitment.0,
+            ],
+            contributions: [&srv.contribution, &hq.contribution],
+        });
+        assert_eq!(c.transcript().unwrap().0, theirs);
+        assert_eq!(c.words().unwrap(), words_of(&theirs));
+    }
+
+    // ── single use, deadline ────────────────────────────────────────────────
+
+    /// AC6, `single_presenter_and_bounded_deadline` (component form). Protects
+    /// M1 (a consumed link re-claims) and M2a (expiry omitted at claim).
+    #[test]
+    fn the_first_valid_claim_binds_the_link_and_nobody_claims_it_again() {
+        let mut c = ceremony(1);
+        let (winner, loser) = (public(&signing(2)), public(&signing(3)));
+        c.claim(&LINK, winner, &at(1)).unwrap();
+        assert_eq!(c.presenter(), Some(&winner));
+        assert_eq!(c.claim(&LINK, loser, &at(2)), Err(Refusal::AlreadyUsed));
+        assert_eq!(
+            c.claim(&LINK, winner, &at(2)),
+            Err(Refusal::AlreadyUsed),
+            "the winner cannot start a second comparison either"
+        );
+        assert_eq!(c.presenter(), Some(&winner));
+    }
+
+    #[test]
+    fn a_wrong_secret_or_the_issuers_own_key_does_not_consume_the_link() {
+        let mut c = ceremony(1);
+        assert_eq!(
+            c.claim(&[1; 32], public(&signing(2)), &at(1)),
+            Err(Refusal::BadLink)
+        );
+        assert_eq!(
+            c.claim(&LINK, public(&signing(1)), &at(1)),
+            Err(Refusal::SelfPairing)
+        );
+        assert_eq!(c.phase(), Phase::Unclaimed);
+        c.claim(&LINK, public(&signing(2)), &at(1)).unwrap();
+    }
+
+    #[test]
+    fn a_claim_just_before_the_deadline_wins_and_at_the_deadline_is_refused() {
+        let just_before = ClockReading {
+            boot: BOOT,
+            nanos: nanos(INVITATION_TTL) - 1,
+        };
+        let mut c = ceremony(1);
+        c.claim(&LINK, public(&signing(2)), &just_before).unwrap();
+
+        let mut late = ceremony(2);
+        let at_deadline = at(600);
+        assert_eq!(
+            late.claim(&LINK, public(&signing(2)), &at_deadline),
+            Err(Refusal::Expired)
+        );
+        assert_eq!(late.phase(), Phase::Aborted(AbortReason::Expired));
+        // Another boot is never "before": the monotonic clock is incomparable.
+        let mut other = ceremony(3);
+        let rebooted = ClockReading {
+            boot: Hex([8; 16]),
+            nanos: 1,
+        };
+        assert_eq!(
+            other.claim(&LINK, public(&signing(2)), &rebooted),
+            Err(Refusal::Expired)
+        );
+    }
+
+    // ── votes and decision ──────────────────────────────────────────────────
+
+    /// Two matching decisions inside the deadline commit. Protects M3a (one vote
+    /// counted twice) and M2b (expiry omitted at decision).
+    #[test]
+    fn both_votes_inside_the_deadline_commit_and_one_vote_never_does() {
+        let (srv, hq) = sides();
+        let mut c = ceremony(1);
+        compare(&mut c, &srv, &hq, &at(5));
+        let transcript = *c.transcript().unwrap();
+        assert_eq!(c.decide(&at(6)), Err(Refusal::Unconfirmed));
+        c.vote(Role::Issuer, srv.vote(&transcript), &at(7)).unwrap();
+        // The same yes twice is still one yes.
+        c.vote(Role::Issuer, srv.vote(&transcript), &at(7)).unwrap();
+        assert_eq!(c.decide(&at(8)), Err(Refusal::Unconfirmed));
+        assert_eq!(c.phase(), Phase::Comparing);
+        c.vote(Role::Presenter, hq.vote(&transcript), &at(9))
+            .unwrap();
+        let Decision::Commit(record) = c.decide(&at(10)).unwrap() else {
+            panic!("both votes commit");
+        };
+        assert_eq!(record.transcript, transcript);
+        assert_eq!(
+            (record.issuer, record.presenter),
+            (public(&srv.key), public(&hq.key))
+        );
+        // A decision is final and never reapplied.
+        assert_eq!(c.decide(&at(11)), Ok(Decision::AlreadyCommitted));
+    }
+
+    #[test]
+    fn the_decision_at_the_deadline_is_refused_even_with_both_votes() {
+        let (srv, hq) = sides();
+        for (secs_before_end, expect_commit) in [(1_u64, true), (0, false)] {
+            let mut c = ceremony(1);
+            compare(&mut c, &srv, &hq, &at(5));
+            let transcript = *c.transcript().unwrap();
+            c.vote(Role::Issuer, srv.vote(&transcript), &at(6)).unwrap();
+            c.vote(Role::Presenter, hq.vote(&transcript), &at(6))
+                .unwrap();
+            let decided = c.decide(&ClockReading {
+                boot: BOOT,
+                nanos: nanos(INVITATION_TTL) - secs_before_end,
+            });
+            assert_eq!(decided.is_ok(), expect_commit, "{secs_before_end}");
+            if !expect_commit {
+                assert_eq!(decided, Err(Refusal::Expired));
+                assert_eq!(c.phase(), Phase::Aborted(AbortReason::Expired));
+            }
+        }
+    }
+
+    #[test]
+    fn a_final_vote_at_the_deadline_is_refused() {
+        let (srv, hq) = sides();
+        let mut c = ceremony(1);
+        compare(&mut c, &srv, &hq, &at(5));
+        let transcript = *c.transcript().unwrap();
+        c.vote(Role::Issuer, srv.vote(&transcript), &at(6)).unwrap();
+        assert_eq!(
+            c.vote(Role::Presenter, hq.vote(&transcript), &at(600)),
+            Err(Refusal::Expired)
+        );
+    }
+
+    /// Same keys and roles, two ceremonies: A's valid vote cannot authorize B.
+    /// Protects M3b (the transcript check skipped).
+    #[test]
+    fn a_valid_vote_from_another_ceremony_with_the_same_keys_is_refused() {
+        let (srv, hq) = sides();
+        let mut a = ceremony(1);
+        compare(&mut a, &srv, &hq, &at(5));
+        // Ceremony B: same keys, same roles, different ID, so different words.
+        let mut b = ceremony(2);
+        compare(&mut b, &srv, &hq, &at(5));
+        assert_ne!(a.transcript(), b.transcript());
+        let vote_a = srv.vote(a.transcript().unwrap());
+        assert_eq!(
+            b.vote(Role::Issuer, vote_a, &at(6)),
+            Err(Refusal::TranscriptMismatch)
+        );
+        assert_eq!(b.decide(&at(7)), Err(Refusal::Unconfirmed));
+    }
+
+    #[test]
+    fn a_reflected_role_and_a_substituted_key_are_refused() {
+        let (srv, hq) = sides();
+        let mut c = ceremony(1);
+        compare(&mut c, &srv, &hq, &at(5));
+        let transcript = *c.transcript().unwrap();
+        // The issuer's own vote offered as the presenter's.
+        assert_eq!(
+            c.vote(Role::Presenter, srv.vote(&transcript), &at(6)),
+            Err(Refusal::ReflectedRole)
+        );
+        // A vote relabelled but signed by the wrong key.
+        let mut relabelled = srv.vote(&transcript);
+        relabelled.role = Role::Presenter;
+        assert_eq!(
+            c.vote(Role::Presenter, relabelled, &at(6)),
+            Err(Refusal::BadSignature)
+        );
+        // Some third key votes as the presenter.
+        let stranger = Side::new(3, Role::Presenter);
+        assert_eq!(
+            c.vote(Role::Presenter, stranger.vote(&transcript), &at(6)),
+            Err(Refusal::BudgetSpent),
+            "the third bad proof burns the ceremony"
+        );
+        assert_eq!(c.phase(), Phase::Aborted(AbortReason::AttemptBudget));
+        assert_eq!(
+            c.vote(Role::Issuer, srv.vote(&transcript), &at(6)),
+            Err(Refusal::Terminal(AbortReason::AttemptBudget))
+        );
+    }
+
+    #[test]
+    fn a_commitment_from_a_key_that_is_not_the_bound_presenter_is_refused() {
+        let (srv, _) = sides();
+        let mut c = ceremony(1);
+        c.claim(&LINK, public(&signing(2)), &at(1)).unwrap();
+        let impostor = Side::new(3, Role::Presenter);
+        assert_eq!(
+            c.commit(Role::Presenter, impostor.commitment(c.id()), &at(2)),
+            Err(Refusal::BadSignature)
+        );
+        c.commit(Role::Issuer, srv.commitment(c.id()), &at(2))
+            .unwrap();
+    }
+
+    /// Commitments first: a reveal that arrives early cannot be used to choose a
+    /// contribution after seeing the other side's.
+    #[test]
+    fn nobody_reveals_before_both_commitments_are_published() {
+        let (srv, hq) = sides();
+        let mut c = ceremony(1);
+        c.claim(&LINK, public(&hq.key), &at(1)).unwrap();
+        c.commit(Role::Issuer, srv.commitment(c.id()), &at(2))
+            .unwrap();
+        assert_eq!(
+            c.reveal(Role::Issuer, srv.contribution, &at(3)),
+            Err(Refusal::OutOfOrder)
+        );
+        assert_eq!(c.phase(), Phase::Claimed);
+        c.commit(Role::Presenter, hq.commitment(c.id()), &at(3))
+            .unwrap();
+        // An opening that is not the committed contribution is a bad proof.
+        assert_eq!(
+            c.reveal(Role::Presenter, [0; 32], &at(4)),
+            Err(Refusal::BadOpening)
+        );
+        c.reveal(Role::Presenter, hq.contribution, &at(4)).unwrap();
+        c.reveal(Role::Issuer, srv.contribution, &at(4)).unwrap();
+        assert_eq!(c.phase(), Phase::Comparing);
+    }
+
+    #[test]
+    fn a_rejection_or_a_lost_session_ends_the_attempt_for_good() {
+        let (srv, hq) = sides();
+        let mut c = ceremony(1);
+        compare(&mut c, &srv, &hq, &at(5));
+        let transcript = *c.transcript().unwrap();
+        c.vote(Role::Issuer, srv.vote(&transcript), &at(6)).unwrap();
+        c.reject(Role::Presenter);
+        assert_eq!(
+            c.phase(),
+            Phase::Aborted(AbortReason::Rejected(Role::Presenter))
+        );
+        assert_eq!(
+            c.vote(Role::Presenter, hq.vote(&transcript), &at(7)),
+            Err(Refusal::Terminal(AbortReason::Rejected(Role::Presenter)))
+        );
+        assert_eq!(
+            c.decide(&at(8)),
+            Err(Refusal::Terminal(AbortReason::Rejected(Role::Presenter)))
+        );
+        let mut lost = ceremony(2);
+        lost.claim(&LINK, public(&hq.key), &at(1)).unwrap();
+        lost.abandon();
+        assert_eq!(lost.phase(), Phase::Aborted(AbortReason::Abandoned));
+        // A committed decision is not undone by a late reject or a restart.
+        let mut done = ceremony(3);
+        compare(&mut done, &srv, &hq, &at(5));
+        let t = *done.transcript().unwrap();
+        done.vote(Role::Issuer, srv.vote(&t), &at(6)).unwrap();
+        done.vote(Role::Presenter, hq.vote(&t), &at(6)).unwrap();
+        done.decide(&at(7)).unwrap();
+        done.reject(Role::Issuer);
+        done.restarted();
+        assert_eq!(done.phase(), Phase::Committed);
+    }
+
+    // ── mint budget and registry ────────────────────────────────────────────
+
+    fn mint(registry: &mut Registry, id: u8, now: &ClockReading) -> Result<(), MintRefusal> {
+        let secret = [id; 32];
+        registry
+            .mint(
+                Hex([id; 16]),
+                "https://relay.example".to_owned(),
+                public(&signing(1)),
+                &secret,
+                now,
+            )
+            .map(drop)
+    }
+
+    /// AC6: six mints in a rolling 600 s succeed across aborts, the seventh is
+    /// refused, and an aged-out one releases exactly one slot.
+    #[test]
+    fn six_mints_per_rolling_window_across_aborts_then_one_slot_per_ageing() {
+        let mut registry = Registry::default();
+        for id in 0..6_u8 {
+            let now = at(u64::from(id) * 10);
+            mint(&mut registry, id, &now).unwrap();
+            // Ended without a decision: the budget is spent all the same.
+            registry.get_mut(&Hex([id; 16])).unwrap().restarted();
+        }
+        match mint(&mut registry, 7, &at(100)) {
+            Err(MintRefusal::RateLimited { retry_after }) => {
+                assert_eq!(retry_after, Duration::from_secs(500), "oldest was at t=0");
+            }
+            other => panic!("{other:?}"),
+        }
+        // At t=600 the t=0 charge is out of the window: one slot, not two.
+        mint(&mut registry, 8, &at(600)).unwrap();
+        registry.get_mut(&Hex([8; 16])).unwrap().restarted();
+        assert!(matches!(
+            mint(&mut registry, 9, &at(601)),
+            Err(MintRefusal::RateLimited { .. })
+        ));
+    }
+
+    #[test]
+    fn a_restart_on_the_same_boot_does_not_replenish_the_budget_or_revive_a_link() {
+        let mut registry = Registry::default();
+        for id in 0..6_u8 {
+            mint(&mut registry, id, &at(u64::from(id))).unwrap();
+            registry.get_mut(&Hex([id; 16])).unwrap().restarted();
+        }
+        let mut restarted = Registry::recover(PreviousState::Loaded(registry), &at(30));
+        assert!(matches!(
+            mint(&mut restarted, 20, &at(31)),
+            Err(MintRefusal::RateLimited { .. })
+        ));
+        assert!(
+            restarted.by_link(&[3; 32]).is_none(),
+            "an aborted link is gone"
+        );
+    }
+
+    #[test]
+    fn unused_and_claimed_links_do_not_survive_a_restart_but_a_commit_does() {
+        let (srv, hq) = sides();
+        let mut registry = Registry::default();
+        let secret = LINK;
+        registry
+            .mint(
+                Hex([1; 16]),
+                "https://relay.example".to_owned(),
+                public(&srv.key),
+                &secret,
+                &at(0),
+            )
+            .unwrap();
+        let committed_id = {
+            let c = registry.by_link(&secret).unwrap();
+            compare(c, &srv, &hq, &at(5));
+            let t = *c.transcript().unwrap();
+            c.vote(Role::Issuer, srv.vote(&t), &at(6)).unwrap();
+            c.vote(Role::Presenter, hq.vote(&t), &at(6)).unwrap();
+            c.decide(&at(7)).unwrap();
+            *c.id()
+        };
+        let other_issuer = public(&signing(5));
+        registry
+            .mint(Hex([2; 16]), "o".to_owned(), other_issuer, &[2; 32], &at(8))
+            .unwrap();
+        let mut restarted = Registry::recover(PreviousState::Loaded(registry), &at(9));
+        assert!(
+            restarted.by_link(&[2; 32]).is_none(),
+            "an unused link cannot revive"
+        );
+        let status = restarted.get_mut(&committed_id).unwrap();
+        assert_eq!(status.phase(), Phase::Committed);
+        assert_eq!(
+            status.claim(&LINK, public(&hq.key), &at(10)),
+            Err(Refusal::AlreadyUsed),
+            "a committed ceremony can be inspected, not reissued"
+        );
+    }
+
+    #[test]
+    fn a_new_boot_or_an_unreadable_ledger_means_a_full_quiet_window() {
+        let rebooted = ClockReading {
+            boot: Hex([9; 16]),
+            nanos: 5_000_000_000,
+        };
+        for previous in [
+            PreviousState::Unreadable,
+            PreviousState::Loaded(Registry::default()),
+        ] {
+            let mut registry = Registry::recover(previous, &rebooted);
+            match registry.mint(
+                Hex([1; 16]),
+                "o".into(),
+                public(&signing(1)),
+                &[1; 32],
+                &rebooted,
+            ) {
+                Err(MintRefusal::Quiet { retry_after }) => {
+                    assert_eq!(retry_after, MINT_WINDOW);
+                }
+                other => panic!("{other:?}"),
+            }
+            let later = ClockReading {
+                nanos: rebooted.nanos + nanos(MINT_WINDOW),
+                ..rebooted
+            };
+            registry
+                .mint(
+                    Hex([1; 16]),
+                    "o".into(),
+                    public(&signing(1)),
+                    &[1; 32],
+                    &later,
+                )
+                .unwrap();
+        }
+        // A first start with no state at all is not uncertain.
+        let mut fresh = Registry::recover(PreviousState::Fresh, &rebooted);
+        fresh
+            .mint(
+                Hex([1; 16]),
+                "o".into(),
+                public(&signing(1)),
+                &[1; 32],
+                &rebooted,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn one_live_ceremony_per_issuer_and_sixty_four_in_total() {
+        let mut registry = Registry::default();
+        mint(&mut registry, 1, &at(0)).unwrap();
+        assert_eq!(mint(&mut registry, 2, &at(1)), Err(MintRefusal::IssuerBusy));
+        assert_eq!(
+            mint(&mut registry, 1, &at(1)),
+            Err(MintRefusal::DuplicateId)
+        );
+        // Expiry frees the slot (and the charge stays).
+        mint(&mut registry, 3, &at(601)).unwrap();
+
+        let mut full = Registry::default();
+        for seed in 0..64_u8 {
+            full.mint(
+                Hex([seed; 16]),
+                "o".into(),
+                public(&signing(seed.wrapping_add(100))),
+                &[seed; 32],
+                &at(0),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            full.mint(
+                Hex([200; 16]),
+                "o".into(),
+                public(&signing(200)),
+                &[200; 32],
+                &at(1)
+            )
+            .map(drop),
+            Err(MintRefusal::AtCapacity)
+        );
+    }
+
+    // ── the endpoint ledger ─────────────────────────────────────────────────
+
+    fn id(byte: u8) -> CeremonyId {
+        Hex([byte; 16])
+    }
+
+    fn key(seed: u8) -> PublicKey {
+        Hex([seed; 32])
+    }
+
+    fn peer(seed: u8) -> String {
+        PeerId::from_public_key(&[seed; 32])
+            .unwrap()
+            .as_str()
+            .to_owned()
+    }
+
+    #[test]
+    fn a_pending_grant_commits_once_and_an_unknown_id_never_does() {
+        let mut ledger = EndpointLedger::default();
+        assert_eq!(ledger.begin_commit(&id(1)), Err(LedgerRefusal::Unknown));
+        ledger.begin_pending(id(1), "srv", key(3)).unwrap();
+        assert_eq!(
+            ledger.begin_pending(id(1), "srv", key(3)),
+            Err(LedgerRefusal::Duplicate)
+        );
+        assert_eq!(
+            ledger.begin_pending(id(2), " ", key(3)),
+            Err(LedgerRefusal::InvalidAlias)
+        );
+        let grant = ledger.begin_commit(&id(1)).unwrap();
+        assert_eq!(grant.state, GrantState::Committing);
+        ledger.finish_commit(&id(1));
+        assert_eq!(ledger.grant(&id(1)).unwrap().state, GrantState::Committed);
+        assert_eq!(ledger.begin_commit(&id(1)), Err(LedgerRefusal::Terminal));
+    }
+
+    /// AC8 `revoke_precedes_late_finalizer`, ledger form. Protects the stale
+    /// regrant clause of RR-262-4.
+    #[test]
+    fn a_revoke_by_alias_supersedes_a_pending_grant_even_with_no_pin() {
+        let srv = peer(3);
+        for (alias, peer) in [
+            (Some("srv"), None),
+            (None, Some(srv.as_str())),
+            (Some("srv"), Some(srv.as_str())),
+        ] {
+            let mut ledger = EndpointLedger::default();
+            ledger.begin_pending(id(1), "srv", key(3)).unwrap();
+            ledger.begin_pending(id(2), "other", key(4)).unwrap();
+            ledger.revoke(alias, peer);
+            assert_eq!(ledger.grant(&id(1)).unwrap().state, GrantState::Cancelled);
+            assert_eq!(
+                ledger.begin_commit(&id(1)),
+                Err(LedgerRefusal::Terminal),
+                "the late finalizer of the revoked grant is refused"
+            );
+            assert_eq!(ledger.grant(&id(2)).unwrap().state, GrantState::Pending);
+            // A ceremony begun after the revoke is a new, valid generation.
+            ledger.begin_pending(id(3), "srv", key(3)).unwrap();
+            ledger.begin_commit(&id(3)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_commit_after_a_fence_is_refused_even_if_the_grant_still_reads_pending() {
+        // A persisted state in which the cancel never landed (only the fence did).
+        let mut ledger = EndpointLedger::default();
+        ledger.begin_pending(id(1), "srv", key(3)).unwrap();
+        let mut stale = ledger.clone();
+        ledger.revoke(Some("srv"), None);
+        stale.fences = ledger.fences.clone();
+        stale.generation = ledger.generation;
+        assert_eq!(stale.begin_commit(&id(1)), Err(LedgerRefusal::Superseded));
+        assert_eq!(stale.grant(&id(1)).unwrap().state, GrantState::Cancelled);
+    }
+
+    #[test]
+    fn aborting_never_touches_a_committed_grant() {
+        let mut ledger = EndpointLedger::default();
+        ledger.begin_pending(id(1), "srv", key(3)).unwrap();
+        ledger.begin_commit(&id(1)).unwrap();
+        ledger.finish_commit(&id(1));
+        ledger.cancel(&id(1));
+        assert_eq!(ledger.grant(&id(1)).unwrap().state, GrantState::Committed);
+    }
+
+    #[test]
+    fn revokes_stay_owed_until_done_and_the_ledger_stays_bounded() {
+        let mut ledger = EndpointLedger::default();
+        let generation = ledger.revoke(Some("srv"), None);
+        assert_eq!(ledger.revoking().len(), 1);
+        ledger.revoke_done(generation);
+        assert!(ledger.revoking().is_empty());
+        for n in 0..=(MAX_TERMINAL_KEPT + 10) {
+            let ceremony = Hex([(n % 251) as u8; 16]);
+            let mut wide = ceremony;
+            wide.0[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            ledger.begin_pending(wide, "x", key(3)).unwrap();
+            ledger.cancel(&wide);
+        }
+        assert!(ledger.grants.len() <= MAX_TERMINAL_KEPT + 1);
+        // A pruned ID is simply unknown: it can never commit.
+        let mut first = Hex([0; 16]);
+        first.0[..8].copy_from_slice(&0_u64.to_be_bytes());
+        assert_eq!(ledger.begin_commit(&first), Err(LedgerRefusal::Unknown));
+    }
+
+    #[test]
+    fn ledgers_and_registries_survive_a_serde_round_trip() {
+        let mut ledger = EndpointLedger::default();
+        ledger.begin_pending(id(1), "srv", key(3)).unwrap();
+        ledger.revoke(Some("old"), None);
+        let text = serde_json::to_string(&ledger).unwrap();
+        assert_eq!(
+            serde_json::from_str::<EndpointLedger>(&text).unwrap(),
+            ledger
+        );
+        let mut registry = Registry::default();
+        mint(&mut registry, 1, &at(0)).unwrap();
+        let text = serde_json::to_string(&registry).unwrap();
+        assert!(
+            !text.contains(&hex::encode([1_u8; 32])),
+            "no link secret is stored"
+        );
+        assert_eq!(serde_json::from_str::<Registry>(&text).unwrap(), registry);
+    }
+}

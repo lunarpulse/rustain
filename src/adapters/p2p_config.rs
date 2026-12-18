@@ -266,7 +266,7 @@ enum PinValue {
 }
 
 /// One `agents` entry, carrying enough to re-emit it faithfully.
-struct AgentEntry {
+pub(crate) struct AgentEntry {
     alias: String,
     /// The operator's spelling of the pinned-key field. `None` for an entry that
     /// carried none; a new field then uses [`DEFAULT_PIN_FIELD`].
@@ -388,67 +388,174 @@ pub fn pin_peer_in_workspace_config(
     alias: &str,
     key: &PinnedKey,
 ) -> Result<(), String> {
+    // Validate before touching the filesystem, as the writer always has.
+    let offered_id = offered_identity(alias, key)?;
+    let lock = P2pConfigWriteLock::acquire(path)?;
+    pin_offered(path, alias, key, &offered_id, &lock)
+}
+
+fn offered_identity(alias: &str, key: &PinnedKey) -> Result<PeerId, String> {
     if alias.trim().is_empty() {
         return Err("transport peer alias must not be empty or whitespace".to_owned());
     }
-    let offered_id = key
-        .peer_id()
-        .map_err(|error| format!("invalid offered transport key: {error}"))?;
-    rewrite_p2p_config(path, |agents, current| {
-        if let Some(existing) = current.iter().find(|peer| peer.id == alias) {
-            match existing.pinned_identity() {
-                Some(on_file) if on_file == offered_id => return Ok(false),
-                Some(on_file) => {
-                    return Err(format!(
-                        "alias {alias:?} now pins {on_file}; refusing to replace it with \
-                         {offered_id}"
-                    ));
-                }
-                None => {}
-            }
-        }
-        if let Some(existing) = current
-            .iter()
-            .find(|peer| peer.id != alias && peer.pinned_identity().as_ref() == Some(&offered_id))
+    key.peer_id()
+        .map_err(|error| format!("invalid offered transport key: {error}"))
+}
+
+/// [`pin_peer_in_workspace_config`] for a caller that already holds the roster
+/// lock (the pairing journal stages a pin inside its own serialization; flock is
+/// not re-entrant across descriptors).
+pub(crate) fn pin_peer_locked(
+    path: &Path,
+    alias: &str,
+    key: &PinnedKey,
+    lock: &P2pConfigWriteLock,
+) -> Result<(), String> {
+    pin_offered(path, alias, key, &offered_identity(alias, key)?, lock)
+}
+
+fn pin_offered(
+    path: &Path,
+    alias: &str,
+    key: &PinnedKey,
+    offered_id: &PeerId,
+    lock: &P2pConfigWriteLock,
+) -> Result<(), String> {
+    rewrite_p2p_config(
+        path,
+        |agents, current| match decide_pin(alias, offered_id, current)
+            .map_err(|conflict| conflict.to_string())?
         {
-            return Err(format!(
-                "identity {offered_id} is already pinned as {:?}; one peer must have one alias",
-                existing.id
-            ));
-        }
-        match agents.iter_mut().find(|entry| entry.alias == alias) {
-            Some(entry) => entry.set_pin(key),
-            None => {
-                let mut entry = AgentEntry {
-                    alias: alias.to_owned(),
-                    pin_field: None,
-                    pin: None,
-                };
-                entry.set_pin(key);
-                agents.push(entry);
+            PinDecision::AlreadyPinned => Ok(false),
+            PinDecision::Pin => {
+                apply_pin(agents, alias, key);
+                Ok(true)
             }
+        },
+        lock,
+    )
+}
+
+/// Why a key cannot be pinned into a roster snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinConflict {
+    /// The alias already pins a different identity.
+    AliasPinsOther {
+        alias: String,
+        on_file: PeerId,
+        offered: PeerId,
+    },
+    /// The identity is already pinned under a different alias.
+    IdentityPinnedAs { offered: PeerId, alias: String },
+}
+
+impl std::fmt::Display for PinConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AliasPinsOther {
+                alias,
+                on_file,
+                offered,
+            } => write!(
+                f,
+                "alias {alias:?} now pins {on_file}; refusing to replace it with {offered}"
+            ),
+            Self::IdentityPinnedAs { offered, alias } => write!(
+                f,
+                "identity {offered} is already pinned as {alias:?}; one peer must have one alias"
+            ),
         }
-        Ok(true)
-    })
+    }
+}
+
+/// What pinning one key into a roster snapshot comes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PinDecision {
+    /// The alias already carries exactly this identity: nothing to write.
+    AlreadyPinned,
+    /// Add the pin (new alias, or an alias that had no pin).
+    Pin,
+}
+
+/// The single rule for adding a pin to a roster, shared by `peer add` and the
+/// two-pin transaction so the two can never disagree about a conflict.
+pub(crate) fn decide_pin(
+    alias: &str,
+    offered_id: &PeerId,
+    current: &[P2pPeerSpec],
+) -> Result<PinDecision, PinConflict> {
+    if let Some(existing) = current.iter().find(|peer| peer.id == alias) {
+        match existing.pinned_identity() {
+            Some(on_file) if on_file == *offered_id => return Ok(PinDecision::AlreadyPinned),
+            Some(on_file) => {
+                return Err(PinConflict::AliasPinsOther {
+                    alias: alias.to_owned(),
+                    on_file,
+                    offered: offered_id.clone(),
+                });
+            }
+            None => {}
+        }
+    }
+    if let Some(existing) = current
+        .iter()
+        .find(|peer| peer.id != alias && peer.pinned_identity().as_ref() == Some(offered_id))
+    {
+        return Err(PinConflict::IdentityPinnedAs {
+            offered: offered_id.clone(),
+            alias: existing.id.clone(),
+        });
+    }
+    Ok(PinDecision::Pin)
+}
+
+pub(crate) fn apply_pin(agents: &mut Vec<AgentEntry>, alias: &str, key: &PinnedKey) {
+    match agents.iter_mut().find(|entry| entry.alias == alias) {
+        Some(entry) => entry.set_pin(key),
+        None => {
+            let mut entry = AgentEntry {
+                alias: alias.to_owned(),
+                pin_field: None,
+                pin: None,
+            };
+            entry.set_pin(key);
+            agents.push(entry);
+        }
+    }
 }
 
 /// Remove `alias` from `.rustain/p2p.json`.
 pub fn remove_peer_from_workspace_config(path: &Path, alias: &str) -> Result<(), String> {
-    rewrite_p2p_config(path, |agents, current| {
-        if !current.iter().any(|peer| peer.id == alias) {
-            return Ok(false);
-        }
-        agents.retain(|entry| entry.alias != alias);
-        Ok(true)
-    })
+    let lock = P2pConfigWriteLock::acquire(path)?;
+    remove_peer_locked(path, alias, &lock)
 }
 
-/// Parse, mutate the ordered `agents` list, then re-emit and rename into place.
+/// [`remove_peer_from_workspace_config`] for a caller that holds the roster lock.
+pub(crate) fn remove_peer_locked(
+    path: &Path,
+    alias: &str,
+    lock: &P2pConfigWriteLock,
+) -> Result<(), String> {
+    rewrite_p2p_config(
+        path,
+        |agents, current| {
+            if !current.iter().any(|peer| peer.id == alias) {
+                return Ok(false);
+            }
+            agents.retain(|entry| entry.alias != alias);
+            Ok(true)
+        },
+        lock,
+    )
+}
+
+/// Parse, mutate the ordered `agents` list, then re-emit and rename into place,
+/// under the roster lock the caller holds.
 fn rewrite_p2p_config(
     path: &Path,
     mutate: impl FnOnce(&mut Vec<AgentEntry>, &[P2pPeerSpec]) -> Result<bool, String>,
+    _lock: &P2pConfigWriteLock,
 ) -> Result<(), String> {
-    let _lock = P2pConfigWriteLock::acquire(path)?;
     let content = match std::fs::read_to_string(path) {
         Ok(content) => Some(content),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -464,21 +571,37 @@ fn rewrite_p2p_config(
         }
         None => Vec::new(),
     };
+    let (root_keys, mut agents) = read_ordered(content.as_deref(), path)?;
+    if !mutate(&mut agents, &current)? {
+        return Ok(());
+    }
+
+    let body = emit_p2p_config(&root_keys, &agents)?;
+    write_config_atomically_planned(path, ".p2p-config-", &body, source_facts(path))
+}
+
+/// A roster's top-level keys and `agents` entries in their source order, each
+/// carrying enough to be re-emitted faithfully.
+type OrderedRoster = (Vec<(String, Option<String>)>, Vec<AgentEntry>);
+
+/// Read the roster text (if any) into its ordered form. `origin` only names the
+/// file in a refusal.
+pub(crate) fn read_ordered(content: Option<&str>, origin: &Path) -> Result<OrderedRoster, String> {
     let mut root_keys: Vec<(String, Option<String>)> = Vec::new();
     let mut agents: Vec<AgentEntry> = Vec::new();
-    if let Some(content) = content.as_deref() {
+    if let Some(content) = content {
         let root: Ordered<Box<RawValue>> = serde_json::from_str(content)
-            .map_err(|error| format!("invalid JSON in {}: {error}", path.display()))?;
+            .map_err(|error| format!("invalid JSON in {}: {error}", origin.display()))?;
         for (field, raw) in root.0 {
             if field == "agents" {
                 let listed: Ordered<Box<RawValue>> =
                     serde_json::from_str(raw.get()).map_err(|error| {
-                        format!("invalid \"agents\" object in {}: {error}", path.display())
+                        format!("invalid \"agents\" object in {}: {error}", origin.display())
                     })?;
                 for (alias, entry_raw) in listed.0 {
                     let fields: Ordered<Box<RawValue>> = serde_json::from_str(entry_raw.get())
                         .map_err(|error| {
-                            format!("invalid entry {alias:?} in {}: {error}", path.display())
+                            format!("invalid entry {alias:?} in {}: {error}", origin.display())
                         })?;
                     let mut pin_field = None;
                     let mut pin = None;
@@ -487,7 +610,7 @@ fn rewrite_p2p_config(
                             return Err(format!(
                                 "entry {alias:?} in {} carries an unrecognised field {name:?}; \
                                  refusing to rewrite it",
-                                path.display()
+                                origin.display()
                             ));
                         }
                         pin_field = Some(name);
@@ -519,30 +642,25 @@ fn rewrite_p2p_config(
     if !root_keys.iter().any(|(field, _)| field == "agents") {
         root_keys.push(("agents".to_owned(), None));
     }
-    if !mutate(&mut agents, &current)? {
-        return Ok(());
-    }
-
-    let body = emit_p2p_config(&root_keys, &agents)?;
-    write_config_atomically_planned(path, ".p2p-config-", &body, source_facts(path))
+    Ok((root_keys, agents))
 }
 
 /// Facts about the roster being replaced, read from ONE opened descriptor so
 /// the mode, the group and the ACL cannot describe three different files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SourceFacts {
-    mode: u32,
-    gid: u32,
+pub(crate) struct SourceFacts {
+    pub(crate) mode: u32,
+    pub(crate) gid: u32,
     /// A POSIX ACL attribute exists (or could not be ruled out).
-    acl: bool,
+    pub(crate) acl: bool,
 }
 
 /// How a replacement roster is made: the final mode, and the group to give it
 /// before it is exposed.
 #[derive(Debug, PartialEq, Eq)]
-struct WritePlan {
-    mode: u32,
-    chown: Option<u32>,
+pub(crate) struct WritePlan {
+    pub(crate) mode: u32,
+    pub(crate) chown: Option<u32>,
 }
 
 /// Decide the replacement's mode and group from the old file's facts (pure, so
@@ -552,7 +670,10 @@ struct WritePlan {
 /// (`0600`, the writer's own group). When group bits are kept, the group must
 /// carry over, and a file with an ACL cannot be replaced faithfully at all, so
 /// that is refused and the old file is left alone.
-fn plan_write(source: Option<SourceFacts>, new_file_gid: u32) -> Result<WritePlan, String> {
+pub(crate) fn plan_write(
+    source: Option<SourceFacts>,
+    new_file_gid: u32,
+) -> Result<WritePlan, String> {
     let Some(source) = source else {
         return Ok(WritePlan {
             mode: 0o600,
@@ -654,7 +775,7 @@ fn group_action(old_gid: Option<u32>, mode: u32, new_file_gid: u32) -> GroupActi
 /// spelling and pinned-key leaf order, and omits any key they never wrote —
 /// notably `listen`, whose absence is not the same claim as `"listen": false`.
 /// Indentation is normalized to two spaces; nothing else about the file changes.
-fn emit_p2p_config(
+pub(crate) fn emit_p2p_config(
     root_keys: &[(String, Option<String>)],
     agents: &[AgentEntry],
 ) -> Result<String, String> {

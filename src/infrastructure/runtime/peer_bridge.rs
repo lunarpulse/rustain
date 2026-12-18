@@ -33,6 +33,7 @@ use crate::adapters::p2p_config::{
     load_workspace_p2p_config, pin_peer_in_workspace_config, remove_peer_from_workspace_config,
 };
 use crate::adapters::p2p_reach::record_peer_reach;
+use crate::adapters::pair_journal::PairJournal;
 use crate::adapters::tui::decision_queue::{self, PendingPeerAdd};
 use crate::adapters::tui::state::TuiState;
 use crate::domain::models::{
@@ -1066,11 +1067,19 @@ pub(crate) async fn revoke_peer(
     target: &str,
 ) -> PeerOutcome {
     let config = load_workspace_p2p_config(config_path);
+    let journal = PairJournal::for_workspace(workspace);
     let (alias, peer_id) = match peer_revoke_verdict(target, &config) {
         PeerRevokeVerdict::Remove { alias, peer_id } => (alias, peer_id),
         PeerRevokeVerdict::NothingRecorded => {
+            // Even with no pin, a pairing still waiting to commit for this alias or
+            // peer must never regrant it afterwards (Story 26.2, ADR §5).
+            let note = fence_pending_grants(&journal, Some(target), PeerId::parse(target).ok());
+            if let Some(generation) = note.generation {
+                // No pin to remove: the revoke is complete once fenced.
+                let _ = journal.finish_revoke(generation);
+            }
             return PeerOutcome {
-                text: revoke::nothing_recorded_text(target),
+                text: format!("{}{}", revoke::nothing_recorded_text(target), note.text),
                 failed: false,
                 event: None,
             };
@@ -1098,6 +1107,11 @@ pub(crate) async fn revoke_peer(
             event: None,
         };
     }
+    // The generation advances first, durably: from here no pairing recorded
+    // earlier for this alias or peer can pin it, even if the removal below is
+    // interrupted. The removal stays owed (and is finished on the next journal
+    // transition) until it is recorded as done.
+    let fence = fence_pending_grants(&journal, Some(alias.as_str()), peer_id.clone());
     if let Err(error) = remove_peer_from_workspace_config(config_path, &alias) {
         return PeerOutcome {
             text: format!(
@@ -1108,10 +1122,51 @@ pub(crate) async fn revoke_peer(
             event: Some(event),
         };
     }
+    if let Some(generation) = fence.generation {
+        let _ = journal.finish_revoke(generation);
+    }
     PeerOutcome {
-        text: rows::revocation_text(&alias, peer_id.as_ref()),
+        text: format!(
+            "{}{}",
+            rows::revocation_text(&alias, peer_id.as_ref()),
+            fence.text
+        ),
         failed: false,
         event: Some(event),
+    }
+}
+
+/// What fencing the pairing journal came to.
+struct Fenced {
+    /// The generation to mark done once the pin is gone; `None` when this
+    /// workspace never paired (nothing to fence, nothing touched).
+    generation: Option<u64>,
+    /// A disclosure to append when the journal could not be fenced.
+    text: String,
+}
+
+/// Advance the pairing journal's generation for a revoke by alias and/or peer.
+///
+/// An unreadable journal does not block a revoke (removing trust must always be
+/// possible), but it is said aloud: pairings recorded there stay unable to
+/// commit until it is repaired.
+fn fence_pending_grants(
+    journal: &PairJournal,
+    alias: Option<&str>,
+    peer: Option<PeerId>,
+) -> Fenced {
+    match journal.fence_revoke(alias, peer.as_ref().map(PeerId::as_str)) {
+        Ok(generation) => Fenced {
+            generation,
+            text: String::new(),
+        },
+        Err(error) => Fenced {
+            generation: None,
+            text: format!(
+                "\nPairing state could not be updated ({error}); pairings still waiting stay \
+                 refused until it is repaired."
+            ),
+        },
     }
 }
 
@@ -1566,6 +1621,112 @@ mod tests {
             outcome.text.contains("already pinned as alice"),
             "{}",
             outcome.text
+        );
+    }
+
+    fn key_bytes(seed: u8) -> crate::domain::services::pairing::PublicKey {
+        crate::domain::services::pairing::Hex(
+            ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+                .verifying_key()
+                .to_bytes(),
+        )
+    }
+
+    fn ceremony(byte: u8) -> crate::domain::services::pairing::CeremonyId {
+        crate::domain::services::pairing::Hex([byte; 16])
+    }
+
+    /// AC8 `revoke_precedes_late_finalizer`, through the shipped revoke: nothing
+    /// is pinned yet, a pairing is still waiting, and the revoke must beat its
+    /// late commit. Protects RR-262-4 (stale regrant).
+    #[tokio::test]
+    async fn revoke_of_an_unpinned_alias_fences_a_pending_pairing() {
+        let srv_peer = PeerId::from_public_key(&key_bytes(3).0).unwrap();
+        for target in ["srv", srv_peer.as_str()] {
+            let workspace = tempfile::tempdir().expect("workspace");
+            let config_path = workspace_p2p_config_path(workspace.path());
+            let journal = PairJournal::for_workspace(workspace.path());
+            journal
+                .begin_pending(ceremony(1), "srv", key_bytes(3))
+                .unwrap();
+
+            let outcome = revoke_peer(workspace.path(), &config_path, target).await;
+            assert!(!outcome.failed, "{}", outcome.text);
+
+            // A restart, then the old decision arrives.
+            let late = PairJournal::for_workspace(workspace.path()).commit(&ceremony(1));
+            assert!(
+                late.is_err(),
+                "{target}: the late finalizer must be refused"
+            );
+            assert!(
+                matches!(
+                    load_workspace_p2p_config(&config_path),
+                    crate::domain::models::P2pConfigState::Absent
+                ),
+                "no pin and no roster was created"
+            );
+            // The revoke is complete: nothing remains owed.
+            let state = std::fs::read_to_string(
+                crate::infrastructure::paths::workspace_p2p_pairing_path(workspace.path()),
+            )
+            .unwrap();
+            assert!(state.contains(r#""revoking": []"#), "{state}");
+        }
+    }
+
+    /// A revoke of a real pin removes it and settles the fence; an unrelated pin
+    /// and an unrelated pending pairing are untouched.
+    #[tokio::test]
+    async fn revoke_of_a_pinned_peer_removes_it_and_spares_everything_else() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let config_path = workspace_p2p_config_path(workspace.path());
+        pin_peer_in_workspace_config(&config_path, "srv", &test_key(3)).unwrap();
+        pin_peer_in_workspace_config(&config_path, "keep", &test_key(4)).unwrap();
+        let journal = PairJournal::for_workspace(workspace.path());
+        journal
+            .begin_pending(ceremony(1), "srv", key_bytes(3))
+            .unwrap();
+        journal
+            .begin_pending(ceremony(2), "other", key_bytes(5))
+            .unwrap();
+
+        let outcome = revoke_peer(workspace.path(), &config_path, "srv").await;
+        assert!(!outcome.failed, "{}", outcome.text);
+        let crate::domain::models::P2pConfigState::Present(peers) =
+            load_workspace_p2p_config(&config_path)
+        else {
+            panic!("the roster must still load");
+        };
+        assert_eq!(
+            peers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["keep"]
+        );
+        assert!(journal.commit(&ceremony(1)).is_err());
+        assert_eq!(
+            journal.commit(&ceremony(2)).unwrap(),
+            crate::domain::services::pairing::GrantState::Committed
+        );
+    }
+
+    /// Off check: without pairing state the revoke is byte-for-byte what it was
+    /// and creates nothing.
+    #[tokio::test]
+    async fn revoke_in_a_workspace_that_never_paired_touches_no_pairing_state() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let config_path = workspace_p2p_config_path(workspace.path());
+        pin_peer_in_workspace_config(&config_path, "srv", &test_key(3)).unwrap();
+        let outcome = revoke_peer(workspace.path(), &config_path, "srv").await;
+        let peer = test_key(3).peer_id().unwrap();
+        assert_eq!(outcome.text, rows::revocation_text("srv", Some(&peer)));
+        assert!(!outcome.failed);
+        assert!(
+            !crate::infrastructure::paths::workspace_p2p_pairing_path(workspace.path()).exists()
+        );
+        let missing = revoke_peer(workspace.path(), &config_path, "ghost").await;
+        assert_eq!(missing.text, revoke::nothing_recorded_text("ghost"));
+        assert!(
+            !crate::infrastructure::paths::workspace_p2p_pairing_path(workspace.path()).exists()
         );
     }
 

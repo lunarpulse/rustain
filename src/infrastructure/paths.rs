@@ -94,6 +94,15 @@ pub fn workspace_p2p_reach_path(workspace: &std::path::Path) -> PathBuf {
     workspace.join(".rustain").join("p2p-reach.json")
 }
 
+/// Path to the workspace's private pairing state (Story 26.2): pending and
+/// committed grants and the revoke fences that supersede them.
+///
+/// A sibling of `p2p.json`, outside both `p2p.json` (strict `deny_unknown_fields`
+/// roster) and `a2a.json` (HTTP authority): it is bookkeeping, never a grant.
+pub fn workspace_p2p_pairing_path(workspace: &std::path::Path) -> PathBuf {
+    workspace.join(".rustain").join("p2p-pairing.json")
+}
+
 /// Path to the workspace relay-mode configuration (Story 18.4c, FR159).
 ///
 /// A **third** sibling, for the same structural reason the reach store is a
