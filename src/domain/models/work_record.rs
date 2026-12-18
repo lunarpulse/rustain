@@ -400,7 +400,7 @@ pub fn root_for(path: &Path, kind: RootKind) -> Root {
 impl SandboxSnapshot {
     /// The effective policy of `mode` under `session`, said plainly: an unavailable backend or a
     /// sandbox that is off is `enforcing: false`, never omitted. `backend` and `network` come
-    /// from the resolved status (`landlock`, `noop` or `none`; network open unless the backend
+    /// from the resolved status (`landlock`, `seatbelt`, `noop` or `none`; network open unless the backend
     /// enforces its restriction), never from the configured selector or the bare request.
     pub fn of(session: &SandboxSession, mode: PermissionMode, ctx: &RootContext<'_>) -> Self {
         let policy = SandboxPolicy::from_mode(mode, &session.scope);
@@ -448,7 +448,13 @@ impl SandboxSnapshot {
             backend: match &session.status {
                 SandboxStatus::Enforced { .. } => "landlock",
                 SandboxStatus::Off => "noop",
-                SandboxStatus::Unavailable { .. } | SandboxStatus::NotSupported { .. } => "none",
+                // 23.16 makes no enforcement claim before native macOS evidence (23.5), so the
+                // record names the mechanism but stays `enforcing: false`; a refused session
+                // runs no tool command at all and confines nothing.
+                SandboxStatus::MacosEnforced { .. } => "seatbelt",
+                SandboxStatus::Unavailable { .. }
+                | SandboxStatus::NotSupported { .. }
+                | SandboxStatus::MacosRefused { .. } => "none",
             }
             .to_owned(),
             enforcing,
@@ -982,6 +988,46 @@ pub fn read(bytes: &[u8]) -> Result<Record, ReadError> {
     })
 }
 
+/// The first declared v1 field bound a frame of `record` breaks, if any. The reader accepts any
+/// string; a writer never writes one over these bounds (`bounded`), so a longer one was written
+/// by something else. Checked on the receipt path, export and verify alike.
+pub fn first_bound_violation(record: &Record) -> Option<&'static str> {
+    let name = |text: &str| text.len() > NAME_MAX;
+    let model = |m: &ModelRef| name(&m.provider) || name(&m.model);
+    for frame in &record.frames {
+        let broken = match &frame.body {
+            Body::Begin(b) => (b.agent.id.len() > AGENT_ID_MAX)
+                .then_some("the agent id is over its bound")
+                .or_else(|| model(&b.model).then_some("a model name is over its bound"))
+                .or_else(|| {
+                    b.authority
+                        .as_ref()
+                        .is_some_and(|a| name(&a.scope))
+                        .then_some("the authority scope is over its bound")
+                }),
+            Body::Model(b) => model(&b.model).then_some("a model name is over its bound"),
+            Body::Authority(b) => b
+                .authority
+                .as_ref()
+                .is_some_and(|a| name(&a.scope))
+                .then_some("the authority scope is over its bound"),
+            Body::Cost(b) => (name(&b.provider)
+                || name(&b.model)
+                || b.child.as_ref().is_some_and(|c| name(&c.id)))
+            .then_some("a name is over its bound"),
+            Body::Child(b) => name(&b.child_id).then_some("a child id is over its bound"),
+            Body::Decision(b) => {
+                (b.tool.len() > TOOL_NAME_MAX).then_some("a tool name is over its bound")
+            }
+            _ => None,
+        };
+        if broken.is_some() {
+            return broken;
+        }
+    }
+    None
+}
+
 trait RsplitOnceNewline {
     fn rsplit_once_newline(&self) -> &[u8];
 }
@@ -1026,5 +1072,201 @@ mod tests {
         let sender = sender_ref(ChannelName::Telegram, "12345");
         assert_eq!(sender.sender_len, 5);
         assert!(!sender.sender_sha256.as_str().contains("12345"));
+    }
+
+    // ---- R7: every String field of the closed v1 schema against its declared bound ------------
+
+    fn text(len: usize) -> String {
+        "x".repeat(len)
+    }
+
+    fn model_ref(provider: String, model: String) -> ModelRef {
+        ModelRef {
+            provider,
+            model,
+            tier: Tier::Flagship,
+        }
+    }
+
+    fn authority(scope: String) -> AuthoritySnapshot {
+        AuthoritySnapshot {
+            token: H32::from_bytes(&[1; 32]),
+            parent_token: None,
+            capabilities: 0,
+            scope,
+            constraint: Constraint {
+                allowed: 0,
+                max_depth: 0,
+                max_subset: 0,
+            },
+            budget: BudgetAmount::default(),
+            not_after_ms: None,
+            uses_limit: None,
+            issuer: None,
+        }
+    }
+
+    fn sandbox(backend: String) -> SandboxSnapshot {
+        SandboxSnapshot {
+            policy: PolicyClass::Permissive,
+            network: true,
+            backend,
+            enforcing: false,
+            off: true,
+            roots: vec![],
+            read_only: vec![],
+        }
+    }
+
+    fn begin(agent: String, model: ModelRef, scope: Option<String>, backend: String) -> Body {
+        Body::Begin(BeginBody {
+            agent: Agent {
+                id: agent,
+                surface: Surface::Ask,
+                parent_task: None,
+            },
+            model,
+            mode: Mode::Normal,
+            authority: scope.map(authority),
+            sandbox: sandbox(backend),
+            hooks: HooksState::NotInstalled,
+        })
+    }
+
+    fn cost(provider: String, model: String, child: Option<String>) -> Body {
+        Body::Cost(CostBody {
+            call: 0,
+            provider,
+            model,
+            tokens: CostTokens {
+                input: 0,
+                output: 0,
+                parent_ctx: 0,
+                cache_creation: None,
+                cache_read: None,
+                reasoning: None,
+            },
+            provenance: Provenance::Observed,
+            priced: false,
+            cost_micros: None,
+            child: child.map(|id| ChildRef { id, operation: 0 }),
+        })
+    }
+
+    fn record_with(body: Body) -> Record {
+        Record {
+            frames: vec![Frame {
+                seq: 0,
+                task: H16::from_bytes(&[2; 16]),
+                at_ms: 1,
+                prev: H32::from_bytes(&[0; 32]),
+                body,
+            }],
+            status: Status::Open,
+            torn_tail: false,
+            signature_present: false,
+        }
+    }
+
+    /// Each row: a field, its declared bound (`None`: the schema declares none, only the frame
+    /// size caps it) and a frame that carries `len` bytes in exactly that field. A new String
+    /// field breaks a struct literal above, so it cannot be added without a row here.
+    #[test]
+    fn every_string_field_of_the_v1_schema_is_checked_against_its_declared_bound() {
+        type Make = fn(String) -> Body;
+        let rows: Vec<(&str, Option<usize>, Make)> = vec![
+            ("begin.agent.id", Some(AGENT_ID_MAX), |t| {
+                begin(t, model_ref("p".into(), "m".into()), None, "b".into())
+            }),
+            ("begin.model.provider", Some(NAME_MAX), |t| {
+                begin("a".into(), model_ref(t, "m".into()), None, "b".into())
+            }),
+            ("begin.model.model", Some(NAME_MAX), |t| {
+                begin("a".into(), model_ref("p".into(), t), None, "b".into())
+            }),
+            ("begin.authority.scope", Some(NAME_MAX), |t| {
+                begin(
+                    "a".into(),
+                    model_ref("p".into(), "m".into()),
+                    Some(t),
+                    "b".into(),
+                )
+            }),
+            ("begin.sandbox.backend", None, |t| {
+                begin("a".into(), model_ref("p".into(), "m".into()), None, t)
+            }),
+            ("model.model.provider", Some(NAME_MAX), |t| {
+                Body::Model(ModelBody {
+                    model: model_ref(t, "m".into()),
+                    call: 0,
+                })
+            }),
+            ("model.model.model", Some(NAME_MAX), |t| {
+                Body::Model(ModelBody {
+                    model: model_ref("p".into(), t),
+                    call: 0,
+                })
+            }),
+            ("authority.authority.scope", Some(NAME_MAX), |t| {
+                Body::Authority(AuthorityBody {
+                    authority: Some(authority(t)),
+                })
+            }),
+            ("sandbox.sandbox.backend", None, |t| {
+                Body::Sandbox(SandboxBody {
+                    mode: Mode::Normal,
+                    sandbox: sandbox(t),
+                })
+            }),
+            ("decision.tool", Some(TOOL_NAME_MAX), |t| {
+                Body::Decision(DecisionBody {
+                    tool: t,
+                    risk: Risk::Safe,
+                    outcome: DecisionOutcome::Once,
+                    source: DecisionSource::Local,
+                    channel: None,
+                })
+            }),
+            ("cost.provider", Some(NAME_MAX), |t| {
+                cost(t, "m".into(), None)
+            }),
+            ("cost.model", Some(NAME_MAX), |t| cost("p".into(), t, None)),
+            ("cost.child.id", Some(NAME_MAX), |t| {
+                cost("p".into(), "m".into(), Some(t))
+            }),
+            ("child.child_id", Some(NAME_MAX), |t| {
+                Body::Child(ChildBody {
+                    child_id: t,
+                    token: H32::from_bytes(&[3; 32]),
+                    outcome: ChildOutcome::Completed,
+                    tokens: ChildTokens {
+                        input: 0,
+                        output: 0,
+                    },
+                    priced: false,
+                    cost_micros: None,
+                })
+            }),
+        ];
+        for (field, bound, make) in rows {
+            match bound {
+                Some(max) => {
+                    assert_eq!(
+                        first_bound_violation(&record_with(make(text(max)))),
+                        None,
+                        "{field} at its bound"
+                    );
+                    assert!(
+                        first_bound_violation(&record_with(make(text(max + 1)))).is_some(),
+                        "{field} one over its bound is accepted"
+                    );
+                }
+                None => assert_eq!(
+                    first_bound_violation(&record_with(make(text(3000)))),
+                    None,
+                    "{field} has no declared bound"
+                ),
+            }
+        }
     }
 }

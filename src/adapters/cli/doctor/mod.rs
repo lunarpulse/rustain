@@ -818,6 +818,7 @@ mod tests {
             },
             host: HostPaths::default(),
             inject_not_enforced: false,
+            macos: Default::default(),
         };
         let run_mcp = |mcp: checks::McpProbeSandbox| {
             let spec = spec.clone();
