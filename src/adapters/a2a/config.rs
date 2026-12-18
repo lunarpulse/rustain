@@ -410,13 +410,15 @@ pub fn extract_profile_a2a_peers(
         .collect()
 }
 
-/// Resolve every relative `ca_cert` against the root that located the roster.
+/// Resolve every relative `ca_cert` against `root`.
 ///
-/// Story 19.14 `A27`. The root is passed **explicitly** because no root reaches
-/// the client: the client adapter's constructor sees only the spec, and `TomlProfileResolver`
-/// is the one place that knows which directory `.rustain/a2a.json` was found in.
-/// Applied to the merged set, so workspace and profile peers resolve identically —
-/// ⛔ a profile peer's anchor is **not** relative to the profile TOML's directory.
+/// Story 19.14 `A27`, narrowed by D-133. The root is passed **explicitly**
+/// because no root reaches the client: the client adapter's constructor sees only
+/// the spec. The resolver calls this twice, each time with the root that owns the
+/// entries: the user profile's directory for the profile's peers (an
+/// operator-owned location; ⛔ never the checkout, whose files a repository
+/// controls) and the workspace root (the directory holding `.rustain/a2a.json`)
+/// for workspace-only peers.
 ///
 /// `Path::join` semantics only: a relative path is joined, an absolute path passes
 /// through unchanged. ⛔ No `stat`, no `canonicalize` — a roster must load whether
@@ -433,19 +435,21 @@ pub fn resolve_ca_cert_paths(root: &Path, specs: &mut [A2aPeerSpec]) {
 
 /// Merge the workspace and profile rosters (D-133).
 ///
-/// A workspace entry still wins over a profile entry of the same alias for the
-/// fields that carry no authority (`url`, `auth`), but it can never replace or
-/// remove what the user profile fixed for that alias: the pinned key, the trust
-/// anchor (`ca_cert`) and `allow_v1` always come from the profile entry. A
-/// workspace-only entry cannot enable `allow_v1` (the workspace parser never
-/// reads it) and may only *add* a pin to an alias the profile does not pin.
+/// For an alias the user profile lists, the PROFILE entry is the whole entry:
+/// `url`, `auth` (the credential name), the pinned key, `ca_cert` and
+/// `allow_v1` are transport and trust fields and a workspace entry of the same
+/// alias contributes nothing (a credential and the destination it is sent to
+/// are bound together in operator-owned configuration, and an unpinned profile
+/// alias stays unpinned). A workspace-only alias keeps its own `url` and pin (a
+/// pin only narrows trust); it never inherits a profile credential or anchor and
+/// can never enable `allow_v1` (the workspace parser does not read it).
 pub fn merge_a2a_specs(workspace: Vec<A2aPeerSpec>, profile: Vec<A2aPeerSpec>) -> Vec<A2aPeerSpec> {
     merge_a2a_specs_with_notices(workspace, profile).0
 }
 
-/// [`merge_a2a_specs`] plus one visible notice when a workspace entry tried to
-/// replace a profile pin or trust anchor. The notice names no alias, key or
-/// path.
+/// [`merge_a2a_specs`] plus one fixed-text visible notice when a same-alias
+/// workspace entry named a transport or trust field that differs from the
+/// profile's. The notice names no alias, value or path.
 pub fn merge_a2a_specs_with_notices(
     workspace: Vec<A2aPeerSpec>,
     profile: Vec<A2aPeerSpec>,
@@ -454,33 +458,24 @@ pub fn merge_a2a_specs_with_notices(
     for spec in profile {
         merged.insert(spec.id.clone(), spec);
     }
-    let mut suppressed = false;
-    for mut spec in workspace {
+    let mut ignored = false;
+    for spec in workspace {
         if let Some(fixed) = merged.get(&spec.id) {
-            // An entry that merely omits the pin (it only adds `auth`, say) is
-            // not an attempt worth a notice; one that names a different pin or
-            // anchor is.
-            suppressed |= (fixed.pinned_key.is_some()
-                && spec.pinned_key.is_some()
-                && spec.pinned_key != fixed.pinned_key)
-                || (fixed.ca_cert.is_some()
-                    && spec.ca_cert.is_some()
-                    && spec.ca_cert != fixed.ca_cert);
-            if fixed.pinned_key.is_some() {
-                spec.pinned_key.clone_from(&fixed.pinned_key);
-            }
-            if fixed.ca_cert.is_some() {
-                spec.ca_cert.clone_from(&fixed.ca_cert);
-            }
-            spec.allow_v1 = fixed.allow_v1;
+            // An entry that merely repeats or omits what the profile fixes is
+            // not worth a notice; one that names a different value is.
+            ignored |= spec.url != fixed.url
+                || (spec.pinned_key.is_some() && spec.pinned_key != fixed.pinned_key)
+                || (spec.auth.is_some() && spec.auth != fixed.auth)
+                || (spec.ca_cert.is_some() && spec.ca_cert != fixed.ca_cert);
+            continue;
         }
         merged.insert(spec.id.clone(), spec);
     }
-    let notices = suppressed
+    let notices = ignored
         .then(|| {
-            "A workspace A2A entry tried to replace a peer pin or trust anchor fixed by your \
-             user profile; the profile's value is kept. Pins and trust anchors come from the \
-             user profile."
+            "A workspace A2A entry named a peer that your user profile also lists; its URL, \
+             credential, pin and trust anchor were ignored and the profile's entry is used. \
+             These settings come from the user profile."
                 .to_owned()
         })
         .into_iter()

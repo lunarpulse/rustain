@@ -35,7 +35,7 @@ Create `.rustain/a2a.json` in the workspace:
 }
 ```
 
-Workspace entries override profile entries with the same peer ID for non-authority fields (URL, `auth`); the profile's `pinned_key`, `ca_cert` and `allow_v1` are kept (see "Talking to A2A 1.0 peers"). Peer IDs must be non-empty and cannot contain `__`, which is reserved by the `a2a::<peer>::<skill>` capability name.
+For a peer ID the user profile lists, the profile entry is used whole: its URL, `auth` (credential variable name), `pinned_key`, `ca_cert` and `allow_v1`. A workspace entry with the same ID is ignored (one notice says so when it names a different value), so a repository can neither repoint a profile peer, send its credential elsewhere, nor change its pin or anchor (see "Talking to A2A 1.0 peers"). A workspace-only peer keeps its own URL and pin; it never inherits a profile credential or anchor, and it still names its own `auth` variable, which a repository can choose (an open limitation). Peer IDs must be non-empty and cannot contain `__`, which is reserved by the `a2a::<peer>::<skill>` capability name.
 
 Profile configuration uses the active profile's tools config:
 
@@ -90,10 +90,11 @@ server's `advertisedHost`).
 
 ### `caCert` — the trust anchor
 
-A relative path is resolved against the directory that `.rustain/a2a.json` was
-found in — **not** against `.rustain/` itself and not against a profile's
-directory, so `"certs/ca.pem"` means `<workspace>/certs/ca.pem` for workspace and
-profile peers alike. An absolute path is used as given.
+In `.rustain/a2a.json` a relative path is resolved against the directory that file
+was found in — **not** against `.rustain/` itself, so `"certs/ca.pem"` means
+`<workspace>/certs/ca.pem`. In your user profile a relative `ca_cert` is resolved
+against the profile's own directory (D-133), never the checkout, whose files a
+repository controls. An absolute path is used as given.
 
 Parsing never touches the file — a roster loads whether or not the anchor
 exists. The client then reads it **once, at startup**, when the peer is
@@ -1175,12 +1176,18 @@ A card, header or task can never turn it on either, and a profile value that is
 not a boolean is a configuration error. Without it nothing changes: the card
 request, the send, its receipt and every refusal are today's.
 
-**Pins and trust anchors are the profile's too.** A same-alias entry in
-`.rustain/a2a.json` can still change non-authority fields (for example the URL or
-`auth`), but it can never remove or replace the `pinned_key`, the `ca_cert` or the
-`allow_v1` the profile fixed for that alias; the profile's values are kept and one
-notice says a workspace entry tried. A workspace entry for an alias the profile
-does not pin may still add a pin of its own: a pin only narrows trust.
+**Everything that decides where a request goes and whom to trust is the
+profile's too.** For a peer the profile lists, the profile entry is the whole
+entry: URL, `auth`, `pinned_key`, `ca_cert` and `allow_v1`. A same-alias entry in
+`.rustain/a2a.json` is ignored and one fixed-text notice says so when it names a
+different value; a repository therefore cannot make a deliberately unpinned
+profile peer `Verified` under its own key, cannot pair a profile anchor with a
+plaintext URL, and cannot send a profile credential to another origin. A workspace
+entry for an alias the profile does not list keeps its own URL and pin (a pin only
+narrows trust); it never inherits a profile credential or anchor. Still read from
+the workspace file, and an open limitation: `server.admission`, the listener's TLS
+paths, `apiKeyEnv`/`apiKeys`, `peerKeys`/`adoptPreBinding`, and the `auth`
+variable name of a workspace-only peer.
 
 **Discovery and selection.** An opted-in peer's card is requested with
 `A2A-Version: 1.0`. After the usual trust check (a pinned peer's signature must

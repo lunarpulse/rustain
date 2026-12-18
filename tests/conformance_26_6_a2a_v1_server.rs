@@ -2084,10 +2084,49 @@ async fn an_approved_native_task_runs_on_the_real_daemon_and_its_result_is_fetch
         })
         .await;
 
+    // The model turn runs after the consent and parks its draft for the operator.
+    // Wait for that by the daemon's own event: the peer row that carries the
+    // drafted answer. ⛔ Not by seeing a later task state: the turn can finish
+    // between two polls, and the task then reads `AUTH_REQUIRED` throughout.
+    let end = Instant::now() + BUDGET;
+    loop {
+        let frame = tokio::time::timeout(
+            end.saturating_duration_since(Instant::now()),
+            frames.recv(),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out waiting for the parked draft, stub turns {}, frames {seen_frames:#?}",
+                stub.requests().len()
+            )
+        })
+        .expect("the daemon's frame stream stays open");
+        seen_frames.push(format!("{frame:?}"));
+        let DaemonFrame::PeerRowOperation(operation) = frame else {
+            continue;
+        };
+        if matches!(
+            &*operation,
+            rustain::domain::models::PeerRowOperation::Upsert { message, .. }
+                if message.content.contains(REAL_ANSWER)
+        ) {
+            break;
+        }
+    }
+    let node = rustain::adapters::a2a::exec::mint_inbound_node_id(
+        &rustain::adapters::a2a::exec::SubmitterKey::loopback(),
+        id,
+    );
+    operator
+        .write_all_frame(&ClientFrame::ResolvePeerDraft {
+            node: node.as_str().to_owned(),
+            action: rustain::adapters::daemon::protocol::PeerDraftAction::Approve,
+        })
+        .await;
+
     // Fetch the result with the protected capability until the task settles.
     let mut states = Vec::new();
-    let end = Instant::now() + BUDGET;
-    let mut draft_approved = false;
     let finished = loop {
         let got = post(task_call(2, "GetTask", id, Some(&protected))).await;
         let state = got["result"]["status"]["state"]
@@ -2100,30 +2139,9 @@ async fn an_approved_native_task_runs_on_the_real_daemon_and_its_result_is_fetch
         if state == "TASK_STATE_COMPLETED" {
             break got;
         }
-        // The model turn finished and its draft is parked for the operator.
-        if state == "TASK_STATE_AUTH_REQUIRED"
-            && !draft_approved
-            && !stub.requests().is_empty()
-            && states.len() > 1
-        {
-            draft_approved = true;
-            let node = rustain::adapters::a2a::exec::mint_inbound_node_id(
-                &rustain::adapters::a2a::exec::SubmitterKey::loopback(),
-                id,
-            );
-            operator
-                .write_all_frame(&ClientFrame::ResolvePeerDraft {
-                    node: node.as_str().to_owned(),
-                    action: rustain::adapters::daemon::protocol::PeerDraftAction::Approve,
-                })
-                .await;
-        }
-        while let Ok(frame) = frames.try_recv() {
-            seen_frames.push(format!("{frame:?}"));
-        }
         assert!(
             Instant::now() < end,
-            "the approved task never completed: states {states:?}, stub turns {}, frames {seen_frames:#?}",
+            "the approved task never completed: states {states:?}, stub turns {}",
             stub.requests().len()
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2140,7 +2158,6 @@ async fn an_approved_native_task_runs_on_the_real_daemon_and_its_result_is_fetch
         1,
         "exactly one model turn, after the approval"
     );
-    assert!(draft_approved, "{states:?}");
 
     // No capability material reaches the operator's frames, the daemon's output
     // or its log: the host holds only a digest of what the sender presented.

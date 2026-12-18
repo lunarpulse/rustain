@@ -330,6 +330,12 @@ impl TomlProfileResolver {
             path: config_dir.join(format!("{active_name}.toml")),
             reason: error.to_string(),
         })?;
+        // D-133: a profile peer's relative `ca_cert` resolves against the
+        // profile's own directory (operator-owned), never the checkout, whose
+        // files a repository controls. Done before the merge so a workspace-only
+        // peer's anchor is the only one joined to the workspace root below.
+        let mut profile_a2a = profile_a2a;
+        crate::adapters::a2a::config::resolve_ca_cert_paths(&config_dir, &mut profile_a2a);
         let (mut a2a_peers, a2a_merge_notices) =
             crate::adapters::a2a::config::merge_a2a_specs_with_notices(workspace_a2a, profile_a2a);
         // D-133: `allowV1` and the listener switch come from the profile only. A
@@ -349,8 +355,9 @@ impl TomlProfileResolver {
                 path: config_dir.join(format!("{active_name}.toml")),
                 reason: error.to_string(),
             })?;
-        // Story 19.14 `A27`: the anchor path is resolved once, here, against the
-        // root that located `a2a.json` — for workspace AND profile peers.
+        // Story 19.14 `A27`: a workspace-only peer's anchor path is resolved here,
+        // against the root that located `a2a.json` (the profile's peers are
+        // already absolute, above).
         // ⛔ Never in the A2A client adapter's constructor, which has no root and
         // must not read `current_dir()` again on the client path.
         crate::adapters::a2a::config::resolve_ca_cert_paths(&roster_root, &mut a2a_peers);
