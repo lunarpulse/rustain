@@ -555,4 +555,12 @@ pub trait StoragePort: Send + Sync {
     async fn tool_output_taint(&self, _conversation_id: &str, _reference: &str) -> Option<bool> {
         None
     }
+
+    // ── Durable work record (Story 24.3, ADR-24-3-01) ────────────────────────────
+
+    /// The sink this store keeps per-task work records in, or `None` when it keeps none (a
+    /// store with no external session bucket, or one that does not persist). Default: `None`.
+    fn work_records(&self) -> Option<std::sync::Arc<dyn super::WorkRecordPort>> {
+        None
+    }
 }

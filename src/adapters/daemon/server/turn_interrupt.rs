@@ -839,6 +839,9 @@ impl AttachServer {
     /// (an uncommitted partial answer is discarded, committed rows stay saved).
     async fn close_interrupted_turn(&self) {
         let conversation_id = self.conversation.lock().await.id.clone();
+        // The aborted turn's record worker may still be syncing (or cutting off) its `end`: the
+        // replacement terminal waits for the record to settle.
+        crate::infrastructure::runtime::work_record::settle_records(&conversation_id).await;
         let terminal = AppEvent::ProviderChunk {
             conversation_id,
             chunk: StreamChunk::inferred_terminal(StopReason::Cancelled),

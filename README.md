@@ -186,6 +186,7 @@ catalog including unconfigured and keyless providers.
 rustain session list              # show saved sessions in current workspace
 rustain session list --json       # structured output for scripts
 rustain session list --all        # merge sessions across registered workspaces
+rustain session work-record <id>  # the durable per-task record of what the agent did
 rustain session list --all --json # same, with absolute workspace addresses
 
 rustain session delete <id>       # delete by exact id or unique prefix

@@ -573,6 +573,38 @@ impl LandlockSandbox {
     }
 }
 
+/// Mark every descriptor above stderr close-on-exec, so the confined command keeps only the
+/// descriptors its launch handed it. Landlock restricts what a process can *open*, not what it
+/// already holds: a descriptor of a protected file (a work record) that leaked into the child
+/// without close-on-exec would stay readable through `<&N`. Linux 5.11+ (`close_range`); on an
+/// older kernel the call fails and every descriptor this process opens is close-on-exec anyway.
+///
+/// Async-signal-safe: one raw syscall, no allocation (runs between `fork` and `exec`). A failure
+/// is a raw errno and the spawn fails closed: a child that might keep a leaked descriptor never
+/// starts (Landlock needs Linux 5.13, which has `close_range`).
+fn close_inherited_descriptors_on_exec() -> std::io::Result<()> {
+    const CLOSE_RANGE_CLOEXEC: libc::c_uint = 4;
+    // SAFETY: `close_range` only changes descriptor flags of this (forked) process.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3 as libc::c_uint,
+            libc::c_uint::MAX,
+            CLOSE_RANGE_CLOEXEC,
+        )
+    };
+    close_range_outcome(ret)
+}
+
+/// The result of the `close_range` syscall as a launch decision.
+fn close_range_outcome(ret: libc::c_long) -> std::io::Result<()> {
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 #[async_trait]
 impl SandboxManager for LandlockSandbox {
     fn kind(&self) -> SandboxAdapterKind {
@@ -638,7 +670,7 @@ impl SandboxManager for LandlockSandbox {
                     status
                 };
                 if observed == RulesetStatus::FullyEnforced {
-                    Ok(())
+                    close_inherited_descriptors_on_exec()
                 } else {
                     Err(std::io::Error::from_raw_os_error(libc::EPERM))
                 }
@@ -898,5 +930,19 @@ mod tests {
         let (ok, _) = run(&sb, &policy, &format!("echo y > {}", file.display())).await;
         assert!(!ok, "writes are denied");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
+    }
+}
+
+#[cfg(test)]
+mod close_range_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_close_range_fails_the_launch_with_its_errno() {
+        // SAFETY: setting errno for the call below, on this thread.
+        unsafe { *libc::__errno_location() = libc::EINVAL };
+        let error = close_range_outcome(-1).expect_err("a failure must not be swallowed");
+        assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+        assert!(close_range_outcome(0).is_ok());
     }
 }

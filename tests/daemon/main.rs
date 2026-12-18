@@ -59,3 +59,6 @@ mod tool_output_offload_daemon;
 
 #[path = "../hooks_2br_daemon.rs"]
 mod hooks_2br_daemon;
+
+#[path = "../work_record_24_3_daemon.rs"]
+mod work_record_24_3_daemon;

@@ -927,6 +927,7 @@ pub async fn run_ask_core_hooked(
         None,
         None,
         hooks,
+        None,
     )
     .await
 }
@@ -947,13 +948,26 @@ async fn run_ask_core_with_interrupt(
     activate: Option<crate::infrastructure::composition::SessionStoreActivation>,
     recording: Option<TraceRecorder>,
     hooks: Option<Arc<dyn crate::domain::ports::HookRunner>>,
+    // The sandbox facts the work record states (Story 24.3); `None` records nothing.
+    work_sandbox: Option<Arc<crate::domain::models::sandbox::SandboxSession>>,
 ) -> ExitCode {
     let turn_hooks = hooks
         .as_ref()
         .map(|runner| crate::domain::services::tool_scheduler::TurnHooks::new(Arc::clone(runner)));
     let code = ask_core_body(
-        provider, core, opts, app_config, workspace, out, err, interrupt, children, activate,
-        recording, turn_hooks,
+        provider,
+        core,
+        opts,
+        app_config,
+        workspace,
+        out,
+        err,
+        interrupt,
+        children,
+        activate,
+        recording,
+        turn_hooks,
+        work_sandbox,
     )
     .await;
     let Some(runner) = hooks else {
@@ -987,6 +1001,7 @@ async fn ask_core_body(
     // A dry run records nothing, whatever the caller passed.
     recording: Option<TraceRecorder>,
     turn_hooks: Option<Arc<crate::domain::services::tool_scheduler::TurnHooks>>,
+    work_sandbox: Option<Arc<crate::domain::models::sandbox::SandboxSession>>,
 ) -> ExitCode {
     // Destructure core up front; clone Arcs we need after the turn.
     let CliCore {
@@ -1313,7 +1328,17 @@ async fn ask_core_body(
     );
     let turn_task = tokio::spawn(crate::adapters::stop_signal::CHILD_CLEANUP.scope(
         children,
-        turn::with_hooks(turn_hooks.map(turn::HookScope::Active), turn_future),
+        crate::infrastructure::runtime::work_record::with_work_record(
+            work_sandbox.map(|sandbox| {
+                crate::infrastructure::runtime::work_record::WorkScope::new(
+                    crate::domain::models::work_record::Surface::Ask,
+                    sandbox,
+                    workspace,
+                    app_config,
+                )
+            }),
+            turn::with_hooks(turn_hooks.map(turn::HookScope::Active), turn_future),
+        ),
     ));
     let mut turn_task = Some(turn_task);
 
@@ -1687,6 +1712,7 @@ async fn ask_core_body(
                     break;
                 } else if crate::domain::models::failover::is_failover_notice(message)
                     || message.starts_with(crate::domain::models::hooks::NOTICE_PREFIX)
+                    || message.starts_with(crate::domain::models::work_record::NOTICE_PREFIX)
                 {
                     // Story 23.6 AC8: one body-free notice on the diagnostics channel,
                     // never on answer stdout, before any replacement answer content.
@@ -2155,6 +2181,7 @@ pub async fn run_ask_recorded(
     };
 
     let provider = core.provider.clone();
+    let work_sandbox = Arc::new(sandbox.clone());
 
     let opts = AskOpts {
         query,
@@ -2185,6 +2212,7 @@ pub async fn run_ask_recorded(
             Some(activate),
             recording,
             hooks,
+            Some(work_sandbox),
         ))
     })
     .await?;

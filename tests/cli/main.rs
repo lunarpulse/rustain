@@ -33,6 +33,12 @@ mod cli_version;
 #[path = "../hooks_23_2.rs"]
 mod hooks_23_2;
 
+#[path = "../work_record_24_3.rs"]
+mod work_record_24_3;
+
+#[path = "../cli_work_record_24_3.rs"]
+mod cli_work_record_24_3;
+
 #[path = "../conformance_20_1a_auth_store_v2.rs"]
 mod conformance_20_1a_auth_store_v2;
 

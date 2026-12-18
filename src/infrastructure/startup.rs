@@ -739,6 +739,30 @@ pub async fn run() -> Result<()> {
                 println!("Session store active at {}", target.display());
                 return Ok(());
             }
+            SessionAction::WorkRecord {
+                session,
+                task,
+                json,
+            } => {
+                let workspace = paths::workspace_dir()?;
+                let address =
+                    crate::infrastructure::session_store::SessionStoreAddress::resolve(&workspace)?;
+                let sessions_dir = address.readable_sessions()?;
+                let storage = FileSystemStorage::with_workspace_root(sessions_dir, workspace);
+                let mut stdout = std::io::stdout();
+                return crate::adapters::cli::session::work_record::run_session_work_record(
+                    session,
+                    task.as_deref(),
+                    *json,
+                    &storage,
+                    &mut stdout,
+                )
+                .await
+                .map_err(|e| {
+                    eprintln!("Work record failed: {e:#}");
+                    SubcommandExit(SubcommandExit::GENERIC).into()
+                });
+            }
             SessionAction::List { json, all } => {
                 let workspace = paths::workspace_dir()?;
                 let address =

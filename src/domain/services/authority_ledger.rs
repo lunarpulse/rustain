@@ -351,6 +351,16 @@ impl AuthorityLedger {
             .ok_or(AuthorityError::NotFound)
     }
 
+    /// Whether the grant was revoked (by itself or through an ancestor's revocation).
+    pub fn is_revoked(&self, id: &CapabilityTokenId) -> Result<bool, AuthorityError> {
+        let state = self.lock_state();
+        state
+            .entries
+            .get(id)
+            .map(|entry| entry.revoked)
+            .ok_or(AuthorityError::NotFound)
+    }
+
     pub fn token_for_scope(&self, scope: &AgentId) -> Result<CapabilityTokenId, AuthorityError> {
         let state = self.lock_state();
         state

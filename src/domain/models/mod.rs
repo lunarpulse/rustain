@@ -119,6 +119,7 @@ pub mod view_state;
 #[allow(dead_code)]
 pub mod visual;
 pub mod waiting_hazard;
+pub mod work_record;
 // Persisted private event shapes must decode even when the Visit candidate is off.
 pub mod worker_report;
 
@@ -168,6 +169,7 @@ pub use config::AppConfig;
 pub use config::OperatorEffort;
 #[allow(unused_imports)]
 pub use config::RuntimeConfig;
+pub use config::WorkRecordConfig;
 #[allow(unused_imports)]
 pub use config::{
     AuthHeaderScheme, AutoApprovePolicy, DaemonConfig, EffortDialect, MarkdownConfig, MouseConfig,

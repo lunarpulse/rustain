@@ -167,6 +167,9 @@ pub struct HookRequest {
     /// earlier of this and the runner's own limit, through cleanup.
     pub deadline: Option<tokio::time::Instant>,
     pub admission: Arc<dyn Fn() -> HookAdmission + Send + Sync>,
+    /// The provider's id of the tool call this check guards (`before_tool`, `after_tool`), kept
+    /// only as a digest by the work record (Story 24.3). `None` for the end-of-turn check.
+    pub call_id: Option<String>,
 }
 
 impl std::fmt::Debug for HookRequest {

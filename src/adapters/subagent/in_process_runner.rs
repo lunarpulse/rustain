@@ -1351,6 +1351,14 @@ async fn run_child(
     effort_config: Option<Arc<crate::domain::models::AppConfig>>,
     #[cfg(feature = "session-visit")] mut visit: Option<ChildVisit>,
 ) {
+    // Story 24.3: when this child exits, in whatever state, it links itself into the work
+    // record of the task running under the token it was delegated from.
+    let _work_link = ChildWorkLink {
+        parent: child_token.parent,
+        token: child_token.id,
+        agent_id: agent_id.as_str().to_owned(),
+        state: Arc::clone(&child_state),
+    };
     // Story 22.5: what this child asks for; it is resolved against the child's own model on
     // every request below, never taken as the parent's effective value.
     let requested_effort = spec.effort;
@@ -1818,6 +1826,9 @@ async fn run_child(
         }
     };
 
+    // Story 24.3: usage of the provider calls this child has finished; the panel and the work
+    // record show these plus the call in flight, never only the latest snapshot.
+    let mut settled_usage = RunningUsage::default();
     for _iteration in 0..max_iterations {
         // Check cancellation first
         if cancel.is_cancelled() {
@@ -2619,6 +2630,7 @@ async fn run_child(
         };
 
         let mut accumulated_text = String::new();
+        let mut call_usage: Option<crate::domain::models::UsageInfo> = None;
         let mut tool_calls: Vec<ToolCallInfo> = Vec::new();
         // Story 20.1d1b: replayed on this subagent's next request, never spooled.
         let mut provider_replay = Vec::new();
@@ -2870,10 +2882,11 @@ async fn run_child(
                     }
                 }
                 StreamChunk::Usage { usage, .. } => {
-                    child_state.update_metrics(|m| {
-                        m.tokens_in = usage.input_tokens;
-                        m.tokens_out = usage.output_tokens;
-                    });
+                    // A snapshot is cumulative within its own call: it replaces the call's
+                    // earlier snapshot, and the totals add every earlier call.
+                    call_usage = Some(usage.clone());
+                    let shown = settled_usage.plus(usage);
+                    child_state.update_metrics(|m| shown.write(m));
                 }
                 StreamChunk::ToolUse { id, name, input } => {
                     tool_calls.push(ToolCallInfo {
@@ -3025,6 +3038,10 @@ async fn run_child(
             .filter(|_| !visit_stream_failed && !cancel.is_cancelled());
 
         child_state.update_metrics(|m| m.turns = m.turns.saturating_add(1));
+        // This call is settled: its last snapshot joins the totals of the calls before it.
+        if let Some(usage) = call_usage.take() {
+            settled_usage = settled_usage.plus(&usage);
+        }
         match stop_reason {
             StopReason::ToolUse => {
                 if tool_calls.is_empty() {
@@ -3873,6 +3890,80 @@ impl ChildVisit {
             // The ledger already settles a failed reply commit as Unknown.
             Err(error) => tracing::debug!(%error, "Local engagement reply not committed"),
         }
+    }
+}
+
+/// The usage a child has accumulated over its finished provider calls.
+#[derive(Clone, Copy, Default)]
+struct RunningUsage {
+    tokens_in: u32,
+    tokens_out: u32,
+    cache_creation: Option<u32>,
+    cache_read: Option<u32>,
+    reasoning: Option<u32>,
+}
+
+impl RunningUsage {
+    /// These totals plus one call's usage snapshot.
+    fn plus(self, call: &crate::domain::models::UsageInfo) -> Self {
+        let add = |a: Option<u32>, b: Option<u32>| match (a, b) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(0).saturating_add(b.unwrap_or(0))),
+        };
+        Self {
+            tokens_in: self.tokens_in.saturating_add(call.input_tokens),
+            tokens_out: self.tokens_out.saturating_add(call.output_tokens),
+            cache_creation: add(self.cache_creation, call.cache_creation_input_tokens),
+            cache_read: add(self.cache_read, call.cache_read_input_tokens),
+            reasoning: add(self.reasoning, call.reasoning_tokens),
+        }
+    }
+
+    fn write(self, metrics: &mut crate::domain::models::AgentMetrics) {
+        metrics.tokens_in = self.tokens_in;
+        metrics.tokens_out = self.tokens_out;
+        metrics.cache_creation_tokens = self.cache_creation;
+        metrics.cache_read_tokens = self.cache_read;
+        metrics.reasoning_tokens = self.reasoning;
+    }
+}
+
+/// Reports a settled delegated child to the work record of the task that delegated it
+/// (Story 24.3). Dropped when the child's run ends, whichever way it ended.
+struct ChildWorkLink {
+    parent: Option<crate::domain::models::CapabilityTokenId>,
+    token: crate::domain::models::CapabilityTokenId,
+    agent_id: String,
+    state: Arc<crate::adapters::subagent::ChildState>,
+}
+
+impl Drop for ChildWorkLink {
+    fn drop(&mut self) {
+        let Some(parent) = self.parent else { return };
+        let outcome = match *self.state.status.borrow() {
+            NodeState::Completed => crate::domain::models::work_record::ChildOutcome::Completed,
+            NodeState::Failed => crate::domain::models::work_record::ChildOutcome::Failed,
+            NodeState::Cancelled => crate::domain::models::work_record::ChildOutcome::Cancelled,
+            _ => return,
+        };
+        let m = self.state.current_metrics();
+        crate::domain::ports::settle_child(
+            &parent,
+            crate::domain::ports::ChildSettlement {
+                child_id: self.agent_id.clone(),
+                token: self.token,
+                outcome,
+                model: m.effective_model,
+                usage: crate::domain::models::TokenUsage {
+                    tokens_in: m.tokens_in,
+                    tokens_out: m.tokens_out,
+                    parent_ctx: 0,
+                    cache_creation_tokens: m.cache_creation_tokens,
+                    cache_read_tokens: m.cache_read_tokens,
+                    reasoning_tokens: m.reasoning_tokens,
+                },
+            },
+        );
     }
 }
 
@@ -4862,8 +4953,20 @@ mod tests {
     }
 
     async fn make_usage_runner() -> (InProcessSubagentRunner, tempfile::TempDir) {
+        let (runner, tmp, _) =
+            make_usage_runner_with(Arc::new(UsageOnceProvider) as Arc<dyn StreamingProvider>).await;
+        (runner, tmp)
+    }
+
+    /// The runner of `provider`, and the id of the root token its children are delegated from.
+    async fn make_usage_runner_with(
+        provider: Arc<dyn StreamingProvider>,
+    ) -> (
+        InProcessSubagentRunner,
+        tempfile::TempDir,
+        crate::domain::models::CapabilityTokenId,
+    ) {
         let tmp = tempfile::tempdir().unwrap();
-        let provider = Arc::new(UsageOnceProvider) as Arc<dyn StreamingProvider>;
         let storage = Arc::new(FileSystemStorage::new(tmp.path().to_path_buf()))
             as Arc<dyn crate::domain::ports::StoragePort>;
         let security = Arc::new(SecurityAdapter::new(PathBuf::from(".")))
@@ -4902,9 +5005,9 @@ mod tests {
             parent_sandbox,
             spool,
             authority,
-            root_authority,
+            root_authority.clone(),
         );
-        (runner, tmp)
+        (runner, tmp, root_authority.id)
     }
 
     #[tokio::test]
@@ -5711,6 +5814,169 @@ mod tests {
         assert_eq!(entries.len(), 1);
 
         handle.cancel.cancel();
+    }
+
+    /// Two provider calls: the first reports two cumulative snapshots and asks for a tool, the
+    /// second reports its own usage.
+    struct TwoCallUsageProvider(std::sync::atomic::AtomicU32);
+
+    #[async_trait::async_trait]
+    impl StreamingProvider for TwoCallUsageProvider {
+        async fn stream_completion(
+            &self,
+            _messages: Vec<Message>,
+            _options: CompletionOptions,
+        ) -> Result<BoxStream<'static, StreamChunk>, crate::domain::errors::ProviderError> {
+            let usage = |input, output, cache| StreamChunk::Usage {
+                usage: crate::domain::models::UsageInfo {
+                    input_tokens: input,
+                    output_tokens: output,
+                    cache_creation_input_tokens: cache,
+                    cache_read_input_tokens: None,
+                    reasoning_tokens: None,
+                    counters_observed: true,
+                },
+                session_id: None,
+            };
+            let chunks = if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                vec![
+                    usage(3, 4, Some(1)),
+                    usage(5, 7, Some(2)),
+                    StreamChunk::ToolUse {
+                        id: "probe".into(),
+                        name: "Read".into(),
+                        input: serde_json::json!({"file_path": "no-such-file-24-3.txt"}),
+                    },
+                    StreamChunk::TurnComplete {
+                        stop_reason: crate::domain::models::StopReason::ToolUse,
+                        explicit_terminal: true,
+                    },
+                ]
+            } else {
+                vec![
+                    usage(11, 13, None),
+                    StreamChunk::Text {
+                        content: "done".into(),
+                        parent_tool_use_id: None,
+                    },
+                    StreamChunk::TurnComplete {
+                        stop_reason: crate::domain::models::StopReason::EndTurn,
+                        explicit_terminal: true,
+                    },
+                ]
+            };
+            Ok(Box::pin(futures::stream::iter(chunks)))
+        }
+        async fn abort(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        fn provider_id(&self) -> String {
+            "two-call-usage".into()
+        }
+        fn list_models(&self) -> Vec<ModelDescriptor> {
+            vec![]
+        }
+        async fn health_check(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        async fn connectivity_probe(
+            &self,
+        ) -> Result<crate::domain::ports::ProbeOutcome, crate::domain::errors::ProviderError>
+        {
+            Ok(crate::domain::ports::ProbeOutcome {
+                latency: std::time::Duration::ZERO,
+            })
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct CapturedChildren(parking_lot::Mutex<Vec<crate::domain::ports::ChildSettlement>>); // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: test recorder, never held across an await. Story 24.3.
+
+    impl crate::domain::ports::WorkEvents for CapturedChildren {
+        fn hook(
+            &self,
+            _: crate::domain::models::hooks::HookPhase,
+            _: &crate::domain::models::hooks::HookOutcome,
+            _: Option<&str>,
+        ) {
+        }
+        fn decision(
+            &self,
+            _: &str,
+            _: crate::domain::models::ToolRisk,
+            _: &crate::domain::models::ApprovalOutcome,
+            _: crate::domain::models::PermissionResolution,
+            _: Option<&crate::domain::models::work_record::ChannelRef>,
+        ) {
+        }
+        fn child(&self, child: crate::domain::ports::ChildSettlement) {
+            self.0.lock().push(child);
+        }
+        fn limit(&self, _: bool) {}
+    }
+
+    /// AC6: a child that makes two provider calls reports the usage of both (a call's last
+    /// snapshot, summed over calls), to the panel and to the task's record, not the last
+    /// snapshot alone.
+    #[tokio::test]
+    async fn a_child_with_two_provider_calls_reports_the_sum_not_the_last_call() {
+        let (runner, _tmp, root) = make_usage_runner_with(Arc::new(TwoCallUsageProvider(
+            std::sync::atomic::AtomicU32::new(0),
+        )))
+        .await;
+        let captured = Arc::new(CapturedChildren::default());
+        let events: Arc<dyn crate::domain::ports::WorkEvents> = captured.clone();
+        crate::domain::ports::register_task_token(root, &events);
+        let spec = AgentLaunchSpec {
+            prompt: String::from("hello"),
+            effective_model: String::from("test-model"),
+            tier: crate::domain::models::ModelTier::CheapAgentic,
+            tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
+            parent_ctx_tokens: 0,
+            sandbox_override: None,
+            parent_trace: None,
+            isolated: false,
+            delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
+            inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
+            effort: None,
+        };
+        let handle = runner
+            .launch(
+                spec,
+                CancellationToken::new(),
+                None,
+                crate::domain::models::AgentId::new(),
+            )
+            .await
+            .unwrap();
+        let settled = tokio::time::timeout(tokio::time::Duration::from_secs(5), async {
+            loop {
+                // Other tests' children share the root token: only this child's settlement.
+                if let Some(child) = captured
+                    .0
+                    .lock()
+                    .iter()
+                    .find(|c| c.child_id == handle.agent_id.as_str())
+                    .cloned()
+                {
+                    return child;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the child settled into its parent task");
+        crate::domain::ports::unregister_task_token(&root);
+        // Call one ends at its last snapshot (5, 7, cache 2); call two adds (11, 13).
+        assert_eq!(
+            (settled.usage.tokens_in, settled.usage.tokens_out),
+            (16, 20),
+            "{settled:?}"
+        );
+        assert_eq!(settled.usage.cache_creation_tokens, Some(2));
+        drop(handle);
     }
 
     #[tokio::test]

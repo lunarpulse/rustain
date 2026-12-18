@@ -4,8 +4,8 @@ use clap::CommandFactory;
 
 /// Ratchet: the session family includes list, delete, and offline store upgrade.
 #[test]
-fn test_session_subcommand_count_is_three() {
-    const EXPECTED_SESSION_SUBCOMMANDS: usize = 3;
+fn test_session_subcommand_count_is_four() {
+    const EXPECTED_SESSION_SUBCOMMANDS: usize = 4;
     let cmd = rustain::adapters::cli::commands::Cli::command();
     let session_cmd = cmd
         .find_subcommand("session")
@@ -13,7 +13,7 @@ fn test_session_subcommand_count_is_three() {
     let subcommand_count = session_cmd.get_subcommands().count();
     assert_eq!(
         subcommand_count, EXPECTED_SESSION_SUBCOMMANDS,
-        "Expected {EXPECTED_SESSION_SUBCOMMANDS} session subcommand(s) (list, delete, upgrade-store), found {subcommand_count}."
+        "Expected {EXPECTED_SESSION_SUBCOMMANDS} session subcommand(s) (list, delete, upgrade-store, work-record), found {subcommand_count}."
     );
 }
 

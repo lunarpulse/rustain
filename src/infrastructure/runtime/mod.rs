@@ -49,3 +49,4 @@ pub mod turn;
 pub mod turn_driver;
 #[cfg(feature = "session-visit")]
 pub mod visit_open;
+pub mod work_record;

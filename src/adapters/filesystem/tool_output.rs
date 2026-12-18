@@ -70,16 +70,16 @@ fn deny(_reason: &'static str) -> OffloadReadError {
     OffloadReadError::Denied
 }
 
-fn io_error(context: &str, error: std::io::Error) -> StorageError {
+pub(super) fn io_error(context: &str, error: std::io::Error) -> StorageError {
     StorageError::IoError(format!("{context}: {error}"))
 }
 
-fn invalid(message: &str) -> std::io::Error {
+pub(super) fn invalid(message: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message)
 }
 
 /// Run blocking descriptor work off the async executor.
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
 ) -> std::io::Result<T> {
     tokio::task::spawn_blocking(work)
@@ -99,14 +99,19 @@ fn mkdir_at(parent: &File, name: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-fn open_child_dir(parent: &File, name: &str, create: bool) -> std::io::Result<Option<File>> {
+/// The child directory and whether this call created it (and so synced `parent`).
+fn open_child_dir(
+    parent: &File,
+    name: &str,
+    create: bool,
+) -> std::io::Result<Option<(File, bool)>> {
     match open_at(parent, name, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
-        Ok(dir) => Ok(Some(dir)),
+        Ok(dir) => Ok(Some((dir, false))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
             mkdir_at(parent, name)?;
             // The new entry is durable only once its parent is.
             parent.sync_all()?;
-            open_at(parent, name, libc::O_RDONLY | libc::O_DIRECTORY, 0).map(Some)
+            open_at(parent, name, libc::O_RDONLY | libc::O_DIRECTORY, 0).map(|d| Some((d, true)))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -122,16 +127,18 @@ fn require_private(file: &File) -> std::io::Result<()> {
 }
 
 /// What a bounded read of one object found.
-enum Capped {
+pub(super) enum Capped {
     Missing,
     TooLarge,
     Bytes(Vec<u8>),
 }
 
 /// The verified object directory of one session.
-struct ObjectDir {
-    root: File,
-    dir: File,
+pub(super) struct ObjectDir {
+    pub(super) root: File,
+    pub(super) dir: File,
+    /// Directories this open created, each of which synced its parent.
+    pub(super) created: u32,
 }
 
 impl ObjectDir {
@@ -139,6 +146,16 @@ impl ObjectDir {
     /// any component, verifying type, owner, mode and mount of what was actually opened.
     /// `None` when it does not exist and `create` is not set.
     fn open(sessions_dir: &Path, id: &str, create: bool) -> std::io::Result<Option<Self>> {
+        Self::open_in(sessions_dir, id, OBJECT_DIR, create)
+    }
+
+    /// [`Self::open`] for the session's object directory `name`.
+    pub(super) fn open_in(
+        sessions_dir: &Path,
+        id: &str,
+        name: &str,
+        create: bool,
+    ) -> std::io::Result<Option<Self>> {
         let root = match std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -148,20 +165,36 @@ impl ObjectDir {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        let Some(session) = open_child_dir(&root, id, create)? else {
+        let Some((session, made_session)) = open_child_dir(&root, id, create)? else {
             return Ok(None);
         };
         validate_object(&session, &root, true)?;
-        let Some(dir) = open_child_dir(&session, OBJECT_DIR, create)? else {
+        let Some((dir, made_dir)) = open_child_dir(&session, name, create)? else {
             return Ok(None);
         };
         validate_object(&dir, &root, true)?;
         require_private(&dir)?;
-        Ok(Some(Self { root, dir }))
+        Ok(Some(Self {
+            root,
+            dir,
+            created: u32::from(made_session) + u32::from(made_dir),
+        }))
+    }
+
+    /// The directory's state file `name` (created `0600` if absent), checked on the descriptor
+    /// like a record: a regular file of this user, private, on this mount, with one link.
+    pub(super) fn open_state(&self, name: &str, flags: libc::c_int) -> std::io::Result<File> {
+        let file = open_at(&self.dir, name, flags | libc::O_CREAT, 0o600)?;
+        validate_object(&file, &self.root, false)?;
+        require_private(&file)?;
+        if file.metadata()?.nlink() != 1 {
+            return Err(invalid("a state file has more than one link"));
+        }
+        Ok(file)
     }
 
     /// An existing regular object, checked on the descriptor.
-    fn open_file(&self, name: &str) -> std::io::Result<Option<File>> {
+    pub(super) fn open_file(&self, name: &str) -> std::io::Result<Option<File>> {
         match open_at(&self.dir, name, libc::O_RDONLY, 0) {
             Ok(file) => {
                 validate_object(&file, &self.root, false)?;
@@ -173,7 +206,7 @@ impl ObjectDir {
         }
     }
 
-    fn read_capped(&self, name: &str, cap: u64) -> std::io::Result<Capped> {
+    pub(super) fn read_capped(&self, name: &str, cap: u64) -> std::io::Result<Capped> {
         let Some(file) = self.open_file(name)? else {
             return Ok(Capped::Missing);
         };
@@ -232,7 +265,7 @@ impl ObjectDir {
         Ok(())
     }
 
-    fn names(&self) -> std::io::Result<Vec<String>> {
+    pub(super) fn names(&self) -> std::io::Result<Vec<String>> {
         // SAFETY: dup of a valid descriptor; fdopendir takes ownership of the duplicate.
         let fd = unsafe { libc::dup(self.dir.as_raw_fd()) };
         if fd < 0 {
@@ -247,24 +280,40 @@ impl ObjectDir {
             return Err(error);
         }
         let mut names = Vec::new();
+        let mut failure = None;
         // SAFETY: `stream` is a valid open directory stream until `closedir`.
         unsafe {
             libc::rewinddir(stream);
             loop {
+                // A null return is end of directory only if errno stayed clear.
+                *libc::__errno_location() = 0;
                 let entry = libc::readdir(stream);
                 if entry.is_null() {
+                    let errno = *libc::__errno_location();
+                    if errno != 0 {
+                        failure = Some(std::io::Error::from_raw_os_error(errno));
+                    }
                     break;
                 }
                 let name = std::ffi::CStr::from_ptr((*entry).d_name.as_ptr())
                     .to_string_lossy()
                     .into_owned();
+                #[cfg(test)]
+                if name == ".inject-readdir-failure" {
+                    failure = Some(std::io::Error::other("injected enumeration failure"));
+                    break;
+                }
                 if name != "." && name != ".." {
                     names.push(name);
                 }
             }
             libc::closedir(stream);
         }
-        Ok(names)
+        match failure {
+            // An incomplete listing is never returned as a complete one.
+            Some(error) => Err(error),
+            None => Ok(names),
+        }
     }
 
     /// The session's cut generation (0 before any cut); anything unreadable never matches.
@@ -334,7 +383,7 @@ impl ObjectDir {
     }
 }
 
-fn cstring(name: &str) -> std::io::Result<std::ffi::CString> {
+pub(super) fn cstring(name: &str) -> std::io::Result<std::ffi::CString> {
     std::ffi::CString::new(name).map_err(|_| invalid("invalid name"))
 }
 
@@ -430,7 +479,7 @@ impl FileSystemStorage {
 
     /// Whether any physical trace of the session exists. Only a definite "absent" answers
     /// `false`; an inspection failure is an error, never "nonpersisting".
-    async fn has_session_footprint(&self, id: &str) -> Result<bool, StorageError> {
+    pub(super) async fn has_session_footprint(&self, id: &str) -> Result<bool, StorageError> {
         for name in [
             id.to_owned(),
             format!("{id}.meta.json"),
