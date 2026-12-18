@@ -59,6 +59,15 @@ const HANDLER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub trait Handler: Send + Sync + 'static {
     /// A status code and a JSON body (at most [`MAX_BODY`] bytes).
     fn handle(&self, route: Route, body: &[u8]) -> (u16, Vec<u8>);
+
+    /// Whether this participant-route request comes from somebody a live ceremony
+    /// knows (a real ceremony, and where the route carries a signature, a valid
+    /// one). Only those draw on the capacity reserved for participants; the rest
+    /// share the public pool, so unverified traffic cannot starve a ceremony in
+    /// progress. A handler with no notion of participants says yes.
+    fn is_participant(&self, _route: Route, _body: &[u8]) -> bool {
+        true
+    }
 }
 
 /// A counter that cannot go below zero and refuses past its cap.
@@ -113,6 +122,7 @@ impl Admission {
 }
 
 struct Shared {
+    preauth_deadline: Duration,
     tls: Option<Arc<rustls::ServerConfig>>,
     handler: Arc<dyn Handler>,
     preauth: Slots,
@@ -155,9 +165,20 @@ pub fn serve(
     tls: Option<Arc<rustls::ServerConfig>>,
     handler: Arc<dyn Handler>,
 ) -> std::io::Result<ServerHandle> {
+    serve_with_deadline(listener, tls, handler, PREAUTH_DEADLINE)
+}
+
+/// [`serve`] with an explicit pre-auth deadline (tests shorten it).
+pub fn serve_with_deadline(
+    listener: TcpListener,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    handler: Arc<dyn Handler>,
+    preauth_deadline: Duration,
+) -> std::io::Result<ServerHandle> {
     let addr = listener.local_addr()?;
     let stop = Arc::new(AtomicBool::new(false));
     let shared = Arc::new(Shared {
+        preauth_deadline,
         tls,
         handler,
         preauth: Slots::new(MAX_PREAUTH),
@@ -198,6 +219,43 @@ fn remaining(deadline: Instant) -> Option<Duration> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|left| !left.is_zero())
+}
+
+/// A socket whose **every** read and write is bounded by one absolute deadline.
+///
+/// The TLS layer performs many transport reads and writes inside one `read` call
+/// while it completes the handshake; arming a timeout once per outer call would
+/// restart the clock for each of them. Bounding the transport itself makes the
+/// five seconds a hard total.
+struct DeadlineIo {
+    tcp: TcpStream,
+    deadline: Instant,
+}
+
+impl DeadlineIo {
+    fn left(&self) -> std::io::Result<Duration> {
+        remaining(self.deadline)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "deadline"))
+    }
+}
+
+impl std::io::Read for DeadlineIo {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        self.tcp.set_read_timeout(Some(self.left()?))?;
+        self.tcp.read(into)
+    }
+}
+
+impl std::io::Write for DeadlineIo {
+    fn write(&mut self, from: &[u8]) -> std::io::Result<usize> {
+        self.tcp.set_write_timeout(Some(self.left()?))?;
+        self.tcp.write(from)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tcp.set_write_timeout(Some(self.left()?))?;
+        self.tcp.flush()
+    }
 }
 
 /// Reads bounded by one absolute deadline.
@@ -341,7 +399,7 @@ fn connection(shared: &Shared, tcp: TcpStream) {
     let Some(slot) = shared.preauth.take() else {
         return;
     };
-    let deadline = Instant::now() + PREAUTH_DEADLINE;
+    let deadline = Instant::now() + shared.preauth_deadline;
     let _ = tcp.set_nodelay(true);
     let Ok(socket) = tcp.try_clone() else { return };
     match &shared.tls {
@@ -351,7 +409,7 @@ fn connection(shared: &Shared, tcp: TcpStream) {
             };
             // The handshake runs inside the first reads, under the same absolute
             // deadline as the head and body.
-            let mut stream = rustls::StreamOwned::new(connection, tcp);
+            let mut stream = rustls::StreamOwned::new(connection, DeadlineIo { tcp, deadline });
             let parsed = parse_request(&mut Bounded {
                 stream: &mut stream,
                 socket: &socket,
@@ -360,6 +418,8 @@ fn connection(shared: &Shared, tcp: TcpStream) {
             drop(slot);
             finish(shared, parsed, &socket, |status, body| {
                 let _ = socket.set_write_timeout(Some(HANDLER_WRITE_TIMEOUT));
+                // The answer has its own short budget on the same bounded socket.
+                stream.sock.deadline = Instant::now() + HANDLER_WRITE_TIMEOUT;
                 respond(&mut stream, status, body);
                 stream.conn.send_close_notify();
                 let _ = stream.flush();
@@ -390,7 +450,8 @@ fn finish(shared: &Shared, parsed: Parsed, socket: &TcpStream, mut answer: impl 
         Parsed::Request(route, body) => {
             let class = match route {
                 Route::MintChallenge | Route::Mint | Route::Claim => &shared.public,
-                _ => &shared.participant,
+                _ if shared.handler.is_participant(route, &body) => &shared.participant,
+                _ => &shared.public,
             };
             let Some(_slot) = class.take() else {
                 answer(503, b"{\"error\":\"unavailable\"}");
@@ -838,6 +899,102 @@ mod tests {
             b"POST /pair/v1/status HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
         );
         assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+    }
+
+    /// SEC-A09: a TLS handshake that trickles in is cut at the absolute deadline;
+    /// the clock does not restart for each transport read inside one handshake.
+    #[test]
+    fn a_trickled_tls_handshake_is_cut_at_the_absolute_deadline() {
+        let authority = RunAuthority::generate().expect("ca");
+        let identity = authority.issue(Ipv4Addr::LOCALHOST.into()).expect("leaf");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let server = serve_with_deadline(
+            listener,
+            Some(identity.server_config().expect("config")),
+            Arc::new(Echo),
+            Duration::from_secs(2),
+        )
+        .expect("serve");
+        let started = Instant::now();
+        let mut tcp = TcpStream::connect(server.local_addr()).expect("connect");
+        tcp.set_read_timeout(Some(Duration::from_secs(12)))
+            .expect("timeout");
+        // When does the server let go? (Measured on its own thread, not on the
+        // trickle loop below.)
+        let watcher = {
+            let mut reader = tcp.try_clone().expect("clone");
+            std::thread::spawn(move || {
+                let mut sink = Vec::new();
+                let _ = reader.read_to_end(&mut sink);
+                started.elapsed()
+            })
+        };
+        // A handshake record header promising 12 KiB, then one byte every 700 ms:
+        // each transport read finishes well inside a restarted two-second timer.
+        let _ = tcp.write_all(&[0x16, 0x03, 0x01, 0x30, 0x00]);
+        for _ in 0..8 {
+            let _ = tcp.write_all(b"x");
+            std::thread::sleep(Duration::from_millis(700));
+        }
+        let cut_after = watcher.join().expect("join");
+        assert!(
+            cut_after < Duration::from_millis(3500),
+            "the handshake outlived the absolute deadline: {cut_after:?}"
+        );
+    }
+
+    /// CE-07 / SEC-A08: a request nobody in a ceremony could have made does not
+    /// draw on the participants' capacity.
+    #[test]
+    fn unverified_participant_traffic_cannot_take_a_participants_slot() {
+        struct Gate(AtomicBool);
+        impl Handler for Gate {
+            fn handle(&self, _route: Route, _body: &[u8]) -> (u16, Vec<u8>) {
+                (200, b"{}".to_vec())
+            }
+            fn is_participant(&self, _route: Route, body: &[u8]) -> bool {
+                self.0.load(Ordering::Acquire) && body == b"{\"known\":1}"
+            }
+        }
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let handler = Arc::new(Gate(AtomicBool::new(true)));
+        let server = serve(listener, None, handler).expect("serve");
+        let shared = Shared {
+            preauth_deadline: PREAUTH_DEADLINE,
+            tls: None,
+            handler: Arc::new(Gate(AtomicBool::new(true))),
+            preauth: Slots::new(1),
+            public: Slots::new(1),
+            participant: Slots::new(1),
+            admission: Admission {
+                window: parking_lot::Mutex::new((Instant::now(), 0)),
+            },
+        };
+        // The participant pool is held by a real participant.
+        let _held = shared.participant.take().expect("participant slot");
+        let verdict = |route, body: &[u8]| {
+            let mut answered = None;
+            finish(
+                &shared,
+                Parsed::Request(route, body.to_vec()),
+                &TcpStream::connect(server.local_addr()).expect("socket"),
+                |status, _| answered = Some(status),
+            );
+            answered
+        };
+        // Unverified: goes to the public pool, which is free, so it is served...
+        assert_eq!(verdict(Route::Vote, b"junk"), Some(200));
+        // ...and it never needed (nor could it have exhausted) the participant pool.
+        let _public_held = shared.public.take().expect("public slot");
+        assert_eq!(
+            verdict(Route::Vote, b"junk"),
+            Some(503),
+            "unverified traffic is limited by the public pool alone"
+        );
+        // A verified participant still finds only its own pool: full here, so 503.
+        assert_eq!(verdict(Route::Vote, b"{\"known\":1}"), Some(503));
+        drop(_held);
+        assert_eq!(verdict(Route::Vote, b"{\"known\":1}"), Some(200));
     }
 
     #[test]

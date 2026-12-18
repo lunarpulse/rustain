@@ -1289,7 +1289,19 @@ const PEER_RESPONSE_ROW_PREFIX: &str = "peer-response-";
 pub trait PeerOwnerPort: Send + Sync {
     /// Act for one request.
     async fn handle(&self, request: PeerOwnerRequest) -> PeerOwnerOutcome;
+
+    /// The one local principal (this host's own identity key) these requests are
+    /// for. A connection that proved some other key is refused: the same-host
+    /// classification says *who may reach the socket*, not *who may drive the
+    /// transport*. `None` accepts any trusted-local connection.
+    fn principal(&self) -> Option<crate::domain::models::PeerId> {
+        None
+    }
 }
+
+/// The longest a single transport-owner request may run, whatever the client does.
+/// Slightly above the client's own five-minute wait.
+const PEER_OWNER_REQUEST_LIFETIME: std::time::Duration = std::time::Duration::from_secs(310);
 
 pub struct AttachServer {
     core: Arc<DaemonCore>,
@@ -2462,7 +2474,7 @@ impl AttachServer {
                     .await;
                     return;
                 }
-                (read_only_ok, tier)
+                (read_only_ok, tier, identity.peer_id.clone())
             }
             Ok(Some(_)) => {
                 let _ = write_frame(
@@ -2490,7 +2502,7 @@ impl AttachServer {
                 return;
             }
         };
-        let (read_only_ok, tier) = attach;
+        let (read_only_ok, tier, principal) = attach;
 
         // The row serial lock covers grant, snapshot and registration. A peer-row
         // commit is therefore either in the snapshot or queued after it.
@@ -2842,6 +2854,17 @@ impl AttachServer {
                 frame = read_frame::<_, ClientFrame>(&mut read_half) => frame,
             };
             match next_frame {
+                // Served here and not in the dispatcher so this reader keeps reading:
+                // a disconnect or a detach ends the request (dropping it cancels the
+                // whole batch), and nothing outlives the request lifetime.
+                Ok(Some(ClientFrame::PeerOwner { request })) => {
+                    if !self
+                        .serve_peer_owner(&mut read_half, conn_id, tier, &principal, request)
+                        .await
+                    {
+                        break;
+                    }
+                }
                 Ok(Some(ClientFrame::InterruptTurn { generation })) => {
                     self.answer_interrupt(conn_id, &interrupt_reply, generation)
                         .await;
@@ -2956,6 +2979,98 @@ impl AttachServer {
                 hooks.record_terminal(conn_id, TeamSendTerminalEventKind::Closed);
             }
         }
+    }
+
+    /// The transport owner for a connection of `tier` that proved `principal`.
+    /// Not an operator write: no mode check, so an observer's connection carries
+    /// it and no writer lease is ever needed. The same-host tier is necessary, not
+    /// sufficient: the owner names the one principal it serves.
+    fn peer_owner_for(
+        &self,
+        tier: ConnectionTier,
+        principal: Option<&crate::domain::models::PeerId>,
+    ) -> Result<&Arc<dyn PeerOwnerPort>, PeerOwnerOutcome> {
+        let refuse = |reason: &str| PeerOwnerOutcome::Refused {
+            reason: reason.to_owned(),
+        };
+        if tier != ConnectionTier::TrustedLocal {
+            return Err(refuse(
+                "peer transport requests are same-host trusted-local only",
+            ));
+        }
+        let Some(owner) = self.peer_owner.get() else {
+            return Err(PeerOwnerOutcome::Refused {
+                reason: crate::adapters::cli::peer::probe::no_owner_text(),
+            });
+        };
+        if let Some(host) = owner.principal()
+            && principal != Some(&host)
+        {
+            return Err(refuse(
+                "peer transport requests are for this host's own identity only. Nothing was sent.",
+            ));
+        }
+        Ok(owner)
+    }
+
+    /// Serve one transport-owner request while still watching the connection.
+    /// Returns whether the connection stays open.
+    async fn serve_peer_owner<R: tokio::io::AsyncRead + Unpin>(
+        &self,
+        read_half: &mut R,
+        conn_id: u64,
+        tier: ConnectionTier,
+        principal: &crate::domain::models::PeerId,
+        request: PeerOwnerRequest,
+    ) -> bool {
+        if tier != ConnectionTier::TrustedLocal {
+            self.send_to(
+                conn_id,
+                DaemonFrame::Error(ProtocolError::PeerVerification(
+                    "peer transport requests are same-host trusted-local only".to_owned(),
+                )),
+            )
+            .await;
+            return true;
+        }
+        let owner = match self.peer_owner_for(tier, Some(principal)) {
+            Ok(owner) => owner,
+            Err(outcome) => {
+                self.send_to(conn_id, DaemonFrame::PeerOwnerResult { outcome })
+                    .await;
+                return true;
+            }
+        };
+        let work = tokio::time::timeout(PEER_OWNER_REQUEST_LIFETIME, owner.handle(request));
+        tokio::pin!(work);
+        let outcome = loop {
+            tokio::select! {
+                finished = &mut work => {
+                    break finished.unwrap_or_else(|_| PeerOwnerOutcome::Refused {
+                        reason: "The transport owner stopped this request at its time limit. \
+                                 Whatever was already sent is recorded."
+                            .to_owned(),
+                    });
+                }
+                next = read_frame::<_, ClientFrame>(read_half) => match next {
+                    // Gone or detaching: dropping `work` cancels the request, so a
+                    // batch never outlives the client that asked for it.
+                    Ok(None) | Err(_) | Ok(Some(ClientFrame::Detach)) => return false,
+                    Ok(Some(_)) => {
+                        self.send_to(
+                            conn_id,
+                            DaemonFrame::Error(ProtocolError::Malformed(
+                                "a peer transport request is still running".to_owned(),
+                            )),
+                        )
+                        .await;
+                    }
+                },
+            }
+        };
+        self.send_to(conn_id, DaemonFrame::PeerOwnerResult { outcome })
+            .await;
+        true
     }
 
     /// Resolve one peer-response card. A fresh resolution is Applied even when
@@ -4301,10 +4416,14 @@ impl AttachServer {
                     .await;
             }
             ClientFrame::PeerOwner { request } => {
-                // Not an operator write: no mode check, so an observer's connection
-                // carries it and no writer lease is ever needed, taken or held. The
-                // handshake already proved the host identity key (TrustedLocal), and
-                // the owner itself bounds how many of these run at once.
+                // The connection loop serves these (it knows who attached and keeps
+                // reading); this arm is only reachable by a caller that does not, and
+                // such a caller has no proven principal, so an owner that names one
+                // refuses it.
+                let outcome = match self.peer_owner_for(tier, None) {
+                    Ok(owner) => owner.handle(request).await,
+                    Err(outcome) => outcome,
+                };
                 if tier != ConnectionTier::TrustedLocal {
                     self.send_to(
                         conn_id,
@@ -4315,12 +4434,6 @@ impl AttachServer {
                     .await;
                     return false;
                 }
-                let outcome = match self.peer_owner.get() {
-                    Some(owner) => owner.handle(request).await,
-                    None => PeerOwnerOutcome::Refused {
-                        reason: crate::adapters::cli::peer::probe::no_owner_text(),
-                    },
-                };
                 self.send_to(conn_id, DaemonFrame::PeerOwnerResult { outcome })
                     .await;
             }
@@ -13590,6 +13703,122 @@ mod tests {
                 failed: false,
             }
         }
+    }
+
+    struct HangOwner;
+
+    #[async_trait::async_trait]
+    impl PeerOwnerPort for HangOwner {
+        async fn handle(&self, _request: PeerOwnerRequest) -> PeerOwnerOutcome {
+            std::future::pending::<PeerOwnerOutcome>().await
+        }
+
+        fn principal(&self) -> Option<crate::domain::models::PeerId> {
+            Some(test_signer(1).identity().peer_id.clone())
+        }
+    }
+
+    fn probe_request() -> PeerOwnerRequest {
+        PeerOwnerRequest::Probe {
+            alias: "srv".into(),
+        }
+    }
+
+    /// SEC-B-11: a client that goes away ends the request it was waiting on.
+    #[tokio::test]
+    async fn a_disconnect_cancels_a_running_owner_request() {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let tmp = tempfile::tempdir().unwrap();
+            let (server, _rx, conn_id) = setup_consolidation_test(tmp.path()).await;
+            assert!(server.set_peer_owner(Arc::new(HangOwner)));
+            let (client, mut server_side) = tokio::io::duplex(1024);
+            let host = test_signer(1).identity().peer_id.clone();
+            drop(client);
+            let kept = server
+                .serve_peer_owner(
+                    &mut server_side,
+                    conn_id,
+                    ConnectionTier::TrustedLocal,
+                    &host,
+                    probe_request(),
+                )
+                .await;
+            assert!(!kept, "the connection is gone; so is its request");
+        })
+        .await
+        .expect("a request outlived its client");
+    }
+
+    /// SEC-B-11: whatever the client does, a request ends at the server's own
+    /// time limit.
+    #[tokio::test(start_paused = true)]
+    async fn an_owner_request_ends_at_the_servers_lifetime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, mut rx, conn_id) = setup_consolidation_test(tmp.path()).await;
+        assert!(server.set_peer_owner(Arc::new(HangOwner)));
+        let (_client, mut server_side) = tokio::io::duplex(1024);
+        let host = test_signer(1).identity().peer_id.clone();
+        let kept = server
+            .serve_peer_owner(
+                &mut server_side,
+                conn_id,
+                ConnectionTier::TrustedLocal,
+                &host,
+                probe_request(),
+            )
+            .await;
+        assert!(kept);
+        match rx.recv().await {
+            Some(DaemonFrame::PeerOwnerResult {
+                outcome: PeerOwnerOutcome::Refused { reason },
+            }) => assert!(reason.contains("time limit"), "{reason}"),
+            other => panic!("expected the time-limit refusal, got {other:?}"),
+        }
+    }
+
+    /// SEC-B-09: the same-host tier is necessary, not sufficient: only the host's
+    /// own identity drives the owner.
+    #[tokio::test]
+    async fn the_owner_serves_only_the_hosts_own_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, mut rx, conn_id) = setup_consolidation_test(tmp.path()).await;
+        assert!(server.set_peer_owner(Arc::new(HangOwner)));
+        let (host, other) = (
+            test_signer(1).identity().peer_id.clone(),
+            test_signer(2).identity().peer_id.clone(),
+        );
+        assert!(
+            server
+                .peer_owner_for(ConnectionTier::TrustedLocal, Some(&host))
+                .is_ok()
+        );
+        for principal in [Some(&other), None] {
+            assert!(
+                matches!(
+                    server.peer_owner_for(ConnectionTier::TrustedLocal, principal),
+                    Err(PeerOwnerOutcome::Refused { .. })
+                ),
+                "{principal:?}"
+            );
+        }
+        // And over the wire path a stranger's key is told so and nothing runs.
+        let (_client, mut server_side) = tokio::io::duplex(1024);
+        let kept = server
+            .serve_peer_owner(
+                &mut server_side,
+                conn_id,
+                ConnectionTier::TrustedLocal,
+                &other,
+                probe_request(),
+            )
+            .await;
+        assert!(kept);
+        assert!(matches!(
+            rx.recv().await,
+            Some(DaemonFrame::PeerOwnerResult {
+                outcome: PeerOwnerOutcome::Refused { reason }
+            }) if reason.contains("own identity")
+        ));
     }
 
     /// Story 26.2: the transport owner's IPC is not a writer operation. A read-only

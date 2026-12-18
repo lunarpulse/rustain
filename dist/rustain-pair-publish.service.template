@@ -26,6 +26,10 @@
 #    this unit from starting: that is a failed deployment, never an empty
 #    invitation, and the publisher never creates the file as 0600.
 #
+#  * --relay is the canonical https origin of THIS deployment, set by the operator
+#    here and nowhere else: the publisher refuses any registration naming another
+#    origin, whatever the registrar claims.
+#
 # Placeholders ({...}) are substituted by the operator (or the single-pass
 # `adapters::template::render_template`). ⛔ Never `str::replace`.
 [Unit]
@@ -34,7 +38,7 @@ After=local-fs.target
 
 [Service]
 Type=simple
-ExecStart={exe} relay pair-publish --admission-workspace {workspace} --issuer {issuer} --socket /run/rustain-pair/publish.sock --state-dir /var/lib/rustain-pair --registrar-user rustain-pair
+ExecStart={exe} relay pair-publish --admission-workspace {workspace} --issuer {issuer} --relay {relay_origin} --socket /run/rustain-pair/publish.sock --state-dir /var/lib/rustain-pair --registrar-user rustain-pair
 User=root
 RuntimeDirectory=rustain-pair
 RuntimeDirectoryMode=0755

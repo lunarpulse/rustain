@@ -30,24 +30,40 @@ A local run is labelled `LOCAL ONLY — single OS user` on start and in `--help`
    Public keys are not secrets. Never create the roster as `0600`.
 2. Run `relay serve --admission-workspace <dir>` as before (it reads the roster at
    every new connection and needs no restart when pairing adds keys).
-3. Install the three templates from `dist/`: `rustain-pair.sysusers` (the registrar's
-   account), `rustain-pair-publish.service.template` (root, no network) and
+3. Install the templates from `dist/`: `rustain-pair.sysusers` (the registrar's
+   account), `rustain-pair-publish.service.template` (root, no network),
+   `rustain-pair-register.socket.template` and
    `rustain-pair-register.service.template` (unprivileged, behind your TLS origin,
-   which forwards only `/pair/v1/` to its loopback port).
-4. Delegate the server that may invite: its public endpoint ID is
-   `--issuer` in both units. Delegation is a deployment decision made once, not
-   at first contact. An issuer that was not delegated is refused clearly.
+   which forwards only `/pair/v1/` to the loopback port). **The loopback listener
+   belongs to the socket unit**, not to the registrar: systemd holds
+   `127.0.0.1:8480` from boot, also while the registrar is stopped or restarting,
+   so no other local account can take the address and read the claims (which carry
+   the link secret) your TLS origin forwards. The registrar takes the listener
+   systemd hands it (`--systemd-socket`) and refuses a non-loopback one.
+4. Delegate the server that may invite: its public endpoint ID is `--issuer` in
+   both units, and your canonical https origin is `--relay` in both. The publisher
+   takes the origin from its own unit, never from the registrar: evidence signed
+   for any other origin is refused, whatever the registrar claims. Delegation is a
+   deployment decision made once, not at first contact. An issuer that was not
+   delegated is refused clearly.
 
 Per pair there is no deployment work: one command on the server, one link at the
 second agent, three words compared.
 
 The publisher refuses to start unless the roster is exactly what step 1
-describes. It never trusts the registrar's word: it re-verifies the issuer, the
+describes, **including every directory on the way to it**: each must be
+traversable by the relay's account (a `0644` roster behind a `0700` directory is a
+roster the relay cannot read, and is refused, not acknowledged). It never trusts the registrar's word: it re-verifies the issuer, the
 registered ceremony, both signed commitments, both openings, both transcript-bound
 confirmations and the deadline (on its own reading of the registrar's monotonic
 clock, taken after it holds the roster lock), and only then replaces the roster
 with both keys in one atomic step. `peer add` and `peer revoke` run in that
-directory take the same lock and are never lost.
+directory take the same lock and are never lost. A decision is applied only as the
+exact transition it recorded (the roster digest it was prepared from and the one
+it produces): a restart after the replacement recognizes the result and syncs the
+directory before it says "published"; a roster that someone changed since (a
+revoke, an edit) ends the decision with no grant, so a key you removed is never put
+back by an old record.
 
 ## Local run
 
@@ -90,3 +106,27 @@ bounds a paired `peer ping` to 1-1000 frames, at most 10 minutes apart, and runs
 most four owner requests at once. A probe is answered at most four times a second
 per peer, and only for a peer that is pinned at that moment. A host that has never
 paired has no probe responder until its first pairing is staged.
+
+Which requests the daemon serves, and how far it will go:
+
+- Only this host's own identity key may drive it. Being able to reach the local
+  socket is not enough.
+- A paired peer's route comes from the route the pairing saved. A revoke removes the
+  pin **and** that saved route in one step, so putting the same alias and key back
+  by hand does not bring the route back. If the saved routes cannot be read in a
+  workspace that has paired, `peer ping` sends nothing (it never falls back to a
+  second endpoint).
+- `peer probe` reports a paired peer reached only when the answer came over the
+  relay the pairing agreed; a direct path or another relay is reported as exactly
+  that, with reach through the paired relay not shown.
+- A request ends when its client goes away and in any case after about five
+  minutes. A batch of pings re-checks, before each frame, that the peer is still
+  pinned and its route unchanged, so a revoke stops it. Stage and remove steps have
+  capacity of their own: a revoke is never refused because probes and pings are busy.
+- The responder evaluates at most 256 probes a second in total and eight a second on
+  one connection (a stranger's probes included) before it reads the roster, closes a
+  connection that repeats a challenge, and sheds the rest.
+- A relay that only one peer's pairing named is never offered to another peer, in
+  either direction, and never appears in the address this host gives out as its own.
+  Inside a `pair-local` run every route (saved, staged or live) may name only the
+  run's relay and loopback sockets.

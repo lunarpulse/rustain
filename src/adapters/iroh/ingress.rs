@@ -542,6 +542,8 @@ fn refusal_error(reason: PeerDialRefusal) -> PeerTransportError {
 pub struct WorkspaceProbeGate {
     workspace: PathBuf,
     windows: parking_lot::Mutex<HashMap<PeerId, (std::time::Instant, u32)>>,
+    /// Probes evaluated by the whole responder, charged **before** any roster read.
+    global: parking_lot::Mutex<super::probe::Budget>,
 }
 
 impl WorkspaceProbeGate {
@@ -551,6 +553,7 @@ impl WorkspaceProbeGate {
         Self {
             workspace,
             windows: parking_lot::Mutex::new(HashMap::new()),
+            global: parking_lot::Mutex::new(super::probe::Budget::default()),
         }
     }
 
@@ -573,6 +576,15 @@ impl WorkspaceProbeGate {
 #[async_trait::async_trait]
 impl super::probe::ProbeGate for WorkspaceProbeGate {
     async fn admit(&self, peer: &PeerId) -> super::probe::ProbeAdmission {
+        // Work is bounded before the disk is touched, whoever is asking: an unpinned
+        // identity is never charged to a peer's own rate, so the responder's total is
+        // what limits roster reads.
+        if !self.global.lock().charge(
+            std::time::Instant::now(),
+            super::probe::PROBES_GLOBAL_PER_SECOND,
+        ) {
+            return super::probe::ProbeAdmission::Shed;
+        }
         let workspace = self.workspace.clone();
         let presented = peer.clone();
         // Blocking file I/O off the async worker thread, as `admit_frame` does.

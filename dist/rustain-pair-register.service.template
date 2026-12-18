@@ -1,8 +1,12 @@
 # Rustain pairing registrar — systemd unit template (Story 26.2, ADR-26-2-01 §§1–2).
 #
 # The unprivileged, network-facing half of the installed pairing deployment. It
-# listens in plain HTTP on loopback; the operator's existing TLS origin (reverse
-# proxy) forwards ONLY the `/pair/v1/` paths to it. It cannot write the relay's
+# serves plain HTTP on a loopback listener that the SERVICE MANAGER owns
+# (`rustain-pair-register.socket`, socket activation): the address stays reserved
+# while this service is down or restarting, so no other local account can take it
+# and receive the claim bodies (which carry the link secret) the operator's TLS
+# origin forwards. That origin (reverse proxy) forwards ONLY the `/pair/v1/` paths
+# to that address. It cannot write the relay's
 # roster: it has no write access to the workspace, and the one thing it may ask
 # the publisher is to decide a ceremony it registered, with evidence the
 # publisher re-verifies.
@@ -17,8 +21,9 @@
 #    ProtectHome=yes: whatever this process is talked into, it cannot touch the
 #    roster. StateDirectory= is its own private budget/ceremony state.
 #
-#  * --listen is a loopback address: this service never serves plain HTTP to a
-#    network, and refuses any other address.
+#  * --systemd-socket: the listener is inherited from the socket unit, never
+#    bound by this process, and it must be a loopback address: this service never
+#    serves plain HTTP to a network. There is deliberately no --listen here.
 #
 #  * --relay is the https origin links name, set explicitly by the operator;
 #    --issuer is the one server identity delegated to mint. Neither is ever
@@ -27,12 +32,12 @@
 # Placeholders ({...}) are substituted by the operator.
 [Unit]
 Description=Rustain pairing registrar ({relay_origin})
-After=network.target rustain-pair-publish.service
-Requires=rustain-pair-publish.service
+After=network.target rustain-pair-publish.service rustain-pair-register.socket
+Requires=rustain-pair-publish.service rustain-pair-register.socket
 
 [Service]
 Type=simple
-ExecStart={exe} relay pair-register --relay {relay_origin} --issuer {issuer} --listen 127.0.0.1:8480 --publisher-socket /run/rustain-pair/publish.sock --state-dir /var/lib/rustain-pair-register
+ExecStart={exe} relay pair-register --relay {relay_origin} --issuer {issuer} --systemd-socket --publisher-socket /run/rustain-pair/publish.sock --state-dir /var/lib/rustain-pair-register
 User=rustain-pair
 StateDirectory=rustain-pair-register
 StateDirectoryMode=0700

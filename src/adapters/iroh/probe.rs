@@ -34,6 +34,41 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Accepted probes per peer per second.
 pub const PROBES_PER_PEER_PER_SECOND: u32 = 4;
 
+/// Probes one connection may send in a second before it is closed.
+pub(super) const PROBES_PER_CONNECTION_PER_SECOND: u32 = 8;
+
+/// Probes the whole responder evaluates in a second (each costs a roster read);
+/// the rest are shed.
+pub const PROBES_GLOBAL_PER_SECOND: u32 = 256;
+
+/// Challenges remembered per connection, so a repeated one is refused.
+pub(super) const REMEMBERED_NONCES: usize = 256;
+
+/// A one-second counting window.
+#[derive(Debug, Default)]
+pub struct Budget {
+    started: Option<std::time::Instant>,
+    used: u32,
+}
+
+impl Budget {
+    /// Spend one unit at `now`; `false` when the current second is already spent.
+    pub fn charge(&mut self, now: std::time::Instant, limit: u32) -> bool {
+        match self.started {
+            Some(started) if now.duration_since(started) < Duration::from_secs(1) => {}
+            _ => {
+                self.started = Some(now);
+                self.used = 0;
+            }
+        }
+        if self.used >= limit {
+            return false;
+        }
+        self.used += 1;
+        true
+    }
+}
+
 /// Longest probe message either way, in bytes.
 pub(super) const MAX_PROBE_BYTES: usize = 1024;
 
@@ -46,6 +81,9 @@ pub enum ProbeAdmission {
     NotAdmitted,
     /// Admitted, but over its rate: no answer is given this time.
     Busy,
+    /// The responder is over its own probe budget: nothing is read or answered and
+    /// the connection is closed.
+    Shed,
 }
 
 /// The receiver-side decision: the per-frame pin verdict and the rate cap. The
@@ -146,7 +184,9 @@ pub(super) fn answer_bytes(
             nonce: None,
             sig: None,
         },
-        ProbeAdmission::Busy => Answer {
+        // `Shed` is handled by the caller (the connection is closed); if one ever got
+        // here it still answers nothing that could be mistaken for reach.
+        ProbeAdmission::Busy | ProbeAdmission::Shed => Answer {
             probe: 1,
             result: AnswerResult::Busy,
             nonce: None,

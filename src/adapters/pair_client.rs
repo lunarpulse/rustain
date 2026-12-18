@@ -95,6 +95,32 @@ pub fn derive(ceremony: &CeremonyId, status: &StatusReply) -> Option<Derived> {
     })
 }
 
+/// Which approvals this endpoint has **verified itself**: each role's signed vote
+/// must carry that role, the transcript this endpoint derived, and a signature that
+/// verifies under that role's own key. The status's `voted` booleans and its
+/// `publication` are claims of the registrar and prove neither.
+#[must_use]
+pub fn approvals(status: &StatusReply, derived: &Derived) -> [bool; 2] {
+    let Some(presenter) = status.presenter else {
+        return [false, false];
+    };
+    let check = |role: Role, key: PublicKey, vote: &Option<Vote>| {
+        vote.as_ref().is_some_and(|vote| {
+            vote.role == role
+                && vote.transcript.0 == derived.transcript
+                && verify(
+                    &key,
+                    &vote_message(role, &vote.transcript.0),
+                    &vote.signature,
+                )
+        })
+    };
+    [
+        check(Role::Issuer, status.issuer, &status.votes[0]),
+        check(Role::Presenter, presenter, &status.votes[1]),
+    ]
+}
+
 /// The registrar's routes, typed.
 pub struct PairApi {
     rendezvous: Rendezvous,

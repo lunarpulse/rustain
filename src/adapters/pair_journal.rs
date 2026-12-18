@@ -7,9 +7,13 @@
 //!   (`.rustain/p2p-pairing.json`). Every transition runs under the same
 //!   `p2p.json.lock` as manual `peer add` / `peer revoke`, so a finalizer and a
 //!   revoke are ordered by one serialization. Recovery runs first in every
-//!   transition: interrupted revokes complete before any finalizer, and an
-//!   accepted decision whose pin was interrupted is completed idempotently or,
-//!   if a revoke fenced it meanwhile, ended without a pin.
+//!   transition *except a revoke*, which fences first: interrupted revokes
+//!   complete before any finalizer, and an accepted decision whose pin was
+//!   interrupted is completed idempotently or, if a revoke fenced it meanwhile,
+//!   ended without a pin. A revoke resolves its target, records its fence
+//!   durably, then removes the pin **and** the pairing's persisted route, all
+//!   under the one lock, so nothing can re-pin between the decision and the
+//!   removal.
 //! * [`RegistrarStore`], the registrar's [`Registry`] (mint budget, ceremonies).
 //!
 //! An unreadable state file fails closed: nothing commits and nothing is
@@ -23,12 +27,14 @@ use crate::adapters::p2p_config::{
     P2pConfigWriteLock, load_workspace_p2p_config, pin_peer_locked, remove_peer_locked,
     write_config_atomically,
 };
+use crate::domain::models::PeerId;
 use crate::domain::models::{P2pConfigState, PinnedKey};
 use crate::domain::services::pairing::{
     CeremonyId, EndpointLedger, Fence, Grant, GrantState, LedgerRefusal, PreviousState, PublicKey,
     Registry,
 };
 use crate::domain::services::peer_admission::{PeerImportVerdict, peer_import_verdict};
+use crate::domain::services::peer_admission::{PeerRevokeVerdict, peer_revoke_verdict};
 use crate::infrastructure::paths::workspace_p2p_pairing_path;
 
 /// Why a journal transition did not happen.
@@ -43,6 +49,22 @@ pub enum JournalError {
     /// The state or the roster could not be written.
     #[error("pairing state could not be written: {0}")]
     Write(String),
+}
+
+/// What a revoke found and did under the roster lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevokeOutcome {
+    /// A pin (and its paired route) was removed.
+    Removed {
+        /// The alias that was pinned.
+        alias: String,
+        /// Its identity, when the pin had one.
+        peer: Option<PeerId>,
+    },
+    /// No pin matched at the moment of the fence; every matching grant is ended.
+    NothingRecorded,
+    /// The roster did not parse: nothing was fenced or removed.
+    RosterUnreadable(String),
 }
 
 /// One endpoint's pairing journal for a workspace.
@@ -97,12 +119,16 @@ impl PairJournal {
         }
         let result = step(&mut ledger);
         if ledger != before {
-            let body = serde_json::to_string_pretty(&ledger)
-                .map_err(|error| JournalError::Write(error.to_string()))?;
-            write_config_atomically(&self.path, ".p2p-pairing-", &format!("{body}\n"))
-                .map_err(JournalError::Write)?;
+            self.save(&ledger)?;
         }
         result
+    }
+
+    fn save(&self, ledger: &EndpointLedger) -> Result<(), JournalError> {
+        let body = serde_json::to_string_pretty(ledger)
+            .map_err(|error| JournalError::Write(error.to_string()))?;
+        write_config_atomically(&self.path, ".p2p-pairing-", &format!("{body}\n"))
+            .map_err(JournalError::Write)
     }
 
     /// Interrupted revokes first, then interrupted pin staging.
@@ -111,39 +137,58 @@ impl PairJournal {
         ledger: &mut EndpointLedger,
         lock: &P2pConfigWriteLock,
     ) -> Result<(), JournalError> {
-        for fence in ledger.revoking().to_vec() {
-            self.remove_covered_pin(&fence, lock)?;
-            ledger.revoke_done(fence.generation);
-        }
+        self.settle_revokes(ledger, lock)?;
         for grant in ledger.committing() {
             self.stage_pin(ledger, &grant, lock)?;
         }
         Ok(())
     }
 
-    /// Remove the pin a revoke covers, if it is still there.
-    fn remove_covered_pin(
+    /// Finish every owed revoke, oldest first, saving after each so a crash
+    /// between two never repeats or loses one.
+    fn settle_revokes(
         &self,
-        fence: &Fence,
+        ledger: &mut EndpointLedger,
         lock: &P2pConfigWriteLock,
     ) -> Result<(), JournalError> {
+        for fence in ledger.revoking().to_vec() {
+            self.retire(&fence, lock)?;
+            ledger.revoke_done(fence.generation);
+            self.save(ledger)?;
+        }
+        Ok(())
+    }
+
+    /// Retire what a revoke covers: every pin it names (the pin first, so the
+    /// route is inert the moment trust is gone) and then the route the pairing
+    /// persisted for each of those aliases.
+    fn retire(&self, fence: &Fence, lock: &P2pConfigWriteLock) -> Result<(), JournalError> {
         let peers = match load_workspace_p2p_config(&self.config_path) {
-            P2pConfigState::Absent => return Ok(()),
+            P2pConfigState::Absent => Vec::new(),
             P2pConfigState::Malformed { reason } => return Err(JournalError::Unreadable(reason)),
             P2pConfigState::Present(peers) => peers,
         };
-        let covered = peers.iter().find(|peer| {
-            fence.alias.as_deref() == Some(peer.id.as_str())
-                || peer
-                    .pinned_identity()
-                    .is_some_and(|id| fence.peer.as_deref() == Some(id.as_str()))
-        });
-        match covered {
-            Some(peer) => {
-                remove_peer_locked(&self.config_path, &peer.id, lock).map_err(JournalError::Write)
-            }
-            None => Ok(()),
+        let mut aliases: Vec<String> = peers
+            .iter()
+            .filter(|peer| {
+                fence.alias.as_deref() == Some(peer.id.as_str())
+                    || peer
+                        .pinned_identity()
+                        .is_some_and(|id| fence.peer.as_deref() == Some(id.as_str()))
+            })
+            .map(|peer| peer.id.clone())
+            .collect();
+        for alias in &aliases {
+            remove_peer_locked(&self.config_path, alias, lock).map_err(JournalError::Write)?;
         }
+        aliases.extend(fence.alias.clone());
+        aliases.sort();
+        aliases.dedup();
+        for alias in &aliases {
+            crate::adapters::p2p_reach::clear_paired_reach_locked(&self.reach_path, alias, lock)
+                .map_err(JournalError::Write)?;
+        }
+        Ok(())
     }
 
     /// Pin an accepted grant (idempotent), or end it if the roster now refuses
@@ -160,13 +205,15 @@ impl PairJournal {
         let config = load_workspace_p2p_config(&self.config_path);
         match peer_import_verdict(&grant.alias, &key, &config) {
             PeerImportVerdict::Pin | PeerImportVerdict::AlreadyPinned => {
+                // The route goes first and is inert without its pin (the dial map
+                // joins reach to a pin on the very endpoint the route names). The
+                // pin, the step that admits the peer, is last: whatever is
+                // interrupted before it leaves nobody admitted, and a grant is
+                // `Committed` (paired and reachable) only when both are persisted.
+                // The next recovery repeats both idempotently.
+                self.stage_route(grant, lock)?;
                 pin_peer_locked(&self.config_path, &grant.alias, &key, lock)
                     .map_err(JournalError::Write)?;
-                // The route is staged with the pin, in the same critical section: a
-                // grant is `Committed` (paired and reachable) only when both are
-                // persisted. An interrupted stage leaves it `Committing`, and the
-                // next recovery repeats both idempotently.
-                self.stage_route(grant, lock)?;
                 ledger.finish_commit(&grant.ceremony);
             }
             PeerImportVerdict::RefuseUnreadable { reason } => {
@@ -186,16 +233,11 @@ impl PairJournal {
         if let Some(relay) = &grant.relay {
             let address = crate::adapters::iroh::relay_only_address(&grant.key.0, relay)
                 .map_err(|error| JournalError::Write(error.to_string()))?;
-            let peer = crate::domain::models::PeerId::from_public_key(&grant.key.0)
-                .map_err(|error| JournalError::Write(error.to_string()))?;
-            crate::adapters::p2p_reach::record_peer_reach_locked(
+            crate::adapters::p2p_reach::stage_paired_reach_locked(
                 &self.reach_path,
-                &self.config_path,
                 &grant.alias,
-                &peer,
                 &address,
                 chrono::Utc::now().timestamp(),
-                true,
                 lock,
             )
             .map_err(JournalError::Write)?;
@@ -274,9 +316,10 @@ impl PairJournal {
     }
 
     /// A revoke by `alias` and/or peer identity: advance the generation and end
-    /// every covered live grant, **before** the pin is removed and whether or not
-    /// one exists. `Ok(None)` and no file touched when this workspace never
-    /// paired.
+    /// every covered grant, **before** the pin is removed and whether or not one
+    /// exists. Recovery does **not** run first: it would stage the very pin this
+    /// fence exists to refuse. `Ok(None)` and no file touched when this workspace
+    /// never paired.
     pub fn fence_revoke(
         &self,
         alias: Option<&str>,
@@ -285,7 +328,41 @@ impl PairJournal {
         if !self.exists() {
             return Ok(None);
         }
-        self.transact(true, |ledger| Ok(Some(ledger.revoke(alias, peer))))
+        self.transact(false, |ledger| Ok(Some(ledger.revoke(alias, peer))))
+    }
+
+    /// The whole revoke of `target` (an alias or a peer identity) under one roster
+    /// lock: resolve what is pinned **now**, record the fence durably before
+    /// anything is removed (so no recorded grant can pin it afterwards), then
+    /// remove the pin and the pairing's persisted route and mark the removal done.
+    /// A crash anywhere leaves the removal owed and the fence in place; the next
+    /// transition completes it before any finalizer.
+    pub fn revoke(&self, target: &str) -> Result<RevokeOutcome, JournalError> {
+        let lock = P2pConfigWriteLock::acquire(&self.config_path).map_err(JournalError::Write)?;
+        let mut ledger = self.load()?;
+        let (outcome, alias, peer) =
+            match peer_revoke_verdict(target, &load_workspace_p2p_config(&self.config_path)) {
+                PeerRevokeVerdict::Remove { alias, peer_id } => (
+                    RevokeOutcome::Removed {
+                        alias: alias.clone(),
+                        peer: peer_id.clone(),
+                    },
+                    alias,
+                    peer_id,
+                ),
+                PeerRevokeVerdict::NothingRecorded => (
+                    RevokeOutcome::NothingRecorded,
+                    target.to_owned(),
+                    PeerId::parse(target).ok(),
+                ),
+                PeerRevokeVerdict::RefuseUnreadable { reason } => {
+                    return Ok(RevokeOutcome::RosterUnreadable(reason));
+                }
+            };
+        ledger.revoke(Some(&alias), peer.as_ref().map(PeerId::as_str));
+        self.save(&ledger)?;
+        self.settle_revokes(&mut ledger, &lock)?;
+        Ok(outcome)
     }
 
     /// The requested pin is gone: the revoke is no longer owed. Does not run
@@ -805,6 +882,61 @@ mod route_tests {
         f.journal.recover().unwrap();
         assert!(f.journal.is_paired("srv"));
         assert!(f.dialable(3, &RelaySet::empty()));
+    }
+
+    /// SEC-B-02: the route is staged before the pin can be visible. A route that
+    /// cannot be written leaves nobody admitted (the roster has no pin), not an
+    /// admitted peer with an unfinished pairing.
+    #[test]
+    fn a_route_that_cannot_be_staged_leaves_nobody_admitted() {
+        let f = Fixture::new();
+        std::fs::create_dir_all(f.reach_path().parent().unwrap()).unwrap();
+        std::fs::write(f.reach_path(), "not json").unwrap();
+        f.journal
+            .begin_pending_routed(id(1), "srv", key_bytes(3), Some(RELAY.to_owned()))
+            .unwrap();
+        assert!(f.journal.commit(&id(1)).is_err());
+        let admitted = match load_workspace_p2p_config(&f.config_path()) {
+            P2pConfigState::Present(peers) => {
+                peers.iter().any(|peer| peer.pinned_identity().is_some())
+            }
+            _ => false,
+        };
+        assert!(
+            !admitted,
+            "a peer was admitted while its pairing was unresolved"
+        );
+    }
+
+    /// A route agreed for one key is not dialable for another key pinned later
+    /// under the same alias (SEC-B-03 / CE-05).
+    #[test]
+    fn a_paired_route_is_not_dialable_for_another_key_under_the_same_alias() {
+        let f = Fixture::new();
+        f.journal
+            .begin_pending_routed(id(1), "srv", key_bytes(3), Some(RELAY.to_owned()))
+            .unwrap();
+        f.journal.commit(&id(1)).unwrap();
+        remove_peer_from_workspace_config(&f.config_path(), "srv").unwrap();
+        crate::adapters::p2p_config::pin_peer_in_workspace_config(
+            &f.config_path(),
+            "srv",
+            &PinnedKey::parse(
+                "EdDSA",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key_bytes(5).0),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !f.dialable(5, &RelaySet::empty()),
+            "another key inherited the route"
+        );
+        assert!(
+            !f.dialable(3, &RelaySet::empty()),
+            "no pin for the routed key"
+        );
     }
 
     #[test]

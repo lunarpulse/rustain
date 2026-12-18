@@ -32,6 +32,15 @@ pub enum ProbeReport {
         /// How the challenge travelled.
         path: PathObservation,
     },
+    /// A matched, authenticated answer from a **paired** peer, but not over the
+    /// relay the pairing agreed (a direct path, another relay, or one that could
+    /// not be identified). Reach through the agreed route is not shown.
+    OffRoute {
+        /// The relay(s) the pairing agreed, as saved.
+        expected: String,
+        /// How the challenge actually travelled.
+        path: PathObservation,
+    },
     /// The peer answered that it does not admit this host.
     NotAdmitted,
     /// The peer is over its probe rate.
@@ -64,6 +73,12 @@ pub fn probe_text(alias: &str, report: &ProbeReport) -> String {
     match report {
         ProbeReport::Reached { rtt_ms, path } => format!(
             "{alias} is reachable: it answered a probe in {rtt_ms} ms. {} No message was sent.",
+            ping_path_text(path)
+        ),
+        ProbeReport::OffRoute { expected, path } => format!(
+            "{alias} answered a probe, but not through the relay agreed when you paired \
+             ({}). {} Reach through the paired relay is not shown. No message was sent.",
+            sanitize_for_terminal(expected),
             ping_path_text(path)
         ),
         ProbeReport::NotAdmitted => {
@@ -129,6 +144,10 @@ mod tests {
         assert!(!reached.failed());
         for failure in [
             ProbeReport::NotAdmitted,
+            ProbeReport::OffRoute {
+                expected: "https://relay.example/".to_owned(),
+                path: PathObservation::Direct,
+            },
             ProbeReport::Busy,
             ProbeReport::NoReply,
             ProbeReport::Mismatch,

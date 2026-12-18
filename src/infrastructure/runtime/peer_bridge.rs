@@ -34,7 +34,7 @@ use crate::adapters::p2p_config::{
     load_workspace_p2p_config, pin_peer_in_workspace_config, remove_peer_from_workspace_config,
 };
 use crate::adapters::p2p_reach::record_peer_reach;
-use crate::adapters::pair_journal::PairJournal;
+use crate::adapters::pair_journal::{JournalError, PairJournal, RevokeOutcome};
 use crate::adapters::tui::decision_queue::{self, PendingPeerAdd};
 use crate::adapters::tui::state::TuiState;
 use crate::domain::models::{
@@ -116,7 +116,22 @@ pub(crate) async fn run_cli(action: &PeerAction) -> anyhow::Result<()> {
             // owner, with the ordinary message and consent semantics unchanged. No
             // fallback to an endpoint of this process: if the owner is not there,
             // nothing is sent.
-            if PairJournal::for_workspace(&workspace).is_paired(alias) {
+            // The route is decided by the durable current route authority (the
+            // persisted paired route), never by prunable history; an unreadable
+            // one in a workspace that has paired sends nothing.
+            let routing = crate::adapters::p2p_reach::owner_routing(
+                &crate::infrastructure::paths::workspace_p2p_reach_path(&workspace),
+                alias,
+                PairJournal::for_workspace(&workspace).exists(),
+            );
+            if let crate::adapters::p2p_reach::OwnerRouting::Unreadable(reason) = &routing {
+                anyhow::bail!(
+                    "Nothing was sent: this workspace has paired, and the saved routes could not \
+                     be read ({reason}). Fix .rustain/p2p-reach.json first; no second endpoint \
+                     was started."
+                );
+            }
+            if routing == crate::adapters::p2p_reach::OwnerRouting::Owner {
                 return run_cli_via_owner(
                     &workspace,
                     &config_path,
@@ -634,18 +649,26 @@ async fn run_cli_via_owner(
 
 /// Take a revoked peer's route back from the running owner, if there is one.
 ///
-/// Best effort and after the fact: the revoke is already effective (every frame
-/// re-reads the roster), so this only drops the route and any warm connection of
-/// this host's own. No owner running is not a failure.
-async fn drop_owner_route(workspace: &std::path::Path, peer: &PeerId) {
+/// After the fact: the revoke is already effective (every frame re-reads the
+/// roster), so this drops the route and any warm connection of this host's own. No
+/// owner running is not a failure. A running owner that could not do it is said
+/// aloud, so the operator is never told more than happened.
+async fn drop_owner_route(workspace: &std::path::Path, peer: &PeerId) -> Option<String> {
     let request = PeerOwnerRequest::RemoveRoute {
         peer: peer.as_str().to_owned(),
     };
-    let _ = tokio::time::timeout(
+    match tokio::time::timeout(
         std::time::Duration::from_secs(3),
         owner_call(workspace, request),
     )
-    .await;
+    .await
+    {
+        Ok(Ok(PeerOwnerOutcome::Done)) | Ok(Err(OwnerCallError::NoDaemon)) => None,
+        Ok(Ok(PeerOwnerOutcome::Refused { reason })) => Some(reason),
+        Ok(Ok(_)) => Some("the running daemon answered unexpectedly".to_owned()),
+        Ok(Err(OwnerCallError::Failed(reason))) => Some(reason),
+        Err(_) => Some("the running daemon did not answer in time".to_owned()),
+    }
 }
 
 /// Largest `--count` the transport owner accepts over its local IPC.
@@ -654,9 +677,13 @@ const OWNER_MAX_PING_COUNT: u32 = 1_000;
 /// Longest `--interval` the transport owner accepts over its local IPC, in ms.
 #[cfg(all(unix, feature = "p2p"))]
 const OWNER_MAX_INTERVAL_MS: u64 = 600_000;
-/// Owner requests served at once; more are refused, never queued.
+/// Probe and ping requests served at once; more are refused, never queued.
 #[cfg(all(unix, feature = "p2p"))]
 const OWNER_MAX_CONCURRENT: usize = 4;
+/// Route steps (stage, remove) served at once, from a pool of their own: a revoke
+/// must never wait behind, or be refused because of, long-running pings.
+#[cfg(all(unix, feature = "p2p"))]
+const OWNER_CONTROL_SLOTS: usize = 2;
 
 /// The running daemon's peer transport, as its local IPC drives it (Story 26.2,
 /// ADR-26-2-01 §5).
@@ -674,6 +701,7 @@ pub(crate) struct TransportOwner {
     workspace: std::path::PathBuf,
     signer: crate::adapters::rap::AgentSigner,
     slots: tokio::sync::Semaphore,
+    control: tokio::sync::Semaphore,
 }
 
 #[cfg(all(unix, feature = "p2p"))]
@@ -688,6 +716,7 @@ impl TransportOwner {
             workspace,
             signer,
             slots: tokio::sync::Semaphore::new(OWNER_MAX_CONCURRENT),
+            control: tokio::sync::Semaphore::new(OWNER_CONTROL_SLOTS),
         }
     }
 
@@ -706,6 +735,30 @@ impl TransportOwner {
                 reason: error.to_string(),
             })
         })
+    }
+
+    /// Whether the saved routes carry a confirmed pairing's route for `alias`.
+    async fn has_paired_route(&self, alias: &str) -> bool {
+        let reach = crate::infrastructure::paths::workspace_p2p_reach_path(&self.workspace);
+        let alias = alias.to_owned();
+        tokio::task::spawn_blocking(move || {
+            crate::adapters::p2p_reach::owner_routing(&reach, &alias, true)
+                == crate::adapters::p2p_reach::OwnerRouting::Owner
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// Whether the roster admits `peer` right now.
+    async fn still_admitted(&self, peer: &PeerId) -> bool {
+        let workspace = self.workspace.clone();
+        let peer = peer.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::adapters::p2p_config::peer_dial_verdict_from_workspace(&workspace, &peer)
+                == crate::domain::services::peer_dial::PeerDialVerdict::Admit
+        })
+        .await
+        .unwrap_or(true)
     }
 
     /// Persisted route to live route: stage it unless this transport already holds
@@ -743,11 +796,38 @@ impl TransportOwner {
                 failed: true,
             };
         }
+        // A paired peer is reached over the relay the pairing agreed, and a probe
+        // proves reach through that relay or nothing: a direct path or another relay
+        // is reported as exactly that. An ordinary peer keeps the ordinary report.
+        let paired = {
+            let reach = crate::infrastructure::paths::workspace_p2p_reach_path(&self.workspace);
+            let alias = alias.to_owned();
+            tokio::task::spawn_blocking(move || {
+                crate::adapters::p2p_reach::owner_routing(&reach, &alias, true)
+                    == crate::adapters::p2p_reach::OwnerRouting::Owner
+            })
+            .await
+            .unwrap_or(false)
+        };
+        let agreed = self.transport.route_relays(&peer);
         let report = match self.transport.probe(&peer).await {
-            Ok(outcome) => ProbeReport::Reached {
-                rtt_ms: outcome.rtt.as_millis(),
-                path: outcome.path,
-            },
+            Ok(outcome) => {
+                let on_agreed_relay = matches!(
+                    &outcome.path,
+                    crate::domain::models::PathObservation::Relayed { host } if agreed.contains(host)
+                );
+                if !paired || on_agreed_relay {
+                    ProbeReport::Reached {
+                        rtt_ms: outcome.rtt.as_millis(),
+                        path: outcome.path,
+                    }
+                } else {
+                    ProbeReport::OffRoute {
+                        expected: agreed.join(", "),
+                        path: outcome.path,
+                    }
+                }
+            }
             Err(ProbeFailure::NotAdmitted) => ProbeReport::NotAdmitted,
             Err(ProbeFailure::Busy) => ProbeReport::Busy,
             Err(ProbeFailure::Outstanding) => ProbeReport::Outstanding,
@@ -812,8 +892,18 @@ impl TransportOwner {
 #[cfg(all(unix, feature = "p2p"))]
 #[async_trait::async_trait]
 impl crate::adapters::daemon::server::PeerOwnerPort for TransportOwner {
+    fn principal(&self) -> Option<PeerId> {
+        Some(self.signer.identity().peer_id.clone())
+    }
+
     async fn handle(&self, request: PeerOwnerRequest) -> PeerOwnerOutcome {
-        let Ok(_slot) = self.slots.try_acquire() else {
+        let pool = match request {
+            PeerOwnerRequest::Probe { .. } | PeerOwnerRequest::Ping { .. } => &self.slots,
+            PeerOwnerRequest::StageRoute { .. } | PeerOwnerRequest::RemoveRoute { .. } => {
+                &self.control
+            }
+        };
+        let Ok(_slot) = pool.try_acquire() else {
             return PeerOwnerOutcome::Refused {
                 reason: "The transport owner is busy with other requests. Nothing was sent; try \
                          again in a moment."
@@ -828,6 +918,13 @@ impl crate::adapters::daemon::server::PeerOwnerPort for TransportOwner {
                 interval_ms,
             } => self.ping(&alias, count, interval_ms).await,
             PeerOwnerRequest::StageRoute { alias } => match self.resolve(&alias).await {
+                // Only a durable grant is reconciled: an alias with no confirmed
+                // pairing route is not a thing this request can stage.
+                Ok(_) if !self.has_paired_route(&alias).await => PeerOwnerOutcome::Refused {
+                    reason: format!(
+                        "{alias} has no confirmed pairing route on file; nothing was staged."
+                    ),
+                },
                 Ok((peer, address)) => match self.ensure_route(&peer, &address, true).await {
                     Ok(()) => {
                         // A host that has just paired answers probes from here on
@@ -846,6 +943,11 @@ impl crate::adapters::daemon::server::PeerOwnerPort for TransportOwner {
                 },
             },
             PeerOwnerRequest::RemoveRoute { peer } => match PeerId::parse(&peer) {
+                Ok(peer) if self.still_admitted(&peer).await => PeerOwnerOutcome::Refused {
+                    reason: "That peer is still pinned; a route is withdrawn only after its \
+                             revoke."
+                        .to_owned(),
+                },
                 Ok(peer) => {
                     self.transport.remove_route(&peer).await;
                     PeerOwnerOutcome::Done
@@ -1146,6 +1248,10 @@ pub(crate) async fn send_ping_over(
         anyhow::bail!("peer ping could not dial");
     }
 
+    // For a batch the transport owner runs, the grant it started under is
+    // re-judged before every later frame: a revoke, a removed route or a replaced
+    // one ends the batch there. (A CLI's own endpoint lives and dies with its call.)
+    let route_at_start = transport.route_generation(peer_id);
     let mut position = FeedPosition::start();
     let mut guided_retry_spent = false;
     let mut accepted = 0u32;
@@ -1156,6 +1262,20 @@ pub(crate) async fn send_ping_over(
     'frames: for frame_index in 1..=count {
         if frame_index > 1 && !interval.is_zero() {
             tokio::time::sleep(interval).await;
+        }
+        if frame_index > 1
+            && !own_transport
+            && !batch_still_trusted(transport, workspace, peer_id, route_at_start).await
+        {
+            stop = Some(rows::ping_partial_text(
+                alias,
+                peer_id,
+                accepted,
+                count,
+                frame_index.saturating_sub(1),
+                "the pairing was revoked or its route changed, so nothing further was sent",
+            ));
+            break 'frames;
         }
         for attempt in 1..=2u32 {
             let now_ms = crate::domain::clock::Clock::wall_now_ms(
@@ -1301,6 +1421,26 @@ pub(crate) async fn send_ping_over(
         anyhow::bail!("peer ping did not complete every frame");
     }
     Ok(())
+}
+
+/// Whether a batch the transport owner is running may send its next frame: the
+/// peer is still pinned right now and the route it started under is still the
+/// current one.
+#[cfg(feature = "p2p")]
+async fn batch_still_trusted(
+    transport: &crate::adapters::iroh::IrohPeerTransport,
+    workspace: &std::path::Path,
+    peer: &PeerId,
+    route_at_start: Option<u64>,
+) -> bool {
+    let (workspace, presented) = (workspace.to_path_buf(), peer.clone());
+    let admitted = tokio::task::spawn_blocking(move || {
+        crate::adapters::p2p_config::peer_dial_verdict_from_workspace(&workspace, &presented)
+            == crate::domain::services::peer_dial::PeerDialVerdict::Admit
+    })
+    .await
+    .unwrap_or(false);
+    admitted && route_at_start.is_some() && transport.route_generation(peer) == route_at_start
 }
 
 /// Append the outbound frame-attempt record (D10).
@@ -1459,6 +1599,12 @@ pub(crate) async fn record_key_mismatch(
 }
 
 /// Journal a revocation, then remove the entry. Durable-first.
+///
+/// In a workspace that has paired, the removal is one locked journal transaction
+/// ([`PairJournal::revoke`]): the target is resolved against the roster **as it is
+/// under the lock** (never a snapshot taken before it), the fence is durable before
+/// anything is removed, and the pin and the pairing's saved route go together. A
+/// workspace that never paired takes the original path, byte for byte.
 pub(crate) async fn revoke_peer(
     workspace: &std::path::Path,
     config_path: &std::path::Path,
@@ -1466,113 +1612,169 @@ pub(crate) async fn revoke_peer(
 ) -> PeerOutcome {
     let config = load_workspace_p2p_config(config_path);
     let journal = PairJournal::for_workspace(workspace);
-    let (alias, peer_id) = match peer_revoke_verdict(target, &config) {
-        PeerRevokeVerdict::Remove { alias, peer_id } => (alias, peer_id),
-        PeerRevokeVerdict::NothingRecorded => {
-            // Even with no pin, a pairing still waiting to commit for this alias or
-            // peer must never regrant it afterwards (Story 26.2, ADR §5).
-            let note = fence_pending_grants(&journal, Some(target), PeerId::parse(target).ok());
-            if let Some(generation) = note.generation {
-                // No pin to remove: the revoke is complete once fenced.
-                let _ = journal.finish_revoke(generation);
-            }
-            return PeerOutcome {
-                text: format!("{}{}", revoke::nothing_recorded_text(target), note.text),
-                failed: false,
-                event: None,
-            };
-        }
-        PeerRevokeVerdict::RefuseUnreadable { reason } => {
-            return PeerOutcome {
-                text: revoke::unreadable_text(&reason),
-                failed: true,
-                event: None,
-            };
-        }
-    };
-    let event = RoomEvent::PeerAdmissionRecorded {
-        alias: alias.clone(),
-        peer: peer_id.clone(),
-        outcome: PeerAdmissionOutcome::Revoked,
-    };
-    if let Err(error) = append_room_event(workspace, &event).await {
+    let verdict = peer_revoke_verdict(target, &config);
+    if let PeerRevokeVerdict::RefuseUnreadable { reason } = &verdict {
         return PeerOutcome {
-            text: format!(
-                "Refusing to revoke: the durable record could not be written ({error}). \
-                 Nothing was changed — the peer is still admitted."
-            ),
+            text: revoke::unreadable_text(reason),
             failed: true,
             event: None,
         };
     }
-    // The generation advances first, durably: from here no pairing recorded
-    // earlier for this alias or peer can pin it, even if the removal below is
-    // interrupted. The removal stays owed (and is finished on the next journal
-    // transition) until it is recorded as done.
-    let fence = fence_pending_grants(&journal, Some(alias.as_str()), peer_id.clone());
-    if let Err(error) = remove_peer_from_workspace_config(config_path, &alias) {
-        return PeerOutcome {
-            text: format!(
-                "The revocation was recorded but .rustain/p2p.json could not be updated \
-                 ({error}). This peer is STILL admitted. Re-run once the file is writable."
-            ),
-            failed: true,
-            event: Some(event),
+    // Durable-first: the record precedes the removal it describes.
+    let mut event = None;
+    if let PeerRevokeVerdict::Remove { alias, peer_id } = &verdict {
+        match record_revocation(workspace, alias, peer_id).await {
+            Ok(recorded) => event = Some(recorded),
+            Err(text) => {
+                return PeerOutcome {
+                    text,
+                    failed: true,
+                    event: None,
+                };
+            }
+        }
+    }
+    if !journal.exists() {
+        return match verdict {
+            PeerRevokeVerdict::Remove { alias, peer_id } => {
+                if let Err(error) = remove_peer_from_workspace_config(config_path, &alias) {
+                    return PeerOutcome {
+                        text: format!(
+                            "The revocation was recorded but .rustain/p2p.json could not be \
+                             updated ({error}). This peer is STILL admitted. Re-run once the \
+                             file is writable."
+                        ),
+                        failed: true,
+                        event,
+                    };
+                }
+                PeerOutcome {
+                    text: rows::revocation_text(&alias, peer_id.as_ref()),
+                    failed: false,
+                    event,
+                }
+            }
+            _ => PeerOutcome {
+                text: revoke::nothing_recorded_text(target),
+                failed: false,
+                event: None,
+            },
         };
     }
-    if let Some(generation) = fence.generation {
-        let _ = journal.finish_revoke(generation);
-    }
-    // The pin is gone, so admission already refuses; now this host's own route and
-    // warm connection go too. Only when this workspace ever paired: a legacy
-    // revoke reaches for no daemon.
-    if journal.exists()
-        && let Some(peer) = peer_id.as_ref()
-    {
-        drop_owner_route(workspace, peer).await;
-    }
-    PeerOutcome {
-        text: format!(
-            "{}{}",
-            rows::revocation_text(&alias, peer_id.as_ref()),
-            fence.text
-        ),
-        failed: false,
-        event: Some(event),
-    }
-}
-
-/// What fencing the pairing journal came to.
-struct Fenced {
-    /// The generation to mark done once the pin is gone; `None` when this
-    /// workspace never paired (nothing to fence, nothing touched).
-    generation: Option<u64>,
-    /// A disclosure to append when the journal could not be fenced.
-    text: String,
-}
-
-/// Advance the pairing journal's generation for a revoke by alias and/or peer.
-///
-/// An unreadable journal does not block a revoke (removing trust must always be
-/// possible), but it is said aloud: pairings recorded there stay unable to
-/// commit until it is repaired.
-fn fence_pending_grants(
-    journal: &PairJournal,
-    alias: Option<&str>,
-    peer: Option<PeerId>,
-) -> Fenced {
-    match journal.fence_revoke(alias, peer.as_ref().map(PeerId::as_str)) {
-        Ok(generation) => Fenced {
-            generation,
-            text: String::new(),
+    match journal.revoke(target) {
+        Ok(RevokeOutcome::Removed { alias, peer }) => {
+            // A pin that appeared after the first look (a crashed commit finished
+            // by the recovery of this very revoke's predecessors) is removed too,
+            // and is recorded like any other revocation.
+            if event.is_none() {
+                event = record_revocation(workspace, &alias, &peer).await.ok();
+            }
+            // The pin is gone, so admission already refuses; now this host's own
+            // route and warm connection go too.
+            let mut text = rows::revocation_text(&alias, peer.as_ref());
+            if let Some(peer) = peer.as_ref()
+                && let Some(reason) = drop_owner_route(workspace, peer).await
+            {
+                text.push_str(&format!(
+                    "\nThe running daemon did not drop its live route ({reason}). The peer is \
+                     no longer admitted; the route goes at the daemon's next restart."
+                ));
+            }
+            PeerOutcome {
+                text,
+                failed: false,
+                event,
+            }
+        }
+        Ok(RevokeOutcome::NothingRecorded) => PeerOutcome {
+            text: revoke::nothing_recorded_text(target),
+            failed: false,
+            event: None,
         },
-        Err(error) => Fenced {
-            generation: None,
-            text: format!(
+        Ok(RevokeOutcome::RosterUnreadable(reason)) => PeerOutcome {
+            text: revoke::unreadable_text(&reason),
+            failed: true,
+            event: None,
+        },
+        Err(JournalError::Unreadable(error)) => {
+            // An unreadable journal never blocks a revoke (removing trust must
+            // always be possible); it is said aloud: pairings still waiting stay
+            // refused until it is repaired.
+            let note = format!(
                 "\nPairing state could not be updated ({error}); pairings still waiting stay \
                  refused until it is repaired."
-            ),
-        },
+            );
+            match verdict {
+                PeerRevokeVerdict::Remove { alias, peer_id } => {
+                    if let Err(error) = remove_peer_from_workspace_config(config_path, &alias) {
+                        return PeerOutcome {
+                            text: format!(
+                                "The revocation was recorded but .rustain/p2p.json could not be \
+                                 updated ({error}). This peer is STILL admitted. Re-run once \
+                                 the file is writable."
+                            ),
+                            failed: true,
+                            event,
+                        };
+                    }
+                    PeerOutcome {
+                        text: format!("{}{note}", rows::revocation_text(&alias, peer_id.as_ref())),
+                        failed: false,
+                        event,
+                    }
+                }
+                _ => PeerOutcome {
+                    text: format!("{}{note}", revoke::nothing_recorded_text(target)),
+                    failed: false,
+                    event: None,
+                },
+            }
+        }
+        Err(error) => {
+            // The fence may be recorded and the removal still owed. Say which
+            // half stands, from the roster as it is now.
+            let still_pinned = matches!(
+                peer_revoke_verdict(target, &load_workspace_p2p_config(config_path)),
+                PeerRevokeVerdict::Remove { .. }
+            );
+            let text = if still_pinned {
+                format!(
+                    "The revocation was recorded but it could not be completed ({error}). This \
+                     peer is STILL admitted. Re-run once the files are writable."
+                )
+            } else {
+                format!(
+                    "The peer is no longer admitted, but the saved route of its pairing could \
+                     not be removed yet ({error}). It is inert without the pin and will be \
+                     removed by the next pairing command; re-run `peer revoke` to retry now."
+                )
+            };
+            PeerOutcome {
+                text,
+                failed: still_pinned,
+                event,
+            }
+        }
+    }
+}
+
+/// Append the room-journal record of a revocation.
+async fn record_revocation(
+    workspace: &std::path::Path,
+    alias: &str,
+    peer: &Option<PeerId>,
+) -> Result<RoomEvent, String> {
+    let event = RoomEvent::PeerAdmissionRecorded {
+        alias: alias.to_owned(),
+        peer: peer.clone(),
+        outcome: PeerAdmissionOutcome::Revoked,
+    };
+    match append_room_event(workspace, &event).await {
+        Ok(()) => Ok(event),
+        Err(error) => Err(format!(
+            "Refusing to revoke: the durable record could not be written ({error}). \
+             Nothing was changed — the peer is still admitted."
+        )),
     }
 }
 
@@ -2131,6 +2333,103 @@ mod tests {
         .expect("the test must finish in bounded time");
     }
 
+    /// CE-02 / SEC-B-01: a commit was accepted (`Committing`) and the process died
+    /// before the pin. The operator revokes by alias or by key. The revoke must beat
+    /// the recovery that would stage the pin, and must report only what is true.
+    #[tokio::test]
+    async fn revoke_during_a_crashed_commit_leaves_nothing_pinned() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            let srv_peer = PeerId::from_public_key(&key_bytes(3).0).unwrap();
+            for target in ["srv", srv_peer.as_str()] {
+                let workspace = tempfile::tempdir().expect("workspace");
+                let config_path = workspace_p2p_config_path(workspace.path());
+                let journal = PairJournal::for_workspace(workspace.path());
+                journal
+                    .begin_pending(ceremony(1), "srv", key_bytes(3))
+                    .unwrap();
+                journal.stage_commit(&ceremony(1)).unwrap();
+
+                let outcome = revoke_peer(workspace.path(), &config_path, target).await;
+                assert!(!outcome.failed, "{}", outcome.text);
+                let pinned = |config: crate::domain::models::P2pConfigState| match config {
+                    crate::domain::models::P2pConfigState::Present(peers) => peers
+                        .iter()
+                        .filter(|peer| peer.pinned_identity().is_some())
+                        .count(),
+                    _ => 0,
+                };
+                assert_eq!(
+                    pinned(load_workspace_p2p_config(&config_path)),
+                    0,
+                    "{target}: the revoke left the peer pinned"
+                );
+                // Neither a restart's recovery nor the late decision brings it back.
+                let restarted = PairJournal::for_workspace(workspace.path());
+                restarted.recover().unwrap();
+                assert!(restarted.commit(&ceremony(1)).is_err());
+                assert_eq!(pinned(load_workspace_p2p_config(&config_path)), 0);
+            }
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
+
+    /// SEC-B-03 / CE-05: a revoke retires the route the pairing saved and ends the
+    /// pairing, so putting the same alias and key back by hand does not revive it.
+    #[cfg(feature = "p2p")]
+    #[tokio::test]
+    async fn revoke_retires_the_saved_route_and_the_pairing() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            let workspace = tempfile::tempdir().expect("workspace");
+            let config_path = workspace_p2p_config_path(workspace.path());
+            let reach_path =
+                crate::infrastructure::paths::workspace_p2p_reach_path(workspace.path());
+            let journal = PairJournal::for_workspace(workspace.path());
+            journal
+                .begin_pending_routed(
+                    ceremony(1),
+                    "srv",
+                    key_bytes(3),
+                    Some("https://relay.example/".to_owned()),
+                )
+                .unwrap();
+            journal.commit(&ceremony(1)).unwrap();
+            let owner = |alias| {
+                crate::adapters::p2p_reach::owner_routing(&reach_path, alias, journal.exists())
+            };
+            assert_eq!(
+                owner("srv"),
+                crate::adapters::p2p_reach::OwnerRouting::Owner
+            );
+
+            let outcome = revoke_peer(workspace.path(), &config_path, "srv").await;
+            assert!(!outcome.failed, "{}", outcome.text);
+            assert!(
+                !journal.is_paired("srv"),
+                "the pairing ended with the revoke"
+            );
+            assert_eq!(
+                owner("srv"),
+                crate::adapters::p2p_reach::OwnerRouting::Ordinary,
+                "no route authority remains"
+            );
+
+            // The same alias and key, put back by hand: no old relay exception.
+            pin_peer_in_workspace_config(&config_path, "srv", &test_key(3)).unwrap();
+            let map = crate::adapters::p2p_reach::peer_dial_map_from_workspace(
+                workspace.path(),
+                &crate::domain::models::RelaySet::empty(),
+            );
+            let id = test_key(3).peer_id().unwrap();
+            assert!(
+                map.get(&id).is_none(),
+                "a revoked pairing's route was revived"
+            );
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
+
     /// Off check: without pairing state the revoke is byte-for-byte what it was
     /// and creates nothing.
     #[tokio::test]
@@ -2407,6 +2706,169 @@ mod owner_tests {
             PeerOwnerOutcome::Rendered { text, failed } => (text, failed),
             other => panic!("expected rendered text, got {other:?}"),
         }
+    }
+
+    /// SEC-B-09: stage/remove reconcile durable state. An alias with no confirmed
+    /// pairing route is not staged, and a route is withdrawn only once its peer is
+    /// no longer pinned.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn route_steps_reconcile_durable_grants_and_do_not_obey_imperatives() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            let (a, b) = (host(1).await, host(2).await);
+            pin_peer_in_workspace_config(&a.config(), "b", &pin(2)).expect("a pins b");
+            let b_id = pin(2).peer_id().expect("peer id");
+            record_peer_reach(
+                &crate::infrastructure::paths::workspace_p2p_reach_path(a.dir.path()),
+                &a.config(),
+                "b",
+                &b_id,
+                &b.transport.local_address().expect("address"),
+                1,
+            )
+            .expect("reach");
+            let owner = a.owner(1);
+            // Pinned, reachable, but never paired: staging is refused.
+            let (text, _) = match owner
+                .handle(PeerOwnerRequest::StageRoute { alias: "b".into() })
+                .await
+            {
+                PeerOwnerOutcome::Refused { reason } => (reason, true),
+                other => panic!("expected a refusal, got {other:?}"),
+            };
+            assert!(text.contains("no confirmed pairing route"), "{text}");
+            assert!(!a.transport.has_route(&b_id));
+            // A live, still-pinned peer's route is not withdrawn on request.
+            a.transport
+                .stage_route(&b_id, &b.transport.local_address().expect("address"))
+                .await
+                .expect("stage");
+            match owner
+                .handle(PeerOwnerRequest::RemoveRoute {
+                    peer: b_id.as_str().to_owned(),
+                })
+                .await
+            {
+                PeerOwnerOutcome::Refused { reason } => {
+                    assert!(reason.contains("still pinned"), "{reason}");
+                }
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+            assert!(a.transport.has_route(&b_id));
+            // Once the pin is gone, the removal reconciles it.
+            crate::adapters::p2p_config::remove_peer_from_workspace_config(&a.config(), "b")
+                .expect("revoke");
+            assert!(matches!(
+                owner
+                    .handle(PeerOwnerRequest::RemoveRoute {
+                        peer: b_id.as_str().to_owned(),
+                    })
+                    .await,
+                PeerOwnerOutcome::Done
+            ));
+            assert!(!a.transport.has_route(&b_id));
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
+
+    /// SEC-B-11: a revoke's route removal has capacity of its own, however many
+    /// probes and pings occupy the others.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn route_removal_has_reserved_capacity_when_every_other_slot_is_busy() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            let a = host(1).await;
+            let owner = a.owner(1);
+            let _busy = owner
+                .slots
+                .try_acquire_many(u32::try_from(OWNER_MAX_CONCURRENT).unwrap())
+                .expect("fill every probe and ping slot");
+            let busy = owner
+                .handle(PeerOwnerRequest::Probe { alias: "b".into() })
+                .await;
+            assert!(
+                matches!(&busy, PeerOwnerOutcome::Refused { reason } if reason.contains("busy")),
+                "{busy:?}"
+            );
+            let gone = pin(2).peer_id().expect("peer id");
+            assert!(matches!(
+                owner
+                    .handle(PeerOwnerRequest::RemoveRoute {
+                        peer: gone.as_str().to_owned(),
+                    })
+                    .await,
+                PeerOwnerOutcome::Done
+            ));
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
+
+    /// SEC-B-11: a batch is re-judged before each later frame.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_batch_stops_when_the_peer_is_unpinned_or_the_route_is_replaced() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            let (a, b) = (host(1).await, host(2).await);
+            pin_peer_in_workspace_config(&a.config(), "b", &pin(2)).expect("a pins b");
+            let b_id = pin(2).peer_id().expect("peer id");
+            let address = b.transport.local_address().expect("address");
+            a.transport
+                .stage_route(&b_id, &address)
+                .await
+                .expect("stage");
+            let start = a.transport.route_generation(&b_id);
+            assert!(batch_still_trusted(&a.transport, a.dir.path(), &b_id, start).await);
+            // A replaced route ends the batch it started under.
+            a.transport
+                .stage_route(&b_id, &address)
+                .await
+                .expect("restage");
+            assert!(!batch_still_trusted(&a.transport, a.dir.path(), &b_id, start).await);
+            let start = a.transport.route_generation(&b_id);
+            // So does the revoke.
+            crate::adapters::p2p_config::remove_peer_from_workspace_config(&a.config(), "b")
+                .expect("revoke");
+            assert!(!batch_still_trusted(&a.transport, a.dir.path(), &b_id, start).await);
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
+
+    /// CE-06: for a paired peer, reach is claimed only over the relay the pairing
+    /// agreed. A direct path is reported as exactly that, not as reached.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_paired_probe_that_did_not_take_the_agreed_relay_is_not_reported_reached() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            let (a, b) = (host(1).await, host(2).await);
+            pin_peer_in_workspace_config(&b.config(), "a", &pin(1)).expect("b pins a");
+            b.transport.set_probe_gate(Arc::new(WorkspaceProbeGate::new(
+                b.dir.path().to_path_buf(),
+            )));
+            pin_peer_in_workspace_config(&a.config(), "b", &pin(2)).expect("a pins b");
+            let b_id = pin(2).peer_id().expect("peer id");
+            // A paired route (as a pairing stages it), but over a direct address.
+            let lock =
+                crate::adapters::p2p_config::P2pConfigWriteLock::acquire(&a.config()).unwrap();
+            crate::adapters::p2p_reach::stage_paired_reach_locked(
+                &crate::infrastructure::paths::workspace_p2p_reach_path(a.dir.path()),
+                "b",
+                &b.transport.local_address().expect("address"),
+                1,
+                &lock,
+            )
+            .expect("paired route");
+            drop(lock);
+            let (text, failed) = rendered(
+                a.owner(1)
+                    .handle(PeerOwnerRequest::Probe { alias: "b".into() })
+                    .await,
+            );
+            assert!(failed, "{text}");
+            assert!(!text.contains("is reachable:"), "{text}");
+            assert!(text.contains("not through the relay agreed"), "{text}");
+            let _ = b_id;
+        })
+        .await
+        .expect("the test must finish in bounded time");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -44,8 +44,9 @@ use crate::adapters::pair_wire::{
     VoteRequest,
 };
 use crate::domain::services::pairing::{
-    Ceremony, CeremonyId, Decision, Hex, MintRefusal, Phase, PublicKey, Refusal, RegistrarClock,
-    Registry, Role, cancel_message, claim_message, link_digest, mint_message, verify,
+    Ceremony, CeremonyId, ClockReading, Decision, Hex, MintRefusal, Phase, PublicKey, Refusal,
+    RegistrarClock, Registry, Role, cancel_message, claim_message, commitment_message, link_digest,
+    mint_message, verify, vote_message,
 };
 
 /// How long an issued nonce can be signed.
@@ -192,21 +193,34 @@ impl Registrar {
         })
     }
 
-    fn sweep(&self, state: &mut State) {
+    /// Abandon every claimed ceremony nobody has touched for [`LOST_SESSION`]. The
+    /// ceremonies it ended are returned so the caller can free their publisher
+    /// slots **after** it drops the state lock: the publisher is another process
+    /// and must never be waited on while this registrar's state is held.
+    fn sweep(&self, state: &mut State) -> Vec<CeremonyId> {
         let stale: Vec<String> = state
             .activity
             .iter()
             .filter(|(_, at)| at.elapsed() >= LOST_SESSION)
             .map(|(id, _)| id.clone())
             .collect();
+        let mut ended = Vec::new();
         for id in stale {
             state.activity.remove(&id);
+            state.secrets.remove(&id);
             if let Some(id) = id_of(&id) {
                 if let Some(ceremony) = state.registry.get_mut(&id) {
                     ceremony.abandon();
                 }
-                self.release(&id);
+                ended.push(id);
             }
+        }
+        ended
+    }
+
+    fn release_all(&self, ended: &[CeremonyId]) {
+        for id in ended {
+            self.release(id);
         }
     }
 
@@ -284,6 +298,10 @@ impl Registrar {
                 deadline: ceremony.deadline(),
                 link: Hex(link_digest(&secret)),
             };
+            // Normal operation keeps the registry (and every table keyed by a
+            // ceremony) bounded: ended and expired ceremonies are dropped together
+            // with their secrets, activity and publication entries.
+            Self::forget_ended(&mut state);
             // Saved before the link leaves: the budget charge survives a crash.
             if self.store.save(&state.registry).is_err() {
                 if let Some(ceremony) = state.registry.get_mut(&id) {
@@ -310,6 +328,26 @@ impl Registrar {
         })
     }
 
+    /// Drop every side-table entry whose ceremony the registry no longer holds or
+    /// has ended without a decision.
+    fn forget_ended(state: &mut State) {
+        let State {
+            registry,
+            secrets,
+            activity,
+            publication,
+            ..
+        } = state;
+        let live = |id: &str| {
+            id_of(id)
+                .and_then(|id| registry.peek(&id))
+                .is_some_and(|ceremony| !matches!(ceremony.phase(), Phase::Aborted(_)))
+        };
+        secrets.retain(|id, _| live(id));
+        activity.retain(|id, _| live(id));
+        publication.retain(|id, _| id_of(id).is_some_and(|id| registry.peek(&id).is_some()));
+    }
+
     fn claim(&self, request: &ClaimRequest) -> Reply4 {
         // Proof of the presented key comes first and burns nothing.
         let message = claim_message(
@@ -320,69 +358,105 @@ impl Registrar {
         if !verify(&request.presenter, &message, &request.signature) {
             return fail(403, ErrorCode::BadProof);
         }
-        let now = self.clock.now();
-        let mut state = self.state.lock();
-        self.sweep(&mut state);
-        // An unknown ceremony answers like a wrong secret: the ID is not an oracle.
-        let Some(ceremony) = state.registry.get_mut(&request.ceremony) else {
-            return fail(403, ErrorCode::BadLink);
+        let (reply, ended) = {
+            let mut state = self.state.lock();
+            let ended = self.sweep(&mut state);
+            // The clock is read here, inside the serialization that binds the
+            // presenter, not when the request arrived: a request that waited must
+            // not be judged on an old reading.
+            let now = self.clock.now();
+            // An unknown ceremony answers like a wrong secret: the ID is not an oracle.
+            let reply = match state.registry.get_mut(&request.ceremony) {
+                None => fail(403, ErrorCode::BadLink),
+                Some(ceremony) => {
+                    match ceremony.claim(&request.secret.0, request.presenter, &now) {
+                        Ok(()) => {
+                            let id = hex::encode(request.ceremony.0);
+                            state
+                                .secrets
+                                .insert(id.clone(), Zeroizing::new(request.secret.0));
+                            state.activity.insert(id, Instant::now());
+                            ok(&serde_json::json!({}))
+                        }
+                        Err(refusal) => of_refusal(refusal),
+                    }
+                }
+            };
+            (reply, ended)
         };
-        match ceremony.claim(&request.secret.0, request.presenter, &now) {
-            Ok(()) => {
-                let id = hex::encode(request.ceremony.0);
-                state
-                    .secrets
-                    .insert(id.clone(), Zeroizing::new(request.secret.0));
-                state.activity.insert(id, Instant::now());
-                ok(&serde_json::json!({}))
-            }
-            Err(refusal) => of_refusal(refusal),
-        }
+        self.release_all(&ended);
+        reply
     }
 
     /// Run `step` on a claimed ceremony, then decide and publish if both votes
-    /// are in. Refreshes the lost-session timer.
+    /// are in. Refreshes the lost-session timer. The clock is read under the state
+    /// lock, immediately before the step it judges.
     fn participate(
         &self,
         id: &CeremonyId,
-        step: impl FnOnce(&mut Ceremony) -> Result<(), Refusal>,
+        step: impl FnOnce(&mut Ceremony, &ClockReading) -> Result<(), Refusal>,
     ) -> Reply4 {
-        let now = self.clock.now();
-        let decided = {
+        let (outcome, ended) = {
             let mut state = self.state.lock();
-            self.sweep(&mut state);
-            let Some(ceremony) = state.registry.get_mut(id) else {
-                return fail(404, ErrorCode::Unknown);
-            };
-            if let Err(refusal) = step(ceremony) {
-                return of_refusal(refusal);
-            }
-            let both_voted = ceremony.votes().iter().all(Option::is_some);
-            let commit = if both_voted && ceremony.phase() == Phase::Comparing {
-                match ceremony.decide(&now) {
-                    Ok(Decision::Commit(_)) => true,
-                    Ok(Decision::AlreadyCommitted) => false,
-                    Err(refusal) => return of_refusal(refusal),
-                }
-            } else {
-                false
-            };
-            state.activity.insert(hex::encode(id.0), Instant::now());
-            if commit {
-                // Persist the decision BEFORE the publisher is asked to act.
-                if self.store.save(&state.registry).is_err() {
-                    return fail(503, ErrorCode::Unavailable);
-                }
-                state
-                    .publication
-                    .insert(hex::encode(id.0), Publication::Pending);
-            }
-            commit
+            let ended = self.sweep(&mut state);
+            let now = self.clock.now();
+            (self.participate_locked(&mut state, id, step, &now), ended)
         };
-        if decided {
-            self.publish(id);
+        self.release_all(&ended);
+        match outcome {
+            Ok(decided) => {
+                if decided {
+                    self.publish(id);
+                }
+                ok(&serde_json::json!({}))
+            }
+            Err(reply) => reply,
         }
-        ok(&serde_json::json!({}))
+    }
+
+    /// `Ok(true)` when this call made the decision (already durable).
+    fn participate_locked(
+        &self,
+        state: &mut State,
+        id: &CeremonyId,
+        step: impl FnOnce(&mut Ceremony, &ClockReading) -> Result<(), Refusal>,
+        now: &ClockReading,
+    ) -> Result<bool, Reply4> {
+        let Some(ceremony) = state.registry.get_mut(id) else {
+            return Err(fail(404, ErrorCode::Unknown));
+        };
+        step(ceremony, now).map_err(of_refusal)?;
+        let both_voted = ceremony.votes().iter().all(Option::is_some);
+        let mut before_decision = None;
+        let commit = if both_voted && ceremony.phase() == Phase::Comparing {
+            before_decision = Some(ceremony.clone());
+            match ceremony.decide(now) {
+                Ok(Decision::Commit(_)) => true,
+                Ok(Decision::AlreadyCommitted) => false,
+                Err(refusal) => return Err(of_refusal(refusal)),
+            }
+        } else {
+            false
+        };
+        if commit {
+            // Persist the decision BEFORE it is exposed or the publisher is asked to
+            // act. If it cannot be saved the ceremony goes back to `Comparing`: a
+            // status poll must never see (or publish) a decision with no durable
+            // record behind it, and the voters can retry.
+            if self.store.save(&state.registry).is_err() {
+                if let (Some(ceremony), Some(before)) =
+                    (state.registry.get_mut(id), before_decision)
+                {
+                    *ceremony = before;
+                }
+                return Err(fail(503, ErrorCode::Unavailable));
+            }
+            state
+                .publication
+                .insert(hex::encode(id.0), Publication::Pending);
+        }
+        state.activity.insert(hex::encode(id.0), Instant::now());
+        Ok(commit)
     }
 
     /// Ask the publisher to decide this ceremony from the evidence.
@@ -406,14 +480,20 @@ impl Registrar {
                 _ => Publication::Pending,
             },
             // The evidence did not survive a restart: only the publisher knows.
+            // Only an authoritative answer settles it. An unreachable or confused
+            // publisher is *unknown* (asked again on the next poll), never a refusal:
+            // an already published pair must not be reported refused by an outage.
             None => match self.link.call(&Request::Status { ceremony: *id }) {
                 Ok(Reply::State {
                     publication: Publication::Published,
                 }) => Publication::Published,
                 Ok(Reply::State {
-                    publication: Publication::Pending,
-                }) => Publication::Pending,
-                _ => Publication::Refused,
+                    publication: Publication::Refused,
+                })
+                | Ok(Reply::Refused {
+                    reason: PublishRefusal::Unknown,
+                }) => Publication::Refused,
+                _ => Publication::Pending,
             },
         };
         let mut state = self.state.lock();
@@ -426,12 +506,30 @@ impl Registrar {
 
     fn status(&self, request: &StatusRequest) -> Reply4 {
         let committed = {
-            let mut state = self.state.lock();
-            self.sweep(&mut state);
-            let Some(ceremony) = state.registry.peek(&request.ceremony) else {
-                return fail(404, ErrorCode::Unknown);
+            let (committed, ended) = {
+                let mut state = self.state.lock();
+                let ended = self.sweep(&mut state);
+                let Some(ceremony) = state.registry.peek(&request.ceremony) else {
+                    drop(state);
+                    self.release_all(&ended);
+                    return fail(404, ErrorCode::Unknown);
+                };
+                // A poll is a sign the pair is still there: it keeps a claimed
+                // ceremony alive (until its absolute deadline), so two people
+                // comparing words are not abandoned for not having sent a request.
+                if matches!(ceremony.phase(), Phase::Claimed | Phase::Comparing) {
+                    state
+                        .activity
+                        .insert(hex::encode(request.ceremony.0), Instant::now());
+                }
+                let committed = state
+                    .registry
+                    .peek(&request.ceremony)
+                    .is_some_and(|ceremony| ceremony.phase() == Phase::Committed);
+                (committed, ended)
             };
-            ceremony.phase() == Phase::Committed
+            self.release_all(&ended);
+            committed
         };
         if committed {
             let key = hex::encode(request.ceremony.0);
@@ -469,37 +567,49 @@ impl Registrar {
             openings: ceremony.openings(),
             transcript: ceremony.transcript().copied(),
             voted: [votes[0].is_some(), votes[1].is_some()],
+            votes,
             publication,
         })
     }
 
+    /// End a claimed ceremony on a participant's signed word, and say truthfully
+    /// whether that did anything. A decision that was already made stands (and
+    /// is answered as too late, never as an abort); a link nobody has claimed is
+    /// not touched (it stays usable and its registration stays).
     fn cancel(&self, request: &CancelRequest) -> Reply4 {
-        let mut state = self.state.lock();
-        let Some(ceremony) = state.registry.get_mut(&request.ceremony) else {
-            return fail(404, ErrorCode::Unknown);
+        let reply = {
+            let mut state = self.state.lock();
+            let Some(ceremony) = state.registry.get_mut(&request.ceremony) else {
+                return fail(404, ErrorCode::Unknown);
+            };
+            let key = match request.role {
+                Role::Issuer => Some(*ceremony.issuer()),
+                Role::Presenter => ceremony.presenter().copied(),
+            };
+            let Some(key) = key else {
+                // Before a claim there is nothing to end: the link stays usable.
+                return ok(&serde_json::json!({}));
+            };
+            if !verify(
+                &key,
+                &cancel_message(&request.ceremony, request.role),
+                &request.signature,
+            ) {
+                return fail(403, ErrorCode::BadProof);
+            }
+            match ceremony.phase() {
+                Phase::Committed => return fail(409, ErrorCode::WrongPhase),
+                Phase::Unclaimed | Phase::Aborted(_) => return ok(&serde_json::json!({})),
+                Phase::Claimed | Phase::Comparing => {}
+            }
+            ceremony.reject(request.role);
+            let id = hex::encode(request.ceremony.0);
+            state.secrets.remove(&id);
+            state.activity.remove(&id);
+            ok(&serde_json::json!({}))
         };
-        let key = match request.role {
-            Role::Issuer => Some(*ceremony.issuer()),
-            Role::Presenter => ceremony.presenter().copied(),
-        };
-        let Some(key) = key else {
-            // Before a claim there is nothing to end: the link stays usable.
-            return ok(&serde_json::json!({}));
-        };
-        if !verify(
-            &key,
-            &cancel_message(&request.ceremony, request.role),
-            &request.signature,
-        ) {
-            return fail(403, ErrorCode::BadProof);
-        }
-        ceremony.reject(request.role);
-        let id = hex::encode(request.ceremony.0);
-        state.secrets.remove(&id);
-        state.activity.remove(&id);
-        drop(state);
         self.release(&request.ceremony);
-        ok(&serde_json::json!({}))
+        reply
     }
 }
 
@@ -507,7 +617,87 @@ fn id_of(text: &str) -> Option<CeremonyId> {
     hex::decode(text).ok()?.try_into().ok().map(Hex)
 }
 
+impl Registrar {
+    /// Whether a participant-route request is one somebody in a live ceremony could
+    /// have made: the ceremony exists and is in progress (or, for a status poll,
+    /// merely exists) and, where the route carries a signature, it verifies under
+    /// that role's key. Cheap, and it touches no publisher.
+    fn from_a_participant(&self, route: Route, body: &[u8]) -> bool {
+        let state = self.state.lock();
+        let key_of = |ceremony: &Ceremony, role: Role| match role {
+            Role::Issuer => Some(*ceremony.issuer()),
+            Role::Presenter => ceremony.presenter().copied(),
+        };
+        let in_progress =
+            |ceremony: &Ceremony| matches!(ceremony.phase(), Phase::Claimed | Phase::Comparing);
+        match route {
+            Route::Status => parse::<StatusRequest>(body)
+                .is_ok_and(|request| state.registry.peek(&request.ceremony).is_some()),
+            Route::Commit => parse::<CommitRequest>(body).is_ok_and(|request| {
+                state
+                    .registry
+                    .peek(&request.ceremony)
+                    .filter(|ceremony| in_progress(ceremony))
+                    .and_then(|ceremony| key_of(ceremony, request.role))
+                    .is_some_and(|key| {
+                        verify(
+                            &key,
+                            &commitment_message(
+                                &request.ceremony,
+                                request.role,
+                                &request.commitment.commitment.0,
+                            ),
+                            &request.commitment.signature,
+                        )
+                    })
+            }),
+            Route::Reveal => parse::<RevealRequest>(body).is_ok_and(|request| {
+                state
+                    .registry
+                    .peek(&request.ceremony)
+                    .is_some_and(|ceremony| {
+                        in_progress(ceremony)
+                            && ceremony.commitments()[request.role.index()].is_some()
+                    })
+            }),
+            Route::Vote => parse::<VoteRequest>(body).is_ok_and(|request| {
+                request.vote.role == request.role
+                    && state
+                        .registry
+                        .peek(&request.ceremony)
+                        .filter(|ceremony| in_progress(ceremony))
+                        .and_then(|ceremony| key_of(ceremony, request.role))
+                        .is_some_and(|key| {
+                            verify(
+                                &key,
+                                &vote_message(request.vote.role, &request.vote.transcript.0),
+                                &request.vote.signature,
+                            )
+                        })
+            }),
+            Route::Cancel => parse::<CancelRequest>(body).is_ok_and(|request| {
+                state
+                    .registry
+                    .peek(&request.ceremony)
+                    .and_then(|ceremony| key_of(ceremony, request.role))
+                    .is_some_and(|key| {
+                        verify(
+                            &key,
+                            &cancel_message(&request.ceremony, request.role),
+                            &request.signature,
+                        )
+                    })
+            }),
+            Route::MintChallenge | Route::Mint | Route::Claim => false,
+        }
+    }
+}
+
 impl Handler for Registrar {
+    fn is_participant(&self, route: Route, body: &[u8]) -> bool {
+        self.from_a_participant(route, body)
+    }
+
     fn handle(&self, route: Route, body: &[u8]) -> (u16, Vec<u8>) {
         let outcome = (|| -> Result<Reply4, Reply4> {
             Ok(match route {
@@ -516,23 +706,20 @@ impl Handler for Registrar {
                 Route::Claim => self.claim(&parse::<ClaimRequest>(body)?),
                 Route::Commit => {
                     let request = parse::<CommitRequest>(body)?;
-                    let now = self.clock.now();
-                    self.participate(&request.ceremony, |ceremony| {
-                        ceremony.commit(request.role, request.commitment, &now)
+                    self.participate(&request.ceremony, |ceremony, now| {
+                        ceremony.commit(request.role, request.commitment, now)
                     })
                 }
                 Route::Reveal => {
                     let request = parse::<RevealRequest>(body)?;
-                    let now = self.clock.now();
-                    self.participate(&request.ceremony, |ceremony| {
-                        ceremony.reveal(request.role, request.contribution.0, &now)
+                    self.participate(&request.ceremony, |ceremony, now| {
+                        ceremony.reveal(request.role, request.contribution.0, now)
                     })
                 }
                 Route::Vote => {
                     let request = parse::<VoteRequest>(body)?;
-                    let now = self.clock.now();
-                    self.participate(&request.ceremony, |ceremony| {
-                        ceremony.vote(request.role, request.vote, &now)
+                    self.participate(&request.ceremony, |ceremony, now| {
+                        ceremony.vote(request.role, request.vote, now)
                     })
                 }
                 Route::Status => self.status(&parse::<StatusRequest>(body)?),
@@ -561,13 +748,29 @@ mod tests {
     use crate::adapters::pair_tls::{RunAuthority, TlsScope};
     use crate::domain::services::pairing::ClockReading;
 
-    struct Clock(AtomicU64);
+    struct Clock {
+        nanos: AtomicU64,
+        /// Told (once per reading) when set: lets a test see *when* a reading is taken.
+        watch: parking_lot::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+
+    impl Clock {
+        fn at(secs: u64) -> Self {
+            Self {
+                nanos: AtomicU64::new(secs * 1_000_000_000),
+                watch: parking_lot::Mutex::new(None),
+            }
+        }
+    }
 
     impl RegistrarClock for Clock {
         fn now(&self) -> ClockReading {
+            if let Some(watch) = self.watch.lock().as_ref() {
+                let _ = watch.send(());
+            }
             ClockReading {
                 boot: Hex([3; 16]),
-                nanos: self.0.load(Ordering::SeqCst),
+                nanos: self.nanos.load(Ordering::SeqCst),
             }
         }
     }
@@ -637,8 +840,13 @@ mod tests {
             std::fs::set_permissions(&roster, std::fs::Permissions::from_mode(0o600))
                 .expect("mode");
         }
-        let clock = Arc::new(Clock(AtomicU64::new(secs * 1_000_000_000)));
+        let clock = Arc::new(Clock::at(secs));
         let me = unsafe { libc::geteuid() };
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let origin = format!(
+            "https://127.0.0.1:{}",
+            tcp.local_addr().expect("addr").port()
+        );
         let publisher = Arc::new(
             Publisher::open(
                 PublisherConfig {
@@ -646,6 +854,7 @@ mod tests {
                     issuer: public_key(&issuer_key()),
                     state_dir: state.join("publisher"),
                     policy: RosterPolicy::Run { uid: me },
+                    origin: origin.clone(),
                 },
                 clock.clone(),
             )
@@ -656,11 +865,6 @@ mod tests {
         let socket = serve_socket(publisher, listener, socket_path.clone(), me);
         let authority = RunAuthority::generate().expect("ca");
         let identity = authority.issue(Ipv4Addr::LOCALHOST.into()).expect("leaf");
-        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
-        let origin = format!(
-            "https://127.0.0.1:{}",
-            tcp.local_addr().expect("addr").port()
-        );
         let store = RegistrarStore::new(state.join("registrar.json"));
         let link: Box<dyn PublisherLink> = match spy {
             Some(committed_when_asked) => Box::new(Recording {
@@ -722,7 +926,9 @@ mod tests {
         }
 
         fn set_clock(&self, secs: f64) {
-            self.clock.0.store((secs * 1e9) as u64, Ordering::SeqCst);
+            self.clock
+                .nanos
+                .store((secs * 1e9) as u64, Ordering::SeqCst);
         }
     }
 
@@ -1187,5 +1393,246 @@ mod tests {
             Err(CallError::Transport(_))
         ));
         drop(server);
+    }
+
+    // ── review fixes ────────────────────────────────────────────────────────
+
+    fn full_ceremony(f: &Fixture) -> crate::adapters::pair_client::testing::Outcome {
+        let api = f.api();
+        drive(
+            &api,
+            &api,
+            &issuer_key(),
+            &presenter_key(),
+            &[Role::Issuer, Role::Presenter],
+        )
+        .expect("ceremony")
+    }
+
+    /// SEC-A07: an endpoint decides from votes it verified, not from the
+    /// registrar's say-so.
+    #[test]
+    fn approvals_are_verified_from_signed_votes_and_not_from_the_registrars_booleans() {
+        use crate::adapters::pair_client::approvals;
+        let f = fixture(1);
+        let outcome = full_ceremony(&f);
+        let id = outcome.link.ceremony;
+        let status = outcome.status;
+        let derived = derive(&id, &status).expect("derive");
+        assert_eq!(approvals(&status, &derived), [true, true]);
+
+        // The same commitments with invented approvals prove nothing.
+        let mut lying = status.clone();
+        lying.votes = [None, None];
+        lying.voted = [true, true];
+        lying.publication = Publication::Published;
+        assert_eq!(approvals(&lying, &derived), [false, false]);
+        // A vote with a flipped signature, a vote of the other role, or one for another
+        // transcript is not an approval.
+        let mut forged = status.clone();
+        if let Some(vote) = forged.votes[1].as_mut() {
+            vote.signature.0[0] ^= 1;
+        }
+        assert_eq!(approvals(&forged, &derived), [true, false]);
+        let mut swapped = status.clone();
+        swapped.votes.swap(0, 1);
+        assert_eq!(approvals(&swapped, &derived), [false, false]);
+        let mut elsewhere = status;
+        if let Some(vote) = elsewhere.votes[0].as_mut() {
+            vote.transcript = Hex([9; 32]);
+        }
+        assert!(!approvals(&elsewhere, &derived)[0]);
+    }
+
+    /// CE-03: a cancel that arrives after the decision is told so; the pair stays.
+    #[test]
+    fn a_cancel_after_the_decision_is_not_an_abort_and_changes_nothing() {
+        let f = fixture(1);
+        let outcome = full_ceremony(&f);
+        let id = outcome.link.ceremony;
+        let api = f.api();
+        let roster = f.roster();
+        for (role, key) in [
+            (Role::Presenter, presenter_key()),
+            (Role::Issuer, issuer_key()),
+        ] {
+            let late = api.cancel(&id, role, &key).expect_err("too late");
+            assert_eq!(refused(late), (409, ErrorCode::WrongPhase));
+        }
+        assert_eq!(f.roster(), roster);
+        let status = api.status(&id).expect("status");
+        assert_eq!(status.phase, Phase::Committed);
+        assert_eq!(status.publication, Publication::Published);
+    }
+
+    /// SEC-A13: cancelling a link nobody has claimed neither ends it nor frees its
+    /// registration; it stays usable.
+    #[test]
+    fn cancelling_an_unclaimed_link_leaves_it_usable_and_registered() {
+        let f = fixture(1);
+        let api = f.api();
+        let link = api.mint(&issuer_key()).expect("mint");
+        api.cancel(&link.ceremony, Role::Issuer, &issuer_key())
+            .expect("a no-op, honestly answered");
+        let socket = SocketLink(f.dir.path().join("publish.sock"));
+        assert_eq!(
+            socket.call(&Request::Status {
+                ceremony: link.ceremony
+            }),
+            Ok(Reply::State {
+                publication: Publication::NotDecided
+            }),
+            "the publisher registration was released"
+        );
+        api.claim(&link, &presenter_key()).expect("still claimable");
+    }
+
+    /// SEC-A10: a decision that could not be saved is not a decision.
+    #[test]
+    fn a_decision_that_cannot_be_saved_is_never_exposed_or_published() {
+        let f = fixture(1);
+        let api = f.api();
+        let (issuer, presenter) = (issuer_key(), presenter_key());
+        let link = api.mint(&issuer).expect("mint");
+        api.claim(&link, &presenter).expect("claim");
+        let id = link.ceremony;
+        api.commit(&id, Role::Issuer, &issuer, &[1; 32]).expect("c");
+        api.commit(&id, Role::Presenter, &presenter, &[2; 32])
+            .expect("c");
+        api.reveal(&id, Role::Issuer, &[1; 32]).expect("r");
+        api.reveal(&id, Role::Presenter, &[2; 32]).expect("r");
+        let derived = derive(&id, &api.status(&id).expect("status")).expect("derive");
+        api.vote(&id, Role::Issuer, &issuer, &derived.transcript)
+            .expect("first yes");
+        let state = f.dir.path().join("state");
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o500)).expect("lock");
+        let failed = api
+            .vote(&id, Role::Presenter, &presenter, &derived.transcript)
+            .expect_err("the record cannot be saved");
+        assert_eq!(refused(failed).0, 503);
+        for _ in 0..3 {
+            let status = api.status(&id).expect("status");
+            assert_eq!(status.phase, Phase::Comparing, "a decision with no record");
+            assert_eq!(status.publication, Publication::NotDecided);
+        }
+        assert_eq!(f.roster(), EMPTY);
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).expect("unlock");
+        api.vote(&id, Role::Presenter, &presenter, &derived.transcript)
+            .expect("retried yes");
+        assert_eq!(
+            api.status(&id).expect("status").publication,
+            Publication::Published
+        );
+    }
+
+    struct Flaky {
+        inner: SocketLink,
+        down: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl PublisherLink for Flaky {
+        fn call(&self, request: &Request) -> Result<Reply, String> {
+            if self.down.load(Ordering::SeqCst) {
+                return Err("the publisher is restarting".to_owned());
+            }
+            self.inner.call(request)
+        }
+    }
+
+    /// SEC-A11: after a registrar restart (the evidence is gone) a publisher outage
+    /// is *unknown*, never a permanent refusal of a pair that was published.
+    #[test]
+    fn a_publisher_outage_after_a_restart_is_pending_not_refused() {
+        let f = fixture(1);
+        let outcome = full_ceremony(&f);
+        let id = outcome.link.ceremony;
+        let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let restarted = Registrar::open(
+            RegistrarConfig {
+                origin: f.origin.clone(),
+                issuer: public_key(&issuer_key()),
+            },
+            f.clock.clone(),
+            RegistrarStore::new(f.dir.path().join("state/registrar.json")),
+            Box::new(Flaky {
+                inner: SocketLink(f.dir.path().join("publish.sock")),
+                down: down.clone(),
+            }),
+        )
+        .expect("restarted");
+        let status = |registrar: &Registrar| {
+            let body = serde_json::to_vec(&StatusRequest { ceremony: id }).expect("json");
+            let (code, reply) = registrar.handle(Route::Status, &body);
+            assert_eq!(code, 200);
+            serde_json::from_slice::<StatusReply>(&reply)
+                .expect("status")
+                .publication
+        };
+        assert_eq!(status(&restarted), Publication::Pending);
+        assert_eq!(
+            status(&restarted),
+            Publication::Pending,
+            "asked again, still unknown"
+        );
+        down.store(false, Ordering::SeqCst);
+        assert_eq!(status(&restarted), Publication::Published);
+    }
+
+    /// CE-04: a claim that waited for the state is judged on the clock at the moment
+    /// it binds, not on a reading taken before it waited.
+    #[test]
+    fn a_claim_that_waited_is_judged_when_it_binds_not_when_it_arrived() {
+        let f = fixture(1);
+        let api = f.api();
+        let link = api.mint(&issuer_key()).expect("mint");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let guard = f.registrar.state.lock();
+        *f.clock.watch.lock() = Some(tx);
+        let claimer = {
+            let api = f.api();
+            let link = link.clone();
+            std::thread::spawn(move || api.claim(&link, &presenter_key()))
+        };
+        // Old behaviour reads the clock before waiting for the state; the right
+        // behaviour reads it only once it holds the state. Either way the reading
+        // we are about to move past has now been taken or is not yet due.
+        let early = rx.recv_timeout(Duration::from_millis(400)).is_ok();
+        f.set_clock(1.0 + 600.0);
+        drop(guard);
+        let outcome = claimer.join().expect("join");
+        *f.clock.watch.lock() = None;
+        assert!(!early, "the clock was read before the claim held the state");
+        let refusal = outcome.expect_err("past the deadline by the time it binds");
+        assert_eq!(refused(refusal), (410, ErrorCode::Expired));
+    }
+
+    /// SEC-A08 / CE-07: only requests a ceremony could have produced use the
+    /// participants' capacity.
+    #[test]
+    fn only_requests_from_a_real_participant_count_as_participants() {
+        let f = fixture(1);
+        let api = f.api();
+        let link = api.mint(&issuer_key()).expect("mint");
+        api.claim(&link, &presenter_key()).expect("claim");
+        let id = link.ceremony;
+        let status = serde_json::to_vec(&StatusRequest { ceremony: id }).expect("json");
+        let unknown = serde_json::to_vec(&StatusRequest {
+            ceremony: Hex([0xee; 16]),
+        })
+        .expect("json");
+        assert!(f.registrar.is_participant(Route::Status, &status));
+        assert!(!f.registrar.is_participant(Route::Status, &unknown));
+        assert!(!f.registrar.is_participant(Route::Vote, b"not json"));
+        let forged = serde_json::to_vec(&VoteRequest {
+            ceremony: id,
+            role: Role::Presenter,
+            vote: crate::domain::services::pairing::Vote {
+                role: Role::Presenter,
+                transcript: Hex([1; 32]),
+                signature: Hex([2; 64]),
+            },
+        })
+        .expect("json");
+        assert!(!f.registrar.is_participant(Route::Vote, &forged));
     }
 }

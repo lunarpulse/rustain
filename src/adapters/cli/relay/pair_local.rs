@@ -528,6 +528,11 @@ pub async fn start(args: &LocalArgs) -> Result<LocalRun, LocalRefusal> {
     let clock = Arc::new(BoottimeClock::new().map_err(LocalRefusal::Io)?);
     let publisher_state = state.join("publisher");
     make_dir(&publisher_state)?;
+    // The registrar's address is fixed before the publisher exists: the publisher
+    // is provisioned with the origin it serves, as the installed one is.
+    let loopback = std::net::Ipv4Addr::LOCALHOST;
+    let tcp = std::net::TcpListener::bind((loopback, 0)).map_err(io)?;
+    let registrar_origin = format!("https://127.0.0.1:{}", tcp.local_addr().map_err(io)?.port());
     let publisher = Arc::new(
         Publisher::open(
             PublisherConfig {
@@ -535,6 +540,7 @@ pub async fn start(args: &LocalArgs) -> Result<LocalRun, LocalRefusal> {
                 issuer: args.issuer,
                 state_dir: publisher_state,
                 policy: RosterPolicy::Run { uid },
+                origin: registrar_origin.clone(),
             },
             clock.clone(),
         )
@@ -545,12 +551,9 @@ pub async fn start(args: &LocalArgs) -> Result<LocalRun, LocalRefusal> {
     let publisher_handle = serve_socket(publisher, listener, publisher_socket.clone(), uid);
 
     let authority = RunAuthority::generate().map_err(LocalRefusal::Io)?;
-    let loopback = std::net::Ipv4Addr::LOCALHOST;
     let registrar_identity = authority.issue(loopback.into()).map_err(LocalRefusal::Io)?;
     let relay_identity = authority.issue(loopback.into()).map_err(LocalRefusal::Io)?;
 
-    let tcp = std::net::TcpListener::bind((loopback, 0)).map_err(io)?;
-    let registrar_origin = format!("https://127.0.0.1:{}", tcp.local_addr().map_err(io)?.port());
     let registrar = Registrar::open(
         RegistrarConfig {
             origin: registrar_origin.clone(),

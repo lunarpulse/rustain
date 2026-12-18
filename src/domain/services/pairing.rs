@@ -109,7 +109,7 @@ pub enum Role {
 }
 
 impl Role {
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         match self {
             Self::Issuer => 0,
             Self::Presenter => 1,
@@ -895,6 +895,12 @@ impl Registry {
         if self.ceremonies.contains_key(&key) {
             return Err(MintRefusal::DuplicateId);
         }
+        // Normal use keeps the registry bounded: what ended or expired without a
+        // decision is dropped here, not only at a restart. A dropped ID is unknown,
+        // and unknown authorizes nothing.
+        self.ceremonies
+            .retain(|_, c| c.phase == Phase::Committed || c.is_active(now));
+        self.compact();
         let active: Vec<&Ceremony> = self
             .ceremonies
             .values()
@@ -941,7 +947,8 @@ pub enum GrantState {
     Committing,
     /// The pin is in place.
     Committed,
-    /// Ended without a pin: revoked, superseded or refused. Terminal.
+    /// Ended: revoked (even after it was committed), superseded or refused.
+    /// Terminal.
     Cancelled,
 }
 
@@ -1117,8 +1124,9 @@ impl EndpointLedger {
     }
 
     /// A revoke by alias and/or peer: advance the generation, end **every**
-    /// live grant it covers (whether or not a pin exists), and note that the
-    /// requested pin's removal is still owed until [`Self::revoke_done`].
+    /// grant it covers (live or already committed, whether or not a pin exists:
+    /// a committed pairing is a pairing no more), and note that the requested
+    /// pin's removal is still owed until [`Self::revoke_done`].
     pub fn revoke(&mut self, alias: Option<&str>, peer: Option<&str>) -> u64 {
         self.generation += 1;
         let fence = Fence {
@@ -1127,7 +1135,7 @@ impl EndpointLedger {
             generation: self.generation,
         };
         for grant in self.grants.values_mut() {
-            if Self::live(grant) && fence.covers(grant) {
+            if grant.state != GrantState::Cancelled && fence.covers(grant) {
                 grant.state = GrantState::Cancelled;
             }
         }
@@ -1915,5 +1923,37 @@ mod tests {
             "no link secret is stored"
         );
         assert_eq!(serde_json::from_str::<Registry>(&text).unwrap(), registry);
+    }
+
+    /// SEC-A14: ordinary minting drops what expired, so the registry (and the cost
+    /// of every mint) does not grow with use.
+    #[test]
+    fn minting_prunes_what_expired_without_a_decision() {
+        let mut registry = Registry::default();
+        registry
+            .mint(
+                Hex([1; 16]),
+                "o".into(),
+                public(&signing(1)),
+                &[1; 32],
+                &at(0),
+            )
+            .expect("first");
+        assert!(registry.peek(&Hex([1; 16])).is_some());
+        // The first one expired unclaimed; the next mint drops it.
+        registry
+            .mint(
+                Hex([2; 16]),
+                "o".into(),
+                public(&signing(1)),
+                &[2; 32],
+                &at(601),
+            )
+            .expect("second");
+        assert!(
+            registry.peek(&Hex([1; 16])).is_none(),
+            "an expired ceremony was kept"
+        );
+        assert!(registry.peek(&Hex([2; 16])).is_some());
     }
 }

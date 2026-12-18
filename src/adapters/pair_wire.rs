@@ -221,10 +221,20 @@ pub struct StatusReply {
     pub openings: [Option<Hex<32>>; 2],
     /// The transcript, once both openings are verified.
     pub transcript: Option<Hex<32>>,
-    /// Which roles have a counted vote (never the votes themselves).
+    /// Which roles have a counted vote. A claim, not a proof: an endpoint decides
+    /// from [`Self::votes`], which it verifies itself.
     pub voted: [bool; 2],
+    /// The counted votes themselves (issuer then presenter), signed over the
+    /// transcript, so an endpoint verifies both approvals with the participants'
+    /// own keys instead of believing a boolean.
+    #[serde(default, skip_serializing_if = "no_votes")]
+    pub votes: [Option<Vote>; 2],
     /// Where publication stands.
     pub publication: Publication,
+}
+
+fn no_votes(votes: &[Option<Vote>; 2]) -> bool {
+    votes.iter().all(Option::is_none)
 }
 
 /// Why the registrar refused. A closed set: the client maps each to its own

@@ -29,9 +29,16 @@ pub struct PairRegisterArgs {
     #[arg(long, value_name = "ENDPOINT_ID")]
     pub issuer: String,
     /// Loopback address this service listens on, in plain HTTP, for the TLS
-    /// terminator in front of it.
+    /// terminator in front of it. Ignored with `--systemd-socket`.
     #[arg(long, default_value = "127.0.0.1:8480")]
     pub listen: String,
+    /// Serve the loopback listener the service manager passed in (socket
+    /// activation, `rustain-pair-register.socket`) instead of binding one. The
+    /// manager holds that address for the whole life of the unit, so no other
+    /// account can take it while this service is down and receive the claims the
+    /// TLS terminator forwards.
+    #[arg(long)]
+    pub systemd_socket: bool,
     /// The publisher's Unix socket.
     #[arg(long, value_name = "PATH")]
     pub publisher_socket: PathBuf,
@@ -50,6 +57,10 @@ pub struct PairPublishArgs {
     /// The one server identity this publisher accepts invitations for.
     #[arg(long, value_name = "ENDPOINT_ID")]
     pub issuer: String,
+    /// The https origin this deployment serves: provisioned here, independently of
+    /// the registrar, so evidence signed for any other origin is refused.
+    #[arg(long, value_name = "ORIGIN")]
+    pub relay: String,
     /// The Unix socket to listen on (the only listener this service has).
     #[arg(long, value_name = "PATH")]
     pub socket: PathBuf,
@@ -118,19 +129,28 @@ mod live {
             "--relay must be a bare https origin, for example https://relay.example".to_owned()
         })?;
         let issuer = issuer(&args.issuer)?;
-        let listen: std::net::SocketAddr = args
-            .listen
-            .parse()
-            .map_err(|_| "--listen must be host:port".to_owned())?;
-        // Plain HTTP is for a terminator on this machine; anything else is refused
-        // rather than served in the clear to a network.
-        if !listen.ip().is_loopback() {
-            return Err(
-                "--listen must be a loopback address: this service speaks plain HTTP \
-                        to the TLS terminator in front of it"
-                    .to_owned(),
-            );
-        }
+        let listener = if args.systemd_socket {
+            inherited_listener()?
+        } else {
+            let listen: std::net::SocketAddr = args
+                .listen
+                .parse()
+                .map_err(|_| "--listen must be host:port".to_owned())?;
+            // Plain HTTP is for a terminator on this machine; anything else is
+            // refused rather than served in the clear to a network.
+            if !listen.ip().is_loopback() {
+                return Err(
+                    "--listen must be a loopback address: this service speaks plain HTTP \
+                            to the TLS terminator in front of it"
+                        .to_owned(),
+                );
+            }
+            std::net::TcpListener::bind(listen)
+                .map_err(|error| format!("binding {listen}: {error}"))?
+        };
+        let listen = listener
+            .local_addr()
+            .map_err(|error| format!("the listener has no address: {error}"))?;
         if !args.state_dir.is_absolute() {
             return Err("--state-dir must be an absolute path".to_owned());
         }
@@ -145,8 +165,6 @@ mod live {
             RegistrarStore::new(args.state_dir.join("registrar.json")),
             Box::new(SocketLink(args.publisher_socket.clone())),
         )?;
-        let listener = std::net::TcpListener::bind(listen)
-            .map_err(|error| format!("binding {listen}: {error}"))?;
         let _server = serve(listener, None, Arc::new(registrar))
             .map_err(|error| format!("serving: {error}"))?;
         println!(
@@ -154,6 +172,50 @@ mod live {
         );
         until_stopped().await;
         Ok(0)
+    }
+
+    /// The one descriptor systemd's socket activation passes (`sd_listen_fds(3)`):
+    /// fd 3 when `LISTEN_PID` names this process and `LISTEN_FDS` is exactly 1.
+    pub(super) fn activation_fd(
+        listen_pid: Option<&str>,
+        listen_fds: Option<&str>,
+        pid: u32,
+    ) -> Result<i32, String> {
+        let named = listen_pid.and_then(|text| text.parse::<u32>().ok());
+        let count = listen_fds.and_then(|text| text.parse::<u32>().ok());
+        if named != Some(pid) || count != Some(1) {
+            return Err(
+                "--systemd-socket needs exactly one listener passed in by the service \
+                 manager for this process (LISTEN_PID / LISTEN_FDS); run it from \
+                 rustain-pair-register.socket"
+                    .to_owned(),
+            );
+        }
+        Ok(3)
+    }
+
+    fn inherited_listener() -> Result<std::net::TcpListener, String> {
+        use std::os::fd::FromRawFd as _;
+        let fd = activation_fd(
+            crate::infrastructure::utils::env_var_trimmed("LISTEN_PID").as_deref(),
+            crate::infrastructure::utils::env_var_trimmed("LISTEN_FDS").as_deref(),
+            std::process::id(),
+        )?;
+        // SAFETY: the service manager passed descriptor 3 to this process alone
+        // (checked against LISTEN_PID above) and nothing else in this process owns
+        // it; it is taken over exactly once, here.
+        let listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+        let address = listener
+            .local_addr()
+            .map_err(|_| "the inherited descriptor is not a TCP listener".to_owned())?;
+        if !address.ip().is_loopback() {
+            return Err(
+                "the inherited listener must be a loopback address: this service speaks \
+                 plain HTTP to the TLS terminator in front of it"
+                    .to_owned(),
+            );
+        }
+        Ok(listener)
     }
 
     fn user_ids(name: &str) -> Result<(u32, u32), String> {
@@ -189,6 +251,9 @@ mod live {
             );
         }
         let issuer = issuer(&args.issuer)?;
+        let origin = canonical_origin(&args.relay).ok_or_else(|| {
+            "--relay must be a bare https origin, for example https://relay.example".to_owned()
+        })?;
         for (flag, path) in [
             ("--admission-workspace", &args.admission_workspace),
             ("--state-dir", &args.state_dir),
@@ -205,6 +270,7 @@ mod live {
                 issuer,
                 state_dir: args.state_dir.clone(),
                 policy: RosterPolicy::Installed,
+                origin,
             },
             Arc::new(BoottimeClock::new()?),
         )?);
@@ -319,6 +385,64 @@ fn report(verb: &str, outcome: Result<i32, String>) -> i32 {
         Err(message) => {
             eprintln!("rustain relay {verb}: {message}");
             1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    const REGISTER_SERVICE: &str =
+        include_str!("../../../../dist/rustain-pair-register.service.template");
+    const REGISTER_SOCKET: &str =
+        include_str!("../../../../dist/rustain-pair-register.socket.template");
+    const PUBLISH_SERVICE: &str =
+        include_str!("../../../../dist/rustain-pair-publish.service.template");
+
+    fn exec_line(unit: &str) -> &str {
+        unit.lines()
+            .find(|line| line.starts_with("ExecStart="))
+            .expect("an ExecStart line")
+    }
+
+    /// SEC-A04: the loopback address the TLS origin forwards to is held by the
+    /// service manager, so it cannot be taken by another account while the
+    /// registrar is down.
+    #[test]
+    fn the_registrar_listener_is_owned_by_the_service_manager() {
+        assert!(REGISTER_SOCKET.contains("ListenStream=127.0.0.1:8480"));
+        assert!(REGISTER_SOCKET.contains("Accept=no"));
+        let exec = exec_line(REGISTER_SERVICE);
+        assert!(exec.contains("--systemd-socket"), "{exec}");
+        assert!(
+            !exec.contains("--listen"),
+            "the service must not bind its own address: {exec}"
+        );
+        assert!(
+            REGISTER_SERVICE
+                .contains("Requires=rustain-pair-publish.service rustain-pair-register.socket")
+        );
+    }
+
+    /// SEC-A02: the publisher is given the origin it serves by the operator.
+    #[test]
+    fn the_publisher_unit_provisions_the_canonical_origin() {
+        assert!(exec_line(PUBLISH_SERVICE).contains("--relay {relay_origin}"));
+    }
+
+    #[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+    #[test]
+    fn only_a_listener_passed_to_this_process_is_inherited() {
+        use super::live::activation_fd;
+        assert_eq!(activation_fd(Some("42"), Some("1"), 42), Ok(3));
+        for (pid, fds) in [
+            (None, Some("1")),
+            (Some("42"), None),
+            (Some("41"), Some("1")),
+            (Some("42"), Some("2")),
+            (Some("42"), Some("0")),
+            (Some("x"), Some("1")),
+        ] {
+            assert!(activation_fd(pid, fds, 42).is_err(), "{pid:?} {fds:?}");
         }
     }
 }

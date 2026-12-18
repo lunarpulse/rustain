@@ -80,6 +80,20 @@ impl RosterPolicy {
             Self::Run { uid } => owner == uid && mode == 0o600,
         }
     }
+
+    /// Whether every directory on the way to the roster (`/` first, `.rustain`
+    /// last, as opened by the transaction) satisfies the deployment's reader
+    /// contract. The packaged reader is a distinct unprivileged account: it must
+    /// be able to traverse every one of them, or a `0644` roster behind a `0700`
+    /// root-owned directory would be acknowledged and never readable. A run is its
+    /// owner's private tree, so its own `0700` directories are the contract.
+    #[must_use]
+    pub fn accepts_directories(self, modes: &[u32]) -> bool {
+        match self {
+            Self::Installed => modes.iter().all(|mode| mode & 0o001 != 0),
+            Self::Run { .. } => true,
+        }
+    }
 }
 
 /// What a registrar tells the publisher at mint: the ceremony it is about to
@@ -215,6 +229,11 @@ pub struct PublisherConfig {
     pub state_dir: PathBuf,
     /// The roster ownership contract.
     pub policy: RosterPolicy,
+    /// The canonical origin this deployment serves, provisioned to the publisher
+    /// on its own, independently of anything a registrar says. A registration
+    /// naming another origin is refused: signatures that verify for another
+    /// deployment must never authorize this roster.
+    pub origin: String,
 }
 
 struct State {
@@ -228,6 +247,10 @@ pub struct Publisher {
     config: PublisherConfig,
     clock: Arc<dyn RegistrarClock + Send + Sync>,
     state: parking_lot::Mutex<State>,
+    /// Serializes decide / release / duplicate handling: a decision re-reads the
+    /// registration and the decisions under this gate, so neither a `Release` nor
+    /// a concurrent `Decide` can invalidate what it is about to record.
+    gate: parking_lot::Mutex<()>,
 }
 
 fn alias_of(key: &PublicKey) -> String {
@@ -277,15 +300,27 @@ impl Publisher {
                 registered: BTreeMap::new(),
                 persisted,
             }),
+            gate: parking_lot::Mutex::new(()),
         };
         let transaction = RosterTransaction::begin(&publisher.config.root)
             .map_err(|error| format!("the roster is not ready to publish into: {error}"))?;
         let (owner, mode) = transaction.roster_owner_and_mode();
-        if !publisher.config.policy.accepts(owner, mode) {
+        if !publisher.config.policy.accepts(owner, mode)
+            || !publisher
+                .config
+                .policy
+                .accepts_directories(transaction.directory_modes())
+        {
             return Err(format!(
-                "the roster is owned by uid {owner} with mode {mode:04o}, which is not what \
-                 this deployment promises ({:?}); fix the deployment, the publisher will not \
-                 bless it",
+                "the roster is owned by uid {owner} with mode {mode:04o} under directories \
+                 [{}], which is not what this deployment promises ({:?}); fix the \
+                 deployment, the publisher will not bless it",
+                transaction
+                    .directory_modes()
+                    .iter()
+                    .map(|mode| format!("{mode:04o}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
                 publisher.config.policy
             ));
         }
@@ -306,7 +341,9 @@ impl Publisher {
     }
 
     /// Finish every decision that was recorded and not yet published. Runs before
-    /// the socket accepts anything.
+    /// the socket accepts anything, and refuses to start while a recorded
+    /// publication cannot be settled: an owed decision is never left behind a
+    /// running service.
     fn resume(&self) -> Result<(), String> {
         let pending: Vec<CeremonyId> = self
             .state
@@ -318,16 +355,59 @@ impl Publisher {
             .map(|d| d.record.ceremony)
             .collect();
         for ceremony in pending {
-            // A failure leaves it `Decided` for the next status poll to retry;
-            // the socket still must not accept new decisions first, which the
-            // single transaction lock guarantees for each one individually.
-            let _ = self.settle(&ceremony);
+            self.settle(&ceremony).map_err(|refusal| {
+                format!(
+                    "a recorded decision could not be settled ({refusal:?}); the publisher \
+                     will not run until it can"
+                )
+            })?;
         }
         Ok(())
     }
 
+    /// The roster is what the deployment promises: owner and mode of the file, and
+    /// the reader-accessible contract on every directory the transaction opened.
+    fn check_roster(&self, transaction: &RosterTransaction) -> Result<(), PublishRefusal> {
+        let (owner, mode) = transaction.roster_owner_and_mode();
+        if self.config.policy.accepts(owner, mode)
+            && self
+                .config
+                .policy
+                .accepts_directories(transaction.directory_modes())
+        {
+            Ok(())
+        } else {
+            Err(PublishRefusal::Roster)
+        }
+    }
+
     /// Complete the publication of a `Decided` ceremony.
     fn settle(&self, ceremony: &CeremonyId) -> Result<Publication, PublishRefusal> {
+        let transaction =
+            RosterTransaction::begin(&self.config.root).map_err(|error| refusal_of(&error))?;
+        self.settle_locked(&transaction, ceremony)
+    }
+
+    /// [`Self::settle`] under a roster lock the caller already holds. The lock
+    /// stays held through the durable `Published` marker, so nothing can revoke the
+    /// result between the replacement and its record.
+    ///
+    /// Only the **recorded** transition is ever applied: the decision stored the
+    /// roster digest it was prepared against and the one it produces.
+    ///
+    /// * the visible roster is the recorded result: the replacement happened, only
+    ///   its durability can be missing, so the directory is synced (and the sync
+    ///   must succeed) before anything is acknowledged;
+    /// * the visible roster is the recorded base: the same replacement is
+    ///   prepared again and must reproduce the recorded result digest;
+    /// * anything else was changed by someone else since (a manual revoke, an
+    ///   unrelated edit): the decision is ended without a grant. A key an operator
+    ///   removed is never put back by a stale record.
+    fn settle_locked(
+        &self,
+        transaction: &RosterTransaction,
+        ceremony: &CeremonyId,
+    ) -> Result<Publication, PublishRefusal> {
         let record = {
             let state = self.state.lock();
             state
@@ -343,13 +423,17 @@ impl Publisher {
             DecisionState::Refused => return Ok(Publication::Refused),
             DecisionState::Decided => {}
         }
-        let transaction =
-            RosterTransaction::begin(&self.config.root).map_err(|error| refusal_of(&error))?;
-        let (owner, mode) = transaction.roster_owner_and_mode();
-        if !self.config.policy.accepts(owner, mode) {
-            return Err(PublishRefusal::Roster);
-        }
-        let outcome = self.publish_pair(&transaction, &record.record);
+        self.check_roster(transaction)?;
+        let visible = transaction.base_digest();
+        let outcome = if visible == record.result_digest.0 && visible != record.base_digest.0 {
+            transaction
+                .sync_directory()
+                .map_err(|error| refusal_of(&error))
+        } else if visible == record.base_digest.0 {
+            self.publish_recorded(transaction, &record)
+        } else {
+            Err(PublishRefusal::Conflict)
+        };
         let mut state = self.state.lock();
         let slot = state
             .persisted
@@ -358,13 +442,13 @@ impl Publisher {
             .find(|d| d.record.ceremony == *ceremony)
             .ok_or(PublishRefusal::Unknown)?;
         match outcome {
-            Ok(prepared) => {
+            Ok(()) => {
                 slot.state = DecisionState::Published;
-                slot.result_digest = Hex(prepared.result_digest);
                 self.persist(&state)?;
                 Ok(Publication::Published)
             }
-            // A conflict never heals: the decision ends without a grant.
+            // A conflict (or a roster someone else moved) never heals: the decision
+            // ends without a grant.
             Err(PublishRefusal::Conflict) => {
                 slot.state = DecisionState::Refused;
                 self.persist(&state)?;
@@ -374,34 +458,24 @@ impl Publisher {
         }
     }
 
-    fn publish_pair(
+    /// Prepare the pair again from the recorded base and publish it, provided it
+    /// reproduces the recorded result.
+    fn publish_recorded(
         &self,
         transaction: &RosterTransaction,
-        record: &CommitRecord,
-    ) -> Result<PreparedPair, PublishRefusal> {
-        let (issuer, presenter) = (pinned(&record.issuer)?, pinned(&record.presenter)?);
-        let (issuer_alias, presenter_alias) =
-            (alias_of(&record.issuer), alias_of(&record.presenter));
-        let prepared = transaction
-            .prepare(
-                PairPin {
-                    alias: &issuer_alias,
-                    key: &issuer,
-                },
-                PairPin {
-                    alias: &presenter_alias,
-                    key: &presenter,
-                },
-            )
-            .map_err(|error| refusal_of(&error))?;
+        record: &DecisionRecord,
+    ) -> Result<(), PublishRefusal> {
+        let prepared = self.publish_dry_run(transaction, &record.record)?;
+        if prepared.result_digest != record.result_digest.0 {
+            return Err(PublishRefusal::Conflict);
+        }
         transaction
             .publish(&prepared)
-            .map_err(|error| refusal_of(&error))?;
-        Ok(prepared)
+            .map_err(|error| refusal_of(&error))
     }
 
     fn register(&self, registration: Registration) -> Result<(), PublishRefusal> {
-        if registration.issuer != self.config.issuer {
+        if registration.issuer != self.config.issuer || registration.origin != self.config.origin {
             return Err(PublishRefusal::NotDelegated);
         }
         let now = self.clock.now();
@@ -489,17 +563,24 @@ impl Publisher {
 
     fn decide(&self, evidence: &Evidence) -> Result<Publication, PublishRefusal> {
         let key = hex::encode(evidence.ceremony.0);
+        // One decision at a time, and `Release` waits for it: the registration and
+        // the existing decisions are read again below, under this gate and the
+        // roster lock, so neither can change between the check and the record.
+        let _gate = self.gate.lock();
+        let transaction =
+            RosterTransaction::begin(&self.config.root).map_err(|error| refusal_of(&error))?;
         // A ceremony decided once is settled, never decided again.
-        if self
+        let decided = self
             .state
             .lock()
             .persisted
             .decisions
             .iter()
-            .any(|d| d.record.ceremony == evidence.ceremony)
-        {
-            return self.settle(&evidence.ceremony);
+            .any(|d| d.record.ceremony == evidence.ceremony);
+        if decided {
+            return self.settle_locked(&transaction, &evidence.ceremony);
         }
+        self.check_roster(&transaction)?;
         let registration = self
             .state
             .lock()
@@ -507,17 +588,16 @@ impl Publisher {
             .get(&key)
             .cloned()
             .ok_or(PublishRefusal::Unknown)?;
-        let transaction =
-            RosterTransaction::begin(&self.config.root).map_err(|error| refusal_of(&error))?;
-        let (owner, mode) = transaction.roster_owner_and_mode();
-        if !self.config.policy.accepts(owner, mode) {
-            return Err(PublishRefusal::Roster);
-        }
         // Read the clock only now that the roster lock is held: the deadline is
         // judged at the moment of decision, not when the request arrived.
         let now = self.clock.now();
         let record = Self::replay(&registration, evidence, &now)?;
         let prepared = self.publish_dry_run(&transaction, &record)?;
+        // Replay and staging took time: the decision is judged once more, at the
+        // instant it becomes irrevocable.
+        if !registration.deadline.is_live(&self.clock.now()) {
+            return Err(PublishRefusal::Expired);
+        }
         {
             // The commit point: the decision is durable before the roster moves.
             let mut state = self.state.lock();
@@ -527,27 +607,33 @@ impl Publisher {
                 result_digest: Hex(prepared.result_digest),
                 state: DecisionState::Decided,
             });
-            let excess = state
+            // History is bounded, but a decision still owing its publication is
+            // never discarded to make room for it.
+            let mut excess = state
                 .persisted
                 .decisions
                 .len()
                 .saturating_sub(MAX_TERMINAL_KEPT);
-            state.persisted.decisions.drain(..excess);
+            state.persisted.decisions.retain(|d| {
+                if excess > 0 && d.state != DecisionState::Decided {
+                    excess -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
             if let Err(error) = self.persist(&state) {
                 state.persisted.decisions.pop();
                 return Err(error);
             }
             state.registered.remove(&key);
         }
-        let published = transaction
-            .publish(&prepared)
-            .map_err(|error| refusal_of(&error));
-        drop(transaction);
-        match published {
-            Ok(()) => self.settle_after_publish(&evidence.ceremony),
-            // Decided but not yet published: the next poll or restart resumes it.
-            Err(_) => Ok(Publication::Pending),
-        }
+        // Same lock, through the replacement, the directory sync and the durable
+        // `Published` marker. Decided but not yet published (an unsynced rename, a
+        // failed marker write): the next poll or restart settles it.
+        Ok(self
+            .settle_locked(&transaction, &evidence.ceremony)
+            .unwrap_or(Publication::Pending))
     }
 
     /// Validate both pins against the snapshot without writing.
@@ -571,19 +657,6 @@ impl Publisher {
                 },
             )
             .map_err(|error| refusal_of(&error))
-    }
-
-    fn settle_after_publish(&self, ceremony: &CeremonyId) -> Result<Publication, PublishRefusal> {
-        let mut state = self.state.lock();
-        let slot = state
-            .persisted
-            .decisions
-            .iter_mut()
-            .find(|d| d.record.ceremony == *ceremony)
-            .ok_or(PublishRefusal::Unknown)?;
-        slot.state = DecisionState::Published;
-        self.persist(&state)?;
-        Ok(Publication::Published)
     }
 
     fn status(&self, ceremony: &CeremonyId) -> Result<Publication, PublishRefusal> {
@@ -618,6 +691,7 @@ impl Publisher {
                 .decide(evidence)
                 .map(|publication| Reply::State { publication }),
             Request::Release { ceremony } => {
+                let _gate = self.gate.lock();
                 self.state
                     .lock()
                     .registered
@@ -850,6 +924,8 @@ mod tests {
     use crate::domain::services::pairing::{
         TranscriptInputs, commitment_message, commitment_of, transcript_digest, vote_message,
     };
+
+    const ORIGIN: &str = "https://relay.example";
 
     struct TestClock(AtomicU64);
 
@@ -1086,6 +1162,7 @@ mod tests {
                 policy: RosterPolicy::Run {
                     uid: unsafe { libc::geteuid() },
                 },
+                origin: ORIGIN.to_owned(),
             },
             Arc::new(TestClock(AtomicU64::new(clock_secs * 1_000_000_000))),
         )
@@ -1165,6 +1242,7 @@ mod tests {
                     registered: publisher.state.lock().registered.clone(),
                     persisted: Persisted::default(),
                 }),
+                gate: parking_lot::Mutex::new(()),
             };
             (again, ())
         };
@@ -1234,6 +1312,7 @@ mod tests {
                 policy: RosterPolicy::Run {
                     uid: unsafe { libc::geteuid() },
                 },
+                origin: ORIGIN.to_owned(),
             },
             Arc::new(TestClock(AtomicU64::new(0))),
         )
@@ -1258,6 +1337,7 @@ mod tests {
                 policy: RosterPolicy::Run {
                     uid: unsafe { libc::geteuid() },
                 },
+                origin: ORIGIN.to_owned(),
             },
             Arc::new(TestClock(AtomicU64::new(0))),
         )
@@ -1344,5 +1424,322 @@ mod tests {
         assert!(read_line(&stream, Instant::now() + Duration::from_secs(5)).is_err());
         assert_eq!(roster_text(&root), "{\"agents\":{}}\n");
         drop(handle);
+    }
+
+    /// The crash window the review found: the roster was replaced, the decision is
+    /// still `Decided`. Returns the ceremony and the evidence.
+    fn crash_after_the_rename(
+        publisher: &Publisher,
+        root: &Path,
+        sync_fails: bool,
+    ) -> (Registration, Evidence) {
+        let (registration, evidence) = honest(0);
+        publisher.register(registration.clone()).expect("register");
+        let now = publisher.clock.now();
+        let record = Publisher::replay(&registration, &evidence, &now).expect("replay");
+        let transaction = RosterTransaction::begin(root).expect("begin");
+        let prepared = publisher
+            .publish_dry_run(&transaction, &record)
+            .expect("prepare");
+        {
+            let mut state = publisher.state.lock();
+            state.persisted.decisions.push(DecisionRecord {
+                record,
+                base_digest: Hex(prepared.base_digest),
+                result_digest: Hex(prepared.result_digest),
+                state: DecisionState::Decided,
+            });
+            publisher.persist(&state).expect("persist");
+        }
+        crate::adapters::relay_admission::safe::FAIL_DIR_SYNC.with(|flag| flag.set(sync_fails));
+        let outcome = transaction.publish(&prepared);
+        crate::adapters::relay_admission::safe::FAIL_DIR_SYNC.with(|flag| flag.set(false));
+        assert_eq!(outcome.is_err(), sync_fails);
+        (registration, evidence)
+    }
+
+    /// CE-01 / SEC-A01: an operator revoked a key after the replacement but before
+    /// the `Published` marker; recovery must not put it back.
+    #[test]
+    fn a_recovered_decision_never_regrants_a_key_revoked_after_the_replacement() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (publisher, root) = open_in(dir.path(), 1);
+        let (registration, evidence) = crash_after_the_rename(&publisher, &root, false);
+        drop(publisher);
+        let config = root.join(".rustain/p2p.json");
+        crate::adapters::p2p_config::remove_peer_from_workspace_config(
+            &config,
+            &alias_of(&evidence.presenter),
+        )
+        .expect("manual revoke");
+        let before = roster_text(&root);
+        assert!(!before.contains(&alias_of(&evidence.presenter)));
+        let (restarted, _) = open_in(dir.path(), 2);
+        assert_eq!(
+            roster_text(&root),
+            before,
+            "recovery re-inserted a revoked key"
+        );
+        assert_eq!(
+            restarted.handle(&Request::Status {
+                ceremony: registration.ceremony
+            }),
+            Reply::State {
+                publication: Publication::Refused
+            }
+        );
+    }
+
+    /// The same record, with the roster exactly as the decision left it, is
+    /// acknowledged (the replacement is recognized, never applied twice).
+    #[test]
+    fn a_recovered_decision_recognizes_its_own_result() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (publisher, root) = open_in(dir.path(), 1);
+        let (registration, _) = crash_after_the_rename(&publisher, &root, false);
+        let written = roster_text(&root);
+        drop(publisher);
+        let (restarted, _) = open_in(dir.path(), 2);
+        assert_eq!(roster_text(&root), written);
+        assert_eq!(
+            restarted.handle(&Request::Status {
+                ceremony: registration.ceremony
+            }),
+            Reply::State {
+                publication: Publication::Published
+            }
+        );
+    }
+
+    /// A roster someone else moved since the base is never rewritten from a stale
+    /// record, even before the replacement happened.
+    #[test]
+    fn a_decision_whose_base_moved_is_ended_not_applied() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (publisher, root) = open_in(dir.path(), 1);
+        let (registration, evidence) = honest(0);
+        publisher.register(registration.clone()).expect("register");
+        let record =
+            Publisher::replay(&registration, &evidence, &publisher.clock.now()).expect("replay");
+        {
+            let transaction = RosterTransaction::begin(&root).expect("begin");
+            let prepared = publisher
+                .publish_dry_run(&transaction, &record)
+                .expect("prepare");
+            let mut state = publisher.state.lock();
+            state.persisted.decisions.push(DecisionRecord {
+                record,
+                base_digest: Hex(prepared.base_digest),
+                result_digest: Hex(prepared.result_digest),
+                state: DecisionState::Decided,
+            });
+            publisher.persist(&state).expect("persist");
+        }
+        drop(publisher);
+        let other = PinnedKey::parse(
+            "EdDSA",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([3_u8; 32]),
+            None,
+        )
+        .expect("key");
+        crate::adapters::p2p_config::pin_peer_in_workspace_config(
+            &root.join(".rustain/p2p.json"),
+            "operator",
+            &other,
+        )
+        .expect("manual add");
+        let before = roster_text(&root);
+        let (restarted, _) = open_in(dir.path(), 2);
+        assert_eq!(roster_text(&root), before);
+        assert_eq!(
+            restarted.handle(&Request::Status {
+                ceremony: registration.ceremony
+            }),
+            Reply::State {
+                publication: Publication::Refused
+            }
+        );
+    }
+
+    /// SEC-A05: the rename was not made durable. A retry that finds the pair
+    /// already visible must still sync the directory before it says `Published`.
+    #[test]
+    fn publication_is_acknowledged_only_after_a_successful_directory_sync() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (publisher, root) = open_in(dir.path(), 1);
+        let (registration, _) = crash_after_the_rename(&publisher, &root, true);
+        let status = Request::Status {
+            ceremony: registration.ceremony,
+        };
+        let pending = Reply::State {
+            publication: Publication::Pending,
+        };
+        let sync = &crate::adapters::relay_admission::safe::FAIL_DIR_SYNC;
+        sync.with(|flag| flag.set(true));
+        let still_failing = publisher.handle(&status);
+        sync.with(|flag| flag.set(false));
+        assert_eq!(
+            still_failing, pending,
+            "acknowledged without a durable sync"
+        );
+        assert_eq!(
+            publisher.handle(&status),
+            Reply::State {
+                publication: Publication::Published
+            }
+        );
+    }
+
+    /// SEC-A02: valid evidence for another origin never reaches this roster.
+    #[test]
+    fn a_registration_for_another_origin_is_not_delegated() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (publisher, _) = open_in(dir.path(), 1);
+        let (mut registration, _) = honest(0);
+        registration.origin = "https://elsewhere.example".to_owned();
+        assert_eq!(
+            publisher.register(registration),
+            Err(PublishRefusal::NotDelegated)
+        );
+    }
+
+    /// SEC-A03: a `Release` waits for a decision in flight instead of racing it.
+    #[test]
+    fn release_is_serialized_with_the_decision_in_flight() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (publisher, _) = open_in(dir.path(), 1);
+        let (registration, _) = honest(0);
+        publisher.register(registration.clone()).expect("register");
+        let publisher = Arc::new(publisher);
+        let gate = publisher.gate.lock();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let releaser = {
+            let publisher = Arc::clone(&publisher);
+            std::thread::spawn(move || {
+                let reply = publisher.handle(&Request::Release {
+                    ceremony: registration.ceremony,
+                });
+                let _ = sender.send(reply);
+            })
+        };
+        assert!(
+            receiver.recv_timeout(Duration::from_millis(300)).is_err(),
+            "a release overtook the decision that holds the gate"
+        );
+        drop(gate);
+        assert_eq!(
+            receiver
+                .recv_timeout(Duration::from_secs(30))
+                .expect("released"),
+            Reply::Released
+        );
+        releaser.join().expect("join");
+    }
+
+    /// CE-04: the deadline is judged again at the instant the decision becomes
+    /// irrevocable, after replay and staging took their time.
+    #[test]
+    fn a_deadline_that_passes_during_staging_ends_the_decision_unrecorded() {
+        struct Stepping(parking_lot::Mutex<Vec<u64>>);
+        impl RegistrarClock for Stepping {
+            fn now(&self) -> ClockReading {
+                let mut seconds = self.0.lock();
+                let next = if seconds.len() > 1 {
+                    seconds.remove(0)
+                } else {
+                    seconds[0]
+                };
+                at(next)
+            }
+        }
+        let dir = tempfile::tempdir().expect("dir");
+        let (publisher, root) = open_in(dir.path(), 1);
+        let (registration, evidence) = honest(0);
+        publisher
+            .state
+            .lock()
+            .registered
+            .insert(hex::encode(registration.ceremony.0), registration.clone());
+        let stepping = Publisher {
+            config: publisher.config.clone(),
+            clock: Arc::new(Stepping(parking_lot::Mutex::new(vec![599, 600]))),
+            state: parking_lot::Mutex::new(State {
+                registered: publisher.state.lock().registered.clone(),
+                persisted: Persisted::default(),
+            }),
+            gate: parking_lot::Mutex::new(()),
+        };
+        assert_eq!(
+            stepping.handle(&Request::Decide(evidence)),
+            Reply::Refused {
+                reason: PublishRefusal::Expired
+            }
+        );
+        assert_eq!(roster_text(&root), "{\"agents\":{}}\n");
+        assert!(stepping.state.lock().persisted.decisions.is_empty());
+    }
+
+    /// SEC-A06: the installed contract covers every directory on the way.
+    #[test]
+    fn the_installed_contract_demands_a_traversable_chain() {
+        assert!(RosterPolicy::Installed.accepts_directories(&[0o755, 0o755, 0o711]));
+        assert!(!RosterPolicy::Installed.accepts_directories(&[0o755, 0o700, 0o755]));
+        assert!(!RosterPolicy::Installed.accepts_directories(&[0o755, 0o750]));
+        assert!(RosterPolicy::Run { uid: 1 }.accepts_directories(&[0o700]));
+        let dir = tempfile::tempdir().expect("dir");
+        let (_, root) = open_in(dir.path(), 1);
+        let transaction = RosterTransaction::begin(&root).expect("begin");
+        // Every opened directory is reported, the 0700 roster root and `.rustain`
+        // included.
+        let modes = transaction.directory_modes();
+        assert!(
+            modes.len() >= 3 && modes.iter().rev().take(2).all(|m| *m == 0o700),
+            "{modes:?}"
+        );
+    }
+
+    /// An unsettled decision is never discarded to make room for history.
+    #[test]
+    fn history_never_evicts_a_decision_that_still_owes_its_publication() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (publisher, _) = open_in(dir.path(), 1);
+        let (registration, evidence) = honest(0);
+        publisher.register(registration.clone()).expect("register");
+        let record =
+            Publisher::replay(&registration, &evidence, &publisher.clock.now()).expect("replay");
+        {
+            let mut state = publisher.state.lock();
+            for index in 0..MAX_TERMINAL_KEPT {
+                let mut old = record;
+                let mut id = [0xAB_u8; 16];
+                id[0] = (index % 256) as u8;
+                old.ceremony = Hex(id);
+                old.transcript = Hex([index as u8; 32]);
+                state.persisted.decisions.push(DecisionRecord {
+                    record: old,
+                    base_digest: Hex([0; 32]),
+                    result_digest: Hex([0; 32]),
+                    state: if index == 0 {
+                        DecisionState::Decided
+                    } else {
+                        DecisionState::Published
+                    },
+                });
+            }
+        }
+        let owed = publisher.state.lock().persisted.decisions[0]
+            .record
+            .ceremony;
+        let _ = publisher.handle(&Request::Decide(evidence));
+        assert!(
+            publisher
+                .state
+                .lock()
+                .persisted
+                .decisions
+                .iter()
+                .any(|d| d.record.ceremony == owed && d.state == DecisionState::Decided),
+            "the owed decision was evicted"
+        );
     }
 }

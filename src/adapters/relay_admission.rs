@@ -376,6 +376,13 @@ pub(crate) mod safe {
     /// Open the admission root by walking from `/`, one descriptor per
     /// component, never following a symlink.
     pub(crate) fn open_root(root: &Path) -> Result<OwnedFd, Fault> {
+        open_root_recording(root, &mut Vec::new())
+    }
+
+    /// [`open_root`], also reporting the permission bits of **every** directory it
+    /// opened (`/` first, the root last), so a deployment contract about who can
+    /// traverse the chain is judged on the very descriptors that were used.
+    pub(crate) fn open_root_recording(root: &Path, modes: &mut Vec<u32>) -> Result<OwnedFd, Fault> {
         if !root.is_absolute() {
             return Err(Fault::Unsafe);
         }
@@ -393,14 +400,17 @@ pub(crate) mod safe {
         }
         fs_trusted(&dir)?;
         acl_free(&dir, true)?;
+        modes.push(mode_of(&fstat(&dir)?) & 0o7777);
         for (index, name) in names.iter().enumerate() {
             let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| Fault::Unsafe)?;
             let child = open_at(Some(&dir), &name, DIR)?;
-            if !directory_ok(&fstat(&child)?, index + 1 < names.len()) {
+            let stat = fstat(&child)?;
+            if !directory_ok(&stat, index + 1 < names.len()) {
                 return Err(Fault::Unsafe);
             }
             fs_trusted(&child)?;
             acl_free(&child, true)?;
+            modes.push(mode_of(&stat) & 0o7777);
             dir = child;
         }
         Ok(dir)
@@ -408,13 +418,40 @@ pub(crate) mod safe {
 
     /// The checked `.rustain` state directory under an opened root.
     pub(crate) fn open_state_dir(root: &OwnedFd) -> Result<OwnedFd, Fault> {
+        open_state_dir_recording(root, &mut Vec::new())
+    }
+
+    /// [`open_state_dir`], also reporting the directory's permission bits.
+    pub(crate) fn open_state_dir_recording(
+        root: &OwnedFd,
+        modes: &mut Vec<u32>,
+    ) -> Result<OwnedFd, Fault> {
         let state_dir = open_at(Some(root), c".rustain", DIR)?;
-        if !directory_ok(&fstat(&state_dir)?, false) {
+        let stat = fstat(&state_dir)?;
+        if !directory_ok(&stat, false) {
             return Err(Fault::Unsafe);
         }
         fs_trusted(&state_dir)?;
         acl_free(&state_dir, true)?;
+        modes.push(mode_of(&stat) & 0o7777);
         Ok(state_dir)
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// Test seam: make the next directory syncs on this thread fail.
+        pub(crate) static FAIL_DIR_SYNC: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+
+    /// `fsync` a directory descriptor. `false` when the sync did not succeed.
+    pub(crate) fn sync_dir(dir: &impl AsRawFd) -> bool {
+        #[cfg(test)]
+        if FAIL_DIR_SYNC.with(std::cell::Cell::get) {
+            return false;
+        }
+        // SAFETY: live directory descriptor.
+        unsafe { libc::fsync(dir.as_raw_fd()) == 0 }
     }
 
     /// What the reader demands of an opened roster: a regular file owned by root
@@ -600,8 +637,7 @@ pub(crate) mod safe {
                 )));
             }
             self.linked = false;
-            // SAFETY: live directory descriptor.
-            if unsafe { libc::fsync(self.dir.as_raw_fd()) } != 0 {
+            if !sync_dir(self.dir) {
                 return Err(Replace::Unsynced);
             }
             Ok(())
@@ -1051,6 +1087,7 @@ mod pair_transaction {
         base: Vec<u8>,
         base_digest: [u8; 32],
         facts: RosterFacts,
+        directory_modes: Vec<u32>,
         _lock: safe::Lock,
     }
 
@@ -1074,8 +1111,9 @@ mod pair_transaction {
         /// read one validated snapshot. The roster must exist: a missing file is
         /// a failed deployment, not an invitation to create one.
         pub fn begin(root: &Path) -> Result<Self, PairWriteRefusal> {
-            let root_fd = safe::open_root(root)?;
-            let state_dir = safe::open_state_dir(&root_fd)?;
+            let mut directory_modes = Vec::new();
+            let root_fd = safe::open_root_recording(root, &mut directory_modes)?;
+            let state_dir = safe::open_state_dir_recording(&root_fd, &mut directory_modes)?;
             let lock = safe::lock_roster(&state_dir)?;
             let (base, facts) = snapshot(&state_dir)?;
             Ok(Self {
@@ -1083,8 +1121,27 @@ mod pair_transaction {
                 state_dir,
                 base,
                 facts,
+                directory_modes,
                 _lock: lock,
             })
+        }
+
+        /// The permission bits of every directory this transaction opened on the
+        /// way to the roster (`/` first, `.rustain` last).
+        #[must_use]
+        pub fn directory_modes(&self) -> &[u32] {
+            &self.directory_modes
+        }
+
+        /// Sync the verified roster directory. Publication is acknowledged only
+        /// once this succeeded, including when the visible roster is already the
+        /// wanted one (a retry after an unsynced rename must not skip it).
+        pub fn sync_directory(&self) -> Result<(), PairWriteRefusal> {
+            if safe::sync_dir(&self.state_dir) {
+                Ok(())
+            } else {
+                Err(PairWriteRefusal::Unsynced)
+            }
         }
 
         /// Owner uid and permission bits of the roster this snapshot read, so a
@@ -1177,7 +1234,7 @@ mod pair_transaction {
                 return Err(PairWriteRefusal::BaseChanged);
             }
             if prepared.unchanged {
-                return Ok(());
+                return self.sync_directory();
             }
             // A writer that ignored the lock would show up here.
             let (now, _) = snapshot(&self.state_dir)?;

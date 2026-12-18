@@ -567,6 +567,18 @@ pub enum DialableReach {
     Nothing,
 }
 
+/// Whether a stored reach bundle names exactly the endpoint `expected` derives
+/// from. A route agreed for one key must never be dialed for another that was
+/// later pinned under the same alias.
+#[must_use]
+pub fn names_peer(address: &PeerAddress, expected: &PeerId) -> bool {
+    serde_json::from_slice::<WireBundle>(address.as_bytes())
+        .ok()
+        .and_then(|bundle| decode_endpoint_key(&bundle.id).ok())
+        .and_then(|key| PeerId::from_public_key(&key).ok())
+        .is_some_and(|derived| &derived == expected)
+}
+
 /// The canonical relay URLs a stored reach bundle names (none for an unreadable
 /// bundle or one that names only direct sockets).
 #[must_use]
