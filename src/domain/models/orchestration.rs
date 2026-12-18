@@ -93,6 +93,9 @@ pub enum SpokeRole {
         concurrency: usize,
         wait_policy: WaitPolicy,
     },
+    /// Story 24.5: a leaf run by the operator-registered external ACP agent named by
+    /// `profile`. Only the operator's registration can give the name a program.
+    External { profile: String },
 }
 
 impl Default for SpokeRole {

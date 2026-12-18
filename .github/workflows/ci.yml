@@ -136,6 +136,12 @@ jobs:
           # feature on and nothing else, so the keystones execute without `a2a`.
           cargo test --features test-instrumentation --test cli --test a2a --no-run -j 2 2>&1 | tee -a test-output.log
           cargo test --features test-instrumentation --test cli --test a2a 2>&1 | tee -a test-output.log
+          # Story 24.5: the ACP client-role acceptance target and its fixture peer exist only
+          # with `test-acp-fixture` (not in `default`). Its witnesses need Landlock ABI 6; with
+          # RUSTAIN_REQUIRE_LANDLOCK=1 (job-wide above) a host without it FAILS instead of
+          # skipping.
+          cargo test --locked --features test-acp-fixture --test acp_client_24_5 --no-run -j 2 2>&1 | tee -a test-output.log
+          cargo test --locked --features test-acp-fixture --test acp_client_24_5 2>&1 | tee -a test-output.log
       - name: Annotate test failures
         if: failure()
         run: python3 .github/scripts/annotate-test-failures.py test-output.log

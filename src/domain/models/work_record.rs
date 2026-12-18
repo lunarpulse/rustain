@@ -383,9 +383,14 @@ fn classify(path: &Path, session: &SandboxSession, ctx: &RootContext<'_>) -> Roo
 }
 
 fn root_of(path: &Path, session: &SandboxSession, ctx: &RootContext<'_>) -> Root {
+    root_for(path, classify(path, session, ctx))
+}
+
+/// The record of a root of a known kind: its depth and the digest of its path, never the path.
+pub fn root_for(path: &Path, kind: RootKind) -> Root {
     use std::os::unix::ffi::OsStrExt;
     Root {
-        kind: classify(path, session, ctx),
+        kind,
         depth: u16::try_from(path.components().count()).unwrap_or(u16::MAX),
         sha256: H32::new(tagged_digest(ROOT_TAG, &[path.as_os_str().as_bytes()]))
             .expect("a digest is 64 hex characters"),

@@ -10,7 +10,7 @@
 pub mod macos;
 pub mod net_deny;
 pub mod noop;
-pub use net_deny::deny_network;
+pub use net_deny::{deny_network, deny_network_and_detach};
 pub use noop::NoOpSandbox;
 
 #[cfg(all(target_os = "linux", feature = "sandbox"))]

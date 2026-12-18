@@ -107,6 +107,22 @@ pub struct DocumentGrant {
     pub ino: u64,
 }
 
+/// The strict profile of one operator-registered external ACP agent (Story 24.5): a
+/// positive allowlist, never the session ceiling and never the child checkout's writable
+/// policy. The peer and every descendant can read exactly `read_paths` (its runtime
+/// assets), read and write only the private `scratch` directory, open no socket of any
+/// family and signal nothing outside their own tree. The brokered workspace of the spoke is
+/// reachable only through the host's broker, never by the process itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalAgentProfile {
+    /// Read-only (and execute) grants: the executable, its loader and libraries and the
+    /// operator's other runtime inputs, each pinned by device and inode.
+    pub read_paths: Vec<DocumentGrant>,
+    /// The private scratch directory (the child's working directory): the only writable
+    /// object, pinned by device and inode.
+    pub scratch: DocumentGrant,
+}
+
 /// The strict profile of one operator-registered hook check (Story 23.2a): a positive
 /// allowlist, never the session ceiling. The check and every descendant can read
 /// exactly the grants below and the designated workspace, write only inside that

@@ -816,7 +816,14 @@ impl ToolScheduler {
                 }
             }
         };
-        if is_bash && cancel.is_cancelled() {
+        // A command whose process group could not be proved empty keeps that verdict: it is
+        // never downgraded to an ordinary cancellation.
+        let unproved = matches!(
+            &exec,
+            Err(crate::domain::errors::ToolError::ExecutionFailed(message))
+                if message.contains(crate::domain::ports::CONTAINMENT_UNPROVED)
+        );
+        if is_bash && cancel.is_cancelled() && !unproved {
             return self.terminal(
                 &conversation_id,
                 ToolCall::Cancelled {

@@ -1454,6 +1454,7 @@ impl World {
                     wait_policy: WaitPolicy::All,
                     concurrency,
                     session_id: None,
+                    groups: Vec::new(),
                 },
                 cancel,
             ),

@@ -67,6 +67,7 @@ const FEATURES: &[Feature] = features![
     "slack",
     "syntax-highlight",
     "telegram",
+    "test-acp-fixture" test_only = true,
     "test-fake-mcp" test_only = true,
     "test-instrumentation" test_only = true,
     "test-mcp-oauth" test_only = true,

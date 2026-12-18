@@ -279,6 +279,33 @@ impl CapabilityToken {
         }
     }
 
+    /// Story 24.5: the exact authority request for an external ACP agent's spoke. It carries
+    /// only the file capabilities its operator profile grants (never `Spawn`, never
+    /// `Network`), cannot delegate (no depth, no subset), and holds the same finite child
+    /// reservation any leaf holds: when the parent cannot fund it, no process starts.
+    pub fn r1_external_agent_request(scope: AgentId, read: bool, write: bool) -> DelegateRequest {
+        let mut flags = Vec::new();
+        if read {
+            flags.push(CapabilityFlag::ReadFs);
+        }
+        if write {
+            flags.push(CapabilityFlag::WriteFs);
+        }
+        let capabilities = CapabilitySet::from_flags(&flags);
+        DelegateRequest {
+            scope,
+            capabilities,
+            constraint: DelegateConstraint {
+                allowed: CapabilitySet::from_flags(&[]),
+                max_depth: 0,
+                max_subset: CapabilitySet::from_flags(&[]),
+            },
+            budget: R1_CHILD_BUDGET,
+            not_after: None,
+            uses_limit: Some(1),
+        }
+    }
+
     /// Build the exact authority request for a declarative nested coordinator.
     ///
     /// The coordinator must fund each grandchild's delegation and spawn gate,

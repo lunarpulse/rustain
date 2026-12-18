@@ -2860,6 +2860,24 @@ pub async fn run() -> Result<()> {
             .with_isolation(workspace_path.clone(), isolation_provider, tools_factory)
             .with_ledger(usage_ledger.clone())
             .with_effort_config(Arc::new(app_config.clone()));
+            // Story 24.5: the operator's external ACP agents, only when they registered some.
+            // Their peers run under the session sandbox's limits and never see the workspace
+            // except through the broker.
+            #[cfg(all(target_os = "linux", feature = "sandbox"))]
+            let runner = match crate::infrastructure::paths::data_dir_path()
+                .ok()
+                .and_then(|data| {
+                    crate::adapters::acp_client::ExternalAgents::load(
+                        &config_dir,
+                        &workspace_path,
+                        vec![data.clone(), tools_sessions_dir.clone()],
+                        data.join("acp-runtime"),
+                        resolved_sandbox.slot(),
+                    )
+                }) {
+                Some(agents) => runner.with_external_agents(agents),
+                None => runner,
+            };
             // Story 23.7 (AC5): per-child allowances apply only when configured.
             let child_budget = crate::infrastructure::subagent::ChildBudgetPolicy::new(
                 app_config.subagents.child_token_limit,
@@ -3032,7 +3050,33 @@ pub async fn run() -> Result<()> {
                 .with_patch_merge_back(patch_merge_back)
                 .with_merge_back_policy(merge_back_policy)
                 .with_permission_source(security.clone())
-                .with_spoke_router(subagent_provider.clone()),
+                .with_spoke_router(subagent_provider.clone())
+                // Story 24.5: each governed dispatch group opens its own durable work-record
+                // task under the live coordinator grant, when this host records work.
+                .with_dispatch_admitter(tools_storage.work_records().map(|port| {
+                    let scope = crate::infrastructure::runtime::work_record::WorkScope::new(
+                        crate::domain::models::work_record::Surface::Tui,
+                        Arc::new(resolved_sandbox.session.clone()),
+                        &workspace_path,
+                        &app_config,
+                    );
+                    let route_provider = router.clone();
+                    let route_security = security.clone();
+                    let route_model = app_config.model.clone();
+                    crate::infrastructure::runtime::work_record::HostDispatchAdmitter::new(
+                        port,
+                        scope,
+                        Arc::new(
+                            move || crate::infrastructure::runtime::work_record::HostRoute {
+                                provider: route_provider.provider_id(),
+                                model: route_model.clone(),
+                                tier: crate::domain::models::work_record::Tier::Flagship,
+                                mode: route_security.current_mode(),
+                            },
+                        ),
+                        domain_tx.clone(),
+                    ) as Arc<dyn crate::domain::ports::DispatchAdmitter>
+                })),
             );
             let orchestrator_inner: Arc<dyn crate::domain::ports::Orchestrator> =
                 fork_join_executor.clone();

@@ -126,7 +126,8 @@ pub(super) fn launch_wave_request(
 /// without constructing a full `AppState` / `TuiState`. `wave_cancel` IS the
 /// root wave-cancel token that `state.request_wave_cancel` fires; its
 /// child-token tree terminates every descendant.
-pub(crate) fn spawn_wave_run(
+#[doc(hidden)]
+pub fn spawn_wave_run(
     orchestrator: Arc<dyn crate::domain::ports::Orchestrator>,
     event_bus: Arc<crate::infrastructure::runtime::event_bus::EventBus>,
     conversation_id: crate::domain::models::tab::ConversationId,
@@ -4365,6 +4366,7 @@ pub async fn run(
                                                     / per_coordinator;
                                                 *coordinators = effective_n.min(cap.max(1));
                                             }
+                                            external @ crate::adapters::tui::fanout_spec::FanOutSpec::External { .. } => external.apply_confirmed_total(effective_n),
                                         }
                                         match crate::adapters::tui::fanout_spec::to_request(&pending.spec, state.selected_model.as_deref().unwrap_or("")) {
                                             Ok(request) => {
