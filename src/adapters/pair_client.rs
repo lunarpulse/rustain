@@ -95,19 +95,67 @@ pub fn derive(ceremony: &CeremonyId, status: &StatusReply) -> Option<Derived> {
     })
 }
 
-/// Which approvals this endpoint has **verified itself**: each role's signed vote
-/// must carry that role, the transcript this endpoint derived, and a signature that
-/// verifies under that role's own key. The status's `voted` booleans and its
-/// `publication` are claims of the registrar and prove neither.
+/// What an endpoint saved locally when it showed the words, and judges every later
+/// status against: the ceremony, its origin and deadline, both keys, the transcript
+/// it derived, and the generation of its own pending grant. Verification uses
+/// **these**, never keys or a transcript taken from a later status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedCeremony {
+    /// The ceremony.
+    pub ceremony: CeremonyId,
+    /// The origin the link named.
+    pub origin: String,
+    /// The registrar's deadline.
+    pub deadline: crate::domain::services::pairing::Deadline,
+    /// The issuer's key.
+    pub issuer: PublicKey,
+    /// The presenter's key.
+    pub presenter: PublicKey,
+    /// The transcript the words were derived from.
+    pub transcript: [u8; 32],
+    /// The generation of the local pending grant this ceremony belongs to.
+    pub generation: u64,
+}
+
+impl SavedCeremony {
+    /// Save what a status showed at the moment the words were derived from it.
+    #[must_use]
+    pub fn bind(
+        ceremony: &CeremonyId,
+        status: &StatusReply,
+        derived: &Derived,
+        generation: u64,
+    ) -> Option<Self> {
+        Some(Self {
+            ceremony: *ceremony,
+            origin: status.origin.clone(),
+            deadline: status.deadline,
+            issuer: status.issuer,
+            presenter: status.presenter?,
+            transcript: derived.transcript,
+            generation,
+        })
+    }
+}
+
+/// Which approvals this endpoint has **verified itself** against what it saved: the
+/// status must still describe the same ceremony (origin, deadline, both keys), and
+/// each role's signed vote must carry that role, the saved transcript and a
+/// signature that verifies under that role's saved key. The status's `voted`
+/// booleans and its `publication` are claims of the registrar and prove neither.
 #[must_use]
-pub fn approvals(status: &StatusReply, derived: &Derived) -> [bool; 2] {
-    let Some(presenter) = status.presenter else {
+pub fn approvals(saved: &SavedCeremony, status: &StatusReply) -> [bool; 2] {
+    if status.origin != saved.origin
+        || status.deadline != saved.deadline
+        || status.issuer != saved.issuer
+        || status.presenter != Some(saved.presenter)
+    {
         return [false, false];
-    };
+    }
     let check = |role: Role, key: PublicKey, vote: &Option<Vote>| {
         vote.as_ref().is_some_and(|vote| {
             vote.role == role
-                && vote.transcript.0 == derived.transcript
+                && vote.transcript.0 == saved.transcript
                 && verify(
                     &key,
                     &vote_message(role, &vote.transcript.0),
@@ -116,8 +164,8 @@ pub fn approvals(status: &StatusReply, derived: &Derived) -> [bool; 2] {
         })
     };
     [
-        check(Role::Issuer, status.issuer, &status.votes[0]),
-        check(Role::Presenter, presenter, &status.votes[1]),
+        check(Role::Issuer, saved.issuer, &status.votes[0]),
+        check(Role::Presenter, saved.presenter, &status.votes[1]),
     ]
 }
 

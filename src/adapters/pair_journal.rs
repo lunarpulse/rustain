@@ -184,10 +184,14 @@ impl PairJournal {
         aliases.extend(fence.alias.clone());
         aliases.sort();
         aliases.dedup();
-        for alias in &aliases {
-            crate::adapters::p2p_reach::clear_paired_reach_locked(&self.reach_path, alias, lock)
-                .map_err(JournalError::Write)?;
-        }
+        let peer = fence.peer.as_deref().and_then(|id| PeerId::parse(id).ok());
+        crate::adapters::p2p_reach::clear_paired_reach_locked(
+            &self.reach_path,
+            &aliases,
+            peer.as_ref(),
+            lock,
+        )
+        .map_err(JournalError::Write)?;
         Ok(())
     }
 
@@ -329,6 +333,17 @@ impl PairJournal {
             return Ok(None);
         }
         self.transact(false, |ledger| Ok(Some(ledger.revoke(alias, peer))))
+    }
+
+    /// A manual pin, under the roster lock, **after** every owed revoke is settled.
+    /// An owed revoke removes by alias and key: one that is still owed when an
+    /// operator re-admits the same peer would otherwise erase that later decision at
+    /// its next recovery.
+    pub fn pin_after_owed_revokes(&self, alias: &str, key: &PinnedKey) -> Result<(), JournalError> {
+        let lock = P2pConfigWriteLock::acquire(&self.config_path).map_err(JournalError::Write)?;
+        let mut ledger = self.load()?;
+        self.settle_revokes(&mut ledger, &lock)?;
+        pin_peer_locked(&self.config_path, alias, key, &lock).map_err(JournalError::Write)
     }
 
     /// The whole revoke of `target` (an alias or a peer identity) under one roster
@@ -667,6 +682,31 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(on_file, Some(identity), "the existing pin was not replaced");
+    }
+
+    /// CE-02 round 2: a revoke removed the pin and died before its bookkeeping; the
+    /// operator then re-admits the same peer. The manual pin settles the owed revoke
+    /// first, so the later decision is not erased by the older fence.
+    #[test]
+    fn a_manual_pin_after_an_interrupted_revoke_is_not_erased_by_its_recovery() {
+        let ws = Workspace::new();
+        pin_peer_in_workspace_config(&ws.config(), "srv", &pinned(3)).unwrap();
+        ws.journal
+            .begin_pending(id(1), "srv", key_bytes(3))
+            .unwrap();
+        ws.journal.fence_revoke(Some("srv"), None).unwrap().unwrap();
+        crate::adapters::p2p_config::remove_peer_from_workspace_config(&ws.config(), "srv")
+            .unwrap();
+        // Crash here: the pin is gone, the revoke is still owed.
+        ws.restarted()
+            .pin_after_owed_revokes("srv", &pinned(3))
+            .unwrap();
+        ws.restarted().recover().unwrap();
+        assert_eq!(
+            ws.pinned_aliases(),
+            ["srv"],
+            "the older revoke erased the operator's later pin"
+        );
     }
 
     /// Off check: a workspace that never paired is untouched by a revoke.

@@ -243,7 +243,11 @@ fn a_pairing_relay_belongs_to_its_peer_and_never_to_the_self_address() {
         "another peer used it"
     );
     assert!(scope.allows(&other, operators.as_str()));
-    assert!(scope.allows(&other, "https://unrelated.example/"));
+    assert!(
+        !scope.allows(&other, "https://unrelated.example/"),
+        "a relay nobody recorded is denied to every peer (default-deny)"
+    );
+    assert!(!scope.allows(&owner, "https://unrelated.example/"));
 
     let id = identity(1).endpoint_id;
     let address = EndpointAddr::new(id)
@@ -256,6 +260,9 @@ fn a_pairing_relay_belongs_to_its_peer_and_never_to_the_self_address() {
         vec![operators],
         "the pairing relay leaked into the self address"
     );
+    // A relay nobody recorded is not advertised either.
+    let unknown = EndpointAddr::new(id).with_relay_url(relay("https://unrecorded.example/"));
+    assert!(relay_urls_of(&scope.publishable(unknown)).is_empty());
 }
 
 /// SEC-B-04 / B-06: replacing a route withdraws the registration it no longer needs.

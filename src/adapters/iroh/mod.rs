@@ -96,27 +96,25 @@ impl RelayScope {
         self.composed.contains(url)
     }
 
-    /// Whether `peer` may use the relay at `url`: always for an operator relay,
-    /// and for a pairing relay only for the peer whose route named it.
+    /// Whether `peer` may use the relay at `url`: an operator relay, or the relay
+    /// this peer's own route named. Anything else is denied (default-deny): a relay
+    /// nobody here recorded is not a path any peer is entitled to.
     fn allows(&self, peer: &PeerId, url: &str) -> bool {
         if self.composed.iter().any(|relay| relay.as_str() == url) {
             return true;
         }
-        let staged = self.staged.lock();
-        let owned = staged
+        self.staged
+            .lock()
             .get(peer)
-            .is_some_and(|relays| relays.iter().any(|relay| relay.as_str() == url));
-        owned || !staged.values().flatten().any(|relay| relay.as_str() == url)
+            .is_some_and(|relays| relays.iter().any(|relay| relay.as_str() == url))
     }
 
-    /// `address` without any relay that exists only for a pairing route: what this
-    /// host may say about itself to anyone.
+    /// `address` with only the operator's relays: what this host may say about
+    /// itself to anyone. Every other relay (a pairing's, or one nobody recorded) is
+    /// left out.
     fn publishable(&self, mut address: EndpointAddr) -> EndpointAddr {
-        let staged = self.staged.lock();
         address.addrs.retain(|addr| match addr {
-            TransportAddr::Relay(url) => {
-                self.composed.contains(url) || !staged.values().flatten().any(|relay| relay == url)
-            }
+            TransportAddr::Relay(url) => self.composed.contains(url),
             _ => true,
         });
         address
@@ -542,6 +540,22 @@ impl IrohPeerTransport {
             .into_iter()
             .filter(|url| !self.relays.is_operators(url))
             .collect();
+        // Ownership is recorded BEFORE the relay is added to the shared endpoint, and
+        // what the replaced route held stays recorded until it is withdrawn: a
+        // request cancelled anywhere in here leaves every relay on the endpoint with
+        // a recorded owner (and so denied to everyone else), never an unowned one.
+        let previous = {
+            let mut staged = self.relays.staged.lock();
+            let previous = staged.get(peer).cloned().unwrap_or_default();
+            let mut owned = previous.clone();
+            for url in &wanted {
+                if !owned.contains(url) {
+                    owned.push(url.clone());
+                }
+            }
+            staged.insert(peer.clone(), owned);
+            previous
+        };
         for url in &wanted {
             self.endpoint
                 .insert_relay(
@@ -563,22 +577,17 @@ impl IrohPeerTransport {
                 generation,
             },
         );
-        let previous = self
-            .relays
-            .staged
-            .lock()
-            .insert(peer.clone(), wanted.clone());
         if let Some((connection, _)) = self.connections.write().await.remove(peer) {
             connection.close(0u32.into(), b"route replaced");
         }
         // Withdraw what the replaced registration added and the new one does not
-        // need, so a replaced route leaves nothing behind in the shared endpoint.
-        let freed = previous
-            .unwrap_or_default()
+        // need, then (only then) forget that this peer owned it.
+        let stale: Vec<::iroh::RelayUrl> = previous
             .into_iter()
             .filter(|url| !wanted.contains(url))
             .collect();
-        self.retire_relays(freed).await;
+        self.withdraw_relays(peer, &stale).await;
+        self.relays.staged.lock().insert(peer.clone(), wanted);
         Ok(())
     }
 
@@ -589,22 +598,31 @@ impl IrohPeerTransport {
         if let Some((connection, _)) = self.connections.write().await.remove(peer) {
             connection.close(0u32.into(), b"route removed");
         }
-        let freed = self.relays.staged.lock().remove(peer).unwrap_or_default();
-        self.retire_relays(freed).await;
+        let owned = self
+            .relays
+            .staged
+            .lock()
+            .get(peer)
+            .cloned()
+            .unwrap_or_default();
+        // Withdrawn first, forgotten after: cancelled in between, the relay is still
+        // recorded as this peer's (denied to everyone else), never unowned.
+        self.withdraw_relays(peer, &owned).await;
+        self.relays.staged.lock().remove(peer);
     }
 
-    /// Withdraw pairing relays no remaining route names. An operator relay is never
-    /// withdrawn, however it came to be named.
-    async fn retire_relays(&self, freed: Vec<::iroh::RelayUrl>) {
-        for url in freed {
-            let still_used = self
+    /// Withdraw pairing relays that `owner`'s route no longer needs, unless another
+    /// peer's route still names them. An operator relay is never withdrawn.
+    async fn withdraw_relays(&self, owner: &PeerId, urls: &[::iroh::RelayUrl]) {
+        for url in urls {
+            let used_elsewhere = self
                 .relays
                 .staged
                 .lock()
-                .values()
-                .any(|relays| relays.contains(&url));
-            if !still_used && !self.relays.is_operators(&url) {
-                self.endpoint.remove_relay(&url).await;
+                .iter()
+                .any(|(other, relays)| other != owner && relays.contains(url));
+            if !used_elsewhere && !self.relays.is_operators(url) {
+                self.endpoint.remove_relay(url).await;
             }
         }
     }
@@ -720,9 +738,13 @@ impl IrohPeerTransport {
         {
             let mut connections = self.connections.write().await;
             if let Some((connection, generation)) = connections.get(peer) {
-                if connection.close_reason().is_none() && self.route_is_current(peer, *generation) {
+                if connection.close_reason().is_none()
+                    && self.route_is_current(peer, *generation)
+                    && self.path_permitted(peer, connection)
+                {
                     return Ok(connection.clone());
                 }
+                connection.close(0u32.into(), b"path not permitted");
             }
             connections.remove(peer);
         }
@@ -733,6 +755,17 @@ impl IrohPeerTransport {
                 Ok(connection.clone())
             }
             _ => Err(PeerTransportError::Unreachable(peer.clone())),
+        }
+    }
+
+    /// Whether the path `connection` is on right now is one `peer` may use: the
+    /// selected relay, if it is a relay, must be an operator relay or this peer's
+    /// own. Judged at every reuse, not only when the connection was dialed: a path
+    /// can migrate afterwards.
+    fn path_permitted(&self, peer: &PeerId, connection: &Connection) -> bool {
+        match observe_path(connection) {
+            PathObservation::Relayed { host } => self.relays.allows(peer, &host),
+            _ => true,
         }
     }
 
@@ -978,7 +1011,10 @@ impl PeerTransport for IrohPeerTransport {
         {
             let mut connections = self.connections.write().await;
             if let Some((connection, generation)) = connections.get(peer) {
-                if connection.close_reason().is_none() && self.route_is_current(peer, *generation) {
+                if connection.close_reason().is_none()
+                    && self.route_is_current(peer, *generation)
+                    && self.path_permitted(peer, connection)
+                {
                     return Ok(());
                 }
             }

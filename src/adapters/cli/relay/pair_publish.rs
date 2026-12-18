@@ -83,14 +83,15 @@ impl RosterPolicy {
 
     /// Whether every directory on the way to the roster (`/` first, `.rustain`
     /// last, as opened by the transaction) satisfies the deployment's reader
-    /// contract. The packaged reader is a distinct unprivileged account: it must
-    /// be able to traverse every one of them, or a `0644` roster behind a `0700`
+    /// contract. The packaged reader is a distinct unprivileged account that opens
+    /// each directory for reading (`O_RDONLY|O_DIRECTORY`): it needs read **and**
+    /// search on every one of them (the packaged `0755`), or a `0644` roster behind a `0700`
     /// root-owned directory would be acknowledged and never readable. A run is its
     /// owner's private tree, so its own `0700` directories are the contract.
     #[must_use]
     pub fn accepts_directories(self, modes: &[u32]) -> bool {
         match self {
-            Self::Installed => modes.iter().all(|mode| mode & 0o001 != 0),
+            Self::Installed => modes.iter().all(|mode| mode & 0o005 == 0o005),
             Self::Run { .. } => true,
         }
     }
@@ -208,6 +209,11 @@ enum DecisionState {
 struct DecisionRecord {
     record: CommitRecord,
     base_digest: Hex<32>,
+    /// The roster file the decision was prepared against (device, inode, times).
+    /// Absent in a record from before this existed: such a record can only be
+    /// recognized by its result, never re-applied.
+    #[serde(default)]
+    base_identity: Option<[u64; 6]>,
     result_digest: Hex<32>,
     state: DecisionState,
 }
@@ -429,7 +435,11 @@ impl Publisher {
             transaction
                 .sync_directory()
                 .map_err(|error| refusal_of(&error))
-        } else if visible == record.base_digest.0 {
+        } else if visible == record.base_digest.0
+            && record.base_identity == Some(transaction.base_identity())
+        {
+            // The very file the decision was prepared against, untouched. Equal
+            // bytes alone prove nothing: a revoke can restore them exactly.
             self.publish_recorded(transaction, &record)
         } else {
             Err(PublishRefusal::Conflict)
@@ -604,6 +614,7 @@ impl Publisher {
             state.persisted.decisions.push(DecisionRecord {
                 record,
                 base_digest: Hex(prepared.base_digest),
+                base_identity: Some(transaction.base_identity()),
                 result_digest: Hex(prepared.result_digest),
                 state: DecisionState::Decided,
             });
@@ -1270,11 +1281,13 @@ mod tests {
             let prepared = publisher
                 .publish_dry_run(&transaction, &record)
                 .expect("prepare");
+            let identity = transaction.base_identity();
             drop(transaction);
             let mut state = publisher.state.lock();
             state.persisted.decisions.push(DecisionRecord {
                 record,
                 base_digest: Hex(prepared.base_digest),
+                base_identity: Some(identity),
                 result_digest: Hex(prepared.result_digest),
                 state: DecisionState::Decided,
             });
@@ -1446,6 +1459,7 @@ mod tests {
             state.persisted.decisions.push(DecisionRecord {
                 record,
                 base_digest: Hex(prepared.base_digest),
+                base_identity: Some(transaction.base_identity()),
                 result_digest: Hex(prepared.result_digest),
                 state: DecisionState::Decided,
             });
@@ -1479,6 +1493,52 @@ mod tests {
             roster_text(&root),
             before,
             "recovery re-inserted a revoked key"
+        );
+        assert_eq!(
+            restarted.handle(&Request::Status {
+                ceremony: registration.ceremony
+            }),
+            Reply::State {
+                publication: Publication::Refused
+            }
+        );
+    }
+
+    /// SEC-A01 round 2 (ABA): the issuer was already pinned, so the pair adds only the
+    /// presenter. After the replacement and before the marker, a manual revoke of the
+    /// presenter restores the exact base bytes. Equal bytes are not the same roster:
+    /// recovery must not re-grant.
+    #[test]
+    fn a_revoke_that_restores_the_base_bytes_does_not_let_recovery_regrant() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (publisher, root) = open_in(dir.path(), 1);
+        let config = root.join(".rustain/p2p.json");
+        let (registration, _) = honest(0);
+        crate::adapters::p2p_config::pin_peer_in_workspace_config(
+            &config,
+            &alias_of(&registration.issuer),
+            &pinned(&registration.issuer).expect("key"),
+        )
+        .expect("the issuer is already pinned, by the ordinary writer");
+        let base = roster_text(&root);
+        let (registration, evidence) = crash_after_the_rename(&publisher, &root, false);
+        assert!(roster_text(&root).contains(&alias_of(&evidence.presenter)));
+        drop(publisher);
+        crate::adapters::p2p_config::remove_peer_from_workspace_config(
+            &config,
+            &alias_of(&evidence.presenter),
+        )
+        .expect("manual revoke");
+        assert_eq!(
+            roster_text(&root),
+            base,
+            "premise: the revoke restored the exact base bytes"
+        );
+        let (restarted, _) = open_in(dir.path(), 2);
+        assert_eq!(
+            roster_text(&root),
+            base,
+            "recovery re-granted a revoked key"
         );
         assert_eq!(
             restarted.handle(&Request::Status {
@@ -1530,6 +1590,7 @@ mod tests {
             state.persisted.decisions.push(DecisionRecord {
                 record,
                 base_digest: Hex(prepared.base_digest),
+                base_identity: Some(transaction.base_identity()),
                 result_digest: Hex(prepared.result_digest),
                 state: DecisionState::Decided,
             });
@@ -1682,7 +1743,8 @@ mod tests {
     /// SEC-A06: the installed contract covers every directory on the way.
     #[test]
     fn the_installed_contract_demands_a_traversable_chain() {
-        assert!(RosterPolicy::Installed.accepts_directories(&[0o755, 0o755, 0o711]));
+        assert!(RosterPolicy::Installed.accepts_directories(&[0o755, 0o755, 0o755]));
+        assert!(!RosterPolicy::Installed.accepts_directories(&[0o755, 0o711]));
         assert!(!RosterPolicy::Installed.accepts_directories(&[0o755, 0o700, 0o755]));
         assert!(!RosterPolicy::Installed.accepts_directories(&[0o755, 0o750]));
         assert!(RosterPolicy::Run { uid: 1 }.accepts_directories(&[0o700]));
@@ -1718,6 +1780,7 @@ mod tests {
                 state.persisted.decisions.push(DecisionRecord {
                     record: old,
                     base_digest: Hex([0; 32]),
+                    base_identity: None,
                     result_digest: Hex([0; 32]),
                     state: if index == 0 {
                         DecisionState::Decided

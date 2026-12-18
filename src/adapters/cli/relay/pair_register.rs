@@ -45,8 +45,8 @@ use crate::adapters::pair_wire::{
 };
 use crate::domain::services::pairing::{
     Ceremony, CeremonyId, ClockReading, Decision, Hex, MintRefusal, Phase, PublicKey, Refusal,
-    RegistrarClock, Registry, Role, cancel_message, claim_message, commitment_message, link_digest,
-    mint_message, verify, vote_message,
+    RegistrarClock, Registry, Role, cancel_message, claim_message, commitment_message,
+    commitment_of, link_digest, mint_message, verify, vote_message,
 };
 
 /// How long an issued nonce can be signed.
@@ -508,7 +508,20 @@ impl Registrar {
         let committed = {
             let (committed, ended) = {
                 let mut state = self.state.lock();
-                let ended = self.sweep(&mut state);
+                let mut ended = self.sweep(&mut state);
+                // The absolute deadline is checked before a phase is reported: a
+                // ceremony past it is over, whoever is still polling.
+                let now = self.clock.now();
+                if let Some(ceremony) = state.registry.get_mut(&request.ceremony)
+                    && matches!(ceremony.phase(), Phase::Claimed | Phase::Comparing)
+                    && !ceremony.deadline().is_live(&now)
+                {
+                    ceremony.abandon();
+                    let id = hex::encode(request.ceremony.0);
+                    state.secrets.remove(&id);
+                    state.activity.remove(&id);
+                    ended.push(request.ceremony);
+                }
                 let Some(ceremony) = state.registry.peek(&request.ceremony) else {
                     drop(state);
                     self.release_all(&ended);
@@ -631,8 +644,14 @@ impl Registrar {
         let in_progress =
             |ceremony: &Ceremony| matches!(ceremony.phase(), Phase::Claimed | Phase::Comparing);
         match route {
-            Route::Status => parse::<StatusRequest>(body)
-                .is_ok_and(|request| state.registry.peek(&request.ceremony).is_some()),
+            // A status poll is id-only (no side to authenticate), so it draws on the
+            // participants' capacity only for a ceremony that is in progress.
+            Route::Status => parse::<StatusRequest>(body).is_ok_and(|request| {
+                state
+                    .registry
+                    .peek(&request.ceremony)
+                    .is_some_and(|ceremony| in_progress(ceremony))
+            }),
             Route::Commit => parse::<CommitRequest>(body).is_ok_and(|request| {
                 state
                     .registry
@@ -651,13 +670,28 @@ impl Registrar {
                         )
                     })
             }),
+            // A reveal proves nothing by itself, so it counts only if it opens the
+            // commitment already on file for that role under that role's key.
             Route::Reveal => parse::<RevealRequest>(body).is_ok_and(|request| {
                 state
                     .registry
                     .peek(&request.ceremony)
+                    .filter(|ceremony| in_progress(ceremony))
                     .is_some_and(|ceremony| {
-                        in_progress(ceremony)
-                            && ceremony.commitments()[request.role.index()].is_some()
+                        match (
+                            key_of(ceremony, request.role),
+                            ceremony.commitments()[request.role.index()],
+                        ) {
+                            (Some(key), Some(signed)) => {
+                                commitment_of(
+                                    &request.ceremony,
+                                    request.role,
+                                    &key,
+                                    &request.contribution.0,
+                                ) == signed.commitment.0
+                            }
+                            _ => false,
+                        }
                     })
             }),
             Route::Vote => parse::<VoteRequest>(body).is_ok_and(|request| {
@@ -1413,35 +1447,46 @@ mod tests {
     /// registrar's say-so.
     #[test]
     fn approvals_are_verified_from_signed_votes_and_not_from_the_registrars_booleans() {
-        use crate::adapters::pair_client::approvals;
+        use crate::adapters::pair_client::{SavedCeremony, approvals};
         let f = fixture(1);
         let outcome = full_ceremony(&f);
         let id = outcome.link.ceremony;
         let status = outcome.status;
         let derived = derive(&id, &status).expect("derive");
-        assert_eq!(approvals(&status, &derived), [true, true]);
+        let saved = SavedCeremony::bind(&id, &status, &derived, 1).expect("saved");
+        assert_eq!(approvals(&saved, &status), [true, true]);
+
+        // A later status describing other keys (or another origin) is not this
+        // ceremony, whatever its votes say.
+        let stranger = SigningKey::from_bytes(&[99; 32]);
+        let mut rekeyed = status.clone();
+        rekeyed.presenter = Some(public_key(&stranger));
+        assert_eq!(approvals(&saved, &rekeyed), [false, false]);
+        let mut elsewhere_origin = status.clone();
+        elsewhere_origin.origin = "https://elsewhere.example".to_owned();
+        assert_eq!(approvals(&saved, &elsewhere_origin), [false, false]);
 
         // The same commitments with invented approvals prove nothing.
         let mut lying = status.clone();
         lying.votes = [None, None];
         lying.voted = [true, true];
         lying.publication = Publication::Published;
-        assert_eq!(approvals(&lying, &derived), [false, false]);
+        assert_eq!(approvals(&saved, &lying), [false, false]);
         // A vote with a flipped signature, a vote of the other role, or one for another
         // transcript is not an approval.
         let mut forged = status.clone();
         if let Some(vote) = forged.votes[1].as_mut() {
             vote.signature.0[0] ^= 1;
         }
-        assert_eq!(approvals(&forged, &derived), [true, false]);
+        assert_eq!(approvals(&saved, &forged), [true, false]);
         let mut swapped = status.clone();
         swapped.votes.swap(0, 1);
-        assert_eq!(approvals(&swapped, &derived), [false, false]);
+        assert_eq!(approvals(&saved, &swapped), [false, false]);
         let mut elsewhere = status;
         if let Some(vote) = elsewhere.votes[0].as_mut() {
             vote.transcript = Hex([9; 32]);
         }
-        assert!(!approvals(&elsewhere, &derived)[0]);
+        assert!(!approvals(&saved, &elsewhere)[0]);
     }
 
     /// CE-03: a cancel that arrives after the decision is told so; the pair stays.
@@ -1634,5 +1679,42 @@ mod tests {
         })
         .expect("json");
         assert!(!f.registrar.is_participant(Route::Vote, &forged));
+        // A reveal counts only if it opens the commitment on file for its role.
+        api.commit(&id, Role::Issuer, &issuer_key(), &[1; 32])
+            .expect("commit");
+        let reveal = |opening: u8| {
+            serde_json::to_vec(&RevealRequest {
+                ceremony: id,
+                role: Role::Issuer,
+                contribution: Hex([opening; 32]),
+            })
+            .expect("json")
+        };
+        assert!(f.registrar.is_participant(Route::Reveal, &reveal(1)));
+        assert!(
+            !f.registrar.is_participant(Route::Reveal, &reveal(9)),
+            "a reveal that does not open the commitment drew a participant slot"
+        );
+    }
+
+    /// SEC-A12 round 2: past its absolute deadline a poll no longer reports
+    /// `Claimed`/`Comparing`, however many times it is asked.
+    #[test]
+    fn a_status_past_the_deadline_never_reports_a_live_phase() {
+        let f = fixture(1);
+        let api = f.api();
+        let link = api.mint(&issuer_key()).expect("mint");
+        api.claim(&link, &presenter_key()).expect("claim");
+        let id = link.ceremony;
+        assert_eq!(api.status(&id).expect("status").phase, Phase::Claimed);
+        f.set_clock(1.0 + 600.0);
+        for _ in 0..3 {
+            let status = api.status(&id).expect("status");
+            assert!(
+                matches!(status.phase, Phase::Aborted(_)),
+                "still {:?} past the deadline",
+                status.phase
+            );
+        }
     }
 }

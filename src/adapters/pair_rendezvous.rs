@@ -125,7 +125,7 @@ struct Shared {
     preauth_deadline: Duration,
     tls: Option<Arc<rustls::ServerConfig>>,
     handler: Arc<dyn Handler>,
-    preauth: Slots,
+    preauth: Arc<Slots>,
     public: Slots,
     participant: Slots,
     admission: Admission,
@@ -181,7 +181,7 @@ pub fn serve_with_deadline(
         preauth_deadline,
         tls,
         handler,
-        preauth: Slots::new(MAX_PREAUTH),
+        preauth: Arc::new(Slots::new(MAX_PREAUTH)),
         public: Slots::new(MAX_PUBLIC_HANDLERS),
         participant: Slots::new(MAX_PARTICIPANT_HANDLERS),
         admission: Admission {
@@ -415,8 +415,7 @@ fn connection(shared: &Shared, tcp: TcpStream) {
                 socket: &socket,
                 deadline,
             });
-            drop(slot);
-            finish(shared, parsed, &socket, |status, body| {
+            finish(shared, parsed, slot, &socket, |status, body| {
                 let _ = socket.set_write_timeout(Some(HANDLER_WRITE_TIMEOUT));
                 // The answer has its own short budget on the same bounded socket.
                 stream.sock.deadline = Instant::now() + HANDLER_WRITE_TIMEOUT;
@@ -432,8 +431,7 @@ fn connection(shared: &Shared, tcp: TcpStream) {
                 socket: &socket,
                 deadline,
             });
-            drop(slot);
-            finish(shared, parsed, &socket, |status, body| {
+            finish(shared, parsed, slot, &socket, |status, body| {
                 let _ = socket.set_write_timeout(Some(HANDLER_WRITE_TIMEOUT));
                 respond(&mut tcp, status, body);
             });
@@ -441,19 +439,35 @@ fn connection(shared: &Shared, tcp: TcpStream) {
     }
 }
 
-fn finish(shared: &Shared, parsed: Parsed, socket: &TcpStream, mut answer: impl FnMut(u16, &[u8])) {
+/// Answer one parsed request. The pre-auth slot is held until the request has been
+/// **classified** and has its handler slot (or was refused): classification takes
+/// the registrar's state, so the waiters on it are exactly as many as the pre-auth
+/// cap allows, never more.
+fn finish(
+    shared: &Shared,
+    parsed: Parsed,
+    slot: Slot<'_>,
+    socket: &TcpStream,
+    mut answer: impl FnMut(u16, &[u8]),
+) {
     match parsed {
         Parsed::Drop => {
+            drop(slot);
             let _ = socket.shutdown(std::net::Shutdown::Both);
         }
-        Parsed::Reject(status) => answer(status, b"{\"error\":\"bad_request\"}"),
+        Parsed::Reject(status) => {
+            drop(slot);
+            answer(status, b"{\"error\":\"bad_request\"}");
+        }
         Parsed::Request(route, body) => {
             let class = match route {
                 Route::MintChallenge | Route::Mint | Route::Claim => &shared.public,
                 _ if shared.handler.is_participant(route, &body) => &shared.participant,
                 _ => &shared.public,
             };
-            let Some(_slot) = class.take() else {
+            let taken = class.take();
+            drop(slot);
+            let Some(_slot) = taken else {
                 answer(503, b"{\"error\":\"unavailable\"}");
                 return;
             };
@@ -963,7 +977,7 @@ mod tests {
             preauth_deadline: PREAUTH_DEADLINE,
             tls: None,
             handler: Arc::new(Gate(AtomicBool::new(true))),
-            preauth: Slots::new(1),
+            preauth: Arc::new(Slots::new(1)),
             public: Slots::new(1),
             participant: Slots::new(1),
             admission: Admission {
@@ -977,6 +991,7 @@ mod tests {
             finish(
                 &shared,
                 Parsed::Request(route, body.to_vec()),
+                shared.preauth.take().expect("pre-auth slot"),
                 &TcpStream::connect(server.local_addr()).expect("socket"),
                 |status, _| answered = Some(status),
             );
@@ -995,6 +1010,52 @@ mod tests {
         assert_eq!(verdict(Route::Vote, b"{\"known\":1}"), Some(503));
         drop(_held);
         assert_eq!(verdict(Route::Vote, b"{\"known\":1}"), Some(200));
+    }
+
+    /// SEC-A08 round 2: a request waiting to be classified still holds its pre-auth
+    /// slot, so classifiers are bounded by the pre-auth cap.
+    #[test]
+    fn a_request_keeps_its_preauth_slot_while_it_is_being_classified() {
+        struct Probe(Arc<Slots>, AtomicBool);
+        impl Handler for Probe {
+            fn handle(&self, _route: Route, _body: &[u8]) -> (u16, Vec<u8>) {
+                (200, b"{}".to_vec())
+            }
+            fn is_participant(&self, _route: Route, _body: &[u8]) -> bool {
+                // The only pre-auth slot is this very request's: none is free.
+                self.1.store(self.0.take().is_none(), Ordering::SeqCst);
+                true
+            }
+        }
+        let preauth = Arc::new(Slots::new(1));
+        let handler = Arc::new(Probe(Arc::clone(&preauth), AtomicBool::new(false)));
+        let shared = Shared {
+            preauth_deadline: PREAUTH_DEADLINE,
+            tls: None,
+            handler: handler.clone(),
+            preauth: Arc::clone(&preauth),
+            public: Slots::new(1),
+            participant: Slots::new(1),
+            admission: Admission {
+                window: parking_lot::Mutex::new((Instant::now(), 0)),
+            },
+        };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let socket = TcpStream::connect(listener.local_addr().expect("addr")).expect("socket");
+        let mut status = None;
+        finish(
+            &shared,
+            Parsed::Request(Route::Vote, b"{}".to_vec()),
+            preauth.take().expect("slot"),
+            &socket,
+            |code, _| status = Some(code),
+        );
+        assert_eq!(status, Some(200));
+        assert!(
+            handler.1.load(Ordering::SeqCst),
+            "the pre-auth slot was released before classification"
+        );
+        assert!(preauth.take().is_some(), "and returned afterwards");
     }
 
     #[test]

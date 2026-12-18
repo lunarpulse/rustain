@@ -319,6 +319,16 @@ pub(crate) fn record_peer_reach_locked(
                 ));
             }
         };
+        // A route a pairing agreed is the pairing's: a ticket's address for the same key
+        // does not replace it (that would hand a ticket's relay the pairing's relay
+        // exception) and does not turn it into an ordinary route either.
+        if store
+            .peers
+            .get(alias)
+            .is_some_and(|existing| existing.paired)
+        {
+            return Ok(false);
+        }
         match pinned {
             Some(on_file) if &on_file == expected => {}
             Some(_) => {
@@ -371,21 +381,54 @@ pub(crate) fn stage_paired_reach_locked(
     })
 }
 
-/// Drop the route a pairing agreed under `alias` (and only a paired one: an
-/// address imported from a ticket is not owed to the pairing that is ending).
-/// Absent is not an error; an unreadable store is, and nothing is written.
+/// Drop every route a pairing agreed that belongs to `aliases` **or** names the
+/// endpoint `peer` (only paired ones: an address imported from a ticket is not owed
+/// to the pairing that is ending). Matching on the endpoint as well as the alias
+/// covers a pairing interrupted before its pin existed, revoked by peer ID, where
+/// no roster alias is known. Absent is not an error; an unreadable store is, and
+/// nothing is written.
 pub(crate) fn clear_paired_reach_locked(
     reach_path: &Path,
-    alias: &str,
+    aliases: &[String],
+    peer: Option<&PeerId>,
     _config_lock: &P2pConfigWriteLock,
 ) -> Result<(), String> {
     rewrite_reach(reach_path, |store| {
-        if store.peers.get(alias).is_some_and(|reach| reach.paired) {
+        let doomed: Vec<String> = store
+            .peers
+            .iter()
+            .filter(|(alias, reach)| {
+                reach.paired
+                    && (aliases.contains(alias)
+                        || peer.is_some_and(|peer| {
+                            crate::domain::services::peer_reach_filter::names_peer(
+                                &reach.address,
+                                peer,
+                            )
+                        }))
+            })
+            .map(|(alias, _)| alias.clone())
+            .collect();
+        for alias in &doomed {
             store.peers.remove(alias);
-            return Ok(true);
         }
-        Ok(false)
+        Ok(!doomed.is_empty())
     })
+}
+
+/// [`clear_paired_reach_locked`] for a caller that does not hold the roster lock.
+///
+/// # Errors
+///
+/// Returns the reason; nothing was written.
+pub fn clear_paired_reach(
+    reach_path: &Path,
+    config_path: &Path,
+    aliases: &[String],
+    peer: Option<&PeerId>,
+) -> Result<(), String> {
+    let lock = P2pConfigWriteLock::acquire(config_path)?;
+    clear_paired_reach_locked(reach_path, aliases, peer, &lock)
 }
 
 /// How `peer ping` must route for `alias`, from the durable **current** route
@@ -447,6 +490,9 @@ pub fn clear_peer_reach(reach_path: &Path, alias: &str) -> Result<(), String> {
 pub struct PeerDialMap {
     dialable: HashMap<PeerId, PeerAddress>,
     relay_not_configured: BTreeSet<String>,
+    /// Dialable peers whose route a confirmed pairing agreed, from the same read of
+    /// the reach store as `dialable`: routing mode and target cannot disagree.
+    paired: BTreeSet<PeerId>,
 }
 
 impl PeerDialMap {
@@ -454,6 +500,12 @@ impl PeerDialMap {
     #[must_use]
     pub fn addresses(&self) -> HashMap<PeerId, PeerAddress> {
         self.dialable.clone()
+    }
+
+    /// Whether this peer's dialable route is a pairing's (owner-only) route.
+    #[must_use]
+    pub fn is_paired(&self, peer: &PeerId) -> bool {
+        self.paired.contains(peer)
     }
 
     /// Take one peer's address out, as `peer ping` does.
@@ -568,6 +620,9 @@ pub fn peer_dial_map_from_workspace(workspace: &Path, relays: &RelaySet) -> Peer
         };
         match dialable_reach(&reach.address, relays) {
             DialableReach::Dialable(address) => {
+                if reach.paired {
+                    map.paired.insert(peer_id.clone());
+                }
                 map.dialable.insert(peer_id, address);
             }
             DialableReach::RelayNotConfigured => {
@@ -598,7 +653,7 @@ mod tests {
         stage_paired_reach_locked(&path, "srv", &address, 1, &lock).expect("stage");
         assert_eq!(owner_routing(&path, "srv", true), OwnerRouting::Owner);
         assert_eq!(owner_routing(&path, "other", true), OwnerRouting::Ordinary);
-        clear_paired_reach_locked(&path, "srv", &lock).expect("clear");
+        clear_paired_reach_locked(&path, &["srv".to_owned()], None, &lock).expect("clear");
         assert_eq!(owner_routing(&path, "srv", true), OwnerRouting::Ordinary);
         drop(lock);
         std::fs::write(&path, "garbage").expect("damage");

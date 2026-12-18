@@ -1078,6 +1078,10 @@ mod pair_transaction {
         mode: u32,
         uid: u32,
         gid: u32,
+        /// Which file this is, not what it says: device, inode and both change
+        /// times. A file written later (even byte-for-byte equal, even on a reused
+        /// inode number) differs in its times.
+        identity: [u64; 6],
     }
 
     /// The roster lock plus one validated snapshot of the roster and the one
@@ -1102,6 +1106,14 @@ mod pair_transaction {
             mode: u32::from(stat.st_mode) & 0o7777,
             uid: stat.st_uid,
             gid: stat.st_gid,
+            identity: [
+                stat.st_dev as u64,
+                stat.st_ino as u64,
+                stat.st_mtime as u64,
+                stat.st_mtime_nsec as u64,
+                stat.st_ctime as u64,
+                stat.st_ctime_nsec as u64,
+            ],
         };
         Ok((bytes, facts))
     }
@@ -1149,6 +1161,14 @@ mod pair_transaction {
         #[must_use]
         pub fn roster_owner_and_mode(&self) -> (u32, u32) {
             (self.facts.uid, self.facts.mode)
+        }
+
+        /// The identity of the roster file this snapshot read. Equal bytes are not
+        /// the same roster: a decision that recorded this can tell the file it was
+        /// prepared against from one written since that happens to read the same.
+        #[must_use]
+        pub fn base_identity(&self) -> [u64; 6] {
+            self.facts.identity
         }
 
         /// SHA-256 of the snapshot every later step is computed against.
