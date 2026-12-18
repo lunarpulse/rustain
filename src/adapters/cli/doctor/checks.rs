@@ -1225,11 +1225,33 @@ impl HealthCheck for SandboxCheck {
                     };
                     (status, message, None)
                 }
-                SandboxStatus::Unavailable { .. } => (
+                SandboxStatus::Unavailable { .. } | SandboxStatus::MacosRefused { .. } => (
                     CheckStatus::Warning,
                     format!("adapter {}: {}", self.adapter, session.notice().text),
                     None,
                 ),
+                SandboxStatus::MacosEnforced {
+                    missing_roots,
+                    broad_roots,
+                    exposed_config,
+                    ..
+                } => {
+                    let mut message =
+                        format!("adapter {}: {}", self.adapter, session.notice().text);
+                    if !missing_roots.is_empty() {
+                        message.push_str(&format!("; skipped (missing): {}", join(missing_roots)));
+                    }
+                    // The notice already carries every ignored workspace attempt.
+                    let status = if broad_roots.is_empty()
+                        && exposed_config.is_empty()
+                        && session.provenance.ignored.is_empty()
+                    {
+                        CheckStatus::Pass
+                    } else {
+                        CheckStatus::Warning
+                    };
+                    (status, message, None)
+                }
                 SandboxStatus::Off | SandboxStatus::NotSupported { .. } => (
                     CheckStatus::Info,
                     format!("adapter {}: {}", self.adapter, session.notice().text),
