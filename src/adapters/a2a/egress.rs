@@ -1,6 +1,7 @@
 //! Shared outbound A2A composition for standalone and daemon roots.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use tokio::sync::mpsc::UnboundedSender;
@@ -18,7 +19,9 @@ use super::provider::A2aProvider;
 
 /// The one outbound A2A runtime shared by a composition root's provider and
 /// capability composite. AgentCard refreshes are deliberately un-awaited: a
-/// peer that is still offline at boot remains unavailable until a later boot.
+/// peer that is still offline at boot is retried in the background (serially
+/// per peer, 1 s doubling to a 60 s cap, configured origin only) until its
+/// card resolves or the last owner is dropped.
 #[derive(Clone)]
 pub struct A2aEgress {
     provider: Arc<A2aProvider>,
@@ -64,6 +67,33 @@ impl A2aEgress {
         item_capability: ItemCapabilityKeyState,
         clock: Arc<dyn crate::domain::clock::Clock>,
     ) -> Result<Self> {
+        Self::compose_with_recovery_sleep(
+            peers,
+            node_tree,
+            journal,
+            journal_reader,
+            event_tx,
+            item_capability,
+            clock,
+            Arc::new(TokioSleep),
+        )
+    }
+
+    /// [`Self::compose_with_clock`] with the timer that spaces recovery
+    /// attempts supplied. Production uses the tokio timer; a keystone injects
+    /// one it advances by hand, so the 1 s → 60 s schedule is asserted without
+    /// real waits and without pausing the runtime's clock under live sockets.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compose_with_recovery_sleep(
+        peers: Vec<A2aPeerSpec>,
+        node_tree: NodeTree,
+        journal: Arc<dyn RoomJournal>,
+        journal_reader: Arc<dyn crate::domain::ports::RoomJournalReader>,
+        event_tx: UnboundedSender<AppEvent>,
+        item_capability: ItemCapabilityKeyState,
+        clock: Arc<dyn crate::domain::clock::Clock>,
+        sleeper: Arc<dyn RecoverySleep>,
+    ) -> Result<Self> {
         let mut bindings = Vec::with_capacity(peers.len());
         for spec in peers {
             let client = Arc::new(A2aClientAdapter::new(&spec, None).map_err(|error| {
@@ -82,33 +112,19 @@ impl A2aEgress {
         );
         provider.set_delegation_runtime(runtime.clone());
 
-        for (spec, client) in provider.peer_bindings().iter() {
-            let spec = spec.clone();
-            let client = client.clone();
-            let event_tx = event_tx.clone();
-            tokio::spawn(async move {
-                match client.refresh_agent_card(&spec).await {
-                    Ok(()) => {
-                        let skill_count = client
-                            .ready_card()
-                            .await
-                            .map(|(card, _)| card.skills.len())
-                            .unwrap_or(0);
-                        let _ = event_tx.send(AppEvent::A2aCatalogChanged {
-                            peer_id: spec.id,
-                            skill_count,
-                        });
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            peer_id = %spec.id,
-                            %error,
-                            "A2A AgentCard refresh failed"
-                        );
-                    }
-                }
-            });
-        }
+        let tasks = provider
+            .peer_bindings()
+            .iter()
+            .map(|(spec, client)| {
+                tokio::spawn(discover_peer(
+                    spec.clone(),
+                    client.clone(),
+                    event_tx.clone(),
+                    sleeper.clone(),
+                ))
+            })
+            .collect();
+        provider.own_discovery_tasks(tasks);
 
         Ok(Self { provider, runtime })
     }
@@ -142,6 +158,95 @@ impl A2aEgress {
         }
     }
 }
+
+/// First delay after a failed attempt; doubles per failure up to
+/// [`RECOVERY_DELAY_CAP`].
+const RECOVERY_DELAY_START: Duration = Duration::from_secs(1);
+const RECOVERY_DELAY_CAP: Duration = Duration::from_secs(60);
+
+/// Story DF-18-9 — the delay before recovery attempt `failures` (1-based count
+/// of consecutive failures so far): 1, 2, 4, … saturating at 60 seconds.
+fn recovery_delay(failures: u32) -> Duration {
+    let doublings = failures.saturating_sub(1).min(16);
+    RECOVERY_DELAY_START
+        .saturating_mul(1u32 << doublings)
+        .min(RECOVERY_DELAY_CAP)
+}
+
+/// One peer's discovery lifetime: the boot attempt, then — only while the
+/// card is unresolved — serial, capped retries confined to the configured
+/// origin. The loop is the single flight: the next delay starts when an attempt
+/// *completes*, so a slow response never stacks attempts or causes a catch-up
+/// burst. It ends on the first success (one catalog notification), when the
+/// client can never fetch (unloadable anchor), or when the owner aborts it.
+async fn discover_peer(
+    spec: A2aPeerSpec,
+    client: Arc<A2aClientAdapter>,
+    event_tx: UnboundedSender<AppEvent>,
+    sleeper: Arc<dyn RecoverySleep>,
+) {
+    let mut failures: u32 = 0;
+    loop {
+        let attempt = if failures == 0 {
+            client.refresh_agent_card(&spec).await
+        } else {
+            client.recover_agent_card(&spec).await
+        };
+        match attempt {
+            Ok(()) => {
+                let skill_count = client
+                    .ready_card()
+                    .await
+                    .map(|(card, _)| card.skills.len())
+                    .unwrap_or(0);
+                let _ = event_tx.send(AppEvent::A2aCatalogChanged {
+                    peer_id: spec.id,
+                    skill_count,
+                });
+                return;
+            }
+            Err(error) => {
+                if failures == 0 {
+                    tracing::warn!(
+                        peer_id = %spec.id,
+                        %error,
+                        "A2A AgentCard refresh failed; retrying in the background"
+                    );
+                } else {
+                    tracing::debug!(
+                        peer_id = %spec.id,
+                        %error,
+                        "A2A AgentCard recovery attempt failed"
+                    );
+                }
+            }
+        }
+        if !client.can_fetch() {
+            return;
+        }
+        failures = failures.saturating_add(1);
+        sleeper.sleep(recovery_delay(failures)).await;
+    }
+}
+
+/// The timer between recovery attempts.
+#[async_trait::async_trait]
+pub(crate) trait RecoverySleep: Send + Sync {
+    async fn sleep(&self, delay: Duration);
+}
+
+struct TokioSleep;
+
+#[async_trait::async_trait]
+impl RecoverySleep for TokioSleep {
+    async fn sleep(&self, delay: Duration) {
+        tokio::time::sleep(delay).await;
+    }
+}
+
+#[cfg(test)]
+#[path = "egress_recovery_tests.rs"]
+mod egress_recovery_tests;
 
 /// Story 19.14 `AC3` — a configured anchor is the **sole** trust for that peer,
 /// on an explicitly chosen backend.

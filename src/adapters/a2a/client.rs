@@ -272,6 +272,26 @@ impl A2aClientAdapter {
     }
 
     pub async fn refresh_agent_card(&self, spec: &A2aPeerSpec) -> Result<(), A2aError> {
+        self.refresh_with(spec, false).await
+    }
+
+    /// Story DF-18-9 — an automatic recovery attempt. Identical to
+    /// [`Self::refresh_agent_card`] (same client, verifier, decoder, caps)
+    /// except that network authority is confined to the roster entry's own
+    /// origin: every redirect hop is checked **before** it is dialled and the
+    /// card's selected JSON-RPC endpoint is checked before the card is
+    /// published. The card GET carries no credential.
+    pub(crate) async fn recover_agent_card(&self, spec: &A2aPeerSpec) -> Result<(), A2aError> {
+        self.refresh_with(spec, true).await
+    }
+
+    /// `false` once the client could not be built (unloadable anchor): no
+    /// fetch can ever succeed, so recovery has nothing to retry.
+    pub(crate) fn can_fetch(&self) -> bool {
+        self.client.is_ok()
+    }
+
+    async fn refresh_with(&self, spec: &A2aPeerSpec, confined: bool) -> Result<(), A2aError> {
         // `A28` item 1: with no client there is nothing to fetch — and nothing to
         // overwrite. ⛔ A refresh never replaces `AnchorRefused(Unloadable)` with a
         // weaker cause; doing so would render `CardNotCached` and tell the
@@ -280,7 +300,7 @@ impl A2aClientAdapter {
             self.mark_settled();
             return Err(anchor_error(&self.alias, cause));
         }
-        let result = self.fetch_agent_card(spec).await;
+        let result = self.fetch_agent_card(spec, confined).await;
         {
             let mut slot = self.card.write().await;
             *slot = match &result {
@@ -518,16 +538,31 @@ impl A2aClientAdapter {
         A2aError::HttpStatus { status }
     }
 
+    /// Refuse `url` unless it shares the configured origin (scheme, host and
+    /// effective port). Recovery only.
+    fn require_configured_origin(&self, url: &url::Url) -> Result<(), A2aError> {
+        if url.origin() == self.credential_origin {
+            return Ok(());
+        }
+        Err(A2aError::UnsafeUrl {
+            reason: "automatic peer recovery is confined to the configured origin".to_owned(),
+        })
+    }
+
     async fn fetch_agent_card(
         &self,
         spec: &A2aPeerSpec,
+        confined: bool,
     ) -> Result<(AgentCardView, TrustTier), A2aError> {
         let base = self
             .base_url_override
             .as_deref()
             .unwrap_or_else(|| spec.url.expose_url());
         let url = agent_card_url(base)?;
-        let response = self.follow_redirects(url).await?;
+        if confined {
+            self.require_configured_origin(&url)?;
+        }
+        let response = self.follow_redirects(url, confined).await?;
         let content_type = response
             .headers()
             .get(CONTENT_TYPE)
@@ -546,10 +581,23 @@ impl A2aClientAdapter {
             verify_card(raw, pinned)?;
         }
         let card = decode_and_validate(raw)?;
+        if confined {
+            // A card that selects an RPC endpoint on another origin is never
+            // published; a card with no usable endpoint is left to the send
+            // path's own typed refusal.
+            if let Ok(endpoint) = super::endpoint::resolve_jsonrpc_endpoint(&card) {
+                let endpoint = parse_and_validate_url(endpoint.url())?;
+                self.require_configured_origin(&endpoint)?;
+            }
+        }
         Ok((card, trust))
     }
 
-    async fn follow_redirects(&self, mut url: url::Url) -> Result<reqwest::Response, A2aError> {
+    async fn follow_redirects(
+        &self,
+        mut url: url::Url,
+        confined: bool,
+    ) -> Result<reqwest::Response, A2aError> {
         for redirect_count in 0..=MAX_REDIRECTS {
             validate_url(&url)?;
             let response = self
@@ -578,6 +626,9 @@ impl A2aClientAdapter {
                     .join(location)
                     .map_err(|error| A2aError::InvalidRedirect(error.to_string()))?;
                 validate_url(&url)?;
+                if confined {
+                    self.require_configured_origin(&url)?;
+                }
                 continue;
             }
             if !response.status().is_success() {

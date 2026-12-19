@@ -157,10 +157,12 @@ so an expired CA keeps validating leaves it issued. The server's *own*
 certificate is checked normally. Rotate anchors on a calendar, not on an error
 message.
 
-⚠ **A certificate fixed on the server needs a rustain restart.** The anchor
-decision is made during the one AgentCard fetch at startup and retained, so a
-peer whose certificate was wrong when rustain started stays refused until the
-next start even after the server is repaired.
+A **certificate fixed on the server** recovers without a rustain restart: while
+a peer's card is unresolved, rustain retries the AgentCard fetch in the
+background (see [Peers that start late](#peers-that-start-late)) and the anchor
+is re-checked on every attempt, so a leaf that now chains to the configured CA
+is accepted and one that still does not stays refused. Only a **local** change
+(the `caCert` file, or the roster entry) needs a restart.
 
 ### When it refuses
 
@@ -182,6 +184,20 @@ There is still **no** mutual TLS: rustain presents a bearer secret, never a clie
 certificate (`DF-18-1-MTLS`).
 
 ## Sending to configured peers from the TUI
+
+### Peers that start late
+
+A configured peer that is offline, not ready, or serving an invalid card at
+startup is retried automatically by the same process (daemon or standalone). The
+first retry comes 1 s after the failed attempt completes, then 2, 4, 8, 16 and
+32 s, then every 60 s, one attempt per peer at a time, for as long as the card
+is unresolved. Success stops the retries and announces the peer's catalog once;
+dropping rustain stops them. Recovery only ever contacts the configured origin
+(scheme, host and port): a redirect to, or an RPC endpoint on, another origin is
+refused, and discovery requests carry no credential. Signature, pin and
+TLS-anchor checks apply to every attempt. A send made while the card is still
+missing is refused and not queued; send again once the peer is up. A local
+`caCert` that cannot be loaded is not retried.
 
 Peer entries are loaded once when rustain starts. After adding, removing, or changing an entry in `.rustain/a2a.json` or the active profile, restart rustain; `/team send` does not re-read configuration or discover a second source of truth.
 

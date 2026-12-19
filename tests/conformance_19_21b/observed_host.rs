@@ -29,6 +29,8 @@ pub(crate) struct HttpCounts {
 #[derive(Default)]
 pub(super) struct Counters {
     pub(super) get: AtomicUsize,
+    /// GETs whose upstream response was fully read (the card is on its way).
+    pub(super) get_done: AtomicUsize,
     pub(super) post: AtomicUsize,
     pub(super) posts: Mutex<Vec<CapturedPost>>,
     pub(super) dispatch_journal: Mutex<Option<Arc<dyn rustain::domain::ports::RoomJournalReader>>>,
@@ -57,6 +59,16 @@ impl ObservedHost {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("observer bind");
+        Self::start_on(listener, policy, mode).await
+    }
+
+    /// Start on a listener the caller bound earlier — a peer that comes up at an
+    /// address the daemon already knows (DF-18-9).
+    pub(crate) async fn start_on(
+        listener: tokio::net::TcpListener,
+        policy: A2aAdmissionPolicy,
+        mode: ResponseMode,
+    ) -> Self {
         let authority = listener
             .local_addr()
             .expect("observer authority")
@@ -102,6 +114,11 @@ impl ObservedHost {
             get: self.counters.get.load(Ordering::SeqCst),
             post: self.counters.post.load(Ordering::SeqCst),
         }
+    }
+
+    /// Card GETs this host has fully answered.
+    pub(crate) fn completed_gets(&self) -> usize {
+        self.counters.get_done.load(Ordering::SeqCst)
     }
 
     pub(crate) fn posts(&self) -> Vec<CapturedPost> {
@@ -192,6 +209,7 @@ pub(super) async fn forward(
             .expect("captured POSTs")
             .push(post);
     }
+    let is_get = parts.method == Method::GET;
     let response = proxy
         .client
         .request(parts.method, upstream)
@@ -206,6 +224,9 @@ pub(super) async fn forward(
         .bytes()
         .await
         .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+    if is_get {
+        proxy.counters.get_done.fetch_add(1, Ordering::SeqCst);
+    }
     let mut outgoing = Response::new(Body::from(bytes));
     *outgoing.status_mut() = status;
     *outgoing.headers_mut() = headers;
