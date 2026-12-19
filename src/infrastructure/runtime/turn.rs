@@ -974,10 +974,11 @@ async fn run_turn_body(
         // withheld, never inlined as if the invocation were nonpersisting.
         storage.note_persistence_refused(&conversation_id);
     } else {
-        // Every surface (ask, TUI, ACP, daemon) saves a finished turn's history before the
-        // next turn's snapshot is saved here: what accepted history does not carry from an
-        // earlier interrupted or refused turn is deleted now.
-        storage.settle_tool_outputs(&conversation_id).await;
+        // Crash backstop: every surface settles its own turn at its final save outcome (Story
+        // 23.3r), so only what a process killed before that point left is deleted now.
+        if let Err(e) = storage.recover_tool_outputs(&conversation_id).await {
+            tracing::warn!("Pre-turn tool-output recovery could not settle: {e}");
+        }
     }
     storage.begin_tool_output_turn(&conversation_id).await;
     // Story 23.2a: the operator's end-of-turn check, present only when the host scoped a hook

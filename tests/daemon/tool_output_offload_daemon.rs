@@ -19,12 +19,13 @@
 //! prints `SKIPPED` and returns (`RUSTAIN_REQUIRE_LANDLOCK=1` turns that into a failure).
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rustain::adapters::daemon::protocol::{
-    AttachMode, ClientFrame, ConnectionTier, DaemonFrame, answer_attach_challenge, read_frame,
-    write_frame,
+    AttachMode, ClientFrame, ConnectionTier, DaemonFrame, InterruptOutcome, TurnGeneration,
+    answer_attach_challenge, read_frame, write_frame,
 };
 use rustain::adapters::rap::IdentityKeyStore;
 use rustain::adapters::sandbox::landlock::{MIN_ABI, require_landlock};
@@ -46,7 +47,13 @@ const FIRST: &str = "OFF233-PROMPT-ONE";
 const SECOND: &str = "OFF233-PROMPT-TWO";
 const THIRD: &str = "OFF233-PROMPT-THREE";
 const HANG: &str = "OFF233-PROMPT-HANG";
+const HOLD: &str = "OFF233-PROMPT-HOLD";
+/// Held at its *first* request, before the model's `Read` call is even answered: the surface that
+/// saves a tool result the moment it arrives is refused before that adoption write.
+const EARLY: &str = "OFF233-PROMPT-EARLYHOLD";
 const PLAIN: &str = "OFF233-PROMPT-PLAIN";
+/// Reads the big file with the stored-output quota already full: the issuance is refused.
+const QUOTA: &str = "OFF233-PROMPT-QUOTA";
 const DONE_PLAIN: &str = "OFF233-ANSWER-PLAIN";
 const DONE_ONE: &str = "OFF233-ANSWER-ONE";
 const DONE_PAGED: &str = "OFF233-ANSWER-PAGED";
@@ -107,6 +114,10 @@ fn next_step(body: &Value, file: &str) -> String {
     };
     match last["role"].as_str() {
         Some("tool") => match last["tool_call_id"].as_str() {
+            // The result was withheld (no reference to page): the model just answers.
+            Some("c-read") if handle_in(&last["content"].to_string()).is_none() => {
+                text_reply(DONE_ONE)
+            }
             Some("c-read") => {
                 page(&handle_in(&last["content"].to_string()).expect("excerpt reference"))
             }
@@ -115,7 +126,12 @@ fn next_step(body: &Value, file: &str) -> String {
         },
         _ => {
             let prompt = last.to_string();
-            if prompt.contains(FIRST) || prompt.contains(HANG) {
+            if prompt.contains(FIRST)
+                || prompt.contains(HANG)
+                || prompt.contains(HOLD)
+                || prompt.contains(EARLY)
+                || prompt.contains(QUOTA)
+            {
                 tool_reply(
                     "c-read",
                     "Read",
@@ -258,7 +274,46 @@ fn objects(data: &Path, ext: &str) -> usize {
     count
 }
 
+/// A barrier the scripted provider waits on: the follow-up request of a `HOLD` turn announces
+/// itself and is answered only after the test releases it.
+#[derive(Clone, Default)]
+struct Gate {
+    arrived: Arc<AtomicBool>,
+    release: Arc<AtomicBool>,
+}
+
+impl Gate {
+    fn hold(&self) {
+        self.arrived.store(true, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        while !self.release.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(90) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    async fn arrived(&self) {
+        let end = tokio::time::Instant::now() + TURN;
+        while !self.arrived.load(Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < end,
+                "the held request never arrived"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn reset(&self) {
+        self.arrived.store(false, Ordering::SeqCst);
+        self.release.store(false, Ordering::SeqCst);
+    }
+
+    fn open(&self) {
+        self.release.store(true, Ordering::SeqCst);
+    }
+}
+
 struct Fx {
+    gate: Gate,
     server: MockServer,
     stub: Stub,
     env: Env,
@@ -304,8 +359,10 @@ impl Fx {
             .expect("write the big file");
         let file = big.display().to_string();
         let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let gate = Gate::default();
         {
             let bodies = bodies.clone();
+            let gate = gate.clone();
             Mock::given(method("POST"))
                 .and(path("/v1/chat/completions"))
                 .respond_with(move |request: &Request| {
@@ -318,6 +375,21 @@ impl Fx {
                             .as_array()
                             .and_then(|m| m.last())
                             .is_some_and(|m| m["role"] == "tool");
+                    if body.to_string().contains(HOLD)
+                        && body["messages"]
+                            .as_array()
+                            .and_then(|m| m.last())
+                            .is_some_and(|m| m["role"] == "tool" && m["tool_call_id"] == "c-read")
+                    {
+                        gate.hold();
+                    }
+                    if body["messages"]
+                        .as_array()
+                        .and_then(|m| m.last())
+                        .is_some_and(|m| m["role"] == "user" && m.to_string().contains(EARLY))
+                    {
+                        gate.hold();
+                    }
                     bodies.lock().unwrap().push(body);
                     let template =
                         ResponseTemplate::new(200).set_body_raw(reply, "text/event-stream");
@@ -335,6 +407,7 @@ impl Fx {
             .join("daemons")
             .join(format!("{}.sock", workspace_hash(&env.workspace)));
         Self {
+            gate,
             server,
             stub,
             env,
@@ -528,3 +601,297 @@ async fn daemon_an_interrupted_turn_leaves_no_object_the_history_does_not_carry_
     assert_eq!(stopped.code(), Some(0), "daemon stop: {stopped:?}");
     daemon.proc.wait_exit(EXIT).await;
 }
+
+/// Submit a turn and read frames until the daemon has settled it: the writer's `ActiveTurn`
+/// projection returns to `None` only after the operator fence and the turn's tool-output
+/// settlement. `interrupt_when` runs once the turn's generation is known.
+async fn run_to_settled(
+    stream: &mut UnixStream,
+    prompt: &str,
+    mut interrupt_at: Option<&Gate>,
+) -> (String, Option<InterruptOutcome>) {
+    write_frame(
+        stream,
+        &ClientFrame::UserMessage {
+            text: prompt.to_owned(),
+            images: vec![],
+        },
+    )
+    .await
+    .expect("submit the turn");
+    let end = tokio::time::Instant::now() + TURN;
+    let (mut raw, mut generation, mut outcome) = (String::new(), None::<TurnGeneration>, None);
+    loop {
+        let left = end.saturating_duration_since(tokio::time::Instant::now());
+        let frame = tokio::time::timeout(left, read_frame::<_, DaemonFrame>(stream))
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for the settled turn\n{raw}"))
+            .expect("decode daemon frame")
+            .unwrap_or_else(|| panic!("daemon closed the attachment early\n{raw}"));
+        raw.push_str(&format!("{frame:?}\n"));
+        match frame {
+            DaemonFrame::ActiveTurn {
+                generation: Some(g),
+            } => {
+                generation = Some(g);
+                if let Some(gate) = interrupt_at.take() {
+                    // Hold the turn at its follow-up request, then stop it for real.
+                    gate.arrived().await;
+                    write_frame(stream, &ClientFrame::InterruptTurn { generation: g })
+                        .await
+                        .expect("interrupt the turn");
+                    gate.open();
+                }
+            }
+            DaemonFrame::InterruptResult { outcome: o, .. } => outcome = Some(o),
+            DaemonFrame::ActiveTurn { generation: None } if generation.is_some() => {
+                return (raw, outcome);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn refuse_session_writes(data: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        out.push(dir.to_path_buf());
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && path.file_name().is_none_or(|n| n != "tool-output") {
+                walk(&path, out);
+            }
+        }
+    }
+    let mut dirs = Vec::new();
+    walk(&data.join("session-stores"), &mut dirs);
+    for dir in dirs {
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500));
+    }
+}
+
+fn allow_session_writes(data: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fn walk(dir: &Path) {
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                walk(&entry.path());
+            }
+        }
+    }
+    walk(&data.join("session-stores"));
+}
+
+/// [AC4, daemon] A daemon-owned turn that issued a reference is settled before the writer is
+/// told the turn is over: at that acknowledgement every pair matches accepted history after a
+/// normal end, and a live `InterruptTurn` or a refused save leaves no unadopted pair, with no
+/// second prompt and no restart; the earlier saved pair stays readable.
+#[tokio::test]
+async fn daemon_settles_offloads_at_turn_end() {
+    const NAME: &str = "daemon_settles_offloads_at_turn_end";
+    if !require_landlock(NAME, MIN_ABI) {
+        eprintln!("SKIPPED {NAME}: Landlock ABI {MIN_ABI} is unavailable");
+        return;
+    }
+    let fx = Fx::new().await;
+    let whole = rendering();
+    let mut daemon = DaemonProc {
+        proc: fx.env.spawn(&["daemon", "start", "--foreground"], false),
+    };
+    daemon.wait_ready(&fx.env, START).await;
+    let mut stream = attach(&fx.env.data_dir, &fx.socket).await;
+    // The earlier accepted pair.
+    turn(&mut stream, FIRST, DONE_PAGED).await;
+    assert_eq!(objects(&fx.env.data_dir, "receipt"), 1);
+
+    // Normal end: both pairs are accepted when the writer is told the turn is over.
+    fx.gate.reset();
+    let held = fx.gate.clone();
+    let opener = tokio::spawn(async move {
+        held.arrived().await;
+        held.open();
+    });
+    run_to_settled(&mut stream, HOLD, None).await;
+    opener.await.unwrap();
+    let handles = history_handles(&fx.env.data_dir);
+    assert_eq!(handles.len(), 2, "{handles:?}");
+    assert_eq!(
+        objects(&fx.env.data_dir, "receipt"),
+        2,
+        "pairs match accepted history"
+    );
+    assert_eq!(objects(&fx.env.data_dir, "body"), 2);
+
+    // Live interrupt: the interrupted turn is settled before the writer's acknowledgement.
+    fx.gate.reset();
+    let (_, outcome) = run_to_settled(&mut stream, HOLD, Some(&fx.gate)).await;
+    assert_eq!(outcome, Some(InterruptOutcome::Interrupted));
+    let handles = history_handles(&fx.env.data_dir);
+    assert_eq!(
+        objects(&fx.env.data_dir, "receipt"),
+        handles.len(),
+        "pairs match accepted history after an interrupt: {handles:?}"
+    );
+    assert!(
+        handles.len() >= 2,
+        "the earlier accepted pairs survive: {handles:?}"
+    );
+    let kept = handles.len();
+
+    // Refused save: the new pair was never accepted, so it is gone at the acknowledgement.
+    fx.gate.reset();
+    let (held, data) = (fx.gate.clone(), fx.env.data_dir.clone());
+    let opener = tokio::spawn(async move {
+        held.arrived().await;
+        refuse_session_writes(&data);
+        held.open();
+    });
+    run_to_settled(&mut stream, EARLY, None).await;
+    opener.await.unwrap();
+    assert_eq!(
+        history_handles(&fx.env.data_dir).len(),
+        kept,
+        "the refused turn adopted nothing"
+    );
+    // The live conversation still shows the excerpt, so its pair is retained, not collected.
+    assert_eq!(
+        objects(&fx.env.data_dir, "receipt"),
+        kept + 1,
+        "the pair is retained"
+    );
+    allow_session_writes(&fx.env.data_dir);
+    // The next successful save accepts that excerpt: every accepted handle has its body.
+    turn(&mut stream, PLAIN, DONE_PLAIN).await;
+    let accepted = history_handles(&fx.env.data_dir);
+    assert_eq!(accepted.len(), kept + 1, "{accepted:?}");
+    for handle in &accepted {
+        let (mut body, mut receipt) = (false, false);
+        let root = fx.env.data_dir.join("session-stores");
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path
+                    .file_stem()
+                    .is_some_and(|s| s.to_str() == Some(handle.as_str()))
+                {
+                    body |= path.extension().is_some_and(|e| e == "body");
+                    receipt |= path.extension().is_some_and(|e| e == "receipt");
+                }
+            }
+        }
+        assert!(body && receipt, "accepted {handle} lost its body");
+    }
+    // The adopted positive control still reads afterwards.
+    turn(&mut stream, SECOND, DONE_PAGED).await;
+    let bodies = fx.bodies.lock().unwrap().clone();
+    let page = tool_message(bodies.last().unwrap(), "c-page");
+    assert!(
+        page.ends_with(&whole[PAGE_AT..PAGE_AT + PAGE_LEN]),
+        "{page}"
+    );
+    drop(stream);
+    let stopped = fx.env.daemon_stop().await;
+    assert_eq!(stopped.code(), Some(0), "daemon stop: {stopped:?}");
+    daemon.proc.wait_exit(EXIT).await;
+}
+
+/// The session authority's accepted version (one increment per accepted save).
+fn authority_version(data: &Path) -> u64 {
+    let mut stack = vec![data.join("session-stores")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.to_string_lossy().ends_with(".auth.json") {
+                let record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                return record["version"].as_u64().expect("an authority version");
+            }
+        }
+    }
+    panic!("no authority record");
+}
+
+/// [AC4, daemon] A turn that issued nothing is not re-saved by the settlement: the history
+/// owner's saves are exactly the turn's own, so a second writer that loaded the finished
+/// transcript is not made stale by a redundant extra save.
+#[tokio::test]
+async fn daemon_a_turn_that_issued_nothing_adds_no_settlement_save() {
+    const NAME: &str = "daemon_a_turn_that_issued_nothing_adds_no_settlement_save";
+    if !require_landlock(NAME, MIN_ABI) {
+        eprintln!("SKIPPED {NAME}: Landlock ABI {MIN_ABI} is unavailable");
+        return;
+    }
+    let fx = Fx::new().await;
+    let mut daemon = DaemonProc {
+        proc: fx.env.spawn(&["daemon", "start", "--foreground"], false),
+    };
+    daemon.wait_ready(&fx.env, START).await;
+    let mut stream = attach(&fx.env.data_dir, &fx.socket).await;
+    turn(&mut stream, PLAIN, DONE_PLAIN).await;
+    // Let the settled turn finish its saves before measuring.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = authority_version(&fx.env.data_dir);
+    turn(&mut stream, PLAIN, DONE_PLAIN).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let delta = authority_version(&fx.env.data_dir) - before;
+    assert_eq!(delta, SAVES_PER_PLAIN_TURN, "saves per no-offload turn");
+    drop(stream);
+    let _ = fx.env.daemon_stop().await;
+    daemon.proc.wait_exit(EXIT).await;
+}
+
+/// The turn's own saves: the user message before the first request and the committed reply.
+const SAVES_PER_PLAIN_TURN: u64 = 2;
+
+/// [AC4, daemon] A clean quota refusal is not an issuance: nothing was written, so the
+/// settlement makes no extra reconciliation save. Measured after the turn settled (the writer's
+/// `ActiveTurn` projection returned to `None`), not after a sleep.
+#[cfg(feature = "test-instrumentation")]
+#[tokio::test]
+async fn daemon_a_refused_first_issuance_adds_no_settlement_save() {
+    const NAME: &str = "daemon_a_refused_first_issuance_adds_no_settlement_save";
+    if !require_landlock(NAME, MIN_ABI) {
+        eprintln!("SKIPPED {NAME}: Landlock ABI {MIN_ABI} is unavailable");
+        return;
+    }
+    let mut fx = Fx::new().await;
+    // The stored-output quota is smaller than any result: the first issuance is refused.
+    fx.env
+        .set_extra_env("RUSTAIN_TEST_OFFLOAD_QUOTA_BYTES", "1");
+    let mut daemon = DaemonProc {
+        proc: fx.env.spawn(&["daemon", "start", "--foreground"], false),
+    };
+    daemon.wait_ready(&fx.env, START).await;
+    let mut stream = attach(&fx.env.data_dir, &fx.socket).await;
+    run_to_settled(&mut stream, PLAIN, None).await;
+    let before = authority_version(&fx.env.data_dir);
+    run_to_settled(&mut stream, QUOTA, None).await;
+    let delta = authority_version(&fx.env.data_dir) - before;
+    assert_eq!(
+        objects(&fx.env.data_dir, "body") + objects(&fx.env.data_dir, "receipt"),
+        0,
+        "the refusal wrote nothing"
+    );
+    assert_eq!(
+        delta, SAVES_PER_REFUSED_TOOL_TURN,
+        "saves per refused-issuance turn (no settlement re-save)"
+    );
+    drop(stream);
+    let _ = fx.env.daemon_stop().await;
+    daemon.proc.wait_exit(EXIT).await;
+}
+
+/// The turn's own saves when its one tool result is withheld (observed on the fixed build, where
+/// a refused issuance owes nothing and the settlement adds none; the unfixed build adds one).
+const SAVES_PER_REFUSED_TOOL_TURN: u64 = 5;

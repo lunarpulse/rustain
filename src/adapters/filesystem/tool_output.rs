@@ -64,6 +64,21 @@ thread_local! {
 }
 
 /// The uniform, body-free denial; under test the branch that fired is recorded.
+/// Give back a registered debt that never wrote anything; the retired mark goes with the last
+/// debt of its session. Lock order: issued, then retired (retirement takes pending first).
+fn release_issuance(
+    issued: &parking_lot::Mutex<HashSet<(String, String)>>,
+    retired: &parking_lot::Mutex<HashSet<String>>,
+    session: &str,
+    handle: &str,
+) {
+    let mut issued = issued.lock();
+    issued.remove(&(session.to_owned(), handle.to_owned()));
+    if !issued.iter().any(|(s, _)| s == session) {
+        retired.lock().remove(session);
+    }
+}
+
 fn deny(_reason: &'static str) -> OffloadReadError {
     #[cfg(test)]
     LAST_DENIAL.with(|c| c.set(_reason));
@@ -333,11 +348,64 @@ impl ObjectDir {
         self.write_new(".generation", next.to_string().as_bytes())
     }
 
-    /// Remove what a writer that stopped mid-commit left, and every complete object that
-    /// never entered accepted history and is not provisional in this process. Only names this
+    /// Delete the named references (this turn's own issuances) whose receipt is not adopted and
+    /// that are not still provisional; nothing else in the directory is touched.
+    fn remove_own_unadopted(
+        &self,
+        own: &HashSet<String>,
+        adopted: &HashSet<String>,
+        live: &HashSet<String>,
+    ) -> std::io::Result<()> {
+        for stem in own {
+            if live.contains(stem) || OffloadHandle::parse(stem).is_none() {
+                continue;
+            }
+            let receipt = format!("{stem}.receipt");
+            let drop_it = match self.read_capped(&receipt, MAX_RECEIPT_BYTES)? {
+                Capped::Bytes(bytes) => match serde_json::from_slice::<OffloadReceipt>(&bytes) {
+                    Ok(r) => !adopted.contains(&r.published_sha256),
+                    // Unreadable: not ours to judge.
+                    Err(_) => false,
+                },
+                Capped::Missing => true,
+                Capped::TooLarge => false,
+            };
+            if drop_it {
+                self.remove(&receipt)?;
+                self.remove(&format!("{stem}.body"))?;
+            }
+        }
+        // Under the session authority no commit is in flight: a body with no receipt and a
+        // temporary file are leftovers of a commit that failed, never another writer's.
+        let names = self.names()?;
+        let receipt_stems: HashSet<&str> = names
+            .iter()
+            .filter_map(|n| n.strip_suffix(".receipt"))
+            .collect();
+        for name in &names {
+            if name.starts_with(".tmp-") {
+                self.remove(name)?;
+            } else if let Some(stem) = name.strip_suffix(".body")
+                && OffloadHandle::parse(stem).is_some()
+                && !receipt_stems.contains(stem)
+            {
+                self.remove(name)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove what a writer that stopped mid-commit left and, when `reclaim_unadopted`, every
+    /// complete object that never entered accepted history and is not provisional in this
+    /// process. Only names this
     /// store writes are touched; called while the session authority is held. Returns the bytes
     /// of the objects kept.
-    fn sweep(&self, adopted: &HashSet<String>, pending: &HashSet<String>) -> std::io::Result<u64> {
+    fn sweep(
+        &self,
+        adopted: &HashSet<String>,
+        pending: &HashSet<String>,
+        reclaim_unadopted: bool,
+    ) -> std::io::Result<u64> {
         let names = self.names()?;
         let receipts: HashSet<&str> = names
             .iter()
@@ -363,6 +431,13 @@ impl ObjectDir {
                                     || (pending.contains(stem)
                                         && r.cut_generation == generation) =>
                             {
+                                kept = kept.saturating_add(r.byte_len);
+                                true
+                            }
+                            // An issuance-time sweep never judges another turn's or process's
+                            // receipt of the current cut generation: only recovery reclaims
+                            // what history does not carry; a cut generation's dead pairs go.
+                            Ok(r) if !reclaim_unadopted && r.cut_generation == generation => {
                                 kept = kept.saturating_add(r.byte_len);
                                 true
                             }
@@ -605,7 +680,17 @@ impl FileSystemStorage {
         let issued = handle.clone();
         let quota = self.tool_output_quota;
         let pending_set = self.tool_output_pending.clone();
+        let issued_set = self.tool_output_issued.clone();
+        let retired_set = self.tool_output_retired.clone();
         let (pending_id, pending_handle) = (id.to_owned(), issued.as_str().to_owned());
+        // Owed from before the writer is detached (so a caller dropped between the spawn and
+        // the task's first poll still leaves the debt visible), through any cleanup. Only a
+        // refusal that wrote nothing gives it back.
+        issued_set
+            .lock()
+            .insert((pending_id.clone(), pending_handle.clone()));
+        let attempted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let write_attempted = attempted.clone();
         // The finishing task owns the authority: a dropped turn cannot release the lock under
         // a running worker.
         session_authority::owned(held, move |guard| async move {
@@ -619,10 +704,10 @@ impl FileSystemStorage {
             let new_len = body.len() as u64;
             let (write_sessions, write_id, write_name) =
                 (sessions.clone(), owned_id.clone(), body_name.clone());
-            let generation = blocking(move || {
+            let written = blocking(move || {
                 let dir = ObjectDir::open(&write_sessions, &write_id, true)?
                     .ok_or_else(|| invalid("the object directory could not be created"))?;
-                let kept = dir.sweep(&adopted, &pending)?;
+                let kept = dir.sweep(&adopted, &pending, false)?;
                 if kept.saturating_add(new_len) > quota {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::QuotaExceeded,
@@ -630,11 +715,32 @@ impl FileSystemStorage {
                     ));
                 }
                 let generation = dir.read_generation()?;
+                write_attempted.store(true, std::sync::atomic::Ordering::SeqCst);
                 dir.write_new(&write_name, &body)?;
                 Ok(generation)
             })
-            .await
-            .map_err(|e| io_error("failed to write the tool output", e))?;
+            .await;
+            let generation = match written {
+                Ok(generation) => generation,
+                Err(e) => {
+                    // A refusal before any byte was written (quota, listing, directory) is not
+                    // an issuance: nothing is owed. A failed or partial write stays owed.
+                    if !attempted.load(std::sync::atomic::Ordering::SeqCst) {
+                        release_issuance(&issued_set, &retired_set, &pending_id, &pending_handle);
+                    }
+                    return Err(io_error("failed to write the tool output", e));
+                }
+            };
+            // Test-instrumentation builds only: the receipt commit is refused while the named
+            // file exists (the body is already on disk, so nothing may refer to it).
+            #[cfg(feature = "test-instrumentation")]
+            if std::env::var_os("RUSTAIN_TEST_OFFLOAD_RECEIPT_FAULT")
+                .is_some_and(|path| std::path::Path::new(&path).exists())
+            {
+                return Err(StorageError::Indeterminate(
+                    "injected refusal of the receipt commit".into(),
+                ));
+            }
             #[cfg(test)]
             if session_authority::fault::hit(guard.root(), "tool_output_before_receipt").await {
                 return Err(StorageError::Indeterminate(
@@ -660,7 +766,20 @@ impl FileSystemStorage {
             // Provisional before the authority is released: the next writer's sweep keeps
             // only adopted or pending receipts, and must never find this committed one in
             // neither set.
-            pending_set.lock().insert((pending_id, pending_handle));
+            #[cfg(test)]
+            let _ = session_authority::fault::hit(guard.root(), "tool_output_before_pending").await;
+            // A turn that already ended (its guard retired the session's grants) rejects a
+            // late grant: the finalizer must never mistake a straggling commit for a live turn.
+            // One critical section: the pending lock covers the retired check and the grant
+            // insertion, and retirement takes the same lock (pending, then retired).
+            {
+                let mut pending = pending_set.lock();
+                if !retired_set.lock().contains(&pending_id) {
+                    #[cfg(test)]
+                    session_authority::fault::hit_sync(guard.root(), "tool_output_grant_commit");
+                    pending.insert((pending_id, pending_handle));
+                }
+            }
             #[cfg(test)]
             let _ =
                 session_authority::fault::hit(guard.root(), "tool_output_receipt_committed").await;
@@ -674,6 +793,21 @@ impl FileSystemStorage {
     /// The accepted history's issuances: `(call-id digest, published-row digest)` of every row
     /// that begins with an excerpt this store would publish. `Err` when history is unreadable.
     async fn accepted_issuances(&self, id: &str) -> Result<HashSet<(String, String)>, ()> {
+        // Test-instrumentation builds only: the read is refused while the named file exists.
+        #[cfg(any(test, feature = "test-instrumentation"))]
+        if std::env::var_os("RUSTAIN_TEST_OFFLOAD_ACCEPTED_READ_FAULT")
+            .is_some_and(|path| std::path::Path::new(&path).exists())
+        {
+            return Err(());
+        }
+        #[cfg(test)]
+        {
+            let root = std::fs::canonicalize(&self.sessions_dir)
+                .unwrap_or_else(|_| self.sessions_dir.clone());
+            if session_authority::fault::hit(&root, "tool_output_accepted_read").await {
+                return Err(());
+            }
+        }
         match self.read_inner(id).await {
             Ok(Some(loaded)) => Ok(loaded
                 .conv
@@ -712,35 +846,109 @@ impl FileSystemStorage {
     }
 
     /// Delete this session's stored output that accepted history does not carry (the turn
-    /// ended, completed or interrupted, and its save decision is made). Needs readable history.
-    pub(super) async fn settle_unadopted(&self, id: &str) {
-        if self.tool_output_threshold.is_none() || !self.tool_output_dir_ok(id).await {
-            return;
+    /// ended, completed or interrupted, and its save decision is made). Output another live
+    /// turn of this process still holds provisionally is kept. When the accepted history's
+    /// issuances cannot be read nothing is deleted, this process's provisional grants for the
+    /// session are revoked, and the failure is returned: an unreadable history is never taken
+    /// for an empty one, and the next settlement recovers.
+    pub(super) async fn settle_unadopted(
+        &self,
+        id: &str,
+        own_only: bool,
+    ) -> Result<(), StorageError> {
+        if self.tool_output_threshold.is_none()
+            || crate::infrastructure::utils::sanitize_id(id).is_err()
+        {
+            return Ok(());
         }
-        let Ok(Some(held)) = session_authority::acquire_existing(&self.sessions_dir, id).await
-        else {
-            return;
+        // A turn that issued nothing has nothing to finalize: no listing, no authority.
+        if own_only && !crate::domain::ports::StoragePort::tool_output_owed(self, id) {
+            return Ok(());
+        }
+        // An inspection error is not "no store": nothing is established, so nothing is judged.
+        match tokio::fs::try_exists(&self.sessions_dir).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(error) => {
+                return Err(self.settlement_unknown(
+                    id,
+                    format!("the session store could not be inspected: {error}"),
+                ));
+            }
+        }
+        let held = match session_authority::acquire_existing(&self.sessions_dir, id).await {
+            Ok(Some(held)) => held,
+            // No live session record: nothing was accepted and nothing is owed a sweep.
+            Ok(None) => return Ok(()),
+            Err(error) => return Err(self.settlement_unknown(id, error.to_string())),
         };
-        let Ok(issued) = self.accepted_issuances(id).await else {
-            return;
+        let issued = match self.accepted_issuances(id).await {
+            Ok(issued) => issued,
+            Err(()) => {
+                drop(held);
+                return Err(self.settlement_unknown(
+                    id,
+                    "the accepted history's tool-output issuances could not be read".into(),
+                ));
+            }
         };
         let adopted: HashSet<String> = issued.into_iter().map(|(_, p)| p).collect();
+        let live: HashSet<String> = self
+            .pending_tool_output_handles(id)
+            .into_iter()
+            .map(|h| h.as_str().to_owned())
+            .collect();
+        let own: HashSet<String> = self
+            .tool_output_issued
+            .lock()
+            .iter()
+            .filter(|(session, _)| session == id)
+            .map(|(_, handle)| handle.clone())
+            .collect();
         let (sessions, owned_id) = (self.sessions_dir.clone(), id.to_owned());
-        let swept = blocking(
+        let live_kept = live.clone();
+        let swept = blocking({
+            let own = own.clone();
             move || match ObjectDir::open(&sessions, &owned_id, false)? {
-                Some(dir) => dir.sweep(&adopted, &HashSet::new()).map(|_| ()),
+                Some(dir) if own_only => dir.remove_own_unadopted(&own, &adopted, &live),
+                Some(dir) => dir.sweep(&adopted, &live, true).map(|_| ()),
                 None => Ok(()),
-            },
-        )
+            }
+        })
         .await;
         drop(held);
+        if swept.as_ref().is_ok() {
+            let mut issued = self.tool_output_issued.lock();
+            issued.retain(|(session, handle)| {
+                session != id || !own.contains(handle) || live_kept.contains(handle)
+            });
+            // No commit of this session is outstanding any more: nothing is left to reject.
+            if !issued.iter().any(|(session, _)| session == id) {
+                self.tool_output_retired.lock().remove(id);
+            }
+        }
+        // A failed deletion is a leftover for recovery, not an unknown accepted set.
         if let Err(e) = swept {
             tracing::warn!("could not settle stored tool output: {e}");
         }
+        Ok(())
+    }
+
+    /// The accepted set could not be established: retire this process's provisional access to
+    /// the session's references (nothing is deleted) and say so.
+    fn settlement_unknown(&self, id: &str, why: String) -> StorageError {
+        self.forget_pending_tool_outputs(id);
+        self.tool_output_base.lock().remove(id);
+        tracing::error!("tool-output settlement could not establish accepted history: {why}");
+        StorageError::Indeterminate(format!(
+            "tool-output settlement could not establish accepted history ({why}); stored \
+             output is retained for recovery"
+        ))
     }
 
     /// Record the epoch a turn was authorized against.
     pub(super) async fn capture_turn_base(&self, id: &str) {
+        self.tool_output_retired.lock().remove(id);
         if self.tool_output_threshold.is_none() || !self.tool_output_dir_ok(id).await {
             return;
         }
@@ -1840,7 +2048,7 @@ mod tests {
                 .await,
             Err(OffloadReadError::Denied)
         );
-        reloaded.settle_tool_outputs("s1").await;
+        reloaded.recover_tool_outputs("s1").await.unwrap();
         assert!(names(&objects(&dir, "s1")).is_empty());
     }
 
@@ -1898,6 +2106,386 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_commit_straggling_past_its_turns_retirement_is_collected_not_kept() {
+        let dir = TempDir::new().unwrap();
+        let store = std::sync::Arc::new(store(&dir));
+        session(&store, "s1", &[]).await;
+        store.begin_tool_output_turn("s1").await;
+        let live = issue(&store, "s1", &body(2000), "Read").await;
+        let (reached_tx, reached) = tokio::sync::oneshot::channel();
+        let (release_tx, release) = tokio::sync::oneshot::channel();
+        session_authority::fault::arm(
+            &dir.path().join("sessions"),
+            "tool_output_before_pending",
+            session_authority::fault::Action::Pause {
+                reached: reached_tx,
+                release,
+            },
+        );
+        let writer = store.clone();
+        let commit = tokio::spawn(async move {
+            writer
+                .offload_tool_output("s1", request(&body(2000), "Read", false))
+                .await
+        });
+        reached.await.unwrap();
+        // The producer is interrupted: its guard retires the turn's grants mid-commit.
+        store.retire_provisional_tool_outputs("s1");
+        release_tx.send(()).unwrap();
+        let straggler = commit.await.unwrap().unwrap().unwrap();
+        store.settle_tool_outputs("s1").await.unwrap();
+        let have = |h: &OffloadHandle| {
+            objects(&dir, "s1")
+                .join(format!("{}.receipt", h.as_str()))
+                .exists()
+        };
+        assert!(
+            !have(&straggler),
+            "no body, receipt or grant outlives the turn"
+        );
+        assert!(store.pending_tool_output_handles("s1").is_empty());
+        // Control: a live turn's pending issuance is still kept by a settlement.
+        store.begin_tool_output_turn("s1").await;
+        let live2 = issue(&store, "s1", &body(2000), "Read").await;
+        store.settle_tool_outputs("s1").await.unwrap();
+        assert!(have(&live2), "a live turn's pending issuance survives");
+        let _ = live;
+    }
+
+    #[tokio::test]
+    async fn a_commit_is_owed_a_settlement_from_before_its_first_write() {
+        let dir = TempDir::new().unwrap();
+        let store = std::sync::Arc::new(store(&dir));
+        session(&store, "s1", &[]).await;
+        assert!(!store.tool_output_owed("s1"));
+        let (reached_tx, reached) = tokio::sync::oneshot::channel();
+        let (release_tx, release) = tokio::sync::oneshot::channel();
+        session_authority::fault::arm(
+            &dir.path().join("sessions"),
+            "tool_output_before_receipt",
+            session_authority::fault::Action::Pause {
+                reached: reached_tx,
+                release,
+            },
+        );
+        let writer = store.clone();
+        let commit = tokio::spawn(async move {
+            writer
+                .offload_tool_output("s1", request(&body(2000), "Read", false))
+                .await
+        });
+        reached.await.unwrap();
+        // The body is written, the receipt is not: the finalizer already owes this session.
+        assert!(store.tool_output_owed("s1"));
+        release_tx.send(()).unwrap();
+        commit.await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_finalization_is_linear_and_skips_listing_when_nothing_was_issued() {
+        let dir = TempDir::new().unwrap();
+        let store = store(&dir);
+        session(&store, "s1", &[]).await;
+        let issued = issue(&store, "s1", &body(2000), "Read").await;
+        store.retire_provisional_tool_outputs("s1");
+        // Thousands of other bodies with their receipts (as many adopted pairs would leave).
+        let objects_dir = objects(&dir, "s1");
+        for n in 0..20_000u32 {
+            let stem = format!("tout1-{n:032x}");
+            std::fs::write(objects_dir.join(format!("{stem}.body")), b"x").unwrap();
+            std::fs::write(objects_dir.join(format!("{stem}.receipt")), b"{}").unwrap();
+        }
+        let started = std::time::Instant::now();
+        store.settle_tool_outputs("s1").await.unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(8),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            !objects_dir
+                .join(format!("{}.receipt", issued.as_str()))
+                .exists()
+        );
+        assert!(
+            objects_dir.join(format!("tout1-{:032x}.body", 7)).exists(),
+            "others untouched"
+        );
+        // The filler pairs were written world-readable (recovery would refuse them): drop them.
+        for n in 0..20_000u32 {
+            let stem = format!("tout1-{n:032x}");
+            std::fs::remove_file(objects_dir.join(format!("{stem}.body"))).unwrap();
+            std::fs::remove_file(objects_dir.join(format!("{stem}.receipt"))).unwrap();
+        }
+        // Nothing issued any more: a recognizable orphan body (no receipt) appears, and a
+        // finalization of a turn that issued nothing must not even look at the directory.
+        let orphan = objects_dir.join("tout1-deadbeefdeadbeefdeadbeefdeadbeef.body");
+        std::fs::write(&orphan, b"orphan").unwrap();
+        std::fs::set_permissions(&orphan, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!store.tool_output_owed("s1"));
+        store.settle_tool_outputs("s1").await.unwrap();
+        assert!(orphan.exists(), "a no-issuance finalization lists nothing");
+        // Explicit recovery (the pre-turn crash backstop) is what reclaims it.
+        store.recover_tool_outputs("s1").await.unwrap();
+        assert!(!orphan.exists(), "recovery removes the orphan body");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retirement_and_grant_insertion_are_atomic() {
+        use session_authority::fault::{SyncPause, arm_sync};
+        let dir = TempDir::new().unwrap();
+        let store = std::sync::Arc::new(store(&dir));
+        session(&store, "s1", &[]).await;
+        store.begin_tool_output_turn("s1").await;
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        // Parked after the retired check, before the grant insertion.
+        arm_sync(
+            &dir.path().join("sessions"),
+            "tool_output_grant_commit",
+            SyncPause {
+                reached: reached_tx,
+                release: release_rx,
+            },
+        );
+        let writer = store.clone();
+        let commit = tokio::spawn(async move {
+            writer
+                .offload_tool_output("s1", request(&body(2000), "Read", false))
+                .await
+        });
+        tokio::task::spawn_blocking(move || reached_rx.recv().unwrap())
+            .await
+            .unwrap();
+        // The turn ends while the commit is parked between its check and its insertion.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let retiring = store.clone();
+        let retire = std::thread::spawn(move || {
+            retiring.retire_provisional_tool_outputs("s1");
+            done_tx.send(()).unwrap();
+        });
+        let retired_while_parked = done_rx
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_ok();
+        release_tx.send(()).unwrap();
+        retire.join().unwrap();
+        let old = commit.await.unwrap().unwrap().unwrap();
+        // A new turn of the same session issues after the old one ended.
+        store.begin_tool_output_turn("s1").await;
+        let fresh = issue(&store, "s1", &body(2000), "Read").await;
+        store.settle_tool_outputs("s1").await.unwrap();
+        let have = |h: &OffloadHandle, ext: &str| {
+            objects(&dir, "s1")
+                .join(format!("{}.{ext}", h.as_str()))
+                .exists()
+        };
+        assert!(
+            !have(&old, "receipt") && !have(&old, "body"),
+            "the old turn's receipt and body disappear"
+        );
+        assert!(
+            store
+                .read_offloaded_tool_output("s1", old.as_str(), 0, 10)
+                .await
+                .is_err(),
+            "a read through the retired handle is denied"
+        );
+        assert!(have(&fresh, "receipt"), "a new turn's grant survives");
+        assert!(
+            store
+                .read_offloaded_tool_output("s1", fresh.as_str(), 0, 10)
+                .await
+                .is_ok()
+        );
+        assert!(
+            !retired_while_parked,
+            "retirement waits for the commit's critical section"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_producer_dropped_between_spawn_and_first_poll_still_owes_and_leaves_nothing() {
+        let dir = TempDir::new().unwrap();
+        let store = std::sync::Arc::new(store(&dir));
+        session(&store, "s1", &[]).await;
+        store.begin_tool_output_turn("s1").await;
+        let (reached_tx, reached) = tokio::sync::oneshot::channel();
+        let (release_tx, release) = tokio::sync::oneshot::channel();
+        session_authority::fault::arm(
+            &dir.path().join("sessions"),
+            "owned_task_start",
+            session_authority::fault::Action::Pause {
+                reached: reached_tx,
+                release,
+            },
+        );
+        let writer = store.clone();
+        let producer = tokio::spawn(async move {
+            writer
+                .offload_tool_output("s1", request(&body(2000), "Read", false))
+                .await
+        });
+        reached.await.unwrap();
+        // The producer is aborted: the writer is detached and has not run a single step.
+        producer.abort();
+        let _ = producer.await;
+        store.retire_provisional_tool_outputs("s1");
+        assert!(
+            store.tool_output_owed("s1"),
+            "the debt is registered before the writer is detached"
+        );
+        let finalizer = store.clone();
+        let settle = tokio::spawn(async move { finalizer.settle_tool_outputs("s1").await });
+        release_tx.send(()).unwrap();
+        settle.await.unwrap().unwrap();
+        assert!(
+            names(&objects(&dir, "s1")).is_empty(),
+            "no body or receipt survives the finalization: {:?}",
+            names(&objects(&dir, "s1"))
+        );
+        assert!(store.pending_tool_output_handles("s1").is_empty());
+        assert!(!store.tool_output_owed("s1"));
+        assert!(store.tool_output_retired.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_clean_quota_refusal_is_not_an_issuance() {
+        let dir = TempDir::new().unwrap();
+        let mut limited = store(&dir);
+        limited.tool_output_quota = 100;
+        session(&limited, "s1", &[]).await;
+        limited.begin_tool_output_turn("s1").await;
+        let refused = limited
+            .offload_tool_output("s1", request(&body(2000), "Read", false))
+            .await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(
+            !limited.tool_output_owed("s1"),
+            "a refusal that wrote nothing owes nothing"
+        );
+        assert!(names(&objects(&dir, "s1")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_turn_sessions_leave_no_retirement_bookkeeping() {
+        let dir = TempDir::new().unwrap();
+        let store = store(&dir);
+        for n in 0..25 {
+            let id = format!("one-turn-{n}");
+            session(&store, &id, &[]).await;
+            store.begin_tool_output_turn(&id).await;
+            if n % 2 == 0 {
+                issue(&store, &id, &body(2000), "Read").await;
+            }
+            store.retire_provisional_tool_outputs(&id);
+            store.settle_tool_outputs(&id).await.unwrap();
+        }
+        assert!(
+            store.tool_output_retired.lock().is_empty(),
+            "{:?}",
+            store.tool_output_retired.lock()
+        );
+        assert!(store.tool_output_issued.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_finishing_process_never_collects_another_processs_pending_issuance() {
+        let dir = TempDir::new().unwrap();
+        let (a, b) = (store(&dir), store(&dir));
+        session(&a, "s1", &[]).await;
+        // Two processes resume one session. A issues and then fails; B issues after A.
+        let mine = issue(&a, "s1", &body(2000), "Read").await;
+        let theirs = issue(&b, "s1", &body(2000), "Read").await;
+        a.retire_provisional_tool_outputs("s1");
+        a.settle_tool_outputs("s1").await.unwrap();
+        let have = |h: &OffloadHandle| {
+            objects(&dir, "s1")
+                .join(format!("{}.receipt", h.as_str()))
+                .exists()
+        };
+        assert!(!have(&mine), "A's own unadopted pair is collected");
+        assert!(
+            have(&theirs),
+            "B's issued-but-unsaved pair survives A's finalizer"
+        );
+        // B saves its excerpt and pages the body.
+        adopt(&b, "s1", &[&theirs]).await;
+        assert!(
+            b.read_offloaded_tool_output("s1", theirs.as_str(), 0, 10)
+                .await
+                .is_ok(),
+            "B's excerpt still pages after A finalized"
+        );
+    }
+
+    #[tokio::test]
+    async fn settling_keeps_a_live_turns_pending_output_and_removes_a_retired_turns() {
+        let dir = TempDir::new().unwrap();
+        let store = store(&dir);
+        session(&store, "s1", &[]).await;
+        let pending = issue(&store, "s1", &body(2000), "Read").await;
+        // An old finalizer settles while another turn's issuance is still provisional: the
+        // live turn's output is not reclaimed.
+        store.settle_tool_outputs("s1").await.unwrap();
+        let receipt = objects(&dir, "s1").join(format!("{}.receipt", pending.as_str()));
+        assert!(
+            receipt.exists(),
+            "a live turn's pending output survives a settlement"
+        );
+        // Once that turn retires without being adopted, the settlement removes it.
+        store.retire_provisional_tool_outputs("s1");
+        store.settle_tool_outputs("s1").await.unwrap();
+        assert!(!receipt.exists());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_accepted_history_settles_nothing_and_revokes_provisional_access() {
+        let dir = TempDir::new().unwrap();
+        let store = store(&dir);
+        session(&store, "s1", &[]).await;
+        let adopted = issue(&store, "s1", &body(2000), "Read").await;
+        adopt(&store, "s1", &[&adopted]).await;
+        let orphan = issue(&store, "s1", &body(2000), "Read").await;
+        assert!(
+            store
+                .read_offloaded_tool_output("s1", orphan.as_str(), 0, 10)
+                .await
+                .is_ok(),
+            "control: the provisional grant reads before the settlement"
+        );
+        // The accepted history cannot be read at the finalizer (this one lookup only).
+        fault::arm(
+            &dir.path().join("sessions"),
+            "tool_output_accepted_read",
+            Action::Fail,
+        );
+        let failure = store.settle_tool_outputs("s1").await.unwrap_err();
+        assert!(
+            matches!(failure, StorageError::Indeterminate(_)),
+            "a distinguishable failure, not an empty history: {failure:?}"
+        );
+        let have = |h: &OffloadHandle| {
+            objects(&dir, "s1")
+                .join(format!("{}.receipt", h.as_str()))
+                .exists()
+        };
+        assert!(
+            have(&adopted) && have(&orphan),
+            "nothing uncertain was swept"
+        );
+        assert_eq!(
+            store
+                .read_offloaded_tool_output("s1", orphan.as_str(), 0, 10)
+                .await,
+            Err(OffloadReadError::Denied),
+            "the retired provisional grant reads nothing"
+        );
+        // The lookup works again: recovery keeps the adopted pair and removes the orphan.
+        store.settle_tool_outputs("s1").await.unwrap();
+        assert!(have(&adopted) && !have(&orphan));
+    }
+
+    #[tokio::test]
     async fn settling_removes_only_what_accepted_history_does_not_carry() {
         let dir = TempDir::new().unwrap();
         let store = store(&dir);
@@ -1906,7 +2494,7 @@ mod tests {
         let dropped = issue(&store, "s1", &body(2000), "Read").await;
         adopt(&store, "s1", &[&kept]).await;
         store.retire_provisional_tool_outputs("s1");
-        store.settle_tool_outputs("s1").await;
+        store.settle_tool_outputs("s1").await.unwrap();
         let have = |h: &OffloadHandle| {
             objects(&dir, "s1")
                 .join(format!("{}.receipt", h.as_str()))

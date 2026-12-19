@@ -579,6 +579,9 @@ struct World {
     workspace: PathBuf,
     /// Extra environment for the CLI child.
     envs: Vec<(String, String)>,
+    /// The `rustain` executable to run instead of the build's (the hook driver is trusted only
+    /// as an installed, owner-private copy).
+    exe: Option<PathBuf>,
 }
 
 struct Ran {
@@ -650,6 +653,7 @@ impl World {
             root,
             _private: private,
             envs: Vec::new(),
+            exe: None,
         }
     }
 
@@ -684,7 +688,10 @@ impl World {
 
     fn command(&self) -> tokio::process::Command {
         let root = self.root.path();
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rustain"));
+        let mut command = match &self.exe {
+            Some(exe) => tokio::process::Command::new(exe),
+            None => tokio::process::Command::new(env!("CARGO_BIN_EXE_rustain")),
+        };
         command
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -2400,3 +2407,7 @@ async fn ac4_a_credential_shaped_provider_call_id_never_reaches_a_receipt_or_bod
 //   the route; that needs a stdio MCP fixture server);
 // * a tainted producer across resume (see the error-shape witness);
 // * an ungranted child (see the malformed-reference witness).
+
+// Story 23.3r: hook-ordered settlement witnesses (own file, shares this module's harness).
+#[path = "tool_output_offload_settlement.rs"]
+mod settlement;
