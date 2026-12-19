@@ -19,7 +19,7 @@
 //! prints `SKIPPED` and returns (`RUSTAIN_REQUIRE_LANDLOCK=1` turns that into a failure).
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -276,17 +276,28 @@ fn objects(data: &Path, ext: &str) -> usize {
 
 /// A barrier the scripted provider waits on: the follow-up request of a `HOLD` turn announces
 /// itself and is answered only after the test releases it.
+///
+/// Holds are tied to the epoch they arrived in: `reset` opens a new epoch and `open` releases
+/// every hold of the current and earlier epochs. A holder of an earlier epoch that has not yet
+/// polled its release (the provider answers on a single thread, so it would block every later
+/// request) is therefore never stranded by a later `reset`.
 #[derive(Clone, Default)]
 struct Gate {
     arrived: Arc<AtomicBool>,
-    release: Arc<AtomicBool>,
+    /// Number of resets so far.
+    epoch: Arc<AtomicU64>,
+    /// Holds of epochs up to this one (counted as `resets + 1`) are released.
+    released: Arc<AtomicU64>,
 }
 
 impl Gate {
     fn hold(&self) {
+        let mine = self.epoch.load(Ordering::SeqCst) + 1;
         self.arrived.store(true, Ordering::SeqCst);
         let started = std::time::Instant::now();
-        while !self.release.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(90) {
+        while self.released.load(Ordering::SeqCst) < mine
+            && started.elapsed() < Duration::from_secs(90)
+        {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -304,11 +315,12 @@ impl Gate {
 
     fn reset(&self) {
         self.arrived.store(false, Ordering::SeqCst);
-        self.release.store(false, Ordering::SeqCst);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     fn open(&self) {
-        self.release.store(true, Ordering::SeqCst);
+        self.released
+            .fetch_max(self.epoch.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
     }
 }
 
