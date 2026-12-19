@@ -13,6 +13,7 @@ pub mod command_interpolation;
 pub mod command_normalize;
 pub mod compaction;
 pub mod consolidation;
+pub mod conversation_mailbox;
 pub mod cost_calculator;
 pub mod cross_search;
 pub(crate) mod dag;

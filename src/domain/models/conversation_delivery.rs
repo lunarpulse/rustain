@@ -1,0 +1,800 @@
+//! The reusable seam of the paired conversation (Story 26.3, ADR-26-3-01).
+//!
+//! These are domain meanings, not wire shapes: typed intent, delivery mode,
+//! evidence-based receipts, adapter-bound origin, and the scoped handles every
+//! later surface (the RAP codec, the TUI, a same-user session, an owned child)
+//! binds to. Nothing here parses a body, a label or a question mark: a message
+//! is an ask, a reply or plain text because its *typed* intent says so.
+//!
+//! Handles are opaque capabilities minted by the authorizing adapter. Holding
+//! one never grants anything beyond its own type: a [`ReadHandle`] cannot send,
+//! a [`SendHandle`] cannot decide a held item, and a [`WriterLease`] is checked
+//! against the mailbox's *current* lease on every decision.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use crate::domain::models::PeerId;
+
+/// Largest message text (ADR §4: 32 KiB).
+pub const MAX_BODY_BYTES: usize = 32 * 1024;
+const MAX_NAME_LEN: usize = 64;
+
+/// A bounded, printable identifier: `[A-Za-z0-9._:-]`, 1..=64 bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error("not a valid identifier")]
+pub struct NameError;
+
+macro_rules! name_type {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(try_from = "String", into = "String")]
+        pub struct $name(String);
+
+        impl $name {
+            pub fn parse(value: impl Into<String>) -> Result<Self, NameError> {
+                let value = value.into();
+                let ok = !value.is_empty()
+                    && value.len() <= MAX_NAME_LEN
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'));
+                if ok { Ok(Self(value)) } else { Err(NameError) }
+            }
+
+            #[must_use]
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = NameError;
+            fn try_from(value: String) -> Result<Self, NameError> {
+                Self::parse(value)
+            }
+        }
+
+        impl From<$name> for String {
+            fn from(value: $name) -> String {
+                value.0
+            }
+        }
+    };
+}
+
+name_type!(/** A thread the conversation runs in. */ ThreadId);
+name_type!(/** One message; unique per sending principal. */ MessageId);
+name_type!(/** One sender-side dispatch attempt. */ AttemptId);
+name_type!(/** A same-user session or owned-child family (no pairing generation). */ LocalPrincipal);
+
+/// The receiver-issued, never-restored identity of one receiving session.
+///
+/// The adapter issues it from a CSPRNG at each process start or session
+/// replacement; the domain only holds and compares it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SessionIncarnation([u8; 16]);
+
+impl SessionIncarnation {
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl Serialize for SessionIncarnation {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&hex::encode(self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionIncarnation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let bytes = hex::decode(&text).map_err(serde::de::Error::custom)?;
+        <[u8; 16]>::try_from(bytes)
+            .map(Self)
+            .map_err(|_| serde::de::Error::custom("an incarnation is 16 bytes"))
+    }
+}
+
+/// Who holds authority and quota: a paired peer at a pairing generation, or a
+/// local principal that has no pairing generation at all (27.1, 27.2).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Principal {
+    Paired { peer: PeerId, pair_generation: u64 },
+    Local(LocalPrincipal),
+}
+
+/// The quota/fence identity: a peer re-pairing or reconnecting stays one key.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PrincipalKey {
+    Peer(PeerId),
+    Local(LocalPrincipal),
+}
+
+impl Principal {
+    #[must_use]
+    pub fn key(&self) -> PrincipalKey {
+        match self {
+            Self::Paired { peer, .. } => PrincipalKey::Peer(peer.clone()),
+            Self::Local(local) => PrincipalKey::Local(local.clone()),
+        }
+    }
+}
+
+/// Where an item is addressed: the receiving principal and its incarnation.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DestinationBinding {
+    pub principal: Principal,
+    pub incarnation: SessionIncarnation,
+}
+
+/// Who wrote a local item.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LocalAuthor {
+    Writer,
+    Agent,
+    OwnedChild(String),
+}
+
+/// The verified origin of an item. Only the adapter that authenticated the
+/// channel (or the local mapping) constructs one; no body can set it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Origin {
+    Peer {
+        alias: String,
+        principal: Principal,
+    },
+    Local {
+        author: LocalAuthor,
+        principal: LocalPrincipal,
+    },
+}
+
+fn sanitize_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .take(32)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "peer".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+impl Origin {
+    /// A verified remote peer; the alias is display-only and sanitized.
+    #[must_use]
+    pub fn peer(alias: &str, principal: Principal) -> Self {
+        Self::Peer {
+            alias: sanitize_label(alias),
+            principal,
+        }
+    }
+
+    #[must_use]
+    pub fn local(author: LocalAuthor, principal: LocalPrincipal) -> Self {
+        let author = match author {
+            LocalAuthor::OwnedChild(label) => LocalAuthor::OwnedChild(sanitize_label(&label)),
+            other => other,
+        };
+        Self::Local { author, principal }
+    }
+
+    #[must_use]
+    pub fn principal(&self) -> Principal {
+        match self {
+            Self::Peer { principal, .. } => principal.clone(),
+            Self::Local { principal, .. } => Principal::Local(principal.clone()),
+        }
+    }
+
+    /// The label presentation shows outside the escaped body.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::Peer { alias, .. } => format!("{alias} (peer, unverified)"),
+            Self::Local {
+                author: LocalAuthor::Writer,
+                ..
+            } => "you".to_owned(),
+            Self::Local {
+                author: LocalAuthor::Agent,
+                ..
+            } => "agent".to_owned(),
+            Self::Local {
+                author: LocalAuthor::OwnedChild(child),
+                ..
+            } => {
+                format!("{child} (owned child)")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DeliveryMode {
+    Steer,
+    Queue,
+    Interrupt,
+    Hold,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AskAddressee {
+    Agent,
+    Operator,
+}
+
+/// The typed identity of one ask (ADR §3): both bindings, both incarnations,
+/// thread and message. Two asks in a thread have two handles.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AskHandle {
+    pub asker: Principal,
+    pub asker_incarnation: SessionIncarnation,
+    pub addressee: Principal,
+    pub addressee_incarnation: SessionIncarnation,
+    pub thread: ThreadId,
+    pub message: MessageId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeliveryIntent {
+    Ask(AskAddressee),
+    Reply(AskHandle),
+    Text,
+}
+
+/// What a receipt may say about why something is held.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HeldReason {
+    UnsolicitedDefault,
+    ExplicitHold,
+    WakeLimit {
+        scope: QuotaScope,
+        limit: u32,
+        window_secs: u64,
+    },
+    ColdStart,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum QuotaScope {
+    Peer,
+    Session,
+}
+
+/// A definite no-effect decline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RefusalReason {
+    ConsentDeclined,
+    StaleIncarnation,
+    Expired,
+    ConflictingReuse,
+    InterruptNotPermitted,
+    StaleStep,
+    UnknownParent,
+    ForeignParent,
+    ParentReserved,
+    ParentConsumed,
+    MailboxFull,
+    Dropped,
+    WriterDiscarded,
+    Revoked,
+    ProviderRefused,
+}
+
+/// Proof that content never left the sender.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotSentReason {
+    StoreUnavailable,
+    StoreFull,
+    NotAuthorized,
+    Preflight,
+}
+
+/// The last milestone positively confirmed for an attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum LastConfirmed {
+    Nothing,
+    Queued,
+    Held,
+    Admitted,
+}
+
+/// What one boundary proved about one attempt (ADR §5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeliveryReceipt {
+    Queued,
+    Held(HeldReason),
+    Admitted,
+    Answered(MessageId),
+    Refused(RefusalReason),
+    NotSent(NotSentReason),
+    Unknown(LastConfirmed),
+}
+
+impl DeliveryReceipt {
+    fn rank(&self) -> Option<u8> {
+        match self {
+            Self::Queued | Self::Held(_) => Some(1),
+            Self::Admitted => Some(2),
+            _ => None,
+        }
+    }
+
+    /// No later receipt may replace it; later evidence is a separate event.
+    #[must_use]
+    pub fn is_terminal(&self) -> bool {
+        self.rank().is_none()
+    }
+
+    fn milestone(&self) -> LastConfirmed {
+        match self {
+            Self::Queued => LastConfirmed::Queued,
+            Self::Held(_) => LastConfirmed::Held,
+            Self::Admitted | Self::Answered(_) => LastConfirmed::Admitted,
+            Self::Unknown(last) => *last,
+            Self::Refused(_) | Self::NotSent(_) => LastConfirmed::Nothing,
+        }
+    }
+}
+
+/// An ordered receipt refused because it would move an attempt backwards.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error("receipt does not follow the attempt's current state")]
+pub struct ReceiptRegression;
+
+/// The private, body-free sender record written before the first possible
+/// content write (ADR §2). It holds no text, no signature and no key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptRecord {
+    pub id: AttemptId,
+    pub destination: DestinationBinding,
+    pub thread: ThreadId,
+    pub message: MessageId,
+    pub intent: AttemptIntent,
+    pub mode: DeliveryMode,
+    /// True from the durable intent until `NotSent` proves nothing was written.
+    pub dispatch_possible: bool,
+    pub receipt: Option<DeliveryReceipt>,
+    /// Authenticated evidence that arrived after the attempt turned `Unknown`;
+    /// it never rewrites `receipt`.
+    pub late: Option<DeliveryReceipt>,
+    pub created_unix_ms: u64,
+    /// End of the validity/observation horizon; a live uncertainty is kept
+    /// until then.
+    pub observe_until_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttemptIntent {
+    Ask,
+    Reply { parent: MessageId },
+    Text,
+}
+
+impl AttemptRecord {
+    #[must_use]
+    pub fn begin(
+        id: AttemptId,
+        item: &ConversationItem,
+        created_unix_ms: u64,
+        observe_until_unix_ms: u64,
+    ) -> Self {
+        Self {
+            id,
+            destination: item.destination.clone(),
+            thread: item.thread.clone(),
+            message: item.message.clone(),
+            intent: match &item.intent {
+                DeliveryIntent::Ask(_) => AttemptIntent::Ask,
+                DeliveryIntent::Reply(parent) => AttemptIntent::Reply {
+                    parent: parent.message.clone(),
+                },
+                DeliveryIntent::Text => AttemptIntent::Text,
+            },
+            mode: item.mode,
+            dispatch_possible: true,
+            receipt: None,
+            late: None,
+            created_unix_ms,
+            observe_until_unix_ms,
+        }
+    }
+
+    /// Whether the sender's observation of this attempt may still matter.
+    #[must_use]
+    pub fn is_live_uncertainty(&self, now_unix_ms: u64) -> bool {
+        let unresolved = !matches!(
+            self.receipt,
+            Some(
+                DeliveryReceipt::Answered(_)
+                    | DeliveryReceipt::Refused(_)
+                    | DeliveryReceipt::NotSent(_)
+            )
+        );
+        unresolved && now_unix_ms < self.observe_until_unix_ms
+    }
+
+    /// Apply a monotone receipt. `Unknown` always carries the highest milestone
+    /// this record has seen, whatever the caller supplied.
+    pub fn advance(&mut self, next: DeliveryReceipt) -> Result<(), ReceiptRegression> {
+        let next = match next {
+            DeliveryReceipt::Unknown(_) => DeliveryReceipt::Unknown(self.last_confirmed()),
+            other => other,
+        };
+        let allowed = match (&self.receipt, &next) {
+            (None, DeliveryReceipt::NotSent(_)) => self.dispatch_possible,
+            (_, DeliveryReceipt::NotSent(_)) => false,
+            (None, _) => true,
+            (Some(prev), _) => match prev.rank() {
+                None => false,
+                Some(from) => next.rank().is_none_or(|to| to >= from),
+            },
+        };
+        if !allowed {
+            return Err(ReceiptRegression);
+        }
+        if matches!(next, DeliveryReceipt::NotSent(_)) {
+            self.dispatch_possible = false;
+        }
+        self.receipt = Some(next);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn last_confirmed(&self) -> LastConfirmed {
+        self.receipt
+            .as_ref()
+            .map_or(LastConfirmed::Nothing, DeliveryReceipt::milestone)
+    }
+
+    /// Record authenticated late evidence for an attempt already `Unknown`.
+    pub fn note_late(&mut self, evidence: DeliveryReceipt) -> Result<(), ReceiptRegression> {
+        if !matches!(self.receipt, Some(DeliveryReceipt::Unknown(_))) {
+            return Err(ReceiptRegression);
+        }
+        let better = self.late.as_ref().is_none_or(|old| {
+            old.rank().is_some() && evidence.rank().is_none_or(|r| Some(r) >= old.rank())
+        });
+        if better {
+            self.late = Some(evidence);
+        }
+        Ok(())
+    }
+
+    /// After a crash an unresolved attempt is `unknown(last_confirmed)`, even
+    /// if the crash fell between the intent record and the write. Returns
+    /// whether anything changed.
+    pub fn recover_after_crash(&mut self) -> bool {
+        let unresolved =
+            self.dispatch_possible && self.receipt.as_ref().is_none_or(|r| r.rank().is_some());
+        if unresolved {
+            self.receipt = Some(DeliveryReceipt::Unknown(self.last_confirmed()));
+        }
+        unresolved
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum ItemError {
+    #[error("the message text is empty")]
+    EmptyBody,
+    #[error("the message text exceeds {MAX_BODY_BYTES} bytes")]
+    BodyTooLarge,
+    #[error("a reply must be in its parent's thread")]
+    ParentThreadMismatch,
+}
+
+/// Everything needed to build an item; the constructor validates it.
+#[derive(Clone, Debug)]
+pub struct ItemParts {
+    pub intent: DeliveryIntent,
+    pub thread: ThreadId,
+    pub message: MessageId,
+    pub mode: DeliveryMode,
+    pub origin: Origin,
+    pub source_incarnation: SessionIncarnation,
+    pub destination: DestinationBinding,
+    pub body: String,
+}
+
+/// One conversation message. Immutable once built.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationItem {
+    intent: DeliveryIntent,
+    thread: ThreadId,
+    message: MessageId,
+    mode: DeliveryMode,
+    origin: Origin,
+    source_incarnation: SessionIncarnation,
+    destination: DestinationBinding,
+    body: String,
+}
+
+impl ConversationItem {
+    pub fn new(parts: ItemParts) -> Result<Self, ItemError> {
+        if parts.body.trim().is_empty() {
+            return Err(ItemError::EmptyBody);
+        }
+        if parts.body.len() > MAX_BODY_BYTES {
+            return Err(ItemError::BodyTooLarge);
+        }
+        if let DeliveryIntent::Reply(parent) = &parts.intent {
+            if parent.thread != parts.thread {
+                return Err(ItemError::ParentThreadMismatch);
+            }
+        }
+        Ok(Self {
+            intent: parts.intent,
+            thread: parts.thread,
+            message: parts.message,
+            mode: parts.mode,
+            origin: parts.origin,
+            source_incarnation: parts.source_incarnation,
+            destination: parts.destination,
+            body: parts.body,
+        })
+    }
+
+    #[must_use]
+    pub fn intent(&self) -> &DeliveryIntent {
+        &self.intent
+    }
+    #[must_use]
+    pub fn thread(&self) -> &ThreadId {
+        &self.thread
+    }
+    #[must_use]
+    pub fn message(&self) -> &MessageId {
+        &self.message
+    }
+    #[must_use]
+    pub fn mode(&self) -> DeliveryMode {
+        self.mode
+    }
+    #[must_use]
+    pub fn origin(&self) -> &Origin {
+        &self.origin
+    }
+    #[must_use]
+    pub fn source_incarnation(&self) -> SessionIncarnation {
+        self.source_incarnation
+    }
+    #[must_use]
+    pub fn destination(&self) -> &DestinationBinding {
+        &self.destination
+    }
+    #[must_use]
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+
+    /// The handle of this item when it is an ask.
+    #[must_use]
+    pub fn ask_handle(&self) -> Option<AskHandle> {
+        matches!(self.intent, DeliveryIntent::Ask(_)).then(|| AskHandle {
+            asker: self.origin.principal(),
+            asker_incarnation: self.source_incarnation,
+            addressee: self.destination.principal.clone(),
+            addressee_incarnation: self.destination.incarnation,
+            thread: self.thread.clone(),
+            message: self.message.clone(),
+        })
+    }
+
+    /// A digest over every signed field, so a reused message ID with different
+    /// content is a conflict, not a duplicate.
+    #[must_use]
+    pub fn digest(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        let mut field = |bytes: &[u8]| {
+            hash.update((bytes.len() as u64).to_be_bytes());
+            hash.update(bytes);
+        };
+        field(self.thread.as_str().as_bytes());
+        field(self.message.as_str().as_bytes());
+        field(format!("{:?}{:?}", self.intent, self.mode).as_bytes());
+        field(format!("{:?}", self.destination).as_bytes());
+        field(self.source_incarnation.0.as_slice());
+        field(self.body.as_bytes());
+        hash.finalize().into()
+    }
+}
+
+/// An item whose envelope signature, pairing binding and pin the authenticating
+/// adapter has verified. The mailbox accepts nothing else.
+#[derive(Clone, Debug)]
+pub struct VerifiedItem {
+    pub item: ConversationItem,
+    /// Mailbox-clock instant until which this envelope could still be accepted
+    /// (derived by the adapter from the signed validity); tombstones live this
+    /// long, and the item is refused once it has passed.
+    pub valid_until_ms: u64,
+}
+
+/// Target-scoped permission to submit to one destination.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendHandle {
+    destination: DestinationBinding,
+}
+
+impl SendHandle {
+    #[must_use]
+    pub fn authorize(destination: DestinationBinding) -> Self {
+        Self { destination }
+    }
+
+    #[must_use]
+    pub fn authorizes(&self, item: &ConversationItem) -> bool {
+        item.destination == self.destination
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ReadScope {
+    Session,
+    Thread(ThreadId),
+}
+
+/// Read-only permission over one scope of one incarnation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadHandle {
+    pub scope: ReadScope,
+    pub incarnation: SessionIncarnation,
+}
+
+impl ReadHandle {
+    #[must_use]
+    pub fn authorize(scope: ReadScope, incarnation: SessionIncarnation) -> Self {
+        Self { scope, incarnation }
+    }
+}
+
+/// Opaque position in a scope's event stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cursor {
+    pub incarnation: SessionIncarnation,
+    pub scope: ReadScope,
+    pub seq: u64,
+}
+
+/// The authenticated local writer's lease, minted by the writer front door.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriterLease {
+    epoch: u64,
+}
+
+impl WriterLease {
+    #[must_use]
+    pub fn authenticated(epoch: u64) -> Self {
+        Self { epoch }
+    }
+
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldDecision {
+    Release,
+    Discard,
+}
+
+/// A retained item as the reset snapshot presents it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotItem {
+    pub item: ConversationItem,
+    pub receipt: DeliveryReceipt,
+    pub generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttemptMilestone {
+    pub attempt: AttemptId,
+    pub thread: ThreadId,
+    pub message: MessageId,
+    pub receipt: DeliveryReceipt,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub items: Vec<SnapshotItem>,
+    pub attempts: Vec<AttemptMilestone>,
+    /// Events no longer retained; history was omitted, not lost silently.
+    pub omitted: u64,
+    pub watermark: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EventKind {
+    Arrived(Box<ConversationItem>),
+    Item {
+        message: MessageId,
+        receipt: DeliveryReceipt,
+    },
+    Attempt {
+        attempt: AttemptId,
+        message: MessageId,
+        receipt: DeliveryReceipt,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConversationEvent {
+    pub seq: u64,
+    pub thread: ThreadId,
+    pub kind: EventKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchRefusal {
+    StaleHandle,
+    ForeignCursor,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WatchResult {
+    Events {
+        events: Vec<ConversationEvent>,
+        next: Cursor,
+    },
+    Reset {
+        snapshot: Snapshot,
+        next: Cursor,
+    },
+    Refused(WatchRefusal),
+}
+
+/// One item in a mailbox: unique per sending principal.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ItemKey {
+    pub principal: PrincipalKey,
+    pub message: MessageId,
+}
+
+/// A reply that consumed its parent ask, for the sender's receipt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnswerSettled {
+    pub ask: AskHandle,
+    pub reply: MessageId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecisionOutcome {
+    Released {
+        answered: Option<AnswerSettled>,
+    },
+    Discarded,
+    /// A held interrupt whose bound step or permission no longer holds: the
+    /// text is refused undelivered, never downgraded, never aimed at a successor.
+    RefusedOnRelease(RefusalReason),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum DecisionError {
+    #[error("the writer lease is not the current lease")]
+    WriterLeaseStale,
+    #[error("no such item")]
+    NoSuchItem,
+    #[error("the item is not held")]
+    NotHeld,
+    #[error("the item changed since the decision was prepared")]
+    StaleGeneration,
+    #[error("that receipt cannot settle this item")]
+    BadSettlement,
+}

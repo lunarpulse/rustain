@@ -40,6 +40,9 @@ mod conformance_cancel_race;
 #[path = "../conformance_cancellation.rs"]
 mod conformance_cancellation;
 
+#[path = "../conformance_26_3_delivery_seam.rs"]
+mod conformance_26_3_delivery_seam;
+
 #[path = "../conformance_provider.rs"]
 mod conformance_provider;
 

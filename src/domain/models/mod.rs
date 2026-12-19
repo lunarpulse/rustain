@@ -29,6 +29,7 @@ mod content;
 pub mod context_bundle;
 pub mod context_ref;
 pub mod conversation;
+pub mod conversation_delivery;
 pub mod credential;
 pub mod cron_config;
 pub mod daemon_crash;
