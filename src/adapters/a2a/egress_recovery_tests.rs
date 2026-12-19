@@ -241,7 +241,12 @@ async fn assert_discovery_anonymous(fixture: &PeerFixture, sentinel: Option<&str
             request.head
         );
         if let Some(sentinel) = sentinel {
-            assert!(!request.head.contains(sentinel), "{}", request.head);
+            // The fixture lowercases the whole request head, values included.
+            assert!(
+                !request.head.contains(&sentinel.to_ascii_lowercase()),
+                "{}",
+                request.head
+            );
         }
         assert!(request.body.is_empty(), "discovery carries no body");
     }
