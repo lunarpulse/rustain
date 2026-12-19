@@ -1,0 +1,24 @@
+[terminal]
+│ The sprint-7 distribution is a draft awaiting your decision.
+│
+│
+
+
+│ ℹ Team interaction policy│
+│   Response mode: notify-and-wait│
+│   Notification urgency: immediate│
+│   Peers:│
+│   - aisha-dev│
+│   (12208f7276e9732b81f6c9a066707104f2ba5fc67f03c9d762a1fc52105b1d6e4886):│
+│   not granted│
+│   - jun-dev│
+│   (12205308947fe8f5f3c64eab52918aa96f68e2cd01b2a6ba344387a1e8bbf3e754bb):│
+│   not granted│
+│   - marcus-arch│
+│   (12205cac1b93c2cdb6a1e2a87fb105d2e838803773b29290944e3e2e
+│   (12203da80d24206badf93780321ad59a45c583d47892d7477f63a1e3d4bdea367143):│
+^X l Messages
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready      ^X d detach log: 19 ^X menu
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

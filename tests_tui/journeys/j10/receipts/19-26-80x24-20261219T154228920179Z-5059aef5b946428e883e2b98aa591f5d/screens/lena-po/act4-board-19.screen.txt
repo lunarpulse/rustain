@@ -1,0 +1,24 @@
+
+[terminal] You:
+J10-L1-DISTRIBUTE
+
+
+
+[terminal]
+│ The sprint-7 distribution is a draft awaiting your decision.
+│
+│
+
+
+[terminal] You:
+┆  architecture_update ·
+┆  12205cac1b93c2cdb6a1e2a87fb105d2e838803773b29290944e3e2e9f18a0e42633
+┆  # ADR-047: Peer consultation delivery
+┆
+┆  Status: accepted
+┆
+Decisions 1
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready       Needs you (1) ^X q log: 33
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

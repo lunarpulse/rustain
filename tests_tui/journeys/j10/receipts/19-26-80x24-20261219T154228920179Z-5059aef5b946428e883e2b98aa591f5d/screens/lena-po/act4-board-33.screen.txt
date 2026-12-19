@@ -1,0 +1,24 @@
+│   awaiting their approval · sami-qa awaiting their approval│
+│ ℹ Send · story_assignment · ● jun-dev delivered · ● tom-dev delivered · ●│
+│   yuki-dev delivered · ● aisha-dev delivered · ● nina-ux delivered · ●│
+│   sami-qa delivered│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   12205308947fe8f5f3c64eab52918aa96f68e2cd01b2a6ba344387a1e8bbf3e754bb ·│
+│   task rustain-1797694988652621912-044a26501beb8bf2 · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   12208f7276e9732b81f6c9a066707104f2ba5fc67f03c9d762a1fc52105b1d6e4886 ·│
+│   task rustain-1797694988653098994-d97cc96b4c0e62b4 · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peere2cd01b2a6ba344387a1e8bbf3e754bb ·│
+│   task rustain-1797694988652621912-044a26501beb8bf2 · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   12208f7276e9732b81f6c9a066707104f2ba5fc67f03c9d762a1fc52105b1d6e4886 ·│
+│   task rustain-1797694988653098994-d97cc96b4c0e62b4 · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220f42f4a152c9fc60fe80f13214fc4eaaae6366f949a47446b33a2573e5cbc054d ·│
+│   task rustain-1797694988652885986-0b319221044b9707 · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+Decisions 1
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready       Needs you (1) ^X q log: 33
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

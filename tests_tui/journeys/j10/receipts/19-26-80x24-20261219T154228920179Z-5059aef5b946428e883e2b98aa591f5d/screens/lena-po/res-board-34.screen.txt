@@ -1,0 +1,24 @@
+│ ℹ Send · story_assignment · ● yuki-dev delivered · ● tom-dev delivered│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   12204cef66dc6b2cf5104885da0de7ef1381b79e006cd7d71716c876035f522f6edf ·│
+│   task rustain-1797695095424991551-fea39aaff2ee3311 · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220f42f4a152c9fc60fe80f13214fc4eaaae6366f949a47446b33a2573e5cbc054d ·│
+│   task rustain-1797695095425421856-ef604372cf3a7146 · task accepted and│
+│ ℹ Send · scope_change · ● jun-dev delivered│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   12205308947fe8f5f3c64eab52918aa96f68e2cd01b2a6ba344387a1e8bbf3e754bb ·│
+│   task rustain-1797695114533214fc4eaaae6366f949a47446b33a2573e5cbc054d ·│
+│   task rustain-1797695095425421856-ef604372cf3a7146 · task accepted and│
+│ ℹ Send · scope_change · ● jun-dev delivered│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   12205308947fe8f5f3c64eab52918aa96f68e2cd01b2a6ba344387a1e8bbf3e754bb ·│
+│   task rustain-1797695114533869851-d4698ec9dbf8ad8b · task accepted and│
+│ ℹ Send · design_update · ● jun-dev delivered · ● tom-dev delivered · ●│
+│   aisha-dev delivered│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+^X l Messages
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready      ^X d detach log: 59 ^X menu
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

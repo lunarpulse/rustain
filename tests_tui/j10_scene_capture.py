@@ -395,6 +395,8 @@ def evaluate(expect: dict, value) -> bool:
         return value is True
     if op == "nonempty":
         return bool(value)
+    if op == "includes":
+        return isinstance(value, list) and arg in value
     if op == "sorted_equals":
         return isinstance(value, list) and sorted(value) == sorted(arg)
     return False
@@ -411,19 +413,19 @@ class Recorder:
     def beat(self, beat_id: str, act: str, title: str):
         self.beats[beat_id] = {"act": act, "title": title, "witnesses": [], "negatives": []}
 
-    def _add(self, bucket, beat_id, persona, key, kind, value, expect, screens):
+    def _add(self, bucket, beat_id, persona, key, kind, value, expect, screens, derive=None):
         assert beat_id in self.beats, beat_id
         row = {"persona": persona, "key": key, "kind": kind, "run": self.run_id, "value": value,
-               "expect": expect, "screens": list(screens), "ok": evaluate(expect, value)}
+               "expect": expect, "screens": list(screens), "ok": evaluate(expect, value), "derive": derive}
         self.beats[beat_id][bucket].append(row)
         assert row["ok"], f"{beat_id}/{persona}/{key}: observed {value!r} violates {expect}"
 
-    def w(self, beat_id, persona, key, kind, value, expect, screens=()):
-        self._add("witnesses", beat_id, persona, key, kind, value, expect, screens)
+    def w(self, beat_id, persona, key, kind, value, expect, screens=(), derive=None):
+        self._add("witnesses", beat_id, persona, key, kind, value, expect, screens, derive)
 
-    def negative(self, beat_id, persona, key, kind, value, expect, screens=()):
+    def negative(self, beat_id, persona, key, kind, value, expect, screens=(), derive=None):
         """A control that must NOT have happened (non-delivery, disclosure, inferred outcome)."""
-        self._add("negatives", beat_id, persona, key, kind, value, expect, screens)
+        self._add("negatives", beat_id, persona, key, kind, value, expect, screens, derive)
 
     def same(self, beat_id, a, b, note):
         """Two witnesses, observed on different hosts, that must carry one product fact (an item id)."""
@@ -491,6 +493,65 @@ def parse_board(text: str) -> dict:
         if old is None or (rank[state], row["replies"]) > (rank[old["peer_state"]], old["replies"]):
             rows[alias] = row
     return rows
+
+
+def jc(marker: str) -> dict:
+    return {"journal_count": {"event": "recipient_item_received", "contains": marker}}
+
+
+RETRO_FOOTER = "This report contains only what was consented. It does not report who contributed, or how many."
+
+
+def parse_retro_report(c: str) -> dict:
+    """The aggregate report region of a painted board, split into its known rows; whatever remains is `leftover`."""
+    region = c.split("Retrospective report · retro_request", 1)[1].split(" ^X l Messages", 1)[0]
+    region = re.sub(r"^\s*attempted (?:just now|\S+ ago) ", "", region + " ").strip()
+    received = re.search(r"Received items \(14 days\): (.*?)(?= Time to first reply:)", region)
+    timing = re.search(r"Time to first reply: median (\S+) · (\d+) repl(?:y|ies)", region)
+    ack = re.search(r"Time to acknowledg\w*[^T]*?(?= This report)", region)
+    shown = {}
+    for part in (received.group(1).split(" · ") if received else []):
+        kind, _, count = part.rpartition(" ")
+        shown[kind] = int(count) if count.isdigit() else count
+    leftover = region
+    for piece in (received.group(0) if received else "", timing.group(0) if timing else "", ack.group(0) if ack else ""):
+        leftover = leftover.replace(piece, "", 1)
+    return {"region": region, "received": shown, "timing": [timing.group(1), int(timing.group(2))] if timing else None,
+            "ack": ack is not None, "leftover": " ".join(leftover.split())}
+
+
+def footprint(journal_rows: dict, ledger: dict, body_sha: str) -> dict:
+    """Where one approved body landed: recipient journals (by content digest) and wire POSTs (by text digest)."""
+    journal = {}
+    for alias, rows in journal_rows.items():
+        n = sum(1 for e in rows if sha256_bytes(e.get("content", "").encode()) == body_sha)
+        if n:
+            journal[alias] = n
+    posts = {}
+    for alias, rows in ledger.items():
+        n = sum(1 for r in rows if r.get("method") == "POST" and body_sha in (r.get("text_sha256") or []))
+        if n:
+            posts[alias] = n
+    return {"journal": journal, "posts": posts}
+
+
+def peer_id_of(pin: str) -> str:
+    """A bound peer id is a sha2-256 multihash (`1220`) of the pinned Ed25519 key."""
+    return "1220" + hashlib.sha256(base64.urlsafe_b64decode(pin + "=" * (-len(pin) % 4))).hexdigest()
+
+
+def merge_pages(pages: list[list[str]]) -> list[str]:
+    merged: list[str] = []
+    for rows_ in pages:
+        k = min(len(merged), len(rows_))
+        while k and merged[-k:] != rows_[:k]:
+            k -= 1
+        merged.extend(rows_[k:])
+    return merged
+
+
+def frame_rows(screen: str) -> list[str]:
+    return [line.strip().strip("│").strip() for line in screen.splitlines() if line.startswith("│")]
 
 
 class Scene:
@@ -582,15 +643,15 @@ class Scene:
             screen = tui.get_screen_text()
             if screen == previous:
                 break
-            pages.append(screen)
+            pages.append(frame_rows(screen))
             self.w.snapshots.append((alias, f"{name}-review-{index}", screen))
             previous = screen
             tui.send("\x1b[6~")
             time.sleep(0.15)
-        review = compact("\n".join(pages))
-        for line in body.split("\n"):
-            if line.strip():
-                assert compact(line) in review, f"review misses {line!r}:\n{review}"
+        merged = merge_pages(pages)
+        # The reviewed body, reconstructed in order and across terminal wrapping, is the approved body.
+        flat = re.sub(r"\s", "", "".join(merged))
+        assert re.sub(r"\s", "", body) in flat, f"review does not contain the body in order:\n{merged}"
         tui.send("\x1b")
         wait(lambda: "Awaiting your decision" in tui.get_screen_text() and "[Esc] Back" not in tui.get_screen_text(),
              tui.get_screen_text, 30)
@@ -599,9 +660,28 @@ class Scene:
         tui.send("y")
         wait(lambda: len(w.events(alias, "team_send_action_recorded")) == before + 1, tui.get_screen_text, 60)
         action = w.events(alias, "team_send_action_recorded")[-1]
-        return {"action": action, "frame": frame, "review": f"{alias}/{name}-review-0"}
+        assert action["body_bytes"] == len(body.encode()), (action["body_bytes"], len(body.encode()))
+        assert [r["alias"] for r in action["recipients"]] == list(recipients)
+        return {"action": action, "frame": frame, "review": f"{alias}/{name}-review-0", "body": body,
+                "recipients": list(recipients)}
 
-    def draft(self, alias, expect_item_marker, name):
+    def settle(self, beat, sender, body, recipients, shots=()):
+        """Reconcile one approved/typed send: every outbound POST and recipient item, for every host."""
+        w = self.w
+        sha = sha256_bytes(body.encode())
+
+        def now():
+            return footprint({a: w.events(a, "recipient_item_received") for a in ROSTER},
+                             {a: w.hosts[a].requests() for a in ROSTER}, sha)
+        want = {"journal": {a: 1 for a in recipients}, "posts": {a: 1 for a in recipients}}
+        wait(lambda: now() == want, lambda: f"{now()} != {want}", 90)
+        time.sleep(1.0)  # a duplicate would land within this window; the footprint must not change
+        got = now()
+        self.rec.w(beat, sender, "delivery_reconciled", "journal", got, {"op": "equals", "arg": want}, shots,
+                   derive={"delivery": {"body_sha256": sha}})
+        return got
+
+    def draft(self, alias, expect_item_marker, name, must_contain=()):
         """The recipient's agent-drafted reply, decided by its human (`y` Approve)."""
         w = self.w
         tui = w.tuis[alias]
@@ -610,6 +690,9 @@ class Scene:
         wait_inert(tui)
         assert "[y] Approve" in tui.get_screen_text(), tui.get_screen_text()
         shot = self.shot(alias, name + "-draft-frame")
+        frame = compact(tui.get_screen_text())
+        for needle in must_contain:
+            assert needle in frame, f"draft frame lacks {needle!r}:\n{frame}"
         tui.send("y")
         return shot
 
@@ -652,10 +735,12 @@ class Scene:
         w, rec = self.w, self.rec
         marcus_item = self.items["act1-prose"]["marcus-arch"]
         arrivals = [e for e in w.events("marcus-arch", "recipient_item_received") if STORY_MARK in e["content"]]
-        rec.w("boot", "marcus-arch", "scene_message_received_once", "journal", len(arrivals), {"op": "count", "arg": 1})
+        rec.w("boot", "marcus-arch", "scene_message_received_once", "journal", len(arrivals), {"op": "count", "arg": 1},
+              derive=jc(STORY_MARK))
         posts = [r for r in w.hosts["marcus-arch"].requests()
                  if r.get("method") == "POST" and any(STORY_MARK in t for t in r.get("text_parts", []))]
-        rec.w("boot", "marcus-arch", "scene_message_posted_once", "http_ledger", len(posts), {"op": "count", "arg": 1})
+        rec.w("boot", "marcus-arch", "scene_message_posted_once", "http_ledger", len(posts), {"op": "count", "arg": 1},
+              derive={"ledger_posts": {"host": "marcus-arch", "text_sha256_of_scene_turn": ["lena-po", 0]}})
         rec.w("boot", "marcus-arch", "item", "journal", marcus_item, {"op": "equals", "arg": arrivals[0]["address"]["item"]})
         rec.w("boot", "lena-po", "sender_daemon_unchanged", "runtime_log",
               [w.daemons["lena-po"].pid == self.lena_pid, w.daemons["lena-po"].poll() is None,
@@ -692,6 +777,7 @@ class Scene:
             rec.w("act1-propose", alias, "authorship", "journal",
                   [event["authorship"], event["send_authorization"]], {"op": "equals", "arg": ["agent-composed", "human-decided"]})
         self.items["act1-prose"] = items
+        self.settle("act1-propose", "lena-po", body, recipients, [sent["frame"]])
         for alias in recipients:
             self.shot(alias, "act1-arrival")
         # Aisha's and Tom's own policies react to the arrival: draft decided by her human, Tom's auto reply marked.
@@ -703,16 +789,20 @@ class Scene:
         for alias in ("jun-dev", "tom-dev", "yuki-dev", "aisha-dev", "nina-ux", "sami-qa"):
             event = w.await_arrival(alias, HOLD_MARK)
             holder_items[alias] = event["address"]["item"]
-            mine = [s["key"] for s in event["stories"]["stories"] if s["holder"]["kind"] == "You"]
-            rec.w("act1-holders", alias, "holds_exactly_own_story", "journal", mine,
-                  {"op": "equals", "arg": {"jun-dev": ["PAY-7"], "tom-dev": ["PAY-8"], "yuki-dev": ["PAY-9"],
-                                           "aisha-dev": ["PAY-10"], "nina-ux": ["UX-3"], "sami-qa": ["QA-2"]}[alias]})
-            members = [s["holder"].get("alias") for s in event["stories"]["stories"] if s["holder"]["kind"] == "Member"]
-            rec.w("act1-holders", alias, "full_list_visible", "journal", len(event["stories"]["stories"]), {"op": "count", "arg": 6})
-            rec.w("act1-holders", alias, "other_holders_named_by_pinned_alias", "journal",
-                  all(s["holder"].get("peer") for s in event["stories"]["stories"] if s["holder"]["kind"] == "Member"),
-                  {"op": "true"})
+            expected_list = [["PAY-7", "jun-dev"], ["PAY-8", "tom-dev"], ["PAY-9", "yuki-dev"],
+                             ["PAY-10", "aisha-dev"], ["UX-3", "nina-ux"], ["QA-2", "sami-qa"]]
+            full = []
+            for story in event["stories"]["stories"]:
+                holder = story["holder"]
+                full.append([story["key"], holder["kind"], holder.get("alias"),
+                             holder.get("peer") == peer_id_of(w.pins[holder["alias"]]) if holder["kind"] == "Member" else None])
+            want = [[k, "You" if a == alias else "Member", None if a == alias else a, True if a != alias else False]
+                    for k, a in expected_list]
+            want = [[k, kind, al, True if kind == "Member" else None] for k, kind, al, _ in want]
+            rec.w("act1-holders", alias, "story_list_exact", "journal", full, {"op": "equals", "arg": want})
         self.items["act1-holders"] = holder_items
+        self.settle("act1-holders", "lena-po", HOLDERS_SEND[HOLDERS_SEND.index(HOLD_MARK):],
+                    ["jun-dev", "tom-dev", "yuki-dev", "aisha-dev", "nina-ux", "sami-qa"])
         self.draft("aisha-dev", HOLD_MARK, "act1-holders-aisha")
         rec.negative("act1-holders", "marcus-arch", "holder_record_not_sent_to_non_holder", "journal",
                      len(w.received("marcus-arch", HOLD_MARK)), {"op": "count", "arg": 0})
@@ -778,12 +868,13 @@ class Scene:
         rec.w("act2-consult", "marcus-arch", "received_exact_body", "journal", event["content"], {"op": "equals", "arg": turn["body"]})
         rec.w("act2-consult", "marcus-arch", "authorship", "journal", [event["authorship"], event["send_authorization"]],
               {"op": "equals", "arg": ["agent-composed", "human-decided"]})
+        self.settle("act2-consult", "jun-dev", turn["body"], ["marcus-arch"])
         rec.w("act2-consult", "jun-dev", "action_single_recipient", "journal",
               [r["alias"] for r in sent["action"]["recipients"]], {"op": "equals", "arg": ["marcus-arch"]}, [sent["frame"]])
         for alias in ROSTER:
             if alias not in ("marcus-arch", "jun-dev"):
                 rec.negative("act2-consult", alias, "consultation_not_disclosed", "journal",
-                             len(w.received(alias, CONSULT_MARK)), {"op": "count", "arg": 0})
+                             len(w.received(alias, CONSULT_MARK)), {"op": "count", "arg": 0}, derive=jc(CONSULT_MARK))
         # Busy
         self.view("marcus-arch", consult, "act2-marcus-view")
         w.tuis["marcus-arch"].send("b")
@@ -851,10 +942,11 @@ class Scene:
             rec.w("act2-adr-fanout", alias, "authorship", "journal", [event["authorship"], event["send_authorization"]],
                   {"op": "equals", "arg": ["agent-composed", "human-decided"]})
         self.items["act2-adr"] = adr_items
+        self.settle("act2-adr-fanout", "marcus-arch", fan["body"], ["lena-po", "jun-dev", "aisha-dev"])
         for alias in ROSTER:
             if alias not in adr_items and alias != "marcus-arch":
                 rec.negative("act2-adr-fanout", alias, "adr_not_disclosed_to_unaddressed", "journal",
-                             len(w.received(alias, ADR_MARK)), {"op": "count", "arg": 0})
+                             len(w.received(alias, ADR_MARK)), {"op": "count", "arg": 0}, derive=jc(ADR_MARK))
         rec.w("act2-adr-fanout", "marcus-arch", "separate_proposal_action", "journal",
               [r["alias"] for r in sent["action"]["recipients"]], {"op": "equals", "arg": ["lena-po", "jun-dev", "aisha-dev"]},
               [sent["frame"]])
@@ -878,14 +970,16 @@ class Scene:
                   {"op": "equals", "arg": {"state": "Listed", "stories": ["PAY-7" if alias == "jun-dev" else "PAY-8"]}})
             rec.w("act3-select", alias, "sender_alias_attributed", "journal", event["alias"], {"op": "equals", "arg": "nina-ux"})
         self.items["act3-design"] = {a: e["address"]["item"] for a, e in got.items()}
+        self.settle("act3-select", "nina-ux", DESIGN_SEND[DESIGN_SEND.index(DESIGN_MARK):], ["jun-dev", "tom-dev"])
         action = w.events("nina-ux", "team_send_action_recorded")[-1]
         rec.w("act3-select", "nina-ux", "addressed_exactly_holders", "journal",
               [r["alias"] for r in action["recipients"]], {"op": "equals", "arg": ["jun-dev", "tom-dev"]})
         for alias in ("lena-po", "marcus-arch", "aisha-dev", "yuki-dev", "sami-qa"):
             rec.negative("act3-select", alias, "non_holder_not_addressed", "journal",
-                         len(w.received(alias, DESIGN_MARK)), {"op": "count", "arg": 0})
-        shot = self.draft("tom-dev", DESIGN_MARK, "act3-tom")
-        rec.w("act3-select", "tom-dev", "draft_frame_names_selection", "painted", True, {"op": "true"}, [shot])
+                         len(w.received(alias, DESIGN_MARK)), {"op": "count", "arg": 0}, derive=jc(DESIGN_MARK))
+        shot = self.draft("tom-dev", DESIGN_MARK, "act3-tom", ("nina-ux selected you for story PAY-8",))
+        rec.w("act3-select", "tom-dev", "draft_frame_names_selection", "painted", compact(self.w.snapshots[-1][2]),
+              {"op": "contains", "arg": "nina-ux selected you for story PAY-8"}, [shot])
         wait(lambda: self.replies("tom-dev", self.items["act3-design"]["tom-dev"]), w.tuis["tom-dev"].get_screen_text, 45)
         # Discrepancy at the receiving end: both documents are on Jun's host and they disagree.
         adr_event = w.received("jun-dev", ADR_MARK)[0]
@@ -899,6 +993,7 @@ class Scene:
         turn = self.scripted("jun-dev", 2)["content"][0]["input"]
         sent = self.proposal("jun-dev", "J10-J3-CONFLICT", ["marcus-arch"], "consultation", turn["body"], "act3-conflict")
         event = w.await_arrival("marcus-arch", CONFLICT_MARK)
+        self.settle("act3-discrepancy", "jun-dev", turn["body"], ["marcus-arch"])
         rec.w("act3-discrepancy", "marcus-arch", "consultation_received_exact", "journal", event["content"],
               {"op": "equals", "arg": turn["body"]})
         rec.w("act3-discrepancy", "marcus-arch", "authorship", "journal", [event["authorship"], event["send_authorization"]],
@@ -935,9 +1030,10 @@ class Scene:
             items[alias] = event["address"]["item"]
             rec.w("act4-status", alias, "request_received_exact", "journal", event["content"], {"op": "equals", "arg": turn["body"]})
         self.items["act4-status"] = items
+        self.settle("act4-status", "lena-po", turn["body"], turn["recipients"])
         for alias in ("marcus-arch", "tom-dev", "nina-ux", "sami-qa"):
             rec.negative("act4-status", alias, "unaddressed_member_not_asked", "journal",
-                         len(w.received(alias, STATUS_MARK)), {"op": "count", "arg": 0})
+                         len(w.received(alias, STATUS_MARK)), {"op": "count", "arg": 0}, derive=jc(STATUS_MARK))
         for alias in turn["recipients"]:
             self.view(alias, items[alias], "act4-" + alias + "-view")
             w.tuis[alias].send("s")
@@ -980,6 +1076,7 @@ class Scene:
         bug = event["address"]["item"]
         self.items["act5-bug"] = {"tom-dev": bug}
         rec.w("act5-bug", "tom-dev", "received_exact", "journal", event["content"], {"op": "equals", "arg": turn["body"]})
+        self.settle("act5-bug", "sami-qa", turn["body"], ["tom-dev"])
         tui = w.tuis["tom-dev"]
         wait(lambda: "[auto-sent]" in tui.get_screen_text() and f"/team view {bug}" in compact(tui.get_screen_text()),
              tui.get_screen_text, 60)
@@ -1034,16 +1131,20 @@ class Scene:
         got = {a: w.await_arrival(a, URGENT_MARK) for a in ("yuki-dev", "tom-dev")}
         items = {a: e["address"]["item"] for a, e in got.items()}
         self.items["act6-urgent"] = items
+        self.settle("act6-reassign", "lena-po", URGENT_SEND[URGENT_SEND.index(URGENT_MARK):], ["yuki-dev", "tom-dev"])
         action = w.events("lena-po", "team_send_action_recorded")[-1]
         rec.w("act6-reassign", "lena-po", "one_action_addresses_new_and_affected_holder", "journal",
               [r["alias"] for r in action["recipients"]], {"op": "equals", "arg": ["yuki-dev", "tom-dev"]})
         rec.w("act6-reassign", "yuki-dev", "now_holds_story", "journal",
-              [[s["key"], s["holder"]["kind"]] for s in got["yuki-dev"]["stories"]["stories"]], {"op": "equals", "arg": [["PAY-8", "You"]]})
+              [[s["key"], s["holder"]["kind"], s["holder"].get("alias"), s["holder"].get("peer")]
+               for s in got["yuki-dev"]["stories"]["stories"]], {"op": "equals", "arg": [["PAY-8", "You", None, None]]})
         rec.w("act6-reassign", "tom-dev", "sees_new_holder", "journal",
-              [[s["key"], s["holder"].get("alias")] for s in got["tom-dev"]["stories"]["stories"]], {"op": "equals", "arg": [["PAY-8", "yuki-dev"]]})
+              [[s["key"], s["holder"]["kind"], s["holder"].get("alias"), s["holder"].get("peer")]
+               for s in got["tom-dev"]["stories"]["stories"]],
+              {"op": "equals", "arg": [["PAY-8", "Member", "yuki-dev", peer_id_of(w.pins["yuki-dev"])]]})
         for alias in ("aisha-dev", "nina-ux", "marcus-arch", "sami-qa", "jun-dev"):
             rec.negative("act6-reassign", alias, "unaffected_member_not_notified", "journal",
-                         len(w.received(alias, URGENT_MARK)), {"op": "count", "arg": 0})
+                         len(w.received(alias, URGENT_MARK)), {"op": "count", "arg": 0}, derive=jc(URGENT_MARK))
         self.view("yuki-dev", items["yuki-dev"], "act6-yuki-view")
         w.tuis["yuki-dev"].send("y")
         wait(lambda: self.replies("yuki-dev", items["yuki-dev"]), w.tuis["yuki-dev"].get_screen_text, 45)
@@ -1080,11 +1181,12 @@ class Scene:
         w.command("lena-po", DEFER_SEND)
         dfr = w.await_arrival("jun-dev", DEFER_MARK)
         d_item = dfr["address"]["item"]
+        self.settle("act6-defer", "lena-po", DEFER_SEND[DEFER_SEND.index(DEFER_MARK):], ["jun-dev"])
         rec.w("act6-defer", "jun-dev", "deferred_story_has_no_holder", "journal",
               [[s["key"], s["holder"]["kind"]] for s in dfr["stories"]["stories"]], {"op": "equals", "arg": [["PAY-7", "NoHolder"]]})
         for alias in ("yuki-dev", "tom-dev", "aisha-dev", "nina-ux", "marcus-arch", "sami-qa"):
             rec.negative("act6-defer", alias, "deferral_not_disclosed_to_others", "journal",
-                         len(w.received(alias, DEFER_MARK)), {"op": "count", "arg": 0})
+                         len(w.received(alias, DEFER_MARK)), {"op": "count", "arg": 0}, derive=jc(DEFER_MARK))
         self.view("jun-dev", d_item, "act6-jun-deferral-view")
         w.tuis["jun-dev"].send("a")
         wait(lambda: any(e["address"]["item"] == d_item for e in w.events("jun-dev", "recipient_item_acknowledged")),
@@ -1100,16 +1202,24 @@ class Scene:
         w, rec = self.w, self.rec
         rec.beat("act7-policy", "Act 7 · Policy", "One interaction, distinct individual settings under a team floor")
         w.reset_ui("lena-po")
+        design_surfaced_before = {a: len([e for e in w.events(a, "peer_interaction_surfaced")
+                                          if e["provenance"]["message_type"] == "design_update"])
+                                  for a in ("jun-dev", "tom-dev", "aisha-dev")}
         w.command("lena-po", POLICY_SEND)
         items = {}
         resolved = {}
         for alias in ("jun-dev", "tom-dev", "aisha-dev"):
             event = w.await_arrival(alias, POLICY_MARK)
             items[alias] = event["address"]["item"]
-            surfaced = [e for e in w.events(alias, "peer_interaction_surfaced")
-                        if e["provenance"]["message_type"] == "design_update"][-1]
-            resolved[alias] = surfaced["provenance"]["response"]
+            wait(lambda a=alias: len([e for e in w.events(a, "peer_interaction_surfaced")
+                                      if e["provenance"]["message_type"] == "design_update"]) > design_surfaced_before[a],
+                 lambda: "no surfaced event", 45)
+            fresh = [e for e in w.events(alias, "peer_interaction_surfaced")
+                     if e["provenance"]["message_type"] == "design_update"][design_surfaced_before[alias]:]
+            assert len(fresh) == 1, fresh   # exactly this interaction, not the Act 3 design update
+            resolved[alias] = fresh[0]["provenance"]["response"]
         self.items["act7-policy"] = items
+        self.settle("act7-policy", "lena-po", POLICY_SEND[POLICY_SEND.index(POLICY_MARK):], ["jun-dev", "tom-dev", "aisha-dev"])
         rec.w("act7-policy", "jun-dev", "stricter_individual_stays_wait", "journal",
               [resolved["jun-dev"]["value"], resolved["jun-dev"]["individual"], resolved["jun-dev"]["team"]],
               {"op": "equals", "arg": ["notify-and-wait", "notify-and-wait", "notify-and-draft"]})
@@ -1155,9 +1265,10 @@ class Scene:
             event = w.await_arrival(alias, RETRO_MARK)
             items[alias] = event["address"]["item"]
         self.items["res-retro"] = items
+        self.settle("res-retro", "lena-po", turn["body"], turn["recipients"])
         for alias in ("marcus-arch", "tom-dev", "aisha-dev"):
             rec.negative("res-retro", alias, "unaddressed_member_not_asked", "journal",
-                         len(w.received(alias, RETRO_MARK)), {"op": "count", "arg": 0})
+                         len(w.received(alias, RETRO_MARK)), {"op": "count", "arg": 0}, derive=jc(RETRO_MARK))
         shares = {}
         # Share
         for alias in ("jun-dev", "nina-ux"):
@@ -1179,10 +1290,11 @@ class Scene:
         # Decline
         self.view("sami-qa", items["sami-qa"], "res-sami-preview")
         w.tuis["sami-qa"].send("n")
-        wait(lambda: "decline" in compact(w.tuis["sami-qa"].get_screen_text()).lower() or self.replies("sami-qa", items["sami-qa"]),
-             w.tuis["sami-qa"].get_screen_text, 45)
-        time.sleep(1.5)
+        # The decline is a recorded, item-bound, human-decided retro reply with an empty contribution.
+        wait(lambda: self.replies("sami-qa", items["sami-qa"]), w.tuis["sami-qa"].get_screen_text, 60)
         declined = self.replies("sami-qa", items["sami-qa"])
+        rec.w("res-retro", "sami-qa", "decline_recorded_as_empty_human_decided_retro", "journal",
+              [[r["kind"], r["send_authorization"]] for r in declined], {"op": "equals", "arg": [[{"type": "retro"}, "human-decided"]]})
         w.reset_ui("sami-qa")
         for alias in ("jun-dev", "nina-ux", "yuki-dev"):
             rec.w("res-retro", alias, "shared_contribution_is_retro_kind", "journal",
@@ -1201,17 +1313,24 @@ class Scene:
                 expected[kind] = expected.get(kind, 0) + count
         text, bottom, shot = self.board("lena-po", "/team board --last", "Retrospective report", "res-board")
         c = compact(bottom)
-        for kind, count in expected.items():
-            rec.w("res-retro", "lena-po", f"aggregate_counts_{kind}", "painted", f"{kind} {count}" in c, {"op": "true"}, [shot])
-        rec.w("res-retro", "lena-po", "report_states_what_it_omits", "painted", c,
-              {"op": "contains", "arg": "It does not report who contributed, or how many."}, [shot])
-        report = c.split("Retrospective report", 1)[1]
+        parsed = parse_retro_report(c)
+        times = sorted(t for a in ("jun-dev", "nina-ux", "yuki-dev") for t in shares[a]["retro"].get("replyTimes", []))
+        extra_fields = {k for a in ("jun-dev", "nina-ux", "yuki-dev") for k in shares[a]["retro"]} - {"received", "replyTimes"}
+        median = None
+        if times:
+            median = times[len(times) // 2] if len(times) % 2 else (times[len(times) // 2 - 1] + times[len(times) // 2]) / 2
+        want_timing = None if not times else ["<1m" if median < 60 else None, len(times)]
+        region = parsed["region"]
+        rec.w("res-retro", "lena-po", "aggregate_received_counts_equal_consented", "painted", parsed["received"],
+              {"op": "equals", "arg": expected}, [shot], derive={"retro_parse": "received"})
+        rec.w("res-retro", "lena-po", "aggregate_reply_time_summary_equals_consented", "painted", parsed["timing"],
+              {"op": "equals", "arg": want_timing}, [shot], derive={"retro_parse": "timing"})
+        rec.w("res-retro", "lena-po", "aggregate_ack_time_row_iff_consented", "painted", parsed["ack"],
+              {"op": "equals", "arg": bool(extra_fields)}, [shot], derive={"retro_parse": "ack"})
+        rec.w("res-retro", "lena-po", "report_region_has_no_extra_fields", "painted", parsed["leftover"],
+              {"op": "equals", "arg": RETRO_FOOTER}, [shot], derive={"retro_parse": "leftover"})
         for alias in ROSTER:
-            rec.negative("res-retro", "lena-po", f"report_does_not_name_{alias}", "painted", report, {"op": "absent", "arg": alias}, [shot])
-        rec.negative("res-retro", "lena-po", "report_has_no_contributor_count", "painted",
-                     bool(re.search(r"\b\d+ (contributors?|members?|respon|shared)", report, re.I)), {"op": "equals", "arg": False}, [shot])
-        rec.negative("res-retro", "lena-po", "report_has_no_denominator", "painted",
-                     bool(re.search(r"\b\d+ (of|/) ?\d+\b", report)), {"op": "equals", "arg": False}, [shot])
+            rec.negative("res-retro", "lena-po", f"report_does_not_name_{alias}", "painted", region, {"op": "absent", "arg": alias}, [shot])
 
     # ══ Whole-run controls ═════════════════════════════════════════════
 
@@ -1268,7 +1387,7 @@ class RunIdentity:
         self.scene, self.sources = scene, sources
 
 
-def binary_identity(binary: Path) -> dict:
+def binary_identity(binary: Path, client: Path | None = None) -> dict:
     repo = Path(__file__).resolve().parent.parent
 
     def git(*args):
@@ -1277,8 +1396,12 @@ def binary_identity(binary: Path) -> dict:
     profile = "release" if "/release/" in str(binary) else "debug" if "/debug/" in str(binary) else "unknown"
     return {
         "sha256": sha256_path(binary), "bytes": binary.stat().st_size, "profile": profile,
+        "daemon_sha256": sha256_path(binary), "client_sha256": sha256_path(client or binary),
+        "client_is_daemon_binary": client is None or client == binary,
         "features": os.environ.get("RUSTAIN_J10_BINARY_FEATURES", "a2a").split(","),
-        "source_revision": git("rev-parse", "HEAD"), "source_branch": git("rev-parse", "--abbrev-ref", "HEAD"),
+        "checkout_revision": git("rev-parse", "HEAD"), "checkout_branch": git("rev-parse", "--abbrev-ref", "HEAD"),
+        # The checkout is where the driver ran; the build is only as attested as the person who supplied it.
+        "build_provenance": {"attested_revision": os.environ.get("RUSTAIN_J10_BINARY_REVISION"), "verified": False},
         "product_tree_dirty": bool(git("status", "--porcelain", "--", "src", "Cargo.toml", "Cargo.lock", "build.rs")),
         "release_tag_claim": False,
     }
@@ -1292,20 +1415,34 @@ def project_journal(world: World, alias: str, run: RunIdentity) -> dict:
     return out
 
 
+
+def pin_of(x: dict) -> dict:
+    expect = x["expect"]
+    dynamic = bool(re.search(r"ri_[A-Za-z0-9_-]{10,}|rustain-[0-9a-f]{6}|[0-9a-f]{40,}|capture-", json.dumps(expect.get("arg"))))
+    return {"persona": x["persona"], "key": x["key"], "kind": x["kind"],
+            "expect": {"op": expect["op"]} if dynamic or "arg" not in expect else {"op": expect["op"], "arg": expect["arg"]},
+            "derive": x.get("derive")}
+
+
+def pinned_requirements(beats: dict, correlations: list, carried: dict) -> dict:
+    return {
+        "scene": SCENE_VERSION,
+        "beats": {b: {"witnesses": sorted((pin_of(x) for x in v["witnesses"]), key=lambda d: (d["persona"], d["key"])),
+                      "negatives": sorted((pin_of(x) for x in v["negatives"]), key=lambda d: (d["persona"], d["key"]))}
+                  for b, v in beats.items()},
+        "correlation_pairs": sorted([c["beat"], c["a"], c["b"]] for c in correlations),
+        "carried": {"path": carried["path"], "sha256": carried["sha256"], "run": carried["run"]},
+    }
+
+
 def publish_receipt(world: World, rec: Recorder, scene: Scene, run: RunIdentity, binary_info: dict,
                     out_root: Path = RECEIPT_ROOT) -> Path:
     out = out_root / f"19-26-{run.viewport}-{run.run_id}"
     out.mkdir(parents=True, exist_ok=False)
     if not REQUIREMENTS.exists() and os.environ.get("RUSTAIN_J10_BOOTSTRAP_REQUIREMENTS") == "1":
         # First capture only: the requirement table is reviewed and committed, then never regenerated by a run.
-        REQUIREMENTS.write_text(json.dumps({
-            "scene": SCENE_VERSION,
-            "beats": {b: {"witnesses": sorted({(x["persona"], x["key"]) for x in v["witnesses"]}),
-                          "negatives": sorted({(x["persona"], x["key"]) for x in v["negatives"]})}
-                      for b, v in rec.beats.items()},
-            "correlation_counts": {b: sum(1 for c in rec.correlations if c["beat"] == b)
-                                   for b in {c["beat"] for c in rec.correlations}},
-        }, indent=2) + "\n")
+        REQUIREMENTS.write_text(json.dumps(pinned_requirements(rec.beats, rec.correlations, scene.carried_conflict()),
+                                           indent=2) + "\n")
     scene_sha = sha256_path(run.scene)
     personas: dict[str, dict] = {}
     screens_by_alias: dict[str, dict[str, str]] = {a: {} for a in ROSTER}
@@ -1346,6 +1483,7 @@ def publish_receipt(world: World, rec: Recorder, scene: Scene, run: RunIdentity,
                            "role": ROLES[alias], "screens": len(screens_by_alias[alias])}
     requirements = {b: sorted({(x["persona"], x["key"]) for x in v["witnesses"]}) for b, v in rec.beats.items()}
     negatives = {b: sorted({(x["persona"], x["key"]) for x in v["negatives"]}) for b, v in rec.beats.items()}
+    pinned = pinned_requirements(rec.beats, rec.correlations, scene.carried_conflict())
     http = {a: [{k: v for k, v in r.items() if k != "text_parts"} for r in world.hosts[a].requests()] for a in ROSTER}
     (out / "http-ledger.json").write_text(json.dumps(http, indent=1) + "\n")
     index = {
@@ -1435,11 +1573,64 @@ def check_receipt(directory: Path) -> list[str]:
             shot = directory / relative
             if not shot.is_file() or not shot.read_text().strip():
                 fail("persona:" + alias, f"screen {name} is missing or empty")
-    # Required witnesses and controls, from the committed table, not from the receipt itself.
+    # The wire ledger is a retained artifact: present, digest-checked, and the source of every POST claim.
+    ledger = {}
+    ledger_entry = index.get("http_ledger", {})
+    ledger_path = directory / ledger_entry.get("file", "http-ledger.json")
+    if not ledger_path.is_file():
+        fail("boot", "http-ledger.json is missing")
+    elif sha256_path(ledger_path) != ledger_entry.get("sha256"):
+        fail("boot", "http-ledger.json differs from its indexed digest")
+    else:
+        ledger = _load(ledger_path)
+    journals = {a: d.get("journal", {}) for a, d in persona_docs.items()}
+    scene_doc = _load(SCENE)
+
+    def screens_text(found):
+        texts = []
+        for screen in found.get("screens", []):
+            alias, _, name = screen.partition("/")
+            relative = persona_docs.get(alias, {}).get("screens", {}).get(name)
+            if relative and (directory / relative).is_file():
+                texts.append((directory / relative).read_text())
+        return compact("\n".join(texts))
+
+    def derived(pin, found, document):
+        """Recompute the observation from retained artifacts; None when the pin names no derivation."""
+        spec = pin.get("derive") or {}
+        rows = document.get("journal", {}) if document else {}
+        if "journal_count" in spec:
+            want = spec["journal_count"]
+            return sum(1 for e in rows.get(want["event"], []) if want["contains"] in e.get("content", ""))
+        if "ledger_posts" in spec:
+            want = spec["ledger_posts"]
+            alias, nth = want["text_sha256_of_scene_turn"]
+            body = scene_doc["personas"]["scene-" + alias]["turns"][nth]["content"][0]["input"]["body"]
+            digest = sha256_bytes(body.encode())
+            return sum(1 for r in ledger.get(want["host"], []) if r.get("method") == "POST" and digest in (r.get("text_sha256") or []))
+        if "delivery" in spec:
+            return footprint({a: j.get("recipient_item_received", []) for a, j in journals.items()}, ledger,
+                             spec["delivery"]["body_sha256"])
+        if "retro_parse" in spec:
+            try:
+                return parse_retro_report(screens_text(found))[spec["retro_parse"]]
+            except IndexError:
+                return None
+        expect = pin["expect"]
+        if pin["kind"] == "painted" and expect["op"] in ("contains", "contains_all", "absent") and "arg" in expect and found.get("screens"):
+            return screens_text(found)
+        if (pin["kind"] == "journal" and "exact" in pin["key"] and expect["op"] == "equals"
+                and isinstance(expect.get("arg"), str)):
+            return next((e["content"] for rows_ in rows.values() for e in rows_
+                         if isinstance(e, dict) and e.get("content") == expect["arg"]), None)
+        return "__none__"
+
+    pinned_pairs = sorted(required.get("correlation_pairs", []))
     for beat_id, spec in required.get("beats", {}).items():
         have_product = False
         for bucket, label in (("witnesses", "witness"), ("negatives", "control")):
-            for persona, key in spec.get(bucket, []):
+            for pin in spec.get(bucket, []):
+                persona, key = pin["persona"], pin["key"]
                 document = persona_docs.get(persona)
                 found = None
                 if document:
@@ -1450,11 +1641,23 @@ def check_receipt(directory: Path) -> list[str]:
                 if found.get("run") != run_id:
                     fail(beat_id, f"{label} {persona}/{key} belongs to run {found.get('run')!r}, not {run_id!r}")
                     continue
-                if not evaluate(found.get("expect", {}), found.get("value")):
+                # Predicate, kind and derivation are the committed pins, never what the receipt says about itself.
+                got_expect = found.get("expect", {})
+                if (found.get("kind") != pin["kind"] or got_expect.get("op") != pin["expect"]["op"]
+                        or ("arg" in pin["expect"] and got_expect.get("arg") != pin["expect"]["arg"])
+                        or found.get("derive") != pin.get("derive")):
+                    fail(beat_id, f"{label} {persona}/{key} does not carry its pinned kind, predicate or derivation")
+                    continue
+                if pin["kind"] not in PRODUCT_KINDS:
+                    fail(beat_id, f"{label} {persona}/{key} is {pin['kind']!r}, not a product-observed witness")
+                    continue
+                effective = {"op": pin["expect"]["op"], "arg": pin["expect"].get("arg", got_expect.get("arg"))}
+                if not evaluate(effective, found.get("value")):
                     fail(beat_id, f"{label} {persona}/{key} observed {str(found.get('value'))[:80]!r}, which violates its expectation")
                     continue
-                if found.get("kind") not in PRODUCT_KINDS:
-                    fail(beat_id, f"{label} {persona}/{key} is {found.get('kind')!r}, not a product-observed witness")
+                artifact = derived(pin, found, document)
+                if artifact != "__none__" and not evaluate(effective, artifact):
+                    fail(beat_id, f"{label} {persona}/{key}: the retained artifacts show {str(artifact)[:80]!r}, which violates its expectation")
                     continue
                 for screen in found.get("screens", []):
                     alias, _, name = screen.partition("/")
@@ -1464,8 +1667,13 @@ def check_receipt(directory: Path) -> list[str]:
                     have_product = True
         if spec.get("witnesses") and not have_product:
             fail(beat_id, "no product-observed witness (solely scripted dialogue cannot carry a beat)")
-    # Cross-host correlations.
+    # Cross-host correlations: the exact distinct endpoint pairs, and agreement.
+    pairs = sorted([c["beat"], c["a"], c["b"]] for c in index.get("correlations", []))
+    if pairs != pinned_pairs:
+        fail("index", "the cross-host correlation endpoint pairs differ from the pinned set")
     for item in index.get("correlations", []):
+        if item["a"][0] == item["b"][0]:
+            fail(item["beat"], "a correlation must join two different hosts")
         values = []
         for persona, key in (item["a"], item["b"]):
             found = next((x for x in persona_docs.get(persona, {}).get("beats", {}).get(item["beat"], {}).get("witnesses", [])
@@ -1473,18 +1681,28 @@ def check_receipt(directory: Path) -> list[str]:
             values.append(found.get("value") if found else None)
         if values[0] is None or values[0] != values[1]:
             fail(item["beat"], f"{item['a']} and {item['b']} do not agree ({item['note']}): {values}")
-    for beat_id, count in required.get("correlation_counts", {}).items():
-        if sum(1 for c in index.get("correlations", []) if c["beat"] == beat_id) < count:
-            fail(beat_id, "required cross-host correlations are missing")
-    # Carried witness provenance: historical, hashed, never current delivery.
+    # Carried witness: pinned, hashed, internally consistent, historical.
     carried = index.get("carried_witnesses", {}).get("conflict")
     repo = Path(__file__).resolve().parent.parent
+    pin_carried = required.get("carried", {})
     if not carried:
         fail("act3-carried-conflict", "the carried conflict witness is not recorded")
     else:
         path = repo / carried["path"]
+        if (carried["path"], carried["sha256"], carried["run"]) != (pin_carried.get("path"), pin_carried.get("sha256"), pin_carried.get("run")):
+            fail("act3-carried-conflict", "the carried witness is not the pinned historical receipt")
         if not path.is_file() or sha256_path(path) != carried["sha256"]:
             fail("act3-carried-conflict", "the carried conflict receipt is missing or its digest differs")
+        else:
+            identity = _load(path)
+            if identity.get("run") != path.parent.name or identity.get("run") != carried["run"]:
+                fail("act3-carried-conflict", "the carried identity does not match its declared run")
+            for field in ("daemon_binary_sha256", "source_sha256", "scene_sha256", "recorded_at"):
+                if identity.get(field) != carried.get({"daemon_binary_sha256": "binary_sha256"}.get(field, field)):
+                    fail("act3-carried-conflict", f"carried field {field} differs from its declared identity")
+            for evidence in ("checkpoints.json",):
+                if not (path.parent / evidence).is_file():
+                    fail("act3-carried-conflict", f"declared evidence {evidence} is missing")
         if carried["run"] == run_id or carried["binary_sha256"] == index.get("binary", {}).get("sha256"):
             fail("act3-carried-conflict", "a carried receipt is presented as this run's delivery")
     # Verdict wording and delimitation.
@@ -1495,7 +1713,13 @@ def check_receipt(directory: Path) -> list[str]:
             fail("verdict", f"verdict does not say {phrase!r}")
     if len(verdict.get("unsupported", [])) < len(UNSUPPORTED):
         fail("verdict", "unsupported PRD capabilities are not delimited")
-    if index.get("binary", {}).get("release_tag_claim") is not False:
+    binary = index.get("binary", {})
+    if "checkout_revision" not in binary or binary.get("build_provenance", {}).get("verified") is not False:
+        fail("verdict", "checkout revision and (unverified) build provenance are not distinguished")
+    for role in ("daemon", "client"):
+        if len(binary.get(role + "_sha256", "")) != 64:
+            fail("verdict", f"{role} binary digest is not recorded")
+    if binary.get("release_tag_claim") is not False:
         fail("verdict", "the binary is relabelled as a release")
     if index.get("viewport") != "80x24":
         fail("verdict", "the canonical capture is 80x24")
@@ -1503,11 +1727,16 @@ def check_receipt(directory: Path) -> list[str]:
 
 
 def requirements_from(directory: Path) -> dict:
-    index = _load(Path(directory) / "index.json")
-    return {"scene": SCENE_VERSION,
-            "beats": {b: {"witnesses": v["witnesses"], "negatives": v["negatives"]} for b, v in index["beats"].items()},
-            "correlation_counts": {b: sum(1 for c in index["correlations"] if c["beat"] == b)
-                                   for b in {c["beat"] for c in index["correlations"]}}}
+    """Pin predicates, kinds and derivations from a reviewed receipt (a human reads the diff, then commits it)."""
+    directory = Path(directory)
+    index = _load(directory / "index.json")
+    beats: dict = {}
+    for alias in ROSTER:
+        for beat_id, buckets in _load(directory / "personas" / f"{alias}.json")["beats"].items():
+            slot = beats.setdefault(beat_id, {"witnesses": [], "negatives": []})
+            slot["witnesses"] += buckets["witnesses"]
+            slot["negatives"] += buckets["negatives"]
+    return pinned_requirements(beats, index["correlations"], index["carried_witnesses"]["conflict"])
 
 
 def main(argv=None) -> int:

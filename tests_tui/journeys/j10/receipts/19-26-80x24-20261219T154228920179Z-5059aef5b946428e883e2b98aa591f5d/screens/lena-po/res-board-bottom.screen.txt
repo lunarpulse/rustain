@@ -1,0 +1,24 @@
+│   12205308947fe8f5f3c64eab52918aa96f68e2cd01b2a6ba344387a1e8bbf3e754bb ·│
+│   task rustain-1797695150841076653-707bd44b4c12393c · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   12204cef66dc6b2cf5104885da0de7ef1381b79e006cd7d71716c876035f522f6edf ·│
+│   task rustain-1797695150841279703-e4a6eea3a2669a8f · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220ef95a2bc956f7fa678454a81f805fd2129eba1c20d52aba9cc8209973c418879 ·│
+│   task rustain-1797695150841361416-684014a9cd28f3f9 · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   12203da80d24206badf93780321ad59a45c583d47892d7477f63a1e3d4bdea367143 ·│
+│   task rustain-1797695150841440153-f53c74342a371069 · task accepted and│
+│ ℹ Retrospective report · retro_request│
+│   attempted just now│
+│     Received items (14 days): story_assignment 7 · design_update 2 ·│
+│   status_request 2 · scope_change 1 · architecture_update 1│
+│     Time to first reply: median <1m · 1 replies│
+│     Time to acknowledge: median <1m · 4 acknowledgements│
+│   This report contains only what was consented. It does not report who│
+│   contributed, or how many.│
+^X l Messages
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready      ^X d detach log: 59 ^X menu
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

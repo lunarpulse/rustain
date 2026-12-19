@@ -1,0 +1,24 @@
+┌ Decision: Recipient draft ───────────────────────────────────────────────────┐
+│Needs you › Recipient draft nina-ux | 1 pending                               │
+│design_update · nina-ux                                                       │
+│Principal:                                                                    │
+│1220ef95a2bc956f7fa678454a81f805fd2129eba1c20d52aba9cc8209973c418879          │
+│nina-ux selected you for story PAY-8                                          │
+│Peer draft: Draft: PAY-8 webhook design seen; I will check it against ADR-047.│
+│[y] Approve  [e] Edit  [n] Reject  [w] My own  [v] View item                  │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+Decisions 1
+ (daemon) │ attached │ Normal │ ↑30 ↓22 │ Ready       Needs you (1) ^X q log: 14
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

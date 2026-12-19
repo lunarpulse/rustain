@@ -1,0 +1,24 @@
+
+│ ℹ Team interaction policy│
+│   Response mode: notify-and-wait│
+│   Notification urgency: immediate│
+│   Peers:│
+│   - aisha-dev│
+│   (12208f7276e9732b81f6c9a066707104f2ba5fc67f03c9d762a1fc52105b1d6e4886):│
+│   not granted│
+│   - jun-dev│
+│   (12205308947fe8f5f3c64eab52918aa96f68e2cd01b2a6ba344387a1e8bbf3e754bb):│
+│   not granted│
+│   - marcus-arch│
+│   (12205cac1b93c2cdb6a1e2a87fb105d2e838803773b29290944e3e2e9f18a0e42633):│
+│   not granted│
+│   - nina-ux│
+│   (1220ef95a2bc956f7fa678454a81f805fd2129eba1c20d52aba9cc8209973c418879):│
+│   not granted│52c9fc60fe80f13214fc4eaaae6366f949a47446b33a2573e5cbc054d):│
+│   not granted│
+│   - yuki-dev│
+^X l Messages
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready      ^X d detach log: 19 ^X menu
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

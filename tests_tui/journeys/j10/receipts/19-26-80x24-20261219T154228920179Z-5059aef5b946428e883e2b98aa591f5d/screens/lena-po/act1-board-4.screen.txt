@@ -1,0 +1,24 @@
+│ ℹ Send · story_assignment · ● jun-dev delivered · ● tom-dev delivered · ●│
+│   yuki-dev delivered · ● aisha-dev delivered · ● nina-ux delivered · ●│
+│   sami-qa delivered│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   12205308947fe8f5f3c64eab52918aa96f68e2cd01b2a6ba344387a1e8bbf3e754bb ·│
+│   task rustain-1797694988652621912-044a26501beb8bf2 · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   12208f7276e9732b81f6c9a066707104f2ba5fc67f03c9d762a1fc52105b1d6e4886 ·│
+│   task rustain-1797694988653098994-d97cc96b4c0e62b4 · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220f42f4a152c9fc60fe80f13214fc4eaaae6366f949a47446b33a
+│   1220ef95a2bc956f7fa678454a81f805fd2129eba1c20d52aba9cc8209973c418879 ·│
+│   task rustain-1797694988653201746-a83d86912acb8696 · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   12203da80d24206badf93780321ad59a45c583d47892d7477f63a1e3d4bdea367143 ·│
+│   task rustain-1797694988653305580-50d6843f2e2d0d42 · task accepted and│
+│ ℹ Distribution board · story_assignment│
+│   attempted just now · 7 addressed│
+│     ● marcus-arch  delivered│
+^X l Messages
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready      ^X d detach log: 19 ^X menu
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

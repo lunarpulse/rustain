@@ -1,0 +1,24 @@
+┌ Decision: Recipient draft ───────────────────────────────────────────────────┐
+│Needs you › Recipient draft lena-po | 1 pending                               │
+│story_assignment · lena-po                                                    │
+│Principal:                                                                    │
+│122048b158d6d0d0a9d497e4cdb2608a83bf5c203adee49253ac7ca7ae079d6a007b          │
+│6 stories, 1 assigned to you                                                  │
+│Peer draft: Draft: holder record noted; PAY-10 is mine.                       │
+│[y] Approve  [e] Edit  [n] Reject  [w] My own  [v] View item                  │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+Decisions 1
+ (daemon) │ attached │ Normal │ ↑30 ↓22 │ Ready        Needs you (1) ^X q log: 9
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

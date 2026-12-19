@@ -1,0 +1,24 @@
+│   (12205cac1b93c2cdb6a1e2a87fb105d2e838803773b29290944e3e2e9f18a0e42633):│
+│   not granted│
+│   - nina-ux│
+│   (1220ef95a2bc956f7fa678454a81f805fd2129eba1c20d52aba9cc8209973c418879):│
+│   not granted│
+│   - sami-qa│
+│   (12203da80d24206badf93780321ad59a45c583d47892d7477f63a1e3d4bdea367143):│
+│   not granted│
+│   - tom-dev│
+│   (1220f42f4a152c9fc60fe80f13214fc4eaaae6366f949a47446b33a2573e5cbc054d):│
+│   not granted│
+│   - yuki-dev│
+│   (12204cef66dc6b2cf5104885da0de7ef1381b79e006cd7d71716c876035f522f6edf):│
+│   not granted│                               ed · ● tom-dev delivered · ●│
+│   yuki-dev delivered · ● aisha-dev delivered · ● nina-ux delivered · ●│
+│   sami-qa delivered│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   12205308947fe8f5f3c64eab52918aa96f68e2cd01b2a6ba344387a1e8bbf3e754bb ·│
+│   task rustain-1797694988652621912-044a26501beb8bf2 · task accepted and│
+Decisions 1
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready       Needs you (1) ^X q log: 37
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

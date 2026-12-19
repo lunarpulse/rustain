@@ -175,7 +175,7 @@
                   "marcus-arch"
                 ],
                 "type": "consultation",
-                "body": "J10-CONFLICT-BYTES Nina's J10-DESIGN shows the card before the row is saved.\nADR-047 says persist first. Which wins for PAY-7?"
+                "body": "J10-CONFLICT-BYTES Nina's design update shows the card before the row is saved.\nADR-047 says persist first. Which wins for PAY-7?"
               }
             }
           ],

@@ -1,0 +1,24 @@
+┌Thread · consultation─────────────────────────────────────────────────────────┐
+│  item actions · ri_gXzRJ6YqTztU9YHtFN3OdefA-ejZmZKb                          │
+│  consultation                                                                │
+│  consultation · jun-dev                                                      │
+│  received thread · jun-dev · ri_gXzRJ6YqTztU9YHtFN3OdefA-ejZmZKb             │
+│  Context received: 1 text body · 129 bytes                                   │
+│      J10-CONFLICT-BYTES Nina's design update shows the card before the row is│
+│      saved. ADR-047 says persist first. Which wins for PAY-7?                │
+│                                                                              │
+│  ri_gXzRJ6YqTztU9YHtFN3OdefA-ejZmZKb · received [agent-composed]             │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│  [r] Respond  [b] Busy — defer 30m  [u] Use as context                       │
+│  [Tab] Response  [c] Copy  [/] Search  [v] Source  [PgUp/PgDn] Scroll  [Esc] │
+│  Close                                                                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+Decisions 2
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready       Needs you (2) ^X q log: 18
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

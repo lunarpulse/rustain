@@ -1,0 +1,24 @@
+│   1220f42f4a152c9fc60fe80f13214fc4eaaae6366f949a47446b33a2573e5cbc054d ·│
+│   task rustain-1797694988652885986-0b319221044b9707 · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   12204cef66dc6b2cf5104885da0de7ef1381b79e006cd7d71716c876035f522f6edf ·│
+│   task rustain-1797694988652999989-f115e890535b17c3 · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220ef95a2bc956f7fa678454a81f805fd2129eba1c20d52aba9cc8209973c418879 ·│
+│   task rustain-1797694988653201746-a83d86912acb8696 · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   12203da80d24206badf93780321ad59a45c583d47892d7477f63a1e3d4bdea367143 ·│
+│   task rustain-1797694988653305580-50d6843f
+│   1220ef95a2bc956f7fa678454a81f805fd2129eba1c20d52aba9cc8209973c418879 ·│
+│   task rustain-1797694988653201746-a83d86912acb8696 · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   12203da80d24206badf93780321ad59a45c583d47892d7477f63a1e3d4bdea367143 ·│
+│   task rustain-1797694988653305580-50d6843f2e2d0d42 · task accepted and│
+│ ℹ Distribution board · story_assignment│
+│   attempted just now · 7 addressed│
+│     ● marcus-arch  delivered│
+^X l Messages
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready      ^X d detach log: 19 ^X menu
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
