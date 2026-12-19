@@ -73,9 +73,11 @@ def _scene(ws):
     return path, prompt
 
 
-def _committed(ws):
+def _committed(tui):
     """The saved conversation holds the Main turn's final prose (the native app wrote it)."""
-    directory = ws / ".claude" / "sessions"
+    directory = tui.sessions_dir()
+    if directory is None:
+        return False
     for path in (*directory.glob("*.meta.json"), *directory.glob("*/conversation.json")):
         try:
             saved = json.loads(path.read_text())
@@ -167,7 +169,7 @@ def test_visit_route_or_its_absence_at_80x24(tmp_path, monkeypatch):
                                 allowed_tools=["task", "Read"], env_overrides=env) as tui:
             tui.send("\x1b[200~" + prompt + "\x1b[201~")
             tui.send(ENTER)
-            tui.wait_until(lambda s: _committed(ws) and "Ready" in harness.status_row(s),
+            tui.wait_until(lambda s: _committed(tui) and "Ready" in harness.status_row(s),
                            "the scripted turn completes and is saved", timeout=170)
             requests = stub.rows()
             assert requests and not any(row.get("desync") for row in requests), requests

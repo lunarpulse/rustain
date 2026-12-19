@@ -33,7 +33,7 @@ markers = [
     # Lane markers: added by tests_tui/lane_guard.py from tests_tui/lanes.json, never written in a test file.
     "core: per-push lane: the regression stoppers, no capability build (CI: -m core)",
     "governance: receipt and conflict-manifest controls (nightly-proofs.yml: -m 'governance and not a2a_binary')",
-    "native_nightly: native or capability-build tests kept out of the per-push lane (nightly-tui.yml and the parity leg run the debug ones)",
+    "native_nightly: native or capability-build tests kept out of the per-push lane (the local pre-tag nightly runner and the parity leg run the debug ones)",
     "manual: never selected by a lane; the table names the owner row",
     "mcp: Tests that exercise MCP (stdio) integration via the fixture server",
     "subagent: Tests that exercise in-process subagent spawning / the task tool",
@@ -47,7 +47,7 @@ markers = [
 #   pytest tests_tui/ -m core -n auto --timeout=120
 # nightly-proofs.yml (with the 29 receipt policy controls):
 #   pytest tests_tui/ -m "governance and not a2a_binary" --ignore=tests_tui/test_receipt_controls.py -n auto --timeout=120
-# nightly-tui.yml and the parity leg:
+# the local nightly runner and the parity leg:
 #   pytest tests_tui/ -m "native_nightly and not a2a_binary and not p2p_binary" -n auto --timeout=300
 timeout = 180
 # A red test is red: no retries (a retry needs a reviewed change here). Local --reruns=N stays available.
