@@ -954,27 +954,31 @@ impl TransportOwner {
             Err(error) => return refuse(&format!("The pending route is unusable ({error}).")),
         };
         let wanted = crate::domain::services::peer_reach_filter::relay_urls_of(&address);
+        // A proof route, not an ordinary one: nothing that sends, pings or dials for the
+        // roster can read it, and it goes when the grant does (see `EndProof`), pinned
+        // peer or not.
+        let window =
+            std::time::Duration::from_secs(crate::domain::services::pairing::PROVING_WINDOW_SECS);
+        if let Err(error) = self
+            .transport
+            .stage_proof_route(&peer_id, &address, window)
+            .await
         {
-            let _reconcile = self.reconcile.lock().await;
-            if self.transport.route_relays(&peer_id) != wanted
-                && let Err(error) = self.ensure_route(&peer_id, &address, true).await
-            {
-                return PeerOwnerOutcome::Rendered {
-                    text: probe_text(
-                        &grant.alias,
-                        &ProbeReport::Unreachable {
-                            reason: error.to_string(),
-                        },
-                    ),
-                    failed: true,
-                };
-            }
+            return PeerOwnerOutcome::Rendered {
+                text: probe_text(
+                    &grant.alias,
+                    &ProbeReport::Unreachable {
+                        reason: error.to_string(),
+                    },
+                ),
+                failed: true,
+            };
         }
         // From here this host answers the peer's own probe too (once; a no-op after).
         self.transport.set_probe_gate(std::sync::Arc::new(
             crate::adapters::iroh::WorkspaceProbeGate::new(self.workspace.clone()),
         ));
-        let report = match self.transport.probe(&peer_id).await {
+        let report = match self.transport.proof_probe(&peer_id).await {
             Ok(outcome) => match outcome.path {
                 crate::domain::models::PathObservation::Relayed { host }
                     if wanted.contains(&host) =>
@@ -1076,9 +1080,9 @@ impl crate::adapters::daemon::server::PeerOwnerPort for TransportOwner {
             PeerOwnerRequest::Probe { .. }
             | PeerOwnerRequest::Ping { .. }
             | PeerOwnerRequest::PairProbe { .. } => &self.slots,
-            PeerOwnerRequest::StageRoute { .. } | PeerOwnerRequest::RemoveRoute { .. } => {
-                &self.control
-            }
+            PeerOwnerRequest::StageRoute { .. }
+            | PeerOwnerRequest::RemoveRoute { .. }
+            | PeerOwnerRequest::EndProof { .. } => &self.control,
         };
         let Ok(_slot) = pool.try_acquire() else {
             return PeerOwnerOutcome::Refused {
@@ -1129,6 +1133,17 @@ impl crate::adapters::daemon::server::PeerOwnerPort for TransportOwner {
                     },
                 }
             }
+            PeerOwnerRequest::EndProof { peer } => match PeerId::parse(&peer) {
+                Ok(peer) => {
+                    // Whether or not the peer is independently pinned: a proof route
+                    // is never an ordinary route and goes with its grant.
+                    self.transport.remove_proof_route(&peer).await;
+                    PeerOwnerOutcome::Done
+                }
+                Err(_) => PeerOwnerOutcome::Refused {
+                    reason: "That is not a peer identity.".to_owned(),
+                },
+            },
             PeerOwnerRequest::RemoveRoute { peer } => {
                 let _reconcile = self.reconcile.lock().await;
                 match PeerId::parse(&peer) {

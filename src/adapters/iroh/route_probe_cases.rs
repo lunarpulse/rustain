@@ -459,3 +459,59 @@ async fn a_probe_that_never_gets_an_answer_ends_at_its_deadline_and_frees_the_sl
     .await
     .expect("the test must finish in bounded time");
 }
+
+/// RR-262-32: a probe-only grant's route lives apart from every ordinary route. Nothing
+/// that sends, pings, probes or dials for the roster can read it, its relay is a path
+/// for that peer's probe alone, and it is removable whether or not the peer is
+/// independently pinned (an ordinary route of the same peer is untouched).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_proof_route_is_never_an_ordinary_route() {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let a = bind(1).await;
+        let b_id = identity(2).peer_id;
+        let key = ed25519_dalek::SigningKey::from_bytes(&secret(2))
+            .verifying_key()
+            .to_bytes();
+        let proof_relay = "https://proof.example/";
+        let proof = relay_only_address(&key, proof_relay).expect("address");
+        a.stage_proof_route(&b_id, &proof, Duration::from_secs(60))
+            .await
+            .expect("stage proof");
+        assert!(a.has_proof_route(&b_id));
+        assert!(
+            !a.has_route(&b_id) && a.route_relays(&b_id).is_empty(),
+            "the proof route became an ordinary route"
+        );
+        assert!(
+            !a.relays.allows(&b_id, proof_relay),
+            "ordinary traffic may use the proving relay"
+        );
+        assert!(a.relays.allows_proof(&b_id, proof_relay));
+        // An ordinary probe has no route: it dials nothing.
+        assert!(matches!(
+            a.probe(&b_id).await,
+            Err(ProbeFailure::Unreachable(_))
+        ));
+        // The same peer is independently pinned and routed elsewhere.
+        let ordinary = relay_only_address(&key, "https://ordinary.example/").expect("address");
+        a.stage_route(&b_id, &ordinary).await.expect("ordinary");
+        a.remove_proof_route(&b_id).await;
+        assert!(!a.has_proof_route(&b_id), "removed despite the pin");
+        assert!(
+            a.has_route(&b_id) && a.relays.allows(&b_id, "https://ordinary.example/"),
+            "the ordinary route was disturbed"
+        );
+        assert!(
+            a.endpoint.remove_relay(&relay(proof_relay)).await.is_none(),
+            "the proof relay stayed on the shared endpoint"
+        );
+        // A route whose window ended is gone.
+        a.stage_proof_route(&b_id, &proof, Duration::ZERO)
+            .await
+            .expect("stage");
+        assert!(!a.has_proof_route(&b_id), "an expired proof route is live");
+        assert!(!a.relays.allows_proof(&b_id, proof_relay));
+    })
+    .await
+    .expect("the test must finish in bounded time");
+}

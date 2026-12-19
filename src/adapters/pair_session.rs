@@ -40,12 +40,13 @@ use crate::adapters::pair_client::{
     Expectation, PairApi, SavedCeremony, approvals, bound_to_this_host, derive, fresh_contribution,
     public_key,
 };
-use crate::adapters::pair_journal::PairJournal;
+use crate::adapters::pair_journal::{JournalError, PairJournal};
 use crate::adapters::pair_rendezvous::{CallError, Rendezvous};
 use crate::adapters::pair_wire::{ErrorCode, PairLink, StatusReply};
 use crate::domain::models::{PairEnding, PairReceipt, PairStage, PairView};
 use crate::domain::services::pairing::{
-    CeremonyId, Grant, GrantState, PROVING_WINDOW_SECS, Phase, Proof, PublicKey, Role,
+    CeremonyId, Grant, GrantState, LedgerRefusal, PROVING_WINDOW_SECS, Phase, Proof, PublicKey,
+    Role,
 };
 
 /// How often a session asks the registrar where the ceremony stands.
@@ -95,9 +96,10 @@ pub struct ProofRequest {
 pub trait OwnerPort: Send + Sync + 'static {
     /// One content-free probe of the grant's peer through the grant's relay.
     fn prove(&self, request: &ProofRequest) -> OwnerProof;
-    /// Drop the live route and any warm connection of a peer whose probe-only grant
-    /// ended (best effort: it is refused while the peer is independently pinned).
-    fn remove_route(&self, peer: &str);
+    /// End the **proof route** of a peer whose probe-only grant ended or was promoted
+    /// (best effort; it also lapses by itself). A proof route is never an ordinary
+    /// route, so this never depends on whether the peer is independently pinned.
+    fn end_proof(&self, peer: &str);
 }
 
 /// The answer to a proof probe.
@@ -806,19 +808,21 @@ fn conclude(
         let last = match owner.prove(&request) {
             OwnerProof::Proved { proof, rtt_ms } => break (proof, rtt_ms),
             OwnerProof::NoOwner => {
+                owner.end_proof(&grant.remote);
                 return withdraw(
                     journal,
-                    owner,
                     &grant,
                     "No running rustain daemon carries this machine's peer transport, so the \
                      peer could not be probed. Start it (`rustain daemon start`)."
                         .to_owned(),
+                    None,
                 );
             }
             OwnerProof::NotYet(reason) => reason,
         };
         if started.elapsed() > budget {
-            return withdraw(journal, owner, &grant, last);
+            owner.end_proof(&grant.remote);
+            return withdraw(journal, &grant, last, None);
         }
         std::thread::sleep(pause);
     };
@@ -828,50 +832,77 @@ fn conclude(
         || proof.peer != grant.remote
         || proof.generation != grant.generation
     {
+        owner.end_proof(&grant.remote);
         return withdraw(
             journal,
-            owner,
             &grant,
             "The probe answer was for another pairing.".to_owned(),
+            None,
         );
     }
-    match journal.promote(&proof) {
-        Ok(GrantState::Committed) => Conclusion::Paired {
-            rtt_ms,
-            peer: proof.peer,
-            relay: proof.relay,
-            generation: proof.generation,
-        },
+    let promoted = (&proof, rtt_ms);
+    let conclusion = match journal.promote(&proof) {
+        Ok(GrantState::Committed) => paired(&proof, rtt_ms),
         Ok(_) => withdraw(
             journal,
-            owner,
             &grant,
             "The pairing was ended (revoked, or this machine's roster now names another key \
              for this peer) before it could be saved."
                 .to_owned(),
+            Some(promoted),
+        ),
+        Err(JournalError::Ledger(LedgerRefusal::RouteChanged)) => withdraw(
+            journal,
+            &grant,
+            "The saved route for this peer changed while the pairing was being proven, so this \
+             pairing did not overwrite it. Pair again."
+                .to_owned(),
+            Some(promoted),
         ),
         Err(error) => withdraw(
             journal,
-            owner,
             &grant,
             format!("The proven pairing could not be saved ({error}). It is not paired."),
+            Some(promoted),
         ),
+    };
+    owner.end_proof(&grant.remote);
+    conclusion
+}
+
+fn paired(proof: &Proof, rtt_ms: u64) -> Conclusion {
+    Conclusion::Paired {
+        rtt_ms,
+        peer: proof.peer.clone(),
+        relay: proof.relay.clone(),
+        generation: proof.generation,
     }
 }
 
 /// End a probe-only grant and say what is and is not true. Only the grant this
 /// ceremony recorded is ended: a pin, a route or a later replacement that exists
-/// independently is never removed. When the end cannot be recorded the surface is
-/// told so (the grant answers probes only, and lapses on its own).
+/// independently is never removed. The result is the **reconciled durable state**: ending a
+/// grant runs recovery first, which can finish a proven promotion that was only
+/// partly written; then the grant is paired (and says so), not withdrawn. When the end
+/// cannot be recorded the surface is told so (an unproven grant lapses on its own).
 fn withdraw(
     journal: &PairJournal,
-    owner: &dyn OwnerPort,
     grant: &Grant,
     why: String,
+    promoted: Option<(&Proof, u64)>,
 ) -> Conclusion {
     let mut detail = why;
+    let ended = journal.cancel(&grant.ceremony);
+    if let Some((proof, rtt_ms)) = promoted
+        && matches!(
+            journal.grant(&grant.ceremony),
+            Ok(Some(ref now)) if now.state == GrantState::Committed
+        )
+    {
+        return paired(proof, rtt_ms);
+    }
     let mut unresolved = false;
-    if let Err(error) = journal.cancel(&grant.ceremony) {
+    if let Err(error) = ended {
         unresolved = true;
         detail.push_str(&format!(
             " This machine could not record that the pending pairing ended ({error}). A pairing \
@@ -881,12 +912,18 @@ fn withdraw(
             alias = grant.alias,
         ));
     }
-    owner.remove_route(&grant.remote);
     Conclusion::Withdrawn { detail, unresolved }
 }
 
 /// Whether `command` is a *no* for the comparison whose token is `token` (zero: none
 /// exists yet). A *no* for another comparison, or a stray one, cancels nothing.
+///
+/// Before any words there is no comparison to name, so that leave carries the shared
+/// token zero and is **not** a per-session capability. Why that is acceptable: a host
+/// runs one session at a time and a new one starts only after the last is final, so
+/// the only stray zero is a delayed leave of an earlier session, and its effect is to
+/// cancel a pairing that has not shown its words yet. That fails closed: nothing was
+/// voted, nothing is trusted, and the person simply pairs again.
 fn cancels(command: Command, token: u64) -> bool {
     command == Command::No { decision: token }
 }
@@ -1022,7 +1059,7 @@ mod tests {
                 answers.front().cloned().expect("scripted")
             }
         }
-        fn remove_route(&self, peer: &str) {
+        fn end_proof(&self, peer: &str) {
             self.removed.lock().push(peer.to_owned());
         }
     }
@@ -1261,6 +1298,38 @@ mod tests {
             pinned_aliases(dir.path()).is_empty() && !journal.any_paired(),
             "an unreadable journal admits nobody"
         );
+    }
+
+    /// Item 6: ending a grant runs recovery, which can finish a proven promotion that
+    /// was only partly written. The reconciled durable state is what is reported: the
+    /// pairing is then paired, never "withdrawn" while a pin and route are in place.
+    #[test]
+    fn a_withdrawal_reports_the_reconciled_durable_state() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(dir.path());
+        let grant = journal.begin_proving(&id).expect("proving").expect("grant");
+        let proof = PairJournal::proof_for(&grant);
+        // The promotion's intent is recorded and the process died before the pin.
+        journal.stage_commit(&id).expect("intent");
+        assert!(pinned_aliases(dir.path()).is_empty());
+        let outcome = withdraw(&journal, &grant, "later failure".into(), Some((&proof, 9)));
+        assert!(
+            matches!(outcome, Conclusion::Paired { rtt_ms: 9, .. }),
+            "recovery finished the promotion; reporting withdrawn would be false: {outcome:?}"
+        );
+        assert_eq!(pinned_aliases(dir.path()), ["agent-x"]);
+        // Control: a grant nothing proved is withdrawn.
+        let dir = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(dir.path());
+        let grant = journal.begin_proving(&id).expect("proving").expect("grant");
+        assert!(matches!(
+            withdraw(&journal, &grant, "no answer".into(), None),
+            Conclusion::Withdrawn {
+                unresolved: false,
+                ..
+            }
+        ));
+        assert!(pinned_aliases(dir.path()).is_empty());
     }
 
     /// RR-262-36: a *no* names the comparison it answers; a delayed one for an earlier

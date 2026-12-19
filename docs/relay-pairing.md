@@ -121,10 +121,13 @@ Story 26.2, not the two-machine target):
 4. When both said yes, each end verifies both signed votes itself and that the
    ceremony is its own (its key, the link's issuer, the contacted relay, its own
    commitment). From then the peer is **not trusted yet**: this machine records a
-   durable, expiring *probe-only* grant (about 90 seconds) that lives outside the
+   durable, expiring *probe-only* grant (90 seconds on this machine's boot-bound monotonic
+   clock: a wall-clock change cannot extend it and a reboot ends it) that lives outside the
    roster. It is in no pin set, no saved route, no admission check for messages and
    nothing the conversation reads; its only effect is that the peer may be answered a
-   liveness probe. This machine composes its peer transport in place if the daemon
+   liveness probe, over a **proof route** kept apart from every ordinary route (no
+   send, ping or probe for the roster can use it, even for a peer you pinned yourself;
+   it ends with the grant). This machine composes its peer transport in place if the daemon
    had none (no restart, no roster edit), and probes the peer through the agreed
    relay. Only when the peer's signed answer arrives, from **that key**, over **that
    relay**, for **that ceremony and generation**, are the route and the pin written
@@ -135,7 +138,11 @@ Story 26.2, not the two-machine target):
    did not finish. When this machine cannot record that the pending grant ended, the
    screen says the cleanup is **unresolved** and what to check; the grant answers
    probes only and lapses by itself. A crash anywhere in this window leaves no pin and
-   no route, and recovery ends the grant instead of finishing it. The peer may still
+   no route, and recovery ends the grant instead of finishing it. If the saved route
+   for the peer was changed by someone else while the proof ran (an address refresh),
+   this pairing ends rather than overwrite it. A pairing recorded by an earlier build
+   without that proof is not treated as paired: you are told to pair again, and its
+   pin is left for you to keep or revoke. The peer may still
    list this machine; revoke it there with `rustain peer revoke`. A non-modal receipt
    names the peer, relay, round trip, words, the proved key, the relay the answer took
    and the generation, and where to revoke (`rustain peer revoke <alias>`; a Mission

@@ -190,8 +190,8 @@ impl OwnerPort for IpcOwner {
         )
     }
 
-    fn remove_route(&self, peer: &str) {
-        let request = PeerOwnerRequest::RemoveRoute {
+    fn end_proof(&self, peer: &str) {
+        let request = PeerOwnerRequest::EndProof {
             peer: peer.to_owned(),
         };
         let _ = self.runtime.block_on(owner_call(&self.workspace, request));
@@ -222,8 +222,8 @@ impl OwnerPort for InProcessOwner {
         )
     }
 
-    fn remove_route(&self, peer: &str) {
-        let request = PeerOwnerRequest::RemoveRoute {
+    fn end_proof(&self, peer: &str) {
+        let request = PeerOwnerRequest::EndProof {
             peer: peer.to_owned(),
         };
         let _ = self.runtime.block_on(self.owner.handle(request));

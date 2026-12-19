@@ -878,7 +878,7 @@ async fn run_daemon_foreground(
     // pairing agreed is live again without anyone enabling `listen` by hand.
     #[cfg(feature = "p2p")]
     let p2p_listen = p2p_listen
-        || crate::adapters::pair_journal::PairJournal::for_workspace(&workspace).any_paired();
+        || crate::adapters::pair_journal::PairJournal::for_workspace(&workspace).recover_at_start();
     let p2p_task = spawn_p2p_listener(
         p2p_listen,
         &workspace,

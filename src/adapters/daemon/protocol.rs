@@ -1124,6 +1124,9 @@ pub enum PeerOwnerRequest {
         /// The grant generation the caller holds.
         generation: u64,
     },
+    /// End a peer's **proof route** (its probe-only grant ended or was promoted),
+    /// pinned or not. A proof route is never an ordinary route; this never touches one.
+    EndProof { peer: String },
 }
 
 /// The answer to a [`ClientFrame::PeerOwner`].

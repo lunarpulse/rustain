@@ -70,6 +70,15 @@ struct Route {
     generation: u64,
 }
 
+/// One peer's **proof** route: where a pairing's liveness probe dials, until the
+/// deadline. It is not a [`Route`]: ordinary send, ping, probe and the dial map never
+/// read it, and no connection made through it is cached.
+#[derive(Clone, Debug)]
+struct ProofRoute {
+    address: EndpointAddr,
+    deadline: std::time::Instant,
+}
+
 /// The relays this endpoint knows and who may use them.
 ///
 /// The endpoint's relay map is shared by everyone, so a relay that only one
@@ -82,6 +91,9 @@ struct RelayScope {
     composed: Vec<::iroh::RelayUrl>,
     /// Relays added by one peer's route, for that peer alone.
     staged: parking_lot::Mutex<HashMap<PeerId, Vec<::iroh::RelayUrl>>>,
+    /// Relays a **proof** route named, for that peer's liveness probe alone, until the
+    /// deadline. Never consulted for an ordinary frame: see [`Self::allows_proof`].
+    proof: parking_lot::Mutex<HashMap<PeerId, (Vec<::iroh::RelayUrl>, std::time::Instant)>>,
 }
 
 impl RelayScope {
@@ -89,7 +101,28 @@ impl RelayScope {
         Self {
             composed,
             staged: parking_lot::Mutex::new(HashMap::new()),
+            proof: parking_lot::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Whether `peer`'s unexpired **proof** route named the relay at `url`. A path
+    /// that only this allows carries a liveness probe and nothing else.
+    fn allows_proof(&self, peer: &PeerId, url: &str) -> bool {
+        self.proof
+            .lock()
+            .get(peer)
+            .is_some_and(|(relays, deadline)| {
+                std::time::Instant::now() < *deadline
+                    && relays.iter().any(|relay| relay.as_str() == url)
+            })
+    }
+
+    /// Whether any proof route (live or not yet swept) still names `url`.
+    fn proof_names(&self, url: &::iroh::RelayUrl) -> bool {
+        self.proof
+            .lock()
+            .values()
+            .any(|(relays, _)| relays.contains(url))
     }
 
     fn is_operators(&self, url: &::iroh::RelayUrl) -> bool {
@@ -224,6 +257,9 @@ pub struct IrohPeerTransport {
     /// a peer that was never staged has no entry and cannot be dialled, whatever
     /// relays the endpoint knows.
     peer_addresses: Arc<parking_lot::RwLock<HashMap<PeerId, Route>>>,
+    /// Routes of probe-only pairing grants, apart from `peer_addresses`: only
+    /// [`Self::proof_probe`] reads them.
+    proof_routes: Arc<parking_lot::RwLock<HashMap<PeerId, ProofRoute>>>,
     /// Source of route generations: every stage and removal takes a new one, so a
     /// dial that started against an older route can never publish its connection.
     route_generation: std::sync::atomic::AtomicU64,
@@ -485,6 +521,7 @@ impl IrohPeerTransport {
         Ok(Self {
             endpoint,
             peer_addresses: Arc::new(parking_lot::RwLock::new(initial)),
+            proof_routes: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             route_generation,
             relays,
             scope: scope.cloned(),
@@ -612,6 +649,185 @@ impl IrohPeerTransport {
         self.relays.staged.lock().remove(peer);
     }
 
+    /// Give this transport a **proof route** to one peer: where a pairing's liveness
+    /// probe dials, for `window` at most. It is kept apart from every ordinary route:
+    /// no ordinary send, ping, probe or dial map reads it, a connection made through
+    /// it is never cached, and its relay is a path for that peer's probe alone. An
+    /// independent pin of the same peer changes none of this.
+    pub async fn stage_proof_route(
+        &self,
+        peer: &PeerId,
+        address: &PeerAddress,
+        window: Duration,
+    ) -> Result<(), PeerTransportError> {
+        self.expire_proof_routes().await;
+        let endpoint_addr = decode_address(address)?;
+        match derive_peer_endpoint_identity(endpoint_addr.id.as_bytes()) {
+            Ok(derived) if derived.peer_id == *peer => {}
+            _ => {
+                return Err(PeerTransportError::Address(
+                    "the route's endpoint does not derive the peer it was staged for".to_owned(),
+                ));
+            }
+        }
+        if self
+            .scope
+            .as_ref()
+            .is_some_and(|scope| !scope_admits(scope, &endpoint_addr))
+        {
+            return Err(PeerTransportError::Address(
+                "that route is not part of this local run; a local run talks only to its own \
+                 loopback relay"
+                    .to_owned(),
+            ));
+        }
+        let wanted: Vec<::iroh::RelayUrl> = relay_urls_of(&endpoint_addr)
+            .into_iter()
+            .filter(|url| !self.relays.is_operators(url))
+            .collect();
+        let deadline = std::time::Instant::now() + window;
+        // Ownership first, then the relay: a cancelled request leaves every relay on
+        // the endpoint with a recorded owner.
+        let previous = self
+            .relays
+            .proof
+            .lock()
+            .insert(peer.clone(), (wanted.clone(), deadline))
+            .map(|(relays, _)| relays)
+            .unwrap_or_default();
+        for url in &wanted {
+            self.endpoint
+                .insert_relay(
+                    url.clone(),
+                    Arc::new(::iroh::RelayConfig::from(url.clone())),
+                )
+                .await;
+        }
+        self.proof_routes.write().insert(
+            peer.clone(),
+            ProofRoute {
+                address: endpoint_addr,
+                deadline,
+            },
+        );
+        let stale: Vec<_> = previous
+            .into_iter()
+            .filter(|url| !wanted.contains(url))
+            .collect();
+        self.withdraw_unused(&stale).await;
+        Ok(())
+    }
+
+    /// End `peer`'s proof route now (the grant ended or was promoted), whether or not
+    /// the peer is independently pinned. Relays only it named are withdrawn.
+    pub async fn remove_proof_route(&self, peer: &PeerId) {
+        self.proof_routes.write().remove(peer);
+        let owned = self
+            .relays
+            .proof
+            .lock()
+            .remove(peer)
+            .map(|(relays, _)| relays)
+            .unwrap_or_default();
+        self.withdraw_unused(&owned).await;
+    }
+
+    /// Drop every proof route whose window ended.
+    async fn expire_proof_routes(&self) {
+        let now = std::time::Instant::now();
+        let ended: Vec<PeerId> = self
+            .proof_routes
+            .read()
+            .iter()
+            .filter(|(_, route)| route.deadline <= now)
+            .map(|(peer, _)| peer.clone())
+            .collect();
+        for peer in ended {
+            self.remove_proof_route(&peer).await;
+        }
+    }
+
+    /// Whether a live proof route exists for `peer`.
+    #[must_use]
+    pub fn has_proof_route(&self, peer: &PeerId) -> bool {
+        self.proof_routes
+            .read()
+            .get(peer)
+            .is_some_and(|route| std::time::Instant::now() < route.deadline)
+    }
+
+    /// The relay URLs `peer`'s proof route names.
+    #[must_use]
+    pub fn proof_route_relays(&self, peer: &PeerId) -> Vec<String> {
+        self.proof_routes
+            .read()
+            .get(peer)
+            .map(|route| {
+                relay_urls_of(&route.address)
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Withdraw relays no route (ordinary or proof) still names.
+    async fn withdraw_unused(&self, urls: &[::iroh::RelayUrl]) {
+        for url in urls {
+            let used = self
+                .relays
+                .staged
+                .lock()
+                .values()
+                .any(|relays| relays.contains(url))
+                || self.relays.proof_names(url);
+            if !used && !self.relays.is_operators(url) {
+                self.endpoint.remove_relay(url).await;
+            }
+        }
+    }
+
+    /// One liveness probe of `peer` through its **proof route**, on a connection made
+    /// for it alone and closed afterwards: nothing is cached or shared with ordinary
+    /// traffic. The answer must verify against `peer`'s key; a path through a relay no
+    /// route of this peer named is refused.
+    pub async fn proof_probe(&self, peer: &PeerId) -> Result<ProbeOutcome, ProbeFailure> {
+        self.expire_proof_routes().await;
+        let route =
+            self.proof_routes.read().get(peer).cloned().ok_or_else(|| {
+                ProbeFailure::Unreachable("no proof route for that peer".to_owned())
+            })?;
+        if !self.probing.lock().insert(peer.clone()) {
+            return Err(ProbeFailure::Outstanding);
+        }
+        struct Slot<'a>(
+            &'a parking_lot::Mutex<std::collections::HashSet<PeerId>>,
+            PeerId,
+        );
+        impl Drop for Slot<'_> {
+            fn drop(&mut self) {
+                self.0.lock().remove(&self.1);
+            }
+        }
+        let _slot = Slot(&self.probing, peer.clone());
+        let connection = tokio::time::timeout(
+            Duration::from_secs(15),
+            self.endpoint.connect(route.address, PEER_ALPN),
+        )
+        .await
+        .map_err(|_| ProbeFailure::Unreachable("the dial timed out".to_owned()))?
+        .map_err(|error| ProbeFailure::Unreachable(error.to_string()))?;
+        let remote = derive_peer_endpoint_identity(connection.remote_id().as_bytes())
+            .map_err(|error| ProbeFailure::Unreachable(error.to_string()))?;
+        if remote.peer_id != *peer {
+            connection.close(0u32.into(), b"peer identity mismatch");
+            return Err(ProbeFailure::Mismatch);
+        }
+        let outcome = self.probe_exchange(&connection).await;
+        connection.close(0u32.into(), b"proof probe done");
+        outcome
+    }
+
     /// Withdraw pairing relays that `owner`'s route no longer needs, unless another
     /// peer's route still names them. An operator relay is never withdrawn.
     async fn withdraw_relays(&self, owner: &PeerId, urls: &[::iroh::RelayUrl]) {
@@ -622,7 +838,7 @@ impl IrohPeerTransport {
                 .lock()
                 .iter()
                 .any(|(other, relays)| other != owner && relays.contains(url));
-            if !used_elsewhere && !self.relays.is_operators(url) {
+            if !used_elsewhere && !self.relays.proof_names(url) && !self.relays.is_operators(url) {
                 self.endpoint.remove_relay(url).await;
             }
         }
@@ -700,6 +916,11 @@ impl IrohPeerTransport {
             .await
             .map_err(|_| ProbeFailure::Unreachable("the dial timed out".to_owned()))?
             .map_err(|error| ProbeFailure::Unreachable(error.to_string()))?;
+        self.probe_exchange(&connection).await
+    }
+
+    /// The probe itself, over `connection`: one fixed challenge and its answer.
+    async fn probe_exchange(&self, connection: &Connection) -> Result<ProbeOutcome, ProbeFailure> {
         let mut nonce = [0_u8; 16];
         rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut nonce)
             .map_err(|error| ProbeFailure::Unreachable(error.to_string()))?;
@@ -717,7 +938,7 @@ impl IrohPeerTransport {
                 .map_err(|error| ProbeFailure::Unreachable(error.to_string()))?;
             send.finish()
                 .map_err(|error| ProbeFailure::Unreachable(error.to_string()))?;
-            let path = observe_path(&connection);
+            let path = observe_path(connection);
             let bytes = recv
                 .read_to_end(probe::MAX_PROBE_BYTES)
                 .await
@@ -1483,10 +1704,17 @@ async fn accept_frames(
                 };
                 // A relay that exists only for another peer's pairing route is not a
                 // path this peer may arrive on; checked on the path in use now.
+                // A path that only this peer's *proof* route named carries a liveness
+                // probe and nothing else: a frame on it is refused below.
+                let mut proof_path_only = false;
                 if let PathObservation::Relayed { host } = observe_path(&connection) {
                     if !relays.allows(&identity.peer_id, &host) {
-                        connection.close(0u32.into(), b"relay not permitted for this peer");
-                        return;
+                        if relays.allows_proof(&identity.peer_id, &host) {
+                            proof_path_only = true;
+                        } else {
+                            connection.close(0u32.into(), b"relay not permitted for this peer");
+                            return;
+                        }
                     }
                 }
                 let bytes = tokio::select! {
@@ -1542,6 +1770,10 @@ async fn accept_frames(
                     connection.close(0u32.into(), b"invalid peer frame");
                     return;
                 };
+                if proof_path_only {
+                    connection.close(0u32.into(), b"relay not permitted for this peer");
+                    return;
+                }
                 let (responder, verdict) = FrameResponder::channel();
                 if tokio::select! {
                     _ = accept_cancel.cancelled() => return,

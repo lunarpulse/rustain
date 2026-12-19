@@ -43,8 +43,8 @@ use crate::adapters::p2p_config::{
 use crate::domain::models::PeerId;
 use crate::domain::models::{P2pConfigState, PinnedKey};
 use crate::domain::services::pairing::{
-    CeremonyId, EndpointLedger, Fence, Grant, GrantState, LedgerRefusal, PreviousState, Proof,
-    PublicKey, Registry,
+    CeremonyId, ClockReading, EndpointLedger, Fence, Grant, GrantState, Hex, LedgerRefusal,
+    PreviousState, Proof, PublicKey, RegistrarClock as _, Registry,
 };
 use crate::domain::services::peer_admission::{PeerImportVerdict, peer_import_verdict};
 use crate::domain::services::peer_admission::{PeerRevokeVerdict, peer_revoke_verdict};
@@ -86,9 +86,13 @@ pub struct PairJournal {
     path: PathBuf,
     config_path: PathBuf,
     reach_path: PathBuf,
-    /// Seconds added to the clock, so a test can pass the expiry without sleeping.
+    /// Seconds added to the monotonic clock, so a test can pass the expiry without
+    /// sleeping.
     #[cfg(test)]
-    skew: std::sync::Arc<std::sync::atomic::AtomicI64>,
+    skew: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// A boot id to read the clock under, so a test can be "after a reboot".
+    #[cfg(test)]
+    boot_override: std::sync::Arc<parking_lot::Mutex<Option<Hex<16>>>>,
 }
 
 impl PairJournal {
@@ -101,16 +105,29 @@ impl PairJournal {
             reach_path: crate::infrastructure::paths::workspace_p2p_reach_path(workspace),
             #[cfg(test)]
             skew: std::sync::Arc::default(),
+            #[cfg(test)]
+            boot_override: std::sync::Arc::default(),
         }
     }
 
-    /// Now, in Unix seconds: the clock grants expire on. It can only end a probe-only
-    /// grant early or late by its own window; it never admits anyone.
-    fn now(&self) -> i64 {
-        let now = chrono::Utc::now().timestamp();
+    /// Now, on this host's suspend-inclusive monotonic clock with its boot: the clock
+    /// grants expire on. A wall-clock step cannot move it, another boot cannot compare
+    /// with it, and where it does not exist the reading carries no boot (nothing is
+    /// ever answerable and no grant can start).
+    fn now(&self) -> ClockReading {
+        #[allow(unused_mut)]
+        let mut reading = monotonic_reading();
         #[cfg(test)]
-        let now = now + self.skew.load(std::sync::atomic::Ordering::SeqCst);
-        now
+        {
+            let skew = self.skew.load(std::sync::atomic::Ordering::SeqCst);
+            reading.nanos = reading
+                .nanos
+                .saturating_add(skew.saturating_mul(1_000_000_000));
+            if let Some(boot) = *self.boot_override.lock() {
+                reading.boot = boot;
+            }
+        }
+        reading
     }
 
     /// Whether any pairing state was ever recorded here. A workspace that never
@@ -167,7 +184,7 @@ impl PairJournal {
         self.settle_revokes(ledger, lock)?;
         // What ran out of time or was never proven ends here, before anything is
         // staged: recovery completes only a promotion that evidence started.
-        ledger.expire(self.now());
+        ledger.expire(&self.now());
         for grant in ledger.committing() {
             self.stage_pin(ledger, &grant, lock)?;
         }
@@ -238,6 +255,14 @@ impl PairJournal {
             .map_err(|error| JournalError::Unreadable(error.to_string()))?;
         let config = load_workspace_p2p_config(&self.config_path);
         match peer_import_verdict(&grant.alias, &key, &config) {
+            PeerImportVerdict::Pin | PeerImportVerdict::AlreadyPinned
+                if !self.route_fence_ok(grant) =>
+            {
+                // The saved route for this alias changed after proving began (a newer
+                // independent route, e.g. an address refresh): this ceremony does not
+                // overwrite it. The grant ends; nothing was written.
+                ledger.cancel(&grant.ceremony);
+            }
             PeerImportVerdict::Pin | PeerImportVerdict::AlreadyPinned => {
                 // The route goes first and is inert without its pin (the dial map
                 // joins reach to a pin on the very endpoint the route names). The
@@ -258,6 +283,59 @@ impl PairJournal {
             _ => ledger.cancel(&grant.ceremony),
         }
         Ok(())
+    }
+
+    /// A digest of the saved route entry for `alias` (what an address refresh or a
+    /// ticket import would change). Absent and unreadable stores read the same:
+    /// promotion cannot write through an unreadable store anyway.
+    fn route_rev(&self, alias: &str) -> String {
+        use sha2::{Digest as _, Sha256};
+        match crate::adapters::p2p_reach::load_workspace_p2p_reach(&self.reach_path) {
+            crate::domain::models::PeerReachState::Present(store) => store.peer(alias).map_or_else(
+                || "none".to_owned(),
+                |reach| {
+                    let mut hash = Sha256::new();
+                    hash.update(reach.address.as_bytes());
+                    hash.update(reach.captured_at.to_le_bytes());
+                    hash.update([u8::from(reach.paired)]);
+                    hex::encode(hash.finalize())
+                },
+            ),
+            _ => "none".to_owned(),
+        }
+    }
+
+    /// Whether the saved route for the grant's alias is already **this grant's own**
+    /// paired route (a promotion interrupted after it wrote the route).
+    fn route_is_ours(&self, grant: &Grant) -> bool {
+        let (Some(relay), Ok(remote)) = (grant.relay.as_deref(), PeerId::parse(&grant.remote))
+        else {
+            return false;
+        };
+        let Some(relay) = crate::domain::services::peer_reach_filter::canonical_relay_url(relay)
+        else {
+            return false;
+        };
+        match crate::adapters::p2p_reach::load_workspace_p2p_reach(&self.reach_path) {
+            crate::domain::models::PeerReachState::Present(store) => {
+                store.peer(&grant.alias).is_some_and(|reach| {
+                    reach.paired
+                        && crate::domain::services::peer_reach_filter::names_peer(
+                            &reach.address,
+                            &remote,
+                        )
+                        && crate::domain::services::peer_reach_filter::relay_urls_of(&reach.address)
+                            == [relay]
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// Promotion may write this alias's route only if it is as it was when proving
+    /// began, or is already this grant's own. A newer independent route wins.
+    fn route_fence_ok(&self, grant: &Grant) -> bool {
+        self.route_rev(&grant.alias) == grant.route_rev || self.route_is_ours(grant)
     }
 
     /// Persist the peer-scoped route a grant names, beside its pin. A grant that
@@ -394,9 +472,20 @@ impl PairJournal {
     /// heals); nothing is pinned or staged in either case.
     pub fn begin_proving(&self, ceremony: &CeremonyId) -> Result<Option<Grant>, JournalError> {
         let now = self.now();
+        if now.boot == UNAVAILABLE.boot {
+            return Err(JournalError::Write(
+                "this platform has no suspend-inclusive monotonic clock, so no pending pairing \
+                 can be timed"
+                    .to_owned(),
+            ));
+        }
         self.transact(true, |ledger| {
+            let alias = ledger
+                .grant(ceremony)
+                .map(|grant| grant.alias.clone())
+                .ok_or(JournalError::Ledger(LedgerRefusal::Unknown))?;
             let grant = ledger
-                .begin_proving(ceremony, now)
+                .begin_proving(ceremony, &now, self.route_rev(&alias))
                 .map_err(JournalError::Ledger)?;
             let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(grant.key.0);
             let key = PinnedKey::parse("EdDSA", x, None)
@@ -422,7 +511,7 @@ impl PairJournal {
     /// the transport owner reads to know what it may probe, never the roster.
     pub fn proving_grant(&self, ceremony: &CeremonyId) -> Result<Option<Grant>, JournalError> {
         let now = self.now();
-        Ok(self.load()?.proving_grant(ceremony, now).cloned())
+        Ok(self.load()?.proving_grant(ceremony, &now).cloned())
     }
 
     /// Whether a probe from `peer` may be answered because a live probe-only grant
@@ -433,7 +522,7 @@ impl PairJournal {
         self.exists()
             && self
                 .load()
-                .is_ok_and(|ledger| ledger.proving_peer(peer.as_str(), now))
+                .is_ok_and(|ledger| ledger.proving_peer(peer.as_str(), &now))
     }
 
     /// Promote a probe-only grant to ordinary trust on `proof`, under the roster
@@ -446,8 +535,18 @@ impl PairJournal {
     pub fn promote(&self, proof: &Proof) -> Result<GrantState, JournalError> {
         let now = self.now();
         self.transact(true, |ledger| {
+            // A newer independent route for this alias is never overwritten: if the
+            // saved route changed since proving began, the grant ends here.
+            if let Some(grant) = ledger
+                .grant(&proof.ceremony)
+                .filter(|grant| grant.state == GrantState::Proving)
+                && !self.route_fence_ok(grant)
+            {
+                ledger.cancel(&proof.ceremony);
+                return Err(JournalError::Ledger(LedgerRefusal::RouteChanged));
+            }
             ledger
-                .begin_promote(proof, now)
+                .begin_promote(proof, &now)
                 .map(drop)
                 .map_err(JournalError::Ledger)
         })?;
@@ -461,6 +560,60 @@ impl PairJournal {
     /// proven promotions. Runs at startup and before any other transition.
     pub fn recover(&self) -> Result<(), JournalError> {
         self.transact(true, |_| Ok(()))
+    }
+
+    /// Aliases whose committed record has no evidence behind it (a predecessor's
+    /// pin-on-votes commit that survived a crash before its probe). They are not
+    /// pairings: nothing here deletes their pin or route (those may be the operator's
+    /// own); the operator is told to pair again.
+    #[must_use]
+    pub fn legacy_unproven_aliases(&self) -> Vec<String> {
+        if !self.exists() {
+            return Vec::new();
+        }
+        self.load().map_or_else(
+            |_| Vec::new(),
+            |ledger| {
+                ledger
+                    .legacy_unproven()
+                    .map(|grant| grant.alias.clone())
+                    .collect()
+            },
+        )
+    }
+
+    /// The one-line operator notice for [`Self::legacy_unproven_aliases`], if any.
+    #[must_use]
+    pub fn legacy_notice(&self) -> Option<String> {
+        let aliases = self.legacy_unproven_aliases();
+        (!aliases.is_empty()).then(|| {
+            format!(
+                "{} was paired by an earlier build without proof that the peer answered; it is \
+                 not treated as paired. Pair again (`rustain pair`), or revoke it with `rustain \
+                 peer revoke`.",
+                aliases.join(", ")
+            )
+        })
+    }
+
+    /// Start-up: finish what is owed **first** (revokes, expiry, proven promotions),
+    /// then say whether a promoted pairing stands. Asking in the other order leaves a
+    /// proven promotion unfinished across a restart when `listen` is off.
+    pub fn recover_at_start(&self) -> bool {
+        if !self.exists() {
+            return false;
+        }
+        if let Err(error) = self.recover() {
+            tracing::warn!(
+                %error,
+                "pairing state could not be recovered; pairings still waiting stay refused \
+                 until it is repaired"
+            );
+        }
+        if let Some(notice) = self.legacy_notice() {
+            tracing::warn!("{notice}");
+        }
+        self.any_paired()
     }
 
     /// End a live grant without a pin. Never removes an existing pin.
@@ -547,6 +700,24 @@ impl PairJournal {
     }
 }
 
+/// The reading of a platform with no suspend-inclusive monotonic clock: no boot, so
+/// nothing is ever answerable against it.
+const UNAVAILABLE: ClockReading = ClockReading {
+    boot: Hex([0; 16]),
+    nanos: 0,
+};
+
+fn monotonic_reading() -> ClockReading {
+    #[cfg(target_os = "linux")]
+    {
+        BoottimeClock::new().map_or(UNAVAILABLE, |clock| clock.now())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        UNAVAILABLE
+    }
+}
+
 /// What the production finalizer does in two steps, as one call for the tests of the
 /// journal's own rules: the evidence is exactly the grant's own.
 #[cfg(test)]
@@ -584,13 +755,18 @@ impl PairJournal {
         let now = self.now();
         self.transact(true, |ledger| {
             ledger
-                .begin_promote(&proof, now)
+                .begin_promote(&proof, &now)
                 .map_err(JournalError::Ledger)
         })
     }
 
+    /// Read this journal's clock as if the host had rebooted since.
+    pub(crate) fn simulate_reboot(&self) {
+        *self.boot_override.lock() = Some(Hex([0xEE; 16]));
+    }
+
     /// Move this journal's clock forward.
-    pub(crate) fn advance_clock(&self, seconds: i64) {
+    pub(crate) fn advance_clock(&self, seconds: u64) {
         self.skew
             .fetch_add(seconds, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1254,6 +1430,100 @@ mod tests {
             GrantState::Cancelled
         );
     }
+
+    // ── monotonic expiry, legacy grants, start-up recovery ──────────────────
+
+    /// RR-262-32 (monotonic): the window is a boot-bound deadline on the monotonic
+    /// clock. It ends exactly at its length, and after another boot the grant is dead
+    /// and recovery ends it. No wall-clock value is stored or compared, so a wall
+    /// step in either direction cannot lengthen it (a UTC-seconds deadline has no
+    /// boot to disagree with).
+    #[test]
+    fn the_window_follows_the_monotonic_clock_and_is_dead_after_a_reboot() {
+        use crate::domain::services::pairing::PROVING_WINDOW_SECS;
+        let ws = Workspace::new();
+        routed(&ws, 1, "srv", 3);
+        let grant = ws.journal.begin_proving(&id(1)).unwrap().unwrap();
+        // The deadline is bound to this host's kernel boot (not to a wall clock).
+        #[cfg(target_os = "linux")]
+        {
+            let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .unwrap()
+                .trim()
+                .replace('-', "");
+            let stored = serde_json::to_value(grant.expires.expect("a deadline")).unwrap();
+            assert_eq!(stored["boot"].as_str(), Some(boot.as_str()));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = grant;
+        ws.journal.advance_clock(PROVING_WINDOW_SECS - 2);
+        assert!(ws.journal.proving_peer(&peer_of(3)), "inside the window");
+        ws.journal.advance_clock(3);
+        assert!(!ws.journal.proving_peer(&peer_of(3)), "past it");
+        // Another boot, the clock reading "early" again: still dead, never extended.
+        let ws = Workspace::new();
+        routed(&ws, 2, "srv", 3);
+        ws.journal.begin_proving(&id(2)).unwrap().unwrap();
+        assert!(ws.journal.proving_peer(&peer_of(3)), "control: same boot");
+        ws.journal.simulate_reboot();
+        assert!(
+            !ws.journal.proving_peer(&peer_of(3)),
+            "a reading from another boot cannot keep a grant alive"
+        );
+        ws.journal.recover().unwrap();
+        assert_eq!(
+            ws.journal.grant(&id(2)).unwrap().unwrap().state,
+            GrantState::Cancelled
+        );
+        assert!(ws.pinned_aliases().is_empty());
+    }
+
+    /// RR-262-37: a committed record with no evidence behind it (a predecessor's
+    /// pin-on-votes commit that survived a crash) is not a pairing; its pin is the
+    /// operator's and stays; the operator is told to pair again.
+    #[test]
+    fn a_legacy_committed_record_is_not_paired_and_its_pin_is_not_deleted() {
+        let ws = Workspace::new();
+        pin_peer_in_workspace_config(&ws.config(), "srv", &pinned(3)).unwrap();
+        routed(&ws, 1, "srv", 3);
+        let text = std::fs::read_to_string(&ws.journal.path).unwrap();
+        std::fs::write(
+            &ws.journal.path,
+            text.replace("\"Pending\"", "\"Committed\""),
+        )
+        .unwrap();
+        let j = ws.restarted();
+        assert!(
+            !j.is_paired("srv") && !j.any_paired() && j.paired_with(&peer_of(3)).is_none(),
+            "an unproven commit is not grandfathered as paired"
+        );
+        assert_eq!(ws.pinned_aliases(), ["srv"], "nothing was deleted");
+        assert!(j.legacy_notice().expect("notice").contains("srv"));
+        assert!(
+            !j.recover_at_start(),
+            "and start-up does not treat it as paired"
+        );
+        assert_eq!(ws.pinned_aliases(), ["srv"], "recovery left the pin alone");
+    }
+
+    /// Start-up finishes a proven promotion **before** asking whether anything is
+    /// paired (with `listen` off, asking first leaves it unfinished across a restart).
+    #[test]
+    fn start_up_finishes_a_proven_promotion_before_asking_if_anything_is_paired() {
+        let ws = Workspace::new();
+        routed(&ws, 1, "srv", 3);
+        ws.journal.stage_commit(&id(1)).unwrap();
+        assert!(ws.pinned_aliases().is_empty(), "crashed before the pin");
+        assert!(
+            !ws.restarted().any_paired(),
+            "control: asked without recovering, nothing is paired yet"
+        );
+        assert!(
+            ws.restarted().recover_at_start(),
+            "recovery came first, so the promotion is finished"
+        );
+        assert_eq!(ws.pinned_aliases(), ["srv"]);
+    }
 }
 
 /// Story 26.2 slice 4: a confirmed pairing stages its peer-scoped route **with** its
@@ -1511,6 +1781,87 @@ mod route_tests {
             !f.journal.is_paired("srv"),
             "an ordinary route for the same key is not the pairing's route"
         );
+    }
+
+    /// RR-262-34: promotion is fenced on the saved route as it was when proving began.
+    /// A same-key address refresh in between ends the grant and is never overwritten.
+    #[test]
+    fn a_route_refresh_after_proving_began_is_never_overwritten() {
+        let run = |refresh: bool| {
+            let f = Fixture::new();
+            crate::adapters::p2p_config::pin_peer_in_workspace_config(
+                &f.config_path(),
+                "srv",
+                &PinnedKey::parse(
+                    "EdDSA",
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key_bytes(3).0),
+                    None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let ordinary = crate::adapters::iroh::relay_only_address(
+                &key_bytes(3).0,
+                "https://ticket.example/",
+            )
+            .unwrap();
+            record_peer_reach(
+                &f.reach_path(),
+                &f.config_path(),
+                "srv",
+                &peer(3),
+                &ordinary,
+                1,
+            )
+            .unwrap();
+            f.journal
+                .begin_pending_routed(id(1), "srv", key_bytes(3), Some(RELAY.to_owned()))
+                .unwrap();
+            let grant = f.journal.begin_proving(&id(1)).unwrap().unwrap();
+            if refresh {
+                let newer = crate::adapters::iroh::relay_only_address(
+                    &key_bytes(3).0,
+                    "https://refreshed.example/",
+                )
+                .unwrap();
+                record_peer_reach(
+                    &f.reach_path(),
+                    &f.config_path(),
+                    "srv",
+                    &peer(3),
+                    &newer,
+                    2,
+                )
+                .unwrap();
+            }
+            let outcome = f.journal.promote(&PairJournal::proof_for(&grant));
+            (f, outcome)
+        };
+        let (f, outcome) = run(false);
+        assert_eq!(
+            outcome.unwrap(),
+            GrantState::Committed,
+            "control: no refresh"
+        );
+        assert!(f.journal.is_paired("srv"));
+        let (f, outcome) = run(true);
+        assert_eq!(
+            outcome,
+            Err(JournalError::Ledger(LedgerRefusal::RouteChanged))
+        );
+        let PeerReachState::Present(store) = load_workspace_p2p_reach(&f.reach_path()) else {
+            panic!("reach store");
+        };
+        let kept = store.peer("srv").expect("route");
+        assert!(
+            !kept.paired && kept.captured_at == 2,
+            "the newer independent route was overwritten"
+        );
+        assert_eq!(
+            f.journal.grant(&id(1)).unwrap().unwrap().state,
+            GrantState::Cancelled
+        );
+        assert!(!f.journal.is_paired("srv"));
     }
 
     #[test]

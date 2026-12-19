@@ -115,6 +115,11 @@ mod live {
                 return 1;
             }
         };
+        if let Some(notice) =
+            crate::adapters::pair_journal::PairJournal::for_workspace(&workspace).legacy_notice()
+        {
+            eprintln!("rustain pair: {notice}");
+        }
         let runtime = tokio::runtime::Handle::current();
         let owner = Arc::new(IpcOwner::new(workspace.clone(), runtime));
         let env = match issuer_env(&workspace, owner) {
