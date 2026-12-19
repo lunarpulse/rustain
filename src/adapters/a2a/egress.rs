@@ -221,7 +221,7 @@ async fn discover_peer(
                 if failures == 0 {
                     tracing::warn!(
                         peer_id = %spec.id,
-                        %error,
+                        category = failure_category(&error),
                         "A2A AgentCard refresh failed; retrying in the background"
                     );
                 } else {

@@ -126,7 +126,6 @@ async fn df189_peer_started_after_the_daemon_receives_one_send_without_restart()
     use rustain::adapters::daemon::protocol::DaemonFrame;
     use rustain::infrastructure::runtime::event_bus::RawEventKind;
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.set_reuseaddr(true).unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let authority = socket.local_addr().unwrap();
     let workspace = Workspace::for_url(&format!("http://{authority}/"));
@@ -135,6 +134,8 @@ async fn df189_peer_started_after_the_daemon_receives_one_send_without_restart()
     let mut daemon = workspace
         .command()
         .env("RUSTAIN_LOG_PATH", log_dir.path().join("rustain.log"))
+        // An inherited RUST_LOG would override the level and could hide the WARN.
+        .env("RUST_LOG", "rustain=warn")
         .args(["daemon", "start", "--foreground"])
         .stdout(Stdio::null())
         .spawn()
@@ -186,6 +187,9 @@ async fn df189_peer_started_after_the_daemon_receives_one_send_without_restart()
         })
         .await;
     reader.detach().await;
+    let seen = host.counts();
+    assert!(seen.get >= 1, "the host served the recovery card GET");
+    assert_eq!(seen.post, 0, "recovery sends nothing");
     host.reset_counts();
 
     let body = "df189 unique body";
@@ -198,7 +202,11 @@ async fn df189_peer_started_after_the_daemon_receives_one_send_without_restart()
         message_type: rustain::domain::models::SemanticMessageType::Unknown,
     }]);
     assert!(stdout.ends_with(&format!("{rows}\n")), "{stdout}");
-    assert_eq!(host.counts().post, 1);
+    assert_eq!(
+        host.counts(),
+        HttpCounts { get: 0, post: 1 },
+        "the send itself neither rediscovers nor repeats"
+    );
     let post: serde_json::Value = serde_json::from_slice(host.posts()[0].body()).unwrap();
     assert_eq!(post["params"]["message"]["parts"][0]["text"], body);
     assert_eq!(daemon.id(), pid, "the same daemon child throughout");

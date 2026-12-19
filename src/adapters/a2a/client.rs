@@ -541,13 +541,6 @@ impl A2aClientAdapter {
     /// Refuse `url` unless it shares the configured origin (scheme, host and
     /// effective port). Recovery only.
     fn require_configured_origin(&self, url: &url::Url) -> Result<(), A2aError> {
-        // Userinfo is refused outright: reqwest turns it into an
-        // `Authorization: Basic` header, i.e. a credential on discovery.
-        if !url.username().is_empty() || url.password().is_some() {
-            return Err(A2aError::UnsafeUrl {
-                reason: "automatic peer recovery refuses URLs carrying credentials".to_owned(),
-            });
-        }
         if url.origin() == self.credential_origin {
             return Ok(());
         }
@@ -588,11 +581,15 @@ impl A2aClientAdapter {
             verify_card_bounded(raw, pinned).await?;
         }
         let card = decode_and_validate(raw)?;
-        if confined {
-            // A card that selects an RPC endpoint on another origin is never
-            // published; a card with no usable endpoint is left to the send
-            // path's own typed refusal.
-            if let Ok(endpoint) = super::endpoint::resolve_jsonrpc_endpoint(&card) {
+        // A card that selects a credential-bearing RPC endpoint is never
+        // published (boot or recovery); recovery additionally confines the
+        // endpoint to the configured origin. A card with no usable endpoint is
+        // left to the send path's own typed refusal.
+        if let Ok(endpoint) = super::endpoint::resolve_jsonrpc_endpoint(&card) {
+            if let Ok(selected) = url::Url::parse(endpoint.url()) {
+                reject_userinfo(&selected)?;
+            }
+            if confined {
                 let endpoint = parse_and_validate_url(endpoint.url())?;
                 self.require_configured_origin(&endpoint)?;
             }
@@ -719,7 +716,20 @@ pub(crate) fn parse_and_validate_url(raw: &str) -> Result<url::Url, A2aError> {
     Ok(url)
 }
 
+/// Userinfo is a credential channel: reqwest turns it into an
+/// `Authorization: Basic` header on whatever the URL reaches. Refused for
+/// every request the client builds.
+fn reject_userinfo(url: &url::Url) -> Result<(), A2aError> {
+    if url.username().is_empty() && url.password().is_none() {
+        return Ok(());
+    }
+    Err(A2aError::UnsafeUrl {
+        reason: "URLs carrying credentials are refused".to_owned(),
+    })
+}
+
 fn validate_url(url: &url::Url) -> Result<(), A2aError> {
+    reject_userinfo(url)?;
     let host = url.host().ok_or_else(|| A2aError::UnsafeUrl {
         reason: "URL has no host".to_owned(),
     })?;
@@ -825,5 +835,35 @@ mod tests {
             crate::adapters::a2a::error::A2aError::CredentialOutOfScope { .. }
         ));
         assert!(!hook_ran.load(Ordering::Relaxed));
+    }
+
+    /// S4 — the RPC POST validator refuses userinfo before any connection.
+    #[tokio::test]
+    async fn df189_an_rpc_post_to_a_userinfo_url_dials_nothing() {
+        use crate::adapters::a2a::test_fixtures::PeerFixture;
+        let target = PeerFixture::plaintext().await;
+        let spec = A2aPeerSpec::new(
+            "scoped",
+            RedactedUrl::from(target.origin.as_str()),
+            A2aPeerSource::Workspace,
+        );
+        let adapter = A2aClientAdapter::new(&spec, None).expect("adapter composes");
+        let request = crate::adapters::a2a::jsonrpc::JsonRpcRequest::new(
+            1,
+            crate::adapters::a2a::ITEMS_RETRACT_METHOD,
+            serde_json::json!({ "itemId": "ri_x" }),
+        );
+        let url = target.origin.replacen("://", "://operator:hunter2@", 1);
+
+        let error = adapter
+            .post_jsonrpc(&url, &request)
+            .await
+            .expect_err("credential-bearing endpoints are refused");
+
+        assert!(matches!(
+            error,
+            crate::adapters::a2a::error::A2aError::UnsafeUrl { .. }
+        ));
+        assert_eq!(target.accepted_connections(), 0);
     }
 }
