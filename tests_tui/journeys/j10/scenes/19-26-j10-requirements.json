@@ -1863,13 +1863,23 @@
       "negatives": [
         {
           "persona": "lena-po",
-          "key": "withheld_state_not_painted_for_minimal_member",
+          "key": "withheld_state_not_painted_in_minimal_members_entry",
           "kind": "painted",
           "expect": {
-            "op": "absent",
-            "arg": "yuki-dev PAY-9 received"
+            "op": "absent_any",
+            "arg": [
+              "received",
+              "acknowledged",
+              "State",
+              "state"
+            ]
           },
-          "derive": null,
+          "derive": {
+            "member_entry": {
+              "start": "yuki-dev PAY-9",
+              "end": "aisha-dev no status"
+            }
+          },
           "screens": [
             "lena-po/act4-board-bottom"
           ]
@@ -2807,14 +2817,11 @@
           "key": "aggregate_ack_time_summary_equals_consented",
           "kind": "painted",
           "expect": {
-            "op": "equals",
-            "arg": [
-              "<1m",
-              4
-            ]
+            "op": "equals"
           },
           "derive": {
-            "retro_parse": "ack"
+            "retro_parse": "ack",
+            "against": "ack"
           },
           "screens": [
             "lena-po/res-board-bottom"
@@ -2825,17 +2832,11 @@
           "key": "aggregate_received_counts_equal_consented",
           "kind": "painted",
           "expect": {
-            "op": "equals",
-            "arg": {
-              "architecture_update": 1,
-              "design_update": 2,
-              "scope_change": 1,
-              "status_request": 2,
-              "story_assignment": 7
-            }
+            "op": "equals"
           },
           "derive": {
-            "retro_parse": "received"
+            "retro_parse": "received",
+            "against": "received"
           },
           "screens": [
             "lena-po/res-board-bottom"
@@ -2846,14 +2847,11 @@
           "key": "aggregate_reply_time_summary_equals_consented",
           "kind": "painted",
           "expect": {
-            "op": "equals",
-            "arg": [
-              "<1m",
-              1
-            ]
+            "op": "equals"
           },
           "derive": {
-            "retro_parse": "timing"
+            "retro_parse": "timing",
+            "against": "timing"
           },
           "screens": [
             "lena-po/res-board-bottom"
@@ -2929,7 +2927,8 @@
                 {
                   "type": "retro"
                 },
-                "human-decided"
+                "human-decided",
+                false
               ]
             ]
           },
@@ -2938,7 +2937,8 @@
               "marker": "J10-RETRO",
               "fields": [
                 "kind",
-                "send_authorization"
+                "send_authorization",
+                "retro_data"
               ]
             }
           },

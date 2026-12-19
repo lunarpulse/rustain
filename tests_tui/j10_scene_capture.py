@@ -532,10 +532,25 @@ def quoted_rows(screen: str) -> list[str]:
     return [line[2:].rstrip().rstrip("│").strip() for line in screen.splitlines() if line.startswith("││")]
 
 
-def reviewed_body(screens: list[str]) -> str:
-    """Wrapped rows are joined with one space; spaces inside rows are kept, so word boundaries must match."""
-    merged = merge_pages([quoted_rows(screen) for screen in screens])
-    return " ".join(" ".join(merged).split())
+def reviewed_matches(screens: list[str], body: str) -> bool:
+    """The quoted review rows, in order, spell the approved body. Terminal wrapping may drop one space at a row
+    break or split a word only where the row is full width; spaces inside rows must match exactly."""
+    rows_ = merge_pages([quoted_rows(screen) for screen in screens])
+    expected = " ".join(body.split())
+    width = max((len(r) for r in rows_), default=0)
+    pos = 0
+    for index, row in enumerate(rows_):
+        if not row:
+            continue
+        if expected[pos:pos + len(row)] != row:
+            return False
+        pos += len(row)
+        if index + 1 < len(rows_):
+            if expected[pos:pos + 1] == " ":
+                pos += 1
+            elif len(row) < width - 2:
+                return False   # a word may be split only by a full-width row
+    return pos == len(expected)
 
 
 def viewed_ids(text: str) -> list[str]:
@@ -720,7 +735,7 @@ class Scene:
             tui.send("\x1b[6~")
             time.sleep(0.15)
         # The quoted rows of the review, in order and normalised only for terminal wrapping, ARE the approved body.
-        assert reviewed_body(pages) == " ".join(body.split()), f"review shows a different body:\n{reviewed_body(pages)}"
+        assert reviewed_matches(pages, body), f"review shows a different body:\n{merge_pages([quoted_rows(x) for x in pages])}"
         tui.send("\x1b")
         wait(lambda: "Awaiting your decision" in tui.get_screen_text() and "[Esc] Back" not in tui.get_screen_text(),
              tui.get_screen_text, 30)

@@ -1,0 +1,24 @@
+│   Response mode: notify-and-wait│
+│   Notification urgency: immediate│
+│   Peers:│
+│   - aisha-dev│
+│   (1220fad3b2a82228b6e99340a0e9368f2d16c2db98acff90731cae4f85b091e4ad29):│
+│   not granted│
+│   - jun-dev│
+│   (1220a8d860405806a8415ffd7a1c107ab9b08c8792963af9753f9b04891a9edd6558):│
+│   not granted│
+│   - marcus-arch│
+│   (12205117686d2eb0ddb86d83022803e7d7324968ef3cb0b6d7c9739e354b0b78dc45):│
+│   not granted│
+│   - nina-ux│
+│   (12205bd2c8e320f813036c54f18c0490654a3a8761f22c8c2769cb9c6ea21ebf5430):│
+│   not granted│
+│   - sami-qa│
+│   (1220ba8829f3c13823
+│   (1220f2833884ac362c1a64984f3f4cffbee0ca4994374c3bb2f375dd57fccb806f7a):│
+│   not granted│
+^X l Messages
+ (daemon) │ attached │ Normal │ Ready                        ^X d detach ^X menu
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

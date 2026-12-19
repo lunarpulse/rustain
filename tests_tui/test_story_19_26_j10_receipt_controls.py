@@ -298,13 +298,15 @@ def test_painted_claim_without_a_designated_screen_is_rejected(copy):
     assert any("act4-status" in p and "pinned kind, predicate or derivation" in p for p in J10.check_receipt(copy))
 
 
+def _rows(*lines):
+    return ["\n".join("\u2502\u2502 " + line for line in lines)]
+
+
 def test_preview_with_an_extra_quoted_row_is_not_the_approved_body():
     body = "line one\nline two wraps\nacross rows"
-    screens = ["\n".join(["\u250c frame", "\u2502\u2502 line one", "\u2502\u2502 line two wraps", "\u2502\u2502 across rows"]),]
-    assert J10.reviewed_body(screens) == "line one line two wraps across rows"
-    screens = ["\n".join(["\u2502\u2502 Do not approve", "\u2502\u2502 line one", "\u2502\u2502 line two wraps", "\u2502\u2502 across rows"])]
-    assert J10.reviewed_body(screens) != "line one line two wraps across rows"
-    assert J10.reviewed_body(["\u2502\u2502 line one\n\u2502\u2502 line two", "\u2502\u2502 line two\n\u2502\u2502 wraps"]) == "line one line two wraps"
+    assert J10.reviewed_matches(_rows("line one", "line two wraps", "across rows"), body)
+    assert not J10.reviewed_matches(_rows("Do not approve", "line one", "line two wraps", "across rows"), body)
+    assert J10.reviewed_matches(_rows("line one", "line two") + _rows("line two", "wraps", "across rows"), body)
 
 
 def test_policy_decision_must_join_the_delivered_task(copy):
@@ -332,8 +334,13 @@ def test_verdict_claims_no_unattested_build_revision(copy):
 
 
 def test_wrapped_rows_join_with_a_space_but_words_do_not_merge():
-    assert J10.reviewed_body(["\u2502\u2502 payment", "\u2502\u2502 timeout"]) == "payment timeout"
-    assert J10.reviewed_body(["\u2502\u2502 paymenttimeout"]) != "payment timeout"
+    tail = "filler filler filler filler"
+    assert J10.reviewed_matches(_rows("payment", "timeout", tail), "payment timeout " + tail)
+    assert not J10.reviewed_matches(_rows("payment", "timeout", tail), "paymenttimeout " + tail)
+    assert not J10.reviewed_matches(_rows("paymenttimeout", tail), "payment timeout " + tail)
+    # A full-width row may split a word at the terminal edge; a short row may not.
+    assert J10.reviewed_matches(_rows("aaaaaaaaaa sav", "ed x"), "aaaaaaaaaa saved x")
+    assert not J10.reviewed_matches(_rows("aaa sav", "ed x", "bbbbbbbbbbbbbbbbbbbb"), "aaa saved x bbbbbbbbbbbbbbbbbbbb")
 
 
 def test_decline_reply_carrying_data_is_rejected(copy):
