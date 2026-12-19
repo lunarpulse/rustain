@@ -199,7 +199,9 @@ mod live {
                                 }
                             }
                             "n" | "no" => {
-                                session.send(Command::No);
+                                if let PairStage::Comparing { decision, .. } = view.stage {
+                                    session.send(Command::No { decision });
+                                }
                             }
                             _ => {}
                         }

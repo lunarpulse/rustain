@@ -671,6 +671,14 @@ async fn run_cli_via_owner(
             writeln!(out, "{reason}")?;
             anyhow::bail!("peer command refused before anything was sent");
         }
+        // Only a pairing's own proof probe is answered this way; no CLI verb asks it.
+        Ok(PeerOwnerOutcome::Proved { .. }) => {
+            writeln!(
+                out,
+                "The running daemon answered unexpectedly. Nothing is claimed about the peer."
+            )?;
+            anyhow::bail!("peer command did not complete");
+        }
         Err(OwnerCallError::NoDaemon) => {
             writeln!(out, "{}", probe::no_owner_text())?;
             anyhow::bail!("peer command refused: no running transport owner");
@@ -887,6 +895,125 @@ impl TransportOwner {
         }
     }
 
+    /// The live probe-only grant of `ceremony`, read from the journal now.
+    async fn proving_grant(
+        &self,
+        ceremony: crate::domain::services::pairing::CeremonyId,
+    ) -> Option<crate::domain::services::pairing::Grant> {
+        let workspace = self.workspace.clone();
+        tokio::task::spawn_blocking(move || {
+            PairJournal::for_workspace(&workspace)
+                .proving_grant(&ceremony)
+                .ok()
+                .flatten()
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Probe the peer of a **probe-only** pairing grant (RR-262-32/34).
+    ///
+    /// What may be probed comes from the journal's grant for this exact ceremony, not
+    /// from the roster or the saved routes: the peer is in neither yet. The live route
+    /// is staged from the grant's own key and relay, the reply must verify against
+    /// that key, and it must have travelled over that relay; the grant is read again
+    /// afterwards, so a revoke, expiry or replacement while the probe ran proves
+    /// nothing. What comes back names the grant it was proved for.
+    async fn pair_probe(&self, ceremony: &str, peer: &str, generation: u64) -> PeerOwnerOutcome {
+        use crate::adapters::cli::peer::probe::{ProbeReport, probe_text};
+        use crate::adapters::iroh::ProbeFailure;
+
+        let refuse = |reason: &str| PeerOwnerOutcome::Refused {
+            reason: reason.to_owned(),
+        };
+        let Some(id) = hex::decode(ceremony)
+            .ok()
+            .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
+            .map(crate::domain::services::pairing::Hex)
+        else {
+            return refuse("That is not a pairing ceremony. Nothing was sent.");
+        };
+        let Some(grant) = self.proving_grant(id).await else {
+            return refuse(
+                "No live pending pairing matches that request (it ended, expired or was \
+                 revoked). Nothing was sent.",
+            );
+        };
+        if grant.remote != peer || grant.generation != generation {
+            return refuse("The request does not match the pending pairing. Nothing was sent.");
+        }
+        let (Some(relay), Ok(peer_id)) = (grant.relay.as_deref(), PeerId::parse(&grant.remote))
+        else {
+            return refuse(
+                "The pending pairing names no relay to probe through. Nothing was sent.",
+            );
+        };
+        let address = match crate::adapters::iroh::relay_only_address(&grant.key.0, relay) {
+            Ok(address) => address,
+            Err(error) => return refuse(&format!("The pending route is unusable ({error}).")),
+        };
+        let wanted = crate::domain::services::peer_reach_filter::relay_urls_of(&address);
+        {
+            let _reconcile = self.reconcile.lock().await;
+            if self.transport.route_relays(&peer_id) != wanted
+                && let Err(error) = self.ensure_route(&peer_id, &address, true).await
+            {
+                return PeerOwnerOutcome::Rendered {
+                    text: probe_text(
+                        &grant.alias,
+                        &ProbeReport::Unreachable {
+                            reason: error.to_string(),
+                        },
+                    ),
+                    failed: true,
+                };
+            }
+        }
+        // From here this host answers the peer's own probe too (once; a no-op after).
+        self.transport.set_probe_gate(std::sync::Arc::new(
+            crate::adapters::iroh::WorkspaceProbeGate::new(self.workspace.clone()),
+        ));
+        let report = match self.transport.probe(&peer_id).await {
+            Ok(outcome) => match outcome.path {
+                crate::domain::models::PathObservation::Relayed { host }
+                    if wanted.contains(&host) =>
+                {
+                    // The grant must still be the one that was probed for.
+                    let still = self.proving_grant(id).await;
+                    if still.as_ref().is_some_and(|now| {
+                        now.remote == grant.remote && now.generation == generation
+                    }) {
+                        return PeerOwnerOutcome::Proved {
+                            ceremony: ceremony.to_owned(),
+                            peer: grant.remote,
+                            relay: host,
+                            generation,
+                            rtt_ms: u64::try_from(outcome.rtt.as_millis()).unwrap_or(u64::MAX),
+                        };
+                    }
+                    return refuse(
+                        "The pending pairing ended while the probe ran, so it proves nothing.",
+                    );
+                }
+                path => ProbeReport::OffRoute {
+                    expected: wanted.join(", "),
+                    path,
+                },
+            },
+            Err(ProbeFailure::NotAdmitted) => ProbeReport::NotAdmitted,
+            Err(ProbeFailure::Busy) => ProbeReport::Busy,
+            Err(ProbeFailure::Outstanding) => ProbeReport::Outstanding,
+            Err(ProbeFailure::NoReply) => ProbeReport::NoReply,
+            Err(ProbeFailure::Mismatch) => ProbeReport::Mismatch,
+            Err(ProbeFailure::Unreachable(reason)) => ProbeReport::Unreachable { reason },
+        };
+        PeerOwnerOutcome::Rendered {
+            text: probe_text(&grant.alias, &report),
+            failed: true,
+        }
+    }
+
     async fn ping(&self, alias: &str, count: u32, interval_ms: u64) -> PeerOwnerOutcome {
         if count == 0 || count > OWNER_MAX_PING_COUNT || interval_ms > OWNER_MAX_INTERVAL_MS {
             return PeerOwnerOutcome::Refused {
@@ -946,7 +1073,9 @@ impl crate::adapters::daemon::server::PeerOwnerPort for TransportOwner {
 
     async fn handle(&self, request: PeerOwnerRequest) -> PeerOwnerOutcome {
         let pool = match request {
-            PeerOwnerRequest::Probe { .. } | PeerOwnerRequest::Ping { .. } => &self.slots,
+            PeerOwnerRequest::Probe { .. }
+            | PeerOwnerRequest::Ping { .. }
+            | PeerOwnerRequest::PairProbe { .. } => &self.slots,
             PeerOwnerRequest::StageRoute { .. } | PeerOwnerRequest::RemoveRoute { .. } => {
                 &self.control
             }
@@ -960,6 +1089,11 @@ impl crate::adapters::daemon::server::PeerOwnerPort for TransportOwner {
         };
         match request {
             PeerOwnerRequest::Probe { alias } => self.probe(&alias).await,
+            PeerOwnerRequest::PairProbe {
+                ceremony,
+                peer,
+                generation,
+            } => self.pair_probe(&ceremony, &peer, generation).await,
             PeerOwnerRequest::Ping {
                 alias,
                 count,
@@ -2978,6 +3112,72 @@ mod owner_tests {
             PeerOwnerOutcome::Rendered { text, failed } => (text, failed),
             other => panic!("expected rendered text, got {other:?}"),
         }
+    }
+
+    /// RR-262-32/34: the proof probe is for a **live probe-only grant** and for the exact
+    /// peer and generation it records. An unknown or merely pending ceremony, a request
+    /// naming another peer or generation, and a grant that has ended are all refused
+    /// before anything is staged or sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_proof_probe_needs_a_live_probe_only_grant_that_matches_the_request() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            use crate::domain::services::pairing::Hex;
+            let a = host(1).await;
+            let owner = a.owner(1);
+            let journal = PairJournal::for_workspace(a.dir.path());
+            let key = Hex(signing(2).verifying_key().to_bytes());
+            let b_id = pin(2).peer_id().expect("peer id");
+            let ceremony = Hex([7_u8; 16]);
+            let ask =
+                |ceremony: &Hex<16>, peer: &str, generation: u64| PeerOwnerRequest::PairProbe {
+                    ceremony: hex::encode(ceremony.0),
+                    peer: peer.to_owned(),
+                    generation,
+                };
+            let refused = |outcome: PeerOwnerOutcome| match outcome {
+                PeerOwnerOutcome::Refused { reason } => reason,
+                other => panic!("expected a refusal, got {other:?}"),
+            };
+            // No such ceremony.
+            let reason = refused(owner.handle(ask(&ceremony, b_id.as_str(), 0)).await);
+            assert!(reason.contains("No live pending pairing"), "{reason}");
+            // Recorded, but not yet probe-only (the local yes and both votes are pending).
+            journal
+                .begin_pending_routed(
+                    ceremony,
+                    "agent-b",
+                    key,
+                    Some("https://relay.example/".to_owned()),
+                )
+                .expect("pending");
+            let reason = refused(owner.handle(ask(&ceremony, b_id.as_str(), 0)).await);
+            assert!(reason.contains("No live pending pairing"), "{reason}");
+            // Probe-only, but the request names another peer or generation.
+            let grant = journal
+                .begin_proving(&ceremony)
+                .expect("proving")
+                .expect("roster accepts");
+            let other = pin(9).peer_id().expect("peer id");
+            for (peer, generation) in [
+                (other.as_str().to_owned(), grant.generation),
+                (b_id.as_str().to_owned(), grant.generation + 1),
+            ] {
+                let reason = refused(owner.handle(ask(&ceremony, &peer, generation)).await);
+                assert!(reason.contains("does not match"), "{reason}");
+            }
+            assert!(!a.transport.has_route(&b_id), "nothing was staged");
+            // The grant ended: the same, correct request is refused.
+            journal.cancel(&ceremony).expect("end");
+            let reason = refused(
+                owner
+                    .handle(ask(&ceremony, b_id.as_str(), grant.generation))
+                    .await,
+            );
+            assert!(reason.contains("No live pending pairing"), "{reason}");
+            assert!(!a.transport.has_route(&b_id));
+        })
+        .await
+        .expect("the test must finish in bounded time");
     }
 
     /// SEC-B-09: stage/remove reconcile durable state. An alias with no confirmed

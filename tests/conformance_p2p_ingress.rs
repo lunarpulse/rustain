@@ -445,6 +445,70 @@ async fn allowlist_removal_refuses_the_next_frame_on_the_same_open_connection() 
     server.shutdown().await.expect("shutdown server");
 }
 
+/// Story 26.2 RR-262-32: after both votes the peer is only *probe-only*. Its key is in
+/// no pin set, so ordinary inbound admission refuses its frames (the very frame that
+/// is accepted once matching evidence promoted the grant); a probe-only grant admits
+/// nothing but a probe.
+#[tokio::test]
+async fn a_probe_only_pairing_grant_admits_no_frame_until_it_is_promoted() {
+    use rustain::adapters::pair_journal::PairJournal;
+    use rustain::domain::services::pairing::{GrantState, Hex, Proof};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_allowlist_pins(tmp.path(), &[]);
+    let (ingress, frames, consumer, _domain_rx) = hermetic_ingress(tmp.path());
+    let signer = AgentSigner::from_signing_key(signing_key(23));
+    let peer = signer.identity().peer_id.clone();
+    let journal = PairJournal::for_workspace(tmp.path());
+    let ceremony = Hex([1_u8; 16]);
+    journal
+        .begin_pending(
+            ceremony,
+            "client-23",
+            Hex(signing_key(23).verifying_key().to_bytes()),
+        )
+        .expect("pending");
+    let grant = journal
+        .begin_proving(&ceremony)
+        .expect("proving")
+        .expect("the roster accepts the peer");
+    assert!(
+        journal.proving_peer(&peer),
+        "control: the probe path knows it"
+    );
+
+    let frame = signed_envelope(&signer, 1, Vec::new(), "probe-only", "while probe-only");
+    frames
+        .send(inbound(frame.clone(), &peer))
+        .await
+        .expect("queue frame");
+    assert!(
+        matches!(
+            ingress.accept_next().await,
+            Err(PeerIngressError::Transport(_))
+        ),
+        "a probe-only grant admitted a frame"
+    );
+    assert!(consumer.bodies().await.is_empty(), "nothing was delivered");
+
+    // Matching evidence promotes it; the same frame is then an ordinary pinned peer's.
+    let promoted = journal
+        .promote(&Proof {
+            ceremony,
+            peer: grant.remote.clone(),
+            relay: String::new(),
+            generation: grant.generation,
+        })
+        .expect("promote");
+    assert_eq!(promoted, GrantState::Committed);
+    frames
+        .send(inbound(frame, &peer))
+        .await
+        .expect("queue frame");
+    assert_eq!(ingress.accept_next().await.expect("admitted"), 1);
+    assert_eq!(consumer.bodies().await.as_slice(), &["while probe-only"]);
+}
+
 #[test]
 fn p2p_listen_config_requests_listener() {
     let tmp = tempfile::tempdir().expect("tempdir");

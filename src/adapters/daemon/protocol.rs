@@ -1110,6 +1110,20 @@ pub enum PeerOwnerRequest {
     StageRoute { alias: String },
     /// Drop the route and any warm connection of a peer whose pin was removed.
     RemoveRoute { peer: String },
+    /// Probe the peer of a **probe-only** pairing grant (RR-262-32/34). The owner
+    /// reads the grant from the pairing journal (never from the roster or the saved
+    /// routes), stages a live route from it, probes, and answers [`PeerOwnerOutcome::Proved`]
+    /// only for a reply that verified against that key over that grant's relay. The
+    /// caller names the grant's `peer` and `generation`; a request that does not
+    /// match the stored grant is refused.
+    PairProbe {
+        /// The ceremony's ID (hex).
+        ceremony: String,
+        /// The peer identity the grant names.
+        peer: String,
+        /// The grant generation the caller holds.
+        generation: u64,
+    },
 }
 
 /// The answer to a [`ClientFrame::PeerOwner`].
@@ -1126,6 +1140,21 @@ pub enum PeerOwnerOutcome {
     Done,
     /// Nothing was sent; `reason` is the operator-ready line.
     Refused { reason: String },
+    /// A [`PeerOwnerRequest::PairProbe`] was answered by the granted key over the
+    /// granted relay: what was proved, for the grant it was made for.
+    #[serde(rename_all = "camelCase")]
+    Proved {
+        /// The ceremony's ID (hex).
+        ceremony: String,
+        /// The peer identity whose signed reply verified.
+        peer: String,
+        /// The canonical relay URL the reply travelled over.
+        relay: String,
+        /// The grant generation the probe was made under.
+        generation: u64,
+        /// The measured round trip, in milliseconds.
+        rtt_ms: u64,
+    },
 }
 
 /// The outcome of a [`ClientFrame::PeerShare`] (Story 18.4a).

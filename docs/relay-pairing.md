@@ -112,23 +112,34 @@ Story 26.2, not the two-machine target):
    the paste and never opens a pairing.
 3. Both screens show the same **three words** (derived by each end itself from the
    signed exchange). Compare them in another channel. `y` says they match, `n` that
-   they differ; keys count 500 ms after the words are drawn, and an answer belongs to
-   the comparison it was made for (a late answer from an earlier one counts for nothing). `Esc` is *Later*: the frame
+   they differ; keys count 500 ms after the words are drawn, and a yes **and** a no belong to
+   the comparison they were made for (a late answer from an earlier one counts for nothing). `Esc` is *Later*: the frame
    closes, the pairing stays counted in *Needs you* until its ten minutes end, and the
    draft stays. After `n` the screen says only `Cancellation requested`; it says
    `Pairing cancelled. Nothing was trusted and the link is used up.` only when the
    registrar acknowledged the abort before any decision.
 4. When both said yes, each end verifies both signed votes itself and that the
    ceremony is its own (its key, the link's issuer, the contacted relay, its own
-   commitment), saves the pin and a route that names the agreed relay, composes its
-   peer transport in place if the daemon had none (no restart, no roster edit), and
-   measures one round trip through the relay. Until that round trip is answered the
-   pin is provisional: if the daemon, the route or the probe fails, this machine
-   removes it again and says the pairing did not finish (the peer may still list this
-   machine; revoke it there with `rustain peer revoke`). Only a measured pairing says
-   it is currently admitted. A non-modal receipt names the peer, relay, round trip,
-   words and where to revoke (`rustain peer revoke <alias>`; a Mission Control roster
-   `R` is 26.5's).
+   commitment). From then the peer is **not trusted yet**: this machine records a
+   durable, expiring *probe-only* grant (about 90 seconds) that lives outside the
+   roster. It is in no pin set, no saved route, no admission check for messages and
+   nothing the conversation reads; its only effect is that the peer may be answered a
+   liveness probe. This machine composes its peer transport in place if the daemon
+   had none (no restart, no roster edit), and probes the peer through the agreed
+   relay. Only when the peer's signed answer arrives, from **that key**, over **that
+   relay**, for **that ceremony and generation**, are the route and the pin written
+   (together, under the roster lock) and the pair called *currently admitted*. If the
+   daemon, the relay or the probe fails, or the grant expires, nothing was ever
+   trusted: the pending grant is ended (only that grant: a pin or route you made
+   yourself, even for the same peer, is never touched) and the screen says the pairing
+   did not finish. When this machine cannot record that the pending grant ended, the
+   screen says the cleanup is **unresolved** and what to check; the grant answers
+   probes only and lapses by itself. A crash anywhere in this window leaves no pin and
+   no route, and recovery ends the grant instead of finishing it. The peer may still
+   list this machine; revoke it there with `rustain peer revoke`. A non-modal receipt
+   names the peer, relay, round trip, words, the proved key, the relay the answer took
+   and the generation, and where to revoke (`rustain peer revoke <alias>`; a Mission
+   Control roster `R` is 26.5's).
 
 The control centre's peer label is `agent-<first 8 hex of its key>`: derived locally,
 never taken from the link, always unverified. Both ends need a running `rustain daemon`
@@ -150,13 +161,17 @@ peer both go through the running daemon (read-only local connection, no writer
 lease, no second endpoint); with no daemon running nothing is sent. The daemon
 bounds a paired `peer ping` to 1-1000 frames, at most 10 minutes apart, and runs at
 most four owner requests at once. A probe is answered at most four times a second
-per peer, and only for a peer that is pinned at that moment. A host that has never
-paired has no probe responder until its first pairing is staged.
+per peer, and only for a peer that is pinned at that moment, or whose pairing is
+probe-only and unexpired (a pairing waiting for its proof answers the probe and
+nothing else; a message from such a peer is refused like any stranger's). A host that
+has never paired has no probe responder until its first pairing is under way.
 
 Which requests the daemon serves, and how far it will go:
 
 - Only this host's own identity key may drive it. Being able to reach the local
-  socket is not enough.
+  socket is not enough, and the same holds for the pairing frames of an attached
+  writer: a client that attached with another key is shown one bit (*a pairing waits*),
+  never the words, and cannot vote.
 - A paired peer's route comes from the route the pairing saved. A revoke removes the
   pin **and** that saved route in one step, so putting the same alias and key back
   by hand does not bring the route back. If the saved routes cannot be read in a

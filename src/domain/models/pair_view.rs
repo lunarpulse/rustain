@@ -60,6 +60,13 @@ pub struct PairReceipt {
     pub rtt_ms: u64,
     /// The words both sides confirmed.
     pub words: PairWords,
+    /// The peer identity whose signed probe answer was verified (the key that was
+    /// proved, not the one the registrar presented).
+    pub peer_key: String,
+    /// The canonical relay URL the proving answer travelled over.
+    pub proved_relay: String,
+    /// The grant generation the proof was made and promoted under.
+    pub generation: u64,
 }
 
 /// How a pairing ended without completing, or completed without reach.
@@ -94,9 +101,15 @@ pub enum PairEnding {
     /// The cancel got no answer (or the relay no longer knows the ceremony): the
     /// pairing may still be live or decided.
     Unknown,
-    /// Both confirmed, but this machine could not show the peer admitted through
-    /// the relay, so it kept nothing: the grant was provisional and was withdrawn.
-    NotReached { detail: String },
+    /// Both confirmed, but this machine could not show the peer answer through the
+    /// relay, so the peer was never trusted: the grant was probe-only and ended.
+    /// `unresolved`: this machine could not record that it ended (the detail says
+    /// what to check).
+    NotReached {
+        detail: String,
+        #[serde(default)]
+        unresolved: bool,
+    },
     /// A failure with its own sentence (a write that was refused, no entropy).
     Failed { detail: String },
 }
@@ -258,10 +271,16 @@ impl PairEnding {
                  live or already decided. This machine pinned nothing. Check `rustain peer \
                  list` on {peer} and revoke this machine there if it is listed."
             ),
-            Self::NotReached { detail } => format!(
-                "Pairing did not finish: both of you confirmed, but this machine could not show \
-                 {peer} admitted through the relay, so it kept nothing. {detail} If {peer} lists \
-                 this machine, revoke it there (`rustain peer revoke`), or ask for a new link."
+            Self::NotReached { detail, unresolved } => format!(
+                "Pairing did not finish: both of you confirmed, but {peer} did not answer a \
+                 probe through the relay, so this machine trusted it with nothing. {detail} {} If \
+                 {peer} lists this machine, revoke it there (`rustain peer revoke`), or ask for \
+                 a new link.",
+                if *unresolved {
+                    "Cleanup is unresolved on this machine."
+                } else {
+                    "Cleanup is complete."
+                }
             ),
             Self::Failed { detail } => {
                 format!("Pairing did not complete: {detail} Nothing was trusted.")
@@ -318,6 +337,28 @@ mod tests {
         assert_eq!(
             PairEnding::PeerDeclined.statement("srv"),
             "srv did not confirm. Nothing was trusted."
+        );
+    }
+
+    /// RR-262-33: a cleanup that could not be recorded is never reported as "it kept
+    /// nothing"; one that was recorded says so.
+    #[test]
+    fn an_unresolved_cleanup_is_never_reported_as_complete() {
+        let done = PairEnding::NotReached {
+            detail: "No answer.".into(),
+            unresolved: false,
+        }
+        .statement("srv");
+        let open = PairEnding::NotReached {
+            detail: "No answer. Check `rustain peer list`.".into(),
+            unresolved: true,
+        }
+        .statement("srv");
+        assert!(done.contains("Cleanup is complete."), "{done}");
+        assert!(open.contains("Cleanup is unresolved"), "{open}");
+        assert!(
+            !open.contains("complete") && !open.contains("kept nothing"),
+            "{open}"
         );
     }
 

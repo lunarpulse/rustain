@@ -39,7 +39,8 @@ pub trait PairControl: Send {
     /// Read `token` and start presenting it. A refusal means nothing was claimed.
     fn open(&mut self, token: &str) -> Result<(), PairEnding>;
     /// The person's answer; `false` when it could not be handed on.
-    /// `decision` is the token of the comparison the answer is for (0 for a `no`).
+    /// `decision` is the token of the comparison the answer is for (0 when no
+    /// comparison is on screen, the only case in which a `no` names none).
     fn vote(&mut self, yes: bool, decision: u64) -> bool;
     /// A new view since the last call, if one arrived (`Some(None)`: nothing is
     /// pending). Hosts whose updates arrive as frames return `None` always.
@@ -293,10 +294,9 @@ pub fn answer(state: &mut TuiState, yes: bool) {
         Some(PairStage::Comparing { decision, .. }) => *decision,
         _ => 0,
     };
-    state
-        .pair
-        .outbox
-        .push_back((yes, if yes { decision } else { 0 }));
+    // Both answers name the comparison on screen (zero before there is one): a
+    // delayed *no* is as stale as a delayed *yes*.
+    state.pair.outbox.push_back((yes, decision));
     // The frame answers at once about what this side did and claims nothing more:
     // `y` waits for the peer, `n` is only a request (CC-15).
     if let Some(PairStage::Comparing { voted, .. }) = state.pair.view.as_mut().map(|v| &mut v.stage)
@@ -836,6 +836,9 @@ mod tests {
             relay: "relay.example".into(),
             rtt_ms: 84,
             words: ["amber".into(), "fox".into(), "river".into()],
+            peer_key: "peer-key".into(),
+            proved_relay: "https://relay.example/".into(),
+            generation: 1,
         };
         script.lock().views.push_back(Some(PairView {
             issuer: false,

@@ -22,17 +22,16 @@ use ed25519_dalek::SigningKey;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
-use crate::adapters::cli::peer::probe::reached_rtt_ms;
 use crate::adapters::cli::relay::pair_local::process_scope;
 use crate::adapters::daemon::protocol::{PeerOwnerOutcome, PeerOwnerRequest};
 use crate::adapters::daemon::server::PeerOwnerPort;
 use crate::adapters::pair_rendezvous::Rendezvous;
 use crate::adapters::pair_session::{
-    Command, OwnerPort, OwnerProbe, OwnerStep, Session, SessionEnv, relay_label,
+    Command, OwnerPort, OwnerProof, ProofRequest, Session, SessionEnv, relay_label,
 };
 use crate::adapters::pair_tls::TlsScope;
 use crate::adapters::pair_wire::{LinkError, PairLink, canonical_origin};
-use crate::domain::models::{PairEnding, PairView, RelayConfigState, RelayMode};
+use crate::domain::models::{PairEnding, PairView, PeerId, RelayConfigState, RelayMode};
 use crate::infrastructure::runtime::peer_bridge::{OwnerCallError, owner_call};
 
 /// This host's identity key, the same one the peer transport signs with.
@@ -122,30 +121,48 @@ fn env_for(
     })
 }
 
-fn step_of(outcome: Result<PeerOwnerOutcome, OwnerCallError>) -> OwnerStep {
-    match outcome {
-        Ok(PeerOwnerOutcome::Done) => OwnerStep::Done,
-        Ok(PeerOwnerOutcome::Refused { reason }) => OwnerStep::Refused(reason),
-        Ok(PeerOwnerOutcome::Rendered { text, .. }) => OwnerStep::Refused(text),
-        Err(OwnerCallError::NoDaemon) => OwnerStep::NoOwner,
-        Err(OwnerCallError::Failed(reason)) => OwnerStep::Refused(reason),
+fn request_of(request: &ProofRequest) -> PeerOwnerRequest {
+    PeerOwnerRequest::PairProbe {
+        ceremony: hex::encode(request.ceremony.0),
+        peer: request.peer.clone(),
+        generation: request.generation,
     }
 }
 
-fn probe_of(outcome: Result<PeerOwnerOutcome, OwnerCallError>) -> OwnerProbe {
+/// The owner's answer as evidence: a proof is accepted only when it names the very
+/// ceremony, peer and generation that were asked about (the journal checks the stored
+/// grant again at promotion); every other answer is "not yet", with its words.
+fn proof_of(
+    request: &ProofRequest,
+    outcome: Result<PeerOwnerOutcome, OwnerCallError>,
+) -> OwnerProof {
     match outcome {
-        Ok(PeerOwnerOutcome::Rendered {
-            text,
-            failed: false,
-        }) => match reached_rtt_ms(&text) {
-            Some(rtt_ms) => OwnerProbe::Reached { rtt_ms },
-            None => OwnerProbe::NotYet(text),
-        },
-        Ok(PeerOwnerOutcome::Rendered { text, .. }) => OwnerProbe::NotYet(text),
-        Ok(PeerOwnerOutcome::Refused { reason }) => OwnerProbe::NotYet(reason),
-        Ok(PeerOwnerOutcome::Done) => OwnerProbe::NotYet("the owner answered no probe".to_owned()),
-        Err(OwnerCallError::NoDaemon) => OwnerProbe::NoOwner,
-        Err(OwnerCallError::Failed(reason)) => OwnerProbe::NotYet(reason),
+        Ok(PeerOwnerOutcome::Proved {
+            ceremony,
+            peer,
+            relay,
+            generation,
+            rtt_ms,
+        }) => {
+            let asked = hex::encode(request.ceremony.0);
+            if ceremony != asked || peer != request.peer || generation != request.generation {
+                return OwnerProof::NotYet("the owner answered for another pairing".to_owned());
+            }
+            OwnerProof::Proved {
+                proof: crate::domain::services::pairing::Proof {
+                    ceremony: request.ceremony,
+                    peer,
+                    relay,
+                    generation,
+                },
+                rtt_ms,
+            }
+        }
+        Ok(PeerOwnerOutcome::Rendered { text, .. }) => OwnerProof::NotYet(text),
+        Ok(PeerOwnerOutcome::Refused { reason }) => OwnerProof::NotYet(reason),
+        Ok(PeerOwnerOutcome::Done) => OwnerProof::NotYet("the owner answered no probe".to_owned()),
+        Err(OwnerCallError::NoDaemon) => OwnerProof::NoOwner,
+        Err(OwnerCallError::Failed(reason)) => OwnerProof::NotYet(reason),
     }
 }
 
@@ -165,18 +182,12 @@ impl IpcOwner {
 }
 
 impl OwnerPort for IpcOwner {
-    fn stage_route(&self, alias: &str) -> OwnerStep {
-        let request = PeerOwnerRequest::StageRoute {
-            alias: alias.to_owned(),
-        };
-        step_of(self.runtime.block_on(owner_call(&self.workspace, request)))
-    }
-
-    fn probe(&self, alias: &str) -> OwnerProbe {
-        let request = PeerOwnerRequest::Probe {
-            alias: alias.to_owned(),
-        };
-        probe_of(self.runtime.block_on(owner_call(&self.workspace, request)))
+    fn prove(&self, request: &ProofRequest) -> OwnerProof {
+        proof_of(
+            request,
+            self.runtime
+                .block_on(owner_call(&self.workspace, request_of(request))),
+        )
     }
 
     fn remove_route(&self, peer: &str) {
@@ -202,18 +213,13 @@ impl InProcessOwner {
 }
 
 impl OwnerPort for InProcessOwner {
-    fn stage_route(&self, alias: &str) -> OwnerStep {
-        let request = PeerOwnerRequest::StageRoute {
-            alias: alias.to_owned(),
-        };
-        step_of(Ok(self.runtime.block_on(self.owner.handle(request))))
-    }
-
-    fn probe(&self, alias: &str) -> OwnerProbe {
-        let request = PeerOwnerRequest::Probe {
-            alias: alias.to_owned(),
-        };
-        probe_of(Ok(self.runtime.block_on(self.owner.handle(request))))
+    fn prove(&self, request: &ProofRequest) -> OwnerProof {
+        proof_of(
+            request,
+            Ok(self
+                .runtime
+                .block_on(self.owner.handle(request_of(request)))),
+        )
     }
 
     fn remove_route(&self, peer: &str) {
@@ -231,6 +237,9 @@ pub struct PairHost {
     workspace: PathBuf,
     owner: Arc<dyn OwnerPort>,
     live: parking_lot::Mutex<Option<Session>>,
+    /// This host's own identity, once it has been read (an identity that does not
+    /// exist yet is never created by asking; see [`PairPort::principal`]).
+    principal: parking_lot::Mutex<Option<PeerId>>,
 }
 
 impl PairHost {
@@ -241,6 +250,7 @@ impl PairHost {
             workspace,
             owner,
             live: parking_lot::Mutex::new(None),
+            principal: parking_lot::Mutex::new(None),
         }
     }
 
@@ -329,7 +339,7 @@ impl crate::adapters::daemon::server::pair::PairPort for PairHost {
             if yes {
                 Command::Yes { decision }
             } else {
-                Command::No
+                Command::No { decision }
             },
         )
     }
@@ -348,6 +358,17 @@ impl crate::adapters::daemon::server::pair::PairPort for PairHost {
 
     fn clear_if_final(&self, generation: u64) -> bool {
         PairHost::clear_if_final(self, generation)
+    }
+
+    fn principal(&self) -> Option<PeerId> {
+        let mut known = self.principal.lock();
+        if known.is_none() {
+            *known = crate::infrastructure::paths::data_dir()
+                .ok()
+                .and_then(|dir| crate::adapters::rap::IdentityKeyStore::new(dir).load().ok())
+                .map(|signer| signer.identity().peer_id.clone());
+        }
+        known.clone()
     }
 }
 
@@ -384,7 +405,7 @@ impl crate::adapters::tui::pair_ui::PairControl for LocalControl {
         self.host.command(if yes {
             Command::Yes { decision }
         } else {
-            Command::No
+            Command::No { decision }
         })
     }
 
@@ -405,5 +426,76 @@ impl crate::adapters::tui::pair_ui::PairControl for LocalControl {
             }
         }
         Some(Some(view))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::services::pairing::Hex;
+
+    fn request() -> ProofRequest {
+        ProofRequest {
+            ceremony: Hex([3; 16]),
+            peer: "peer-a".to_owned(),
+            generation: 4,
+        }
+    }
+
+    fn answer(ceremony: [u8; 16], peer: &str, generation: u64) -> PeerOwnerOutcome {
+        PeerOwnerOutcome::Proved {
+            ceremony: hex::encode(ceremony),
+            peer: peer.to_owned(),
+            relay: "https://relay.example/".to_owned(),
+            generation,
+            rtt_ms: 7,
+        }
+    }
+
+    /// RR-262-34: a proof is the owner's answer **for the grant that was asked about**;
+    /// an answer naming another ceremony, peer or generation is not evidence.
+    #[test]
+    fn an_owner_answer_for_another_grant_is_not_evidence() {
+        match proof_of(&request(), Ok(answer([3; 16], "peer-a", 4))) {
+            OwnerProof::Proved { proof, rtt_ms } => {
+                assert_eq!(
+                    (
+                        proof.peer.as_str(),
+                        proof.generation,
+                        proof.relay.as_str(),
+                        rtt_ms
+                    ),
+                    ("peer-a", 4, "https://relay.example/", 7),
+                    "control: the answer for the asked grant is carried as evidence"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        for wrong in [
+            answer([9; 16], "peer-a", 4),
+            answer([3; 16], "peer-b", 4),
+            answer([3; 16], "peer-a", 5),
+        ] {
+            assert!(
+                matches!(
+                    proof_of(&request(), Ok(wrong.clone())),
+                    OwnerProof::NotYet(_)
+                ),
+                "{wrong:?}"
+            );
+        }
+        assert!(
+            matches!(
+                proof_of(
+                    &request(),
+                    Ok(PeerOwnerOutcome::Rendered {
+                        text: "x is reachable: it answered a probe in 5 ms.".to_owned(),
+                        failed: false,
+                    })
+                ),
+                OwnerProof::NotYet(_)
+            ),
+            "a rendered line is words, never evidence"
+        );
     }
 }

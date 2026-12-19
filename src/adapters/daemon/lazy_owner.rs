@@ -4,10 +4,10 @@
 //! A workspace that never enabled `listen` in `.rustain/p2p.json` has no peer
 //! transport, and a first pairing must not need a restart or a roster edit first.
 //! This owner is installed on every daemon that can pair. It answers nothing
-//! until a transport exists; the one request that brings one into being is
-//! `StageRoute` for an alias that already has a confirmed pairing route on disk
-//! (the owner itself refuses anything else), which composes the transport exactly
-//! as the configured listener would, once. A daemon that never pairs composes
+//! until a transport exists; the requests that bring one into being are the proof
+//! probe of a live probe-only grant (`PairProbe`) and `StageRoute` for an alias that
+//! is a promoted pairing (the owner itself refuses anything else), which compose the
+//! transport exactly as the configured listener would, once. A daemon that never pairs composes
 //! nothing and behaves as before.
 
 use std::sync::{Arc, Weak};
@@ -103,25 +103,36 @@ impl PeerOwnerPort for LazyPeerOwner {
         if let Some(owner) = self.cell.get() {
             return owner.handle(request).await;
         }
-        // Only a route step for a confirmed pairing may bring the transport up.
-        if !matches!(request, PeerOwnerRequest::StageRoute { .. }) {
-            return PeerOwnerOutcome::Refused {
-                reason: crate::adapters::cli::peer::probe::no_owner_text(),
-            };
-        }
-        // Judged before anything is composed: the alias must be a confirmed pairing
-        // whose pin is in the roster now. An invalid alias binds nothing.
-        let PeerOwnerRequest::StageRoute { alias } = &request else {
-            unreachable!("only a route step reaches here");
+        // Only a step of a pairing may bring the transport up, and it is judged before
+        // anything is composed: a route step for a **promoted** pairing (matching key
+        // and saved paired route joined to its pin), or the proof probe of a live
+        // probe-only grant. An invalid alias or an expired grant binds nothing.
+        let journal = crate::adapters::pair_journal::PairJournal::for_workspace(&self.workspace);
+        let allowed = match &request {
+            PeerOwnerRequest::StageRoute { alias } => journal.is_paired(alias),
+            PeerOwnerRequest::PairProbe { ceremony, .. } => hex::decode(ceremony)
+                .ok()
+                .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
+                .map(crate::domain::services::pairing::Hex)
+                .is_some_and(|id| {
+                    journal
+                        .proving_grant(&id)
+                        .is_ok_and(|grant| grant.is_some())
+                }),
+            _ => false,
         };
-        if !crate::adapters::pair_journal::PairJournal::for_workspace(&self.workspace)
-            .paired_route_ready(alias)
-        {
+        if !allowed {
             return PeerOwnerOutcome::Refused {
-                reason: format!(
-                    "{alias} is not a confirmed pairing on this machine, so no peer transport \
-                     was brought up. Nothing was sent."
-                ),
+                reason: match &request {
+                    PeerOwnerRequest::StageRoute { alias } => format!(
+                        "{alias} is not a confirmed pairing on this machine, so no peer \
+                         transport was brought up. Nothing was sent."
+                    ),
+                    PeerOwnerRequest::PairProbe { .. } => "No live pending pairing matches that \
+                         request, so no peer transport was brought up. Nothing was sent."
+                        .to_owned(),
+                    _ => crate::adapters::cli::peer::probe::no_owner_text(),
+                },
             };
         }
         match self.cell.get_or_try_init(|| self.compose()).await {

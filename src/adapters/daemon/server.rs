@@ -878,6 +878,9 @@ struct ConnRegistry {
     channel_link: Option<DaemonFrame>,
     /// Story 26.2: where this host's pairing stands, the late-attach snapshot.
     pair: Option<crate::domain::models::PairView>,
+    /// The identity each attachment proved at attach (possession of the key it
+    /// presented). Pairing frames and the words are judged against the host's own key.
+    principals: std::collections::HashMap<u64, crate::domain::models::PeerId>,
     /// Story 24.2: see `ApprovalGate::writer_removed`. The wake is sent here, at
     /// the one place registrations are removed, synchronously and without taking
     /// any other lock.
@@ -927,6 +930,7 @@ impl ConnRegistry {
             c.id == id && c.mode == AttachMode::ReadWrite && c.tier == ConnectionTier::TrustedLocal
         });
         self.conns.retain(|c| c.id != id);
+        self.principals.remove(&id);
         if was_writer && let Some(wake) = self.removal_wake.get() {
             wake.send_modify(|generation| *generation += 1);
         }
@@ -2523,6 +2527,9 @@ impl AttachServer {
         // The row serial lock covers grant, snapshot and registration. A peer-row
         // commit is therefore either in the snapshot or queued after it.
         let row_guard = self.peer_row_serial.lock().await;
+        // The host identity pairing frames are judged against (read before the
+        // registry lock is taken).
+        let pair_host = self.pair_port.get().and_then(|port| port.principal());
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::SeqCst);
         #[cfg(any(test, feature = "test-instrumentation"))]
         let outbound_queue_capacity = self
@@ -2554,9 +2561,10 @@ impl AttachServer {
                 tier,
                 approval_ready: false,
             });
+            reg.principals.insert(conn_id, principal.clone());
             reg.project_active_turn_to(conn_id);
             reg.project_channel_link_to(conn_id);
-            reg.project_pair_to(conn_id);
+            reg.project_pair_to(conn_id, pair_host.as_ref());
             granted
         };
 
@@ -13626,6 +13634,16 @@ mod tests {
     // ── Story 12.2d gauntlet tests (G1-G14, G16) ────────────────────────────
 
     /// Helper: set up an AttachServer + a fake writer conn + inject a retained proposal.
+    /// The host identity the pairing test ports serve.
+    fn test_host() -> crate::domain::models::PeerId {
+        crate::domain::models::PeerId::from_public_key(
+            &ed25519_dalek::SigningKey::from_bytes(&[9; 32])
+                .verifying_key()
+                .to_bytes(),
+        )
+        .expect("peer id")
+    }
+
     async fn setup_consolidation_test(
         ws: &Path,
     ) -> (
@@ -13665,6 +13683,7 @@ mod tests {
                 tier: ConnectionTier::TrustedLocal,
                 approval_ready: true,
             });
+            reg.principals.insert(conn_id, test_host());
         }
         (server, rx, conn_id)
     }
@@ -13994,6 +14013,9 @@ mod tests {
         fn clear_if_final(&self, _generation: u64) -> bool {
             false
         }
+        fn principal(&self) -> Option<crate::domain::models::PeerId> {
+            Some(test_host())
+        }
     }
 
     /// A port whose current pairing the test moves: for the retirement of an old
@@ -14027,6 +14049,9 @@ mod tests {
         }
         fn clear_if_final(&self, generation: u64) -> bool {
             generation as usize == self.current() && self.views[self.current()].1
+        }
+        fn principal(&self) -> Option<crate::domain::models::PeerId> {
+            Some(test_host())
         }
     }
 
@@ -14064,7 +14089,11 @@ mod tests {
         // A newer pairing starts before the old one's retention runs out.
         port.generation
             .store(1, std::sync::atomic::Ordering::SeqCst);
-        server.registry.lock().await.fanout_pair(Some(&live));
+        server
+            .registry
+            .lock()
+            .await
+            .fanout_pair(Some(&live), Some(&test_host()));
         let _ = rx.recv().await;
         tokio::time::sleep(std::time::Duration::from_secs(130)).await;
         tokio::task::yield_now().await;
@@ -14119,6 +14148,58 @@ mod tests {
         })
         .await;
         assert_eq!(seen.votes.lock().as_slice(), [true], "no second vote");
+    }
+
+    /// RR-262-35: the writer must be this host. A writer that attached with another
+    /// key (attach verifies possession of the presented key only) reaches nothing.
+    #[tokio::test]
+    async fn a_writer_that_proved_another_key_reaches_no_pairing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, mut rx, conn_id) = setup_consolidation_test(tmp.path()).await;
+        let seen = Arc::new(SeenPair::default());
+        assert!(server.set_pair_port(Arc::new(RecordingPair(seen.clone()))));
+        let vote = || ClientFrame::Pair {
+            action: crate::adapters::daemon::protocol::PairAction::Vote {
+                yes: true,
+                decision: 1,
+            },
+        };
+        let send = |frame| {
+            server.handle_client_frame_tiered(
+                frame,
+                AttachMode::ReadWrite,
+                ConnectionTier::TrustedLocal,
+                conn_id,
+            )
+        };
+        send(vote()).await;
+        assert_eq!(
+            seen.votes.lock().as_slice(),
+            [true],
+            "control: the host's own key"
+        );
+        let other = crate::domain::models::PeerId::from_public_key(
+            &ed25519_dalek::SigningKey::from_bytes(&[4; 32])
+                .verifying_key()
+                .to_bytes(),
+        )
+        .unwrap();
+        server
+            .registry
+            .lock()
+            .await
+            .principals
+            .insert(conn_id, other);
+        send(vote()).await;
+        send(ClientFrame::Pair {
+            action: crate::adapters::daemon::protocol::PairAction::Sync,
+        })
+        .await;
+        assert_eq!(seen.votes.lock().as_slice(), [true], "no second vote");
+        assert!(matches!(
+            rx.recv().await,
+            Some(DaemonFrame::Error(ProtocolError::PeerVerification(_)))
+        ));
     }
 
     /// Story 26.2 AC5: a pairing frame is judged **at dispatch, on every frame**. An

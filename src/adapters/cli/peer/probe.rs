@@ -105,18 +105,6 @@ pub fn probe_text(alias: &str, report: &ProbeReport) -> String {
     }
 }
 
-/// The round trip a [`ProbeReport::Reached`] text states, read back from the text
-/// the transport owner sends over IPC (the outcome carries text only). `None` for
-/// every text that does not claim reach, so a failure can never read as a round
-/// trip; [`tests::the_round_trip_reads_back_only_from_a_reach_text`] pins the pair.
-#[must_use]
-pub fn reached_rtt_ms(text: &str) -> Option<u64> {
-    let (_, rest) = text.split_once(" is reachable: it answered a probe in ")?;
-    let (digits, tail) = rest.split_once(" ms.")?;
-    let _ = tail;
-    digits.parse().ok()
-}
-
 /// A probe refused before anything was sent (unknown alias, no key, no address).
 #[must_use]
 pub fn probe_refusal_text(alias: &str, refusal: &PingRefusal) -> String {
@@ -171,34 +159,6 @@ mod tests {
             let text = probe_text("hq", &failure);
             assert!(failure.failed());
             assert!(!text.contains("is reachable:"), "{failure:?}: {text}");
-        }
-    }
-
-    #[test]
-    fn the_round_trip_reads_back_only_from_a_reach_text() {
-        let reached = ProbeReport::Reached {
-            rtt_ms: 137,
-            path: PathObservation::Relayed {
-                host: "https://relay.example/".to_owned(),
-            },
-        };
-        assert_eq!(reached_rtt_ms(&probe_text("hq", &reached)), Some(137));
-        for report in [
-            ProbeReport::NotAdmitted,
-            ProbeReport::NoReply,
-            ProbeReport::OffRoute {
-                expected: "https://relay.example/".to_owned(),
-                path: PathObservation::Direct,
-            },
-            ProbeReport::Unreachable {
-                reason: "answered a probe in 5 ms.".to_owned(),
-            },
-        ] {
-            assert_eq!(
-                reached_rtt_ms(&probe_text("hq", &report)),
-                None,
-                "{report:?}"
-            );
         }
     }
 

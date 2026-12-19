@@ -10,6 +10,11 @@
 //! since lost the lease finds the door shut (a lease is the connection; there is no
 //! in-place demotion).
 //!
+//! The writer must also be **this host**: attach verifies possession of the key a
+//! connection presented, not that it is this host's key, so dispatch and the words
+//! compare the attached principal with the host's own identity (a same-user local
+//! client that presented some other key is an observer here).
+//!
 //! The words go to the writer only. Observers learn a single bit, *a pairing waits
 //! for the writer* (`DaemonFrame::PairNotice`), and a peer-tier connection learns
 //! nothing. A pairing outlives the surface that opened it: Esc is *Later*, and a
@@ -24,7 +29,7 @@ use super::{AttachServer, ConnRegistry};
 use crate::adapters::daemon::protocol::{
     AttachMode, ConnectionTier, DaemonFrame, PairAction, ProtocolError,
 };
-use crate::domain::models::{PairEnding, PairStage, PairView};
+use crate::domain::models::{PairEnding, PairStage, PairView, PeerId};
 
 /// How long a finished pairing stays the snapshot a late attach is shown.
 const FINAL_VIEW_KEPT: Duration = Duration::from_secs(120);
@@ -46,6 +51,10 @@ pub trait PairPort: Send + Sync {
     /// Forget the pairing `generation` if it is finished and still the current one.
     /// Whether anything was forgotten.
     fn clear_if_final(&self, generation: u64) -> bool;
+    /// This host's own identity: the one principal that may drive a pairing or be
+    /// shown its words. `None` (the identity cannot be loaded) denies everyone: an
+    /// unknown host is never "any".
+    fn principal(&self) -> Option<PeerId>;
 }
 
 /// The notice an observer is given: whether a pairing is waiting, nothing else.
@@ -57,7 +66,11 @@ impl ConnRegistry {
     /// Remember `view` as the late-attach snapshot and send it: the writer gets the
     /// view, every other same-host attachment gets the single-bit notice, a
     /// peer-tier attachment gets nothing.
-    pub(super) fn fanout_pair(&mut self, view: Option<&PairView>) -> Vec<u64> {
+    pub(super) fn fanout_pair(
+        &mut self,
+        view: Option<&PairView>,
+        host: Option<&PeerId>,
+    ) -> Vec<u64> {
         self.pair = view.cloned();
         let mut dead = Vec::new();
         for conn in self
@@ -65,13 +78,14 @@ impl ConnRegistry {
             .iter()
             .filter(|conn| conn.tier == ConnectionTier::TrustedLocal)
         {
-            let frame = match conn.mode {
-                AttachMode::ReadWrite => DaemonFrame::PairState {
+            let frame = if self.is_host_writer(conn, host) {
+                DaemonFrame::PairState {
                     view: view.cloned(),
-                },
-                AttachMode::ReadOnly => DaemonFrame::PairNotice {
+                }
+            } else {
+                DaemonFrame::PairNotice {
                     waiting: waiting(view),
-                },
+                }
             };
             if conn.tx.try_send(frame).is_err() {
                 dead.push(conn.id);
@@ -82,22 +96,31 @@ impl ConnRegistry {
 
     /// The late-attach snapshot for one new connection (called under the lock that
     /// registered it, so it lands right after the `AttachAck`).
-    pub(super) fn project_pair_to(&self, conn_id: u64) {
+    pub(super) fn project_pair_to(&self, conn_id: u64, host: Option<&PeerId>) {
         let Some(view) = &self.pair else { return };
         if let Some(conn) = self
             .conns
             .iter()
             .find(|conn| conn.id == conn_id && conn.tier == ConnectionTier::TrustedLocal)
         {
-            let _ = conn.tx.try_send(match conn.mode {
-                AttachMode::ReadWrite => DaemonFrame::PairState {
+            let _ = conn.tx.try_send(if self.is_host_writer(conn, host) {
+                DaemonFrame::PairState {
                     view: Some(view.clone()),
-                },
-                AttachMode::ReadOnly => DaemonFrame::PairNotice {
+                }
+            } else {
+                DaemonFrame::PairNotice {
                     waiting: waiting(Some(view)),
-                },
+                }
             });
         }
+    }
+
+    /// Whether `conn` is the registered writer **and** proved this host's own key.
+    fn is_host_writer(&self, conn: &super::Conn, host: Option<&PeerId>) -> bool {
+        conn.mode == AttachMode::ReadWrite
+            && conn.tier == ConnectionTier::TrustedLocal
+            && host.is_some()
+            && self.principals.get(&conn.id) == host
     }
 }
 
@@ -111,9 +134,9 @@ fn refused_view(ending: PairEnding) -> PairView {
 }
 
 /// Fan `view` out and drop the connections whose queue could not take it.
-async fn publish(registry: &Mutex<ConnRegistry>, view: Option<&PairView>) {
+async fn publish(registry: &Mutex<ConnRegistry>, view: Option<&PairView>, host: Option<&PeerId>) {
     let mut registry = registry.lock().await;
-    for id in registry.fanout_pair(view) {
+    for id in registry.fanout_pair(view, host) {
         registry.remove(id);
     }
 }
@@ -155,20 +178,36 @@ impl AttachServer {
                 .await;
             return;
         }
-        // The connection must still be the registered writer **now**: a former writer
-        // whose registration was dropped (a slow queue, a lease change) keeps the
-        // mode it attached with, and that is not authority.
-        let current = {
+        // The connection must still be the registered writer **now** (a former writer
+        // whose registration was dropped keeps the mode it attached with, and that is
+        // not authority) and, once a pairing exists to serve, must have proved this
+        // host's own identity.
+        let host = self.pair_port.get().and_then(|port| port.principal());
+        let (registered, is_host) = {
             let registry = self.registry.lock().await;
-            registry.conns.iter().any(|conn| {
+            let conn = registry.conns.iter().find(|conn| {
                 conn.id == conn_id
                     && conn.mode == AttachMode::ReadWrite
                     && conn.tier == ConnectionTier::TrustedLocal
-            })
+            });
+            (
+                conn.is_some(),
+                conn.is_some_and(|conn| registry.is_host_writer(conn, host.as_ref())),
+            )
         };
-        if !current {
+        if !registered {
             self.pair_reply(conn_id, DaemonFrame::Error(ProtocolError::ReadOnly))
                 .await;
+            return;
+        }
+        if self.pair_port.get().is_some() && !is_host {
+            self.pair_reply(
+                conn_id,
+                DaemonFrame::Error(ProtocolError::PeerVerification(
+                    "pairing is for this host's own identity only. Nothing was done.".to_owned(),
+                )),
+            )
+            .await;
             return;
         }
         let Some(port) = self.pair_port.get() else {
@@ -218,7 +257,7 @@ impl AttachServer {
         tokio::spawn(async move {
             loop {
                 let view = changes.borrow_and_update().clone();
-                publish(&registry, Some(&view)).await;
+                publish(&registry, Some(&view), port.principal().as_ref()).await;
                 if view.is_final() {
                     break;
                 }
@@ -230,7 +269,7 @@ impl AttachServer {
             // Only the pairing this pump belongs to is retired: a newer pairing
             // started meanwhile keeps its card, its observer bit and its receipt.
             if port.clear_if_final(generation) {
-                publish(&registry, None).await;
+                publish(&registry, None, port.principal().as_ref()).await;
             }
         });
     }
@@ -263,6 +302,15 @@ mod tests {
         )
     }
 
+    fn host_id(seed: u8) -> PeerId {
+        PeerId::from_public_key(
+            &ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+                .verifying_key()
+                .to_bytes(),
+        )
+        .expect("peer id")
+    }
+
     fn comparing() -> PairView {
         PairView {
             issuer: false,
@@ -287,7 +335,13 @@ mod tests {
             conn(2, AttachMode::ReadOnly, ConnectionTier::TrustedLocal);
         let (stranger, mut stranger_rx) = conn(3, AttachMode::ReadOnly, ConnectionTier::Peer);
         registry.conns = vec![writer, observer, stranger];
-        assert!(registry.fanout_pair(Some(&comparing())).is_empty());
+        let host = host_id(9);
+        registry.principals.insert(1, host.clone());
+        assert!(
+            registry
+                .fanout_pair(Some(&comparing()), Some(&host))
+                .is_empty()
+        );
         match writer_rx.try_recv() {
             Ok(DaemonFrame::PairState { view: Some(view) }) => {
                 assert!(matches!(view.stage, PairStage::Comparing { .. }));
@@ -316,10 +370,13 @@ mod tests {
                 relay: "relay.example".into(),
                 rtt_ms: 5,
                 words: ["amber".into(), "fox".into(), "river".into()],
+                peer_key: "peer-key".into(),
+                proved_relay: "https://relay.example/".into(),
+                generation: 1,
             }),
             ..comparing()
         };
-        registry.fanout_pair(Some(&done));
+        registry.fanout_pair(Some(&done), Some(&host));
         let _ = writer_rx.try_recv();
         assert!(matches!(
             observer_rx.try_recv(),
@@ -327,13 +384,64 @@ mod tests {
         ));
 
         // The late attach snapshot follows the same audience rule.
-        registry.fanout_pair(Some(&comparing()));
+        registry.fanout_pair(Some(&comparing()), Some(&host));
         let (late, mut late_rx) = conn(4, AttachMode::ReadWrite, ConnectionTier::TrustedLocal);
         registry.conns.push(late);
-        registry.project_pair_to(4);
+        registry.principals.insert(4, host.clone());
+        registry.project_pair_to(4, Some(&host));
         assert!(matches!(
             late_rx.try_recv(),
             Ok(DaemonFrame::PairState { view: Some(_) })
+        ));
+    }
+
+    /// RR-262-35: attach verifies possession of the key a connection *presented*, not
+    /// that it is this host's key. A writer that presented another key is not shown
+    /// the words (it gets the one-bit notice), live or by the late-attach snapshot,
+    /// and a connection with no recorded principal is not the host either.
+    #[test]
+    fn the_words_go_only_to_the_writer_that_proved_the_hosts_own_key() {
+        let mut registry = ConnRegistry::default();
+        let (host_writer, mut host_rx) =
+            conn(1, AttachMode::ReadWrite, ConnectionTier::TrustedLocal);
+        registry.conns = vec![host_writer];
+        let host = host_id(9);
+        registry.principals.insert(1, host.clone());
+        registry.fanout_pair(Some(&comparing()), Some(&host));
+        assert!(
+            matches!(
+                host_rx.try_recv(),
+                Ok(DaemonFrame::PairState { view: Some(_) })
+            ),
+            "control: the host's own writer sees the words"
+        );
+        // A same-user client that presented another key and holds the lease.
+        let (other, mut other_rx) = conn(2, AttachMode::ReadWrite, ConnectionTier::TrustedLocal);
+        let (unknown, mut unknown_rx) =
+            conn(3, AttachMode::ReadWrite, ConnectionTier::TrustedLocal);
+        registry.conns.extend([other, unknown]);
+        registry.principals.insert(2, host_id(4));
+        registry.fanout_pair(Some(&comparing()), Some(&host));
+        for rx in [&mut other_rx, &mut unknown_rx] {
+            assert!(
+                matches!(rx.try_recv(), Ok(DaemonFrame::PairNotice { waiting: true })),
+                "a writer that is not this host gets one bit, never the words"
+            );
+        }
+        registry.project_pair_to(2, Some(&host));
+        assert!(matches!(
+            other_rx.try_recv(),
+            Ok(DaemonFrame::PairNotice { waiting: true })
+        ));
+        // An unknown host identity serves nobody.
+        registry.fanout_pair(Some(&comparing()), None);
+        assert!(matches!(
+            host_rx.try_recv(),
+            Ok(DaemonFrame::PairState { .. })
+        ));
+        assert!(matches!(
+            host_rx.try_recv(),
+            Ok(DaemonFrame::PairNotice { waiting: true })
         ));
     }
 

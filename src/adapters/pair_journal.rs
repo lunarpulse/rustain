@@ -16,6 +16,19 @@
 //!   removal.
 //! * [`RegistrarStore`], the registrar's [`Registry`] (mint budget, ceremonies).
 //!
+//! # The probe-only pending state (RR-262-32)
+//!
+//! A grant moves `Pending` (before the local *yes*) → `Proving` (both signed votes
+//! verified; a durable **probe-only** state with an expiry) → `Committing` →
+//! `Committed`. Only the last two touch the roster, and `Committing` is reached
+//! only by [`PairJournal::promote`] on evidence bound to the exact ceremony, peer,
+//! relay and generation. While a grant is `Proving` the peer's key is in no pin
+//! set: message admission, the saved paired route, conversation eligibility and
+//! the relay reader's roster see nothing of it. The one reader of `Proving` is the
+//! probe path ([`PairJournal::proving_peer`], [`PairJournal::proving_grant`]).
+//! Recovery ends an expired `Proving` grant and any `Committing` grant that no
+//! evidence promoted, so a crash anywhere in the window leaves no ordinary trust.
+//!
 //! An unreadable state file fails closed: nothing commits and nothing is
 //! forgotten.
 
@@ -30,8 +43,8 @@ use crate::adapters::p2p_config::{
 use crate::domain::models::PeerId;
 use crate::domain::models::{P2pConfigState, PinnedKey};
 use crate::domain::services::pairing::{
-    CeremonyId, EndpointLedger, Fence, Grant, GrantState, LedgerRefusal, PreviousState, PublicKey,
-    Registry,
+    CeremonyId, EndpointLedger, Fence, Grant, GrantState, LedgerRefusal, PreviousState, Proof,
+    PublicKey, Registry,
 };
 use crate::domain::services::peer_admission::{PeerImportVerdict, peer_import_verdict};
 use crate::domain::services::peer_admission::{PeerRevokeVerdict, peer_revoke_verdict};
@@ -73,6 +86,9 @@ pub struct PairJournal {
     path: PathBuf,
     config_path: PathBuf,
     reach_path: PathBuf,
+    /// Seconds added to the clock, so a test can pass the expiry without sleeping.
+    #[cfg(test)]
+    skew: std::sync::Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl PairJournal {
@@ -83,7 +99,18 @@ impl PairJournal {
             path: workspace_p2p_pairing_path(workspace),
             config_path: crate::infrastructure::paths::workspace_p2p_config_path(workspace),
             reach_path: crate::infrastructure::paths::workspace_p2p_reach_path(workspace),
+            #[cfg(test)]
+            skew: std::sync::Arc::default(),
         }
+    }
+
+    /// Now, in Unix seconds: the clock grants expire on. It can only end a probe-only
+    /// grant early or late by its own window; it never admits anyone.
+    fn now(&self) -> i64 {
+        let now = chrono::Utc::now().timestamp();
+        #[cfg(test)]
+        let now = now + self.skew.load(std::sync::atomic::Ordering::SeqCst);
+        now
     }
 
     /// Whether any pairing state was ever recorded here. A workspace that never
@@ -138,6 +165,9 @@ impl PairJournal {
         lock: &P2pConfigWriteLock,
     ) -> Result<(), JournalError> {
         self.settle_revokes(ledger, lock)?;
+        // What ran out of time or was never proven ends here, before anything is
+        // staged: recovery completes only a promotion that evidence started.
+        ledger.expire(self.now());
         for grant in ledger.committing() {
             self.stage_pin(ledger, &grant, lock)?;
         }
@@ -277,57 +307,160 @@ impl PairJournal {
         })
     }
 
-    /// Whether `alias` is a confirmed pairing: a committed grant (pin and route
-    /// both persisted) for it exists. A workspace that never paired is not asked
-    /// anything and creates nothing.
+    /// Whether `grant`, a promoted one, still stands in the ordinary trust files: its
+    /// pin is in the roster **now** under its alias and names the grant's key, and
+    /// (when the pairing agreed a relay) the saved paired route for that alias names
+    /// that same key. A grant whose pin was removed or replaced, or whose route is
+    /// gone or belongs to another key, is no pairing.
+    fn joined(&self, grant: &Grant) -> bool {
+        let pinned = match load_workspace_p2p_config(&self.config_path) {
+            P2pConfigState::Present(peers) => peers.iter().any(|peer| {
+                peer.id == grant.alias
+                    && peer
+                        .pinned_identity()
+                        .is_some_and(|id| id.as_str() == grant.remote)
+            }),
+            _ => false,
+        };
+        if !pinned {
+            return false;
+        }
+        if !cfg!(feature = "p2p") || grant.relay.is_none() {
+            return true;
+        }
+        let Ok(remote) = PeerId::parse(&grant.remote) else {
+            return false;
+        };
+        match crate::adapters::p2p_reach::load_workspace_p2p_reach(&self.reach_path) {
+            crate::domain::models::PeerReachState::Present(store) => {
+                store.peer(&grant.alias).is_some_and(|reach| {
+                    reach.paired
+                        && crate::domain::services::peer_reach_filter::names_peer(
+                            &reach.address,
+                            &remote,
+                        )
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `alias` is a **promoted** pairing: a committed grant (evidence-gated,
+    /// pin and route both persisted) joined to the pin and the saved paired route as
+    /// they are now. Never true for a pending or probe-only grant. A workspace that
+    /// never paired is not asked anything and creates nothing.
     #[must_use]
     pub fn is_paired(&self, alias: &str) -> bool {
-        self.exists() && self.load().is_ok_and(|ledger| ledger.is_paired(alias))
+        self.exists()
+            && self.load().is_ok_and(|ledger| {
+                ledger
+                    .committed()
+                    .any(|grant| grant.alias == alias && self.joined(grant))
+            })
     }
 
-    /// Whether any confirmed pairing exists here. A pending, cancelled or fenced
-    /// journal is not one: it must not bring a transport up at start.
+    /// The promoted pairing with `peer`, as `(alias, generation)`: the alias the
+    /// local roster gives it and the generation this endpoint recorded it under.
+    /// `None` for a peer that was only ever pinned by hand, one that is pending,
+    /// probe-only, revoked or no longer joined to its pin and route, and in a
+    /// workspace that never paired.
+    #[must_use]
+    pub fn paired_with(&self, peer: &PeerId) -> Option<(String, u64)> {
+        if !self.exists() {
+            return None;
+        }
+        let ledger = self.load().ok()?;
+        ledger
+            .committed()
+            .filter(|grant| grant.remote == peer.as_str() && self.joined(grant))
+            .max_by_key(|grant| grant.generation)
+            .map(|grant| (grant.alias.clone(), grant.generation))
+    }
+
+    /// Whether any promoted pairing stands here (see [`Self::is_paired`]). A pending,
+    /// probe-only, cancelled or fenced journal is not one: it must not bring a
+    /// transport up at start.
     #[must_use]
     pub fn any_paired(&self) -> bool {
-        self.exists() && self.load().is_ok_and(|ledger| ledger.any_paired())
+        self.exists()
+            && self
+                .load()
+                .is_ok_and(|ledger| ledger.committed().any(|grant| self.joined(grant)))
     }
 
-    /// Whether `alias` is a confirmed pairing **and** its pin is in the roster now:
-    /// the current paired route joined to its pin, which is what a transport may be
-    /// composed for.
-    #[must_use]
-    pub fn paired_route_ready(&self, alias: &str) -> bool {
-        self.is_paired(alias)
-            && matches!(
-                peer_revoke_verdict(alias, &load_workspace_p2p_config(&self.config_path)),
-                PeerRevokeVerdict::Remove { .. }
-            )
-    }
-
-    /// Accept the publisher's decision: durable intent to pin. Refused if a
-    /// revoke fenced the grant, or the ID is unknown or ended.
-    pub fn stage_commit(&self, ceremony: &CeremonyId) -> Result<Grant, JournalError> {
-        // The ledger persists a refusal that ended the grant (a fenced one).
+    /// Both operators decided and this side verified both signed votes: make the
+    /// grant **probe-only** (durable, expiring, outside ordinary admission). `None`
+    /// when the roster refuses this peer (the grant is ended: a conflict never
+    /// heals); nothing is pinned or staged in either case.
+    pub fn begin_proving(&self, ceremony: &CeremonyId) -> Result<Option<Grant>, JournalError> {
+        let now = self.now();
         self.transact(true, |ledger| {
-            ledger.begin_commit(ceremony).map_err(JournalError::Ledger)
+            let grant = ledger
+                .begin_proving(ceremony, now)
+                .map_err(JournalError::Ledger)?;
+            let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(grant.key.0);
+            let key = PinnedKey::parse("EdDSA", x, None)
+                .map_err(|error| JournalError::Unreadable(error.to_string()))?;
+            match peer_import_verdict(
+                &grant.alias,
+                &key,
+                &load_workspace_p2p_config(&self.config_path),
+            ) {
+                PeerImportVerdict::Pin | PeerImportVerdict::AlreadyPinned => Ok(Some(grant)),
+                PeerImportVerdict::RefuseUnreadable { reason } => {
+                    Err(JournalError::Unreadable(reason))
+                }
+                _ => {
+                    ledger.cancel(ceremony);
+                    Ok(None)
+                }
+            }
         })
     }
 
-    /// Complete interrupted revokes and pin staging. Runs at startup and before
-    /// any other transition.
-    pub fn recover(&self) -> Result<(), JournalError> {
-        self.transact(true, |_| Ok(()))
+    /// The live probe-only grant of `ceremony`, if it is still answerable now. What
+    /// the transport owner reads to know what it may probe, never the roster.
+    pub fn proving_grant(&self, ceremony: &CeremonyId) -> Result<Option<Grant>, JournalError> {
+        let now = self.now();
+        Ok(self.load()?.proving_grant(ceremony, now).cloned())
     }
 
-    /// Accept a decision and pin: [`Self::stage_commit`] then [`Self::recover`].
-    /// Returns where the grant ended up (`Committed`, or `Cancelled` if the roster
-    /// refused the pin).
-    pub fn commit(&self, ceremony: &CeremonyId) -> Result<GrantState, JournalError> {
-        self.stage_commit(ceremony)?;
+    /// Whether a probe from `peer` may be answered because a live probe-only grant
+    /// names it. The one question the pending state answers; it admits no frame.
+    #[must_use]
+    pub fn proving_peer(&self, peer: &PeerId) -> bool {
+        let now = self.now();
+        self.exists()
+            && self
+                .load()
+                .is_ok_and(|ledger| ledger.proving_peer(peer.as_str(), now))
+    }
+
+    /// Promote a probe-only grant to ordinary trust on `proof`, under the roster
+    /// lock: the proof must match the stored grant exactly (ceremony, peer, relay,
+    /// generation), inside its window and unfenced; then the paired route and the
+    /// pin are written (recoverable: a crash after the evidence is recorded is
+    /// finished by the next recovery, and one before it leaves nothing). Returns
+    /// where the grant ended up: `Committed`, or `Cancelled` when the roster
+    /// refused the pin or a revoke fenced the grant meanwhile.
+    pub fn promote(&self, proof: &Proof) -> Result<GrantState, JournalError> {
+        let now = self.now();
+        self.transact(true, |ledger| {
+            ledger
+                .begin_promote(proof, now)
+                .map(drop)
+                .map_err(JournalError::Ledger)
+        })?;
         self.recover()?;
-        self.grant(ceremony)?
+        self.grant(&proof.ceremony)?
             .map(|grant| grant.state)
             .ok_or(JournalError::Ledger(LedgerRefusal::Unknown))
+    }
+
+    /// Complete interrupted revokes, end what expired or was never proven, and finish
+    /// proven promotions. Runs at startup and before any other transition.
+    pub fn recover(&self) -> Result<(), JournalError> {
+        self.transact(true, |_| Ok(()))
     }
 
     /// End a live grant without a pin. Never removes an existing pin.
@@ -411,6 +544,55 @@ impl PairJournal {
     /// One grant, for status.
     pub fn grant(&self, ceremony: &CeremonyId) -> Result<Option<Grant>, JournalError> {
         Ok(self.load()?.grant(ceremony).cloned())
+    }
+}
+
+/// What the production finalizer does in two steps, as one call for the tests of the
+/// journal's own rules: the evidence is exactly the grant's own.
+#[cfg(test)]
+impl PairJournal {
+    /// The evidence a probe through the grant's agreed relay would produce.
+    pub(crate) fn proof_for(grant: &Grant) -> Proof {
+        Proof {
+            ceremony: grant.ceremony,
+            peer: grant.remote.clone(),
+            relay: grant
+                .relay
+                .as_deref()
+                .and_then(crate::domain::services::peer_reach_filter::canonical_relay_url)
+                .unwrap_or_default(),
+            generation: grant.generation,
+        }
+    }
+
+    /// Probe-only, then promote on matching evidence. `Cancelled` when the roster
+    /// refuses the peer.
+    pub(crate) fn commit(&self, ceremony: &CeremonyId) -> Result<GrantState, JournalError> {
+        match self.begin_proving(ceremony)? {
+            Some(grant) => self.promote(&Self::proof_for(&grant)),
+            None => Ok(GrantState::Cancelled),
+        }
+    }
+
+    /// Probe-only, then record the evidence-backed intent to promote **without** the
+    /// pin (the state a crash between the two leaves).
+    pub(crate) fn stage_commit(&self, ceremony: &CeremonyId) -> Result<Grant, JournalError> {
+        let grant = self
+            .begin_proving(ceremony)?
+            .ok_or(JournalError::Ledger(LedgerRefusal::Terminal))?;
+        let proof = Self::proof_for(&grant);
+        let now = self.now();
+        self.transact(true, |ledger| {
+            ledger
+                .begin_promote(&proof, now)
+                .map_err(JournalError::Ledger)
+        })
+    }
+
+    /// Move this journal's clock forward.
+    pub(crate) fn advance_clock(&self, seconds: i64) {
+        self.skew
+            .fetch_add(seconds, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -831,7 +1013,7 @@ mod tests {
     #[test]
     fn only_a_committed_pairing_joined_to_its_pin_is_a_route_to_compose() {
         let ws = Workspace::new();
-        assert!(!ws.journal.any_paired() && !ws.journal.paired_route_ready("srv"));
+        assert!(!ws.journal.any_paired() && !ws.journal.is_paired("srv"));
         ws.journal
             .begin_pending_routed(
                 id(1),
@@ -841,17 +1023,236 @@ mod tests {
             )
             .unwrap();
         assert!(
-            !ws.journal.any_paired() && !ws.journal.paired_route_ready("srv"),
+            !ws.journal.any_paired() && !ws.journal.is_paired("srv"),
             "pending is not a pairing"
         );
-        assert_eq!(ws.journal.commit(&id(1)).unwrap(), GrantState::Committed);
-        assert!(ws.journal.any_paired() && ws.journal.paired_route_ready("srv"));
+        ws.journal.begin_proving(&id(1)).unwrap().unwrap();
         assert!(
-            !ws.journal.paired_route_ready("somebody-else"),
+            !ws.journal.any_paired() && !ws.journal.is_paired("srv"),
+            "a probe-only grant must not bring a transport up either"
+        );
+        assert_eq!(ws.journal.commit(&id(1)).unwrap(), GrantState::Committed);
+        assert!(ws.journal.any_paired() && ws.journal.is_paired("srv"));
+        assert!(
+            !ws.journal.is_paired("somebody-else"),
             "an unknown alias binds nothing"
         );
         ws.journal.revoke("srv").unwrap();
-        assert!(!ws.journal.any_paired() && !ws.journal.paired_route_ready("srv"));
+        assert!(!ws.journal.any_paired() && !ws.journal.is_paired("srv"));
+    }
+
+    // ── RR-262-32..33, 37: the probe-only pending state ─────────────────────
+
+    const RELAY_URL: &str = "https://relay.example/";
+
+    fn routed(ws: &Workspace, ceremony: u8, alias: &str, seed: u8) {
+        ws.journal
+            .begin_pending_routed(id(ceremony), alias, key_bytes(seed), Some(RELAY_URL.into()))
+            .unwrap();
+    }
+
+    fn peer_of(seed: u8) -> PeerId {
+        PeerId::from_public_key(&key_bytes(seed).0).unwrap()
+    }
+
+    fn ordinarily_admitted(ws: &Workspace, seed: u8) -> bool {
+        crate::adapters::p2p_config::peer_dial_verdict_from_workspace(ws.dir.path(), &peer_of(seed))
+            == crate::domain::services::peer_dial::PeerDialVerdict::Admit
+    }
+
+    /// RR-262-32: after both votes the peer's key is in no ordinary trust file. Only
+    /// the probe path reads the pending grant. (The old finalizer pinned here.)
+    #[test]
+    fn a_probe_only_grant_is_outside_ordinary_admission() {
+        let ws = Workspace::new();
+        routed(&ws, 1, "srv", 3);
+        let grant = ws
+            .journal
+            .begin_proving(&id(1))
+            .unwrap()
+            .expect("probe-only");
+        assert_eq!(grant.state, GrantState::Proving);
+        assert!(ws.pinned_aliases().is_empty(), "no pin");
+        assert!(
+            !ordinarily_admitted(&ws, 3),
+            "ordinary admission refuses it"
+        );
+        assert!(
+            !crate::infrastructure::paths::workspace_p2p_reach_path(ws.dir.path()).exists(),
+            "no paired route either"
+        );
+        assert!(
+            !ws.journal.is_paired("srv")
+                && !ws.journal.any_paired()
+                && ws.journal.paired_with(&peer_of(3)).is_none(),
+            "neither a pairing nor conversation-eligible"
+        );
+        assert!(
+            ws.journal.proving_peer(&peer_of(3)),
+            "the probe path may answer it"
+        );
+        assert!(!ws.journal.proving_peer(&peer_of(4)), "and only it");
+        assert!(ws.journal.proving_grant(&id(1)).unwrap().is_some());
+    }
+
+    /// RR-262-32: a finalizer that dies anywhere in the window leaves no ordinary
+    /// trust, a restart does not turn the grant into any, and it expires by itself.
+    #[test]
+    fn a_crash_in_the_window_leaves_no_ordinary_trust_and_the_grant_expires() {
+        let ws = Workspace::new();
+        routed(&ws, 1, "srv", 3);
+        ws.journal.begin_proving(&id(1)).unwrap().unwrap();
+        // The finalizer is gone. A restarted process recovers.
+        let restarted = ws.restarted();
+        restarted.recover().unwrap();
+        assert!(ws.pinned_aliases().is_empty() && !ordinarily_admitted(&ws, 3));
+        assert_eq!(
+            restarted.grant(&id(1)).unwrap().unwrap().state,
+            GrantState::Proving,
+            "still inside its window: probe-only, nothing more"
+        );
+        assert!(restarted.proving_peer(&peer_of(3)));
+        restarted.advance_clock(crate::domain::services::pairing::PROVING_WINDOW_SECS);
+        assert!(
+            !restarted.proving_peer(&peer_of(3)),
+            "an expired grant answers nothing even before recovery runs"
+        );
+        restarted.recover().unwrap();
+        assert_eq!(
+            restarted.grant(&id(1)).unwrap().unwrap().state,
+            GrantState::Cancelled,
+            "recovery ends it; it never promotes it"
+        );
+        assert!(ws.pinned_aliases().is_empty() && !restarted.any_paired());
+    }
+
+    /// RR-262-32/34: only evidence for this very grant promotes it.
+    #[test]
+    fn promotion_requires_the_matching_evidence() {
+        let ws = Workspace::new();
+        routed(&ws, 1, "srv", 3);
+        let grant = ws.journal.begin_proving(&id(1)).unwrap().unwrap();
+        let right = PairJournal::proof_for(&grant);
+        for wrong in [
+            Proof {
+                peer: peer_of(4).as_str().to_owned(),
+                ..right.clone()
+            },
+            Proof {
+                relay: "https://elsewhere.example/".into(),
+                ..right.clone()
+            },
+            Proof {
+                generation: right.generation + 1,
+                ..right.clone()
+            },
+        ] {
+            assert_eq!(
+                ws.journal.promote(&wrong),
+                Err(JournalError::Ledger(LedgerRefusal::ProofMismatch)),
+                "{wrong:?}"
+            );
+            assert!(ws.pinned_aliases().is_empty(), "{wrong:?} pinned something");
+        }
+        assert!(
+            ws.journal.proving_peer(&peer_of(3)),
+            "a wrong proof ends nothing"
+        );
+        assert_eq!(ws.journal.promote(&right).unwrap(), GrantState::Committed);
+        assert_eq!(
+            ws.pinned_aliases(),
+            ["srv"],
+            "control: the exact evidence promotes"
+        );
+        assert!(ws.journal.is_paired("srv"));
+        // Evidence that arrives after the window promotes nothing.
+        let late = Workspace::new();
+        routed(&late, 2, "srv", 3);
+        let grant = late.journal.begin_proving(&id(2)).unwrap().unwrap();
+        late.journal
+            .advance_clock(crate::domain::services::pairing::PROVING_WINDOW_SECS);
+        assert!(
+            late.journal
+                .promote(&PairJournal::proof_for(&grant))
+                .is_err()
+        );
+        assert!(late.pinned_aliases().is_empty());
+    }
+
+    /// RR-262-33: ending a probe-only grant never removes trust it did not write: an
+    /// independent pin of the same key, and a pin that replaced it meanwhile.
+    #[test]
+    fn rollback_never_removes_independent_trust() {
+        // A key the operator already pinned by hand (AlreadyPinned), then a failed proof.
+        let ws = Workspace::new();
+        pin_peer_in_workspace_config(&ws.config(), "srv", &pinned(3)).unwrap();
+        routed(&ws, 1, "srv", 3);
+        ws.journal.begin_proving(&id(1)).unwrap().unwrap();
+        ws.journal.cancel(&id(1)).unwrap();
+        assert_eq!(ws.pinned_aliases(), ["srv"], "the operator's own pin stays");
+        assert!(ordinarily_admitted(&ws, 3));
+        assert_eq!(
+            ws.journal.grant(&id(1)).unwrap().unwrap().state,
+            GrantState::Cancelled
+        );
+        // The operator replaces the pin while a grant is probe-only: the promotion is
+        // refused and the replacement is not touched.
+        let ws = Workspace::new();
+        routed(&ws, 2, "srv", 3);
+        let grant = ws.journal.begin_proving(&id(2)).unwrap().unwrap();
+        pin_peer_in_workspace_config(&ws.config(), "srv", &pinned(9)).unwrap();
+        assert_eq!(
+            ws.journal.promote(&PairJournal::proof_for(&grant)).unwrap(),
+            GrantState::Cancelled
+        );
+        assert_eq!(ws.pinned_aliases(), ["srv"]);
+        assert!(ordinarily_admitted(&ws, 9), "the replacement stays");
+        assert!(!ordinarily_admitted(&ws, 3));
+    }
+
+    /// RR-262-37: "paired" is the promoted grant **joined** to a matching pin (and, when
+    /// a relay was agreed, the saved paired route). A pin replaced under the alias, or
+    /// removed, is not a pairing.
+    #[test]
+    fn a_promoted_grant_is_paired_only_while_joined_to_its_pin() {
+        let ws = Workspace::new();
+        routed(&ws, 1, "srv", 3);
+        ws.journal.commit(&id(1)).unwrap();
+        assert!(ws.journal.is_paired("srv") && ws.journal.any_paired());
+        let (alias, _generation) = ws.journal.paired_with(&peer_of(3)).expect("paired");
+        assert_eq!(alias, "srv");
+        // Replaced under the same alias by another key.
+        crate::adapters::p2p_config::remove_peer_from_workspace_config(&ws.config(), "srv")
+            .unwrap();
+        pin_peer_in_workspace_config(&ws.config(), "srv", &pinned(9)).unwrap();
+        assert!(
+            !ws.journal.is_paired("srv")
+                && !ws.journal.any_paired()
+                && ws.journal.paired_with(&peer_of(3)).is_none()
+                && ws.journal.paired_with(&peer_of(9)).is_none(),
+            "a different key under the alias inherits nothing"
+        );
+    }
+
+    /// RR-262-32: a ledger an earlier build left in `Committing` (its pin staged on the
+    /// votes alone) is ended by recovery, not finished.
+    #[test]
+    fn a_committing_grant_with_no_evidence_behind_it_is_ended_not_finished() {
+        let ws = Workspace::new();
+        routed(&ws, 1, "srv", 3);
+        let text = std::fs::read_to_string(&ws.journal.path).unwrap();
+        assert!(text.contains("\"Pending\""));
+        std::fs::write(
+            &ws.journal.path,
+            text.replace("\"Pending\"", "\"Committing\""),
+        )
+        .unwrap();
+        ws.restarted().recover().unwrap();
+        assert!(ws.pinned_aliases().is_empty(), "no pin without evidence");
+        assert_eq!(
+            ws.restarted().grant(&id(1)).unwrap().unwrap().state,
+            GrantState::Cancelled
+        );
     }
 }
 
@@ -1071,6 +1472,45 @@ mod route_tests {
         assert!(f.dialable(3, &RelaySet::empty()));
         remove_peer_from_workspace_config(&f.config_path(), "srv").unwrap();
         assert!(!f.dialable(3, &RelaySet::empty()), "no pin, no route");
+    }
+
+    /// RR-262-37: a promoted grant is paired only while the saved paired route for its
+    /// alias is there and names its key; an ordinary imported route is not that route.
+    #[test]
+    fn a_promoted_grant_without_its_saved_paired_route_is_not_paired() {
+        let f = Fixture::new();
+        f.journal
+            .begin_pending_routed(id(1), "srv", key_bytes(3), Some(RELAY.to_owned()))
+            .unwrap();
+        f.journal.commit(&id(1)).unwrap();
+        assert!(f.journal.is_paired("srv") && f.journal.paired_with(&peer(3)).is_some());
+        crate::adapters::p2p_reach::clear_paired_reach(
+            &f.reach_path(),
+            &f.config_path(),
+            &["srv".to_owned()],
+            None,
+        )
+        .unwrap();
+        assert!(
+            !f.journal.is_paired("srv")
+                && !f.journal.any_paired()
+                && f.journal.paired_with(&peer(3)).is_none(),
+            "no saved paired route, no pairing"
+        );
+        let address = crate::adapters::iroh::relay_only_address(&key_bytes(3).0, RELAY).unwrap();
+        record_peer_reach(
+            &f.reach_path(),
+            &f.config_path(),
+            "srv",
+            &peer(3),
+            &address,
+            1,
+        )
+        .unwrap();
+        assert!(
+            !f.journal.is_paired("srv"),
+            "an ordinary route for the same key is not the pairing's route"
+        );
     }
 
     #[test]
