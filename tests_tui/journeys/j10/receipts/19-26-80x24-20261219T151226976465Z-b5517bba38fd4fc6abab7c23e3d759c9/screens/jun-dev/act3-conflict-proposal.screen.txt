@@ -1,0 +1,24 @@
+┌ Decision: Team proposal ─────────────────────────────────────────────────────┐
+│Needs you › Team proposal marcus-arch | 3 pending                             │
+│Your agent proposes a message. Nothing has been sent. Awaiting your decision. │
+│To: marcus-arch                                                               │
+│Type: consultation                                                            │
+││ J10-CONFLICT-BYTES Nina's J10-DESIGN shows the card before the row is saved.│
+││ ADR-047 says persist first. Which wins for PAY-7?                           │
+│[y] Send to marcus-arch  [r] Review first  [n] Dismiss                        │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+Decisions 3
+ (daemon) │ attached │ Normal │ ↑30 ↓22 │ Ready       Needs you (3) ^X q log: 23
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

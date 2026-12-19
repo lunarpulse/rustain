@@ -1,0 +1,24 @@
+┌ Decision: Team proposal ─────────────────────────────────────────────────────┐
+│Needs you › Team proposal marcus-arch, jun-dev, aisha-dev, tom-dev, yuki-dev, │
+│nina-ux, sami-qa | 1 pending                                                  │
+││ Acknowledge receipt; verdict replies carry your decision.                   │
+│[Esc] Back                                                                    │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+Decisions 1
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready               Needs you (1) ^X q
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

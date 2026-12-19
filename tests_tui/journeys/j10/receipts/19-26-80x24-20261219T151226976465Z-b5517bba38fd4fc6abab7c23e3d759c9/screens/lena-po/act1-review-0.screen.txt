@@ -1,0 +1,24 @@
+┌ Decision: Team proposal ─────────────────────────────────────────────────────┐
+│Needs you › Team proposal marcus-arch, jun-dev, aisha-dev, tom-dev, yuki-dev, │
+│nina-ux, sami-qa | 1 pending                                                  │
+│Proposed message (not sent) · story_assignment                                │
+│To: marcus-arch, jun-dev, aisha-dev, tom-dev, yuki-dev, nina-ux, sami-qa      │
+││ J10-ACT1-STORY-LIST sprint-7 distribution                                   │
+││ PAY-7 payment timeout: jun-dev                                              │
+││ PAY-8 refund webhook: tom-dev                                               │
+││ PAY-9 ledger export: yuki-dev                                               │
+││ PAY-10 receipt email: aisha-dev                                             │
+││ UX-3 checkout copy: nina-ux                                                 │
+││ QA-2 regression pack: sami-qa                                               │
+││ Acknowledge receipt; verdict replies carry your decision.                   │
+│[Esc] Back                                                                    │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+Decisions 1
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready               Needs you (1) ^X q
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

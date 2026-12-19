@@ -1,0 +1,24 @@
+┌Thread · bug_report───────────────────────────────────────────────────────────┐
+│  item actions · ri_PurytjZeanhrIHR3wXgy0VXVWD0pRzwC                          │
+│  bug_report                                                                  │
+│  bug_report · sami-qa                                                        │
+│  received thread · sami-qa · ri_PurytjZeanhrIHR3wXgy0VXVWD0pRzwC             │
+│  Context received: 1 text body · 103 bytes                                   │
+│      J10-BUG PAY-8: refund webhook retries twice on 504. Expected: single    │
+│      refund. Observed: two ledger rows.                                      │
+│                                                                              │
+│  ri_PurytjZeanhrIHR3wXgy0VXVWD0pRzwC · received [agent-composed] · retracted │
+│by sender                                                                     │
+│  rr_ri8KJkEc_5qN2-ILI35GCcYJ2LK9ST08 · you · human-written · answer ·        │
+│ri_PurytjZeanhrIHR3wXgy0VXVWD0pRzwC                                           │
+│      J10-FIX PAY-8: webhook retry is now idempotent; PR #251 ready for       │
+│  [d] Discuss  [a] Acknowledge  [u] Use as context  [x] Retract auto-sent repl│
+│  y 15:14                                                                     │
+│  [Tab] Response  [c] Copy  [/] Search  [v] Source  [PgUp/PgDn] Scroll  [Esc] │
+│  Close                                                                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+^X l Messages
+ (daemon) │ attached │ Normal │ ↑30 ↓22 │ Ready                          log: 22
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

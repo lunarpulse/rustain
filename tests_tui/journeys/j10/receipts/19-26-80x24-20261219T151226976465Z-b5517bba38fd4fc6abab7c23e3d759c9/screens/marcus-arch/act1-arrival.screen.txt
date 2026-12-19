@@ -1,0 +1,24 @@
+┆  PAY-7 payment timeout: jun-dev
+┆  PAY-8 refund webhook: tom-dev
+┆  PAY-9 ledger export: yuki-dev
+┆  PAY-10 receipt email: aisha-dev
+┆  UX-3 checkout copy: nina-ux
+┆  QA-2 regression pack: sami-qa
+┆  Acknowledge receipt; verdict replies carry your decision.
+┆  response: notify-and-wait · via individual — a2a-interaction.toml
+┆  notification: immediate · via individual — a2a-interaction.toml
+
+
+[terminal] ⤷ Assistant:
+[awaiting your response]
+
+
+
+│ ⚠ ← inbound ✓ accepted via A2A · peer│
+│   12209c952c60efd0db9add38521293b0364bdf66331dcf748b38f4d3d8e14a24c2bd ·│
+│   task rustain-1797693174346193800-619986bdcd1605b4 · task accepted and│
+Decisions 1
+ (daemon) │ attached │ Normal │ Ready          Needs you (1) ^X q log: 5 ^X menu
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

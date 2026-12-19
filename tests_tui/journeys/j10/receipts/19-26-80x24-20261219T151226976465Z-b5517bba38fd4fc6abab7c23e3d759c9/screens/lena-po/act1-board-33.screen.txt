@@ -1,0 +1,24 @@
+│   not granted│
+│ ℹ Send · story_assignment · marcus-arch awaiting their approval · jun-dev│
+│   awaiting their approval · aisha-dev awaiting their approval · tom-dev│
+│   awaiting their approval · yuki-dev awaiting their approval · nina-ux│
+│   awaiting their approval · sami-qa awaiting their approval│
+│ ℹ Send · story_assignment · ● jun-dev delivered · ● tom-dev delivered · ●│
+│   yuki-dev delivered · ● aisha-dev delivered · ● nina-ux delivered · ●│
+│   sami-qa delivered│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   12207cd91091dab54e731090b065e3d7abdd5dda7179d2210cc1e6f2917356614253 ·│
+│   task rustain-1797693184372380625-a47d14b6f7663084 · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2-dev delivered · ● nina-ux delivered · ●│
+│   sami-qa delivered│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   12207cd91091dab54e731090b065e3d7abdd5dda7179d2210cc1e6f2917356614253 ·│
+│   task rustain-1797693184372380625-a47d14b6f7663084 · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220ceae96b2aa47f891513915d7f92efd1225c925ac3680df27362bc3d4855e4b0c ·│
+│   task rustain-1797693184372862627-6d6d172256bf6c85 · task accepted and│
+^X l Messages
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready      ^X d detach log: 19 ^X menu
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

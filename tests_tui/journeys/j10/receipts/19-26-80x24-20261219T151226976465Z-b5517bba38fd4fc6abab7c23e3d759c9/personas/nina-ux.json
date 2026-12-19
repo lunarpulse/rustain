@@ -1,0 +1,767 @@
+{
+  "identity": {
+    "run_id": "20261219T151226976465Z-b5517bba38fd4fc6abab7c23e3d759c9",
+    "viewport": "80x24",
+    "columns": 80,
+    "rows": 24,
+    "binary_sha256": "a0611b48e28eda0fb29ccd2e0973407acc5f605b700148752eee89ef1baaf0a7",
+    "scene_sha256": "a0871e5f01b13ba6109b29ea1321c233af81991d65ae54e3e97339420f86903a",
+    "driver_sha256": {
+      "j10_scene_capture.py": "a1da5f22623fbedbbe7e58e5d4701c3293a4b73d04f4ea1732a80fa2b2d95a98",
+      "test_story_19_26_j10_scene.py": "124e78da2590b99310ad385b9a1090124717085934cb1c05ded4a51e00406b75"
+    },
+    "scene": "19-26-j10-v1",
+    "alias": "nina-ux",
+    "role": "ux-designer",
+    "peer_pin": "Wc_VSnnBwYwLAGTYTxVuSBllBB3JmwPACc0t-p3tH8o",
+    "daemon_generations": 1
+  },
+  "beats": {
+    "act1-propose": {
+      "witnesses": [
+        {
+          "persona": "nina-ux",
+          "key": "received_exact_body",
+          "kind": "journal",
+          "run": "20261219T151226976465Z-b5517bba38fd4fc6abab7c23e3d759c9",
+          "value": "J10-ACT1-STORY-LIST sprint-7 distribution\nPAY-7 payment timeout: jun-dev\nPAY-8 refund webhook: tom-dev\nPAY-9 ledger export: yuki-dev\nPAY-10 receipt email: aisha-dev\nUX-3 checkout copy: nina-ux\nQA-2 regression pack: sami-qa\nAcknowledge receipt; verdict replies carry your decision.",
+          "expect": {
+            "op": "equals",
+            "arg": "J10-ACT1-STORY-LIST sprint-7 distribution\nPAY-7 payment timeout: jun-dev\nPAY-8 refund webhook: tom-dev\nPAY-9 ledger export: yuki-dev\nPAY-10 receipt email: aisha-dev\nUX-3 checkout copy: nina-ux\nQA-2 regression pack: sami-qa\nAcknowledge receipt; verdict replies carry your decision."
+          },
+          "screens": [],
+          "ok": true
+        },
+        {
+          "persona": "nina-ux",
+          "key": "authorship",
+          "kind": "journal",
+          "run": "20261219T151226976465Z-b5517bba38fd4fc6abab7c23e3d759c9",
+          "value": [
+            "agent-composed",
+            "human-decided"
+          ],
+          "expect": {
+            "op": "equals",
+            "arg": [
+              "agent-composed",
+              "human-decided"
+            ]
+          },
+          "screens": [],
+          "ok": true
+        }
+      ],
+      "negatives": []
+    },
+    "act1-holders": {
+      "witnesses": [
+        {
+          "persona": "nina-ux",
+          "key": "holds_exactly_own_story",
+          "kind": "journal",
+          "run": "20261219T151226976465Z-b5517bba38fd4fc6abab7c23e3d759c9",
+          "value": [
+            "UX-3"
+          ],
+          "expect": {
+            "op": "equals",
+            "arg": [
+              "UX-3"
+            ]
+          },
+          "screens": [],
+          "ok": true
+        },
+        {
+          "persona": "nina-ux",
+          "key": "full_list_visible",
+          "kind": "journal",
+          "run": "20261219T151226976465Z-b5517bba38fd4fc6abab7c23e3d759c9",
+          "value": 6,
+          "expect": {
+            "op": "count",
+            "arg": 6
+          },
+          "screens": [],
+          "ok": true
+        },
+        {
+          "persona": "nina-ux",
+          "key": "other_holders_named_by_pinned_alias",
+          "kind": "journal",
+          "run": "20261219T151226976465Z-b5517bba38fd4fc6abab7c23e3d759c9",
+          "value": true,
+          "expect": {
+            "op": "true"
+          },
+          "screens": [],
+          "ok": true
+        }
+      ],
+      "negatives": []
+    },
+    "act1-acks": {
+      "witnesses": [
+        {
+          "persona": "nina-ux",
+          "key": "ack_in_own_journal",
+          "kind": "journal",
+          "run": "20261219T151226976465Z-b5517bba38fd4fc6abab7c23e3d759c9",
+          "value": 1,
+          "expect": {
+            "op": "count",
+            "arg": 1
+          },
+          "screens": [],
+          "ok": true
+        },
+        {
+          "persona": "nina-ux",
+          "key": "received_item",
+          "kind": "journal",
+          "run": "20261219T151226976465Z-b5517bba38fd4fc6abab7c23e3d759c9",
+          "value": "ri_X-5IxrGkop0etTBbp_-fj4vssLkbkaZL",
+          "expect": {
+            "op": "nonempty"
+          },
+          "screens": [],
+          "ok": true
+        }
+      ],
+      "negatives": []
+    },
+    "act2-consult": {
+      "witnesses": [],
+      "negatives": [
+        {
+          "persona": "nina-ux",
+          "key": "consultation_not_disclosed",
+          "kind": "journal",
+          "run": "20261219T151226976465Z-b5517bba38fd4fc6abab7c23e3d759c9",
+          "value": 0,
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "screens": [],
+          "ok": true
+        }
+      ]
+    },
+    "act2-adr-fanout": {
+      "witnesses": [],
+      "negatives": [
+        {
+          "persona": "nina-ux",
+          "key": "adr_not_disclosed_to_unaddressed",
+          "kind": "journal",
+          "run": "20261219T151226976465Z-b5517bba38fd4fc6abab7c23e3d759c9",
+          "value": 0,
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "screens": [],
+          "ok": true
+        }
+      ]
+    },
+    "act3-select": {
+      "witnesses": [
+        {
+          "persona": "nina-ux",
+          "key": "addressed_exactly_holders",
+          "kind": "journal",
+          "run": "20261219T151226976465Z-b5517bba38fd4fc6abab7c23e3d759c9",
+          "value": [
+            "jun-dev",
+            "tom-dev"
+          ],
+          "expect": {
+            "op": "equals",
+            "arg": [
+              "jun-dev",
+              "tom-dev"
+            ]
+          },
+          "screens": [],
+          "ok": true
+        }
+      ],
+      "negatives": []
+    },
+    "act4-status": {
+      "witnesses": [],
+      "negatives": [
+        {
+          "persona": "nina-ux",
+          "key": "unaddressed_member_not_asked",
+          "kind": "journal",
+          "run": "20261219T151226976465Z-b5517bba38fd4fc6abab7c23e3d759c9",
+          "value": 0,
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "screens": [],
+          "ok": true
+        }
+      ]
+    },
+    "act6-reassign": {
+      "witnesses": [],
+      "negatives": [
+        {
+          "persona": "nina-ux",
+          "key": "unaffected_member_not_notified",
+          "kind": "journal",
+          "run": "20261219T151226976465Z-b5517bba38fd4fc6abab7c23e3d759c9",
+          "value": 0,
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "screens": [],
+          "ok": true
+        }
+      ]
+    },
+    "act6-defer": {
+      "witnesses": [],
+      "negatives": [
+        {
+          "persona": "nina-ux",
+          "key": "deferral_not_disclosed_to_others",
+          "kind": "journal",
+          "run": "20261219T151226976465Z-b5517bba38fd4fc6abab7c23e3d759c9",
+          "value": 0,
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "screens": [],
+          "ok": true
+        }
+      ]
+    },
+    "res-retro": {
+      "witnesses": [
+        {
+          "persona": "nina-ux",
+          "key": "shared_contribution_is_retro_kind",
+          "kind": "journal",
+          "run": "20261219T151226976465Z-b5517bba38fd4fc6abab7c23e3d759c9",
+          "value": [
+            {
+              "type": "retro"
+            },
+            "human-decided"
+          ],
+          "expect": {
+            "op": "equals",
+            "arg": [
+              {
+                "type": "retro"
+              },
+              "human-decided"
+            ]
+          },
+          "screens": [],
+          "ok": true
+        }
+      ],
+      "negatives": []
+    },
+    "run-controls": {
+      "witnesses": [
+        {
+          "persona": "nina-ux",
+          "key": "daemon_alive_at_end",
+          "kind": "runtime_log",
+          "run": "20261219T151226976465Z-b5517bba38fd4fc6abab7c23e3d759c9",
+          "value": true,
+          "expect": {
+            "op": "true"
+          },
+          "screens": [],
+          "ok": true
+        }
+      ],
+      "negatives": []
+    }
+  },
+  "journal": {
+    "recipient_item_received": [
+      {
+        "event": "recipient_item_received",
+        "address": {
+          "principal": {
+            "kind": "a2a_bound"
+          },
+          "item": "ri_X-5IxrGkop0etTBbp_-fj4vssLkbkaZL",
+          "boundPeer": "12209c952c60efd0db9add38521293b0364bdf66331dcf748b38f4d3d8e14a24c2bd"
+        },
+        "task": "rustain-1797693174346690008-73e2c0760536b711",
+        "alias": "lena-po",
+        "message_type": "story_assignment",
+        "authorship": "agent-composed",
+        "send_authorization": "human-decided",
+        "content": "J10-ACT1-STORY-LIST sprint-7 distribution\nPAY-7 payment timeout: jun-dev\nPAY-8 refund webhook: tom-dev\nPAY-9 ledger export: yuki-dev\nPAY-10 receipt email: aisha-dev\nUX-3 checkout copy: nina-ux\nQA-2 regression pack: sami-qa\nAcknowledge receipt; verdict replies carry your decision.",
+        "capability_hash": "d8cd52adcc56fcc85bb1231514e58ab59e76533e6df6aa4b9a10b6c061d83d23"
+      },
+      {
+        "event": "recipient_item_received",
+        "address": {
+          "principal": {
+            "kind": "a2a_bound"
+          },
+          "item": "ri_qJN_PboDTXEFb6UMb_p5hCphWC06Wywk",
+          "boundPeer": "12209c952c60efd0db9add38521293b0364bdf66331dcf748b38f4d3d8e14a24c2bd"
+        },
+        "task": "rustain-1797693184373154643-758a69e43d126b7c",
+        "alias": "lena-po",
+        "message_type": "story_assignment",
+        "stories": {
+          "state": "Listed",
+          "stories": [
+            {
+              "key": "PAY-7",
+              "holder": {
+                "kind": "Member",
+                "alias": "jun-dev",
+                "peer": "12207cd91091dab54e731090b065e3d7abdd5dda7179d2210cc1e6f2917356614253"
+              }
+            },
+            {
+              "key": "PAY-8",
+              "holder": {
+                "kind": "Member",
+                "alias": "tom-dev",
+                "peer": "1220e2d426a740216c3402ad9c411ec0b9fed7677614fdaf3cfce1ab071226a4f1ee"
+              }
+            },
+            {
+              "key": "PAY-9",
+              "holder": {
+                "kind": "Member",
+                "alias": "yuki-dev",
+                "peer": "12202d86a65f36d34ac7e6a370238517ddb922fe8a99ee510e3caf6eaf22f3aa4cd5"
+              }
+            },
+            {
+              "key": "PAY-10",
+              "holder": {
+                "kind": "Member",
+                "alias": "aisha-dev",
+                "peer": "1220ceae96b2aa47f891513915d7f92efd1225c925ac3680df27362bc3d4855e4b0c"
+              }
+            },
+            {
+              "key": "UX-3",
+              "holder": {
+                "kind": "You"
+              }
+            },
+            {
+              "key": "QA-2",
+              "holder": {
+                "kind": "Member",
+                "alias": "sami-qa",
+                "peer": "1220016dac20c2ef5eee6d0c6fbda0014987380acc0f06217df41fc525b8087b2cbd"
+              }
+            }
+          ]
+        },
+        "authorship": "human-written",
+        "send_authorization": "human-decided",
+        "content": "J10-HOLDERS sprint-7 holder record: acknowledge only what you hold.",
+        "capability_hash": "760c1af9b308adde120259bb334fc1fdf0b4208cf5ce54495791ca9c2d182b28"
+      },
+      {
+        "event": "recipient_item_received",
+        "address": {
+          "principal": {
+            "kind": "a2a_bound"
+          },
+          "item": "ri_skvDItbBiuOVfp_x0zPXe3UsWS-1mKTQ",
+          "boundPeer": "12209c952c60efd0db9add38521293b0364bdf66331dcf748b38f4d3d8e14a24c2bd"
+        },
+        "task": "rustain-1797693350390943659-28b9394e91344859",
+        "alias": "lena-po",
+        "message_type": "retro_request",
+        "authorship": "agent-composed",
+        "send_authorization": "human-decided",
+        "content": "J10-RETRO sprint-7: share only what you choose; redactions and declines are final.",
+        "capability_hash": "3287458a3c073359485bf4e88fc68dfaa7af4d1560a782307b82c58704c78561"
+      }
+    ],
+    "recipient_item_acknowledged": [
+      {
+        "event": "recipient_item_acknowledged",
+        "address": {
+          "principal": {
+            "kind": "a2a_bound"
+          },
+          "item": "ri_X-5IxrGkop0etTBbp_-fj4vssLkbkaZL",
+          "boundPeer": "12209c952c60efd0db9add38521293b0364bdf66331dcf748b38f4d3d8e14a24c2bd"
+        },
+        "alias": "lena-po"
+      }
+    ],
+    "recipient_item_replied": [
+      {
+        "event": "recipient_item_replied",
+        "address": {
+          "principal": {
+            "kind": "a2a_bound"
+          },
+          "turn": "rr_7L-fEgT5xbVL72Xd3gH8Sjl1etq1aORG",
+          "boundPeer": "12209c952c60efd0db9add38521293b0364bdf66331dcf748b38f4d3d8e14a24c2bd"
+        },
+        "answers": "ri_skvDItbBiuOVfp_x0zPXe3UsWS-1mKTQ",
+        "content": "Retrospective reply.",
+        "authorship": "agent-composed",
+        "send_authorization": "human-decided",
+        "kind": {
+          "type": "retro"
+        },
+        "retro": {
+          "ackTimes": [
+            0
+          ],
+          "received": {
+            "story_assignment": 2
+          }
+        },
+        "via_node": "a2a-in/p-cGVlcjoxMjIwOWM5NTJjNjBlZmQwZGI5YWRkMzg1MjEyOTNiMDM2NGJkZjY2MzMxZGNmNzQ4YjM4ZjRkM2Q4ZTE0YTI0YzJiZA/t-cnVzdGFpbi0xNzk3NjkzMzUwMzkwOTQzNjU5LTI4YjkzOTRlOTEzNDQ4NTk"
+      }
+    ],
+    "recipient_item_retracted": [],
+    "team_send_action_recorded": [
+      {
+        "event": "team_send_action_recorded",
+        "action": "sa_a24ce2lqpqhs8",
+        "recipients": [
+          {
+            "alias": "jun-dev",
+            "peer": "12207cd91091dab54e731090b065e3d7abdd5dda7179d2210cc1e6f2917356614253"
+          },
+          {
+            "alias": "tom-dev",
+            "peer": "1220e2d426a740216c3402ad9c411ec0b9fed7677614fdaf3cfce1ab071226a4f1ee"
+          }
+        ],
+        "message_type": "design_update",
+        "body_hash": "9f5f243777e60f9e75ec7e31725dc703a1afb01f64cdfd8943e707af27ee6c34",
+        "body_bytes": 74
+      }
+    ],
+    "team_send_recipient_settled": [
+      {
+        "event": "team_send_recipient_settled",
+        "action": "sa_a24ce2lqpqhs8",
+        "index": 0,
+        "settlement": {
+          "outcome": "awaiting_approval"
+        }
+      },
+      {
+        "event": "team_send_recipient_settled",
+        "action": "sa_a24ce2lqpqhs8",
+        "index": 1,
+        "settlement": {
+          "outcome": "awaiting_approval"
+        }
+      }
+    ],
+    "peer_interaction_surfaced": [
+      {
+        "event": "peer_interaction_surfaced",
+        "peer": "12209c952c60efd0db9add38521293b0364bdf66331dcf748b38f4d3d8e14a24c2bd",
+        "node": "a2a-in/p-cGVlcjoxMjIwOWM5NTJjNjBlZmQwZGI5YWRkMzg1MjEyOTNiMDM2NGJkZjY2MzMxZGNmNzQ4YjM4ZjRkM2Q4ZTE0YTI0YzJiZA/t-cnVzdGFpbi0xNzk3NjkzMTc0MzQ2NjkwMDA4LTczZTJjMDc2MDUzNmI3MTE",
+        "task": "a2a-in/p-cGVlcjoxMjIwOWM5NTJjNjBlZmQwZGI5YWRkMzg1MjEyOTNiMDM2NGJkZjY2MzMxZGNmNzQ4YjM4ZjRkM2Q4ZTE0YTI0YzJiZA/t-cnVzdGFpbi0xNzk3NjkzMTc0MzQ2NjkwMDA4LTczZTJjMDc2MDUzNmI3MTE",
+        "notification": "immediate",
+        "provenance": {
+          "sender_label": null,
+          "message_type": "story_assignment",
+          "response": {
+            "value": "notify-and-wait",
+            "source": {
+              "Individual": {
+                "file": "a2a-interaction.toml"
+              }
+            },
+            "individual": "notify-and-wait",
+            "team": null
+          },
+          "notification": {
+            "value": "immediate",
+            "source": {
+              "Individual": {
+                "file": "a2a-interaction.toml"
+              }
+            },
+            "individual": "immediate",
+            "team": null
+          }
+        }
+      },
+      {
+        "event": "peer_interaction_surfaced",
+        "peer": "12209c952c60efd0db9add38521293b0364bdf66331dcf748b38f4d3d8e14a24c2bd",
+        "node": "a2a-in/p-cGVlcjoxMjIwOWM5NTJjNjBlZmQwZGI5YWRkMzg1MjEyOTNiMDM2NGJkZjY2MzMxZGNmNzQ4YjM4ZjRkM2Q4ZTE0YTI0YzJiZA/t-cnVzdGFpbi0xNzk3NjkzMTg0MzczMTU0NjQzLTc1OGE2OWU0M2QxMjZiN2M",
+        "task": "a2a-in/p-cGVlcjoxMjIwOWM5NTJjNjBlZmQwZGI5YWRkMzg1MjEyOTNiMDM2NGJkZjY2MzMxZGNmNzQ4YjM4ZjRkM2Q4ZTE0YTI0YzJiZA/t-cnVzdGFpbi0xNzk3NjkzMTg0MzczMTU0NjQzLTc1OGE2OWU0M2QxMjZiN2M",
+        "notification": "immediate",
+        "provenance": {
+          "sender_label": null,
+          "message_type": "story_assignment",
+          "response": {
+            "value": "notify-and-wait",
+            "source": {
+              "Individual": {
+                "file": "a2a-interaction.toml"
+              }
+            },
+            "individual": "notify-and-wait",
+            "team": null
+          },
+          "notification": {
+            "value": "immediate",
+            "source": {
+              "Individual": {
+                "file": "a2a-interaction.toml"
+              }
+            },
+            "individual": "immediate",
+            "team": null
+          }
+        }
+      },
+      {
+        "event": "peer_interaction_surfaced",
+        "peer": "12209c952c60efd0db9add38521293b0364bdf66331dcf748b38f4d3d8e14a24c2bd",
+        "node": "a2a-in/p-cGVlcjoxMjIwOWM5NTJjNjBlZmQwZGI5YWRkMzg1MjEyOTNiMDM2NGJkZjY2MzMxZGNmNzQ4YjM4ZjRkM2Q4ZTE0YTI0YzJiZA/t-cnVzdGFpbi0xNzk3NjkzMzUwMzkwOTQzNjU5LTI4YjkzOTRlOTEzNDQ4NTk",
+        "task": "a2a-in/p-cGVlcjoxMjIwOWM5NTJjNjBlZmQwZGI5YWRkMzg1MjEyOTNiMDM2NGJkZjY2MzMxZGNmNzQ4YjM4ZjRkM2Q4ZTE0YTI0YzJiZA/t-cnVzdGFpbi0xNzk3NjkzMzUwMzkwOTQzNjU5LTI4YjkzOTRlOTEzNDQ4NTk",
+        "notification": "immediate",
+        "provenance": {
+          "sender_label": null,
+          "message_type": "retro_request",
+          "response": {
+            "value": "notify-and-wait",
+            "source": {
+              "Individual": {
+                "file": "a2a-interaction.toml"
+              }
+            },
+            "individual": "notify-and-wait",
+            "team": null
+          },
+          "notification": {
+            "value": "immediate",
+            "source": {
+              "Individual": {
+                "file": "a2a-interaction.toml"
+              }
+            },
+            "individual": "immediate",
+            "team": null
+          }
+        }
+      }
+    ],
+    "consent_granted": [
+      {
+        "event": "consent_granted",
+        "sender": "12209c952c60efd0db9add38521293b0364bdf66331dcf748b38f4d3d8e14a24c2bd",
+        "granted_at": 1797693181306,
+        "principal": "pinned"
+      }
+    ]
+  },
+  "team_log": {
+    "schema_version": 1,
+    "structural_replay": "append-only, crash-safe, structurally replayable (not payload- or provenance-authenticated)",
+    "attribution": "peer attribution is only as strong as the credential scheme that produced it",
+    "structurally_consistent": true,
+    "divergence": null,
+    "export_rows": null,
+    "rows": [
+      {
+        "seq": 6,
+        "recorded_at_ms": 1797693174509,
+        "direction": "inbound",
+        "kind": "awaiting-approval",
+        "peer": "12209c952c60efd0db9add38521293b0364bdf66331dcf748b38f4d3d8e14a24c2bd",
+        "task": "rustain-1797693174346690008-73e2c0760536b711",
+        "summary": "task parked awaiting operator approval",
+        "response_clause": null,
+        "notification_clause": null
+      },
+      {
+        "seq": 7,
+        "recorded_at_ms": 1797693181306,
+        "direction": "unknown",
+        "kind": "consent-granted",
+        "peer": "12209c952c60efd0db9add38521293b0364bdf66331dcf748b38f4d3d8e14a24c2bd",
+        "task": null,
+        "summary": "operator granted durable sender consent",
+        "response_clause": null,
+        "notification_clause": null
+      },
+      {
+        "seq": 8,
+        "recorded_at_ms": 1797693181318,
+        "direction": "inbound",
+        "kind": "item-received",
+        "peer": "12209c952c60efd0db9add38521293b0364bdf66331dcf748b38f4d3d8e14a24c2bd",
+        "task": "ri_X-5IxrGkop0etTBbp_-fj4vssLkbkaZL",
+        "summary": "recipient item received from lena-po [agent-composed]",
+        "response_clause": null,
+        "notification_clause": null
+      },
+      {
+        "seq": 9,
+        "recorded_at_ms": 1797693181324,
+        "direction": "inbound",
+        "kind": "accepted",
+        "rail": "a2a",
+        "peer": "12209c952c60efd0db9add38521293b0364bdf66331dcf748b38f4d3d8e14a24c2bd",
+        "task": "rustain-1797693174346690008-73e2c0760536b711",
+        "summary": "task accepted and executing",
+        "response_clause": null,
+        "notification_clause": null
+      },
+      {
+        "seq": 10,
+        "recorded_at_ms": 1797693181330,
+        "direction": "inbound",
+        "kind": "surfaced",
+        "peer": "12209c952c60efd0db9add38521293b0364bdf66331dcf748b38f4d3d8e14a24c2bd",
+        "task": "a2a-in/p-cGVlcjoxMjIwOWM5NTJjNjBlZmQwZGI5YWRkMzg1MjEyOTNiMDM2NGJkZjY2MzMxZGNmNzQ4YjM4ZjRkM2Q4ZTE0YTI0YzJiZA/t-cnVzdGFpbi0xNzk3NjkzMTc0MzQ2NjkwMDA4LTczZTJjMDc2MDUzNmI3MTE",
+        "summary": "peer interaction recorded · notification immediate",
+        "response_clause": "response: notify-and-wait · via individual — a2a-interaction.toml",
+        "notification_clause": "notification: immediate · via individual — a2a-interaction.toml"
+      },
+      {
+        "seq": 19,
+        "recorded_at_ms": 1797693184473,
+        "direction": "inbound",
+        "kind": "item-received",
+        "peer": "12209c952c60efd0db9add38521293b0364bdf66331dcf748b38f4d3d8e14a24c2bd",
+        "task": "ri_qJN_PboDTXEFb6UMb_p5hCphWC06Wywk",
+        "summary": "recipient item received from lena-po",
+        "response_clause": null,
+        "notification_clause": null
+      },
+      {
+        "seq": 20,
+        "recorded_at_ms": 1797693184484,
+        "direction": "inbound",
+        "kind": "accepted",
+        "rail": "a2a",
+        "peer": "12209c952c60efd0db9add38521293b0364bdf66331dcf748b38f4d3d8e14a24c2bd",
+        "task": "rustain-1797693184373154643-758a69e43d126b7c",
+        "summary": "task accepted and executing",
+        "response_clause": null,
+        "notification_clause": null
+      },
+      {
+        "seq": 21,
+        "recorded_at_ms": 1797693184496,
+        "direction": "inbound",
+        "kind": "surfaced",
+        "peer": "12209c952c60efd0db9add38521293b0364bdf66331dcf748b38f4d3d8e14a24c2bd",
+        "task": "a2a-in/p-cGVlcjoxMjIwOWM5NTJjNjBlZmQwZGI5YWRkMzg1MjEyOTNiMDM2NGJkZjY2MzMxZGNmNzQ4YjM4ZjRkM2Q4ZTE0YTI0YzJiZA/t-cnVzdGFpbi0xNzk3NjkzMTg0MzczMTU0NjQzLTc1OGE2OWU0M2QxMjZiN2M",
+        "summary": "peer interaction recorded · notification immediate",
+        "response_clause": "response: notify-and-wait · via individual — a2a-interaction.toml",
+        "notification_clause": "notification: immediate · via individual — a2a-interaction.toml"
+      },
+      {
+        "seq": 25,
+        "recorded_at_ms": 1797693200268,
+        "direction": "unknown",
+        "kind": "item-acknowledged",
+        "peer": "12209c952c60efd0db9add38521293b0364bdf66331dcf748b38f4d3d8e14a24c2bd",
+        "task": "ri_X-5IxrGkop0etTBbp_-fj4vssLkbkaZL",
+        "summary": "recipient item from lena-po acknowledged",
+        "response_clause": null,
+        "notification_clause": null
+      },
+      {
+        "seq": 27,
+        "recorded_at_ms": 1797693236337,
+        "direction": "outbound",
+        "kind": "dispatched",
+        "peer": "12207cd91091dab54e731090b065e3d7abdd5dda7179d2210cc1e6f2917356614253",
+        "task": "rustain-1797693236337003987-4fb9ae4a167b1deb",
+        "summary": "task dispatched to peer (74 bytes)",
+        "response_clause": null,
+        "notification_clause": null
+      },
+      {
+        "seq": 28,
+        "recorded_at_ms": 1797693236350,
+        "direction": "outbound",
+        "kind": "dispatched",
+        "peer": "1220e2d426a740216c3402ad9c411ec0b9fed7677614fdaf3cfce1ab071226a4f1ee",
+        "task": "rustain-1797693236337244977-86a144eda6152687",
+        "summary": "task dispatched to peer (74 bytes)",
+        "response_clause": null,
+        "notification_clause": null
+      },
+      {
+        "seq": 38,
+        "recorded_at_ms": 1797693350472,
+        "direction": "inbound",
+        "kind": "item-received",
+        "peer": "12209c952c60efd0db9add38521293b0364bdf66331dcf748b38f4d3d8e14a24c2bd",
+        "task": "ri_skvDItbBiuOVfp_x0zPXe3UsWS-1mKTQ",
+        "summary": "recipient item received from lena-po [agent-composed]",
+        "response_clause": null,
+        "notification_clause": null
+      },
+      {
+        "seq": 39,
+        "recorded_at_ms": 1797693350482,
+        "direction": "inbound",
+        "kind": "accepted",
+        "rail": "a2a",
+        "peer": "12209c952c60efd0db9add38521293b0364bdf66331dcf748b38f4d3d8e14a24c2bd",
+        "task": "rustain-1797693350390943659-28b9394e91344859",
+        "summary": "task accepted and executing",
+        "response_clause": null,
+        "notification_clause": null
+      },
+      {
+        "seq": 40,
+        "recorded_at_ms": 1797693350494,
+        "direction": "inbound",
+        "kind": "surfaced",
+        "peer": "12209c952c60efd0db9add38521293b0364bdf66331dcf748b38f4d3d8e14a24c2bd",
+        "task": "a2a-in/p-cGVlcjoxMjIwOWM5NTJjNjBlZmQwZGI5YWRkMzg1MjEyOTNiMDM2NGJkZjY2MzMxZGNmNzQ4YjM4ZjRkM2Q4ZTE0YTI0YzJiZA/t-cnVzdGFpbi0xNzk3NjkzMzUwMzkwOTQzNjU5LTI4YjkzOTRlOTEzNDQ4NTk",
+        "summary": "peer interaction recorded · notification immediate",
+        "response_clause": "response: notify-and-wait · via individual — a2a-interaction.toml",
+        "notification_clause": "notification: immediate · via individual — a2a-interaction.toml"
+      },
+      {
+        "seq": 44,
+        "recorded_at_ms": 1797693364911,
+        "direction": "unknown",
+        "kind": "item-replied",
+        "peer": "12209c952c60efd0db9add38521293b0364bdf66331dcf748b38f4d3d8e14a24c2bd",
+        "task": "ri_skvDItbBiuOVfp_x0zPXe3UsWS-1mKTQ",
+        "summary": "reply rr_7L-fEgT5xbVL72Xd3gH8Sjl1etq1aORG recorded for item ri_skvDItbBiuOVfp_x0zPXe3UsWS-1mKTQ — its sender sees it when they read the thread [agent-composed]",
+        "response_clause": null,
+        "notification_clause": null
+      }
+    ]
+  },
+  "provider_turns": [],
+  "screens": {
+    "attached-ready": "screens/nina-ux/attached-ready.screen.txt",
+    "act1-arrival": "screens/nina-ux/act1-arrival.screen.txt",
+    "act1-nina-ux-view": "screens/nina-ux/act1-nina-ux-view.screen.txt",
+    "res-nina-ux-preview": "screens/nina-ux/res-nina-ux-preview.screen.txt"
+  }
+}

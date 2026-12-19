@@ -1,0 +1,24 @@
+— session start — · Earlier sessions not loaded
+
+
+
+│ ℹ Team interaction policy│
+│   Response mode: notify-and-wait│
+│   Notification urgency: immediate│
+│   Peers:│
+│   - aisha-dev│
+│   (1220ceae96b2aa47f891513915d7f92efd1225c925ac3680df27362bc3d4855e4b0c):│
+│   not granted│
+│   - jun-dev│
+│   (12207cd91091dab54e731090b065e3d7abdd5dda7179d2210cc1e6f2917356614253):│
+│   not granted│
+│   - marcus-arch│
+│   (1220dccea6ee558338a640a918f39fe68fb055bf12c2d8a90f08c61a3327ac383c6d):│
+│   not granted│
+│   not granted│
+│   - tom-dev│
+^X l Messages
+ (daemon) │ attached │ Normal │ Ready                        ^X d detach ^X menu
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

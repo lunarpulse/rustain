@@ -1,0 +1,24 @@
+│   not granted│
+│   - marcus-arch│
+│   (1220dccea6ee558338a640a918f39fe68fb055bf12c2d8a90f08c61a3327ac383c6d):│
+│   not granted│
+│   - nina-ux│
+│   (12208f2e5cf90a3ed09817f81eaf4f39d304b5c7578ada364fbd232cc484e0925087):│
+│   not granted│
+│   - sami-qa│
+│   (1220016dac20c2ef5eee6d0c6fbda0014987380acc0f06217df41fc525b8087b2cbd):│
+│   not granted│
+│   - tom-dev│
+│   (1220e2d426a740216c3402ad9c411ec0b9fed7677614fdaf3cfce1ab071226a4f1ee):│
+│   not granted│
+│   - yuki-dev│
+│   (12202d86a65f36d34ac7e6a370238517ddb922fe8a99eir approval│
+│ ℹ Send · story_assignment · ● jun-dev delivered · ● tom-dev delivered · ●│
+│   yuki-dev delivered · ● aisha-dev delivered · ● nina-ux delivered · ●│
+│   sami-qa delivered│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+^X l Messages
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready      ^X d detach log: 19 ^X menu
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

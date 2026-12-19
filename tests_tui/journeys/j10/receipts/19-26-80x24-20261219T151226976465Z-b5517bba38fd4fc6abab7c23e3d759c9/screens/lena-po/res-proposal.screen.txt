@@ -1,0 +1,24 @@
+┌ Decision: Team proposal ─────────────────────────────────────────────────────┐
+│Needs you › Team proposal jun-dev, yuki-dev, nina-ux, sami-qa | 1 pending     │
+│Your agent proposes a message. Nothing has been sent. Awaiting your decision. │
+│To: jun-dev, yuki-dev, nina-ux, sami-qa                                       │
+│Type: retro_request                                                           │
+││ J10-RETRO sprint-7: share only what you choose; redactions and declines are │
+││ final.                                                                      │
+│[y] Send to jun-dev, yuki-dev, nina-ux, sami-qa  [r] Review first             │
+│[n] Dismiss                                                                   │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+Decisions 1
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready       Needs you (1) ^X q log: 47
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

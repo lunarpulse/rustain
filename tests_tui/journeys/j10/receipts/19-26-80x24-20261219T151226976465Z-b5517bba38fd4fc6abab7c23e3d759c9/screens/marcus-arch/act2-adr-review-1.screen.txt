@@ -1,0 +1,24 @@
+┌ Decision: Team proposal ─────────────────────────────────────────────────────┐
+│Needs you › Team proposal lena-po, jun-dev, aisha-dev | 2 pending             │
+││                                                                             │
+││ Decision: Persist received peer rows before publishing live cards.          │
+││                                                                             │
+││ Evidence marker: ADR047-J10-PERSIST-BEFORE-PUBLISH                          │
+│[Esc] Back                                                                    │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+Decisions 2
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready       Needs you (2) ^X q log: 12
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

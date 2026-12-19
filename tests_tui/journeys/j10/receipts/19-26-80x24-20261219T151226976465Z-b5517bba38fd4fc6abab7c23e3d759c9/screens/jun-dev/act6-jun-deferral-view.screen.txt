@@ -1,0 +1,24 @@
+┌Thread · scope_change─────────────────────────────────────────────────────────┐
+│  item actions · ri_aL2skjEnBbDmbi3wraQseyD60vHy5-sy                          │
+│  scope_change                                                                │
+│  scope_change · lena-po                                                      │
+│  received thread · lena-po · ri_aL2skjEnBbDmbi3wraQseyD60vHy5-sy             │
+│  1 story, none assigned to you                                               │
+│    PAY-7  assigned to no one                                                 │
+│  Context received: 1 text body · 51 bytes                                    │
+│      J10-DEFER PAY-7 is deferred: no holder this sprint.                     │
+│                                                                              │
+│  ri_aL2skjEnBbDmbi3wraQseyD60vHy5-sy · received                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│  [d] Discuss concerns  [a] Acknowledge  [u] Use as context                   │
+│  [Tab] Response  [c] Copy  [/] Search  [v] Source  [PgUp/PgDn] Scroll  [Esc] │
+│  Close                                                                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+Decisions 3
+ (daemon) │ attached │ Normal │ ↑30 ↓22 │ Ready       Needs you (3) ^X q log: 32
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

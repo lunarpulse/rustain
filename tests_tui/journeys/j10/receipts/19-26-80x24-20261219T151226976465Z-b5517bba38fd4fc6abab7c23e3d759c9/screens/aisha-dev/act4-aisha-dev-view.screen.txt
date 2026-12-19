@@ -1,0 +1,24 @@
+┌Thread · status_request───────────────────────────────────────────────────────┐
+│  item actions · ri_VK4KkasvnzSX-fbfmUMyh_nv0kPOBq8S                          │
+│  status_request                                                              │
+│  status_request · lena-po                                                    │
+│  received thread · lena-po · ri_VK4KkasvnzSX-fbfmUMyh_nv0kPOBq8S             │
+│  Context received: 1 text body · 57 bytes                                    │
+│      J10-STATUS sprint-7: what is your status on your stories?               │
+│                                                                              │
+│  ri_VK4KkasvnzSX-fbfmUMyh_nv0kPOBq8S · received [agent-composed]             │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│  [r] Respond  [b] Busy — defer 30m  [s] Share status  [n] Decline  [u] Use as│
+│   context                                                                    │
+│  [Tab] Response  [c] Copy  [/] Search  [v] Source  [PgUp/PgDn] Scroll  [Esc] │
+│  Close                                                                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+Decisions 1
+ (daemon) │ attached │ Normal │ ↑30 ↓22 │ Ready       Needs you (1) ^X q log: 19
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

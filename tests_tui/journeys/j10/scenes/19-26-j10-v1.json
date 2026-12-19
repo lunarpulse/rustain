@@ -1,0 +1,415 @@
+{
+  "scene": "story-19-26-j10-v1",
+  "request_observations": {
+    "needles": {
+      "assignment_body": "J10-ACT1-STORY-LIST",
+      "adr_body": "ADR047-J10-PERSIST-BEFORE-PUBLISH"
+    }
+  },
+  "personas": {
+    "scene-lena-po": {
+      "turns": [
+        {
+          "expect": "J10-L1-DISTRIBUTE",
+          "content": [
+            {
+              "type": "tool_use",
+              "name": "propose_team_message",
+              "input": {
+                "recipients": [
+                  "marcus-arch",
+                  "jun-dev",
+                  "aisha-dev",
+                  "tom-dev",
+                  "yuki-dev",
+                  "nina-ux",
+                  "sami-qa"
+                ],
+                "type": "story_assignment",
+                "body": "J10-ACT1-STORY-LIST sprint-7 distribution\nPAY-7 payment timeout: jun-dev\nPAY-8 refund webhook: tom-dev\nPAY-9 ledger export: yuki-dev\nPAY-10 receipt email: aisha-dev\nUX-3 checkout copy: nina-ux\nQA-2 regression pack: sami-qa\nAcknowledge receipt; verdict replies carry your decision."
+              }
+            }
+          ],
+          "stop_reason": "tool_use",
+          "usage": {
+            "input_tokens": 41,
+            "output_tokens": 77
+          }
+        },
+        {
+          "expect": "Proposal shown to the operator. Nothing has been sent",
+          "content": [
+            {
+              "type": "text",
+              "text": "The sprint-7 distribution is a draft awaiting your decision."
+            }
+          ],
+          "stop_reason": "end_turn",
+          "usage": {
+            "input_tokens": 61,
+            "output_tokens": 14
+          }
+        },
+        {
+          "expect": "J10-L4-STATUS",
+          "content": [
+            {
+              "type": "tool_use",
+              "name": "propose_team_message",
+              "input": {
+                "recipients": [
+                  "jun-dev",
+                  "yuki-dev",
+                  "aisha-dev"
+                ],
+                "type": "status_request",
+                "body": "J10-STATUS sprint-7: what is your status on your stories?"
+              }
+            }
+          ],
+          "stop_reason": "tool_use",
+          "usage": {
+            "input_tokens": 52,
+            "output_tokens": 40
+          }
+        },
+        {
+          "expect": "Proposal shown to the operator. Nothing has been sent",
+          "content": [
+            {
+              "type": "text",
+              "text": "The status request is a draft awaiting your decision."
+            }
+          ],
+          "stop_reason": "end_turn",
+          "usage": {
+            "input_tokens": 61,
+            "output_tokens": 14
+          }
+        },
+        {
+          "expect": "J10-L8-RETRO",
+          "content": [
+            {
+              "type": "tool_use",
+              "name": "propose_team_message",
+              "input": {
+                "recipients": [
+                  "jun-dev",
+                  "yuki-dev",
+                  "nina-ux",
+                  "sami-qa"
+                ],
+                "type": "retro_request",
+                "body": "J10-RETRO sprint-7: share only what you choose; redactions and declines are final."
+              }
+            }
+          ],
+          "stop_reason": "tool_use",
+          "usage": {
+            "input_tokens": 52,
+            "output_tokens": 40
+          }
+        },
+        {
+          "expect": "Proposal shown to the operator. Nothing has been sent",
+          "content": [
+            {
+              "type": "text",
+              "text": "The retrospective request is a draft awaiting your decision."
+            }
+          ],
+          "stop_reason": "end_turn",
+          "usage": {
+            "input_tokens": 61,
+            "output_tokens": 14
+          }
+        }
+      ]
+    },
+    "scene-jun-dev": {
+      "turns": [
+        {
+          "expect": "J10-J2-CONSULT",
+          "content": [
+            {
+              "type": "tool_use",
+              "name": "propose_team_message",
+              "input": {
+                "recipients": [
+                  "marcus-arch"
+                ],
+                "type": "consultation",
+                "body": "J10-CONSULT-BYTES publish() ordering\nfn publish() { show_card(); persist_row(); }\nShould persist_row() come first? PAY-7 depends on it."
+              }
+            }
+          ],
+          "stop_reason": "tool_use",
+          "usage": {
+            "input_tokens": 37,
+            "output_tokens": 61
+          }
+        },
+        {
+          "expect": "Proposal shown to the operator. Nothing has been sent",
+          "content": [
+            {
+              "type": "text",
+              "text": "The consultation is a draft awaiting your decision."
+            }
+          ],
+          "stop_reason": "end_turn",
+          "usage": {
+            "input_tokens": 61,
+            "output_tokens": 14
+          }
+        },
+        {
+          "expect": "J10-J3-CONFLICT",
+          "content": [
+            {
+              "type": "tool_use",
+              "name": "propose_team_message",
+              "input": {
+                "recipients": [
+                  "marcus-arch"
+                ],
+                "type": "consultation",
+                "body": "J10-CONFLICT-BYTES Nina's J10-DESIGN shows the card before the row is saved.\nADR-047 says persist first. Which wins for PAY-7?"
+              }
+            }
+          ],
+          "stop_reason": "tool_use",
+          "usage": {
+            "input_tokens": 44,
+            "output_tokens": 60
+          }
+        },
+        {
+          "expect": "Proposal shown to the operator. Nothing has been sent",
+          "content": [
+            {
+              "type": "text",
+              "text": "The conflict consultation is a draft awaiting your decision."
+            }
+          ],
+          "stop_reason": "end_turn",
+          "usage": {
+            "input_tokens": 30,
+            "output_tokens": 22
+          }
+        }
+      ]
+    },
+    "scene-marcus-arch": {
+      "turns": [
+        {
+          "expect": "J10-M2-ADR-EDIT",
+          "content": [
+            {
+              "type": "tool_use",
+              "name": "Write",
+              "input": {
+                "file_path": "ADR-047.md",
+                "content": "# ADR-047: Peer consultation delivery\n\nStatus: accepted\n\nDecision: Persist received peer rows before publishing live cards.\n\nEvidence marker: ADR047-J10-PERSIST-BEFORE-PUBLISH\n"
+              }
+            }
+          ],
+          "stop_reason": "tool_use",
+          "usage": {
+            "input_tokens": 13,
+            "output_tokens": 21
+          }
+        },
+        {
+          "expect": "ADR-047.md",
+          "content": [
+            {
+              "type": "text",
+              "text": "Local file operation completed."
+            }
+          ],
+          "stop_reason": "end_turn",
+          "usage": {
+            "input_tokens": 29,
+            "output_tokens": 9
+          }
+        },
+        {
+          "expect": "J10-M2-ADR-NOTIFY",
+          "content": [
+            {
+              "type": "tool_use",
+              "name": "propose_team_message",
+              "input": {
+                "recipients": [
+                  "lena-po",
+                  "jun-dev",
+                  "aisha-dev"
+                ],
+                "type": "architecture_update",
+                "body": "# ADR-047: Peer consultation delivery\n\nStatus: accepted\n\nDecision: Persist received peer rows before publishing live cards.\n\nEvidence marker: ADR047-J10-PERSIST-BEFORE-PUBLISH"
+              }
+            }
+          ],
+          "stop_reason": "tool_use",
+          "usage": {
+            "input_tokens": 52,
+            "output_tokens": 90
+          }
+        },
+        {
+          "expect": "Proposal shown to the operator. Nothing has been sent",
+          "content": [
+            {
+              "type": "text",
+              "text": "The ADR notification is a draft awaiting your decision."
+            }
+          ],
+          "stop_reason": "end_turn",
+          "usage": {
+            "input_tokens": 61,
+            "output_tokens": 14
+          }
+        }
+      ]
+    },
+    "scene-aisha-dev": {
+      "turns": [
+        {
+          "expect": "J10-ACT1-STORY-LIST",
+          "content": [
+            {
+              "type": "text",
+              "text": "Draft: acknowledged sprint-7; I hold PAY-10."
+            }
+          ],
+          "stop_reason": "end_turn",
+          "usage": {
+            "input_tokens": 30,
+            "output_tokens": 22
+          }
+        },
+        {
+          "expect": "J10-HOLDERS",
+          "content": [
+            {
+              "type": "text",
+              "text": "Draft: holder record noted; PAY-10 is mine."
+            }
+          ],
+          "stop_reason": "end_turn",
+          "usage": {
+            "input_tokens": 30,
+            "output_tokens": 22
+          }
+        },
+        {
+          "expect": "ADR047-J10",
+          "content": [
+            {
+              "type": "text",
+              "text": "Draft: ADR-047 noted; no objection."
+            }
+          ],
+          "stop_reason": "end_turn",
+          "usage": {
+            "input_tokens": 30,
+            "output_tokens": 22
+          }
+        },
+        {
+          "expect": "J10-POLICY",
+          "content": [
+            {
+              "type": "text",
+              "text": "Draft: policy interaction seen; replying under the team cap."
+            }
+          ],
+          "stop_reason": "end_turn",
+          "usage": {
+            "input_tokens": 30,
+            "output_tokens": 22
+          }
+        }
+      ]
+    },
+    "scene-tom-dev": {
+      "turns": [
+        {
+          "expect": "J10-DESIGN",
+          "content": [
+            {
+              "type": "text",
+              "text": "Draft: PAY-8 webhook design seen; I will check it against ADR-047."
+            }
+          ],
+          "stop_reason": "end_turn",
+          "usage": {
+            "input_tokens": 30,
+            "output_tokens": 22
+          }
+        },
+        {
+          "expect": "J10-POLICY",
+          "content": [
+            {
+              "type": "text",
+              "text": "Draft: policy interaction seen; replying under the team cap."
+            }
+          ],
+          "stop_reason": "end_turn",
+          "usage": {
+            "input_tokens": 30,
+            "output_tokens": 22
+          }
+        }
+      ]
+    },
+    "scene-yuki-dev": {
+      "turns": []
+    },
+    "scene-nina-ux": {
+      "turns": []
+    },
+    "scene-sami-qa": {
+      "turns": [
+        {
+          "expect": "J10-S5-BUG",
+          "content": [
+            {
+              "type": "tool_use",
+              "name": "propose_team_message",
+              "input": {
+                "recipients": [
+                  "tom-dev"
+                ],
+                "type": "bug_report",
+                "body": "J10-BUG PAY-8: refund webhook retries twice on 504.\nExpected: single refund. Observed: two ledger rows."
+              }
+            }
+          ],
+          "stop_reason": "tool_use",
+          "usage": {
+            "input_tokens": 44,
+            "output_tokens": 52
+          }
+        },
+        {
+          "expect": "Proposal shown to the operator. Nothing has been sent",
+          "content": [
+            {
+              "type": "text",
+              "text": "The bug report is a draft awaiting your decision."
+            }
+          ],
+          "stop_reason": "end_turn",
+          "usage": {
+            "input_tokens": 61,
+            "output_tokens": 14
+          }
+        }
+      ]
+    }
+  }
+}
