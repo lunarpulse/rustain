@@ -799,6 +799,7 @@ impl AttachServer {
                     }
                     self.close_interrupted_turn().await;
                     self.await_operator_fence().await;
+                    self.settle_offloads().await;
                     self.settle_turn_state().await;
                     return Ok(false);
                 }
@@ -807,6 +808,7 @@ impl AttachServer {
             joined = &mut handle => joined,
         };
         self.await_operator_fence().await;
+        self.settle_offloads().await;
         if let Err(e) = joined {
             tracing::warn!(error = ?e, "daemon turn task failed");
             self.settle_turn_state().await;
@@ -814,6 +816,50 @@ impl AttachServer {
         }
         self.settle_turn_state().await;
         Ok(true)
+    }
+
+    /// Story 23.3r: the producer is joined and the forwarder has folded and saved everything the
+    /// turn accepted, so this turn's unadopted tool output is settled against that history
+    /// before the turn slot is released (still inside the serialized turn, so no other operator
+    /// turn can hold output that this settlement could reclaim). A history whose issuances
+    /// cannot be read deletes nothing and is reported to every reader.
+    async fn settle_offloads(&self) {
+        // Nothing issued this turn (or offload off): no objects to settle, so no re-save either.
+        let owed_id = self.conversation.lock().await.id.clone();
+        if !self.core.storage.tool_output_owed(&owed_id) {
+            return;
+        }
+        // Reconcile first: the live conversation may show results whose save was refused.
+        // Accepted history must carry everything the live one shows before any object is
+        // collected; if that save is refused again the pairs are retained.
+        let (conversation_id, saved) = {
+            let conversation = self.conversation.lock().await;
+            (
+                conversation.id.clone(),
+                self.core.storage.save_conversation(&conversation).await,
+            )
+        };
+        if let Err(error) = saved {
+            tracing::error!(%error, "daemon: history save refused; tool output is retained");
+            return;
+        }
+        if let Err(error) = self
+            .core
+            .storage
+            .settle_tool_outputs(&conversation_id)
+            .await
+        {
+            tracing::error!(%error, "daemon: tool-output settlement failed");
+            let notice = AppEvent::SystemNotice {
+                conversation_id: None,
+                level: crate::domain::models::NoticeLevel::Error,
+                message: format!(
+                    "Tool-output settlement failed ({error}); stored output is retained for recovery."
+                ),
+            };
+            #[rustfmt::skip]
+            let _ = self.domain_tx.send(notice); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.3r AC4 — the history owner reports a failed tool-output settlement through the forwarder channel, as the hook-unsettled notice does
+        }
     }
 
     async fn await_operator_fence(&self) {

@@ -1424,6 +1424,11 @@ impl RustainAcpAgent {
                     "ACP: the cancelled turn producer did not stop within 15 s; aborted"
                 );
             }
+            // The producer is joined: its unadopted tool output is settled against what is
+            // accepted. The prompt's own failure stays the answer.
+            if let Err(e) = storage.settle_tool_outputs(&conversation_id).await {
+                tracing::error!("ACP: tool-output settlement failed: {e}");
+            }
             return Err(error);
         }
         if let Err(join_err) = turn_handle.await {
@@ -1474,6 +1479,21 @@ impl RustainAcpAgent {
             if let Err(e) = storage.save_conversation(&conv).await {
                 tracing::warn!(error = %e, "ACP: persisting assistant turn failed");
             }
+        }
+        // Story 23.3r: the producer is drained and the save decision is made, so whatever
+        // accepted history does not carry is settled before the prompt is answered. A history
+        // whose issuances cannot be read deletes nothing and is reported to the client.
+        if let Err(e) = storage.settle_tool_outputs(&conversation_id).await {
+            tracing::error!("ACP: tool-output settlement failed: {e}");
+            self.send_session_update(
+                session_id.clone(),
+                acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                    acp::ContentBlock::from(format!(
+                        "Error: tool-output settlement failed ({e}); stored output is retained for recovery"
+                    )),
+                )),
+            )
+            .await?;
         }
 
         if turn_cancel.is_cancelled() {

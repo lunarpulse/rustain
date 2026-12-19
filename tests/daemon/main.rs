@@ -57,6 +57,8 @@ mod conformance_23_6_daemon_failover;
 
 mod tool_output_offload_daemon;
 
+mod tool_output_offload_a2a;
+
 #[path = "../hooks_2br_daemon.rs"]
 mod hooks_2br_daemon;
 

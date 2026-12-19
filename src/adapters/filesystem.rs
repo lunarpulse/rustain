@@ -191,6 +191,11 @@ pub struct FileSystemStorage {
     /// show yet (the turn is still running). Dropped once history shows them, when the session
     /// is deleted or cut past them, or when a save of the session is refused.
     tool_output_pending: Arc<parking_lot::Mutex<std::collections::HashSet<(String, String)>>>,
+    /// Every reference this process issued for a session and has not yet finalized: the only
+    /// output a live finalization may delete (never another process's or turn's issuance).
+    tool_output_issued: Arc<parking_lot::Mutex<std::collections::HashSet<(String, String)>>>,
+    /// Sessions whose live turn ended: a commit still in flight for them gets no provisional grant.
+    tool_output_retired: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
     /// Sessions whose initial persistence was refused: output must be withheld, not inlined.
     persist_refused: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
     /// The session epoch each live turn was authorized against.
@@ -237,6 +242,8 @@ impl FileSystemStorage {
             snapshot_retention_count: Some(100),
             tool_output_threshold: None,
             tool_output_pending: Arc::default(),
+            tool_output_issued: Arc::default(),
+            tool_output_retired: Arc::default(),
             persist_refused: Arc::default(),
             tool_output_base: Arc::default(),
             tool_output_quota: default_tool_output_quota(),
@@ -260,6 +267,8 @@ impl FileSystemStorage {
             snapshot_retention_count: Some(100),
             tool_output_threshold: None,
             tool_output_pending: Arc::default(),
+            tool_output_issued: Arc::default(),
+            tool_output_retired: Arc::default(),
             persist_refused: Arc::default(),
             tool_output_base: Arc::default(),
             tool_output_quota: default_tool_output_quota(),
@@ -2389,8 +2398,19 @@ impl StoragePort for FileSystemStorage {
         self.withdraw_offloaded(conversation_id, reference).await;
     }
 
-    async fn settle_tool_outputs(&self, conversation_id: &str) {
-        self.settle_unadopted(conversation_id).await;
+    async fn settle_tool_outputs(&self, conversation_id: &str) -> Result<(), StorageError> {
+        self.settle_unadopted(conversation_id, true).await
+    }
+
+    fn tool_output_owed(&self, conversation_id: &str) -> bool {
+        self.tool_output_issued
+            .lock()
+            .iter()
+            .any(|(session, _)| session == conversation_id)
+    }
+
+    async fn recover_tool_outputs(&self, conversation_id: &str) -> Result<(), StorageError> {
+        self.settle_unadopted(conversation_id, false).await
     }
 
     async fn begin_tool_output_turn(&self, conversation_id: &str) {
@@ -2398,7 +2418,21 @@ impl StoragePort for FileSystemStorage {
     }
 
     fn retire_provisional_tool_outputs(&self, conversation_id: &str) {
-        self.forget_pending_tool_outputs(conversation_id);
+        // Retirement and grant insertion share the pending lock: a commit either inserted its
+        // grant before this clear (and loses it here) or sees the retirement and inserts none.
+        // The mark is kept only while a commit of the session may still be outstanding (every
+        // commit registers its debt before it starts), so a process serving many one-turn
+        // sessions retains nothing. Lock order: pending, issued, retired.
+        {
+            let mut pending = self.tool_output_pending.lock();
+            let issued = self.tool_output_issued.lock();
+            if issued.iter().any(|(session, _)| session == conversation_id) {
+                self.tool_output_retired
+                    .lock()
+                    .insert(conversation_id.to_owned());
+            }
+            pending.retain(|(session, _)| session != conversation_id);
+        }
         self.tool_output_base.lock().remove(conversation_id);
     }
 

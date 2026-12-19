@@ -523,8 +523,27 @@ pub trait StoragePort: Send + Sync {
     async fn begin_tool_output_turn(&self, _conversation_id: &str) {}
 
     /// The turn is over and its history decision made: delete the stored output of this session
-    /// that accepted history does not carry. Default: no-op.
-    async fn settle_tool_outputs(&self, _conversation_id: &str) {}
+    /// that accepted history does not carry. Only references this process issued for the session
+    /// are deleted: another process's or turn's issuance is never touched.
+    /// `Err` when the accepted history's issuances cannot be read (nothing is deleted and no
+    /// empty history is inferred; the caller reports it and the next settlement recovers) or
+    /// when the deletion itself failed. Default: no-op.
+    async fn settle_tool_outputs(&self, _conversation_id: &str) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// Whether this process issued tool output for `conversation_id` that its finalization
+    /// has not yet settled. Default: `false`.
+    fn tool_output_owed(&self, _conversation_id: &str) -> bool {
+        false
+    }
+
+    /// Crash backstop before a turn's first provider call: delete this session's stored output
+    /// that accepted history does not carry and no live turn of this process holds (what a
+    /// process killed before its own settlement left). Default: no-op.
+    async fn recover_tool_outputs(&self, _conversation_id: &str) -> Result<(), StorageError> {
+        Ok(())
+    }
 
     /// Retire a reference issued by a call that was cancelled while committing. Default: no-op.
     async fn withdraw_tool_output(&self, _conversation_id: &str, _reference: &str) {}

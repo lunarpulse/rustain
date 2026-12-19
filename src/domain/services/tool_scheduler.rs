@@ -834,35 +834,21 @@ impl ToolScheduler {
             );
         }
         let duration_ms = (chrono::Utc::now().timestamp_millis() - started_ms).max(0) as u64;
-
-        // The only door to every observer: an oversized result is committed to the session's
-        // store here, before the terminal transition is emitted (Epic 23 R5).
-        let exec = if self
-            .publish_results
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            self.tools
-                .publish_result(&req, &invocation, provenance, &cancel, exec)
-                .await
-        } else {
-            exec
-        };
-        // Cancellation during the commit retires the provisional issuance (the service has
-        // already withdrawn it) and ends the call as cancelled, with no reference.
-        if cancel.is_cancelled() && matches!(exec, Err(crate::domain::errors::ToolError::Cancelled))
-        {
-            return self.terminal(
-                &conversation_id,
-                ToolCall::Cancelled {
-                    id,
-                    request: req,
-                    reason: "cancelled-during-publication".into(),
-                },
-            );
-        }
+        #[cfg(any(test, feature = "test-instrumentation"))]
+        crate::domain::services::tool_output_offload::trace_step(
+            "executed",
+            &req.id,
+            match &exec {
+                Ok(out) if out.is_error => "result-flagged-error",
+                Ok(_) => "result-ok",
+                Err(_) => "invocation-error",
+            },
+        );
 
         // Peer content this call returned is in the turn's context from now on: this call's own
-        // after-check and every later admission of the turn see it.
+        // after-check and every later admission of the turn see it. Judged on the result the tool
+        // produced, never on its projection: a peer result the store later refuses to publish
+        // still entered the turn, so no check may run on that authority.
         if let (Some(turn_hooks), Ok(out)) = (tool_hooks.as_ref(), &exec)
             && (crate::domain::models::tool_output::result_taints_context(
                 &req.tool_name,
@@ -877,8 +863,10 @@ impl ToolScheduler {
             turn_hooks.note_taint();
         }
         // Story 23.2b: the operator's after-tool check reports on a real, settled invocation
-        // (a tool-reported error included), once. A failure is reported beside the result and
-        // never alters it, its error, its attachments or its effects.
+        // (a tool-reported error included), once, on the result as the tool produced it. A failure
+        // is reported beside the result and never alters it, its error, its attachments or its
+        // effects. Story 23.3r: it settles before the result is projected, so no reference exists
+        // while a check runs, and the check never sees (or can change) the stored body.
         if let Some(turn_hooks) = tool_hooks
             .as_ref()
             .filter(|hooks| hooks.is_registered(HookPhase::AfterTool))
@@ -905,6 +893,37 @@ impl ToolScheduler {
                     outcome.reason()
                 ));
             }
+        }
+        #[cfg(any(test, feature = "test-instrumentation"))]
+        crate::domain::services::tool_output_offload::trace_step("settled", &req.id, "");
+
+        // The only door to every observer: an oversized result is committed to the session's
+        // store here, after the after-tool check settled and before the terminal transition is
+        // emitted (Epic 23 R5). A call whose turn was cancelled in the meantime commits nothing;
+        // a command whose process group could not be proved empty keeps that verdict.
+        let exec = if self
+            .publish_results
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && !(unproved && cancel.is_cancelled())
+        {
+            self.tools
+                .publish_result(&req, &invocation, provenance, &cancel, exec)
+                .await
+        } else {
+            exec
+        };
+        // Cancellation during the commit retires the provisional issuance (the service has
+        // already withdrawn it) and ends the call as cancelled, with no reference.
+        if cancel.is_cancelled() && matches!(exec, Err(crate::domain::errors::ToolError::Cancelled))
+        {
+            return self.terminal(
+                &conversation_id,
+                ToolCall::Cancelled {
+                    id,
+                    request: req,
+                    reason: "cancelled-during-publication".into(),
+                },
+            );
         }
 
         // Phase 5: Terminal
