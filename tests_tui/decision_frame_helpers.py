@@ -188,8 +188,8 @@ def defer_frame(tui, title="Decision: Recipient draft", timeout=15):
 def wait_frame_resending(tui, title, rail, sender, resend, timeout=45, resends=4):
     """wait_frame for an arrival whose send may be refused while the peer card is uncached.
 
-    The sender states the refusal itself (`AgentCard is not cached` — discovery runs once
-    at startup); only then is the identical command sent again, once per new refusal.
+    The sender states the refusal itself (`AgentCard is not cached` — discovery starts at
+    startup and retries in the background); only then is the identical command sent again, once per new refusal.
     """
     deadline = time.monotonic() + timeout * (resends + 1)
     handled = 0

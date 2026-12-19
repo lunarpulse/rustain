@@ -57,6 +57,16 @@ impl ObservedHost {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("observer bind");
+        Self::start_on(listener, policy, mode).await
+    }
+
+    /// Start on a listener the caller bound earlier — a peer that comes up at an
+    /// address the daemon already knows (DF-18-9).
+    pub(crate) async fn start_on(
+        listener: tokio::net::TcpListener,
+        policy: A2aAdmissionPolicy,
+        mode: ResponseMode,
+    ) -> Self {
         let authority = listener
             .local_addr()
             .expect("observer authority")
