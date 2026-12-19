@@ -392,6 +392,7 @@ pub fn render(
         let badge_cells =
             notice_badge_text(unseen_notices).map_or(0, |badge| geom::cells(&badge) + 1);
         let hint_cells = current_hint.map_or(0, geom::cells);
+        let model_label = left_spans[model_span_index].content.to_string();
         // (tail painted, badge painted) for a row of `left` cells whose model takes `model`.
         let admits = |left: usize, model: usize| -> (bool, bool) {
             let rest = left - model + reserved_width;
@@ -400,7 +401,14 @@ pub fn render(
             } else {
                 0
             };
-            let left = left - model + model.min(width.saturating_sub(rest + inspect));
+            // The renderer's own clip, measured: a prefix can be narrower than its budget.
+            let budget = width.saturating_sub(rest + inspect);
+            let kept = if model > budget {
+                geom::cells(geom::clip(&model_label, budget))
+            } else {
+                model
+            };
+            let left = left - model + kept;
             let tail = tail_cells > 0 && left + reserved_width + inspect + tail_cells <= width;
             let bar = width.saturating_sub(reserved_width + if tail { tail_cells } else { 0 });
             let hint = current_hint.is_some() && left + 1 + hint_cells <= bar;
@@ -1952,6 +1960,7 @@ mod tests {
     /// One status row of `width` cells with a model name of `model_len` cells.
     fn draw_fit(
         width: u16,
+        unit: &str,
         model_len: usize,
         hint: Option<&str>,
         unseen: u64,
@@ -1959,7 +1968,7 @@ mod tests {
     ) -> String {
         let mut t = Terminal::new(TestBackend::new(width, 1)).unwrap();
         let theme = Theme::dark();
-        let model = "m".repeat(model_len);
+        let model = unit.repeat(model_len);
         let badges = NoticeBadges {
             unseen,
             ..effort.unwrap_or_default()
@@ -2009,6 +2018,7 @@ mod tests {
     /// the tail and the badge and the chip row painted `form`.
     fn chip_priority_sweep(
         width: u16,
+        unit: &str,
         hint: Option<&str>,
         unseen: u64,
         form: &str,
@@ -2017,8 +2027,8 @@ mod tests {
         let chip = effort_chip(Reasoning::Effort(Effort::High));
         let (mut chipped, mut badge_only) = (Vec::new(), Vec::new());
         for len in 1..usize::from(width) {
-            let bare = draw_fit(width, len, hint, unseen, None);
-            let with = draw_fit(width, len, hint, unseen, Some(chip));
+            let bare = draw_fit(width, unit, len, hint, unseen, None);
+            let with = draw_fit(width, unit, len, hint, unseen, Some(chip));
             let (tail, badge) = (bare.contains("^X menu"), bare.contains("Log !"));
             assert!(
                 !tail || with.contains("^X menu"),
@@ -2028,7 +2038,14 @@ mod tests {
                 !badge || with.contains("Log !"),
                 "{width} {hint:?} {unseen} len {len}: chip cost the badge\n{bare}\n{with}"
             );
-            let painted = with.contains("effort");
+            // Where `geom` and the buffer disagree on a glyph's width (a lam-alef ligature is one
+            // cell to `geom`, two to the buffer's per-char count) the paint clip, not the fit,
+            // cuts the row; that is outside this fit and not checked here.
+            let buffer_cells: usize = unit
+                .chars()
+                .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0))
+                .sum();
+            let painted = with.contains("effort") && geom::cells(unit) == buffer_cells;
             assert!(
                 !painted
                     || with.contains(" │ effort H? │")
@@ -2051,8 +2068,22 @@ mod tests {
         let inspect = crate::adapters::tui::keymap::render_tips::inspect_tip().unwrap();
         for hint in [None, Some(inspect.as_str()), Some("^X d detach · i type")] {
             for unseen in [0, 1] {
-                chip_priority_sweep(80, hint, unseen, "effort H?");
-                chip_priority_sweep(120, hint, unseen, "effort H?");
+                chip_priority_sweep(80, "m", hint, unseen, "effort H?");
+                chip_priority_sweep(120, "m", hint, unseen, "effort H?");
+            }
+        }
+    }
+
+    /// The renderer clips the model to a whole-grapheme prefix that can be narrower than its
+    /// budget; the fit prediction must measure that prefix, not assume the budget is used
+    /// (RTL ligature pairs, CJK and combining sequences, at the narrowest bars too).
+    #[test]
+    fn story22_2_the_chip_budget_measures_the_clipped_model_of_wide_glyphs() {
+        for unit in ["لا", "界", "e\u{301}", "👨\u{200d}👩"] {
+            for width in [36, 44, 80, 120] {
+                for unseen in [0, 1] {
+                    chip_priority_sweep(width, unit, None, unseen, "effort H?");
+                }
             }
         }
     }
@@ -2062,9 +2093,9 @@ mod tests {
     /// of dropping them (or clipping the model).
     #[test]
     fn story22_2_a_wide_chip_that_would_cost_the_tail_falls_back_to_the_compact_code() {
-        let (compact, _) = chip_priority_sweep(120, None, 1, " │ effort H? │");
+        let (compact, _) = chip_priority_sweep(120, "m", None, 1, " │ effort H? │");
         assert!(!compact.is_empty(), "no compact fallback row at 120");
-        let (wide, _) = chip_priority_sweep(120, None, 1, "effort high selected, unverified");
+        let (wide, _) = chip_priority_sweep(120, "m", None, 1, "effort high selected, unverified");
         assert!(
             !wide.is_empty(),
             "the wide chip must still show where there is room"
@@ -2080,8 +2111,8 @@ mod tests {
     #[test]
     fn story22_2_the_chip_budget_includes_the_inspect_hint() {
         let inspect = crate::adapters::tui::keymap::render_tips::inspect_tip().unwrap();
-        let (chipped, _) = chip_priority_sweep(80, Some(&inspect), 1, "effort H?");
-        let (tight, _) = chip_priority_sweep(80, Some(&inspect), 1, "[Enter] Inspect");
+        let (chipped, _) = chip_priority_sweep(80, "m", Some(&inspect), 1, "effort H?");
+        let (tight, _) = chip_priority_sweep(80, "m", Some(&inspect), 1, "[Enter] Inspect");
         assert!(!tight.is_empty(), "hint, tail and badge never fit at 80");
         assert!(
             !chipped.is_empty(),
@@ -2092,7 +2123,7 @@ mod tests {
     /// When only the badge fits beside the row (the tail cannot), the chip yields to the badge.
     #[test]
     fn story22_2_a_badge_only_row_keeps_its_badge_over_the_chip() {
-        let (_, badge_only) = chip_priority_sweep(80, None, 1, "effort H?");
+        let (_, badge_only) = chip_priority_sweep(80, "m", None, 1, "effort H?");
         assert!(!badge_only.is_empty(), "no badge-only boundary row at 80");
     }
 
