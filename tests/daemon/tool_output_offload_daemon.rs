@@ -894,4 +894,5 @@ async fn daemon_a_refused_first_issuance_adds_no_settlement_save() {
 
 /// The turn's own saves when its one tool result is withheld (observed on the fixed build, where
 /// a refused issuance owes nothing and the settlement adds none; the unfixed build adds one).
+#[cfg(feature = "test-instrumentation")]
 const SAVES_PER_REFUSED_TOOL_TURN: u64 = 5;
