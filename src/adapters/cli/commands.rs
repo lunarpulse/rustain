@@ -529,6 +529,21 @@ pub enum Command {
         #[command(subcommand)]
         action: RelayAction,
     },
+    /// Pair this server with a control centre in one exchange.
+    ///
+    /// Makes a single-use link (printed on this terminal only, valid for ten
+    /// minutes), waits for the control centre to read it, shows three words, and
+    /// asks you whether they match what the other operator sees. Nothing is
+    /// trusted until you both say yes. Needs an interactive terminal, a relay named
+    /// in `.rustain/relay.json` that delegates this server, and a running
+    /// `rustain daemon` to carry the paired route.
+    Pair {
+        /// Print this server's public endpoint ID (64 hex characters, not a secret)
+        /// and exit: the value an operator delegates as `--issuer` when deploying a
+        /// relay's pairing service. Makes no link and needs no terminal.
+        #[arg(long)]
+        id: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

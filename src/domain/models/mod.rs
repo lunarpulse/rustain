@@ -56,6 +56,7 @@ mod notice;
 pub mod orchestration;
 pub mod orchestration_room;
 pub mod p2p_peer_spec;
+pub mod pair_view;
 pub mod palette;
 pub mod peer_frame;
 pub mod peer_identity;
@@ -241,6 +242,7 @@ pub use orchestration_room::{
 };
 #[allow(unused_imports)]
 pub use p2p_peer_spec::{P2pConfigState, P2pPeerSpec};
+pub use pair_view::{PairEnding, PairReceipt, PairStage, PairView, PasteKind, classify_paste};
 #[allow(unused_imports)]
 pub use palette::{PaletteAction, PaletteEntry, PaletteScope};
 #[allow(unused_imports)]

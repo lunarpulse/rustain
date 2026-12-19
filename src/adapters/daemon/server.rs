@@ -62,6 +62,7 @@ mod effort;
 mod frame_decode;
 mod inbound_turn;
 use inbound_turn::{InboundTurnContext, spawn_turn_collector};
+pub(crate) mod pair;
 mod parked_cancel;
 mod peer_rows;
 use peer_rows::{peer_row_control, rap_rooted_peer, snapshot_peer_row_controls};
@@ -597,6 +598,8 @@ impl TeamSendTestHooks {
             | DaemonFrame::PeerAccepted { .. }
             | DaemonFrame::PeerShareResult { .. }
             | DaemonFrame::PeerOwnerResult { .. }
+            | DaemonFrame::PairState { .. }
+            | DaemonFrame::PairNotice { .. }
             | DaemonFrame::RecipientActionResult { .. }
             | DaemonFrame::RecipientContextState { .. }
             | DaemonFrame::Detached
@@ -873,6 +876,8 @@ struct ConnRegistry {
     active_turn: turn_interrupt::ActiveTurnSlot,
     /// Story C-12 AC4: the latest channel link frame (the late-attach snapshot).
     channel_link: Option<DaemonFrame>,
+    /// Story 26.2: where this host's pairing stands, the late-attach snapshot.
+    pair: Option<crate::domain::models::PairView>,
     /// Story 24.2: see `ApprovalGate::writer_removed`. The wake is sent here, at
     /// the one place registrations are removed, synchronously and without taking
     /// any other lock.
@@ -1383,6 +1388,9 @@ pub struct AttachServer {
     /// the peer listener is up (Story 26.2). Absent: owner requests are refused
     /// and nothing is sent.
     peer_owner: std::sync::OnceLock<Arc<dyn PeerOwnerPort>>,
+    /// The host's pairing, set once by the daemon composition (Story 26.2). Absent:
+    /// a pairing frame is answered "this build cannot pair".
+    pair_port: std::sync::OnceLock<Arc<dyn pair::PairPort>>,
     pending_consent: Option<Arc<super::consent::PendingConsentManager>>,
     pending_consent_cards:
         Arc<Mutex<std::collections::HashMap<crate::domain::models::RequestId, DaemonFrame>>>,
@@ -2000,6 +2008,7 @@ impl AttachServer {
             peer_row_serial: Arc::new(Mutex::new(())),
             peer_reply_serial: Arc::new(Mutex::new(())),
             peer_owner: std::sync::OnceLock::new(),
+            pair_port: std::sync::OnceLock::new(),
             pending_consent,
             pending_consent_cards: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pending_peer_nodes: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -2540,6 +2549,7 @@ impl AttachServer {
             });
             reg.project_active_turn_to(conn_id);
             reg.project_channel_link_to(conn_id);
+            reg.project_pair_to(conn_id);
             granted
         };
 
@@ -4414,6 +4424,9 @@ impl AttachServer {
                     .await;
                 self.send_to(conn_id, DaemonFrame::PeerShareResult { outcome })
                     .await;
+            }
+            ClientFrame::Pair { action } => {
+                self.pair_frame(conn_id, mode, tier, action).await;
             }
             ClientFrame::PeerOwner { request } => {
                 // The connection loop serves these (it knows who attached and keeps
@@ -13890,6 +13903,105 @@ mod tests {
             Some(DaemonFrame::Error(ProtocolError::PeerVerification(_)))
         ));
         assert_eq!(seen.lock().len(), 2, "nothing reached the owner");
+    }
+
+    /// A pairing port that records what reached it.
+    #[derive(Default)]
+    struct SeenPair {
+        opened: parking_lot::Mutex<Vec<String>>,
+        votes: parking_lot::Mutex<Vec<bool>>,
+    }
+
+    struct RecordingPair(Arc<SeenPair>);
+
+    impl pair::PairPort for RecordingPair {
+        fn open(&self, token: &str) -> Result<(), crate::domain::models::PairEnding> {
+            self.0.opened.lock().push(token.to_owned());
+            Ok(())
+        }
+        fn command(&self, yes: bool) -> bool {
+            self.0.votes.lock().push(yes);
+            true
+        }
+        fn view(&self) -> Option<crate::domain::models::PairView> {
+            None
+        }
+        fn subscribe(&self) -> Option<watch::Receiver<crate::domain::models::PairView>> {
+            None
+        }
+        fn clear_if_final(&self) {}
+    }
+
+    /// Story 26.2 AC5: a pairing frame is judged **at dispatch, on every frame**. An
+    /// observer's fabricated frame, a peer-tier connection's, and the frame of a
+    /// connection that is not the writer all stop before the pairing; the writer's
+    /// own reaches it. (There is no in-place demotion: a writer that lost the lease
+    /// is a connection that is gone, and a connection that never held it is the
+    /// read-only case below.)
+    #[tokio::test]
+    async fn pairing_frames_are_refused_at_dispatch_unless_they_come_from_the_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, mut rx, conn_id) = setup_consolidation_test(tmp.path()).await;
+        let seen = Arc::new(SeenPair::default());
+        assert!(server.set_pair_port(Arc::new(RecordingPair(seen.clone()))));
+        let open = || ClientFrame::Pair {
+            action: crate::adapters::daemon::protocol::PairAction::Open {
+                link: crate::adapters::daemon::protocol::PairSecret::new(
+                    "rustain-pair-v1.x".to_owned(),
+                ),
+            },
+        };
+        let vote = || ClientFrame::Pair {
+            action: crate::adapters::daemon::protocol::PairAction::Vote { yes: true },
+        };
+        // An observer (no lease): refused as read-only, nothing reaches the pairing.
+        for frame in [open(), vote()] {
+            server
+                .handle_client_frame_tiered(
+                    frame,
+                    AttachMode::ReadOnly,
+                    ConnectionTier::TrustedLocal,
+                    conn_id,
+                )
+                .await;
+            assert!(matches!(
+                rx.recv().await,
+                Some(DaemonFrame::Error(ProtocolError::ReadOnly))
+            ));
+        }
+        // A peer-tier connection, even claiming write access, is refused.
+        server
+            .handle_client_frame_tiered(
+                vote(),
+                AttachMode::ReadWrite,
+                ConnectionTier::Peer,
+                conn_id,
+            )
+            .await;
+        assert!(matches!(
+            rx.recv().await,
+            Some(DaemonFrame::Error(ProtocolError::PeerVerification(_)))
+        ));
+        assert!(seen.opened.lock().is_empty() && seen.votes.lock().is_empty());
+        // The writer reaches it.
+        server
+            .handle_client_frame_tiered(
+                open(),
+                AttachMode::ReadWrite,
+                ConnectionTier::TrustedLocal,
+                conn_id,
+            )
+            .await;
+        server
+            .handle_client_frame_tiered(
+                vote(),
+                AttachMode::ReadWrite,
+                ConnectionTier::TrustedLocal,
+                conn_id,
+            )
+            .await;
+        assert_eq!(seen.opened.lock().as_slice(), ["rustain-pair-v1.x"]);
+        assert_eq!(seen.votes.lock().as_slice(), [true]);
     }
 
     /// Wrap bare `MemoryFact`s into the wire `ProposedFact` shape (Story 12.2d Fork-C),

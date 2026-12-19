@@ -579,7 +579,7 @@ async fn run_cli_ping(
 }
 
 /// Why a request to the transport owner produced no answer.
-enum OwnerCallError {
+pub(crate) enum OwnerCallError {
     /// No daemon is running for this workspace.
     NoDaemon,
     /// A daemon is there but the exchange failed; nothing is claimed.
@@ -592,7 +592,7 @@ enum OwnerCallError {
 /// write access, so no writer lease is taken, held or disturbed, no approval is
 /// shown to or answered by this client, and nothing is bound locally. Streamed
 /// events are skipped; the answer is the first `PeerOwnerResult`.
-async fn owner_call(
+pub(crate) async fn owner_call(
     workspace: &std::path::Path,
     request: PeerOwnerRequest,
 ) -> Result<PeerOwnerOutcome, OwnerCallError> {

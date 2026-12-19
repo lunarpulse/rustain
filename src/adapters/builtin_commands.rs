@@ -92,6 +92,9 @@ pub const BUILTINS: &[BuiltinCommand] = &[
     cmd("quit", true, Offered, false),
     // Story 21.1 AC5: the Notification Log, offered in both hosts (same store).
     cmd("notifications", true, Offered, false),
+    // Story 26.2: the pairing frame, offered in both hosts (a writer opens it; an
+    // observer is told why it cannot).
+    cmd("pair", true, Offered, false),
     // Story 21.14: the onboarding tour, local only (the attached host has no tour).
     cmd("tour", true, Unavailable, false),
     // Attached-only: cleanly detach (never cancels daemon work).
@@ -187,7 +190,15 @@ mod tests {
         let attached: Vec<_> = offered_names(CommandHost::Attached).collect();
         assert_eq!(
             attached,
-            ["clear", "team", "ml", "quit", "notifications", "detach"]
+            [
+                "clear",
+                "team",
+                "ml",
+                "quit",
+                "notifications",
+                "pair",
+                "detach"
+            ]
         );
         assert!(local.contains(&"quit") && local.contains(&"ml"));
         assert!(!local.contains(&"detach"));

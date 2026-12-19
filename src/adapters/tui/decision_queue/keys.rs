@@ -314,6 +314,12 @@ fn execute(state: &mut TuiState, key: Key, facts: &LogFacts, host: Host) -> Pane
     let conversation_id = item.conversation_id.clone();
     let retract_armed =
         !matches!(&item.subject, DecisionSubject::TeamRetract(payload) if !payload.armed);
+    // The Pair item answers through the pairing front door, not through an effect:
+    // a key records the person's act and the host's tick sends it.
+    let pair_rail = match &item.subject {
+        DecisionSubject::Pair(payload) => Some(payload.rail),
+        _ => None,
+    };
     let recipient_ready = matches!(&item.subject, DecisionSubject::RecipientDraft(payload)
         if matches!(payload.stage, super::recipient::RecipientDraftStage::Ready(_)));
     let context = context_of(item);
@@ -360,6 +366,17 @@ fn execute(state: &mut TuiState, key: Key, facts: &LogFacts, host: Host) -> Pane
             skill_trust::leave_inspect(state, &item_key);
             return PaneOutcome::Consumed;
         }
+        // Before the words, `Esc` cancels (a link that was never claimed stays usable);
+        // once the pairing ended it closes. Anywhere else it is Later, below.
+        Some(Cmd::Back | Cmd::Esc)
+            if matches!(
+                pair_rail,
+                Some(super::pair::PairRail::Link | super::pair::PairRail::Closing)
+            ) =>
+        {
+            crate::adapters::tui::pair_ui::escape(state);
+            return PaneOutcome::Consumed;
+        }
         Some(Cmd::Back) => {
             defer_current(state, &item_key);
             return PaneOutcome::Consumed;
@@ -399,6 +416,16 @@ fn execute(state: &mut TuiState, key: Key, facts: &LogFacts, host: Host) -> Pane
     let Some(command) = command else {
         return PaneOutcome::Consumed;
     };
+    if pair_rail.is_some() {
+        match command {
+            Cmd::Yes | Cmd::Card(CardCmd::Yes) => {
+                crate::adapters::tui::pair_ui::answer(state, true)
+            }
+            Cmd::No | Cmd::Card(CardCmd::No) => crate::adapters::tui::pair_ui::answer(state, false),
+            _ => {}
+        }
+        return PaneOutcome::Consumed;
+    }
     if kind == DecisionKind::TeamProposal && super::team_proposal_draft_blocked(state, responder) {
         return PaneOutcome::Consumed;
     }

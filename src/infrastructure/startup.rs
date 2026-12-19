@@ -889,6 +889,17 @@ pub async fn run() -> Result<()> {
         return crate::adapters::cli::relay::run_cli(action).await;
     }
 
+    // Story 26.2 — `rustain pair`: the server's half of first contact. Before
+    // provider construction, like `peer`: it is a transport act, not a model call.
+    if let Some(Command::Pair { id }) = &cli.command {
+        let code = crate::adapters::cli::pair::run(*id).await;
+        return if code == 0 {
+            Ok(())
+        } else {
+            Err(SubcommandExit(code).into())
+        };
+    }
+
     // Team verbs run before provider construction; send delegates to the daemon.
     if let Some(Command::Team { action }) = &cli.command {
         use crate::adapters::cli::team::TeamAction;

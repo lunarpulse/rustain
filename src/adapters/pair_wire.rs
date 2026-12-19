@@ -231,6 +231,11 @@ pub struct StatusReply {
     pub votes: [Option<Vote>; 2],
     /// Where publication stands.
     pub publication: Publication,
+    /// Seconds the invitation still lives on the registrar's clock, for the
+    /// countdown the screens paint. Display only: expiry is enforced by the
+    /// registrar, never by this number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in_secs: Option<u64>,
 }
 
 fn no_votes(votes: &[Option<Vote>; 2]) -> bool {

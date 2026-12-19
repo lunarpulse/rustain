@@ -351,6 +351,9 @@ nothing — the CLI prints a note saying so. An unrecorded target writes
 nothing: revocation never manufactures a record of removing something that
 was not there. An unreadable allowlist refuses the write.
 
+> One-exchange pairing through a relay (`rustain pair`, paste a link, compare three
+> words) is described in [relay-pairing.md](relay-pairing.md).
+
 ## A first connection
 
 ```bash

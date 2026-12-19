@@ -570,6 +570,12 @@ impl Registrar {
             Publication::NotDecided
         };
         let votes = ceremony.votes();
+        // Said in the registrar's own clock, so the screens count down what the
+        // registrar will enforce; a dead deadline says nothing.
+        let expires_in_secs = ceremony
+            .deadline()
+            .remaining(&self.clock.now())
+            .map(|left| left.as_secs());
         ok(&StatusReply {
             phase: ceremony.phase(),
             origin: ceremony.origin().to_owned(),
@@ -582,6 +588,7 @@ impl Registrar {
             voted: [votes[0].is_some(), votes[1].is_some()],
             votes,
             publication,
+            expires_in_secs,
         })
     }
 

@@ -50,8 +50,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::adapters::daemon::protocol::{
-    AttachMode, AttachSnapshot, ClientFrame, ConnectionTier, DaemonFrame, FrameError,
-    ProtocolError, answer_attach_challenge, read_frame, write_frame,
+    AttachMode, AttachSnapshot, ClientFrame, ConnectionTier, DaemonFrame, FrameError, PairAction,
+    PairSecret, ProtocolError, answer_attach_challenge, read_frame, write_frame,
 };
 use crate::adapters::rap::{AgentSigner, IdentityKeyStore};
 use crate::adapters::tui::notifications::{self, NoticeSeverity, NoticeSource, NotificationStore};
@@ -1229,6 +1229,39 @@ fn apply_attached_approval_frame(
     state.needs_redraw = true;
 }
 
+/// The attached writer's pairing control: its acts are frames the daemon judges at
+/// dispatch on every frame (same host, current writer), and the daemon's state
+/// frames are the only thing that updates the card.
+struct AttachedPairControl {
+    frames: mpsc::UnboundedSender<ClientFrame>,
+}
+
+impl crate::adapters::tui::pair_ui::PairControl for AttachedPairControl {
+    fn open(&mut self, token: &str) -> Result<(), crate::domain::models::PairEnding> {
+        self.frames
+            .send(ClientFrame::Pair {
+                action: PairAction::Open {
+                    link: PairSecret::new(token.to_owned()),
+                },
+            })
+            .map_err(|_| crate::domain::models::PairEnding::Failed {
+                detail: "The daemon connection is gone.".to_owned(),
+            })
+    }
+
+    fn vote(&mut self, yes: bool) -> bool {
+        self.frames
+            .send(ClientFrame::Pair {
+                action: PairAction::Vote { yes },
+            })
+            .is_ok()
+    }
+
+    fn poll(&mut self) -> Option<Option<crate::domain::models::PairView>> {
+        None
+    }
+}
+
 fn attached_notice_badges(
     state: &TuiState,
 ) -> crate::adapters::tui::widgets::status_bar::NoticeBadges {
@@ -1236,6 +1269,7 @@ fn attached_notice_badges(
         unseen: state.notifications.unseen(),
         decisions: crate::adapters::tui::decision_queue::waiting(state),
         mirror_waiting: state.decisions.mirror_waiting(),
+        pair_waiting: state.pair.observer_waiting(),
         tail: attach_keys::status_tail(state),
         effort: None,
     }
@@ -2237,6 +2271,17 @@ pub async fn run_attached(
         notifications::warning(&mut state, NoticeSource::Attached, notice);
     }
     seed_mirror_waiting(&mut state, &snapshot, read_only);
+    // Story 26.2 — the pairing front door: its answers are frames the daemon judges
+    // at dispatch (writer lease, same host); a read-only client holds no control.
+    crate::adapters::tui::pair_ui::install(
+        &mut state,
+        (!read_only).then(|| {
+            Box::new(AttachedPairControl {
+                frames: frame_tx.clone(),
+            }) as Box<dyn crate::adapters::tui::pair_ui::PairControl>
+        }),
+        !read_only,
+    );
     if read_only {
         // AC6 #2 — one-time, never-silent notice.
         notifications::info(
@@ -2349,6 +2394,12 @@ pub async fn run_attached(
             }
             frame = read_frame::<_, DaemonFrame>(&mut read_half) => {
                 match frame {
+                        Ok(Some(DaemonFrame::PairState { view })) => {
+                            crate::adapters::tui::pair_ui::on_state(&mut state, view);
+                        }
+                        Ok(Some(DaemonFrame::PairNotice { waiting })) => {
+                            crate::adapters::tui::pair_ui::on_notice(&mut state, waiting);
+                        }
                         Ok(Some(DaemonFrame::PeerRowOperation(operation))) => {
                             let refresh_item = state.thread_inspector.as_ref().is_some_and(|inspector| {
                                 let (row_id, new_control) = match operation.as_ref() {
@@ -2507,6 +2558,7 @@ pub async fn run_attached(
             }
             _ = tick.tick() => {
                 crate::adapters::tui::decision_queue::tick(&mut state);
+                crate::adapters::tui::pair_ui::tick(&mut state);
                 log_awareness.tick(&mut state.log_awareness);
                 ticket_bridge.observe(&mut state, &log_awareness,
                     crate::adapters::tui::decision_queue::Responder::Attached, read_only,

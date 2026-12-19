@@ -398,11 +398,12 @@ impl IrohPeerTransport {
                         if !urls.is_empty() && urls.iter().all(|url| *url == scope.relay_url) => {}
                     _ => return Err(outside("that relay configuration")),
                 }
+                // Relay only: a joined run has no IP socket at all, so every path is
+                // the run's own relay (the one-host witness cannot quietly become a
+                // direct loopback path and still claim a relayed round trip).
                 builder
                     .ca_tls_config(scope.ca.clone())
                     .clear_ip_transports()
-                    .bind_addr("127.0.0.1:0")
-                    .map_err(|error| PeerTransportError::Address(error.to_string()))?
             }
         };
         if !direct_paths {

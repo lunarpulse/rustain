@@ -1,0 +1,366 @@
+//! The host side of a pairing (Story 26.2, ADR-26-2-01): what turns "this
+//! workspace, this link" into a running [`Session`], for the terminal, the local
+//! TUI and the daemon alike.
+//!
+//! * [`issuer_env`] / [`presenter_env`] compose the key, the trust scope, the
+//!   registrar requester, the relay and the transport owner. They decide **which
+//!   origins this process may talk to**: a joined local run reaches its own
+//!   registrar and nothing else; otherwise the normal roots apply and a private
+//!   (loopback, LAN) relay is reachable only when the operator named it in
+//!   `.rustain/relay.json`.
+//! * [`PairHost`] keeps the one live pairing of a host and is the only place a
+//!   pasted link is read. The link is parsed, handed to the session once, and kept
+//!   by nothing: the host holds the session's views and commands, never the text.
+//! * [`IpcOwner`] and [`InProcessOwner`] are the two ways a session reaches the
+//!   transport owner: over the daemon's local IPC (terminal, local TUI) or directly
+//!   (the daemon itself).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use ed25519_dalek::SigningKey;
+use tokio::runtime::Handle;
+use tokio::sync::watch;
+
+use crate::adapters::cli::peer::probe::reached_rtt_ms;
+use crate::adapters::cli::relay::pair_local::process_scope;
+use crate::adapters::daemon::protocol::{PeerOwnerOutcome, PeerOwnerRequest};
+use crate::adapters::daemon::server::PeerOwnerPort;
+use crate::adapters::pair_rendezvous::Rendezvous;
+use crate::adapters::pair_session::{
+    Command, OwnerPort, OwnerProbe, OwnerStep, Session, SessionEnv, relay_label,
+};
+use crate::adapters::pair_tls::TlsScope;
+use crate::adapters::pair_wire::{LinkError, PairLink, canonical_origin};
+use crate::domain::models::{PairEnding, PairView, RelayConfigState, RelayMode};
+use crate::infrastructure::runtime::peer_bridge::{OwnerCallError, owner_call};
+
+/// This host's identity key, the same one the peer transport signs with.
+fn host_key() -> Result<SigningKey, String> {
+    let dir = crate::infrastructure::paths::data_dir().map_err(|error| error.to_string())?;
+    let signer = crate::adapters::rap::IdentityKeyStore::new(dir)
+        .load_or_generate()
+        .map_err(|error| format!("this host's identity key could not be loaded ({error})"))?;
+    Ok(SigningKey::from_bytes(&signer.transport_secret_key_bytes()))
+}
+
+/// This host's public endpoint ID (64 hex characters): what an operator delegates as
+/// `--issuer`. Public, not a secret.
+pub fn host_public_id() -> Result<String, String> {
+    host_key().map(|key| hex::encode(key.verifying_key().to_bytes()))
+}
+
+/// The origins of the relays the operator named in `.rustain/relay.json`.
+fn configured_origins(workspace: &Path) -> Vec<String> {
+    let state = crate::adapters::relay_config::load_workspace_relay_config(
+        &crate::infrastructure::paths::workspace_relay_config_path(workspace),
+    );
+    match state {
+        RelayConfigState::Present(RelayMode::Configured { urls }) => urls
+            .iter()
+            .filter_map(|url| url::Url::parse(url).ok())
+            .map(|url| url.origin().ascii_serialization())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The trust scope, the private-address allowance and the relay URL for `origin`.
+fn scope_for(workspace: &Path, origin: &str) -> Result<(TlsScope, bool, String), String> {
+    if let Some(scope) = process_scope() {
+        scope
+            .permit_registrar(origin)
+            .map_err(|refusal| refusal.statement())?;
+        return Ok((scope.tls.clone(), true, scope.relay_url.clone()));
+    }
+    let private_ok = configured_origins(workspace)
+        .iter()
+        .any(|named| named == origin);
+    Ok((TlsScope::Normal, private_ok, format!("{origin}/")))
+}
+
+/// The session environment for the server that mints a link.
+pub fn issuer_env(workspace: &Path, owner: Arc<dyn OwnerPort>) -> Result<SessionEnv, String> {
+    let origin = match process_scope() {
+        Some(scope) => scope.registrar_origin.clone(),
+        None => configured_origins(workspace)
+            .into_iter()
+            .next()
+            .and_then(|origin| canonical_origin(&origin))
+            .ok_or_else(|| {
+                "this server has no relay configured, so there is nothing to pair through. Name \
+                 the relay in .rustain/relay.json first. Nothing was made."
+                    .to_owned()
+            })?,
+    };
+    env_for(workspace, &origin, owner)
+}
+
+/// The session environment for the endpoint that read `link`.
+pub fn presenter_env(
+    workspace: &Path,
+    link: &PairLink,
+    owner: Arc<dyn OwnerPort>,
+) -> Result<SessionEnv, String> {
+    env_for(workspace, &link.origin, owner)
+}
+
+fn env_for(
+    workspace: &Path,
+    origin: &str,
+    owner: Arc<dyn OwnerPort>,
+) -> Result<SessionEnv, String> {
+    let (tls, allow_private, relay_url) = scope_for(workspace, origin)?;
+    let rendezvous = Rendezvous::new(origin, tls, allow_private)
+        .map_err(|_| "the link names an origin this build will not contact.".to_owned())?;
+    Ok(SessionEnv {
+        workspace: workspace.to_path_buf(),
+        key: host_key()?,
+        rendezvous,
+        relay_url,
+        owner,
+    })
+}
+
+fn step_of(outcome: Result<PeerOwnerOutcome, OwnerCallError>) -> OwnerStep {
+    match outcome {
+        Ok(PeerOwnerOutcome::Done) => OwnerStep::Done,
+        Ok(PeerOwnerOutcome::Refused { reason }) => OwnerStep::Refused(reason),
+        Ok(PeerOwnerOutcome::Rendered { text, .. }) => OwnerStep::Refused(text),
+        Err(OwnerCallError::NoDaemon) => OwnerStep::NoOwner,
+        Err(OwnerCallError::Failed(reason)) => OwnerStep::Refused(reason),
+    }
+}
+
+fn probe_of(outcome: Result<PeerOwnerOutcome, OwnerCallError>) -> OwnerProbe {
+    match outcome {
+        Ok(PeerOwnerOutcome::Rendered {
+            text,
+            failed: false,
+        }) => match reached_rtt_ms(&text) {
+            Some(rtt_ms) => OwnerProbe::Reached { rtt_ms },
+            None => OwnerProbe::NotYet(text),
+        },
+        Ok(PeerOwnerOutcome::Rendered { text, .. }) => OwnerProbe::NotYet(text),
+        Ok(PeerOwnerOutcome::Refused { reason }) => OwnerProbe::NotYet(reason),
+        Ok(PeerOwnerOutcome::Done) => OwnerProbe::NotYet("the owner answered no probe".to_owned()),
+        Err(OwnerCallError::NoDaemon) => OwnerProbe::NoOwner,
+        Err(OwnerCallError::Failed(reason)) => OwnerProbe::NotYet(reason),
+    }
+}
+
+/// The transport owner reached over the daemon's local IPC: the terminal and the
+/// local TUI have no transport of their own and never bind one.
+pub struct IpcOwner {
+    workspace: PathBuf,
+    runtime: Handle,
+}
+
+impl IpcOwner {
+    /// An owner for `workspace`, driven from a plain thread through `runtime`.
+    #[must_use]
+    pub fn new(workspace: PathBuf, runtime: Handle) -> Self {
+        Self { workspace, runtime }
+    }
+}
+
+impl OwnerPort for IpcOwner {
+    fn stage_route(&self, alias: &str) -> OwnerStep {
+        let request = PeerOwnerRequest::StageRoute {
+            alias: alias.to_owned(),
+        };
+        step_of(self.runtime.block_on(owner_call(&self.workspace, request)))
+    }
+
+    fn probe(&self, alias: &str) -> OwnerProbe {
+        let request = PeerOwnerRequest::Probe {
+            alias: alias.to_owned(),
+        };
+        probe_of(self.runtime.block_on(owner_call(&self.workspace, request)))
+    }
+}
+
+/// The daemon's own transport owner, called directly.
+pub struct InProcessOwner {
+    owner: Arc<dyn PeerOwnerPort>,
+    runtime: Handle,
+}
+
+impl InProcessOwner {
+    /// Wrap the daemon's owner.
+    #[must_use]
+    pub fn new(owner: Arc<dyn PeerOwnerPort>, runtime: Handle) -> Self {
+        Self { owner, runtime }
+    }
+}
+
+impl OwnerPort for InProcessOwner {
+    fn stage_route(&self, alias: &str) -> OwnerStep {
+        let request = PeerOwnerRequest::StageRoute {
+            alias: alias.to_owned(),
+        };
+        step_of(Ok(self.runtime.block_on(self.owner.handle(request))))
+    }
+
+    fn probe(&self, alias: &str) -> OwnerProbe {
+        let request = PeerOwnerRequest::Probe {
+            alias: alias.to_owned(),
+        };
+        probe_of(Ok(self.runtime.block_on(self.owner.handle(request))))
+    }
+}
+
+/// The one pairing a host is running. Reading a link replaces nothing: a second
+/// link while one is live is refused, so a stolen link cannot displace the
+/// operator's own pairing.
+pub struct PairHost {
+    workspace: PathBuf,
+    owner: Arc<dyn OwnerPort>,
+    live: parking_lot::Mutex<Option<Session>>,
+}
+
+impl PairHost {
+    /// A host for `workspace` reaching its transport through `owner`.
+    #[must_use]
+    pub fn new(workspace: PathBuf, owner: Arc<dyn OwnerPort>) -> Self {
+        Self {
+            workspace,
+            owner,
+            live: parking_lot::Mutex::new(None),
+        }
+    }
+
+    /// Read a pasted link token and start presenting it. The token is parsed here
+    /// and nowhere else; on any refusal the ending says why, and nothing was
+    /// claimed unless it says so.
+    pub fn open(&self, token: &str) -> Result<(), PairEnding> {
+        let mut live = self.live.lock();
+        if live
+            .as_ref()
+            .is_some_and(|session| !session.view().is_final())
+        {
+            return Err(PairEnding::Failed {
+                detail: "A pairing is already in progress on this machine.".to_owned(),
+            });
+        }
+        let link = PairLink::parse(token).map_err(|error| match error {
+            LinkError::Version => PairEnding::Version,
+            LinkError::NotALink | LinkError::Invalid => PairEnding::Invalid,
+        })?;
+        let env = presenter_env(&self.workspace, &link, Arc::clone(&self.owner))
+            .map_err(|detail| PairEnding::Failed { detail })?;
+        *live = Some(Session::present(env, link));
+        Ok(())
+    }
+
+    /// The current pairing's view, if any.
+    #[must_use]
+    pub fn view(&self) -> Option<PairView> {
+        self.live.lock().as_ref().map(Session::view)
+    }
+
+    /// A receiver for changes to the current pairing's view.
+    #[must_use]
+    pub fn subscribe(&self) -> Option<watch::Receiver<PairView>> {
+        self.live.lock().as_ref().map(Session::subscribe)
+    }
+
+    /// Pass a person's act to the current pairing.
+    pub fn command(&self, command: Command) -> bool {
+        self.live
+            .lock()
+            .as_ref()
+            .is_some_and(|session| session.send(command))
+    }
+
+    /// Forget a pairing that has finished.
+    pub fn clear_if_final(&self) {
+        let mut live = self.live.lock();
+        if live
+            .as_ref()
+            .is_some_and(|session| session.view().is_final())
+        {
+            *live = None;
+        }
+    }
+
+    /// The relay label of a link text, for a surface that must name it before the
+    /// session exists. `None` for text that is not a parseable link.
+    #[must_use]
+    pub fn relay_of(token: &str) -> Option<String> {
+        PairLink::parse(token)
+            .ok()
+            .map(|link| relay_label(&link.origin))
+    }
+}
+
+impl crate::adapters::daemon::server::pair::PairPort for PairHost {
+    fn open(&self, token: &str) -> Result<(), PairEnding> {
+        PairHost::open(self, token)
+    }
+
+    fn command(&self, yes: bool) -> bool {
+        PairHost::command(self, if yes { Command::Yes } else { Command::No })
+    }
+
+    fn view(&self) -> Option<PairView> {
+        PairHost::view(self)
+    }
+
+    fn subscribe(&self) -> Option<watch::Receiver<PairView>> {
+        PairHost::subscribe(self)
+    }
+
+    fn clear_if_final(&self) {
+        PairHost::clear_if_final(self);
+    }
+}
+
+/// The local TUI's control: a [`PairHost`] in this process, reaching the transport
+/// owner (a daemon) over its local IPC.
+pub struct LocalControl {
+    host: Arc<PairHost>,
+    changes: Option<watch::Receiver<PairView>>,
+}
+
+impl LocalControl {
+    /// A control for the standalone TUI of `workspace`.
+    #[must_use]
+    pub fn new(workspace: PathBuf, runtime: Handle) -> Self {
+        let owner = Arc::new(IpcOwner::new(workspace.clone(), runtime));
+        Self {
+            host: Arc::new(PairHost::new(workspace, owner)),
+            changes: None,
+        }
+    }
+}
+
+impl crate::adapters::tui::pair_ui::PairControl for LocalControl {
+    fn open(&mut self, token: &str) -> Result<(), PairEnding> {
+        self.host.open(token)?;
+        self.changes = self.host.subscribe();
+        Ok(())
+    }
+
+    fn vote(&mut self, yes: bool) -> bool {
+        self.host
+            .command(if yes { Command::Yes } else { Command::No })
+    }
+
+    fn poll(&mut self) -> Option<Option<PairView>> {
+        let changes = self.changes.as_mut()?;
+        // A finished session has dropped its sender: the last value is still owed
+        // to the surface once (`has_changed` reports the closed channel as an error).
+        let closed = match changes.has_changed() {
+            Ok(true) => false,
+            Ok(false) => return None,
+            Err(_) => true,
+        };
+        let view = changes.borrow_and_update().clone();
+        if closed || view.is_final() {
+            self.changes = None;
+            self.host.clear_if_final();
+        }
+        Some(Some(view))
+    }
+}

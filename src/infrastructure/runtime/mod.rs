@@ -25,6 +25,8 @@ pub mod launchpad_facts;
 pub mod mission_bridge;
 pub(crate) mod model_fallback;
 pub(crate) mod notice_actions;
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+pub mod pair_host;
 pub mod panel_bridge;
 pub mod peer_bridge;
 pub mod provider_chunk;

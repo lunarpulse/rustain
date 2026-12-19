@@ -794,6 +794,12 @@ pub enum ClientFrame {
     /// dialog. An observer's connection may carry it; nothing it can do needs, or
     /// grants, write access.
     PeerOwner { request: PeerOwnerRequest },
+    /// A pairing act on the control centre's writer surface (Story 26.2): read a
+    /// pasted link, say *the words match* / *they differ*, or ask where the
+    /// pairing stands. TrustedLocal **and** the writer, checked at dispatch on
+    /// every frame: an observer, a peer connection or a connection that lost the
+    /// lease is refused, so no hidden control can vote.
+    Pair { action: PairAction },
     /// Deliberately acknowledge one recipient-owned durable item.
     /// Trusted-local + read-write; the daemon also enforces the room-content role.
     AcknowledgeRecipientItem { item_id: String },
@@ -1037,6 +1043,45 @@ impl From<TeamSendOutcome> for crate::domain::models::RecipientOutcome {
     }
 }
 
+/// A pasted pair link on its way to the daemon. It is a bearer secret: its
+/// `Debug` shows nothing, so no log line, panic message or test failure can carry
+/// it, and the daemon hands it to the pairing reader once and keeps nothing.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PairSecret(String);
+
+impl PairSecret {
+    /// Wrap a pasted token.
+    #[must_use]
+    pub fn new(token: String) -> Self {
+        Self(token)
+    }
+
+    /// The text, for the one reader.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for PairSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PairSecret(********)")
+    }
+}
+
+/// What a writer surface may do to the pairing of its host (Story 26.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PairAction {
+    /// Read this link and start presenting it.
+    Open { link: PairSecret },
+    /// `true`: the words match. `false`: they differ (requests cancellation).
+    Vote { yes: bool },
+    /// Report the current state again (a surface that just attached or resumed).
+    Sync,
+}
+
 /// What a CLI process may ask the transport owner to do (Story 26.2). Every
 /// request names a peer by the operator's alias (or, for a removal, by the
 /// identity the pin had); the owner resolves everything else from the files on
@@ -1254,6 +1299,14 @@ pub enum DaemonFrame {
     PeerShareResult { outcome: PeerShareOutcome },
     /// The answer to a [`ClientFrame::PeerOwner`] (Story 26.2).
     PeerOwnerResult { outcome: PeerOwnerOutcome },
+    /// Where this host's pairing stands, for the writer (Story 26.2): the words, the
+    /// countdown, the outcome. `None`: nothing is pending. Never carries the link.
+    PairState {
+        view: Option<crate::domain::models::PairView>,
+    },
+    /// What an observer may know: whether a pairing waits for the writer. No
+    /// words, no peer name, no relay.
+    PairNotice { waiting: bool },
     /// Correlated result of a deliberate recipient action. Every request is answered
     /// with its exact action and target, including refusals and idempotent no-ops.
     RecipientActionResult {

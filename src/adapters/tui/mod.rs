@@ -26,6 +26,7 @@ pub mod markdown;
 pub mod mission_control;
 pub mod notification_log;
 pub mod notifications;
+pub mod pair_ui;
 pub mod palette_gate;
 pub mod presentation;
 pub mod quit_confirm;

@@ -99,6 +99,9 @@ fn raise_kind(state: &mut TuiState, kind: DecisionKind) {
         | DecisionKind::ReplyArrived => {
             unreachable!("the 6-E kinds have their own producer fixtures (k12, k13, k14)")
         }
+        DecisionKind::Pair => {
+            unreachable!("the Pair kind is raised by the pairing front door (pair_ui tests)")
+        }
     }
     assert!(presentation::consistent(state));
 }

@@ -204,8 +204,8 @@ fn palette_command_target(name: &str, args: Option<&str>) -> PaletteTarget {
         (
             "new" | "clear" | "export" | "deactivate" | "mode" | "plan" | "compact" | "config"
             | "persona" | "memory" | "session" | "tools" | "channels" | "scheduler" | "context"
-            | "fanout" | "team" | "peer" | "artifact" | "ml" | "quit" | "notifications" | "detach"
-            | "resume-all-tasks" | "reorder-task",
+            | "fanout" | "team" | "peer" | "artifact" | "ml" | "quit" | "notifications" | "pair"
+            | "detach" | "resume-all-tasks" | "reorder-task",
             None,
         ) => NoLegacySurface,
         ("mode", Some("plan" | "normal" | "autoedit" | "yolo"))

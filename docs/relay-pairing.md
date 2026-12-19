@@ -94,6 +94,45 @@ or a flag outside a live run is refused before any network traffic.
   clock. A restart burns every undecided link; a committed pair stays inspectable
   and is never applied twice.
 
+## Pairing from the two ends: `rustain pair` and the pasted link
+
+Per pair, two people each do two things (this is the one-host measurement of
+Story 26.2, not the two-machine target):
+
+1. **On the server**, in an interactive terminal, run `rustain pair`. It names the
+   relay from `.rustain/relay.json`, prints a single-use link (valid 10 minutes) on
+   that terminal and nowhere else, and waits. `rustain pair --id` prints the server's
+   public endpoint ID (what the relay operator delegates as `--issuer`). The command
+   refuses to start without a terminal: the question "do the three words match?" is
+   answered by a person, never by a script.
+2. **At the control centre** (the standalone TUI or an attached writer), paste the
+   link. It is taken before anything inserts it: the composer draft, the transcript,
+   the input history, notifications and logs never see it (the Pair frame shows
+   `Link: ********`). `/pair` opens the same frame empty. A read-only client refuses
+   the paste and never opens a pairing.
+3. Both screens show the same **three words** (derived by each end itself from the
+   signed exchange). Compare them in another channel. `y` says they match, `n` that
+   they differ; keys count 500 ms after the words appear. `Esc` is *Later*: the frame
+   closes, the pairing stays counted in *Needs you* until its ten minutes end, and the
+   draft stays. After `n` the screen says only `Cancellation requested`; it says
+   `Pairing cancelled. Nothing was trusted and the link is used up.` only when the
+   registrar acknowledged the abort before any decision.
+4. When both said yes, each end verifies both signed votes itself, saves the pin and
+   a route that names the agreed relay, composes its peer transport in place if the
+   daemon had none (no restart, no roster edit), and measures one round trip through
+   the relay. A non-modal receipt names the peer, relay, round trip, words and where to
+   revoke (`rustain peer revoke <alias>`).
+
+The control centre's peer label is `agent-<first 8 hex of its key>`: derived locally,
+never taken from the link, always unverified. Both ends need a running `rustain daemon`
+to carry the route; the terminal says so when none runs. A joined local run
+(`--pair-local-run`/`--pair-local-ca-fd`) composes its daemons relay-only (no IP socket),
+so a one-host witness can only travel through the run's relay.
+
+What this does **not** show: nothing here authorizes the peer to run work; messages
+still need the receiver's consent. A fresh relay admission proves the pair is
+*currently admitted*; no surface claims "this ceremony was published".
+
 ## Probing and pinging a paired peer
 
 `rustain peer probe <alias>` sends one fixed, content-free challenge and reports

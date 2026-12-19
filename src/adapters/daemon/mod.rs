@@ -32,6 +32,8 @@ pub(crate) mod channel_approvals;
 pub(crate) mod consent;
 #[cfg(unix)]
 mod crash;
+#[cfg(all(unix, feature = "p2p"))]
+mod lazy_owner;
 #[cfg(unix)]
 mod lifecycle;
 #[cfg(unix)]
@@ -861,11 +863,29 @@ async fn run_daemon_foreground(
     .await?;
 
     let p2p_shutdown = tokio_util::sync::CancellationToken::new();
+    // Story 26.2 — the transport owner exists on every daemon that can pair. It
+    // answers nothing until a transport does; a confirmed pairing's route step is
+    // what composes one in place (no restart, no roster edit first).
+    #[cfg(all(unix, feature = "p2p"))]
+    let lazy_owner = lazy_owner::LazyPeerOwner::new(&server, &workspace, p2p_shutdown.clone());
+    #[cfg(all(unix, feature = "p2p"))]
+    if !server.set_peer_owner(lazy_owner.clone()) {
+        tracing::warn!("a peer transport owner was already set; this one was not installed");
+    }
+    #[cfg(all(unix, target_os = "linux", feature = "relay-server", feature = "p2p"))]
+    install_pairing(&server, &workspace, &lazy_owner);
+    // A workspace that has paired keeps its transport across a restart: the route a
+    // pairing agreed is live again without anyone enabling `listen` by hand.
+    #[cfg(feature = "p2p")]
+    let p2p_listen = p2p_listen
+        || crate::adapters::pair_journal::PairJournal::for_workspace(&workspace).exists();
     let p2p_task = spawn_p2p_listener(
         p2p_listen,
         &workspace,
         server.clone(),
         p2p_shutdown.child_token(),
+        #[cfg(feature = "p2p")]
+        &lazy_owner,
     )
     .await?;
 
@@ -1083,6 +1103,30 @@ async fn spawn_a2a_listener(
     }
 }
 
+/// Give the daemon the pairing of its host (Story 26.2): the one live pairing, its
+/// transport owner (the lazy one: pairing is what brings a transport up) and the
+/// port the attach dispatcher judges writer frames against.
+#[cfg(all(unix, target_os = "linux", feature = "relay-server", feature = "p2p"))]
+fn install_pairing(
+    server: &std::sync::Arc<crate::adapters::daemon::server::AttachServer>,
+    workspace: &std::path::Path,
+    owner: &std::sync::Arc<lazy_owner::LazyPeerOwner>,
+) {
+    let owner: std::sync::Arc<dyn crate::adapters::daemon::server::PeerOwnerPort> = owner.clone();
+    let host = crate::infrastructure::runtime::pair_host::PairHost::new(
+        workspace.to_path_buf(),
+        std::sync::Arc::new(
+            crate::infrastructure::runtime::pair_host::InProcessOwner::new(
+                owner,
+                tokio::runtime::Handle::current(),
+            ),
+        ),
+    );
+    if !server.set_pair_port(std::sync::Arc::new(host)) {
+        tracing::warn!("a pairing port was already set; this one was not installed");
+    }
+}
+
 /// Compose the config-gated QUIC listener beside the daemon's existing peer
 /// front door. The disabled path allocates nothing and binds no endpoint.
 #[cfg(unix)]
@@ -1091,6 +1135,7 @@ async fn spawn_p2p_listener(
     workspace: &std::path::Path,
     server: std::sync::Arc<crate::adapters::daemon::server::AttachServer>,
     shutdown: tokio_util::sync::CancellationToken,
+    #[cfg(feature = "p2p")] lazy: &std::sync::Arc<lazy_owner::LazyPeerOwner>,
 ) -> Result<Option<tokio::task::JoinHandle<()>>> {
     if !enabled {
         let _ = (workspace, server, shutdown);
@@ -1127,9 +1172,7 @@ async fn spawn_p2p_listener(
             workspace.to_path_buf(),
             signer.clone(),
         );
-        if !server.set_peer_owner(std::sync::Arc::new(owner)) {
-            tracing::warn!("a peer transport owner was already set; this one was not installed");
-        }
+        lazy.install(owner);
         tracing::info!(
             address = listener.address,
             "{}",
@@ -1210,6 +1253,21 @@ async fn compose_p2p_listener(
         );
     }
     let relay_mode = relay.mode();
+    // A process that joined a local pairing run reaches that run's relay and nothing
+    // else: a host with no relay of its own (the control centre) is composed with the
+    // run's relay, exactly what the joined scope admits.
+    #[cfg(all(target_os = "linux", feature = "relay-server"))]
+    let relay_mode = match (
+        &relay_mode,
+        crate::adapters::cli::relay::pair_local::process_scope(),
+    ) {
+        (crate::domain::models::RelayMode::Disabled, Some(scope)) => {
+            crate::domain::models::RelayMode::Configured {
+                urls: vec![scope.relay_url.clone()],
+            }
+        }
+        _ => relay_mode,
+    };
     // The set of relay hosts this process may contact is exactly the set the
     // endpoint was composed with (D13) — so the dial map is filtered by the
     // same value the bind uses, never by a second reading of the file.

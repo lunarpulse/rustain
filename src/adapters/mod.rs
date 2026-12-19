@@ -54,6 +54,8 @@ pub mod pair_client;
 #[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
 pub mod pair_rendezvous;
 #[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+pub mod pair_session;
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
 pub mod pair_tls;
 #[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
 pub mod pair_wire;
