@@ -99,7 +99,9 @@ def protected_data_dir(workspace_data) -> str:
     workspace path is kept as a symlink to it so a test can still read what was written.
     """
     workspace_data = Path(workspace_data)
-    key = workspace_data.resolve()
+    # Keyed by the link's own location: once the symlink exists, resolve() would name its target
+    # and every later call would mint a second private directory.
+    key = workspace_data.parent.resolve() / workspace_data.name
     holder = _DATA_DIRS.get(key)
     if holder is None:
         holder = tempfile.TemporaryDirectory(prefix=".rtd_", dir=PROTECTED_DATA_PARENT)

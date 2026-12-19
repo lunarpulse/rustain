@@ -214,11 +214,13 @@ class J21Run:
         self.persona = f"scene-j21-{leg_name}"
         self.scene_rel = SCENE_REL.format(leg=leg_name)
         self.scene = REPO / self.scene_rel
-        self.root = Path(tempfile.mkdtemp(prefix=f"j21-{leg_name}-", dir=os.path.expanduser("~")))
-        self.home = self.root / "home"
+        # The workspace and scratch root stay in /tmp so the launchpad paints a /tmp path (the receipt
+        # carries no /home/ path); the child's HOME must be under the runner's home (D-44).
+        self.root = Path(tempfile.mkdtemp(prefix=f"j21-{leg_name}-", dir="/tmp"))
+        self.home = Path(tempfile.mkdtemp(prefix=f".j21h-{leg_name}-", dir=os.path.expanduser("~")))
         self.ws = self.root / "ws"
         self.tmp = self.root / "tmp"
-        for path in (self.home, self.ws, self.tmp, self.root / "xdg"):
+        for path in (self.ws, self.tmp, self.home / "xdg"):
             path.mkdir()
         self.receipt_root = receipt_root or Path(os.environ.get("RUSTAIN_J21_RECEIPT_DIR", "") or self.root / "receipts")
         self.recorded_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -242,23 +244,27 @@ class J21Run:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.stub.stop()
         if exc_type is not None:
-            print(f"[j21] run root kept for diagnosis: {self.root}", flush=True)
+            print(f"[j21] run root kept for diagnosis: {self.root} (home {self.home})", flush=True)
         elif not self.keep:
             shutil.rmtree(self.root, ignore_errors=True)
+            shutil.rmtree(self.home, ignore_errors=True)
 
     # environment and processes
 
     def env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         env = self.stub.env(self.persona, self.home)
         env.update({
-            "XDG_CONFIG_HOME": str(self.root / "xdg" / "config"),
-            "XDG_DATA_HOME": str(self.root / "xdg" / "data"),
-            "XDG_CACHE_HOME": str(self.root / "xdg" / "cache"),
-            "XDG_STATE_HOME": str(self.root / "xdg" / "state"),
+            "XDG_CONFIG_HOME": str(self.home / "xdg" / "config"),
+            "XDG_DATA_HOME": str(self.home / "xdg" / "data"),
+            "XDG_CACHE_HOME": str(self.home / "xdg" / "cache"),
+            "XDG_STATE_HOME": str(self.home / "xdg" / "state"),
             "TMPDIR": str(self.tmp),
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
             "RUSTAIN_PROFILE": "",
+            # One protected data root for every process of the leg, so the usage ledger the receipt
+            # reads (``<ws>/.rustain_data/usage``) is the one the product wrote.
+            "RUSTAIN_DATA_DIR": harness.protected_data_dir(self.ws / ".rustain_data"),
         })
         env.update(extra or {})
         return env
@@ -868,7 +874,7 @@ def run_notify(run: J21Run) -> None:
         assert [toast[:2] for toast in notify_toasts(screen, cols, rows)] == [("Info", NOTIFY_CHORD_TEXT)], \
             f"exactly one toast row:\n{screen}"
         if badge_painted:
-            assert notify_badge(screen) == (before or 0), f"an Info notice raises no Log badge:\n{screen}"
+            assert (notify_badge(screen) or 0) == (before or 0), f"an Info notice raises no Log badge:\n{screen}"
         run.beat("Ctrl+X j x2: one coalesced Info toast row (x2)")
         run.pane("02-info-toast", screen)
         screen = tui.wait_until(lambda s: notify_gone(s, cols, rows), "the Info toast to expire",
@@ -1341,7 +1347,7 @@ def run_keys(run: J21Run) -> None:
 KEYS_SYNTH_NAMES = {
     "P": "Profile", "M": "Model", "I": "Sign in", "A": "Adapters", "S": "Agents", "L": "A2A log", "R": "Room",
     "E": "Artifacts", "T": "Tasks", "U": "Usage", "H": "History", "W": "Monitor", "?": "Help",
-    "N": "Notifications", "X": "Clear toasts", "Q": "Decisions", "Enter": "Send", "Esc": "Cancel",
+    "N": "Notifications", "X": "Clear toasts", "Q": "Decisions", "F": "Effort", "Enter": "Send", "Esc": "Cancel",
 }
 
 
@@ -1381,7 +1387,7 @@ def test_j21_predicate_menu():
     Enter/Esc)."""
     fixture = keys_fixture_rows()
     tokens = keys_menu_tokens(fixture)
-    assert tokens == ["P", "M", "I", "A", "S", "L", "R", "E", "T", "U", "H", "W", "?", "N", "X", "Q", "Enter", "Esc"], tokens
+    assert tokens == ["P", "M", "I", "A", "S", "L", "R", "E", "T", "U", "H", "W", "?", "N", "X", "Q", "F", "Enter", "Esc"], tokens
 
     for cols, rows in SYNTH_VIEWPORTS:
         whole = keys_synth_menu(cols, rows, tokens)
@@ -1423,9 +1429,9 @@ def test_j21_predicate_menu():
         assert not keys_menu_ok(whole, cols, tokens + ["D"])
         assert not keys_menu_ok(whole, cols, tokens[1:] + tokens[:1])
 
-    # MD11: a derivation that ignores Enter/Esc yields 16 tokens; the whole real menu does not match them
+    # MD11: a derivation that ignores Enter/Esc yields 17 tokens; the whole real menu does not match them
     ignoring = [t for t in tokens if t not in ("Enter", "Esc")]
-    assert len(ignoring) == 16 and not keys_menu_ok(keys_synth_menu(80, 24, tokens), 80, ignoring)
+    assert len(ignoring) == 17 and not keys_menu_ok(keys_synth_menu(80, 24, tokens), 80, ignoring)
     assert keys_menu_tokens([row for row in fixture if row["key"] not in ("Ctrl+X, Enter", "Ctrl+X, Esc")]) == ignoring
 
     # MD8: a fixture row the leg cannot map FAILS (the mutant skips it and would still go green)

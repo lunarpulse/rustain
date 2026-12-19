@@ -123,6 +123,16 @@ class CheckTuiSkips(unittest.TestCase):
         self.assertEqual(checker.main([str(first), str(empty), str(allow)]), 2)
         self.assertEqual(checker.main([str(allow)]), 2)
 
+    def test_no_skips_mode_reads_no_allowlist_and_rejects_any_skip(self):
+        clean = self.junit(case("m", "test_a"), name="clean.xml")
+        self.assertEqual(checker.skip_violations([clean], None), {"unlisted": set(), "stale": set()})
+        self.assertEqual(checker.main(["--no-skips", str(clean)]), 0)
+        skipped = self.junit(case("m", "test_a", "skip"), name="skipped.xml")
+        self.assertEqual(checker.main(["--no-skips", str(skipped)]), 1)
+        self.assertEqual(checker.main(["--no-skips", str(clean), str(skipped)]), 1)
+        self.assertEqual(checker.main(["--no-skips", str(self.junit(name="e.xml"))]), 2)
+        self.assertEqual(checker.main(["--no-skips"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

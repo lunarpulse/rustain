@@ -12,6 +12,7 @@ Predicates are anchored on whole rows; waits are structural.
 import json
 import os
 import re
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -198,6 +199,14 @@ def test_leg_e_history_window_at_80x24(monkeypatch):
         evidence = evidence_parent / "21-7-leg-e"
         evidence.mkdir(parents=True, exist_ok=True)
         binary = str(harness._resolve_binary()[0])
+        # The seeded sessions are a legacy workspace store, which the product refuses to open until an
+        # offline upgrade moves them into the protected data directory.
+        config = root / "operator-config"
+        config.mkdir()
+        (config / "config.toml").touch()
+        subprocess.run([binary, "session", "upgrade-store", "--ack-offline"], cwd=workspace, check=True,
+                       capture_output=True, text=True, timeout=60,
+                       env={"PATH": os.environ.get("PATH", os.defpath), **env, "RUSTAIN_CONFIG_DIR": str(config)})
         with RustainTUI(fresh=False, build=False, workspace=workspace, env_overrides=env) as tui, \
                 (evidence / "raw.pty").open("w", encoding="utf-8", newline="") as raw:
             tui.child.logfile_read = raw
