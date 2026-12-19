@@ -185,8 +185,8 @@ A recycled/foreign PID is treated as **stale** (reclaimable), never `Running` �
 
 | Platform | TUI | Daemon supervision | CI evidence |
 |----------|-----|-------------------|-------------|
-| **Linux** (Tier 1) | Full | systemd `Restart=on-failure`, CI-proven | `ci.yml` unit tests every PR + `nightly-daemon.yml` systemd L3 weekly |
-| **macOS** (Tier 2) | Builds + unit-tested | launchd `KeepAlive` — see NFR50 outcome below | `ci.yml` `macos-unit` job + `nightly-daemon.yml` launchd L3 weekly |
+| **Linux** (Tier 1) | Full | systemd `Restart=on-failure`, CI-proven | `ci.yml` unit tests every PR (the systemd L3 test below runs by hand; no hosted nightly, D-139) |
+| **macOS** (Tier 2) | Builds + unit-tested | launchd `KeepAlive` — see NFR50 outcome below | `ci.yml` `macos-unit` job (the launchd L3 test below runs by hand; no hosted nightly, D-139) |
 | **Windows** | Not supported (NFR33) | Not supported | — |
 
 ## Verifying auto-restart (NFR50)
@@ -197,7 +197,7 @@ A recycled/foreign PID is treated as **stale** (reclaimable), never `Running` �
 - **Detect + record + announce** (every CI commit): an in-process simulated
   crash-recovery cycle test (dead PID in the PID file → start → assert the crash
   record + `status --json last_crash` + normal startup).
-- **Real init system — systemd** (`nightly-daemon.yml` `daemon-systemd` job):
+- **Real init system — systemd** (run by hand; the hosted `nightly-daemon.yml` was removed in D-139):
 
   ```sh
   cargo test --test daemon daemon_crash_recovery::daemon_real_systemd_recovery_system -- --ignored --nocapture
@@ -208,7 +208,7 @@ A recycled/foreign PID is treated as **stale** (reclaimable), never `Running` �
   the relaunched instance records the crash. Wait budgets are env-overridable
   (`RUSTAIN_L3_PID_WAIT_SECS`, `RUSTAIN_L3_CRASH_WAIT_SECS`).
 
-- **Real init system — launchd** (`nightly-daemon.yml` `daemon-launchd` job):
+- **Real init system — launchd** (run by hand on macOS; the hosted `nightly-daemon.yml` was removed in D-139):
 
   ```sh
   cargo test --test daemon daemon_crash_recovery::daemon_real_launchd_recovery -- --ignored --nocapture

@@ -1,7 +1,7 @@
 """Assign every collected tests_tui test to one lane (lanes.json); fail collection otherwise.
 
 Lanes: ``core`` runs per push (``ci.yml``), ``governance`` runs in
-``nightly-proofs.yml``, ``native_nightly`` runs in ``nightly-tui.yml``, the
+``nightly-proofs.yml``, ``native_nightly`` runs by hand before a tag (README "Local TUI nightly"), the
 integrator's parity leg and the named nightly-proofs capture jobs, ``manual`` is
 never selected by a lane. Live-provider cases cannot bypass the lane table.
 

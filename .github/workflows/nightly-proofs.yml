@@ -3,13 +3,10 @@ name: Nightly proofs
 # The release-candidate tier of the lean gate (owner decision 2026-11-22): the
 # proofs that left the per-push ci.yml. One shipped-set release build feeds the
 # size report (40 MiB reference, not a gate), the single-TLS-stack check, the release smoke and the Act 1,
-# Act 2 and Conflict captures; the receipt and governance controls, the heavy
-# feature lanes and the quarantined tests run beside them. Red here blocks the
-# tag, not a landing: run it by dispatch (or an `rc/**` push) on each release
-# candidate.
+# Act 2 and Conflict captures; the receipt and governance controls run beside
+# them. Red here blocks the tag, not a landing: it runs on every `v*` tag and
+# `rc/**` push, or by dispatch. There is no daily schedule (owner decision D-139).
 on:
-  schedule:
-    - cron: "43 2 * * *"
   workflow_dispatch:
   push:
     branches: ["rc/**"]
@@ -373,58 +370,3 @@ jobs:
       - name: Annotate test failures
         if: failure()
         run: python3 .github/scripts/annotate-test-failures.py receipt-policy-results.xml governance-results.xml
-
-  heavy-lanes:
-    name: Heavy Feature Lanes (vector-search, wasm-sandbox)
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.1
-      - uses: rui314/setup-mold@v1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      # Compiles fastembed/ort + reqwest + bm25 and runs the vector-search lib
-      # tests plus the `memory` area binary, which owns tests/vector_search.rs
-      # and tests/regression_removal_integrity.rs (mockito-based, no real
-      # network). The #[ignore] real-model / network tests do NOT run here —
-      # they are exercised by the weekly-vector-search workflow.
-      - name: Test with vector-search feature
-        run: cargo test --features vector-search --test memory
-
-      # tests/wasm_execution_sandbox.rs (module of `orchestration`) is gated on
-      # `wasm-sandbox`; the lib guard
-      # `every_integration_test_root_runs_in_a_ci_lane_with_its_features` reads
-      # every workflow and finds this invocation. wasmtime is heavy, so it rides
-      # this lane rather than a per-push job.
-      - name: Test with wasm-sandbox feature
-        run: "cargo test --features wasm-sandbox --test orchestration wasm_execution_sandbox::"
-
-  # Quarantined tests (`#[ignore = "quarantine DF-… until <date>"]`, at most five,
-  # at most 14 days each) leave the per-push suite and run here by exact name.
-  quarantined:
-    name: Quarantined tests (--include-ignored)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.1
-      - uses: rui314/setup-mold@v1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Run quarantined K07 attach-cap test (DF-19-20C-K07-CI-PEER-ACCEPTED-ORDER)
-        run: |
-          set -o pipefail
-          name=adapters::daemon::server::tests::story19_20c_projection_k07_cap_keeps_attached_connections_alive
-          cargo test --locked --lib -- --include-ignored --exact "$name" 2>&1 | tee quarantine-k07.log
-          grep -qxF "test $name ... ok" quarantine-k07.log
-          grep -q '^test result: ok\. 1 passed; 0 failed;' quarantine-k07.log
-      - name: Retain quarantined test output
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: quarantined-tests
-          path: quarantine-k07.log
