@@ -285,6 +285,22 @@ impl PairJournal {
         self.exists() && self.load().is_ok_and(|ledger| ledger.is_paired(alias))
     }
 
+    /// The confirmed pairing with `peer`, as `(alias, generation)`: the alias the
+    /// local roster gives it and the generation this endpoint recorded it under.
+    /// `None` for a peer that was only ever pinned by hand (a legacy peer), one
+    /// still pending or revoked, and in a workspace that never paired.
+    #[must_use]
+    pub fn paired_with(&self, peer: &PeerId) -> Option<(String, u64)> {
+        if !self.exists() {
+            return None;
+        }
+        self.load().ok().and_then(|ledger| {
+            ledger
+                .committed_with(peer.as_str())
+                .map(|(alias, generation)| (alias.to_owned(), generation))
+        })
+    }
+
     /// Whether any confirmed pairing exists here. A pending, cancelled or fenced
     /// journal is not one: it must not bring a transport up at start.
     #[must_use]

@@ -157,10 +157,11 @@ impl AttachServer {
 use super::conversation_policy::ConversationPolicy;
 use crate::adapters::rap::VerifiedPeerConsent;
 use crate::domain::models::conversation_delivery::{
-    ConversationItem, DecisionError, DecisionOutcome, DeliveryIntent, DeliveryMode,
-    DeliveryReceipt, DestinationBinding, HeldDecision, ItemKey, ItemParts, LastConfirmed,
-    LocalPrincipal, MessageId, Origin, Principal, PrincipalKey, RefusalReason, SessionIncarnation,
-    ThreadId, VerifiedItem, WriterLease,
+    AskAddressee, AskHandle, ConversationItem, Cursor, DecisionError, DecisionOutcome,
+    DeliveryIntent, DeliveryMode, DeliveryReceipt, DestinationBinding, HeldDecision, ItemKey,
+    ItemParts, LastConfirmed, LocalPrincipal, MessageId, Origin, Principal, PrincipalKey,
+    ReadHandle, RefusalReason, SessionIncarnation, ThreadId, VerifiedItem, WatchResult,
+    WriterLease,
 };
 use crate::domain::services::conversation_mailbox::{
     Boundary, ConversationMailbox, IngestOutcome, Startup, StepToken,
@@ -194,6 +195,9 @@ pub struct VerifiedArrival {
     pub message: MessageId,
     pub mode: DeliveryMode,
     pub source_incarnation: SessionIncarnation,
+    /// The receiving incarnation the sender signed. It must be this session's: a
+    /// frame signed for an earlier one is refused before consent, hold or wake.
+    pub destination_incarnation: SessionIncarnation,
     pub body: String,
     /// How long, on this host's monotonic clock, the signed envelope stays valid.
     pub valid_for_ms: u64,
@@ -223,6 +227,25 @@ struct ReceiverState {
     step: Option<StepToken>,
     next_take: u64,
     taken: std::collections::HashMap<u64, Vec<ItemKey>>,
+    /// Work the scheduler activated for a turn it is starting itself; at most one wake
+    /// is staged at a time, and it rides that turn's first request.
+    staged: Option<ConversationInjection>,
+}
+
+/// What one scheduling decision did (Story 26.3, slice 4). Everything in it already
+/// happened under one lock: the wake meters were reserved and the step compared
+/// before anything was cancelled or staged.
+#[derive(Debug, Default)]
+pub struct Scheduled {
+    /// A wake was activated and staged: the session must start a turn for it.
+    pub staged: bool,
+    /// An authorized interrupt fired the running turn's token against the exact step
+    /// it was bound to. The replacement waits for that turn's cleanup.
+    pub cancelled: bool,
+    /// Items parked by a wake limit instead of starting (nothing was cancelled).
+    pub held: Vec<crate::domain::services::conversation_mailbox::NewlyHeld>,
+    /// Items refused before delivery (stale step, permission withdrawn).
+    pub refused: Vec<(ItemKey, RefusalReason)>,
 }
 
 /// One receiving session: operator-owned policy in front of the mailbox, and the
@@ -268,12 +291,37 @@ impl ConversationReceiver {
                 step: None,
                 next_take: 0,
                 taken: std::collections::HashMap::new(),
+                staged: None,
             }),
             policy,
             local,
             incarnation,
             now_ms,
         }
+    }
+
+    /// This session's local principal.
+    #[must_use]
+    pub fn local(&self) -> &LocalPrincipal {
+        &self.local
+    }
+
+    /// The incarnation this session issues to peers.
+    #[must_use]
+    pub fn incarnation(&self) -> SessionIncarnation {
+        self.incarnation
+    }
+
+    /// The operator's policy this receiver enforces.
+    #[must_use]
+    pub fn policy(&self) -> &ConversationPolicy {
+        &self.policy
+    }
+
+    /// This receiver's monotonic millisecond clock.
+    #[must_use]
+    pub fn now_ms(&self) -> u64 {
+        (self.now_ms)()
     }
 
     /// Read or drive the mailbox directly (observation, writer-surface adapters).
@@ -290,6 +338,11 @@ impl ConversationReceiver {
         let Some(mut verdict) = self.policy.ingest_policy(&arrival.peer) else {
             return Admission::NotAccepted;
         };
+        // The signed incarnation is checked first: stale content never opens a
+        // consent card, holds, wakes or cancels anything (ADR §2).
+        if arrival.destination_incarnation != self.incarnation {
+            return Admission::Decided(IngestOutcome::Refused(RefusalReason::StaleIncarnation));
+        }
         if self
             .state
             .lock()
@@ -346,15 +399,132 @@ impl ConversationReceiver {
         Admission::Decided(state.mailbox.ingest(verified, &verdict, now))
     }
 
+    /// One scheduling decision at `boundary` (idle, or the end of a turn). The wake
+    /// meters of the peer and of the whole session are reserved, the interrupt gate
+    /// re-judged, and — only for an authorized interrupt — `running` is fired against
+    /// the step the interrupt was bound to, all under the one lock that also orders
+    /// step begin and end. A step that is gone or changed refuses the request and
+    /// never touches a successor; a quota that cannot be reserved holds the work
+    /// before anything is cancelled or started. At most one wake is staged at a time.
+    pub fn schedule(
+        &self,
+        boundary: Boundary,
+        running: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Scheduled {
+        let now = (self.now_ms)();
+        let mut state = self.state.lock();
+        if state.staged.is_some() {
+            return Scheduled::default();
+        }
+        let policy = &self.policy;
+        let activation = state
+            .mailbox
+            .activate_with(boundary, now, &|peer| policy.can_interrupt(peer));
+        let mut out = Scheduled {
+            held: activation.held,
+            refused: activation.refused,
+            ..Scheduled::default()
+        };
+        let Some(wake) = activation.wake else {
+            return out;
+        };
+        if let Some(step) = wake.cancel {
+            match running {
+                Some(turn) if state.mailbox.current_step() == Some(step) => {
+                    turn.cancel();
+                    out.cancelled = true;
+                }
+                _ => {
+                    for item in &wake.items {
+                        let _ = state.mailbox.settle(
+                            &key_of(item),
+                            DeliveryReceipt::Refused(RefusalReason::StaleStep),
+                        );
+                        out.refused.push((key_of(item), RefusalReason::StaleStep));
+                    }
+                    return out;
+                }
+            }
+        }
+        let injection = Self::injection_for(&mut state, &wake.items);
+        state.staged = Some(injection);
+        out.staged = true;
+        out
+    }
+
+    /// Who the staged wake is from, so the turn that carries it runs as that peer.
+    #[must_use]
+    pub fn staged_principal(&self) -> Option<PrincipalKey> {
+        let state = self.state.lock();
+        let staged = state.staged.as_ref()?;
+        state
+            .taken
+            .get(&staged.id)?
+            .first()
+            .map(|key| key.principal.clone())
+    }
+
+    /// The staged wake never rode a request (the turn could not start or never
+    /// reached a request): refuse its items as never dispatched.
+    pub fn unstage(&self) -> usize {
+        let mut state = self.state.lock();
+        let Some(staged) = state.staged.take() else {
+            return 0;
+        };
+        let keys = state.taken.remove(&staged.id).unwrap_or_default();
+        for key in &keys {
+            let _ = state
+                .mailbox
+                .settle(key, DeliveryReceipt::Refused(RefusalReason::NotDispatched));
+        }
+        keys.len()
+    }
+
+    fn injection_for(
+        state: &mut ReceiverState,
+        items: &[ConversationItem],
+    ) -> ConversationInjection {
+        state.next_take += 1;
+        let id = state.next_take;
+        let marker = format!("conv.{id}");
+        let mut block = format!("[conversation delivery {marker}]\n");
+        block.push_str(
+            &items
+                .iter()
+                .map(ConversationItem::model_block)
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        );
+        state.taken.insert(id, items.iter().map(key_of).collect());
+        ConversationInjection { id, block, marker }
+    }
+
     /// The pairing with `peer` was revoked at `generation`: refuse its pending
     /// work now and everything of that generation or older later.
     pub fn revoke(&self, peer: &PeerId, generation: u64) -> Vec<ItemKey> {
         let mut state = self.state.lock();
         let entry = state.revoked.entry(peer.clone()).or_insert(generation);
         *entry = (*entry).max(generation);
-        state
-            .mailbox
-            .revoke_principal(&PrincipalKey::Peer(peer.clone()))
+        let principal = PrincipalKey::Peer(peer.clone());
+        let mut retired = state.mailbox.revoke_principal(&principal);
+        // A wake already staged for this peer has not reached a request yet: it goes no
+        // further, so a revoked peer's text never enters a model.
+        let staged_id = state.staged.as_ref().map(|staged| staged.id);
+        if let Some(id) = staged_id
+            && state
+                .taken
+                .get(&id)
+                .is_some_and(|keys| keys.iter().any(|key| key.principal == principal))
+        {
+            state.staged = None;
+            for key in state.taken.remove(&id).unwrap_or_default() {
+                let _ = state
+                    .mailbox
+                    .settle(&key, DeliveryReceipt::Refused(RefusalReason::Revoked));
+                retired.push(key);
+            }
+        }
+        retired
     }
 
     /// A writer decision on one held item. Every authority is rechecked here, at
@@ -382,6 +552,186 @@ impl ConversationReceiver {
     }
 }
 
+/// The conversation capability of this daemon as the wire sees it: the receiver,
+/// the writer's consent route and the workspace whose pairing journal says who is
+/// a confirmed pairing. Nothing in the default composition constructs one.
+pub struct DaemonConversationHost {
+    receiver: std::sync::Arc<ConversationReceiver>,
+    consent: std::sync::Arc<dyn SenderConsent>,
+    workspace: std::path::PathBuf,
+    /// Highest pair generation this session has seen per peer, so a revoke can fence
+    /// exactly what it has handled (a later re-pairing records a higher one).
+    seen: parking_lot::Mutex<std::collections::HashMap<PeerId, u64>>,
+    /// The session scheduler, once the daemon has bound one: an accepted arrival
+    /// nudges it (idle work starts, an interrupt acts) without waiting for a turn end.
+    scheduler:
+        std::sync::OnceLock<std::sync::Arc<super::conversation_scheduler::ConversationScheduler>>,
+}
+
+impl DaemonConversationHost {
+    /// Let accepted arrivals nudge this scheduler. Once.
+    pub fn bind_scheduler(
+        &self,
+        scheduler: std::sync::Arc<super::conversation_scheduler::ConversationScheduler>,
+    ) -> bool {
+        self.scheduler.set(scheduler).is_ok()
+    }
+
+    #[must_use]
+    pub fn new(
+        receiver: std::sync::Arc<ConversationReceiver>,
+        consent: std::sync::Arc<dyn SenderConsent>,
+        workspace: std::path::PathBuf,
+    ) -> Self {
+        Self {
+            receiver,
+            consent,
+            workspace,
+            seen: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            scheduler: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn note_generation(&self, peer: &PeerId, generation: u64) {
+        let mut seen = self.seen.lock();
+        let entry = seen.entry(peer.clone()).or_insert(generation);
+        *entry = (*entry).max(generation);
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::adapters::rap::ConversationHost for DaemonConversationHost {
+    fn local(&self) -> LocalPrincipal {
+        self.receiver.local().clone()
+    }
+
+    fn incarnation(&self) -> SessionIncarnation {
+        self.receiver.incarnation()
+    }
+
+    async fn paired(&self, peer: &PeerId) -> Option<crate::adapters::rap::PairedPeer> {
+        let workspace = self.workspace.clone();
+        let peer = peer.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::adapters::pair_journal::PairJournal::for_workspace(&workspace)
+                .paired_with(&peer)
+                .map(|(alias, generation)| crate::adapters::rap::PairedPeer { alias, generation })
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    fn receives_from(&self, peer: &PeerId) -> bool {
+        self.receiver.policy().ingest_policy(peer).is_some()
+    }
+
+    fn sends_to(&self, peer: &PeerId) -> bool {
+        self.receiver.policy().rule(peer).is_some()
+    }
+
+    fn agent_may_send(&self, peer: &PeerId) -> bool {
+        self.receiver
+            .policy()
+            .rule(peer)
+            .is_some_and(|rule| rule.agent_sends)
+    }
+
+    async fn arrival(
+        &self,
+        arrival: crate::adapters::rap::ContentArrival,
+    ) -> crate::adapters::rap::ArrivalVerdict {
+        use crate::adapters::rap::ArrivalVerdict;
+        self.note_generation(&arrival.peer, arrival.paired.generation);
+        let admission = self
+            .receiver
+            .admit(
+                self.consent.as_ref(),
+                VerifiedArrival {
+                    peer: arrival.peer,
+                    alias: arrival.paired.alias,
+                    pair_generation: arrival.paired.generation,
+                    intent: arrival.intent,
+                    thread: arrival.thread,
+                    message: arrival.message,
+                    mode: arrival.mode,
+                    source_incarnation: arrival.source_incarnation,
+                    destination_incarnation: arrival.destination_incarnation,
+                    body: arrival.body,
+                    valid_for_ms: arrival.valid_for_ms,
+                },
+            )
+            .await;
+        if matches!(
+            admission,
+            Admission::Decided(IngestOutcome::Accepted { .. })
+        ) && let Some(scheduler) = self.scheduler.get()
+        {
+            let scheduler = std::sync::Arc::clone(scheduler);
+            tokio::spawn(async move {
+                scheduler.run(Boundary::Idle).await;
+            });
+        }
+        match admission {
+            Admission::Decided(IngestOutcome::Accepted {
+                receipt, answered, ..
+            }) => ArrivalVerdict::Decided {
+                receipt,
+                answered: answered.map(|settled| {
+                    (
+                        settled.ask.thread.clone(),
+                        settled.ask.message.clone(),
+                        settled.reply,
+                    )
+                }),
+            },
+            Admission::Decided(IngestOutcome::Duplicate(receipt)) => match receipt {
+                DeliveryReceipt::Refused(reason) => ArrivalVerdict::Refused(reason),
+                receipt @ (DeliveryReceipt::Queued
+                | DeliveryReceipt::Held(_)
+                | DeliveryReceipt::Admitted) => ArrivalVerdict::Decided {
+                    receipt,
+                    answered: None,
+                },
+                _ => ArrivalVerdict::Unavailable,
+            },
+            Admission::Decided(IngestOutcome::Refused(reason)) => ArrivalVerdict::Refused(reason),
+            Admission::NotAccepted => ArrivalVerdict::Refused(RefusalReason::ConsentDeclined),
+            Admission::Revoked => ArrivalVerdict::Refused(RefusalReason::Revoked),
+            Admission::ConsentUnavailable(_) => ArrivalVerdict::Unavailable,
+            Admission::Malformed => ArrivalVerdict::Malformed,
+        }
+    }
+
+    fn peer_revoked(&self, peer: &PeerId) {
+        let generation = self.seen.lock().get(peer).copied().unwrap_or(0);
+        self.receiver.revoke(peer, generation);
+    }
+
+    fn register_ask(&self, handle: AskHandle, ttl_ms: u64) -> Result<(), RefusalReason> {
+        if let Principal::Paired {
+            peer,
+            pair_generation,
+        } = &handle.addressee
+        {
+            self.note_generation(peer, *pair_generation);
+        }
+        let now = self.receiver.now_ms();
+        self.receiver.with_mailbox(|mailbox| {
+            mailbox.register_outbound_ask(handle, now.saturating_add(ttl_ms), now)
+        })
+    }
+
+    fn reply_wanted(&self) -> Vec<(AskHandle, AskAddressee)> {
+        self.receiver.with_mailbox(|mailbox| mailbox.reply_wanted())
+    }
+
+    fn watch(&self, handle: &ReadHandle, cursor: Option<&Cursor>) -> WatchResult {
+        self.receiver
+            .with_mailbox(|mailbox| mailbox.watch(handle, cursor))
+    }
+}
+
 impl ConversationRequestHook for ConversationReceiver {
     fn step_began(&self) {
         let mut state = self.state.lock();
@@ -396,9 +746,26 @@ impl ConversationRequestHook for ConversationReceiver {
         }
     }
 
+    fn staged(&self) -> bool {
+        self.state.lock().staged.is_some()
+    }
+
     fn take(&self, can_prove_acceptance: bool) -> Option<ConversationInjection> {
         let now = (self.now_ms)();
         let mut state = self.state.lock();
+        // Work the scheduler already activated (its meters are spent) goes first, and
+        // never to a destination that cannot prove acceptance.
+        if let Some(staged) = state.staged.take() {
+            if can_prove_acceptance {
+                return Some(staged);
+            }
+            for key in state.taken.remove(&staged.id).unwrap_or_default() {
+                let _ = state
+                    .mailbox
+                    .settle(&key, DeliveryReceipt::Refused(RefusalReason::NotDispatched));
+            }
+            return None;
+        }
         if !can_prove_acceptance {
             state
                 .mailbox
@@ -423,22 +790,7 @@ impl ConversationRequestHook for ConversationReceiver {
             }
             return None;
         }
-        state.next_take += 1;
-        let id = state.next_take;
-        let marker = format!("conv.{id}");
-        let mut block = format!("[conversation delivery {marker}]\n");
-        block.push_str(
-            &wake
-                .items
-                .iter()
-                .map(ConversationItem::model_block)
-                .collect::<Vec<_>>()
-                .join("\n\n"),
-        );
-        state
-            .taken
-            .insert(id, wake.items.iter().map(key_of).collect());
-        Some(ConversationInjection { id, block, marker })
+        Some(Self::injection_for(&mut state, &wake.items))
     }
 
     fn unsent(&self, id: u64) {

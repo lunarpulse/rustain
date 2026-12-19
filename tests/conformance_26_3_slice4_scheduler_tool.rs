@@ -1,0 +1,950 @@
+//! Story 26.3, slice 4: the receiving session's scheduler and the model-facing tool.
+//!
+//! The scheduler runs against LOCAL CONTROLS only: the real mailbox, receiver and
+//! request hook, with a scripted session standing in for the daemon's turns. No
+//! remote registration or dispatch exists here: nothing composes a conversation by
+//! default, the tool is absent from the registry's catalogue until a sender is
+//! bound, and no flag binds one. Every await is bounded.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use rustain::adapters::composite_toolset_adapter::CompositeToolsetAdapter;
+use rustain::adapters::conversation_attempt_store::FileAttemptStore;
+use rustain::adapters::daemon::server::conversation_policy::ConversationPolicy;
+use rustain::adapters::daemon::server::conversation_scheduler::{
+    ConversationScheduler, ConversationTurnPort, Ran,
+};
+use rustain::adapters::daemon::server::{
+    Admission, ConversationReceiver, DaemonConversationHost, SenderConsent, VerifiedArrival,
+};
+use rustain::adapters::pair_journal::PairJournal;
+use rustain::adapters::rap::{
+    AgentSigner, Answer, CONVERSATION_TOOL_NAME, ConversationHost, ConversationLink,
+    ConversationTool, VerifiedPeerConsent, WIRE_VERSION, WorkspacePeerDirectory,
+};
+use rustain::domain::models::conversation_delivery::{
+    AskAddressee, DecisionOutcome, DeliveryIntent, DeliveryMode, DeliveryReceipt, HeldDecision,
+    HeldReason, ItemKey, LocalPrincipal, MessageId, PrincipalKey, QuotaScope, RefusalReason,
+    SessionIncarnation, ThreadId, WriterLease,
+};
+use rustain::domain::models::{
+    AgentEnvelope, FrameVerdict, PathObservation, PeerId, ToolInvocation,
+};
+use rustain::domain::ports::{
+    PeerAddress, PeerTransport, PeerTransportError, ToolSetPort,
+    conversation_delivery::AttemptStore,
+};
+use rustain::domain::services::conversation_mailbox::{Boundary, Startup};
+use rustain::domain::services::pairing::Hex;
+use rustain::infrastructure::runtime::tui_turn_lifecycle::ConversationRequestHook;
+use tokio::sync::{Mutex, Notify, mpsc};
+use tokio_util::sync::CancellationToken;
+
+const BOUND: Duration = Duration::from_secs(20);
+
+fn pid(n: u8) -> PeerId {
+    PeerId::from_public_key(&[n; 32]).expect("peer id")
+}
+
+fn key(n: u8, id: &str) -> ItemKey {
+    ItemKey {
+        principal: PrincipalKey::Peer(pid(n)),
+        message: MessageId::parse(id).unwrap(),
+    }
+}
+
+fn policy(entries: &[(u8, &str, bool)], extra: &str) -> ConversationPolicy {
+    let mut text = format!("[tools.config.conversation]\nenabled = true\n{extra}\n");
+    for (n, accept, interrupt) in entries {
+        text.push_str(&format!(
+            "[tools.config.conversation.peers.{}]\naccept = \"{accept}\"\ncan_interrupt = {interrupt}\n",
+            pid(*n).as_str()
+        ));
+    }
+    let value: toml::Value = toml::from_str(&text).unwrap();
+    ConversationPolicy::from_tools_config(value.get("tools").and_then(|t| t.get("config")))
+        .expect("policy")
+}
+
+struct Accept;
+
+#[async_trait]
+impl SenderConsent for Accept {
+    async fn conversation_consent(
+        &self,
+        _: &PeerId,
+        _: &str,
+    ) -> Result<VerifiedPeerConsent, String> {
+        Ok(VerifiedPeerConsent::Accept)
+    }
+}
+
+struct Clock(Arc<AtomicU64>);
+
+impl Clock {
+    fn new() -> (Self, Arc<dyn Fn() -> u64 + Send + Sync>) {
+        let now = Arc::new(AtomicU64::new(1_000));
+        let reader = Arc::clone(&now);
+        (Self(now), Arc::new(move || reader.load(Ordering::SeqCst)))
+    }
+
+    fn advance(&self, ms: u64) {
+        self.0.fetch_add(ms, Ordering::SeqCst);
+    }
+}
+
+fn receiver(policy: ConversationPolicy) -> (Arc<ConversationReceiver>, Clock) {
+    let (clock, now) = Clock::new();
+    let receiver = Arc::new(ConversationReceiver::new(
+        LocalPrincipal::parse("srv").unwrap(),
+        SessionIncarnation::from_bytes([1; 16]),
+        policy,
+        Startup::ProvenFresh,
+        now,
+    ));
+    receiver.with_mailbox(|mailbox| mailbox.set_writer_epoch(Some(1)));
+    (receiver, clock)
+}
+
+fn arrival(n: u8, id: &str, mode: DeliveryMode, body: &str) -> VerifiedArrival {
+    VerifiedArrival {
+        peer: pid(n),
+        alias: format!("peer{n}"),
+        pair_generation: 1,
+        intent: DeliveryIntent::Text,
+        thread: ThreadId::parse("main").unwrap(),
+        message: MessageId::parse(id).unwrap(),
+        mode,
+        source_incarnation: SessionIncarnation::from_bytes([10 + n; 16]),
+        destination_incarnation: SessionIncarnation::from_bytes([1; 16]),
+        body: body.into(),
+        valid_for_ms: 600_000,
+    }
+}
+
+async fn admit(rx: &ConversationReceiver, a: VerifiedArrival) -> Admission {
+    tokio::time::timeout(BOUND, rx.admit(&Accept, a))
+        .await
+        .expect("admit is bounded")
+}
+
+fn receipt(rx: &ConversationReceiver, k: &ItemKey) -> Option<DeliveryReceipt> {
+    rx.with_mailbox(|mailbox| mailbox.receipt_of(k))
+}
+
+// ---- local controls: a scripted session ---------------------------------------------------
+
+/// A session whose turns the test drives: it says whether it is idle, holds the
+/// running turn's token, and logs, in order, what the scheduler did to it.
+struct Session {
+    idle: AtomicBool,
+    token: Mutex<Option<CancellationToken>>,
+    ended: Notify,
+    log: parking_lot::Mutex<Vec<&'static str>>,
+    starts: AtomicUsize,
+    start_ok: AtomicBool,
+    /// Whether the cancelled turn ever finishes cleaning up.
+    cleans_up: AtomicBool,
+}
+
+impl Session {
+    fn idle() -> Arc<Self> {
+        Arc::new(Self {
+            idle: AtomicBool::new(true),
+            token: Mutex::new(None),
+            ended: Notify::new(),
+            log: parking_lot::Mutex::new(Vec::new()),
+            starts: AtomicUsize::new(0),
+            start_ok: AtomicBool::new(true),
+            cleans_up: AtomicBool::new(true),
+        })
+    }
+
+    /// A turn is running; when its token fires it cleans up (after a yield) and ends.
+    async fn running(self: &Arc<Self>) -> CancellationToken {
+        let token = CancellationToken::new();
+        *self.token.lock().await = Some(token.clone());
+        self.idle.store(false, Ordering::SeqCst);
+        let session = Arc::clone(self);
+        let watched = token.clone();
+        tokio::spawn(async move {
+            watched.cancelled().await;
+            session.log.lock().push("cancelled");
+            if session.cleans_up.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+                session.log.lock().push("cleaned");
+                session.finish().await;
+            }
+        });
+        token
+    }
+
+    async fn finish(&self) {
+        *self.token.lock().await = None;
+        self.idle.store(true, Ordering::SeqCst);
+        self.ended.notify_waiters();
+    }
+
+    fn log(&self) -> Vec<&'static str> {
+        self.log.lock().clone()
+    }
+}
+
+#[async_trait]
+impl ConversationTurnPort for Session {
+    fn idle(&self) -> bool {
+        self.idle.load(Ordering::SeqCst)
+    }
+
+    async fn running_turn(&self) -> Option<CancellationToken> {
+        self.token.lock().await.clone()
+    }
+
+    async fn turn_ended(&self) {
+        loop {
+            let ended = self.ended.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            if self.idle.load(Ordering::SeqCst) {
+                return;
+            }
+            ended.await;
+        }
+    }
+
+    async fn start_turn(&self) -> bool {
+        self.log.lock().push("start");
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        self.start_ok.load(Ordering::SeqCst)
+    }
+}
+
+fn scheduler(rx: &Arc<ConversationReceiver>, session: &Arc<Session>) -> ConversationScheduler {
+    ConversationScheduler::new(
+        Arc::clone(rx),
+        session.clone() as Arc<dyn ConversationTurnPort>,
+    )
+    .with_cleanup_bound(Duration::from_millis(300))
+}
+
+async fn run(s: &ConversationScheduler, boundary: Boundary) -> Ran {
+    tokio::time::timeout(BOUND, s.run(boundary))
+        .await
+        .expect("a scheduling run is bounded")
+}
+
+// ---- Idle, TurnEnd, Queue, Hold ------------------------------------------------------------
+
+#[tokio::test]
+async fn idle_work_starts_a_turn_with_no_prompt_and_is_admitted_only_by_provider_evidence() {
+    use rustain::adapters::provider::request_evidence::Witness;
+    let (rx, _) = receiver(policy(&[(1, "allow", false)], ""));
+    let session = Session::idle();
+    let sched = scheduler(&rx, &session);
+    admit(
+        &rx,
+        arrival(1, "m1", DeliveryMode::Steer, "what is the fact?"),
+    )
+    .await;
+
+    let ran = run(&sched, Boundary::Idle).await;
+    assert!(ran.started && !ran.cancelled);
+    assert_eq!(session.starts.load(Ordering::SeqCst), 1);
+    assert!(
+        ConversationRequestHook::staged(rx.as_ref()),
+        "the wake is staged for the turn"
+    );
+    // The wake's text has not reached a model and nothing says it has.
+    assert_eq!(receipt(&rx, &key(1, "m1")), Some(DeliveryReceipt::Queued));
+
+    // The started turn's first request takes it; admission needs the adapter's evidence.
+    let injection = rx
+        .take(true)
+        .expect("the staged block rides the first request");
+    assert!(injection.block.contains("peer1 (peer, unverified)"));
+    assert!(injection.block.contains("what is the fact?"));
+    assert!(!ConversationRequestHook::staged(rx.as_ref()));
+    rx.witness(injection.id, Witness::Written);
+    assert_ne!(receipt(&rx, &key(1, "m1")), Some(DeliveryReceipt::Admitted));
+    rx.settled(injection.id, Witness::Accepted);
+    assert_eq!(receipt(&rx, &key(1, "m1")), Some(DeliveryReceipt::Admitted));
+}
+
+#[tokio::test]
+async fn queue_waits_for_the_whole_turn_and_starts_at_its_end_never_inside_it() {
+    let (rx, _) = receiver(policy(&[(1, "allow", false)], ""));
+    let session = Session::idle();
+    let sched = scheduler(&rx, &session);
+    let _running = session.running().await;
+    admit(
+        &rx,
+        arrival(1, "q1", DeliveryMode::Queue, "after you finish"),
+    )
+    .await;
+
+    // During the turn (an arrival, then a step result): nothing starts, nothing is taken.
+    let during = run(&sched, Boundary::Idle).await;
+    assert_eq!(during, Ran::default());
+    assert!(
+        rx.take(true).is_none(),
+        "a queue item never joins a busy turn's request"
+    );
+    assert_eq!(receipt(&rx, &key(1, "q1")), Some(DeliveryReceipt::Queued));
+
+    session.finish().await;
+    let after = run(&sched, Boundary::TurnEnd).await;
+    assert!(after.started);
+    assert_eq!(session.starts.load(Ordering::SeqCst), 1);
+    assert!(
+        rx.take(true)
+            .expect("staged")
+            .block
+            .contains("after you finish")
+    );
+}
+
+#[tokio::test]
+async fn hold_waits_for_the_writer_even_at_idle_then_starts_once_released() {
+    let (rx, _) = receiver(policy(&[(1, "allow", false)], ""));
+    let session = Session::idle();
+    let sched = scheduler(&rx, &session);
+    admit(
+        &rx,
+        arrival(1, "h1", DeliveryMode::Hold, "wait for the operator"),
+    )
+    .await;
+    assert!(matches!(
+        receipt(&rx, &key(1, "h1")),
+        Some(DeliveryReceipt::Held(HeldReason::ExplicitHold))
+    ));
+    assert_eq!(run(&sched, Boundary::Idle).await, Ran::default());
+    assert_eq!(
+        session.starts.load(Ordering::SeqCst),
+        0,
+        "idle never releases a hold"
+    );
+
+    let outcome = rx
+        .decide_held(
+            &key(1, "h1"),
+            1,
+            HeldDecision::Release,
+            &WriterLease::authenticated(1),
+        )
+        .expect("the writer releases it");
+    assert!(matches!(outcome, DecisionOutcome::Released { .. }));
+    let ran = run(&sched, Boundary::Idle).await;
+    assert!(ran.started, "{ran:?}");
+    assert!(
+        rx.take(true)
+            .expect("staged")
+            .block
+            .contains("wait for the operator")
+    );
+}
+
+#[tokio::test]
+async fn a_steer_during_a_turn_rides_its_next_request_and_spends_exactly_one_reservation() {
+    let (rx, _) = receiver(policy(&[(1, "allow", false)], "peer_wakes = 1"));
+    let session = Session::idle();
+    let sched = scheduler(&rx, &session);
+    let _running = session.running().await;
+    admit(&rx, arrival(1, "s1", DeliveryMode::Steer, "look at this")).await;
+
+    let ran = run(&sched, Boundary::Idle).await;
+    assert!(
+        !ran.started,
+        "the running turn carries it; no second turn is opened"
+    );
+    assert!(ConversationRequestHook::staged(rx.as_ref()));
+    let taken = rx
+        .take(true)
+        .expect("the next request of the turn takes it");
+    assert!(taken.block.contains("look at this"));
+    // The one allowed wake is spent: the next arrival is held, before anything starts.
+    session.finish().await;
+    admit(&rx, arrival(1, "s2", DeliveryMode::Steer, "and this")).await;
+    let ran = run(&sched, Boundary::Idle).await;
+    assert!(!ran.started);
+    assert_eq!(ran.held, 1);
+    assert!(matches!(
+        receipt(&rx, &key(1, "s2")),
+        Some(DeliveryReceipt::Held(HeldReason::WakeLimit { .. }))
+    ));
+    assert_eq!(session.starts.load(Ordering::SeqCst), 0);
+}
+
+// ---- interrupt: the exact step, only when separately permitted ----------------------------
+
+#[tokio::test]
+async fn an_authorized_interrupt_cancels_the_exact_step_and_waits_for_cleanup_before_the_replacement()
+ {
+    let (rx, _) = receiver(policy(&[(1, "allow", true)], ""));
+    let session = Session::idle();
+    let sched = scheduler(&rx, &session);
+    let token = session.running().await;
+    rx.step_began();
+    admit(
+        &rx,
+        arrival(1, "i1", DeliveryMode::Interrupt, "stop and look"),
+    )
+    .await;
+
+    let ran = run(&sched, Boundary::Idle).await;
+    assert!(ran.cancelled && ran.started, "{ran:?}");
+    assert!(token.is_cancelled());
+    assert_eq!(
+        session.log(),
+        ["cancelled", "cleaned", "start"],
+        "the replacement opens only after the cancelled turn cleaned up"
+    );
+    assert!(
+        rx.take(true)
+            .expect("staged")
+            .block
+            .contains("stop and look")
+    );
+}
+
+#[tokio::test]
+async fn an_interrupt_that_is_stale_or_unpermitted_cancels_nothing_and_the_successor_survives() {
+    // Permitted peer, but its step ended and a successor began before the decision.
+    let (rx, _) = receiver(policy(&[(1, "allow", true)], ""));
+    let session = Session::idle();
+    let sched = scheduler(&rx, &session);
+    let token = session.running().await;
+    rx.step_began();
+    admit(&rx, arrival(1, "i1", DeliveryMode::Interrupt, "stop")).await;
+    rx.step_ended();
+    rx.step_began();
+    let ran = run(&sched, Boundary::Idle).await;
+    assert_eq!(ran.refused, 1);
+    assert!(!token.is_cancelled(), "the successor step was not touched");
+    assert_eq!(
+        receipt(&rx, &key(1, "i1")),
+        Some(DeliveryReceipt::Refused(RefusalReason::StaleStep))
+    );
+    assert_eq!(session.starts.load(Ordering::SeqCst), 0);
+
+    // A peer without the separate permission is refused at ingest; the running turn is untouched.
+    let (rx, _) = receiver(policy(&[(2, "allow", false)], ""));
+    let session = Session::idle();
+    let sched = scheduler(&rx, &session);
+    let token = session.running().await;
+    rx.step_began();
+    admit(&rx, arrival(2, "i2", DeliveryMode::Interrupt, "stop")).await;
+    run(&sched, Boundary::Idle).await;
+    assert!(!token.is_cancelled());
+    assert_eq!(
+        receipt(&rx, &key(2, "i2")),
+        Some(DeliveryReceipt::Refused(
+            RefusalReason::InterruptNotPermitted
+        ))
+    );
+}
+
+#[tokio::test]
+async fn both_wake_allowances_are_reserved_before_anything_is_cancelled_or_started() {
+    // Peer allowance: one wake per window.
+    let (rx, clock) = receiver(policy(&[(1, "allow", true)], "peer_wakes = 1"));
+    let session = Session::idle();
+    let sched = scheduler(&rx, &session);
+    admit(&rx, arrival(1, "a1", DeliveryMode::Steer, "one")).await;
+    assert!(run(&sched, Boundary::Idle).await.started);
+    let first = rx.take(true).expect("first wake");
+    rx.settled(
+        first.id,
+        rustain::adapters::provider::request_evidence::Witness::Accepted,
+    );
+    let token = session.running().await;
+    rx.step_began();
+    admit(&rx, arrival(1, "a2", DeliveryMode::Interrupt, "two")).await;
+    let ran = run(&sched, Boundary::Idle).await;
+    assert!(!ran.cancelled && !ran.started);
+    assert_eq!(ran.held, 1);
+    assert!(!token.is_cancelled(), "no quota, no cancel");
+    assert!(matches!(
+        receipt(&rx, &key(1, "a2")),
+        Some(DeliveryReceipt::Held(HeldReason::WakeLimit {
+            scope: QuotaScope::Peer,
+            ..
+        }))
+    ));
+    // At the end of the window new arrivals are eligible again.
+    clock.advance(61_000);
+    session.finish().await;
+    admit(&rx, arrival(1, "a3", DeliveryMode::Steer, "three")).await;
+    assert!(run(&sched, Boundary::Idle).await.started);
+
+    // Session allowance: two distinct peers, each with spare peer allowance, one slot.
+    let (rx, _) = receiver(policy(
+        &[(1, "allow", false), (2, "allow", false)],
+        "session_wakes = 1",
+    ));
+    let session = Session::idle();
+    let sched = scheduler(&rx, &session);
+    admit(&rx, arrival(1, "p1", DeliveryMode::Steer, "from one")).await;
+    admit(&rx, arrival(2, "p2", DeliveryMode::Steer, "from two")).await;
+    assert!(run(&sched, Boundary::Idle).await.started);
+    let taken = rx.take(true).expect("the first peer's wake");
+    rx.settled(
+        taken.id,
+        rustain::adapters::provider::request_evidence::Witness::Accepted,
+    );
+    let ran = run(&sched, Boundary::TurnEnd).await;
+    assert_eq!((ran.started, ran.held), (false, 1), "{ran:?}");
+    assert!(matches!(
+        receipt(&rx, &key(2, "p2")),
+        Some(DeliveryReceipt::Held(HeldReason::WakeLimit {
+            scope: QuotaScope::Session,
+            ..
+        }))
+    ));
+    assert_eq!(
+        session.starts.load(Ordering::SeqCst),
+        1,
+        "exactly one activation"
+    );
+}
+
+#[tokio::test]
+async fn cleanup_that_never_finishes_refuses_the_replacement_and_starts_nothing() {
+    let (rx, _) = receiver(policy(&[(1, "allow", true)], ""));
+    let session = Session::idle();
+    session.cleans_up.store(false, Ordering::SeqCst);
+    let sched = scheduler(&rx, &session);
+    let token = session.running().await;
+    rx.step_began();
+    admit(&rx, arrival(1, "i1", DeliveryMode::Interrupt, "stop")).await;
+    let ran = run(&sched, Boundary::Idle).await;
+    assert!(
+        ran.cancelled && ran.cleanup_failed && !ran.started,
+        "{ran:?}"
+    );
+    assert!(token.is_cancelled());
+    assert_eq!(session.starts.load(Ordering::SeqCst), 0);
+    assert!(!ConversationRequestHook::staged(rx.as_ref()));
+    assert_eq!(
+        receipt(&rx, &key(1, "i1")),
+        Some(DeliveryReceipt::Refused(RefusalReason::NotDispatched))
+    );
+}
+
+#[tokio::test]
+async fn a_turn_that_cannot_start_leaves_the_wake_refused_as_never_dispatched() {
+    let (rx, _) = receiver(policy(&[(1, "allow", false)], ""));
+    let session = Session::idle();
+    session.start_ok.store(false, Ordering::SeqCst);
+    let sched = scheduler(&rx, &session);
+    admit(&rx, arrival(1, "m1", DeliveryMode::Steer, "hello")).await;
+    let ran = run(&sched, Boundary::Idle).await;
+    assert!(!ran.started);
+    assert!(!ConversationRequestHook::staged(rx.as_ref()));
+    assert_eq!(
+        receipt(&rx, &key(1, "m1")),
+        Some(DeliveryReceipt::Refused(RefusalReason::NotDispatched))
+    );
+}
+
+// ---- revoke ---------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn revoke_drops_pending_and_staged_work_so_no_model_call_can_follow() {
+    let (rx, _) = receiver(policy(&[(1, "allow", false)], ""));
+    let session = Session::idle();
+    let sched = scheduler(&rx, &session);
+    admit(&rx, arrival(1, "m1", DeliveryMode::Steer, "staged")).await;
+    admit(&rx, arrival(1, "m2", DeliveryMode::Queue, "pending")).await;
+    session.idle.store(false, Ordering::SeqCst);
+    let _ = run(&sched, Boundary::Idle).await;
+    assert!(ConversationRequestHook::staged(rx.as_ref()));
+    rx.revoke(&pid(1), 1);
+    assert!(
+        !ConversationRequestHook::staged(rx.as_ref()),
+        "the staged wake is gone"
+    );
+    assert!(rx.take(true).is_none(), "no block reaches a request");
+    for id in ["m1", "m2"] {
+        assert_eq!(
+            receipt(&rx, &key(1, id)),
+            Some(DeliveryReceipt::Refused(RefusalReason::Revoked)),
+            "{id}"
+        );
+    }
+    session.idle.store(true, Ordering::SeqCst);
+    assert_eq!(run(&sched, Boundary::TurnEnd).await, Ran::default());
+    assert_eq!(session.starts.load(Ordering::SeqCst), 0);
+}
+
+// ---- the tool at the real registry ------------------------------------------------------------
+
+/// Answers hello with an offer and content with `queued`; records every frame's op.
+struct Scripted {
+    ops: parking_lot::Mutex<Vec<String>>,
+    contents: parking_lot::Mutex<Vec<serde_json::Value>>,
+}
+
+#[async_trait]
+impl PeerTransport for Scripted {
+    fn local_address(&self) -> Result<PeerAddress, PeerTransportError> {
+        PeerAddress::from_bytes(vec![1])
+    }
+    async fn dial(&self, _: &PeerId) -> Result<(), PeerTransportError> {
+        Ok(())
+    }
+    async fn send_to(
+        &self,
+        _: &PeerId,
+        envelope: AgentEnvelope<serde_json::Value>,
+    ) -> Result<FrameVerdict, PeerTransportError> {
+        let op = envelope.body["op"].as_str().unwrap_or("?").to_owned();
+        self.ops.lock().push(op.clone());
+        let answer = match op.as_str() {
+            "hello" => serde_json::to_string(&Answer::Offer {
+                v: WIRE_VERSION,
+                to: envelope.signer.peer_id.as_str().to_owned(),
+                incarnation: SessionIncarnation::from_bytes([5; 16]),
+            }),
+            _ => {
+                self.contents.lock().push(envelope.body.clone());
+                serde_json::to_string(&Answer::Verdict {
+                    v: WIRE_VERSION,
+                    receipt: DeliveryReceipt::Queued,
+                })
+            }
+        }
+        .unwrap();
+        Ok(FrameVerdict::accepted(PathObservation::Direct).with_answer(answer))
+    }
+    fn inbound(
+        &self,
+    ) -> Result<mpsc::Receiver<rustain::domain::ports::InboundFrame>, PeerTransportError> {
+        Err(PeerTransportError::InboundUnavailable)
+    }
+    async fn shutdown(&self) -> Result<(), PeerTransportError> {
+        Ok(())
+    }
+}
+
+struct Rig {
+    _dir: tempfile::TempDir,
+    _store: tempfile::TempDir,
+    transport: Arc<Scripted>,
+    receiver: Arc<ConversationReceiver>,
+    host: Arc<DaemonConversationHost>,
+    tool: Arc<ConversationTool>,
+}
+
+fn rig(agent_sends: bool) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let remote_key = [3_u8; 32];
+    let remote = PeerId::from_public_key(&remote_key).unwrap();
+    let journal = PairJournal::for_workspace(dir.path());
+    journal
+        .begin_pending(Hex([1; 16]), "srv", Hex(remote_key))
+        .unwrap();
+    journal.commit(&Hex([1; 16])).unwrap();
+    let text = format!(
+        "[tools.config.conversation]\nenabled = true\n[tools.config.conversation.peers.{}]\n\
+         accept = \"allow\"\nagent_sends = {agent_sends}\n",
+        remote.as_str()
+    );
+    let value: toml::Value = toml::from_str(&text).unwrap();
+    let policy =
+        ConversationPolicy::from_tools_config(value.get("tools").and_then(|t| t.get("config")))
+            .unwrap();
+    let (rx, _) = receiver(policy);
+    let host = Arc::new(DaemonConversationHost::new(
+        Arc::clone(&rx),
+        Arc::new(Accept),
+        dir.path().to_path_buf(),
+    ));
+    let transport = Arc::new(Scripted {
+        ops: parking_lot::Mutex::new(Vec::new()),
+        contents: parking_lot::Mutex::new(Vec::new()),
+    });
+    let link = ConversationLink::new(
+        transport.clone(),
+        AgentSigner::from_signing_key(ed25519_dalek::SigningKey::from_bytes(&[9; 32])),
+        host.clone() as Arc<dyn ConversationHost>,
+        Arc::new(FileAttemptStore::open(store.path()).unwrap()) as Arc<dyn AttemptStore>,
+        || {
+            i64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis(),
+            )
+            .unwrap()
+        },
+    );
+    let tool = Arc::new(ConversationTool::new(
+        link,
+        Arc::new(WorkspacePeerDirectory::new(dir.path())),
+    ));
+    Rig {
+        _dir: dir,
+        _store: store,
+        transport,
+        receiver: rx,
+        host,
+        tool,
+    }
+}
+
+fn registry() -> CompositeToolsetAdapter {
+    use rustain::adapters::noop::NoOpStorage;
+    let workspace = tempfile::tempdir().unwrap().keep();
+    let builtin: Arc<dyn ToolSetPort> =
+        Arc::new(rustain::adapters::toolset_adapter::ToolSetAdapter::new(
+            workspace,
+            Arc::new(NoOpStorage),
+            Arc::new(arc_swap::ArcSwap::from_pointee(Arc::new(
+                rustain::adapters::sandbox::NoOpSandbox,
+            )
+                as Arc<dyn rustain::domain::ports::SandboxManager>)),
+            Arc::new(tokio::sync::RwLock::new(
+                rustain::domain::models::SandboxPolicy::Permissive,
+            )),
+        ));
+    CompositeToolsetAdapter::new(builtin, vec![], vec![], true, None, None, None)
+}
+
+async fn call(
+    registry: &CompositeToolsetAdapter,
+    input: serde_json::Value,
+) -> Result<rustain::domain::models::ToolResult, rustain::domain::errors::ToolError> {
+    let invocation = ToolInvocation {
+        conversation_id: "conv",
+        route: None,
+        permission_resolution: None,
+        agent_restriction: None,
+        skill_restriction: None,
+        parent_ctx_tokens: 0,
+        parent_trace: None,
+        parent_effort: rustain::domain::models::reasoning::Reasoning::ModelDefault,
+    };
+    tokio::time::timeout(
+        BOUND,
+        registry.execute_invocation(
+            CONVERSATION_TOOL_NAME,
+            "tu-1",
+            input,
+            CancellationToken::new(),
+            None,
+            &invocation,
+        ),
+    )
+    .await
+    .expect("a tool call is bounded")
+}
+
+#[tokio::test]
+async fn the_tool_is_not_in_the_catalogue_and_is_refused_until_a_sender_is_bound() {
+    let registry = registry();
+    assert!(
+        registry
+            .available_tools()
+            .iter()
+            .all(|tool| tool.name != CONVERSATION_TOOL_NAME),
+        "by default the model never sees it"
+    );
+    let refused = call(&registry, serde_json::json!({"peer": "srv", "text": "hi"})).await;
+    assert!(
+        refused.is_err(),
+        "an unbound tool is an unknown tool: {refused:?}"
+    );
+
+    let rig = rig(true);
+    assert!(registry.set_conversation_tool(rig.tool.clone()));
+    assert!(
+        !registry.set_conversation_tool(rig.tool.clone()),
+        "bound once"
+    );
+    let definition = registry
+        .available_tools()
+        .into_iter()
+        .find(|tool| tool.name == CONVERSATION_TOOL_NAME)
+        .expect("listed once bound");
+    assert_eq!(definition.input_schema["additionalProperties"], false);
+    assert!(!definition.parallel_safe);
+}
+
+#[tokio::test]
+async fn the_agent_sends_only_where_the_operator_allowed_it_and_the_answer_is_ids_only() {
+    // The operator accepts this peer's messages but did not let the AGENT send to it.
+    let denied = rig(false);
+    let registry_denied = registry();
+    registry_denied.set_conversation_tool(denied.tool.clone());
+    let result = call(
+        &registry_denied,
+        serde_json::json!({"peer": "srv", "text": "secret plan"}),
+    )
+    .await
+    .expect("a refusal is a result, not a crash");
+    assert!(result.is_error);
+    assert!(
+        result.content.contains("not enabled for that peer"),
+        "{}",
+        result.content
+    );
+    assert!(
+        denied.transport.ops.lock().is_empty(),
+        "not even a hello was written"
+    );
+
+    let rig = rig(true);
+    let registry = registry();
+    registry.set_conversation_tool(rig.tool.clone());
+    let result = call(
+        &registry,
+        serde_json::json!({"peer": "srv", "text": "the secret plan", "intent": "ask_agent"}),
+    )
+    .await
+    .expect("sent");
+    assert!(!result.is_error, "{}", result.content);
+    assert!(
+        result.content.contains("This is not delivery"),
+        "{}",
+        result.content
+    );
+    assert!(
+        !result.content.contains("the secret plan"),
+        "the answer is body-free"
+    );
+    // The tool answers once the attempt is recorded; the single write follows.
+    tokio::time::timeout(BOUND, async {
+        while rig.transport.contents.lock().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the content frame was written");
+    assert_eq!(rig.transport.ops.lock().clone(), ["hello", "content"]);
+    let content = rig.transport.contents.lock()[0].clone();
+    assert_eq!(content["intent"]["kind"], "ask");
+    assert_eq!(content["body"], "the secret plan");
+    assert_eq!(
+        rig.host.reply_wanted().len(),
+        0,
+        "an outbound ask is not an inbound one"
+    );
+
+    // Strict input: unknown fields, a sender claim, and a reply to nothing.
+    for (input, name) in [
+        (
+            serde_json::json!({"peer": "srv", "text": "x", "from": "you"}),
+            "unknown field",
+        ),
+        (
+            serde_json::json!({"peer": "srv", "text": "x", "intent": "command"}),
+            "unknown intent",
+        ),
+        (
+            serde_json::json!({"peer": "srv", "text": "x", "mode": "now"}),
+            "unknown mode",
+        ),
+        (
+            serde_json::json!({"peer": "srv", "text": "x", "reply_to": "t/m"}),
+            "reply_to without reply",
+        ),
+        (
+            serde_json::json!({"peer": "srv", "text": "   "}),
+            "empty text",
+        ),
+    ] {
+        assert!(call(&registry, input).await.is_err(), "{name}");
+    }
+    let unknown = call(
+        &registry,
+        serde_json::json!({"peer": "nobody", "text": "x"}),
+    )
+    .await
+    .unwrap();
+    assert!(unknown.is_error && unknown.content.contains("not a configured peer"));
+    let none = call(
+        &registry,
+        serde_json::json!({"peer": "srv", "text": "x", "intent": "reply", "reply_to": "t/m"}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        none.is_error && none.content.contains("no open ask"),
+        "{}",
+        none.content
+    );
+    assert_eq!(
+        rig.transport.ops.lock().len(),
+        2,
+        "none of the refusals wrote a frame"
+    );
+}
+
+#[tokio::test]
+async fn host_revoke_retires_what_that_peer_left_pending_and_the_pairing_generation_is_fenced() {
+    let rig = rig(true);
+    let remote = PeerId::from_public_key(&[3_u8; 32]).unwrap();
+    // A held item from the paired peer, as the wire would deliver it.
+    let verdict = rig
+        .host
+        .arrival(rustain::adapters::rap::ContentArrival {
+            peer: remote.clone(),
+            paired: rustain::adapters::rap::PairedPeer {
+                alias: "srv".into(),
+                generation: 4,
+            },
+            intent: DeliveryIntent::Ask(AskAddressee::Operator),
+            thread: ThreadId::parse("t1").unwrap(),
+            message: MessageId::parse("m1").unwrap(),
+            mode: DeliveryMode::Queue,
+            source_incarnation: SessionIncarnation::from_bytes([7; 16]),
+            destination_incarnation: SessionIncarnation::from_bytes([1; 16]),
+            body: "please look".into(),
+            valid_for_ms: 600_000,
+        })
+        .await;
+    assert!(matches!(
+        verdict,
+        rustain::adapters::rap::ArrivalVerdict::Decided { .. }
+    ));
+    let item = ItemKey {
+        principal: PrincipalKey::Peer(remote.clone()),
+        message: MessageId::parse("m1").unwrap(),
+    };
+    assert_eq!(receipt(&rig.receiver, &item), Some(DeliveryReceipt::Queued));
+    assert_eq!(rig.host.reply_wanted().len(), 1);
+
+    rig.host.peer_revoked(&remote);
+    assert_eq!(
+        receipt(&rig.receiver, &item),
+        Some(DeliveryReceipt::Refused(RefusalReason::Revoked))
+    );
+    assert!(rig.host.reply_wanted().is_empty(), "its asks are forgotten");
+    // A late frame of that generation (or older) is refused before any prompt.
+    let late = rig
+        .host
+        .arrival(rustain::adapters::rap::ContentArrival {
+            peer: remote,
+            paired: rustain::adapters::rap::PairedPeer {
+                alias: "srv".into(),
+                generation: 4,
+            },
+            intent: DeliveryIntent::Text,
+            thread: ThreadId::parse("t1").unwrap(),
+            message: MessageId::parse("m2").unwrap(),
+            mode: DeliveryMode::Steer,
+            source_incarnation: SessionIncarnation::from_bytes([7; 16]),
+            destination_incarnation: SessionIncarnation::from_bytes([1; 16]),
+            body: "still here?".into(),
+            valid_for_ms: 600_000,
+        })
+        .await;
+    assert_eq!(
+        late,
+        rustain::adapters::rap::ArrivalVerdict::Refused(RefusalReason::Revoked)
+    );
+}

@@ -127,6 +127,11 @@ fn step_of(outcome: Result<PeerOwnerOutcome, OwnerCallError>) -> OwnerStep {
         Ok(PeerOwnerOutcome::Done) => OwnerStep::Done,
         Ok(PeerOwnerOutcome::Refused { reason }) => OwnerStep::Refused(reason),
         Ok(PeerOwnerOutcome::Rendered { text, .. }) => OwnerStep::Refused(text),
+        Ok(PeerOwnerOutcome::Submitted { .. } | PeerOwnerOutcome::Events { .. }) => {
+            OwnerStep::Refused(
+                "the owner answered a pairing step with a conversation result".to_owned(),
+            )
+        }
         Err(OwnerCallError::NoDaemon) => OwnerStep::NoOwner,
         Err(OwnerCallError::Failed(reason)) => OwnerStep::Refused(reason),
     }
@@ -143,7 +148,11 @@ fn probe_of(outcome: Result<PeerOwnerOutcome, OwnerCallError>) -> OwnerProbe {
         },
         Ok(PeerOwnerOutcome::Rendered { text, .. }) => OwnerProbe::NotYet(text),
         Ok(PeerOwnerOutcome::Refused { reason }) => OwnerProbe::NotYet(reason),
-        Ok(PeerOwnerOutcome::Done) => OwnerProbe::NotYet("the owner answered no probe".to_owned()),
+        Ok(
+            PeerOwnerOutcome::Done
+            | PeerOwnerOutcome::Submitted { .. }
+            | PeerOwnerOutcome::Events { .. },
+        ) => OwnerProbe::NotYet("the owner answered no probe".to_owned()),
         Err(OwnerCallError::NoDaemon) => OwnerProbe::NoOwner,
         Err(OwnerCallError::Failed(reason)) => OwnerProbe::NotYet(reason),
     }

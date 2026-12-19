@@ -820,10 +820,17 @@ fn exactly_one_production_caller_reaches_send_to() {
         .position(|name| name.ends_with("adapters/daemon/server/effort.rs"))
         .expect("the effort handler answers through `AttachServer::send_to`");
     callers.remove(effort);
+    // Story 26.3 adds exactly one more: the conversation sender link, which is
+    // itself composed nowhere in production until slice 6 (no owner binds it).
+    callers.sort();
     assert_eq!(
         callers,
-        vec!["src/infrastructure/runtime/peer_bridge.rs".to_owned()],
-        "the peer transport must have exactly one production caller, and it is `peer ping`"
+        vec![
+            "src/adapters/rap/conversation.rs".to_owned(),
+            "src/infrastructure/runtime/peer_bridge.rs".to_owned(),
+        ],
+        "the peer transport has exactly two production callers: `peer ping` and the \
+         conversation sender link (26.3)"
     );
 }
 

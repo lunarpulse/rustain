@@ -1,9 +1,20 @@
+mod conversation;
+mod conversation_tool;
 mod key_store;
 mod peer_delivery;
 mod topic;
 mod transport;
 mod wire;
 
+pub use conversation::{
+    Answer, ArrivalVerdict, ContentArrival, ContentBody, ConversationHost, ConversationLink,
+    ConversationWire, FRAME_TTL_MS, Frame, Handled, HelloBody, OBSERVE_HORIZON_MS, Observation,
+    Observed, PairedPeer, ReceiptBody, SendRequest, Settle, Submitted, WIRE_VERSION, WireIntent,
+    WireParent, proof_from_verdict,
+};
+pub use conversation_tool::{
+    CONVERSATION_TOOL_NAME, ConversationTool, PeerDirectory, WorkspacePeerDirectory,
+};
 pub use key_store::{IdentityKeyStore, KeyStoreError};
 pub use peer_delivery::{
     FrameSettlement, MAX_PEER_MESSAGE_BYTES, PeerDeliveryError, TOPIC_FRAME_TTL_MS,

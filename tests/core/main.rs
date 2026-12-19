@@ -46,6 +46,12 @@ mod conformance_26_3_delivery_seam;
 #[path = "../conformance_26_3_slice2_request_evidence.rs"]
 mod conformance_26_3_slice2_request_evidence;
 
+#[path = "../conformance_26_3_slice3_replay.rs"]
+mod conformance_26_3_slice3_replay;
+
+#[path = "../conformance_26_3_slice4_scheduler_tool.rs"]
+mod conformance_26_3_slice4_scheduler_tool;
+
 #[path = "../conformance_provider.rs"]
 mod conformance_provider;
 

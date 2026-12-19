@@ -67,9 +67,11 @@ mod parked_cancel;
 mod peer_rows;
 use peer_rows::{peer_row_control, rap_rooted_peer, snapshot_peer_row_controls};
 pub mod conversation_policy;
+pub mod conversation_scheduler;
 mod rap_inbound;
 pub use rap_inbound::{
-    Admission, ConversationReceiver, SenderConsent, VerifiedArrival, monotonic_ms,
+    Admission, ConversationReceiver, DaemonConversationHost, Scheduled, SenderConsent,
+    VerifiedArrival, monotonic_ms,
 };
 mod reply_acts;
 mod retro_share;
@@ -1292,6 +1294,13 @@ const RECIPIENT_ITEM_REMOVED: &str = "recipient item already removed";
 #[cfg(feature = "a2a")]
 const PEER_RESPONSE_ROW_PREFIX: &str = "peer-response-";
 
+/// The daemon's receiving conversation: the receiver whose hook scopes every turn
+/// and the scheduler that acts around them.
+struct ConversationSession {
+    receiver: Arc<ConversationReceiver>,
+    scheduler: Arc<conversation_scheduler::ConversationScheduler>,
+}
+
 /// The live peer transport as the daemon's IPC sees it: it answers one
 /// [`PeerOwnerRequest`] at a time, bounded, and never from a writer lease.
 #[async_trait::async_trait]
@@ -1399,6 +1408,10 @@ pub struct AttachServer {
     /// the peer listener is up (Story 26.2). Absent: owner requests are refused
     /// and nothing is sent.
     peer_owner: std::sync::OnceLock<Arc<dyn PeerOwnerPort>>,
+    /// The receiving conversation session and its scheduler (Story 26.3). Set at most
+    /// once by a composition that opts in; no composition does until slice 6, so by
+    /// default no turn has a conversation hook and nothing is scheduled.
+    conversation_session: std::sync::OnceLock<ConversationSession>,
     /// The host's pairing, set once by the daemon composition (Story 26.2). Absent:
     /// a pairing frame is answered "this build cannot pair".
     pair_port: std::sync::OnceLock<Arc<dyn pair::PairPort>>,
@@ -2019,6 +2032,7 @@ impl AttachServer {
             peer_row_serial: Arc::new(Mutex::new(())),
             peer_reply_serial: Arc::new(Mutex::new(())),
             peer_owner: std::sync::OnceLock::new(),
+            conversation_session: std::sync::OnceLock::new(),
             pair_port: std::sync::OnceLock::new(),
             pending_consent,
             pending_consent_cards: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -2152,6 +2166,32 @@ impl AttachServer {
     /// Hand the daemon the owner of its live peer transport (Story 26.2). Once.
     pub fn set_peer_owner(&self, owner: Arc<dyn PeerOwnerPort>) -> bool {
         self.peer_owner.set(owner).is_ok()
+    }
+
+    /// Give this daemon's one conversation a receiving session (Story 26.3). Every
+    /// later turn is scoped with the receiver's request hook, and the returned
+    /// scheduler acts at the boundaries the hook cannot see; a turn's end nudges it
+    /// itself. Once: a second call changes nothing and returns `None`. Nothing in
+    /// the default composition calls this, so no daemon has a conversation unless a
+    /// later slice composes one.
+    pub fn bind_conversation(
+        self: &Arc<Self>,
+        receiver: Arc<ConversationReceiver>,
+    ) -> Option<Arc<conversation_scheduler::ConversationScheduler>> {
+        let port = Arc::new(conversation_scheduler::DaemonSessionTurns::new(
+            Arc::downgrade(self),
+        ));
+        let scheduler = Arc::new(conversation_scheduler::ConversationScheduler::new(
+            Arc::clone(&receiver),
+            port,
+        ));
+        self.conversation_session
+            .set(ConversationSession {
+                receiver,
+                scheduler: Arc::clone(&scheduler),
+            })
+            .ok()
+            .map(|()| scheduler)
     }
 
     /// Clone the configured peer front door for sibling network listeners.

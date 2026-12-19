@@ -249,7 +249,7 @@ pub use palette::{PaletteAction, PaletteEntry, PaletteScope};
 #[allow(unused_imports)]
 pub use peer_frame::{
     FEED_ENTRY_HASH_BYTES, FeedPosition, FrameOutcome, FrameRefusal, FrameReply, FrameVerdict,
-    MAX_GUIDED_SEQUENCE_JUMP, PathObservation,
+    MAX_FRAME_ANSWER_BYTES, MAX_GUIDED_SEQUENCE_JUMP, PathObservation,
 };
 pub use peer_identity::{Ed25519Sig, PeerId, PeerIdentity, PeerIdentityError};
 #[allow(unused_imports)]

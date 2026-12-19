@@ -37,10 +37,19 @@ use super::*;
 use crate::adapters::daemon::protocol::{
     InterruptOutcome, InterruptRefusal, SteerOutcome, SteerRefusal, TurnGeneration,
 };
+use crate::domain::models::conversation_delivery::PrincipalKey;
 use crate::domain::ports::local_trace::TraceRecorder;
+use crate::domain::services::conversation_mailbox::Boundary;
 use crate::infrastructure::runtime::tui_turn_lifecycle::{
-    SteerRefusal as OfferRefusal, SteerSettled, SteeringMailbox,
+    ConversationRequestHook, SteerRefusal as OfferRefusal, SteerSettled, SteeringMailbox,
 };
+
+/// What starts a daemon turn: text a writer or channel typed, or work the
+/// paired-conversation scheduler staged (Story 26.3, slice 4).
+pub(super) enum TurnInput {
+    User(String),
+    PeerWake,
+}
 
 /// What kind of turn holds the slot. Only a terminal-origin turn is
 /// interruptible from an attachment; its token never leaves the slot except
@@ -289,6 +298,14 @@ impl ConnRegistry {
                 "daemon: dropping slow/closed attach connection (turn generation)"
             );
             self.remove(id);
+        }
+    }
+
+    /// The running turn's cancellation token, if its slot holds one.
+    pub(super) fn active_turn_cancel(&self) -> Option<CancellationToken> {
+        match self.active_turn.current.as_ref()?.kind {
+            TurnKind::Terminal { ref cancel, .. } => Some(cancel.clone()),
+            TurnKind::Other => None,
         }
     }
 
@@ -596,10 +613,86 @@ impl AttachServer {
         recording: Option<TraceRecorder>,
         steer_origin: Option<u64>,
     ) -> Result<(), String> {
+        self.drive_turn_inner(
+            TurnInput::User(text),
+            origin,
+            response_tx,
+            turn_origin,
+            recording,
+            steer_origin,
+        )
+        .await
+    }
+
+    /// A turn the paired-conversation scheduler starts: the staged peer block is its
+    /// only new input and its origin is the paired peer (never the operator). `false`
+    /// when there is nothing staged any more (another turn already carried it) or no
+    /// conversation is bound.
+    pub(super) async fn drive_wake_turn(&self) -> bool {
+        let Some(session) = self.conversation_session.get() else {
+            return false;
+        };
+        let Some(PrincipalKey::Peer(peer)) = session.receiver.staged_principal() else {
+            return false;
+        };
+        let origin = TurnOrigin::RemotePeer {
+            principal: PolicyPrincipal::rap(peer),
+        };
+        self.drive_turn_inner(
+            TurnInput::PeerWake,
+            ChannelKind::Terminal,
+            None,
+            origin,
+            None,
+            None,
+        )
+        .await
+        .is_ok()
+    }
+
+    /// The running turn's token, when the scheduler may cancel it for an authorized
+    /// interrupt: only a turn whose slot holds one (an operator turn or a wake turn).
+    pub(super) async fn running_conversation_turn(&self) -> Option<CancellationToken> {
+        self.registry.lock().await.active_turn_cancel()
+    }
+
+    /// Run the scheduler at the end of a turn, off this task: a turn it starts must
+    /// not nest inside the one that just finished.
+    fn nudge_conversation(&self, boundary: Boundary) {
+        if let Some(session) = self.conversation_session.get() {
+            let scheduler = Arc::clone(&session.scheduler);
+            tokio::spawn(async move {
+                scheduler.run(boundary).await;
+            });
+        }
+    }
+
+    async fn drive_turn_inner(
+        &self,
+        input: TurnInput,
+        origin: ChannelKind,
+        response_tx: Option<tokio::sync::oneshot::Sender<String>>,
+        turn_origin: TurnOrigin,
+        recording: Option<TraceRecorder>,
+        steer_origin: Option<u64>,
+    ) -> Result<(), String> {
         let turn_guard = self.turn_serial.lock().await;
+        // The wake is checked under the turn lock: another turn may already have
+        // carried it while this one waited.
+        if matches!(input, TurnInput::PeerWake)
+            && !self
+                .conversation_session
+                .get()
+                .is_some_and(|session| ConversationRequestHook::staged(session.receiver.as_ref()))
+        {
+            return Ok(());
+        }
         let cancel = CancellationToken::new();
         let terminal =
             origin == ChannelKind::Terminal && matches!(turn_origin, TurnOrigin::Interactive);
+        // A wake turn's token lives in the slot too, so the scheduler (and the writer)
+        // can stop it; only an operator turn is steerable.
+        let cancellable = terminal || matches!(input, TurnInput::PeerWake);
         // Story 23.9: a terminal turn started by a connection gets one steering mailbox,
         // bound to that connection; its outcomes go to that connection's queue and nowhere else.
         let mailbox = match steer_origin.filter(|_| terminal) {
@@ -643,14 +736,14 @@ impl AttachServer {
                 .registry
                 .lock()
                 .await
-                .begin_turn(terminal.then_some(&cancel)),
+                .begin_turn(cancellable.then_some(&cancel)),
         };
         let steering = mailbox.map(|(_, mailbox)| mailbox);
         let channel_turn = matches!(turn_origin, TurnOrigin::Channel);
         let interactive_turn = matches!(turn_origin, TurnOrigin::Interactive);
         let result = self
             .run_serialized_turn(
-                text,
+                input,
                 origin,
                 response_tx,
                 turn_origin,
@@ -672,6 +765,8 @@ impl AttachServer {
         // Settlement is done: never hold the operator turn mutex across a
         // notice sink (the configured channel post can take seconds).
         drop(turn_guard);
+        // The whole turn ended: queue work and a released hold may start now.
+        self.nudge_conversation(Boundary::TurnEnd);
         if result.is_ok()
             && let Some(settled) = settled
             && let Some(settlement) = settled.settlement
@@ -706,7 +801,7 @@ impl AttachServer {
 
     async fn run_serialized_turn(
         &self,
-        text: String,
+        input: TurnInput,
         origin: ChannelKind,
         response_tx: Option<tokio::sync::oneshot::Sender<String>>,
         turn_origin: TurnOrigin,
@@ -762,19 +857,41 @@ impl AttachServer {
         }
         self.ensure_approval_gate(rt.approval.clone()).await;
 
+        let hook = self
+            .conversation_session
+            .get()
+            .map(|session| Arc::clone(&session.receiver) as Arc<dyn ConversationRequestHook>);
         let mut handle = {
             let mut conv = self.conversation.lock().await;
-            rt.drive_turn_steerable(
-                text,
-                origin,
-                &mut conv,
-                &self.domain_tx,
-                turn_origin,
-                cancel.clone(),
-                recording,
-                steering,
-            )
-            .await
+            match input {
+                TurnInput::User(text) => {
+                    rt.drive_turn_steerable(
+                        text,
+                        origin,
+                        &mut conv,
+                        &self.domain_tx,
+                        turn_origin,
+                        cancel.clone(),
+                        recording,
+                        steering,
+                        hook,
+                    )
+                    .await
+                }
+                TurnInput::PeerWake => match hook {
+                    Some(hook) => rt.drive_wake_turn(
+                        &mut conv,
+                        &self.domain_tx,
+                        turn_origin,
+                        cancel.clone(),
+                        hook,
+                    ),
+                    None => {
+                        self.settle_turn_state().await;
+                        return Ok(false);
+                    }
+                },
+            }
         };
 
         // `run_turn`'s token reaches tool execution but not a provider stream

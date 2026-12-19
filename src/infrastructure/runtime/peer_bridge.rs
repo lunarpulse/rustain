@@ -28,7 +28,7 @@ use std::io::Write as _;
 
 use crate::adapters::cli::peer::PeerAction;
 use crate::adapters::cli::peer::rows;
-use crate::adapters::cli::peer::{add, invite, list, ping, revoke, show};
+use crate::adapters::cli::peer::{add, invite, list, ping, revoke, send, show};
 use crate::adapters::daemon::protocol::{PeerOwnerOutcome, PeerOwnerRequest};
 use crate::adapters::p2p_config::{
     load_workspace_p2p_config, pin_peer_in_workspace_config, remove_peer_from_workspace_config,
@@ -174,6 +174,36 @@ pub(crate) async fn run_cli(action: &PeerAction) -> anyhow::Result<()> {
                 alias,
                 PeerOwnerRequest::Probe {
                     alias: alias.clone(),
+                },
+                &mut stdout,
+            )
+            .await
+        }
+        PeerAction::Send {
+            alias,
+            mode,
+            ask,
+            reply_to,
+            thread,
+            wait,
+        } => {
+            let mut body = String::new();
+            // One byte over the limit is enough to refuse; nothing larger is read.
+            std::io::Read::read_to_string(
+                &mut std::io::Read::take(std::io::stdin(), send::MAX_SEND_BYTES as u64 + 1),
+                &mut body,
+            )?;
+            run_cli_send(
+                &workspace,
+                &config_path,
+                SendArgs {
+                    alias,
+                    mode: (*mode).into(),
+                    ask: ask.map(Into::into),
+                    reply_to: reply_to.as_deref(),
+                    thread: thread.as_deref(),
+                    wait: std::time::Duration::from_secs(*wait),
+                    body,
                 },
                 &mut stdout,
             )
@@ -671,6 +701,13 @@ async fn run_cli_via_owner(
             writeln!(out, "{reason}")?;
             anyhow::bail!("peer command refused before anything was sent");
         }
+        Ok(PeerOwnerOutcome::Submitted { .. } | PeerOwnerOutcome::Events { .. }) => {
+            writeln!(
+                out,
+                "The running daemon answered a different request than the one asked."
+            )?;
+            anyhow::bail!("peer command did not complete");
+        }
         Err(OwnerCallError::NoDaemon) => {
             writeln!(out, "{}", probe::no_owner_text())?;
             anyhow::bail!("peer command refused: no running transport owner");
@@ -682,6 +719,174 @@ async fn run_cli_via_owner(
                  about the peer."
             )?;
             anyhow::bail!("peer command did not complete");
+        }
+    }
+}
+
+/// What `peer send` was asked to do, once the arguments were read.
+struct SendArgs<'a> {
+    alias: &'a str,
+    mode: crate::domain::models::conversation_delivery::DeliveryMode,
+    ask: Option<crate::domain::models::conversation_delivery::AskAddressee>,
+    reply_to: Option<&'a str>,
+    thread: Option<&'a str>,
+    wait: std::time::Duration,
+    body: String,
+}
+
+/// `peer send`: refuse locally what can be refused, hand the message to the
+/// running owner, then stream its body-free receipts until the attempt settles or
+/// the deadline passes. Takes no writer lease and never resends: whatever the
+/// owner answers, this loop only asks again how the same attempt stands.
+async fn run_cli_send(
+    workspace: &std::path::Path,
+    config_path: &std::path::Path,
+    args: SendArgs<'_>,
+    out: &mut impl std::io::Write,
+) -> anyhow::Result<()> {
+    use crate::adapters::cli::peer::probe;
+    use crate::adapters::daemon::protocol::ConverseIntent;
+    use crate::domain::models::conversation_delivery::{DeliveryReceipt, ThreadId};
+
+    let alias = args.alias;
+    let refuse = |out: &mut dyn std::io::Write, refusal: send::SendRefusal| -> anyhow::Result<()> {
+        writeln!(out, "{}", send::refusal_text(alias, &refusal))?;
+        anyhow::bail!("peer send refused before anything was sent")
+    };
+    if let Err(refusal) = send::validate_body(&args.body) {
+        return refuse(out, refusal);
+    }
+    let intent = match (args.reply_to, args.ask) {
+        (Some(text), _) => match send::parse_reply_to(text) {
+            Some((thread, message)) => ConverseIntent::Reply { thread, message },
+            None => return refuse(out, send::SendRefusal::BadReplyTo),
+        },
+        (None, Some(addressee)) => ConverseIntent::Ask(addressee),
+        (None, None) => ConverseIntent::Text,
+    };
+    if args
+        .thread
+        .is_some_and(|thread| ThreadId::parse(thread).is_err())
+    {
+        return refuse(out, send::SendRefusal::BadThread);
+    }
+    if let Err(refusal) = resolve_ping_target(workspace, config_path, alias) {
+        writeln!(
+            out,
+            "{}",
+            rows::ping_refusal_text(alias, &refusal).replacen("Cannot ping", "Cannot send to", 1)
+        )?;
+        anyhow::bail!("peer send refused before anything was sent");
+    }
+    let request = PeerOwnerRequest::Converse {
+        alias: alias.to_owned(),
+        mode: args.mode,
+        intent,
+        thread: args.thread.map(str::to_owned),
+        body: crate::adapters::daemon::protocol::RedactedText::new(args.body),
+    };
+    let mut call = |request| owner_call(workspace, request);
+    let submitted = match call(request).await {
+        Ok(PeerOwnerOutcome::Submitted {
+            attempt,
+            thread,
+            message,
+        }) => (attempt, thread, message),
+        Ok(PeerOwnerOutcome::Refused { reason }) => {
+            writeln!(out, "{reason}")?;
+            anyhow::bail!("peer send refused before anything was sent");
+        }
+        Ok(_) => {
+            writeln!(
+                out,
+                "The running daemon answered unexpectedly. Nothing is claimed about the peer."
+            )?;
+            anyhow::bail!("peer send did not complete");
+        }
+        Err(OwnerCallError::NoDaemon) => {
+            writeln!(out, "{}", probe::no_owner_text())?;
+            anyhow::bail!("peer send refused: no running transport owner");
+        }
+        Err(OwnerCallError::Failed(reason)) => {
+            writeln!(
+                out,
+                "The running daemon did not complete the request ({reason}). Nothing is claimed \
+                 about the peer."
+            )?;
+            anyhow::bail!("peer send did not complete");
+        }
+    };
+    writeln!(
+        out,
+        "{}",
+        send::submitted_text(alias, &submitted.1, &submitted.2)
+    )?;
+    let last = follow_attempt(&mut call, alias, &submitted.0, args.wait, out).await?;
+    match last {
+        Some(
+            DeliveryReceipt::Refused(_) | DeliveryReceipt::NotSent(_) | DeliveryReceipt::Unknown(_),
+        ) => anyhow::bail!("peer send did not reach a delivered state"),
+        _ => Ok(()),
+    }
+}
+
+/// Stream one attempt's events, body-free, until it is terminal or `wait` passes.
+/// Returns the last non-late receipt seen.
+async fn follow_attempt<F, Fut>(
+    call: &mut F,
+    alias: &str,
+    attempt: &str,
+    wait: std::time::Duration,
+    out: &mut impl std::io::Write,
+) -> anyhow::Result<Option<crate::domain::models::conversation_delivery::DeliveryReceipt>>
+where
+    F: FnMut(PeerOwnerRequest) -> Fut,
+    Fut: Future<Output = Result<PeerOwnerOutcome, OwnerCallError>>,
+{
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut after = 0_u32;
+    let mut last = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            writeln!(out, "{}", send::deadline_text(alias, wait.as_secs()))?;
+            return Ok(last);
+        }
+        let step = remaining.min(std::time::Duration::from_secs(10));
+        let request = PeerOwnerRequest::Observe {
+            attempt: attempt.to_owned(),
+            after,
+            wait_ms: u64::try_from(step.as_millis()).unwrap_or(u64::MAX),
+        };
+        match call(request).await {
+            Ok(PeerOwnerOutcome::Events { observation }) => {
+                for event in &observation.events {
+                    writeln!(
+                        out,
+                        "{}",
+                        send::receipt_text(alias, &event.receipt, event.late)
+                    )?;
+                    if !event.late {
+                        last = Some(event.receipt.clone());
+                    }
+                }
+                after = u32::try_from(observation.next).unwrap_or(u32::MAX);
+                if observation.terminal {
+                    return Ok(last);
+                }
+            }
+            Ok(PeerOwnerOutcome::Refused { reason }) => {
+                writeln!(out, "{reason}")?;
+                anyhow::bail!("peer send could not follow the attempt");
+            }
+            Ok(_) | Err(_) => {
+                writeln!(
+                    out,
+                    "Lost touch with the daemon while following. The message may have been \
+                     delivered; do not resend blindly."
+                )?;
+                anyhow::bail!("peer send could not follow the attempt");
+            }
         }
     }
 }
@@ -719,6 +924,12 @@ const OWNER_MAX_INTERVAL_MS: u64 = 600_000;
 /// Probe and ping requests served at once; more are refused, never queued.
 #[cfg(all(unix, feature = "p2p"))]
 const OWNER_MAX_CONCURRENT: usize = 4;
+/// Conversation followers served at once, from a pool of their own.
+#[cfg(all(unix, feature = "p2p"))]
+const OWNER_MAX_OBSERVERS: usize = 8;
+/// Longest one observation request waits for news, in ms.
+#[cfg(all(unix, feature = "p2p"))]
+const OWNER_MAX_OBSERVE_MS: u64 = 30_000;
 /// Route steps (stage, remove) served at once, from a pool of their own: a revoke
 /// must never wait behind, or be refused because of, long-running pings.
 #[cfg(all(unix, feature = "p2p"))]
@@ -745,6 +956,13 @@ pub(crate) struct TransportOwner {
     /// then stage) with route removal: a stage that resolved a pin before a revoke
     /// cannot resume and install its old resolution after the removal.
     reconcile: tokio::sync::Mutex<()>,
+    /// Followers of conversation attempts, from a pool of their own: a long
+    /// observation must never take a slot a revoke or a probe needs.
+    observers: tokio::sync::Semaphore,
+    /// The paired-conversation sender. `None` in every composition until slice 6
+    /// (nothing can bind one outside tests), so `Converse` is refused and nothing
+    /// is ever written to a peer by it.
+    conversation: Option<std::sync::Arc<crate::adapters::rap::ConversationLink>>,
 }
 
 #[cfg(all(unix, feature = "p2p"))]
@@ -761,6 +979,122 @@ impl TransportOwner {
             slots: tokio::sync::Semaphore::new(OWNER_MAX_CONCURRENT),
             control: tokio::sync::Semaphore::new(OWNER_CONTROL_SLOTS),
             reconcile: tokio::sync::Mutex::new(()),
+            observers: tokio::sync::Semaphore::new(OWNER_MAX_OBSERVERS),
+            conversation: None,
+        }
+    }
+
+    /// One conversation message: resolve the pinned peer, authorize nothing the
+    /// operator did not (the CLI is the operator), and hand it to the link. The
+    /// answer is ids only.
+    async fn converse(
+        &self,
+        alias: &str,
+        mode: crate::domain::models::conversation_delivery::DeliveryMode,
+        intent: crate::adapters::daemon::protocol::ConverseIntent,
+        thread: Option<String>,
+        body: String,
+    ) -> PeerOwnerOutcome {
+        use crate::adapters::daemon::protocol::ConverseIntent;
+        use crate::domain::models::conversation_delivery::{
+            DeliveryIntent, DeliveryReceipt, LocalAuthor, Principal, ThreadId,
+        };
+        let refuse = |reason: String| PeerOwnerOutcome::Refused { reason };
+        let Some(link) = &self.conversation else {
+            return refuse(send::not_enabled_text());
+        };
+        if send::validate_body(&body).is_err() {
+            return refuse(send::refusal_text(alias, &send::SendRefusal::TooLarge));
+        }
+        let reconcile = self.reconcile.lock().await;
+        let (peer, address) = match self.resolve(alias).await {
+            Ok(target) => target,
+            Err(refusal) => {
+                return refuse(rows::ping_refusal_text(alias, &refusal).replacen(
+                    "Cannot ping",
+                    "Cannot send to",
+                    1,
+                ));
+            }
+        };
+        if let Err(error) = self.ensure_route(&peer, &address, false).await {
+            return refuse(rows::ping_refusal_text(
+                alias,
+                &ping::PingRefusal::DialFailed {
+                    reason: error.to_string(),
+                },
+            ));
+        }
+        drop(reconcile);
+        let thread = match thread.as_deref().map(ThreadId::parse) {
+            None => None,
+            Some(Ok(thread)) => Some(thread),
+            Some(Err(_)) => {
+                return refuse(send::refusal_text(alias, &send::SendRefusal::BadThread));
+            }
+        };
+        let intent = match intent {
+            ConverseIntent::Text => DeliveryIntent::Text,
+            ConverseIntent::Ask(addressee) => DeliveryIntent::Ask(addressee),
+            ConverseIntent::Reply { thread, message } => {
+                let found = link.open_asks().into_iter().find(|(handle, _)| {
+                    handle.thread.as_str() == thread
+                        && handle.message.as_str() == message
+                        && matches!(&handle.asker, Principal::Paired { peer: asker, .. } if *asker == peer)
+                });
+                match found {
+                    Some((handle, _)) => DeliveryIntent::Reply(handle),
+                    None => {
+                        return refuse(format!(
+                            "Cannot send to {alias}: there is no open ask {thread}/{message} from \
+                             it. Nothing was sent."
+                        ));
+                    }
+                }
+            }
+        };
+        let request = crate::adapters::rap::SendRequest {
+            peer,
+            author: LocalAuthor::Writer,
+            thread,
+            intent,
+            mode,
+            body,
+        };
+        match link.submit_request(request).await {
+            Ok(submitted) => PeerOwnerOutcome::Submitted {
+                attempt: submitted.attempt.as_str().to_owned(),
+                thread: submitted.thread.as_str().to_owned(),
+                message: submitted.message.as_str().to_owned(),
+            },
+            Err(crate::domain::ports::conversation_delivery::SubmitError::NotSent(reason)) => {
+                refuse(send::receipt_text(
+                    alias,
+                    &DeliveryReceipt::NotSent(reason),
+                    false,
+                ))
+            }
+        }
+    }
+
+    /// Body-free events of one attempt, waiting up to `wait_ms` for news.
+    async fn observe(&self, attempt: &str, after: u32, wait_ms: u64) -> PeerOwnerOutcome {
+        use crate::domain::models::conversation_delivery::AttemptId;
+        let unknown = || PeerOwnerOutcome::Refused {
+            reason: "The daemon holds no such conversation attempt.".to_owned(),
+        };
+        let Some(link) = &self.conversation else {
+            return PeerOwnerOutcome::Refused {
+                reason: send::not_enabled_text(),
+            };
+        };
+        let Ok(attempt) = AttemptId::parse(attempt) else {
+            return unknown();
+        };
+        let wait = std::time::Duration::from_millis(wait_ms.min(OWNER_MAX_OBSERVE_MS));
+        match link.observe(&attempt, after as usize, wait).await {
+            Some(observation) => PeerOwnerOutcome::Events { observation },
+            None => unknown(),
         }
     }
 
@@ -946,7 +1280,10 @@ impl crate::adapters::daemon::server::PeerOwnerPort for TransportOwner {
 
     async fn handle(&self, request: PeerOwnerRequest) -> PeerOwnerOutcome {
         let pool = match request {
-            PeerOwnerRequest::Probe { .. } | PeerOwnerRequest::Ping { .. } => &self.slots,
+            PeerOwnerRequest::Probe { .. }
+            | PeerOwnerRequest::Ping { .. }
+            | PeerOwnerRequest::Converse { .. } => &self.slots,
+            PeerOwnerRequest::Observe { .. } => &self.observers,
             PeerOwnerRequest::StageRoute { .. } | PeerOwnerRequest::RemoveRoute { .. } => {
                 &self.control
             }
@@ -965,6 +1302,21 @@ impl crate::adapters::daemon::server::PeerOwnerPort for TransportOwner {
                 count,
                 interval_ms,
             } => self.ping(&alias, count, interval_ms).await,
+            PeerOwnerRequest::Converse {
+                alias,
+                mode,
+                intent,
+                thread,
+                body,
+            } => {
+                self.converse(&alias, mode, intent, thread, body.into_inner())
+                    .await
+            }
+            PeerOwnerRequest::Observe {
+                attempt,
+                after,
+                wait_ms,
+            } => self.observe(&attempt, after, wait_ms).await,
             PeerOwnerRequest::StageRoute { alias } => {
                 let _reconcile = self.reconcile.lock().await;
                 match self.resolve(&alias).await {
@@ -1005,6 +1357,11 @@ impl crate::adapters::daemon::server::PeerOwnerPort for TransportOwner {
                     },
                     Ok(peer) => {
                         self.transport.remove_route(&peer).await;
+                        // The 26.2 revoke event, as this daemon sees it: pending
+                        // conversation work from or for the peer is refused now.
+                        if let Some(link) = &self.conversation {
+                            link.peer_revoked(&peer);
+                        }
                         PeerOwnerOutcome::Done
                     }
                     Err(_) => PeerOwnerOutcome::Refused {
@@ -2310,6 +2667,21 @@ fn render_or_error(rendered: anyhow::Result<()>, buffer: Vec<u8>) -> String {
 mod tests {
     use super::*;
 
+    /// Bind a conversation sender. Test-only until the composition root of slice 6
+    /// exists: there is deliberately no way to turn this on in a running daemon.
+    /// (Declared here, not beside the owner, so the production text of the file stays
+    /// whole for the source ratchets that split at the first `#[cfg(test)]`.)
+    #[cfg(all(unix, feature = "p2p"))]
+    impl TransportOwner {
+        pub(crate) fn with_conversation(
+            mut self,
+            link: std::sync::Arc<crate::adapters::rap::ConversationLink>,
+        ) -> Self {
+            self.conversation = Some(link);
+            self
+        }
+    }
+
     fn test_key(seed: u8) -> PinnedKey {
         let signer = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
         PeerTicket::mint(&signer, Vec::new(), i64::MAX, None)
@@ -3360,5 +3732,530 @@ mod owner_tests {
                 .await,
             PeerOwnerOutcome::Refused { .. }
         ));
+    }
+
+    /// Story 26.3: no composition binds a conversation sender, so a daemon's owner
+    /// refuses every conversation request, even for a pinned and paired-looking
+    /// alias, and stages nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_owner_with_no_conversation_composed_refuses_converse_and_observe_and_sends_nothing()
+    {
+        let (a, b) = (host(1).await, host(2).await);
+        pin_peer_in_workspace_config(&a.config(), "b", &pin(2)).expect("pin");
+        let b_id = pin(2).peer_id().expect("peer id");
+        record_peer_reach(
+            &workspace_p2p_reach_path(a.dir.path()),
+            &a.config(),
+            "b",
+            &b_id,
+            &b.transport.local_address().expect("address"),
+            1,
+        )
+        .expect("reach");
+        let owner = a.owner(1);
+        for outcome in [
+            owner
+                .handle(PeerOwnerRequest::Converse {
+                    alias: "b".to_owned(),
+                    mode: crate::domain::models::conversation_delivery::DeliveryMode::Steer,
+                    intent: crate::adapters::daemon::protocol::ConverseIntent::Text,
+                    thread: None,
+                    body: crate::adapters::daemon::protocol::RedactedText::new("hello".to_owned()),
+                })
+                .await,
+            owner
+                .handle(PeerOwnerRequest::Observe {
+                    attempt: "a-1".to_owned(),
+                    after: 0,
+                    wait_ms: 0,
+                })
+                .await,
+        ] {
+            let PeerOwnerOutcome::Refused { reason } = outcome else {
+                panic!("a conversation request must be refused: {outcome:?}");
+            };
+            assert!(reason.contains("not enabled on this daemon"), "{reason}");
+        }
+        assert!(!a.transport.has_route(&b_id), "refusing stages no route");
+    }
+
+    /// Story 26.3: with a sender bound (tests only until slice 6) the owner hands the text to
+    /// the link and answers ids only, streams the attempt's receipts to `Observe`, finds a
+    /// reply's ask in the host's own mailbox rather than from the operator's words, and passes
+    /// the 26.2 revoke event on to the host.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bound_owner_hands_text_to_the_link_answers_ids_only_and_streams_receipts() {
+        use crate::adapters::conversation_attempt_store::FileAttemptStore;
+        use crate::adapters::p2p_config::remove_peer_from_workspace_config;
+        use crate::adapters::rap::{
+            Answer, ArrivalVerdict, ContentArrival, ConversationHost, ConversationLink, PairedPeer,
+            WIRE_VERSION,
+        };
+        use crate::domain::models::conversation_delivery::{
+            AskAddressee, AskHandle, Cursor, DeliveryReceipt, LocalPrincipal, MessageId, Principal,
+            ReadHandle, RefusalReason, SessionIncarnation, ThreadId, WatchRefusal, WatchResult,
+        };
+        use crate::domain::models::{AgentEnvelope, FrameVerdict, PathObservation};
+
+        struct Host {
+            peer: PeerId,
+            asks: Vec<(AskHandle, AskAddressee)>,
+            revoked: parking_lot::Mutex<Vec<PeerId>>,
+        }
+        #[async_trait::async_trait]
+        impl ConversationHost for Host {
+            fn local(&self) -> LocalPrincipal {
+                LocalPrincipal::parse("a").unwrap()
+            }
+            fn incarnation(&self) -> SessionIncarnation {
+                SessionIncarnation::from_bytes([1; 16])
+            }
+            async fn paired(&self, peer: &PeerId) -> Option<PairedPeer> {
+                (*peer == self.peer).then(|| PairedPeer {
+                    alias: "b".into(),
+                    generation: 1,
+                })
+            }
+            fn receives_from(&self, _: &PeerId) -> bool {
+                true
+            }
+            fn sends_to(&self, _: &PeerId) -> bool {
+                true
+            }
+            fn agent_may_send(&self, _: &PeerId) -> bool {
+                false
+            }
+            async fn arrival(&self, _: ContentArrival) -> ArrivalVerdict {
+                ArrivalVerdict::Unavailable
+            }
+            fn register_ask(&self, _: AskHandle, _: u64) -> Result<(), RefusalReason> {
+                Ok(())
+            }
+            fn peer_revoked(&self, peer: &PeerId) {
+                self.revoked.lock().push(peer.clone());
+            }
+            fn reply_wanted(&self) -> Vec<(AskHandle, AskAddressee)> {
+                self.asks.clone()
+            }
+            fn watch(&self, _: &ReadHandle, _: Option<&Cursor>) -> WatchResult {
+                WatchResult::Refused(WatchRefusal::StaleHandle)
+            }
+        }
+
+        struct Scripted(parking_lot::Mutex<Vec<serde_json::Value>>);
+        #[async_trait::async_trait]
+        impl crate::domain::ports::PeerTransport for Scripted {
+            fn local_address(
+                &self,
+            ) -> Result<PeerAddress, crate::domain::ports::PeerTransportError> {
+                PeerAddress::from_bytes(vec![1])
+            }
+            async fn dial(
+                &self,
+                _: &PeerId,
+            ) -> Result<(), crate::domain::ports::PeerTransportError> {
+                Ok(())
+            }
+            async fn send_to(
+                &self,
+                _: &PeerId,
+                envelope: AgentEnvelope<serde_json::Value>,
+            ) -> Result<FrameVerdict, crate::domain::ports::PeerTransportError> {
+                self.0.lock().push(envelope.body.clone());
+                let answer = if envelope.body["op"] == "hello" {
+                    Answer::Offer {
+                        v: WIRE_VERSION,
+                        to: envelope.signer.peer_id.as_str().to_owned(),
+                        incarnation: SessionIncarnation::from_bytes([5; 16]),
+                    }
+                } else {
+                    Answer::Verdict {
+                        v: WIRE_VERSION,
+                        receipt: DeliveryReceipt::Queued,
+                    }
+                };
+                Ok(FrameVerdict::accepted(PathObservation::Direct)
+                    .with_answer(serde_json::to_string(&answer).unwrap()))
+            }
+            fn inbound(
+                &self,
+            ) -> Result<
+                tokio::sync::mpsc::Receiver<crate::domain::ports::InboundFrame>,
+                crate::domain::ports::PeerTransportError,
+            > {
+                Err(crate::domain::ports::PeerTransportError::InboundUnavailable)
+            }
+            async fn shutdown(&self) -> Result<(), crate::domain::ports::PeerTransportError> {
+                Ok(())
+            }
+        }
+
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            let (a, b) = (host(1).await, host(2).await);
+            pin_peer_in_workspace_config(&a.config(), "b", &pin(2)).expect("pin");
+            let b_id = pin(2).peer_id().expect("peer id");
+            record_peer_reach(
+                &workspace_p2p_reach_path(a.dir.path()),
+                &a.config(),
+                "b",
+                &b_id,
+                &b.transport.local_address().expect("address"),
+                1,
+            )
+            .expect("reach");
+            let open_ask = AskHandle {
+                asker: Principal::Paired {
+                    peer: b_id.clone(),
+                    pair_generation: 1,
+                },
+                asker_incarnation: SessionIncarnation::from_bytes([7; 16]),
+                addressee: Principal::Local(LocalPrincipal::parse("a").unwrap()),
+                addressee_incarnation: SessionIncarnation::from_bytes([1; 16]),
+                thread: ThreadId::parse("t-ask").unwrap(),
+                message: MessageId::parse("m-ask").unwrap(),
+            };
+            let conversation_host = Arc::new(Host {
+                peer: b_id.clone(),
+                asks: vec![(open_ask, AskAddressee::Agent)],
+                revoked: parking_lot::Mutex::new(Vec::new()),
+            });
+            let wire = Arc::new(Scripted(parking_lot::Mutex::new(Vec::new())));
+            let store_dir = tempfile::tempdir().expect("store dir");
+            let link = ConversationLink::new(
+                wire.clone(),
+                crate::adapters::rap::AgentSigner::from_signing_key(signing(1)),
+                conversation_host.clone(),
+                Arc::new(FileAttemptStore::open(store_dir.path()).expect("store")),
+                || chrono::Utc::now().timestamp_millis(),
+            );
+            let owner = a.owner(1).with_conversation(link);
+            let converse = |intent, text: &str| PeerOwnerRequest::Converse {
+                alias: "b".to_owned(),
+                mode: crate::domain::models::conversation_delivery::DeliveryMode::Steer,
+                intent,
+                thread: None,
+                body: crate::adapters::daemon::protocol::RedactedText::new(text.to_owned()),
+            };
+            use crate::adapters::daemon::protocol::ConverseIntent;
+
+            let PeerOwnerOutcome::Submitted {
+                attempt,
+                thread,
+                message,
+            } = owner
+                .handle(converse(
+                    ConverseIntent::Ask(AskAddressee::Agent),
+                    "the private question",
+                ))
+                .await
+            else {
+                panic!("a bound owner submits");
+            };
+            assert!(
+                !format!("{thread}{message}{attempt}").contains("private"),
+                "ids only"
+            );
+            let PeerOwnerOutcome::Events { observation } = owner
+                .handle(PeerOwnerRequest::Observe {
+                    attempt: attempt.clone(),
+                    after: 0,
+                    wait_ms: 20_000,
+                })
+                .await
+            else {
+                panic!("observe answers with events");
+            };
+            assert_eq!(observation.events.len(), 1);
+            assert_eq!(observation.events[0].receipt, DeliveryReceipt::Queued);
+            assert_eq!(observation.next, 1);
+            // Nothing new: an empty page after the last event, not a repeat.
+            let PeerOwnerOutcome::Events { observation } = owner
+                .handle(PeerOwnerRequest::Observe {
+                    attempt,
+                    after: 1,
+                    wait_ms: 50,
+                })
+                .await
+            else {
+                panic!("events");
+            };
+            assert!(observation.events.is_empty());
+            assert!(matches!(
+                owner
+                    .handle(PeerOwnerRequest::Observe {
+                        attempt: "a-nope".into(),
+                        after: 0,
+                        wait_ms: 0
+                    })
+                    .await,
+                PeerOwnerOutcome::Refused { .. }
+            ));
+            let sent = wire.0.lock().clone();
+            assert_eq!(
+                sent.iter()
+                    .map(|b| b["op"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ["hello", "content"]
+            );
+            assert_eq!(sent[1]["body"], "the private question");
+
+            // A reply is found in the host's own mailbox; the operator's words never build a handle.
+            assert!(matches!(
+                owner
+                    .handle(converse(
+                        ConverseIntent::Reply {
+                            thread: "t-ask".into(),
+                            message: "m-ask".into()
+                        },
+                        "the answer"
+                    ))
+                    .await,
+                PeerOwnerOutcome::Submitted { .. }
+            ));
+            let PeerOwnerOutcome::Refused { reason } = owner
+                .handle(converse(
+                    ConverseIntent::Reply {
+                        thread: "t-ask".into(),
+                        message: "m-other".into(),
+                    },
+                    "to nothing",
+                ))
+                .await
+            else {
+                panic!("a reply to an ask that is not open is refused");
+            };
+            assert!(
+                reason.contains("no open ask") && reason.contains("Nothing was sent"),
+                "{reason}"
+            );
+
+            // The 26.2 revoke event reaches the host (the pin must already be gone).
+            remove_peer_from_workspace_config(&a.config(), "b").expect("revoke");
+            assert_eq!(
+                owner
+                    .handle(PeerOwnerRequest::RemoveRoute {
+                        peer: b_id.as_str().to_owned()
+                    })
+                    .await,
+                PeerOwnerOutcome::Done
+            );
+            assert_eq!(conversation_host.revoked.lock().clone(), [b_id]);
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
+}
+
+/// Story 26.3 slice 3: `peer send` refuses locally what it can, streams only
+/// body-free lines, and stops at a terminal state or its deadline.
+#[cfg(test)]
+mod send_tests {
+    use super::*;
+    use crate::adapters::rap::{Observation, Observed};
+    use crate::domain::models::conversation_delivery::{
+        AskAddressee, DeliveryMode, HeldReason, LastConfirmed, MessageId,
+    };
+
+    fn events(
+        items: Vec<(DeliveryReceipt, bool)>,
+        next: usize,
+        terminal: bool,
+    ) -> PeerOwnerOutcome {
+        PeerOwnerOutcome::Events {
+            observation: Observation {
+                events: items
+                    .into_iter()
+                    .map(|(receipt, late)| Observed { receipt, late })
+                    .collect(),
+                next,
+                terminal,
+            },
+        }
+    }
+
+    use crate::domain::models::conversation_delivery::DeliveryReceipt;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_stream_prints_each_receipt_once_in_order_and_stops_at_the_terminal_state() {
+        let mut pages = vec![
+            events(vec![(DeliveryReceipt::Queued, false)], 1, false),
+            events(
+                vec![(DeliveryReceipt::Held(HeldReason::ExplicitHold), false)],
+                2,
+                false,
+            ),
+            events(vec![(DeliveryReceipt::Admitted, false)], 3, false),
+            events(
+                vec![(
+                    DeliveryReceipt::Answered(MessageId::parse("m-reply").unwrap()),
+                    false,
+                )],
+                4,
+                true,
+            ),
+        ]
+        .into_iter();
+        let mut afters = Vec::new();
+        let mut call = |request: PeerOwnerRequest| {
+            if let PeerOwnerRequest::Observe { after, .. } = &request {
+                afters.push(*after);
+            }
+            let page = pages.next().expect("no more than four requests");
+            async move { Ok::<_, OwnerCallError>(page) }
+        };
+        let mut out = Vec::new();
+        let last = follow_attempt(
+            &mut call,
+            "srv",
+            "a-1",
+            std::time::Duration::from_secs(60),
+            &mut out,
+        )
+        .await
+        .expect("followed");
+        assert!(matches!(last, Some(DeliveryReceipt::Answered(_))));
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4, "{text}");
+        assert!(lines[0].starts_with("queued at srv"));
+        assert!(lines[1].starts_with("held at srv"));
+        assert!(lines[2].starts_with("admitted") && lines[2].contains("not completion"));
+        assert!(lines[3].starts_with("answered by srv"));
+        assert_eq!(
+            afters,
+            [0, 1, 2, 3],
+            "each request resumes after what it saw"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unknown_outcome_ends_the_stream_and_says_not_to_resend_and_late_evidence_is_labelled()
+     {
+        let mut pages = vec![events(
+            vec![(DeliveryReceipt::Unknown(LastConfirmed::Nothing), false)],
+            1,
+            true,
+        )]
+        .into_iter();
+        let mut call = |_request: PeerOwnerRequest| {
+            let page = pages.next().expect("one request");
+            async move { Ok::<_, OwnerCallError>(page) }
+        };
+        let mut out = Vec::new();
+        let last = follow_attempt(
+            &mut call,
+            "srv",
+            "a-1",
+            std::time::Duration::from_secs(60),
+            &mut out,
+        )
+        .await
+        .expect("followed");
+        assert!(matches!(last, Some(DeliveryReceipt::Unknown(_))));
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Do not resend blindly"), "{text}");
+        assert!(
+            !text.contains("not sent") && !text.contains("refused"),
+            "{text}"
+        );
+        let late = send::receipt_text("srv", &DeliveryReceipt::Queued, true);
+        assert!(late.starts_with("later, queued"), "{late}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_stops_following_without_calling_it_a_failure() {
+        let mut call = |request: PeerOwnerRequest| async move {
+            if let PeerOwnerRequest::Observe { wait_ms, .. } = request {
+                tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+            }
+            Ok::<_, OwnerCallError>(events(Vec::new(), 0, false))
+        };
+        let mut out = Vec::new();
+        let last = follow_attempt(
+            &mut call,
+            "srv",
+            "a-1",
+            std::time::Duration::from_secs(25),
+            &mut out,
+        )
+        .await
+        .expect("followed");
+        assert!(last.is_none());
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("Stopped following after 25 s") && text.contains("not a failure"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn arguments_that_cannot_work_are_refused_before_the_owner_is_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::infrastructure::paths::workspace_p2p_config_path(dir.path());
+        let args =
+            |body: &str, reply_to: Option<&'static str>, thread: Option<&'static str>| SendArgs {
+                alias: "srv",
+                mode: DeliveryMode::Steer,
+                ask: None::<AskAddressee>,
+                reply_to,
+                thread,
+                wait: std::time::Duration::from_secs(1),
+                body: body.to_owned(),
+            };
+        for (arguments, expected) in [
+            (
+                args("   \n", None, None),
+                "the message on standard input is empty",
+            ),
+            (
+                args("x", Some("no-slash"), None),
+                "--reply-to takes THREAD/MESSAGE",
+            ),
+            (
+                args("x", None, Some("bad thread!")),
+                "a thread id is 1 to 64",
+            ),
+            (
+                args(&"x".repeat(send::MAX_SEND_BYTES + 1), None, None),
+                "longer than",
+            ),
+        ] {
+            let mut out = Vec::new();
+            let result = run_cli_send(dir.path(), &config, arguments, &mut out).await;
+            assert!(result.is_err());
+            let text = String::from_utf8(out).unwrap();
+            assert!(
+                text.contains(expected) && text.contains("Nothing was sent"),
+                "{text}"
+            );
+        }
+        // A valid request to an alias this host does not have never reaches a daemon.
+        let mut out = Vec::new();
+        assert!(
+            run_cli_send(dir.path(), &config, args("hello", None, None), &mut out)
+                .await
+                .is_err()
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("Cannot send to srv"), "{text}");
+    }
+
+    #[test]
+    fn a_request_carrying_text_never_prints_its_text() {
+        let request = PeerOwnerRequest::Converse {
+            alias: "srv".to_owned(),
+            mode: DeliveryMode::Steer,
+            intent: crate::adapters::daemon::protocol::ConverseIntent::Text,
+            thread: None,
+            body: crate::adapters::daemon::protocol::RedactedText::new(
+                "the secret plan".to_owned(),
+            ),
+        };
+        let shown = format!("{request:?}");
+        assert!(!shown.contains("secret plan"), "{shown}");
+        assert!(shown.contains("15 bytes"), "{shown}");
+        // It still crosses the local socket intact.
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(json.contains("the secret plan"));
     }
 }

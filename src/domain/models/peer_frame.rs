@@ -40,6 +40,10 @@ pub const FEED_ENTRY_HASH_BYTES: usize = 32;
 /// ceiling is generous for every legitimate case and closes the attack.
 pub const MAX_GUIDED_SEQUENCE_JUMP: u64 = 1_000_000;
 
+/// Longest application answer a verdict may carry (Story 26.3). The transport
+/// does not read it; a longer answer is dropped whole, never truncated.
+pub const MAX_FRAME_ANSWER_BYTES: usize = 1024;
+
 /// The position a receiver expects next in one sender's feed.
 ///
 /// `next_sequence` is the lowest sequence the receiver would accept and
@@ -208,6 +212,8 @@ pub struct FrameVerdict {
     pub expected: Option<FeedPosition>,
     /// ⛔ Private, and it stays private: see the type's own doc.
     path: Option<PathObservation>,
+    /// The receiver's application answer (Story 26.3), opaque to the transport.
+    answer: Option<String>,
 }
 
 impl FrameVerdict {
@@ -219,6 +225,7 @@ impl FrameVerdict {
             outcome: FrameOutcome::Accepted,
             expected: None,
             path: Some(path),
+            answer: None,
         }
     }
 
@@ -229,6 +236,7 @@ impl FrameVerdict {
             outcome: FrameOutcome::Refused(refusal),
             expected: None,
             path: Some(path),
+            answer: None,
         }
     }
 
@@ -243,7 +251,23 @@ impl FrameVerdict {
             outcome: FrameOutcome::Unanswered,
             expected: None,
             path: None,
+            answer: None,
         }
+    }
+
+    /// The receiver's application answer, when the frame was answered and it
+    /// carried one. Never present on an unanswered frame.
+    #[must_use]
+    pub fn answer(&self) -> Option<&str> {
+        self.answer.as_deref()
+    }
+
+    #[must_use]
+    pub fn with_answer(mut self, answer: String) -> Self {
+        if self.outcome != FrameOutcome::Unanswered {
+            self.answer = Some(answer);
+        }
+        self
     }
 
     /// What became of the frame, per the constructors that also carry (or
@@ -291,6 +315,8 @@ pub struct FrameReply {
     pub outcome: FrameOutcome,
     /// The position this receiver expects next, when it has one to offer.
     pub expected: Option<FeedPosition>,
+    /// An application answer (Story 26.3): at most [`MAX_FRAME_ANSWER_BYTES`].
+    pub answer: Option<String>,
 }
 
 impl FrameReply {
@@ -300,6 +326,7 @@ impl FrameReply {
         Self {
             outcome: FrameOutcome::Accepted,
             expected: None,
+            answer: None,
         }
     }
 
@@ -309,12 +336,19 @@ impl FrameReply {
         Self {
             outcome: FrameOutcome::Refused(refusal),
             expected: None,
+            answer: None,
         }
     }
 
     #[must_use]
     pub fn with_expected(mut self, expected: FeedPosition) -> Self {
         self.expected = Some(expected);
+        self
+    }
+
+    #[must_use]
+    pub fn with_answer(mut self, answer: String) -> Self {
+        self.answer = Some(answer);
         self
     }
 }

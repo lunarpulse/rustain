@@ -17,6 +17,7 @@
 //! [tools.config.conversation.peers.<peer id>]
 //! accept = "allow"          # "hold" (default) | "allow" | "refuse"
 //! can_interrupt = false     # default false, independent of accept
+//! agent_sends = false       # default false: this host's agent may send to this peer
 //! ```
 
 use std::collections::HashMap;
@@ -43,6 +44,11 @@ pub struct PeerRule {
     pub accept: Accept,
     /// `CanInterrupt(peer, session)`: ordinary acceptance never implies it.
     pub can_interrupt: bool,
+    /// Target-scoped permission for this host's *agent* to send to the peer (ADR §1).
+    /// Independent of what the peer may send here, and never implied by it: an
+    /// incoming request is not permission to send to anyone. The operator's own
+    /// `peer send` is the operator, and does not need it.
+    pub agent_sends: bool,
 }
 
 /// Why a profile's conversation table was not applied. Carries key names only.
@@ -126,7 +132,7 @@ impl ConversationPolicy {
                     .ok_or_else(|| bad("a peer entry must be a table"))?;
                 if rule
                     .keys()
-                    .any(|k| !matches!(k.as_str(), "accept" | "can_interrupt"))
+                    .any(|k| !matches!(k.as_str(), "accept" | "can_interrupt" | "agent_sends"))
                 {
                     return Err(bad("unknown key in a peer entry"));
                 }
@@ -143,11 +149,18 @@ impl ConversationPolicy {
                         .as_bool()
                         .ok_or_else(|| bad("can_interrupt must be true or false"))?,
                 };
+                let agent_sends = match rule.get("agent_sends") {
+                    None => false,
+                    Some(value) => value
+                        .as_bool()
+                        .ok_or_else(|| bad("agent_sends must be true or false"))?,
+                };
                 peers.insert(
                     peer,
                     PeerRule {
                         accept,
                         can_interrupt,
+                        agent_sends,
                     },
                 );
             }
@@ -276,6 +289,35 @@ mod tests {
         assert!(!policy.enabled());
         assert!(policy.ingest_policy(&peer(1)).is_none());
         assert!(!policy.can_interrupt(&PrincipalKey::Peer(peer(1))));
+    }
+
+    #[test]
+    fn the_agents_permission_to_send_is_its_own_default_off_and_never_implied_by_accepting() {
+        let text = format!(
+            "[tools.config.conversation]\nenabled = true\n\
+             [tools.config.conversation.peers.{}]\naccept = \"allow\"\ncan_interrupt = true\n\
+             [tools.config.conversation.peers.{}]\nagent_sends = true\n",
+            peer(1).as_str(),
+            peer(2).as_str()
+        );
+        let policy = parse(&text).unwrap();
+        assert!(
+            !policy.rule(&peer(1)).unwrap().agent_sends,
+            "accept and interrupt imply nothing"
+        );
+        assert!(policy.rule(&peer(2)).unwrap().agent_sends);
+        assert!(
+            !policy.rule(&peer(3)).unwrap().agent_sends,
+            "an unlisted peer gets nothing"
+        );
+        assert!(
+            parse(&format!(
+                "[tools.config.conversation]\nenabled = true\n\
+             [tools.config.conversation.peers.{}]\nagent_sends = \"yes\"\n",
+                peer(1).as_str()
+            ))
+            .is_err()
+        );
     }
 
     #[test]

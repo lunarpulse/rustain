@@ -11,10 +11,12 @@ use tokio_util::sync::CancellationToken;
 use super::IrohPeerTransport;
 use crate::adapters::p2p_config::peer_dial_verdict_from_workspace;
 use crate::adapters::rap::{
-    FrameSettlement, PeerDeliveryError, ReplayReservation, ReplayWindow, VerifiedPeerFrameHandler,
-    VerifyError, verify_envelope_reserved,
+    ConversationWire, FrameSettlement, PeerDeliveryError, ReplayReservation, ReplayWindow, Settle,
+    VerifiedPeerFrameHandler, VerifyError, verify_envelope_reserved,
 };
-use crate::domain::models::{CorrelationId, FeedPosition, FrameRefusal, FrameReply, PeerId};
+use crate::domain::models::{
+    CorrelationId, FeedPosition, FrameOutcome, FrameRefusal, FrameReply, MessageKind, PeerId,
+};
 use crate::domain::ports::{
     FrameResponder, InboundFrame, PeerInteractionRecorder, PeerTransport, PeerTransportError,
     TransportRefusalRecord,
@@ -58,6 +60,17 @@ pub struct IrohPeerIngress {
     quota: Arc<Mutex<RefusalJournalQuota>>,
     workspace: PathBuf,
     now: Arc<dyn Fn() -> i64 + Send + Sync>,
+    /// The paired-conversation front door (Story 26.3). Empty by default: with
+    /// nothing bound a conversation frame is refused before any effect, exactly
+    /// like a build that has never heard of the kind.
+    conversation: std::sync::OnceLock<Arc<ConversationWire>>,
+}
+
+/// One admitted frame: its committed feed sequence and the receiver's
+/// application answer, when the front door gave one.
+struct Admitted {
+    sequence: u64,
+    answer: Option<String>,
 }
 
 impl std::fmt::Debug for IrohPeerIngress {
@@ -116,7 +129,14 @@ impl IrohPeerIngress {
             quota: Arc::new(Mutex::new(RefusalJournalQuota::new())),
             workspace,
             now: Arc::new(now),
+            conversation: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Bind the paired-conversation front door. Single-shot: a second binding is
+    /// refused, never swapped in. Nothing in the default composition calls this.
+    pub fn bind_conversation(&self, wire: Arc<ConversationWire>) -> bool {
+        self.conversation.set(wire).is_ok()
     }
 
     /// Refusals counted in memory instead of journaled, for the bound's own
@@ -129,6 +149,50 @@ impl IrohPeerIngress {
     pub async fn accept_next(&self) -> Result<u64, PeerIngressError> {
         let frame = self.next_frame().await.ok_or(PeerTransportError::Closed)?;
         self.process_frame(frame).await
+    }
+
+    /// Admit one frame of `MessageKind::Conversation` through the bound front
+    /// door. The replay reservation is settled by what the front door says: taken
+    /// (commit), not taken (roll back), or still being decided (parked until the
+    /// decision lands, so a late-settling frame can neither be replayed nor lost).
+    async fn admit_conversation(
+        &self,
+        wire: &Arc<ConversationWire>,
+        frame: InboundFrame,
+        reservation: ReplayReservation,
+    ) -> Result<Admitted, PeerIngressError> {
+        let sequence = frame.envelope.header.sequence;
+        let handled = wire
+            .handle(frame.peer_id, frame.envelope, (self.now)())
+            .await;
+        let reply = handled.reply;
+        match handled.settle {
+            Settle::Commit => {
+                let committed = self.replay.lock().await.commit(reservation);
+                debug_assert!(committed, "owned replay reservation must still be pending");
+                Ok(Admitted {
+                    sequence,
+                    answer: reply.answer,
+                })
+            }
+            Settle::Rollback => {
+                self.replay.lock().await.rollback(&reservation);
+                Err(PeerIngressError::Conversation(reply))
+            }
+            Settle::Later(task) => {
+                let replay = Arc::clone(&self.replay);
+                tokio::spawn(async move {
+                    let taken = task.await.unwrap_or(false);
+                    let mut replay = replay.lock().await;
+                    if taken {
+                        replay.commit(reservation);
+                    } else {
+                        replay.rollback(&reservation);
+                    }
+                });
+                Err(PeerIngressError::Conversation(reply))
+            }
+        }
     }
 
     /// Dispatch accepted frames to per-peer workers until shutdown or close.
@@ -266,7 +330,7 @@ impl IrohPeerIngress {
         if let Some(responder) = responder {
             responder.answer(self.verdict_for(&peer_id, &outcome).await);
         }
-        outcome
+        outcome.map(|admitted| admitted.sequence)
     }
 
     /// The reply this receiver hands back for one outcome.
@@ -278,10 +342,17 @@ impl IrohPeerIngress {
     async fn verdict_for(
         &self,
         peer: &PeerId,
-        outcome: &Result<u64, PeerIngressError>,
+        outcome: &Result<Admitted, PeerIngressError>,
     ) -> FrameReply {
-        let Err(error) = outcome else {
-            return FrameReply::accepted();
+        let error = match outcome {
+            Ok(admitted) => {
+                return match &admitted.answer {
+                    Some(answer) => FrameReply::accepted().with_answer(answer.clone()),
+                    None => FrameReply::accepted(),
+                };
+            }
+            Err(PeerIngressError::Conversation(reply)) => return reply.clone(),
+            Err(error) => error,
         };
         let refusal = refusal_class(error);
         let reply = FrameReply::refused(refusal);
@@ -323,7 +394,7 @@ impl IrohPeerIngress {
         }
     }
 
-    async fn admit_frame(&self, frame: InboundFrame) -> Result<u64, PeerIngressError> {
+    async fn admit_frame(&self, frame: InboundFrame) -> Result<Admitted, PeerIngressError> {
         // Re-read per frame so a removal takes effect on an already-open
         // connection (AC5). The read is blocking file I/O and must not run on
         // the async worker thread.
@@ -358,6 +429,15 @@ impl IrohPeerIngress {
         };
         let sequence = frame.envelope.header.sequence;
 
+        // A conversation frame goes to its own front door when one is bound. With
+        // none bound it falls through to the message handler, which refuses it
+        // before any effect.
+        if frame.envelope.header.kind == MessageKind::Conversation
+            && let Some(wire) = self.conversation.get()
+        {
+            return self.admit_conversation(wire, frame, reservation).await;
+        }
+
         match self
             .handler
             .handle_verified_peer_frame(frame.envelope, frame.peer_id)
@@ -366,7 +446,10 @@ impl IrohPeerIngress {
             Ok(()) => {
                 let committed = self.replay.lock().await.commit(reservation);
                 debug_assert!(committed, "owned replay reservation must still be pending");
-                Ok(sequence)
+                Ok(Admitted {
+                    sequence,
+                    answer: None,
+                })
             }
             Err(error) if settles_later(&error) => {
                 // The wait expired but the recipient may already have taken the
@@ -470,6 +553,10 @@ fn verification_error(error: VerifyError) -> PeerTransportError {
 /// host writes here can end up quoted verbatim in a remote operator's terminal.
 fn refusal_class(error: &PeerIngressError) -> FrameRefusal {
     match error {
+        PeerIngressError::Conversation(reply) => match reply.outcome {
+            FrameOutcome::Refused(class) => class,
+            _ => FrameRefusal::Unavailable,
+        },
         PeerIngressError::Transport(error) => match error {
             PeerTransportError::AllowlistAbsent
             | PeerTransportError::AllowlistEmpty
@@ -483,6 +570,7 @@ fn refusal_class(error: &PeerIngressError) -> FrameRefusal {
         },
         PeerIngressError::Delivery(error) => match error {
             PeerDeliveryError::InvalidKind
+            | PeerDeliveryError::ConversationNotBound
             | PeerDeliveryError::InvalidBody
             | PeerDeliveryError::BodyTooLarge
             | PeerDeliveryError::IdentifierTooLong
@@ -608,6 +696,10 @@ pub enum PeerIngressError {
     Transport(#[from] PeerTransportError),
     #[error(transparent)]
     Delivery(#[from] PeerDeliveryError),
+    /// The conversation front door did not take the frame; its own reply (class
+    /// and, for a typed decline, the receiver's proof) is what the sender hears.
+    #[error("the conversation front door did not take the frame")]
+    Conversation(FrameReply),
 }
 
 #[cfg(test)]

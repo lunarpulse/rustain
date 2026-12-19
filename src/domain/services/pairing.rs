@@ -1175,6 +1175,18 @@ impl EndpointLedger {
             .any(|g| g.state == GrantState::Committed && g.alias == alias)
     }
 
+    /// The committed pairing with `remote`: its alias and the generation it was
+    /// recorded under. The generation is this endpoint's own view; the other side
+    /// holds its own, so it is never compared across hosts.
+    #[must_use]
+    pub fn committed_with(&self, remote: &str) -> Option<(&str, u64)> {
+        self.grants
+            .values()
+            .filter(|g| g.state == GrantState::Committed && g.remote == remote)
+            .max_by_key(|g| g.generation)
+            .map(|g| (g.alias.as_str(), g.generation))
+    }
+
     /// Whether any confirmed pairing exists (a committed grant for any alias).
     #[must_use]
     pub fn any_paired(&self) -> bool {

@@ -118,6 +118,7 @@ fn arrival(n: u8, id: &str, mode: DeliveryMode, body: &str) -> VerifiedArrival {
         message: MessageId::parse(id).unwrap(),
         mode,
         source_incarnation: SessionIncarnation::from_bytes([10 + n; 16]),
+        destination_incarnation: SessionIncarnation::from_bytes([1; 16]),
         body: body.into(),
         valid_for_ms: 600_000,
     }
@@ -636,6 +637,28 @@ async fn run_one_turn(
     provider: Arc<dyn StreamingProvider>,
     hook: Arc<dyn ConversationRequestHook>,
 ) {
+    let mut assistant = user("");
+    assistant.role = MessageRole::Assistant;
+    assistant.tool_uses = vec![ToolUseMessage {
+        id: "t1".into(),
+        name: "probe".into(),
+        input: serde_json::json!({}),
+    }];
+    let mut result = user("");
+    result.tool_results = vec![ToolResultMessage {
+        tool_use_id: "t1".into(),
+        content: "tool says 42".into(),
+        is_error: false,
+        images: vec![],
+    }];
+    run_turn_on(provider, hook, vec![user("start"), assistant, result]).await;
+}
+
+async fn run_turn_on(
+    provider: Arc<dyn StreamingProvider>,
+    hook: Arc<dyn ConversationRequestHook>,
+    messages: Vec<Message>,
+) {
     use rustain::adapters::noop::{NoOpSecurity, NoOpStorage, NoOpToolSet, NoOpUsageLedger};
     use rustain::domain::models::router::{EscalationReason, ModelTier, StepKind};
     use rustain::domain::services::model_router::ResolvedModel;
@@ -652,21 +675,6 @@ async fn run_one_turn(
         16,
     );
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut assistant = user("");
-    assistant.role = MessageRole::Assistant;
-    assistant.tool_uses = vec![ToolUseMessage {
-        id: "t1".into(),
-        name: "probe".into(),
-        input: serde_json::json!({}),
-    }];
-    let mut result = user("");
-    result.tool_results = vec![ToolResultMessage {
-        tool_use_id: "t1".into(),
-        content: "tool says 42".into(),
-        is_error: false,
-        images: vec![],
-    }];
-    let messages = vec![user("start"), assistant, result];
     let conversation = rustain::domain::models::Conversation {
         id: "conv-26-3".into(),
         title: String::new(),
@@ -784,6 +792,63 @@ async fn an_item_is_admitted_only_on_provider_acceptance_and_its_origin_stays_ou
         "terminal controls are neutralized"
     );
     assert_eq!(receipt(&rx, &key(1, "m1")), Some(DeliveryReceipt::Admitted));
+}
+
+/// Slice 4: work the scheduler staged for a turn it starts itself rides that turn's
+/// FIRST request (no step result exists yet), carries the same labelled block, and is
+/// admitted only on the adapter's decoded acceptance of the request that carried it.
+#[tokio::test]
+async fn a_staged_wake_rides_the_first_request_and_is_admitted_only_by_provider_acceptance() {
+    use rustain::domain::services::conversation_mailbox::Boundary;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(sse_message_start(), "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let rx = allowing_receiver();
+    steer_item(&rx, "w1", "what does srv see?").await;
+    let scheduled = rx.schedule(Boundary::Idle, None);
+    assert!(scheduled.staged && !scheduled.cancelled);
+    assert!(ConversationRequestHook::staged(rx.as_ref()));
+    assert_eq!(receipt(&rx, &key(1, "w1")), Some(DeliveryReceipt::Queued));
+    // The wake turn's one request: a trailing user row, no tool result in sight.
+    run_turn_on(
+        adapter(&server.uri()),
+        rx.clone(),
+        vec![user("[A message from a paired peer is attached below.]")],
+    )
+    .await;
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let text = String::from_utf8(requests[0].body.clone()).unwrap();
+    assert!(
+        text.contains("peer1 (peer, unverified)") && text.contains("what does srv see?"),
+        "{text}"
+    );
+    assert!(!ConversationRequestHook::staged(rx.as_ref()));
+    assert_eq!(receipt(&rx, &key(1, "w1")), Some(DeliveryReceipt::Admitted));
+
+    // A turn with no trailing user row never takes it: it stays staged (not admitted,
+    // not lost) until a turn that can carry it starts, or the scheduler unstages it.
+    let rx = allowing_receiver();
+    steer_item(&rx, "w2", "hello").await;
+    assert!(rx.schedule(Boundary::Idle, None).staged);
+    let mut assistant = user("an earlier answer");
+    assistant.role = MessageRole::Assistant;
+    run_turn_on(Arc::new(Mute), rx.clone(), vec![user("hi"), assistant]).await;
+    assert!(ConversationRequestHook::staged(rx.as_ref()));
+    assert_eq!(receipt(&rx, &key(1, "w2")), Some(DeliveryReceipt::Queued));
+    assert_eq!(rx.unstage(), 1);
+    assert_eq!(
+        receipt(&rx, &key(1, "w2")),
+        Some(DeliveryReceipt::Refused(RefusalReason::NotDispatched))
+    );
 }
 
 #[tokio::test]

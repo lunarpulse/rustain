@@ -48,6 +48,7 @@ pub mod ping;
 pub mod probe;
 pub mod revoke;
 pub mod rows;
+pub mod send;
 pub mod share;
 pub mod show;
 
@@ -131,6 +132,35 @@ pub enum PeerAction {
     Probe {
         /// The alias to probe, as recorded by `peer add` or a pairing.
         alias: String,
+    },
+    /// Send one message to a paired peer's agent and follow what becomes of it.
+    ///
+    /// The message is read from standard input. By default it is plain text
+    /// (steer); `--ask agent|operator` asks a question, `--reply-to THREAD/MESSAGE`
+    /// answers one, and the two cannot be combined. The command streams short,
+    /// body-free lines (ids and receipts, each worded at the strength its evidence
+    /// earned) until the attempt settles or the deadline passes. It never takes the
+    /// writer lease, never decides a message the receiver holds, and never resends:
+    /// `unknown` means it may have arrived. Needs the daemon running and a confirmed
+    /// pairing, and does nothing unless both hosts have enabled conversation.
+    Send {
+        /// The alias to send to, as recorded by a pairing.
+        alias: String,
+        /// When the receiver reads it.
+        #[arg(long, value_enum, default_value = "steer")]
+        mode: send::ModeArg,
+        /// Ask a question of the peer's agent or its operator.
+        #[arg(long, value_enum, conflicts_with = "reply_to")]
+        ask: Option<send::AskArg>,
+        /// Answer an open ask, as THREAD/MESSAGE.
+        #[arg(long, value_name = "THREAD/MESSAGE", conflicts_with_all = ["ask", "thread"])]
+        reply_to: Option<String>,
+        /// Continue a thread of your own naming (default: a new thread).
+        #[arg(long)]
+        thread: Option<String>,
+        /// How long to keep following, in seconds.
+        #[arg(long, default_value_t = send::DEFAULT_WAIT_SECS)]
+        wait: u64,
     },
     /// Share one room artifact's signed handle into a Topic with a pinned peer.
     ///

@@ -51,6 +51,12 @@ pub trait ConversationRequestHook: Send + Sync {
     /// acceptance of the exact request; a hook never hands out a block when it is
     /// `false` and refuses what would have been eligible.
     fn take(&self, can_prove_acceptance: bool) -> Option<ConversationInjection>;
+    /// Whether the scheduler has staged work for the next request of a turn it is
+    /// starting itself (idle, turn end or an authorized interrupt). Such a block
+    /// rides that turn's *first* request instead of waiting for a step result.
+    fn staged(&self) -> bool {
+        false
+    }
     /// The taken block did not ride a request (fit check, cancellation).
     fn unsent(&self, id: u64);
     /// The adapter's witness for the request that carried the block advanced.

@@ -1041,11 +1041,14 @@ async fn run_turn_body(
         // A conversation block joins this request alone, after the step result, and only
         // when the destination adapter can prove acceptance of the exact request.
         let mut injection: Option<super::tui_turn_lifecycle::TakenBlock> = None;
+        // Work the scheduler staged for a turn it started itself rides that turn's first
+        // request, on its trailing user message; everything else only after a step result.
+        let staged_wake = conversation.as_ref().is_some_and(|hook| hook.staged());
         if let Some(hook) = conversation.as_ref()
             && !turn_cancel.is_cancelled()
-            && messages
-                .last()
-                .is_some_and(|m| m.role == MessageRole::User && !m.tool_results.is_empty())
+            && messages.last().is_some_and(|m| {
+                m.role == MessageRole::User && (!m.tool_results.is_empty() || staged_wake)
+            })
         {
             let destination = match &plan {
                 Some(plan) => &plan.targets()[cursor].provider,
@@ -1199,9 +1202,9 @@ async fn run_turn_body(
                 let mut carried: Option<super::tui_turn_lifecycle::CarriedRequest> = None;
                 if let Some(taken) = injection.as_mut()
                     && !turn_cancel.is_cancelled()
-                    && let Some(tail) = call_messages
-                        .last_mut()
-                        .filter(|m| m.role == MessageRole::User && !m.tool_results.is_empty())
+                    && let Some(tail) = call_messages.last_mut().filter(|m| {
+                        m.role == MessageRole::User && (!m.tool_results.is_empty() || staged_wake)
+                    })
                 {
                     carried = taken.onto_request(tail);
                 }
