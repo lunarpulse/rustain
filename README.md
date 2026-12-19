@@ -5,7 +5,7 @@
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](#license)
 [![Rust](https://img.shields.io/badge/rust-edition_2024-orange.svg)](Cargo.toml)
-[![Status](https://img.shields.io/badge/status-v1.0.0-green.svg)](#project-status--roadmap)
+[![Status](https://img.shields.io/badge/status-v1.0.1-green.svg)](#project-status--roadmap)
 
 Rustain is a standalone Rust terminal application. By default it's an AI coding
 agent — streaming responses, tool execution, collapsible content blocks,
@@ -614,7 +614,7 @@ stays confined to the workspace by the [sandbox](#sandbox)), and Plan
 
 ## Project status & roadmap
 
-**Status: v1.0.0.** The previous published release is v0.8.0. Epics 1–18 and 21 are closed in
+**Status: v1.0.1.** The previous published release is v1.0.0. Epics 1–18 and 21 are closed in
 the sprint ledger; Epics 19 (team journeys) and 20 (OAuth sign-in for the
 supported providers) are still open there for their remaining rows. The release
 assets carry the `self-update`, `relay-server`, `a2a`, `p2p`, `telegram`,
@@ -632,7 +632,8 @@ assets carry the `self-update`, `relay-server`, `a2a`, `p2p`, `telegram`,
 | **v0.6.0** | Slack channel (C-12) in the release assets: Socket Mode direct messages from allowlisted users, a `rustain init` channel step and attached adapter link health; startup sweep of orphaned session temp files (d-24b); the daemon child and service unit use the CLI-resolved `--profile` | Shipped |
 | **v0.7.0** | Signed release assets for Linux and macOS | Shipped |
 | **v0.8.0** | Confined default-off hooks, reasoning-effort controls across providers and surfaces, mid-turn steering, per-child spend allowances, loopback-only OAuth for MCP HTTP servers | Shipped |
-| **v1.0.0** | Hardening: containment and cost control; hooks on the TUI, ACP and daemon surfaces, syntax-highlighted code blocks, provider stream-completion fidelity (an incomplete reply is never reported as complete) | Current release |
+| **v1.0.0** | Hardening: containment and cost control; hooks on the TUI, ACP and daemon surfaces, syntax-highlighted code blocks, provider stream-completion fidelity (an incomplete reply is never reported as complete) | Shipped |
+| **v1.0.1** | Patch: on narrow terminals (80 columns) the status bar drops the reasoning-effort chip before it would hide the `^X menu` hint or the log badge; hosted CI runs only the release-anchoring lanes (default-off feature lanes run on manual dispatch) | Current release |
 | **v2.0** | Dynamic adapter loading, community hub | Planned |
 
 Detailed sprint tracking in
