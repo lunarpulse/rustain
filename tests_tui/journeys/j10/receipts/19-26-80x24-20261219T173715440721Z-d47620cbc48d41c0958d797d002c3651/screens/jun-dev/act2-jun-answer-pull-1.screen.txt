@@ -1,0 +1,24 @@
+┌Thread · sent · marcus-arch───────────────────────────────────────────────────┐
+│thread · marcus-arch · ri_GACUHbnLIyVe4rmUX6jODfIGUEHjFk-o                    │
+│  you          ri_GACUHbnLIyVe4rmUX6jODfIGUEHjFk-o                            │
+│      J10-CONSULT-BYTES publish() ordering fn publish() { show_card();        │
+│      persist_row(); } Should persist_row() come first? PAY-7 depends on it.  │
+│                                                                              │
+│  marcus-arch  rr_Fn73SZJ_udEUbGKKX3fxgV8QCzyPtSQs [defer 30m — reported      │
+│expectation]                                                                  │
+│      Busy — defer 30m                                                        │
+│                                                                              │
+│  marcus-arch  rr_RsemyzrVP054mw1oO3H6Mluwjl64SUTC                            │
+│      J10-ANSWER Persist before publishing; retain pending queue ownership.   │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│  [x] Retract                                                                 │
+│  [c] Copy  [/] Search  [v] Source  [PgUp/PgDn] Scroll  [Esc] Close           │
+└──────────────────────────────────────────────────────────────────────────────┘
+^X l Messages
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready                          log: 11
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

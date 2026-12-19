@@ -1,0 +1,24 @@
+│   1220260f32d04563c64259824dd06b7ce0f39536c7e404dd399412dd1c649e7e1f68 ·│
+│   task rustain-1797701937622770223-711b4f6fde4fd5a8 · task accepted and│
+│ ℹ Send · status_request · ● jun-dev delivered · ● yuki-dev delivered · ●│
+│   aisha-dev delivered│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220c64d428f1d76a4583a2b29ce3b8c734ea4f2538227d15db4561601adf69958b4 ·│
+│   task rustain-1797701976914954453-739eaf5e0a4c4524 · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220615a67dc5133d9722745e1ca515a6f65db59c0994d3aaa0c9ea9d02a74ef22c4 ·│
+│   task rustain-1797701976915345835-8c157adf2dc6f351 · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│                                 │
+│   task rustain-1797702009044325705-ca2237b5b7883e6a · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   12201fe6d5a867131bba943e9618b29822e5c2843da8f9bc722b32ee77d0e36c0ae4 ·│
+│   task rustain-1797702009044508527-0e290bba9e0f2596 · task accepted and│
+│ ℹ Distribution board · story_assignment│
+│   urgent-pay-8│
+│   attempted just now · 2 addressed│
+│     ● yuki-dev  delivered│
+Decisions 1
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready       Needs you (1) ^X q log: 37
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

@@ -1,0 +1,24 @@
+
+
+[terminal] You:
+┆  architecture_update ·
+┆  1220260f32d04563c64259824dd06b7ce0f39536c7e404dd399412dd1c649e7e1f68
+┆  # ADR-047: Peer consultation delivery
+┆
+┆  Status: accepted
+┆
+┆  Decision: Persist received peer rows before publishing live cards.
+┆
+┆  Evidence marker: ADR047-J10-PERSIST-BEFORE-PUBLISH
+┆  response: notify-and-wait · via individual — a2a-interaction.toml
+┆  notification: immediate · via individual — a2a-interaction.toml
+
+
+[terminal] ⤷ Assistant:
+[awaiting your response]
+
+Decisions 1
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready       Needs you (1) ^X q log: 33
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

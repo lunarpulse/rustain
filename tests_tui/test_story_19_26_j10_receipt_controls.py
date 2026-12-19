@@ -244,10 +244,88 @@ def test_duplicated_correlation_endpoint_pair_is_rejected(copy):
     assert any("correlation endpoint pairs differ from the pinned set" in p for p in problems), problems
 
 
-def test_story_list_with_a_wrong_holder_identity_is_rejected(copy):
+def test_story_list_with_a_wrong_holder_identity_is_rejected_from_the_event(copy):
     path, document = _persona(copy, "jun-dev")
-    row = next(x for x in document["beats"]["act1-holders"]["witnesses"] if x["key"] == "story_list_exact")
-    row["value"][1][3] = False
+    event = next(e for e in document["journal"]["recipient_item_received"] if "J10-HOLDERS" in e["content"])
+    member = next(x for x in event["stories"]["stories"] if x["holder"]["kind"] == "Member")
+    member["holder"]["peer"] = "1220" + "0" * 64
     _save(copy, "jun-dev", path, document)
     problems = J10.check_receipt(copy)
-    assert any(p.startswith("FAIL act1-holders:") and "story_list_exact" in p for p in problems), problems
+    assert any(p.startswith("FAIL act1-holders:") and "story_list_exact" in p and "retained artifacts" in p for p in problems), problems
+
+
+def test_decline_reply_event_removed_from_the_journal_is_rejected(copy):
+    path, document = _persona(copy, "sami-qa")
+    item = next(e["address"]["item"] for e in document["journal"]["recipient_item_received"] if "J10-RETRO" in e["content"])
+    rows = document["journal"]["recipient_item_replied"]
+    assert any(r["answers"] == item for r in rows)
+    document["journal"]["recipient_item_replied"] = [r for r in rows if r["answers"] != item]
+    _save(copy, "sami-qa", path, document)
+    problems = J10.check_receipt(copy)
+    assert any(p.startswith("FAIL res-retro:") and "decline_recorded_as_empty_human_decided_retro" in p
+               and "retained artifacts" in p for p in problems), problems
+
+
+def test_ack_row_hiding_extra_text_is_rejected_from_the_screen(copy):
+    screen = copy / "screens/lena-po/res-board-bottom.screen.txt"
+    text = screen.read_text()
+    assert "This report contains" in text
+    screen.write_text(text.replace("This report contains", "Time to acknowledge: median 99h \u00b7 400 acknowledgements \u00b7 2/3 members contributed\nThis report contains", 1))
+    problems = J10.check_receipt(copy)
+    assert any("report_region_has_no_extra_fields" in p for p in problems), problems
+
+
+def test_auto_send_text_cannot_be_emptied_and_must_name_this_item(copy):
+    path, document = _persona(copy, "tom-dev")
+    row = next(x for x in document["beats"]["act5-bug"]["witnesses"] if x["key"] == "recipient_sees_auto_sent_mark")
+    row["expect"]["arg"] = []
+    _save(copy, "tom-dev", path, document)
+    assert any("pinned kind, predicate or derivation" in p for p in J10.check_receipt(copy))
+    path, document = _persona(copy, "tom-dev")
+    row = next(x for x in document["beats"]["act5-bug"]["witnesses"] if x["key"] == "recipient_sees_auto_sent_mark")
+    row["expect"]["arg"] = ["[auto-sent]", "Received. Reviewing."]
+    _save(copy, "tom-dev", path, document)
+    (copy / "screens/tom-dev/act5-tom-auto-sent.screen.txt").write_text("[auto-sent]\nReceived. Reviewing. Open: /team view ri_some_other_item\n")
+    problems = J10.check_receipt(copy)
+    assert any(p.startswith("FAIL act5-bug:") and "auto_sent_mark_names_this_item" in p for p in problems), problems
+
+
+def test_painted_claim_without_a_designated_screen_is_rejected(copy):
+    path, document = _persona(copy, "lena-po")
+    row = next(x for x in document["beats"]["act4-status"]["witnesses"] if x["key"] == "report_labels_each_member_source")
+    row["screens"] = []
+    _save(copy, "lena-po", path, document)
+    assert any("act4-status" in p and "pinned kind, predicate or derivation" in p for p in J10.check_receipt(copy))
+
+
+def test_preview_with_an_extra_quoted_row_is_not_the_approved_body():
+    body = "line one\nline two wraps\nacross rows"
+    screens = ["\n".join(["\u250c frame", "\u2502\u2502 line one", "\u2502\u2502 line two wraps", "\u2502\u2502 across rows"]),]
+    assert J10.reviewed_body(screens) == "lineonelinetwowrapsacrossrows"
+    screens = ["\n".join(["\u2502\u2502 Do not approve", "\u2502\u2502 line one", "\u2502\u2502 line two wraps", "\u2502\u2502 across rows"])]
+    assert J10.reviewed_body(screens) != "lineonelinetwowrapsacrossrows"
+    assert J10.reviewed_body(["\u2502\u2502 line one\n\u2502\u2502 line two", "\u2502\u2502 line two\n\u2502\u2502 wraps"]) == "lineonelinetwowraps"
+
+
+def test_policy_decision_must_join_the_delivered_task(copy):
+    path, document = _persona(copy, "tom-dev")
+    for event in document["journal"]["peer_interaction_surfaced"]:
+        if event["provenance"]["message_type"] == "design_update":
+            event["peer"] = "1220" + "f" * 64
+    _save(copy, "tom-dev", path, document)
+    problems = J10.check_receipt(copy)
+    assert any(p.startswith("FAIL act7-policy:") and "loosening_does_not_defeat_floor" in p and "retained artifacts" in p for p in problems), problems
+
+
+def test_carried_checkpoints_digest_is_pinned(copy):
+    index_path = copy / "index.json"
+    index = json.loads(index_path.read_text())
+    index["carried_witnesses"]["conflict"]["checkpoints_sha256"] = "0" * 64
+    index_path.write_text(json.dumps(index, indent=2) + "\n")
+    assert any("act3-carried-conflict" in p and "pinned" in p for p in J10.check_receipt(copy))
+
+
+def test_verdict_claims_no_unattested_build_revision(copy):
+    index = json.loads((copy / "index.json").read_text())
+    assert index["binary"]["build_provenance"] == {"attested_revision": None, "verified": False}
+    assert not any("built from the recorded revision" in line for line in index["verdict"]["unsupported"])

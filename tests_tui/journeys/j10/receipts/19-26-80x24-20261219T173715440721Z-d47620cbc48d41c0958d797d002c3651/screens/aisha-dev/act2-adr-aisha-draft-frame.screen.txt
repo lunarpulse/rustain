@@ -1,0 +1,24 @@
+┌ Decision: Recipient draft ───────────────────────────────────────────────────┐
+│Needs you › Recipient draft marcus-arch | 1 pending                           │
+│architecture_update · marcus-arch                                             │
+│Principal:                                                                    │
+│1220260f32d04563c64259824dd06b7ce0f39536c7e404dd399412dd1c649e7e1f68          │
+│Peer draft: Draft: ADR-047 noted; no objection.                               │
+│[y] Approve  [e] Edit  [n] Reject  [w] My own  [v] View item                  │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+Decisions 1
+ (daemon) │ attached │ Normal │ ↑30 ↓22 │ Ready       Needs you (1) ^X q log: 15
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

@@ -1,0 +1,24 @@
+│   rustain-1797701862671047187-3d8379274e741b29 · received│
+│     ✓ jun-dev      acknowledged│
+│       item ri_wMVD9tHWWt45VRqYxlFyKTlI0TLnKwyT · arrival 1 · task│
+│   rustain-1797701862671250327-9f71d87f1abc67e2 · acknowledged│
+│     ● aisha-dev    delivered│
+│       item ri_t5AHVrwVfdIDcUf3-eEJZ3r0xkMARTxm · arrival 1 · task│
+│   rustain-1797701862671338983-8d32ded3a2262090 · received · 1 replies│
+│     ● tom-dev      delivered│
+│       item ri_plpYHJnkYqd3DQX5hlLejzPNC9YEOQZm · arrival 1 · task│
+│   rustain-1797701862671424913-7a9c56f652cce4a9 · received│
+│     ● yuki-dev     delivered│
+│       item ri_1yddLACjHMJMRCbdL1ASIcYSAekKGU6a · arrival 1 · task│
+│   rustain-1797701862671503660-49a126c6eddb1e29 · received│
+│     ✓ nina-ux      acknowledged│
+│       item ri_IS3GxYqWJ7kLmXLC51WTc9bHc7KPfTDa · arrival 1 · task│
+│   rustain-1797701862671580504-a644a6dd656d6209 · acknowledged│
+│     ● sami-qa      delivered│
+│       item ri_ycYhkheAjOXOP0V8-pvjeUy1t_xjaKJp · arrival 1 · task│
+│   rustain-1797701862671671635-fbf6a82b6c8dc516 · received│
+^X l Messages
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready      ^X d detach log: 19 ^X menu
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

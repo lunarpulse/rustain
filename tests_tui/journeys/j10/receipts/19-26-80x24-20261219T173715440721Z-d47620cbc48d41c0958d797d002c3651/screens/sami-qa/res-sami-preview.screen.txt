@@ -1,0 +1,24 @@
+┌Thread · retro_request────────────────────────────────────────────────────────┐
+│  item actions · ri_2nTAEqUEdAM9AmzEoTAelEHEd3-tV0A4                          │
+│  retro_request                                                               │
+│  retro_request · lena-po                                                     │
+│  received thread · lena-po · ri_2nTAEqUEdAM9AmzEoTAelEHEd3-tV0A4             │
+│  Context received: 1 text body · 82 bytes                                    │
+│      J10-RETRO sprint-7: share only what you choose; redactions and declines │
+│      are final.                                                              │
+│                                                                              │
+│  ri_2nTAEqUEdAM9AmzEoTAelEHEd3-tV0A4 · received [agent-composed]             │
+│  Shares (last 14 days):                                                      │
+│  [1] received items: story_assignment 2                                      │
+│  [2] reply times: none                                                       │
+│  [3] acknowledgement times: none                                             │
+│  [r] Respond  [b] Busy — defer 30m  [s] Share  [1-3] Leave out  [n] Decline  │
+│  [u] Use as context                                                          │
+│  [Tab] Response  [c] Copy  [/] Search  [v] Source  [PgUp/PgDn] Scroll  [Esc] │
+│  Close                                                                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+Decisions 1
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready       Needs you (1) ^X q log: 14
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

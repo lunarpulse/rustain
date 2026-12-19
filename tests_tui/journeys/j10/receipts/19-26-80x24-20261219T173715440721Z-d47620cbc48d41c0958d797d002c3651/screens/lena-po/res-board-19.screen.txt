@@ -1,0 +1,24 @@
+[terminal] You:
+J10-L8-RETRO
+
+
+
+[terminal]
+│ The retrospective request is a draft awaiting your decision.
+│
+│
+
+
+│ ℹ Team interaction policy│
+│   Response mode: notify-and-wait│
+│   Notification urgency: immediate│
+│   Peers:│
+│   - aisha-dev│
+│   (122011de1b8225de776078aa86bed008090aaca199a9dba296d2ef1c6fc01c3f13bf):│
+│   not granted│
+│   - jun-dev│
+^X l Messages
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready      ^X d detach log: 59 ^X menu
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

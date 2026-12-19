@@ -1,0 +1,24 @@
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220615a67dc5133d9722745e1ca515a6f65db59c0994d3aaa0c9ea9d02a74ef22c4 ·│
+│   task rustain-1797701976915345835-8c157adf2dc6f351 · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   122011de1b8225de776078aa86bed008090aaca199a9dba296d2ef1c6fc01c3f13bf ·│
+│   task rustain-1797701976915464146-16d8bebcfe51724b · task accepted and│
+│ ℹ Distribution board · status_request│
+│   attempted just now · 3 addressed│
+│     jun-dev     PAY-7 acknowledged│
+│                 Source: manually shared (jun-dev's policy:│
+│                 status) [agent-composed]│
+│     yuki-dev    PAY-9│
+│                 (limited detail — yuki-dev shares minimal)│
+│                 Source: manually shared (yuki-dev's policy:│
+│                 minimal) [agent-composed]│
+│     aisha-dev   no status shared│
+│                 Source: —│
+│   ℹ Each status is sourced per member's sharing policy. Detail level varies│
+│   by member preference.│
+Decisions 1
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready       Needs you (1) ^X q log: 30
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

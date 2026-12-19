@@ -10,7 +10,8 @@
           "expect": {
             "op": "true"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "lena-po",
@@ -19,7 +20,8 @@
           "expect": {
             "op": "true"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "lena-po",
@@ -37,7 +39,8 @@
               "sami-qa"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "lena-po",
@@ -51,16 +54,21 @@
               1
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "lena-po",
           "key": "status_lists_late_peer",
           "kind": "painted",
           "expect": {
-            "op": "true"
+            "op": "contains",
+            "arg": "- marcus-arch ("
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "lena-po/lena-status-*"
+          ]
         },
         {
           "persona": "marcus-arch",
@@ -69,7 +77,8 @@
           "expect": {
             "op": "equals"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "marcus-arch",
@@ -79,7 +88,8 @@
             "op": "count",
             "arg": 0
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "marcus-arch",
@@ -97,7 +107,8 @@
                 0
               ]
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "marcus-arch",
@@ -112,7 +123,8 @@
               "event": "recipient_item_received",
               "contains": "J10-ACT1-STORY-LIST"
             }
-          }
+          },
+          "screens": []
         }
       ],
       "negatives": []
@@ -130,7 +142,8 @@
               "human-decided"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "aisha-dev",
@@ -140,7 +153,8 @@
             "op": "equals",
             "arg": "J10-ACT1-STORY-LIST sprint-7 distribution\nPAY-7 payment timeout: jun-dev\nPAY-8 refund webhook: tom-dev\nPAY-9 ledger export: yuki-dev\nPAY-10 receipt email: aisha-dev\nUX-3 checkout copy: nina-ux\nQA-2 regression pack: sami-qa\nAcknowledge receipt; verdict replies carry your decision."
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "jun-dev",
@@ -153,7 +167,8 @@
               "human-decided"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "jun-dev",
@@ -163,7 +178,8 @@
             "op": "equals",
             "arg": "J10-ACT1-STORY-LIST sprint-7 distribution\nPAY-7 payment timeout: jun-dev\nPAY-8 refund webhook: tom-dev\nPAY-9 ledger export: yuki-dev\nPAY-10 receipt email: aisha-dev\nUX-3 checkout copy: nina-ux\nQA-2 regression pack: sami-qa\nAcknowledge receipt; verdict replies carry your decision."
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "lena-po",
@@ -181,7 +197,8 @@
               "sami-qa"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "lena-po",
@@ -214,16 +231,27 @@
             "delivery": {
               "body_sha256": "339d37269597c94940f7529e7d679d3707b46bf27a9a40d4950991bc119d9dc4"
             }
-          }
+          },
+          "screens": [
+            "lena-po/act1-proposal"
+          ]
         },
         {
           "persona": "lena-po",
           "key": "painted_proposal_exact_recipients",
           "kind": "painted",
           "expect": {
-            "op": "true"
+            "op": "contains_all",
+            "arg": [
+              "To: marcus-arch, jun-dev, aisha-dev, tom-dev, yuki-dev, nina-ux, sami-qa",
+              "Type: story_assignment",
+              "Nothing has been sent"
+            ]
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "lena-po/act1-proposal"
+          ]
         },
         {
           "persona": "marcus-arch",
@@ -236,7 +264,8 @@
               "human-decided"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "marcus-arch",
@@ -246,7 +275,8 @@
             "op": "equals",
             "arg": "J10-ACT1-STORY-LIST sprint-7 distribution\nPAY-7 payment timeout: jun-dev\nPAY-8 refund webhook: tom-dev\nPAY-9 ledger export: yuki-dev\nPAY-10 receipt email: aisha-dev\nUX-3 checkout copy: nina-ux\nQA-2 regression pack: sami-qa\nAcknowledge receipt; verdict replies carry your decision."
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "nina-ux",
@@ -259,7 +289,8 @@
               "human-decided"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "nina-ux",
@@ -269,7 +300,8 @@
             "op": "equals",
             "arg": "J10-ACT1-STORY-LIST sprint-7 distribution\nPAY-7 payment timeout: jun-dev\nPAY-8 refund webhook: tom-dev\nPAY-9 ledger export: yuki-dev\nPAY-10 receipt email: aisha-dev\nUX-3 checkout copy: nina-ux\nQA-2 regression pack: sami-qa\nAcknowledge receipt; verdict replies carry your decision."
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "sami-qa",
@@ -282,7 +314,8 @@
               "human-decided"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "sami-qa",
@@ -292,7 +325,8 @@
             "op": "equals",
             "arg": "J10-ACT1-STORY-LIST sprint-7 distribution\nPAY-7 payment timeout: jun-dev\nPAY-8 refund webhook: tom-dev\nPAY-9 ledger export: yuki-dev\nPAY-10 receipt email: aisha-dev\nUX-3 checkout copy: nina-ux\nQA-2 regression pack: sami-qa\nAcknowledge receipt; verdict replies carry your decision."
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "tom-dev",
@@ -305,7 +339,8 @@
               "human-decided"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "tom-dev",
@@ -315,7 +350,8 @@
             "op": "equals",
             "arg": "J10-ACT1-STORY-LIST sprint-7 distribution\nPAY-7 payment timeout: jun-dev\nPAY-8 refund webhook: tom-dev\nPAY-9 ledger export: yuki-dev\nPAY-10 receipt email: aisha-dev\nUX-3 checkout copy: nina-ux\nQA-2 regression pack: sami-qa\nAcknowledge receipt; verdict replies carry your decision."
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "yuki-dev",
@@ -328,7 +364,8 @@
               "human-decided"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "yuki-dev",
@@ -338,7 +375,8 @@
             "op": "equals",
             "arg": "J10-ACT1-STORY-LIST sprint-7 distribution\nPAY-7 payment timeout: jun-dev\nPAY-8 refund webhook: tom-dev\nPAY-9 ledger export: yuki-dev\nPAY-10 receipt email: aisha-dev\nUX-3 checkout copy: nina-ux\nQA-2 regression pack: sami-qa\nAcknowledge receipt; verdict replies carry your decision."
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         }
       ],
       "negatives": [
@@ -350,7 +388,8 @@
             "op": "count",
             "arg": 0
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         }
       ]
     },
@@ -401,7 +440,12 @@
               ]
             ]
           },
-          "derive": null
+          "derive": {
+            "story_list": {
+              "marker": "J10-HOLDERS"
+            }
+          },
+          "screens": []
         },
         {
           "persona": "jun-dev",
@@ -448,7 +492,12 @@
               ]
             ]
           },
-          "derive": null
+          "derive": {
+            "story_list": {
+              "marker": "J10-HOLDERS"
+            }
+          },
+          "screens": []
         },
         {
           "persona": "lena-po",
@@ -479,7 +528,8 @@
             "delivery": {
               "body_sha256": "d0c69bc32f560043fa37b40b62a138c099349c28a4e4eb30ccb0e746307fae12"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "nina-ux",
@@ -526,7 +576,12 @@
               ]
             ]
           },
-          "derive": null
+          "derive": {
+            "story_list": {
+              "marker": "J10-HOLDERS"
+            }
+          },
+          "screens": []
         },
         {
           "persona": "sami-qa",
@@ -573,7 +628,12 @@
               ]
             ]
           },
-          "derive": null
+          "derive": {
+            "story_list": {
+              "marker": "J10-HOLDERS"
+            }
+          },
+          "screens": []
         },
         {
           "persona": "tom-dev",
@@ -620,7 +680,12 @@
               ]
             ]
           },
-          "derive": null
+          "derive": {
+            "story_list": {
+              "marker": "J10-HOLDERS"
+            }
+          },
+          "screens": []
         },
         {
           "persona": "yuki-dev",
@@ -667,7 +732,12 @@
               ]
             ]
           },
-          "derive": null
+          "derive": {
+            "story_list": {
+              "marker": "J10-HOLDERS"
+            }
+          },
+          "screens": []
         }
       ],
       "negatives": [
@@ -679,7 +749,8 @@
             "op": "count",
             "arg": 0
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         }
       ]
     },
@@ -693,7 +764,8 @@
             "op": "count",
             "arg": 1
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "jun-dev",
@@ -702,7 +774,8 @@
           "expect": {
             "op": "nonempty"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "lena-po",
@@ -715,7 +788,14 @@
               "nina-ux"
             ]
           },
-          "derive": null
+          "derive": {
+            "board": {
+              "what": "acked"
+            }
+          },
+          "screens": [
+            "lena-po/act1-board-*"
+          ]
         },
         {
           "persona": "lena-po",
@@ -724,7 +804,16 @@
           "expect": {
             "op": "nonempty"
           },
-          "derive": null
+          "derive": {
+            "board": {
+              "what": "item",
+              "alias": "jun-dev",
+              "must_equal_value": true
+            }
+          },
+          "screens": [
+            "lena-po/act1-board-*"
+          ]
         },
         {
           "persona": "lena-po",
@@ -733,16 +822,16 @@
           "expect": {
             "op": "nonempty"
           },
-          "derive": null
-        },
-        {
-          "persona": "lena-po",
-          "key": "board_items",
-          "kind": "painted",
-          "expect": {
-            "op": "equals"
+          "derive": {
+            "board": {
+              "what": "item",
+              "alias": "nina-ux",
+              "must_equal_value": true
+            }
           },
-          "derive": null
+          "screens": [
+            "lena-po/act1-board-*"
+          ]
         },
         {
           "persona": "nina-ux",
@@ -752,7 +841,8 @@
             "op": "count",
             "arg": 1
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "nina-ux",
@@ -761,16 +851,41 @@
           "expect": {
             "op": "nonempty"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "tom-dev",
-          "key": "auto_sent_mark_painted_on_this_item",
+          "key": "auto_sent_mark_names_this_item",
           "kind": "painted",
           "expect": {
-            "op": "contains_all"
+            "op": "true"
           },
-          "derive": null
+          "derive": {
+            "screen_has_item": {
+              "marker": "J10-HOLDERS",
+              "prefix": "/team view "
+            }
+          },
+          "screens": [
+            "tom-dev/act1-tom-auto-sent"
+          ]
+        },
+        {
+          "persona": "tom-dev",
+          "key": "auto_sent_mark_painted",
+          "kind": "painted",
+          "expect": {
+            "op": "contains_all",
+            "arg": [
+              "[auto-sent]",
+              "Received. Reviewing."
+            ]
+          },
+          "derive": null,
+          "screens": [
+            "tom-dev/act1-tom-auto-sent"
+          ]
         }
       ],
       "negatives": [
@@ -782,7 +897,14 @@
             "op": "equals",
             "arg": []
           },
-          "derive": null
+          "derive": {
+            "board": {
+              "what": "inferred_acks"
+            }
+          },
+          "screens": [
+            "lena-po/act1-board-*"
+          ]
         },
         {
           "persona": "tom-dev",
@@ -792,7 +914,8 @@
             "op": "count",
             "arg": 0
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         }
       ]
     },
@@ -808,7 +931,10 @@
               "marcus-arch"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "jun-dev/act2-consult-proposal"
+          ]
         },
         {
           "persona": "jun-dev",
@@ -829,7 +955,8 @@
             "delivery": {
               "body_sha256": "0531e7a5d42331136faf277fc166777f0fd53a530218a14d479dd42e940b630c"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "marcus-arch",
@@ -842,7 +969,8 @@
               "human-decided"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "marcus-arch",
@@ -852,7 +980,8 @@
             "op": "equals",
             "arg": "J10-CONSULT-BYTES publish() ordering\nfn publish() { show_card(); persist_row(); }\nShould persist_row() come first? PAY-7 depends on it."
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         }
       ],
       "negatives": [
@@ -869,7 +998,8 @@
               "event": "recipient_item_received",
               "contains": "J10-CONSULT-BYTES"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "lena-po",
@@ -884,7 +1014,8 @@
               "event": "recipient_item_received",
               "contains": "J10-CONSULT-BYTES"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "nina-ux",
@@ -899,7 +1030,8 @@
               "event": "recipient_item_received",
               "contains": "J10-CONSULT-BYTES"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "sami-qa",
@@ -914,7 +1046,8 @@
               "event": "recipient_item_received",
               "contains": "J10-CONSULT-BYTES"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "tom-dev",
@@ -929,7 +1062,8 @@
               "event": "recipient_item_received",
               "contains": "J10-CONSULT-BYTES"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "yuki-dev",
@@ -944,7 +1078,8 @@
               "event": "recipient_item_received",
               "contains": "J10-CONSULT-BYTES"
             }
-          }
+          },
+          "screens": []
         }
       ]
     },
@@ -957,7 +1092,10 @@
           "expect": {
             "op": "true"
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "jun-dev/act2-jun-busy-pull-initial"
+          ]
         },
         {
           "persona": "marcus-arch",
@@ -973,7 +1111,8 @@
               "human-written"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         }
       ],
       "negatives": []
@@ -987,7 +1126,10 @@
           "expect": {
             "op": "true"
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "jun-dev/act2-jun-answer-pull-initial"
+          ]
         },
         {
           "persona": "jun-dev",
@@ -996,7 +1138,10 @@
           "expect": {
             "op": "nonempty"
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "jun-dev/act2-jun-answer-pull-initial"
+          ]
         },
         {
           "persona": "marcus-arch",
@@ -1005,7 +1150,8 @@
           "expect": {
             "op": "nonempty"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "marcus-arch",
@@ -1019,7 +1165,8 @@
               "human-decided"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         }
       ],
       "negatives": []
@@ -1037,16 +1184,24 @@
               true
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "marcus-arch",
           "key": "permission_painted_before_write",
           "kind": "painted",
           "expect": {
-            "op": "true"
+            "op": "contains_all",
+            "arg": [
+              "Write",
+              "file_path: ADR-047.md"
+            ]
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "marcus-arch/act2-write-permission"
+          ]
         },
         {
           "persona": "marcus-arch",
@@ -1059,7 +1214,8 @@
               true
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         }
       ],
       "negatives": [
@@ -1070,7 +1226,10 @@
           "expect": {
             "op": "true"
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "marcus-arch/act2-write-permission"
+          ]
         }
       ]
     },
@@ -1087,7 +1246,8 @@
               "human-decided"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "aisha-dev",
@@ -1097,7 +1257,8 @@
             "op": "equals",
             "arg": "# ADR-047: Peer consultation delivery\n\nStatus: accepted\n\nDecision: Persist received peer rows before publishing live cards.\n\nEvidence marker: ADR047-J10-PERSIST-BEFORE-PUBLISH"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "jun-dev",
@@ -1110,7 +1271,8 @@
               "human-decided"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "jun-dev",
@@ -1120,7 +1282,8 @@
             "op": "equals",
             "arg": "# ADR-047: Peer consultation delivery\n\nStatus: accepted\n\nDecision: Persist received peer rows before publishing live cards.\n\nEvidence marker: ADR047-J10-PERSIST-BEFORE-PUBLISH"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "lena-po",
@@ -1133,7 +1296,8 @@
               "human-decided"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "lena-po",
@@ -1143,7 +1307,8 @@
             "op": "equals",
             "arg": "# ADR-047: Peer consultation delivery\n\nStatus: accepted\n\nDecision: Persist received peer rows before publishing live cards.\n\nEvidence marker: ADR047-J10-PERSIST-BEFORE-PUBLISH"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "marcus-arch",
@@ -1168,7 +1333,8 @@
             "delivery": {
               "body_sha256": "182b19d4b962c71ba988ddbf8ebf2adf1fdf51987897f24e938ee9db3d9b8fb8"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "marcus-arch",
@@ -1182,7 +1348,10 @@
               "aisha-dev"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "marcus-arch/act2-adr-proposal"
+          ]
         }
       ],
       "negatives": [
@@ -1194,7 +1363,8 @@
             "op": "equals",
             "arg": false
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "nina-ux",
@@ -1209,7 +1379,8 @@
               "event": "recipient_item_received",
               "contains": "ADR047-J10-PERSIST-BEFORE-PUBLISH"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "sami-qa",
@@ -1224,7 +1395,8 @@
               "event": "recipient_item_received",
               "contains": "ADR047-J10-PERSIST-BEFORE-PUBLISH"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "tom-dev",
@@ -1239,7 +1411,8 @@
               "event": "recipient_item_received",
               "contains": "ADR047-J10-PERSIST-BEFORE-PUBLISH"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "yuki-dev",
@@ -1254,7 +1427,8 @@
               "event": "recipient_item_received",
               "contains": "ADR047-J10-PERSIST-BEFORE-PUBLISH"
             }
-          }
+          },
+          "screens": []
         }
       ]
     },
@@ -1273,7 +1447,8 @@
               ]
             }
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "jun-dev",
@@ -1283,7 +1458,8 @@
             "op": "equals",
             "arg": "nina-ux"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "nina-ux",
@@ -1296,7 +1472,8 @@
               "tom-dev"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "nina-ux",
@@ -1319,7 +1496,8 @@
             "delivery": {
               "body_sha256": "b3108e472ef407712d38b4214d2f18db534f37e2cdfda9ff768943fe9964fb43"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "tom-dev",
@@ -1329,7 +1507,10 @@
             "op": "contains",
             "arg": "nina-ux selected you for story PAY-8"
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "tom-dev/act3-tom-draft-frame"
+          ]
         },
         {
           "persona": "tom-dev",
@@ -1344,7 +1525,8 @@
               ]
             }
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "tom-dev",
@@ -1354,7 +1536,8 @@
             "op": "equals",
             "arg": "nina-ux"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         }
       ],
       "negatives": [
@@ -1371,7 +1554,8 @@
               "event": "recipient_item_received",
               "contains": "J10-DESIGN"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "lena-po",
@@ -1386,7 +1570,8 @@
               "event": "recipient_item_received",
               "contains": "J10-DESIGN"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "marcus-arch",
@@ -1401,7 +1586,8 @@
               "event": "recipient_item_received",
               "contains": "J10-DESIGN"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "sami-qa",
@@ -1416,7 +1602,8 @@
               "event": "recipient_item_received",
               "contains": "J10-DESIGN"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "yuki-dev",
@@ -1431,7 +1618,8 @@
               "event": "recipient_item_received",
               "contains": "J10-DESIGN"
             }
-          }
+          },
+          "screens": []
         }
       ]
     },
@@ -1448,7 +1636,8 @@
               true
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "jun-dev",
@@ -1469,7 +1658,8 @@
             "delivery": {
               "body_sha256": "fd1795fc4fed5885f2dc0e0b480901589e6e0da8890305264c2f09fd2367c7a1"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "marcus-arch",
@@ -1482,7 +1672,8 @@
               "human-decided"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "marcus-arch",
@@ -1492,7 +1683,8 @@
             "op": "equals",
             "arg": "J10-CONFLICT-BYTES Nina's design update shows the card before the row is saved.\nADR-047 says persist first. Which wins for PAY-7?"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         }
       ],
       "negatives": []
@@ -1506,7 +1698,8 @@
           "expect": {
             "op": "nonempty"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "lena-po",
@@ -1519,7 +1712,8 @@
               true
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         }
       ],
       "negatives": []
@@ -1534,7 +1728,8 @@
             "op": "equals",
             "arg": "No status shared."
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "aisha-dev",
@@ -1546,7 +1741,8 @@
               "stories": []
             }
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "aisha-dev",
@@ -1556,7 +1752,8 @@
             "op": "equals",
             "arg": "J10-STATUS sprint-7: what is your status on your stories?"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "jun-dev",
@@ -1566,7 +1763,8 @@
             "op": "equals",
             "arg": "J10-STATUS sprint-7: what is your status on your stories?"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "jun-dev",
@@ -1584,7 +1782,8 @@
               ]
             }
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "lena-po",
@@ -1609,7 +1808,8 @@
             "delivery": {
               "body_sha256": "0c6b6b26d0f32a5942964459bb45107ae57d2079881e8544978fe47738f152f5"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "lena-po",
@@ -1625,7 +1825,10 @@
               "aisha-dev no status shared"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "lena-po/act4-board-bottom"
+          ]
         },
         {
           "persona": "yuki-dev",
@@ -1642,7 +1845,8 @@
               ]
             }
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "yuki-dev",
@@ -1652,7 +1856,8 @@
             "op": "equals",
             "arg": "J10-STATUS sprint-7: what is your status on your stories?"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         }
       ],
       "negatives": [
@@ -1662,9 +1867,12 @@
           "kind": "painted",
           "expect": {
             "op": "absent",
-            "arg": "received"
+            "arg": "yuki-dev PAY-9 received"
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "lena-po/act4-board-bottom"
+          ]
         },
         {
           "persona": "marcus-arch",
@@ -1679,7 +1887,8 @@
               "event": "recipient_item_received",
               "contains": "J10-STATUS"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "nina-ux",
@@ -1694,7 +1903,8 @@
               "event": "recipient_item_received",
               "contains": "J10-STATUS"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "sami-qa",
@@ -1709,7 +1919,8 @@
               "event": "recipient_item_received",
               "contains": "J10-STATUS"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "tom-dev",
@@ -1724,7 +1935,8 @@
               "event": "recipient_item_received",
               "contains": "J10-STATUS"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "yuki-dev",
@@ -1734,7 +1946,8 @@
             "op": "absent",
             "arg": "state"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         }
       ]
     },
@@ -1759,7 +1972,25 @@
             "delivery": {
               "body_sha256": "4d11adbaab1764e117528b4bb413da05fc48d4ca2567bc9cd041759f2f412f58"
             }
-          }
+          },
+          "screens": []
+        },
+        {
+          "persona": "tom-dev",
+          "key": "auto_sent_mark_names_this_item",
+          "kind": "painted",
+          "expect": {
+            "op": "true"
+          },
+          "derive": {
+            "screen_has_item": {
+              "marker": "J10-BUG",
+              "prefix": "/team view "
+            }
+          },
+          "screens": [
+            "tom-dev/act5-tom-auto-sent"
+          ]
         },
         {
           "persona": "tom-dev",
@@ -1769,16 +2000,24 @@
             "op": "equals",
             "arg": "J10-BUG PAY-8: refund webhook retries twice on 504.\nExpected: single refund. Observed: two ledger rows."
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "tom-dev",
-          "key": "recipient_sees_auto_sent_mark_on_this_item",
+          "key": "recipient_sees_auto_sent_mark",
           "kind": "painted",
           "expect": {
-            "op": "contains_all"
+            "op": "contains_all",
+            "arg": [
+              "[auto-sent]",
+              "Received. Reviewing."
+            ]
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "tom-dev/act5-tom-auto-sent"
+          ]
         }
       ],
       "negatives": [
@@ -1790,7 +2029,8 @@
             "op": "count",
             "arg": 0
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         }
       ]
     },
@@ -1803,7 +2043,10 @@
           "expect": {
             "op": "true"
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "sami-qa/act5-sami-pull-initial"
+          ]
         },
         {
           "persona": "sami-qa",
@@ -1812,7 +2055,10 @@
           "expect": {
             "op": "nonempty"
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "sami-qa/act5-sami-pull-initial"
+          ]
         },
         {
           "persona": "tom-dev",
@@ -1826,7 +2072,8 @@
               "human-decided"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "tom-dev",
@@ -1835,7 +2082,8 @@
           "expect": {
             "op": "nonempty"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         }
       ],
       "negatives": []
@@ -1853,7 +2101,10 @@
               "there is no un-retract"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "sami-qa/act5-retract-confirm"
+          ]
         },
         {
           "persona": "tom-dev",
@@ -1863,7 +2114,8 @@
             "op": "count",
             "arg": 1
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "tom-dev",
@@ -1876,7 +2128,10 @@
               "retract"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "tom-dev/act5-tom-retracted-view"
+          ]
         },
         {
           "persona": "tom-dev",
@@ -1886,7 +2141,8 @@
             "op": "count",
             "arg": 1
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         }
       ],
       "negatives": []
@@ -1900,7 +2156,15 @@
           "expect": {
             "op": "equals"
           },
-          "derive": null
+          "derive": {
+            "board": {
+              "what": "replies",
+              "must_equal_value": true
+            }
+          },
+          "screens": [
+            "lena-po/act6-board-*"
+          ]
         },
         {
           "persona": "lena-po",
@@ -1909,7 +2173,16 @@
           "expect": {
             "op": "nonempty"
           },
-          "derive": null
+          "derive": {
+            "board": {
+              "what": "item",
+              "alias": "tom-dev",
+              "must_equal_value": true
+            }
+          },
+          "screens": [
+            "lena-po/act6-board-*"
+          ]
         },
         {
           "persona": "lena-po",
@@ -1918,7 +2191,16 @@
           "expect": {
             "op": "nonempty"
           },
-          "derive": null
+          "derive": {
+            "board": {
+              "what": "item",
+              "alias": "yuki-dev",
+              "must_equal_value": true
+            }
+          },
+          "screens": [
+            "lena-po/act6-board-*"
+          ]
         },
         {
           "persona": "lena-po",
@@ -1941,7 +2223,8 @@
             "delivery": {
               "body_sha256": "4a0826bf69aa9e1f16ad082765c0eb35a4968ad877413eff0c27d6b28b04e782"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "lena-po",
@@ -1954,7 +2237,8 @@
               "tom-dev"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "lena-po",
@@ -1963,7 +2247,10 @@
           "expect": {
             "op": "true"
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "lena-po/act6-lena-pull-tom-dev-initial"
+          ]
         },
         {
           "persona": "lena-po",
@@ -1972,7 +2259,10 @@
           "expect": {
             "op": "true"
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "lena-po/act6-lena-pull-yuki-dev-initial"
+          ]
         },
         {
           "persona": "tom-dev",
@@ -1987,7 +2277,8 @@
               "J10-CONCERN PAY-8 hand-off drops the retry fix context."
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "tom-dev",
@@ -1996,7 +2287,8 @@
           "expect": {
             "op": "nonempty"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "tom-dev",
@@ -2005,7 +2297,8 @@
           "expect": {
             "op": "equals"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "yuki-dev",
@@ -2021,7 +2314,8 @@
               "human-written"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "yuki-dev",
@@ -2038,7 +2332,8 @@
               ]
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "yuki-dev",
@@ -2047,7 +2342,8 @@
           "expect": {
             "op": "nonempty"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         }
       ],
       "negatives": [
@@ -2064,7 +2360,8 @@
               "event": "recipient_item_received",
               "contains": "J10-URGENT"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "jun-dev",
@@ -2079,7 +2376,8 @@
               "event": "recipient_item_received",
               "contains": "J10-URGENT"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "marcus-arch",
@@ -2094,7 +2392,8 @@
               "event": "recipient_item_received",
               "contains": "J10-URGENT"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "nina-ux",
@@ -2109,7 +2408,8 @@
               "event": "recipient_item_received",
               "contains": "J10-URGENT"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "sami-qa",
@@ -2124,7 +2424,8 @@
               "event": "recipient_item_received",
               "contains": "J10-URGENT"
             }
-          }
+          },
+          "screens": []
         }
       ]
     },
@@ -2143,7 +2444,8 @@
               ]
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "jun-dev",
@@ -2153,7 +2455,8 @@
             "op": "count",
             "arg": 1
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "lena-po",
@@ -2174,7 +2477,8 @@
             "delivery": {
               "body_sha256": "9376d779bf9c9944a0559628357260781d65918b8a915cb836b697bb9dc05c26"
             }
-          }
+          },
+          "screens": []
         }
       ],
       "negatives": [
@@ -2191,7 +2495,8 @@
               "event": "recipient_item_received",
               "contains": "J10-DEFER"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "marcus-arch",
@@ -2206,7 +2511,8 @@
               "event": "recipient_item_received",
               "contains": "J10-DEFER"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "nina-ux",
@@ -2221,7 +2527,8 @@
               "event": "recipient_item_received",
               "contains": "J10-DEFER"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "sami-qa",
@@ -2236,7 +2543,8 @@
               "event": "recipient_item_received",
               "contains": "J10-DEFER"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "tom-dev",
@@ -2251,7 +2559,8 @@
               "event": "recipient_item_received",
               "contains": "J10-DEFER"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "yuki-dev",
@@ -2266,7 +2575,8 @@
               "event": "recipient_item_received",
               "contains": "J10-DEFER"
             }
-          }
+          },
+          "screens": []
         }
       ]
     },
@@ -2279,13 +2589,20 @@
           "expect": {
             "op": "equals",
             "arg": [
-              "notify-and-draft",
               [
+                "notify-and-draft",
+                "notify-and-draft",
+                "notify-and-draft",
                 "Individual"
               ]
             ]
           },
-          "derive": null
+          "derive": {
+            "joined_policy": {
+              "marker": "J10-POLICY"
+            }
+          },
+          "screens": []
         },
         {
           "persona": "aisha-dev",
@@ -2298,7 +2615,10 @@
               "human-decided"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "aisha-dev/act7-aisha-dev-draft-frame"
+          ]
         },
         {
           "persona": "jun-dev",
@@ -2307,21 +2627,33 @@
           "expect": {
             "op": "equals",
             "arg": [
-              "notify-and-wait",
-              "notify-and-wait",
-              "notify-and-draft"
+              [
+                "notify-and-wait",
+                "notify-and-wait",
+                "notify-and-draft",
+                "Individual"
+              ]
             ]
           },
-          "derive": null
+          "derive": {
+            "joined_policy": {
+              "marker": "J10-POLICY"
+            }
+          },
+          "screens": []
         },
         {
           "persona": "jun-dev",
           "key": "waiting_for_human_painted",
           "kind": "painted",
           "expect": {
-            "op": "true"
+            "op": "contains",
+            "arg": "[a] Acknowledge"
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "jun-dev/act7-jun-view"
+          ]
         },
         {
           "persona": "lena-po",
@@ -2346,7 +2678,8 @@
             "delivery": {
               "body_sha256": "326da2bc46ef8c3717464f95782f5450f5ccc32765acf85b532133886abc921b"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "tom-dev",
@@ -2359,7 +2692,10 @@
               "human-decided"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "tom-dev/act7-tom-dev-draft-frame"
+          ]
         },
         {
           "persona": "tom-dev",
@@ -2369,7 +2705,8 @@
             "op": "contains",
             "arg": "response_mode = \"notify-and-auto\""
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "tom-dev",
@@ -2378,14 +2715,20 @@
           "expect": {
             "op": "equals",
             "arg": [
-              "notify-and-draft",
-              "notify-and-auto",
               [
+                "notify-and-draft",
+                "notify-and-auto",
+                "notify-and-draft",
                 "TeamCapped"
               ]
             ]
           },
-          "derive": null
+          "derive": {
+            "joined_policy": {
+              "marker": "J10-POLICY"
+            }
+          },
+          "screens": []
         },
         {
           "persona": "tom-dev",
@@ -2395,7 +2738,8 @@
             "op": "contains",
             "arg": "[team.overrides.design_update]\nresponse_mode = \"notify-and-draft\""
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         }
       ],
       "negatives": [
@@ -2407,16 +2751,26 @@
             "op": "count",
             "arg": 0
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "tom-dev",
           "key": "no_auto_reply_to_this_item",
           "kind": "painted",
           "expect": {
-            "op": "absent"
+            "op": "equals",
+            "arg": false
           },
-          "derive": null
+          "derive": {
+            "screen_has_item": {
+              "marker": "J10-POLICY",
+              "prefix": "/team view "
+            }
+          },
+          "screens": [
+            "tom-dev/act7-tom-arrival"
+          ]
         }
       ]
     },
@@ -2429,7 +2783,8 @@
           "expect": {
             "op": "true"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "jun-dev",
@@ -2444,19 +2799,26 @@
               "human-decided"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "lena-po",
-          "key": "aggregate_ack_time_row_iff_consented",
+          "key": "aggregate_ack_time_summary_equals_consented",
           "kind": "painted",
           "expect": {
             "op": "equals",
-            "arg": true
+            "arg": [
+              "<1m",
+              4
+            ]
           },
           "derive": {
             "retro_parse": "ack"
-          }
+          },
+          "screens": [
+            "lena-po/res-board-bottom"
+          ]
         },
         {
           "persona": "lena-po",
@@ -2474,7 +2836,10 @@
           },
           "derive": {
             "retro_parse": "received"
-          }
+          },
+          "screens": [
+            "lena-po/res-board-bottom"
+          ]
         },
         {
           "persona": "lena-po",
@@ -2489,7 +2854,10 @@
           },
           "derive": {
             "retro_parse": "timing"
-          }
+          },
+          "screens": [
+            "lena-po/res-board-bottom"
+          ]
         },
         {
           "persona": "lena-po",
@@ -2516,7 +2884,8 @@
             "delivery": {
               "body_sha256": "2e532aef6c144de80d1ef7c0335d3575dda4bd7a18891cdb88b4333c03720ab4"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "lena-po",
@@ -2528,7 +2897,10 @@
           },
           "derive": {
             "retro_parse": "leftover"
-          }
+          },
+          "screens": [
+            "lena-po/res-board-bottom"
+          ]
         },
         {
           "persona": "nina-ux",
@@ -2543,7 +2915,8 @@
               "human-decided"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "sami-qa",
@@ -2560,7 +2933,16 @@
               ]
             ]
           },
-          "derive": null
+          "derive": {
+            "item_replies": {
+              "marker": "J10-RETRO",
+              "fields": [
+                "kind",
+                "send_authorization"
+              ]
+            }
+          },
+          "screens": []
         },
         {
           "persona": "yuki-dev",
@@ -2572,7 +2954,8 @@
               "received"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "yuki-dev",
@@ -2587,7 +2970,8 @@
               "human-decided"
             ]
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         }
       ],
       "negatives": [
@@ -2604,7 +2988,8 @@
               "event": "recipient_item_received",
               "contains": "J10-RETRO"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "lena-po",
@@ -2614,7 +2999,10 @@
             "op": "absent",
             "arg": "aisha-dev"
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "lena-po/res-board-bottom"
+          ]
         },
         {
           "persona": "lena-po",
@@ -2624,7 +3012,10 @@
             "op": "absent",
             "arg": "jun-dev"
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "lena-po/res-board-bottom"
+          ]
         },
         {
           "persona": "lena-po",
@@ -2634,7 +3025,10 @@
             "op": "absent",
             "arg": "lena-po"
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "lena-po/res-board-bottom"
+          ]
         },
         {
           "persona": "lena-po",
@@ -2644,7 +3038,10 @@
             "op": "absent",
             "arg": "marcus-arch"
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "lena-po/res-board-bottom"
+          ]
         },
         {
           "persona": "lena-po",
@@ -2654,7 +3051,10 @@
             "op": "absent",
             "arg": "nina-ux"
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "lena-po/res-board-bottom"
+          ]
         },
         {
           "persona": "lena-po",
@@ -2664,7 +3064,10 @@
             "op": "absent",
             "arg": "sami-qa"
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "lena-po/res-board-bottom"
+          ]
         },
         {
           "persona": "lena-po",
@@ -2674,7 +3077,10 @@
             "op": "absent",
             "arg": "tom-dev"
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "lena-po/res-board-bottom"
+          ]
         },
         {
           "persona": "lena-po",
@@ -2684,7 +3090,10 @@
             "op": "absent",
             "arg": "yuki-dev"
           },
-          "derive": null
+          "derive": null,
+          "screens": [
+            "lena-po/res-board-bottom"
+          ]
         },
         {
           "persona": "marcus-arch",
@@ -2699,7 +3108,8 @@
               "event": "recipient_item_received",
               "contains": "J10-RETRO"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "sami-qa",
@@ -2709,7 +3119,8 @@
             "op": "equals",
             "arg": false
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "tom-dev",
@@ -2724,7 +3135,8 @@
               "event": "recipient_item_received",
               "contains": "J10-RETRO"
             }
-          }
+          },
+          "screens": []
         },
         {
           "persona": "yuki-dev",
@@ -2734,7 +3146,8 @@
             "op": "absent",
             "arg": "replyTimes"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         }
       ]
     },
@@ -2747,7 +3160,8 @@
           "expect": {
             "op": "true"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "jun-dev",
@@ -2756,7 +3170,8 @@
           "expect": {
             "op": "true"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "lena-po",
@@ -2765,7 +3180,8 @@
           "expect": {
             "op": "true"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "lena-po",
@@ -2775,7 +3191,8 @@
             "op": "equals",
             "arg": []
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "lena-po",
@@ -2794,7 +3211,8 @@
               "nina-ux": 0
             }
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "marcus-arch",
@@ -2803,7 +3221,8 @@
           "expect": {
             "op": "true"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "nina-ux",
@@ -2812,7 +3231,8 @@
           "expect": {
             "op": "true"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "sami-qa",
@@ -2821,7 +3241,8 @@
           "expect": {
             "op": "true"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "tom-dev",
@@ -2830,7 +3251,8 @@
           "expect": {
             "op": "true"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         },
         {
           "persona": "yuki-dev",
@@ -2839,7 +3261,8 @@
           "expect": {
             "op": "true"
           },
-          "derive": null
+          "derive": null,
+          "screens": []
         }
       ],
       "negatives": []
@@ -2916,6 +3339,7 @@
   "carried": {
     "path": "tests_tui/journeys/j10/receipts/19-21b-80x24-20261111T204303Z-51a29360ed29499d8768539cd249c85e/identity.json",
     "sha256": "2e307c6d715ff0886d5e0d5578dd1d875e48dbac1c1d1ea77d13305ddef73c15",
-    "run": "19-21b-80x24-20261111T204303Z-51a29360ed29499d8768539cd249c85e"
+    "run": "19-21b-80x24-20261111T204303Z-51a29360ed29499d8768539cd249c85e",
+    "checkpoints_sha256": "37ed7debfa97c1eefe7d7745960c48799673e7281c36e44dea9a4655423b0537"
   }
 }

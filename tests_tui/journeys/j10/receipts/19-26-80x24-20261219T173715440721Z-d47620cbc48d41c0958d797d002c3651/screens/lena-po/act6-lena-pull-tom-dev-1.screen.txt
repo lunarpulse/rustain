@@ -1,0 +1,24 @@
+┌Thread · sent · tom-dev───────────────────────────────────────────────────────┐
+│thread · tom-dev · ri_n9fv9YhW8nTAbeqnTtd4ThFmvHarMNdG                        │
+│  you       ri_n9fv9YhW8nTAbeqnTtd4ThFmvHarMNdG                               │
+│      J10-URGENT PAY-8 moves from tom-dev to yuki-dev now; urgent.            │
+│                                                                              │
+│  tom-dev   rr_G1DcdD5pCUJhK4HkwDanSWEik0C8stpg [verdict: discuss concerns]   │
+│      J10-CONCERN PAY-8 hand-off drops the retry fix context.                 │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│  [x] Retract                                                                 │
+│  [c] Copy  [/] Search  [v] Source  [PgUp/PgDn] Scroll  [Esc] Close           │
+└──────────────────────────────────────────────────────────────────────────────┘
+^X l Messages
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready                          log: 37
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
