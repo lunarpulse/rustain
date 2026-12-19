@@ -3,923 +3,3343 @@
   "beats": {
     "boot": {
       "witnesses": [
-        [
-          "lena-po",
-          "catalog_recovered_after_failure"
-        ],
-        [
-          "lena-po",
-          "first_discovery_failed"
-        ],
-        [
-          "lena-po",
-          "sender_action_addressed_late_peer"
-        ],
-        [
-          "lena-po",
-          "sender_daemon_unchanged"
-        ],
-        [
-          "lena-po",
-          "status_lists_late_peer"
-        ],
-        [
-          "marcus-arch",
-          "item"
-        ],
-        [
-          "marcus-arch",
-          "no_post_before_start"
-        ],
-        [
-          "marcus-arch",
-          "scene_message_posted_once"
-        ],
-        [
-          "marcus-arch",
-          "scene_message_received_once"
-        ]
+        {
+          "persona": "lena-po",
+          "key": "catalog_recovered_after_failure",
+          "kind": "runtime_log",
+          "expect": {
+            "op": "true"
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "lena-po",
+          "key": "first_discovery_failed",
+          "kind": "runtime_log",
+          "expect": {
+            "op": "true"
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "lena-po",
+          "key": "sender_action_addressed_late_peer",
+          "kind": "journal",
+          "expect": {
+            "op": "sorted_equals",
+            "arg": [
+              "marcus-arch",
+              "jun-dev",
+              "aisha-dev",
+              "tom-dev",
+              "yuki-dev",
+              "nina-ux",
+              "sami-qa"
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "lena-po",
+          "key": "sender_daemon_unchanged",
+          "kind": "runtime_log",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              true,
+              true,
+              1
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "lena-po",
+          "key": "status_lists_late_peer",
+          "kind": "painted",
+          "expect": {
+            "op": "contains",
+            "arg": "- marcus-arch ("
+          },
+          "derive": null,
+          "screens": [
+            "lena-po/lena-status-*"
+          ]
+        },
+        {
+          "persona": "marcus-arch",
+          "key": "item",
+          "kind": "journal",
+          "expect": {
+            "op": "equals"
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "marcus-arch",
+          "key": "no_post_before_start",
+          "kind": "http_ledger",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "marcus-arch",
+          "key": "scene_message_posted_once",
+          "kind": "http_ledger",
+          "expect": {
+            "op": "count",
+            "arg": 1
+          },
+          "derive": {
+            "ledger_posts": {
+              "host": "marcus-arch",
+              "text_sha256_of_scene_turn": [
+                "lena-po",
+                0
+              ]
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "marcus-arch",
+          "key": "scene_message_received_once",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 1
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-ACT1-STORY-LIST"
+            }
+          },
+          "screens": []
+        }
       ],
       "negatives": []
     },
     "act1-propose": {
       "witnesses": [
-        [
-          "aisha-dev",
-          "authorship"
-        ],
-        [
-          "aisha-dev",
-          "received_exact_body"
-        ],
-        [
-          "jun-dev",
-          "authorship"
-        ],
-        [
-          "jun-dev",
-          "received_exact_body"
-        ],
-        [
-          "lena-po",
-          "action_recipients_in_order"
-        ],
-        [
-          "lena-po",
-          "painted_proposal_exact_recipients"
-        ],
-        [
-          "marcus-arch",
-          "authorship"
-        ],
-        [
-          "marcus-arch",
-          "received_exact_body"
-        ],
-        [
-          "nina-ux",
-          "authorship"
-        ],
-        [
-          "nina-ux",
-          "received_exact_body"
-        ],
-        [
-          "sami-qa",
-          "authorship"
-        ],
-        [
-          "sami-qa",
-          "received_exact_body"
-        ],
-        [
-          "tom-dev",
-          "authorship"
-        ],
-        [
-          "tom-dev",
-          "received_exact_body"
-        ],
-        [
-          "yuki-dev",
-          "authorship"
-        ],
-        [
-          "yuki-dev",
-          "received_exact_body"
-        ]
+        {
+          "persona": "aisha-dev",
+          "key": "authorship",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              "agent-composed",
+              "human-decided"
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "aisha-dev",
+          "key": "received_exact_body",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": "J10-ACT1-STORY-LIST sprint-7 distribution\nPAY-7 payment timeout: jun-dev\nPAY-8 refund webhook: tom-dev\nPAY-9 ledger export: yuki-dev\nPAY-10 receipt email: aisha-dev\nUX-3 checkout copy: nina-ux\nQA-2 regression pack: sami-qa\nAcknowledge receipt; verdict replies carry your decision."
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "jun-dev",
+          "key": "authorship",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              "agent-composed",
+              "human-decided"
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "jun-dev",
+          "key": "received_exact_body",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": "J10-ACT1-STORY-LIST sprint-7 distribution\nPAY-7 payment timeout: jun-dev\nPAY-8 refund webhook: tom-dev\nPAY-9 ledger export: yuki-dev\nPAY-10 receipt email: aisha-dev\nUX-3 checkout copy: nina-ux\nQA-2 regression pack: sami-qa\nAcknowledge receipt; verdict replies carry your decision."
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "lena-po",
+          "key": "action_recipients_in_order",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              "marcus-arch",
+              "jun-dev",
+              "aisha-dev",
+              "tom-dev",
+              "yuki-dev",
+              "nina-ux",
+              "sami-qa"
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "lena-po",
+          "key": "delivery_reconciled",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": {
+              "journal": {
+                "marcus-arch": 1,
+                "jun-dev": 1,
+                "aisha-dev": 1,
+                "tom-dev": 1,
+                "yuki-dev": 1,
+                "nina-ux": 1,
+                "sami-qa": 1
+              },
+              "posts": {
+                "marcus-arch": 1,
+                "jun-dev": 1,
+                "aisha-dev": 1,
+                "tom-dev": 1,
+                "yuki-dev": 1,
+                "nina-ux": 1,
+                "sami-qa": 1
+              }
+            }
+          },
+          "derive": {
+            "delivery": {
+              "body_sha256": "339d37269597c94940f7529e7d679d3707b46bf27a9a40d4950991bc119d9dc4"
+            }
+          },
+          "screens": [
+            "lena-po/act1-proposal"
+          ]
+        },
+        {
+          "persona": "lena-po",
+          "key": "painted_proposal_exact_recipients",
+          "kind": "painted",
+          "expect": {
+            "op": "contains_all",
+            "arg": [
+              "To: marcus-arch, jun-dev, aisha-dev, tom-dev, yuki-dev, nina-ux, sami-qa",
+              "Type: story_assignment",
+              "Nothing has been sent"
+            ]
+          },
+          "derive": null,
+          "screens": [
+            "lena-po/act1-proposal"
+          ]
+        },
+        {
+          "persona": "marcus-arch",
+          "key": "authorship",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              "agent-composed",
+              "human-decided"
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "marcus-arch",
+          "key": "received_exact_body",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": "J10-ACT1-STORY-LIST sprint-7 distribution\nPAY-7 payment timeout: jun-dev\nPAY-8 refund webhook: tom-dev\nPAY-9 ledger export: yuki-dev\nPAY-10 receipt email: aisha-dev\nUX-3 checkout copy: nina-ux\nQA-2 regression pack: sami-qa\nAcknowledge receipt; verdict replies carry your decision."
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "nina-ux",
+          "key": "authorship",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              "agent-composed",
+              "human-decided"
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "nina-ux",
+          "key": "received_exact_body",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": "J10-ACT1-STORY-LIST sprint-7 distribution\nPAY-7 payment timeout: jun-dev\nPAY-8 refund webhook: tom-dev\nPAY-9 ledger export: yuki-dev\nPAY-10 receipt email: aisha-dev\nUX-3 checkout copy: nina-ux\nQA-2 regression pack: sami-qa\nAcknowledge receipt; verdict replies carry your decision."
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "sami-qa",
+          "key": "authorship",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              "agent-composed",
+              "human-decided"
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "sami-qa",
+          "key": "received_exact_body",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": "J10-ACT1-STORY-LIST sprint-7 distribution\nPAY-7 payment timeout: jun-dev\nPAY-8 refund webhook: tom-dev\nPAY-9 ledger export: yuki-dev\nPAY-10 receipt email: aisha-dev\nUX-3 checkout copy: nina-ux\nQA-2 regression pack: sami-qa\nAcknowledge receipt; verdict replies carry your decision."
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "tom-dev",
+          "key": "authorship",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              "agent-composed",
+              "human-decided"
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "tom-dev",
+          "key": "received_exact_body",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": "J10-ACT1-STORY-LIST sprint-7 distribution\nPAY-7 payment timeout: jun-dev\nPAY-8 refund webhook: tom-dev\nPAY-9 ledger export: yuki-dev\nPAY-10 receipt email: aisha-dev\nUX-3 checkout copy: nina-ux\nQA-2 regression pack: sami-qa\nAcknowledge receipt; verdict replies carry your decision."
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "yuki-dev",
+          "key": "authorship",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              "agent-composed",
+              "human-decided"
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "yuki-dev",
+          "key": "received_exact_body",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": "J10-ACT1-STORY-LIST sprint-7 distribution\nPAY-7 payment timeout: jun-dev\nPAY-8 refund webhook: tom-dev\nPAY-9 ledger export: yuki-dev\nPAY-10 receipt email: aisha-dev\nUX-3 checkout copy: nina-ux\nQA-2 regression pack: sami-qa\nAcknowledge receipt; verdict replies carry your decision."
+          },
+          "derive": null,
+          "screens": []
+        }
       ],
       "negatives": [
-        [
-          "lena-po",
-          "no_remote_item_before_approval"
-        ]
+        {
+          "persona": "lena-po",
+          "key": "no_remote_item_before_approval",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": null,
+          "screens": []
+        }
       ]
     },
     "act1-holders": {
       "witnesses": [
-        [
-          "aisha-dev",
-          "full_list_visible"
-        ],
-        [
-          "aisha-dev",
-          "holds_exactly_own_story"
-        ],
-        [
-          "aisha-dev",
-          "other_holders_named_by_pinned_alias"
-        ],
-        [
-          "jun-dev",
-          "full_list_visible"
-        ],
-        [
-          "jun-dev",
-          "holds_exactly_own_story"
-        ],
-        [
-          "jun-dev",
-          "other_holders_named_by_pinned_alias"
-        ],
-        [
-          "nina-ux",
-          "full_list_visible"
-        ],
-        [
-          "nina-ux",
-          "holds_exactly_own_story"
-        ],
-        [
-          "nina-ux",
-          "other_holders_named_by_pinned_alias"
-        ],
-        [
-          "sami-qa",
-          "full_list_visible"
-        ],
-        [
-          "sami-qa",
-          "holds_exactly_own_story"
-        ],
-        [
-          "sami-qa",
-          "other_holders_named_by_pinned_alias"
-        ],
-        [
-          "tom-dev",
-          "full_list_visible"
-        ],
-        [
-          "tom-dev",
-          "holds_exactly_own_story"
-        ],
-        [
-          "tom-dev",
-          "other_holders_named_by_pinned_alias"
-        ],
-        [
-          "yuki-dev",
-          "full_list_visible"
-        ],
-        [
-          "yuki-dev",
-          "holds_exactly_own_story"
-        ],
-        [
-          "yuki-dev",
-          "other_holders_named_by_pinned_alias"
-        ]
+        {
+          "persona": "aisha-dev",
+          "key": "story_list_exact",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              [
+                "PAY-7",
+                "Member",
+                "jun-dev",
+                true
+              ],
+              [
+                "PAY-8",
+                "Member",
+                "tom-dev",
+                true
+              ],
+              [
+                "PAY-9",
+                "Member",
+                "yuki-dev",
+                true
+              ],
+              [
+                "PAY-10",
+                "You",
+                null,
+                null
+              ],
+              [
+                "UX-3",
+                "Member",
+                "nina-ux",
+                true
+              ],
+              [
+                "QA-2",
+                "Member",
+                "sami-qa",
+                true
+              ]
+            ]
+          },
+          "derive": {
+            "story_list": {
+              "marker": "J10-HOLDERS"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "jun-dev",
+          "key": "story_list_exact",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              [
+                "PAY-7",
+                "You",
+                null,
+                null
+              ],
+              [
+                "PAY-8",
+                "Member",
+                "tom-dev",
+                true
+              ],
+              [
+                "PAY-9",
+                "Member",
+                "yuki-dev",
+                true
+              ],
+              [
+                "PAY-10",
+                "Member",
+                "aisha-dev",
+                true
+              ],
+              [
+                "UX-3",
+                "Member",
+                "nina-ux",
+                true
+              ],
+              [
+                "QA-2",
+                "Member",
+                "sami-qa",
+                true
+              ]
+            ]
+          },
+          "derive": {
+            "story_list": {
+              "marker": "J10-HOLDERS"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "lena-po",
+          "key": "delivery_reconciled",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": {
+              "journal": {
+                "jun-dev": 1,
+                "tom-dev": 1,
+                "yuki-dev": 1,
+                "aisha-dev": 1,
+                "nina-ux": 1,
+                "sami-qa": 1
+              },
+              "posts": {
+                "jun-dev": 1,
+                "tom-dev": 1,
+                "yuki-dev": 1,
+                "aisha-dev": 1,
+                "nina-ux": 1,
+                "sami-qa": 1
+              }
+            }
+          },
+          "derive": {
+            "delivery": {
+              "body_sha256": "d0c69bc32f560043fa37b40b62a138c099349c28a4e4eb30ccb0e746307fae12"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "nina-ux",
+          "key": "story_list_exact",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              [
+                "PAY-7",
+                "Member",
+                "jun-dev",
+                true
+              ],
+              [
+                "PAY-8",
+                "Member",
+                "tom-dev",
+                true
+              ],
+              [
+                "PAY-9",
+                "Member",
+                "yuki-dev",
+                true
+              ],
+              [
+                "PAY-10",
+                "Member",
+                "aisha-dev",
+                true
+              ],
+              [
+                "UX-3",
+                "You",
+                null,
+                null
+              ],
+              [
+                "QA-2",
+                "Member",
+                "sami-qa",
+                true
+              ]
+            ]
+          },
+          "derive": {
+            "story_list": {
+              "marker": "J10-HOLDERS"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "sami-qa",
+          "key": "story_list_exact",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              [
+                "PAY-7",
+                "Member",
+                "jun-dev",
+                true
+              ],
+              [
+                "PAY-8",
+                "Member",
+                "tom-dev",
+                true
+              ],
+              [
+                "PAY-9",
+                "Member",
+                "yuki-dev",
+                true
+              ],
+              [
+                "PAY-10",
+                "Member",
+                "aisha-dev",
+                true
+              ],
+              [
+                "UX-3",
+                "Member",
+                "nina-ux",
+                true
+              ],
+              [
+                "QA-2",
+                "You",
+                null,
+                null
+              ]
+            ]
+          },
+          "derive": {
+            "story_list": {
+              "marker": "J10-HOLDERS"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "tom-dev",
+          "key": "story_list_exact",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              [
+                "PAY-7",
+                "Member",
+                "jun-dev",
+                true
+              ],
+              [
+                "PAY-8",
+                "You",
+                null,
+                null
+              ],
+              [
+                "PAY-9",
+                "Member",
+                "yuki-dev",
+                true
+              ],
+              [
+                "PAY-10",
+                "Member",
+                "aisha-dev",
+                true
+              ],
+              [
+                "UX-3",
+                "Member",
+                "nina-ux",
+                true
+              ],
+              [
+                "QA-2",
+                "Member",
+                "sami-qa",
+                true
+              ]
+            ]
+          },
+          "derive": {
+            "story_list": {
+              "marker": "J10-HOLDERS"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "yuki-dev",
+          "key": "story_list_exact",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              [
+                "PAY-7",
+                "Member",
+                "jun-dev",
+                true
+              ],
+              [
+                "PAY-8",
+                "Member",
+                "tom-dev",
+                true
+              ],
+              [
+                "PAY-9",
+                "You",
+                null,
+                null
+              ],
+              [
+                "PAY-10",
+                "Member",
+                "aisha-dev",
+                true
+              ],
+              [
+                "UX-3",
+                "Member",
+                "nina-ux",
+                true
+              ],
+              [
+                "QA-2",
+                "Member",
+                "sami-qa",
+                true
+              ]
+            ]
+          },
+          "derive": {
+            "story_list": {
+              "marker": "J10-HOLDERS"
+            }
+          },
+          "screens": []
+        }
       ],
       "negatives": [
-        [
-          "marcus-arch",
-          "holder_record_not_sent_to_non_holder"
-        ]
+        {
+          "persona": "marcus-arch",
+          "key": "holder_record_not_sent_to_non_holder",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": null,
+          "screens": []
+        }
       ]
     },
     "act1-acks": {
       "witnesses": [
-        [
-          "jun-dev",
-          "ack_in_own_journal"
-        ],
-        [
-          "jun-dev",
-          "received_item"
-        ],
-        [
-          "lena-po",
-          "board_acknowledged_exactly"
-        ],
-        [
-          "lena-po",
-          "board_item_jun-dev"
-        ],
-        [
-          "lena-po",
-          "board_item_nina-ux"
-        ],
-        [
-          "lena-po",
-          "board_items"
-        ],
-        [
-          "nina-ux",
-          "ack_in_own_journal"
-        ],
-        [
-          "nina-ux",
-          "received_item"
-        ],
-        [
-          "tom-dev",
-          "auto_sent_mark_painted_on_this_item"
-        ]
+        {
+          "persona": "jun-dev",
+          "key": "ack_in_own_journal",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 1
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "jun-dev",
+          "key": "received_item",
+          "kind": "journal",
+          "expect": {
+            "op": "nonempty"
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "lena-po",
+          "key": "board_acknowledged_exactly",
+          "kind": "painted",
+          "expect": {
+            "op": "sorted_equals",
+            "arg": [
+              "jun-dev",
+              "nina-ux"
+            ]
+          },
+          "derive": {
+            "board": {
+              "what": "acked"
+            }
+          },
+          "screens": [
+            "lena-po/act1-board-*"
+          ]
+        },
+        {
+          "persona": "lena-po",
+          "key": "board_item_jun-dev",
+          "kind": "painted",
+          "expect": {
+            "op": "nonempty"
+          },
+          "derive": {
+            "board": {
+              "what": "item",
+              "alias": "jun-dev",
+              "must_equal_value": true
+            }
+          },
+          "screens": [
+            "lena-po/act1-board-*"
+          ]
+        },
+        {
+          "persona": "lena-po",
+          "key": "board_item_nina-ux",
+          "kind": "painted",
+          "expect": {
+            "op": "nonempty"
+          },
+          "derive": {
+            "board": {
+              "what": "item",
+              "alias": "nina-ux",
+              "must_equal_value": true
+            }
+          },
+          "screens": [
+            "lena-po/act1-board-*"
+          ]
+        },
+        {
+          "persona": "nina-ux",
+          "key": "ack_in_own_journal",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 1
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "nina-ux",
+          "key": "received_item",
+          "kind": "journal",
+          "expect": {
+            "op": "nonempty"
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "tom-dev",
+          "key": "auto_sent_mark_names_this_item",
+          "kind": "painted",
+          "expect": {
+            "op": "true"
+          },
+          "derive": {
+            "screen_has_item": {
+              "marker": "J10-HOLDERS",
+              "prefix": "/team view "
+            }
+          },
+          "screens": [
+            "tom-dev/act1-tom-auto-sent"
+          ]
+        },
+        {
+          "persona": "tom-dev",
+          "key": "auto_sent_mark_painted",
+          "kind": "painted",
+          "expect": {
+            "op": "contains_all",
+            "arg": [
+              "[auto-sent]",
+              "Received. Reviewing."
+            ]
+          },
+          "derive": null,
+          "screens": [
+            "tom-dev/act1-tom-auto-sent"
+          ]
+        }
       ],
       "negatives": [
-        [
-          "lena-po",
-          "board_does_not_infer_ack_from_replies"
-        ],
-        [
-          "tom-dev",
-          "auto_reply_is_not_an_acknowledgement"
-        ]
+        {
+          "persona": "lena-po",
+          "key": "board_does_not_infer_ack_from_replies",
+          "kind": "painted",
+          "expect": {
+            "op": "equals",
+            "arg": []
+          },
+          "derive": {
+            "board": {
+              "what": "inferred_acks"
+            }
+          },
+          "screens": [
+            "lena-po/act1-board-*"
+          ]
+        },
+        {
+          "persona": "tom-dev",
+          "key": "auto_reply_is_not_an_acknowledgement",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": null,
+          "screens": []
+        }
       ]
     },
     "act2-consult": {
       "witnesses": [
-        [
-          "jun-dev",
-          "action_single_recipient"
-        ],
-        [
-          "marcus-arch",
-          "authorship"
-        ],
-        [
-          "marcus-arch",
-          "received_exact_body"
-        ]
+        {
+          "persona": "jun-dev",
+          "key": "action_single_recipient",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              "marcus-arch"
+            ]
+          },
+          "derive": null,
+          "screens": [
+            "jun-dev/act2-consult-proposal"
+          ]
+        },
+        {
+          "persona": "jun-dev",
+          "key": "delivery_reconciled",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": {
+              "journal": {
+                "marcus-arch": 1
+              },
+              "posts": {
+                "marcus-arch": 1
+              }
+            }
+          },
+          "derive": {
+            "delivery": {
+              "body_sha256": "0531e7a5d42331136faf277fc166777f0fd53a530218a14d479dd42e940b630c"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "marcus-arch",
+          "key": "authorship",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              "agent-composed",
+              "human-decided"
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "marcus-arch",
+          "key": "received_exact_body",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": "J10-CONSULT-BYTES publish() ordering\nfn publish() { show_card(); persist_row(); }\nShould persist_row() come first? PAY-7 depends on it."
+          },
+          "derive": null,
+          "screens": []
+        }
       ],
       "negatives": [
-        [
-          "aisha-dev",
-          "consultation_not_disclosed"
-        ],
-        [
-          "lena-po",
-          "consultation_not_disclosed"
-        ],
-        [
-          "nina-ux",
-          "consultation_not_disclosed"
-        ],
-        [
-          "sami-qa",
-          "consultation_not_disclosed"
-        ],
-        [
-          "tom-dev",
-          "consultation_not_disclosed"
-        ],
-        [
-          "yuki-dev",
-          "consultation_not_disclosed"
-        ]
+        {
+          "persona": "aisha-dev",
+          "key": "consultation_not_disclosed",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-CONSULT-BYTES"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "lena-po",
+          "key": "consultation_not_disclosed",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-CONSULT-BYTES"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "nina-ux",
+          "key": "consultation_not_disclosed",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-CONSULT-BYTES"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "sami-qa",
+          "key": "consultation_not_disclosed",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-CONSULT-BYTES"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "tom-dev",
+          "key": "consultation_not_disclosed",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-CONSULT-BYTES"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "yuki-dev",
+          "key": "consultation_not_disclosed",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-CONSULT-BYTES"
+            }
+          },
+          "screens": []
+        }
       ]
     },
     "act2-busy": {
       "witnesses": [
-        [
-          "jun-dev",
-          "busy_visible_as_reported_expectation"
-        ],
-        [
-          "marcus-arch",
-          "defer_recorded"
-        ]
+        {
+          "persona": "jun-dev",
+          "key": "busy_visible_as_reported_expectation",
+          "kind": "thread_pull",
+          "expect": {
+            "op": "true"
+          },
+          "derive": null,
+          "screens": [
+            "jun-dev/act2-jun-busy-pull-initial"
+          ]
+        },
+        {
+          "persona": "marcus-arch",
+          "key": "defer_recorded",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              {
+                "type": "defer",
+                "minutes": 30
+              },
+              "human-written"
+            ]
+          },
+          "derive": null,
+          "screens": []
+        }
       ],
       "negatives": []
     },
     "act2-reply": {
       "witnesses": [
-        [
-          "jun-dev",
-          "answer_visible_to_asker"
-        ],
-        [
-          "jun-dev",
-          "thread_item"
-        ],
-        [
-          "marcus-arch",
-          "received_item"
-        ],
-        [
-          "marcus-arch",
-          "reply_human_written"
-        ]
+        {
+          "persona": "jun-dev",
+          "key": "answer_visible_to_asker",
+          "kind": "thread_pull",
+          "expect": {
+            "op": "true"
+          },
+          "derive": null,
+          "screens": [
+            "jun-dev/act2-jun-answer-pull-initial"
+          ]
+        },
+        {
+          "persona": "jun-dev",
+          "key": "thread_item",
+          "kind": "thread_pull",
+          "expect": {
+            "op": "nonempty"
+          },
+          "derive": null,
+          "screens": [
+            "jun-dev/act2-jun-answer-pull-initial"
+          ]
+        },
+        {
+          "persona": "marcus-arch",
+          "key": "received_item",
+          "kind": "journal",
+          "expect": {
+            "op": "nonempty"
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "marcus-arch",
+          "key": "reply_human_written",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              "J10-ANSWER Persist before publishing; retain pending queue ownership.",
+              "human-written",
+              "human-decided"
+            ]
+          },
+          "derive": null,
+          "screens": []
+        }
       ],
       "negatives": []
     },
     "act2-adr-edit": {
       "witnesses": [
-        [
-          "marcus-arch",
-          "file_changed_by_write_tool"
-        ],
-        [
-          "marcus-arch",
-          "permission_painted_before_write"
-        ],
-        [
-          "marcus-arch",
-          "tool_result_reported_to_model"
-        ]
+        {
+          "persona": "marcus-arch",
+          "key": "file_changed_by_write_tool",
+          "kind": "file",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              true,
+              true
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "marcus-arch",
+          "key": "permission_painted_before_write",
+          "kind": "painted",
+          "expect": {
+            "op": "contains_all",
+            "arg": [
+              "Write",
+              "file_path: ADR-047.md"
+            ]
+          },
+          "derive": null,
+          "screens": [
+            "marcus-arch/act2-write-permission"
+          ]
+        },
+        {
+          "persona": "marcus-arch",
+          "key": "tool_result_reported_to_model",
+          "kind": "provider_log",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              1,
+              true
+            ]
+          },
+          "derive": null,
+          "screens": []
+        }
       ],
       "negatives": [
-        [
-          "marcus-arch",
-          "file_unchanged_before_approval"
-        ]
+        {
+          "persona": "marcus-arch",
+          "key": "file_unchanged_before_approval",
+          "kind": "file",
+          "expect": {
+            "op": "true"
+          },
+          "derive": null,
+          "screens": [
+            "marcus-arch/act2-write-permission"
+          ]
+        }
       ]
     },
     "act2-adr-fanout": {
       "witnesses": [
-        [
-          "aisha-dev",
-          "authorship"
-        ],
-        [
-          "aisha-dev",
-          "received_exact_adr_text"
-        ],
-        [
-          "jun-dev",
-          "authorship"
-        ],
-        [
-          "jun-dev",
-          "received_exact_adr_text"
-        ],
-        [
-          "lena-po",
-          "authorship"
-        ],
-        [
-          "lena-po",
-          "received_exact_adr_text"
-        ],
-        [
-          "marcus-arch",
-          "separate_proposal_action"
-        ]
+        {
+          "persona": "aisha-dev",
+          "key": "authorship",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              "agent-composed",
+              "human-decided"
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "aisha-dev",
+          "key": "received_exact_adr_text",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": "# ADR-047: Peer consultation delivery\n\nStatus: accepted\n\nDecision: Persist received peer rows before publishing live cards.\n\nEvidence marker: ADR047-J10-PERSIST-BEFORE-PUBLISH"
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "jun-dev",
+          "key": "authorship",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              "agent-composed",
+              "human-decided"
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "jun-dev",
+          "key": "received_exact_adr_text",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": "# ADR-047: Peer consultation delivery\n\nStatus: accepted\n\nDecision: Persist received peer rows before publishing live cards.\n\nEvidence marker: ADR047-J10-PERSIST-BEFORE-PUBLISH"
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "lena-po",
+          "key": "authorship",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              "agent-composed",
+              "human-decided"
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "lena-po",
+          "key": "received_exact_adr_text",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": "# ADR-047: Peer consultation delivery\n\nStatus: accepted\n\nDecision: Persist received peer rows before publishing live cards.\n\nEvidence marker: ADR047-J10-PERSIST-BEFORE-PUBLISH"
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "marcus-arch",
+          "key": "delivery_reconciled",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": {
+              "journal": {
+                "lena-po": 1,
+                "jun-dev": 1,
+                "aisha-dev": 1
+              },
+              "posts": {
+                "lena-po": 1,
+                "jun-dev": 1,
+                "aisha-dev": 1
+              }
+            }
+          },
+          "derive": {
+            "delivery": {
+              "body_sha256": "182b19d4b962c71ba988ddbf8ebf2adf1fdf51987897f24e938ee9db3d9b8fb8"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "marcus-arch",
+          "key": "separate_proposal_action",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              "lena-po",
+              "jun-dev",
+              "aisha-dev"
+            ]
+          },
+          "derive": null,
+          "screens": [
+            "marcus-arch/act2-adr-proposal"
+          ]
+        }
       ],
       "negatives": [
-        [
-          "marcus-arch",
-          "seeded_fixture_was_not_the_final_document"
-        ],
-        [
-          "nina-ux",
-          "adr_not_disclosed_to_unaddressed"
-        ],
-        [
-          "sami-qa",
-          "adr_not_disclosed_to_unaddressed"
-        ],
-        [
-          "tom-dev",
-          "adr_not_disclosed_to_unaddressed"
-        ],
-        [
-          "yuki-dev",
-          "adr_not_disclosed_to_unaddressed"
-        ]
+        {
+          "persona": "marcus-arch",
+          "key": "seeded_fixture_was_not_the_final_document",
+          "kind": "file",
+          "expect": {
+            "op": "equals",
+            "arg": false
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "nina-ux",
+          "key": "adr_not_disclosed_to_unaddressed",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "ADR047-J10-PERSIST-BEFORE-PUBLISH"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "sami-qa",
+          "key": "adr_not_disclosed_to_unaddressed",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "ADR047-J10-PERSIST-BEFORE-PUBLISH"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "tom-dev",
+          "key": "adr_not_disclosed_to_unaddressed",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "ADR047-J10-PERSIST-BEFORE-PUBLISH"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "yuki-dev",
+          "key": "adr_not_disclosed_to_unaddressed",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "ADR047-J10-PERSIST-BEFORE-PUBLISH"
+            }
+          },
+          "screens": []
+        }
       ]
     },
     "act3-select": {
       "witnesses": [
-        [
-          "jun-dev",
-          "selected_for_own_story"
-        ],
-        [
-          "jun-dev",
-          "sender_alias_attributed"
-        ],
-        [
-          "nina-ux",
-          "addressed_exactly_holders"
-        ],
-        [
-          "tom-dev",
-          "draft_frame_names_selection"
-        ],
-        [
-          "tom-dev",
-          "selected_for_own_story"
-        ],
-        [
-          "tom-dev",
-          "sender_alias_attributed"
-        ]
+        {
+          "persona": "jun-dev",
+          "key": "selected_for_own_story",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": {
+              "state": "Listed",
+              "stories": [
+                "PAY-7"
+              ]
+            }
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "jun-dev",
+          "key": "sender_alias_attributed",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": "nina-ux"
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "nina-ux",
+          "key": "addressed_exactly_holders",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              "jun-dev",
+              "tom-dev"
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "nina-ux",
+          "key": "delivery_reconciled",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": {
+              "journal": {
+                "jun-dev": 1,
+                "tom-dev": 1
+              },
+              "posts": {
+                "jun-dev": 1,
+                "tom-dev": 1
+              }
+            }
+          },
+          "derive": {
+            "delivery": {
+              "body_sha256": "b3108e472ef407712d38b4214d2f18db534f37e2cdfda9ff768943fe9964fb43"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "tom-dev",
+          "key": "draft_frame_names_selection",
+          "kind": "painted",
+          "expect": {
+            "op": "contains",
+            "arg": "nina-ux selected you for story PAY-8"
+          },
+          "derive": null,
+          "screens": [
+            "tom-dev/act3-tom-draft-frame"
+          ]
+        },
+        {
+          "persona": "tom-dev",
+          "key": "selected_for_own_story",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": {
+              "state": "Listed",
+              "stories": [
+                "PAY-8"
+              ]
+            }
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "tom-dev",
+          "key": "sender_alias_attributed",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": "nina-ux"
+          },
+          "derive": null,
+          "screens": []
+        }
       ],
       "negatives": [
-        [
-          "aisha-dev",
-          "non_holder_not_addressed"
-        ],
-        [
-          "lena-po",
-          "non_holder_not_addressed"
-        ],
-        [
-          "marcus-arch",
-          "non_holder_not_addressed"
-        ],
-        [
-          "sami-qa",
-          "non_holder_not_addressed"
-        ],
-        [
-          "yuki-dev",
-          "non_holder_not_addressed"
-        ]
+        {
+          "persona": "aisha-dev",
+          "key": "non_holder_not_addressed",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-DESIGN"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "lena-po",
+          "key": "non_holder_not_addressed",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-DESIGN"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "marcus-arch",
+          "key": "non_holder_not_addressed",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-DESIGN"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "sami-qa",
+          "key": "non_holder_not_addressed",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-DESIGN"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "yuki-dev",
+          "key": "non_holder_not_addressed",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-DESIGN"
+            }
+          },
+          "screens": []
+        }
       ]
     },
     "act3-discrepancy": {
       "witnesses": [
-        [
-          "jun-dev",
-          "adr_and_design_both_held"
-        ],
-        [
-          "marcus-arch",
-          "authorship"
-        ],
-        [
-          "marcus-arch",
-          "consultation_received_exact"
-        ]
+        {
+          "persona": "jun-dev",
+          "key": "adr_and_design_both_held",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              true,
+              true
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "jun-dev",
+          "key": "delivery_reconciled",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": {
+              "journal": {
+                "marcus-arch": 1
+              },
+              "posts": {
+                "marcus-arch": 1
+              }
+            }
+          },
+          "derive": {
+            "delivery": {
+              "body_sha256": "fd1795fc4fed5885f2dc0e0b480901589e6e0da8890305264c2f09fd2367c7a1"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "marcus-arch",
+          "key": "authorship",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              "agent-composed",
+              "human-decided"
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "marcus-arch",
+          "key": "consultation_received_exact",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": "J10-CONFLICT-BYTES Nina's design update shows the card before the row is saved.\nADR-047 says persist first. Which wins for PAY-7?"
+          },
+          "derive": null,
+          "screens": []
+        }
       ],
       "negatives": []
     },
     "act3-carried-conflict": {
       "witnesses": [
-        [
-          "lena-po",
-          "carried_identity_hashes"
-        ],
-        [
-          "lena-po",
-          "carried_is_historical_not_current"
-        ]
+        {
+          "persona": "lena-po",
+          "key": "carried_identity_hashes",
+          "kind": "file",
+          "expect": {
+            "op": "nonempty"
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "lena-po",
+          "key": "carried_is_historical_not_current",
+          "kind": "file",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              true,
+              true
+            ]
+          },
+          "derive": null,
+          "screens": []
+        }
       ],
       "negatives": []
     },
     "act4-status": {
       "witnesses": [
-        [
-          "aisha-dev",
-          "none_level_reply_text"
-        ],
-        [
-          "aisha-dev",
-          "none_level_shares_nothing"
-        ],
-        [
-          "aisha-dev",
-          "request_received_exact"
-        ],
-        [
-          "jun-dev",
-          "request_received_exact"
-        ],
-        [
-          "jun-dev",
-          "status_level_shows_state"
-        ],
-        [
-          "lena-po",
-          "report_labels_each_member_source"
-        ],
-        [
-          "yuki-dev",
-          "minimal_level_shows_story_only"
-        ],
-        [
-          "yuki-dev",
-          "request_received_exact"
-        ]
+        {
+          "persona": "aisha-dev",
+          "key": "none_level_reply_text",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": "No status shared."
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "aisha-dev",
+          "key": "none_level_shares_nothing",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": {
+              "stories": []
+            }
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "aisha-dev",
+          "key": "request_received_exact",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": "J10-STATUS sprint-7: what is your status on your stories?"
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "jun-dev",
+          "key": "request_received_exact",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": "J10-STATUS sprint-7: what is your status on your stories?"
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "jun-dev",
+          "key": "status_level_shows_state",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": {
+              "level": "status",
+              "stories": [
+                {
+                  "key": "PAY-7",
+                  "state": "acknowledged"
+                }
+              ]
+            }
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "lena-po",
+          "key": "delivery_reconciled",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": {
+              "journal": {
+                "jun-dev": 1,
+                "yuki-dev": 1,
+                "aisha-dev": 1
+              },
+              "posts": {
+                "jun-dev": 1,
+                "yuki-dev": 1,
+                "aisha-dev": 1
+              }
+            }
+          },
+          "derive": {
+            "delivery": {
+              "body_sha256": "0c6b6b26d0f32a5942964459bb45107ae57d2079881e8544978fe47738f152f5"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "lena-po",
+          "key": "report_labels_each_member_source",
+          "kind": "painted",
+          "expect": {
+            "op": "contains_all",
+            "arg": [
+              "jun-dev PAY-7 acknowledged",
+              "Source: manually shared (jun-dev's policy: status)",
+              "yuki-dev PAY-9 (limited detail \u2014 yuki-dev shares minimal)",
+              "Source: manually shared (yuki-dev's policy: minimal)",
+              "aisha-dev no status shared"
+            ]
+          },
+          "derive": null,
+          "screens": [
+            "lena-po/act4-board-bottom"
+          ]
+        },
+        {
+          "persona": "yuki-dev",
+          "key": "minimal_level_shows_story_only",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": {
+              "level": "minimal",
+              "stories": [
+                {
+                  "key": "PAY-9"
+                }
+              ]
+            }
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "yuki-dev",
+          "key": "request_received_exact",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": "J10-STATUS sprint-7: what is your status on your stories?"
+          },
+          "derive": null,
+          "screens": []
+        }
       ],
       "negatives": [
-        [
-          "lena-po",
-          "withheld_state_not_painted_for_minimal_member"
-        ],
-        [
-          "marcus-arch",
-          "unaddressed_member_not_asked"
-        ],
-        [
-          "nina-ux",
-          "unaddressed_member_not_asked"
-        ],
-        [
-          "sami-qa",
-          "unaddressed_member_not_asked"
-        ],
-        [
-          "tom-dev",
-          "unaddressed_member_not_asked"
-        ],
-        [
-          "yuki-dev",
-          "withheld_state_field_absent"
-        ]
+        {
+          "persona": "lena-po",
+          "key": "withheld_state_not_painted_in_minimal_members_entry",
+          "kind": "painted",
+          "expect": {
+            "op": "absent_any",
+            "arg": [
+              "received",
+              "acknowledged",
+              "State",
+              "state"
+            ]
+          },
+          "derive": {
+            "member_entry": {
+              "start": "yuki-dev PAY-9",
+              "end": "aisha-dev no status"
+            }
+          },
+          "screens": [
+            "lena-po/act4-board-bottom"
+          ]
+        },
+        {
+          "persona": "marcus-arch",
+          "key": "unaddressed_member_not_asked",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-STATUS"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "nina-ux",
+          "key": "unaddressed_member_not_asked",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-STATUS"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "sami-qa",
+          "key": "unaddressed_member_not_asked",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-STATUS"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "tom-dev",
+          "key": "unaddressed_member_not_asked",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-STATUS"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "yuki-dev",
+          "key": "withheld_state_field_absent",
+          "kind": "journal",
+          "expect": {
+            "op": "absent",
+            "arg": "state"
+          },
+          "derive": null,
+          "screens": []
+        }
       ]
     },
     "act5-bug": {
       "witnesses": [
-        [
-          "tom-dev",
-          "received_exact"
-        ],
-        [
-          "tom-dev",
-          "recipient_sees_auto_sent_mark_on_this_item"
-        ]
+        {
+          "persona": "sami-qa",
+          "key": "delivery_reconciled",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": {
+              "journal": {
+                "tom-dev": 1
+              },
+              "posts": {
+                "tom-dev": 1
+              }
+            }
+          },
+          "derive": {
+            "delivery": {
+              "body_sha256": "4d11adbaab1764e117528b4bb413da05fc48d4ca2567bc9cd041759f2f412f58"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "tom-dev",
+          "key": "auto_sent_mark_names_this_item",
+          "kind": "painted",
+          "expect": {
+            "op": "true"
+          },
+          "derive": {
+            "screen_has_item": {
+              "marker": "J10-BUG",
+              "prefix": "/team view "
+            }
+          },
+          "screens": [
+            "tom-dev/act5-tom-auto-sent"
+          ]
+        },
+        {
+          "persona": "tom-dev",
+          "key": "received_exact",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": "J10-BUG PAY-8: refund webhook retries twice on 504.\nExpected: single refund. Observed: two ledger rows."
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "tom-dev",
+          "key": "recipient_sees_auto_sent_mark",
+          "kind": "painted",
+          "expect": {
+            "op": "contains_all",
+            "arg": [
+              "[auto-sent]",
+              "Received. Reviewing."
+            ]
+          },
+          "derive": null,
+          "screens": [
+            "tom-dev/act5-tom-auto-sent"
+          ]
+        }
       ],
       "negatives": [
-        [
-          "tom-dev",
-          "auto_reply_is_not_a_human_fix"
-        ]
+        {
+          "persona": "tom-dev",
+          "key": "auto_reply_is_not_a_human_fix",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": null,
+          "screens": []
+        }
       ]
     },
     "act5-handoff": {
       "witnesses": [
-        [
-          "sami-qa",
-          "fix_reaches_reporter"
-        ],
-        [
-          "sami-qa",
-          "thread_item"
-        ],
-        [
-          "tom-dev",
-          "fix_human_written"
-        ],
-        [
-          "tom-dev",
-          "received_item"
-        ]
+        {
+          "persona": "sami-qa",
+          "key": "fix_reaches_reporter",
+          "kind": "thread_pull",
+          "expect": {
+            "op": "true"
+          },
+          "derive": null,
+          "screens": [
+            "sami-qa/act5-sami-pull-initial"
+          ]
+        },
+        {
+          "persona": "sami-qa",
+          "key": "thread_item",
+          "kind": "thread_pull",
+          "expect": {
+            "op": "nonempty"
+          },
+          "derive": null,
+          "screens": [
+            "sami-qa/act5-sami-pull-initial"
+          ]
+        },
+        {
+          "persona": "tom-dev",
+          "key": "fix_human_written",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              "J10-FIX PAY-8: webhook retry is now idempotent; PR #251 ready for re-test.",
+              "human-written",
+              "human-decided"
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "tom-dev",
+          "key": "received_item",
+          "kind": "journal",
+          "expect": {
+            "op": "nonempty"
+          },
+          "derive": null,
+          "screens": []
+        }
       ],
       "negatives": []
     },
     "act5-retract": {
       "witnesses": [
-        [
-          "sami-qa",
-          "confirmation_says_marks_not_deletes"
-        ],
-        [
-          "tom-dev",
-          "item_marked_retracted"
-        ],
-        [
-          "tom-dev",
-          "marked_not_erased"
-        ],
-        [
-          "tom-dev",
-          "original_still_journaled"
-        ]
+        {
+          "persona": "sami-qa",
+          "key": "confirmation_says_marks_not_deletes",
+          "kind": "painted",
+          "expect": {
+            "op": "contains_all",
+            "arg": [
+              "It does not delete it",
+              "there is no un-retract"
+            ]
+          },
+          "derive": null,
+          "screens": [
+            "sami-qa/act5-retract-confirm"
+          ]
+        },
+        {
+          "persona": "tom-dev",
+          "key": "item_marked_retracted",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 1
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "tom-dev",
+          "key": "marked_not_erased",
+          "kind": "painted",
+          "expect": {
+            "op": "contains_all",
+            "arg": [
+              "J10-BUG PAY-8: refund webhook retries twice on 504",
+              "retract"
+            ]
+          },
+          "derive": null,
+          "screens": [
+            "tom-dev/act5-tom-retracted-view"
+          ]
+        },
+        {
+          "persona": "tom-dev",
+          "key": "original_still_journaled",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 1
+          },
+          "derive": null,
+          "screens": []
+        }
       ],
       "negatives": []
     },
     "act6-reassign": {
       "witnesses": [
-        [
-          "lena-po",
-          "board_counts_each_reply_on_same_action"
-        ],
-        [
-          "lena-po",
-          "board_item_tom-dev"
-        ],
-        [
-          "lena-po",
-          "board_item_yuki-dev"
-        ],
-        [
-          "lena-po",
-          "one_action_addresses_new_and_affected_holder"
-        ],
-        [
-          "lena-po",
-          "tom-dev_verdict_visible_to_sender"
-        ],
-        [
-          "lena-po",
-          "yuki-dev_verdict_visible_to_sender"
-        ],
-        [
-          "tom-dev",
-          "discuss_verdict"
-        ],
-        [
-          "tom-dev",
-          "received_item"
-        ],
-        [
-          "tom-dev",
-          "sees_new_holder"
-        ],
-        [
-          "yuki-dev",
-          "accept_verdict"
-        ],
-        [
-          "yuki-dev",
-          "now_holds_story"
-        ],
-        [
-          "yuki-dev",
-          "received_item"
-        ]
+        {
+          "persona": "lena-po",
+          "key": "board_counts_each_reply_on_same_action",
+          "kind": "painted",
+          "expect": {
+            "op": "equals"
+          },
+          "derive": {
+            "board": {
+              "what": "replies",
+              "must_equal_value": true
+            }
+          },
+          "screens": [
+            "lena-po/act6-board-*"
+          ]
+        },
+        {
+          "persona": "lena-po",
+          "key": "board_item_tom-dev",
+          "kind": "painted",
+          "expect": {
+            "op": "nonempty"
+          },
+          "derive": {
+            "board": {
+              "what": "item",
+              "alias": "tom-dev",
+              "must_equal_value": true
+            }
+          },
+          "screens": [
+            "lena-po/act6-board-*"
+          ]
+        },
+        {
+          "persona": "lena-po",
+          "key": "board_item_yuki-dev",
+          "kind": "painted",
+          "expect": {
+            "op": "nonempty"
+          },
+          "derive": {
+            "board": {
+              "what": "item",
+              "alias": "yuki-dev",
+              "must_equal_value": true
+            }
+          },
+          "screens": [
+            "lena-po/act6-board-*"
+          ]
+        },
+        {
+          "persona": "lena-po",
+          "key": "delivery_reconciled",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": {
+              "journal": {
+                "yuki-dev": 1,
+                "tom-dev": 1
+              },
+              "posts": {
+                "yuki-dev": 1,
+                "tom-dev": 1
+              }
+            }
+          },
+          "derive": {
+            "delivery": {
+              "body_sha256": "4a0826bf69aa9e1f16ad082765c0eb35a4968ad877413eff0c27d6b28b04e782"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "lena-po",
+          "key": "one_action_addresses_new_and_affected_holder",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              "yuki-dev",
+              "tom-dev"
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "lena-po",
+          "key": "tom-dev_verdict_visible_to_sender",
+          "kind": "thread_pull",
+          "expect": {
+            "op": "true"
+          },
+          "derive": null,
+          "screens": [
+            "lena-po/act6-lena-pull-tom-dev-initial"
+          ]
+        },
+        {
+          "persona": "lena-po",
+          "key": "yuki-dev_verdict_visible_to_sender",
+          "kind": "thread_pull",
+          "expect": {
+            "op": "true"
+          },
+          "derive": null,
+          "screens": [
+            "lena-po/act6-lena-pull-yuki-dev-initial"
+          ]
+        },
+        {
+          "persona": "tom-dev",
+          "key": "discuss_verdict",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              {
+                "type": "discuss"
+              },
+              "J10-CONCERN PAY-8 hand-off drops the retry fix context."
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "tom-dev",
+          "key": "received_item",
+          "kind": "journal",
+          "expect": {
+            "op": "nonempty"
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "tom-dev",
+          "key": "sees_new_holder",
+          "kind": "journal",
+          "expect": {
+            "op": "equals"
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "yuki-dev",
+          "key": "accept_verdict",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              {
+                "type": "accept"
+              },
+              "Accepted.",
+              "human-written"
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "yuki-dev",
+          "key": "now_holds_story",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              [
+                "PAY-8",
+                "You",
+                null,
+                null
+              ]
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "yuki-dev",
+          "key": "received_item",
+          "kind": "journal",
+          "expect": {
+            "op": "nonempty"
+          },
+          "derive": null,
+          "screens": []
+        }
       ],
       "negatives": [
-        [
-          "aisha-dev",
-          "unaffected_member_not_notified"
-        ],
-        [
-          "jun-dev",
-          "unaffected_member_not_notified"
-        ],
-        [
-          "marcus-arch",
-          "unaffected_member_not_notified"
-        ],
-        [
-          "nina-ux",
-          "unaffected_member_not_notified"
-        ],
-        [
-          "sami-qa",
-          "unaffected_member_not_notified"
-        ]
+        {
+          "persona": "aisha-dev",
+          "key": "unaffected_member_not_notified",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-URGENT"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "jun-dev",
+          "key": "unaffected_member_not_notified",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-URGENT"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "marcus-arch",
+          "key": "unaffected_member_not_notified",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-URGENT"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "nina-ux",
+          "key": "unaffected_member_not_notified",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-URGENT"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "sami-qa",
+          "key": "unaffected_member_not_notified",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-URGENT"
+            }
+          },
+          "screens": []
+        }
       ]
     },
     "act6-defer": {
       "witnesses": [
-        [
-          "jun-dev",
-          "deferred_story_has_no_holder"
-        ],
-        [
-          "jun-dev",
-          "holder_acknowledged_deferral"
-        ]
+        {
+          "persona": "jun-dev",
+          "key": "deferred_story_has_no_holder",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              [
+                "PAY-7",
+                "NoHolder"
+              ]
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "jun-dev",
+          "key": "holder_acknowledged_deferral",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 1
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "lena-po",
+          "key": "delivery_reconciled",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": {
+              "journal": {
+                "jun-dev": 1
+              },
+              "posts": {
+                "jun-dev": 1
+              }
+            }
+          },
+          "derive": {
+            "delivery": {
+              "body_sha256": "9376d779bf9c9944a0559628357260781d65918b8a915cb836b697bb9dc05c26"
+            }
+          },
+          "screens": []
+        }
       ],
       "negatives": [
-        [
-          "aisha-dev",
-          "deferral_not_disclosed_to_others"
-        ],
-        [
-          "marcus-arch",
-          "deferral_not_disclosed_to_others"
-        ],
-        [
-          "nina-ux",
-          "deferral_not_disclosed_to_others"
-        ],
-        [
-          "sami-qa",
-          "deferral_not_disclosed_to_others"
-        ],
-        [
-          "tom-dev",
-          "deferral_not_disclosed_to_others"
-        ],
-        [
-          "yuki-dev",
-          "deferral_not_disclosed_to_others"
-        ]
+        {
+          "persona": "aisha-dev",
+          "key": "deferral_not_disclosed_to_others",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-DEFER"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "marcus-arch",
+          "key": "deferral_not_disclosed_to_others",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-DEFER"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "nina-ux",
+          "key": "deferral_not_disclosed_to_others",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-DEFER"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "sami-qa",
+          "key": "deferral_not_disclosed_to_others",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-DEFER"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "tom-dev",
+          "key": "deferral_not_disclosed_to_others",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-DEFER"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "yuki-dev",
+          "key": "deferral_not_disclosed_to_others",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-DEFER"
+            }
+          },
+          "screens": []
+        }
       ]
     },
     "act7-policy": {
       "witnesses": [
-        [
-          "aisha-dev",
-          "draft_individual_matches_floor"
-        ],
-        [
-          "aisha-dev",
-          "drafted_reply_human_decided"
-        ],
-        [
-          "jun-dev",
-          "stricter_individual_stays_wait"
-        ],
-        [
-          "jun-dev",
-          "waiting_for_human_painted"
-        ],
-        [
-          "tom-dev",
-          "drafted_reply_human_decided"
-        ],
-        [
-          "tom-dev",
-          "individual_file_asks_for_auto"
-        ],
-        [
-          "tom-dev",
-          "loosening_does_not_defeat_floor"
-        ],
-        [
-          "tom-dev",
-          "team_file_caps_design_update"
-        ]
+        {
+          "persona": "aisha-dev",
+          "key": "draft_individual_matches_floor",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              [
+                "notify-and-draft",
+                "notify-and-draft",
+                "notify-and-draft",
+                "Individual"
+              ]
+            ]
+          },
+          "derive": {
+            "joined_policy": {
+              "marker": "J10-POLICY"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "aisha-dev",
+          "key": "drafted_reply_human_decided",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              "agent-composed",
+              "human-decided"
+            ]
+          },
+          "derive": null,
+          "screens": [
+            "aisha-dev/act7-aisha-dev-draft-frame"
+          ]
+        },
+        {
+          "persona": "jun-dev",
+          "key": "stricter_individual_stays_wait",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              [
+                "notify-and-wait",
+                "notify-and-wait",
+                "notify-and-draft",
+                "Individual"
+              ]
+            ]
+          },
+          "derive": {
+            "joined_policy": {
+              "marker": "J10-POLICY"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "jun-dev",
+          "key": "waiting_for_human_painted",
+          "kind": "painted",
+          "expect": {
+            "op": "contains",
+            "arg": "[a] Acknowledge"
+          },
+          "derive": null,
+          "screens": [
+            "jun-dev/act7-jun-view"
+          ]
+        },
+        {
+          "persona": "lena-po",
+          "key": "delivery_reconciled",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": {
+              "journal": {
+                "jun-dev": 1,
+                "tom-dev": 1,
+                "aisha-dev": 1
+              },
+              "posts": {
+                "jun-dev": 1,
+                "tom-dev": 1,
+                "aisha-dev": 1
+              }
+            }
+          },
+          "derive": {
+            "delivery": {
+              "body_sha256": "326da2bc46ef8c3717464f95782f5450f5ccc32765acf85b532133886abc921b"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "tom-dev",
+          "key": "drafted_reply_human_decided",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              "agent-composed",
+              "human-decided"
+            ]
+          },
+          "derive": null,
+          "screens": [
+            "tom-dev/act7-tom-dev-draft-frame"
+          ]
+        },
+        {
+          "persona": "tom-dev",
+          "key": "individual_file_asks_for_auto",
+          "kind": "file",
+          "expect": {
+            "op": "contains",
+            "arg": "response_mode = \"notify-and-auto\""
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "tom-dev",
+          "key": "loosening_does_not_defeat_floor",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              [
+                "notify-and-draft",
+                "notify-and-auto",
+                "notify-and-draft",
+                "TeamCapped"
+              ]
+            ]
+          },
+          "derive": {
+            "joined_policy": {
+              "marker": "J10-POLICY"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "tom-dev",
+          "key": "team_file_caps_design_update",
+          "kind": "file",
+          "expect": {
+            "op": "contains",
+            "arg": "[team.overrides.design_update]\nresponse_mode = \"notify-and-draft\""
+          },
+          "derive": null,
+          "screens": []
+        }
       ],
       "negatives": [
-        [
-          "jun-dev",
-          "wait_host_produced_no_reply"
-        ],
-        [
-          "tom-dev",
-          "no_auto_reply_to_this_item"
-        ]
+        {
+          "persona": "jun-dev",
+          "key": "wait_host_produced_no_reply",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "tom-dev",
+          "key": "no_auto_reply_to_this_item",
+          "kind": "painted",
+          "expect": {
+            "op": "equals",
+            "arg": false
+          },
+          "derive": {
+            "screen_has_item": {
+              "marker": "J10-POLICY",
+              "prefix": "/team view "
+            }
+          },
+          "screens": [
+            "tom-dev/act7-tom-arrival"
+          ]
+        }
       ]
     },
     "res-retro": {
       "witnesses": [
-        [
-          "jun-dev",
-          "full_share_has_reply_times"
-        ],
-        [
-          "jun-dev",
-          "shared_contribution_is_retro_kind"
-        ],
-        [
-          "lena-po",
-          "aggregate_counts_architecture_update"
-        ],
-        [
-          "lena-po",
-          "aggregate_counts_design_update"
-        ],
-        [
-          "lena-po",
-          "aggregate_counts_scope_change"
-        ],
-        [
-          "lena-po",
-          "aggregate_counts_status_request"
-        ],
-        [
-          "lena-po",
-          "aggregate_counts_story_assignment"
-        ],
-        [
-          "lena-po",
-          "report_states_what_it_omits"
-        ],
-        [
-          "nina-ux",
-          "shared_contribution_is_retro_kind"
-        ],
-        [
-          "yuki-dev",
-          "redaction_removes_field_on_the_wire"
-        ],
-        [
-          "yuki-dev",
-          "shared_contribution_is_retro_kind"
-        ]
+        {
+          "persona": "jun-dev",
+          "key": "full_share_has_reply_times",
+          "kind": "journal",
+          "expect": {
+            "op": "true"
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "jun-dev",
+          "key": "shared_contribution_is_retro_kind",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              {
+                "type": "retro"
+              },
+              "human-decided"
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "lena-po",
+          "key": "aggregate_ack_time_summary_equals_consented",
+          "kind": "painted",
+          "expect": {
+            "op": "equals"
+          },
+          "derive": {
+            "retro_parse": "ack",
+            "against": "ack"
+          },
+          "screens": [
+            "lena-po/res-board-bottom"
+          ]
+        },
+        {
+          "persona": "lena-po",
+          "key": "aggregate_received_counts_equal_consented",
+          "kind": "painted",
+          "expect": {
+            "op": "equals"
+          },
+          "derive": {
+            "retro_parse": "received",
+            "against": "received"
+          },
+          "screens": [
+            "lena-po/res-board-bottom"
+          ]
+        },
+        {
+          "persona": "lena-po",
+          "key": "aggregate_reply_time_summary_equals_consented",
+          "kind": "painted",
+          "expect": {
+            "op": "equals"
+          },
+          "derive": {
+            "retro_parse": "timing",
+            "against": "timing"
+          },
+          "screens": [
+            "lena-po/res-board-bottom"
+          ]
+        },
+        {
+          "persona": "lena-po",
+          "key": "delivery_reconciled",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": {
+              "journal": {
+                "jun-dev": 1,
+                "yuki-dev": 1,
+                "nina-ux": 1,
+                "sami-qa": 1
+              },
+              "posts": {
+                "jun-dev": 1,
+                "yuki-dev": 1,
+                "nina-ux": 1,
+                "sami-qa": 1
+              }
+            }
+          },
+          "derive": {
+            "delivery": {
+              "body_sha256": "2e532aef6c144de80d1ef7c0335d3575dda4bd7a18891cdb88b4333c03720ab4"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "lena-po",
+          "key": "report_region_has_no_extra_fields",
+          "kind": "painted",
+          "expect": {
+            "op": "equals",
+            "arg": "This report contains only what was consented. It does not report who contributed, or how many."
+          },
+          "derive": {
+            "retro_parse": "leftover"
+          },
+          "screens": [
+            "lena-po/res-board-bottom"
+          ]
+        },
+        {
+          "persona": "nina-ux",
+          "key": "shared_contribution_is_retro_kind",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              {
+                "type": "retro"
+              },
+              "human-decided"
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "sami-qa",
+          "key": "decline_recorded_as_empty_human_decided_retro",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              [
+                {
+                  "type": "retro"
+                },
+                "human-decided",
+                false
+              ]
+            ]
+          },
+          "derive": {
+            "item_replies": {
+              "marker": "J10-RETRO",
+              "fields": [
+                "kind",
+                "send_authorization",
+                "retro_data"
+              ]
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "yuki-dev",
+          "key": "redaction_removes_field_on_the_wire",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              "received"
+            ]
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "yuki-dev",
+          "key": "shared_contribution_is_retro_kind",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": [
+              {
+                "type": "retro"
+              },
+              "human-decided"
+            ]
+          },
+          "derive": null,
+          "screens": []
+        }
       ],
       "negatives": [
-        [
-          "aisha-dev",
-          "unaddressed_member_not_asked"
-        ],
-        [
-          "lena-po",
-          "report_does_not_name_aisha-dev"
-        ],
-        [
-          "lena-po",
-          "report_does_not_name_jun-dev"
-        ],
-        [
-          "lena-po",
-          "report_does_not_name_lena-po"
-        ],
-        [
-          "lena-po",
-          "report_does_not_name_marcus-arch"
-        ],
-        [
-          "lena-po",
-          "report_does_not_name_nina-ux"
-        ],
-        [
-          "lena-po",
-          "report_does_not_name_sami-qa"
-        ],
-        [
-          "lena-po",
-          "report_does_not_name_tom-dev"
-        ],
-        [
-          "lena-po",
-          "report_does_not_name_yuki-dev"
-        ],
-        [
-          "lena-po",
-          "report_has_no_contributor_count"
-        ],
-        [
-          "lena-po",
-          "report_has_no_denominator"
-        ],
-        [
-          "marcus-arch",
-          "unaddressed_member_not_asked"
-        ],
-        [
-          "sami-qa",
-          "decline_shares_no_retro_contribution"
-        ],
-        [
-          "tom-dev",
-          "unaddressed_member_not_asked"
-        ],
-        [
-          "yuki-dev",
-          "withheld_reply_times_absent"
-        ]
+        {
+          "persona": "aisha-dev",
+          "key": "unaddressed_member_not_asked",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-RETRO"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "lena-po",
+          "key": "report_does_not_name_aisha-dev",
+          "kind": "painted",
+          "expect": {
+            "op": "absent",
+            "arg": "aisha-dev"
+          },
+          "derive": null,
+          "screens": [
+            "lena-po/res-board-bottom"
+          ]
+        },
+        {
+          "persona": "lena-po",
+          "key": "report_does_not_name_jun-dev",
+          "kind": "painted",
+          "expect": {
+            "op": "absent",
+            "arg": "jun-dev"
+          },
+          "derive": null,
+          "screens": [
+            "lena-po/res-board-bottom"
+          ]
+        },
+        {
+          "persona": "lena-po",
+          "key": "report_does_not_name_lena-po",
+          "kind": "painted",
+          "expect": {
+            "op": "absent",
+            "arg": "lena-po"
+          },
+          "derive": null,
+          "screens": [
+            "lena-po/res-board-bottom"
+          ]
+        },
+        {
+          "persona": "lena-po",
+          "key": "report_does_not_name_marcus-arch",
+          "kind": "painted",
+          "expect": {
+            "op": "absent",
+            "arg": "marcus-arch"
+          },
+          "derive": null,
+          "screens": [
+            "lena-po/res-board-bottom"
+          ]
+        },
+        {
+          "persona": "lena-po",
+          "key": "report_does_not_name_nina-ux",
+          "kind": "painted",
+          "expect": {
+            "op": "absent",
+            "arg": "nina-ux"
+          },
+          "derive": null,
+          "screens": [
+            "lena-po/res-board-bottom"
+          ]
+        },
+        {
+          "persona": "lena-po",
+          "key": "report_does_not_name_sami-qa",
+          "kind": "painted",
+          "expect": {
+            "op": "absent",
+            "arg": "sami-qa"
+          },
+          "derive": null,
+          "screens": [
+            "lena-po/res-board-bottom"
+          ]
+        },
+        {
+          "persona": "lena-po",
+          "key": "report_does_not_name_tom-dev",
+          "kind": "painted",
+          "expect": {
+            "op": "absent",
+            "arg": "tom-dev"
+          },
+          "derive": null,
+          "screens": [
+            "lena-po/res-board-bottom"
+          ]
+        },
+        {
+          "persona": "lena-po",
+          "key": "report_does_not_name_yuki-dev",
+          "kind": "painted",
+          "expect": {
+            "op": "absent",
+            "arg": "yuki-dev"
+          },
+          "derive": null,
+          "screens": [
+            "lena-po/res-board-bottom"
+          ]
+        },
+        {
+          "persona": "marcus-arch",
+          "key": "unaddressed_member_not_asked",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-RETRO"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "sami-qa",
+          "key": "decline_shares_no_retro_contribution",
+          "kind": "journal",
+          "expect": {
+            "op": "equals",
+            "arg": false
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "tom-dev",
+          "key": "unaddressed_member_not_asked",
+          "kind": "journal",
+          "expect": {
+            "op": "count",
+            "arg": 0
+          },
+          "derive": {
+            "journal_count": {
+              "event": "recipient_item_received",
+              "contains": "J10-RETRO"
+            }
+          },
+          "screens": []
+        },
+        {
+          "persona": "yuki-dev",
+          "key": "withheld_reply_times_absent",
+          "kind": "journal",
+          "expect": {
+            "op": "absent",
+            "arg": "replyTimes"
+          },
+          "derive": null,
+          "screens": []
+        }
       ]
     },
     "run-controls": {
       "witnesses": [
-        [
-          "aisha-dev",
-          "daemon_alive_at_end"
-        ],
-        [
-          "jun-dev",
-          "daemon_alive_at_end"
-        ],
-        [
-          "lena-po",
-          "daemon_alive_at_end"
-        ],
-        [
-          "lena-po",
-          "no_scene_desync"
-        ],
-        [
-          "lena-po",
-          "provider_turns_exactly_the_scripted_ones"
-        ],
-        [
-          "marcus-arch",
-          "daemon_alive_at_end"
-        ],
-        [
-          "nina-ux",
-          "daemon_alive_at_end"
-        ],
-        [
-          "sami-qa",
-          "daemon_alive_at_end"
-        ],
-        [
-          "tom-dev",
-          "daemon_alive_at_end"
-        ],
-        [
-          "yuki-dev",
-          "daemon_alive_at_end"
-        ]
+        {
+          "persona": "aisha-dev",
+          "key": "daemon_alive_at_end",
+          "kind": "runtime_log",
+          "expect": {
+            "op": "true"
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "jun-dev",
+          "key": "daemon_alive_at_end",
+          "kind": "runtime_log",
+          "expect": {
+            "op": "true"
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "lena-po",
+          "key": "daemon_alive_at_end",
+          "kind": "runtime_log",
+          "expect": {
+            "op": "true"
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "lena-po",
+          "key": "no_scene_desync",
+          "kind": "provider_log",
+          "expect": {
+            "op": "equals",
+            "arg": []
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "lena-po",
+          "key": "provider_turns_exactly_the_scripted_ones",
+          "kind": "provider_log",
+          "expect": {
+            "op": "equals",
+            "arg": {
+              "lena-po": 6,
+              "jun-dev": 4,
+              "marcus-arch": 4,
+              "aisha-dev": 4,
+              "tom-dev": 2,
+              "sami-qa": 2,
+              "yuki-dev": 0,
+              "nina-ux": 0
+            }
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "marcus-arch",
+          "key": "daemon_alive_at_end",
+          "kind": "runtime_log",
+          "expect": {
+            "op": "true"
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "nina-ux",
+          "key": "daemon_alive_at_end",
+          "kind": "runtime_log",
+          "expect": {
+            "op": "true"
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "sami-qa",
+          "key": "daemon_alive_at_end",
+          "kind": "runtime_log",
+          "expect": {
+            "op": "true"
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "tom-dev",
+          "key": "daemon_alive_at_end",
+          "kind": "runtime_log",
+          "expect": {
+            "op": "true"
+          },
+          "derive": null,
+          "screens": []
+        },
+        {
+          "persona": "yuki-dev",
+          "key": "daemon_alive_at_end",
+          "kind": "runtime_log",
+          "expect": {
+            "op": "true"
+          },
+          "derive": null,
+          "screens": []
+        }
       ],
       "negatives": []
     }
   },
-  "correlation_counts": {
-    "act5-handoff": 1,
-    "act1-acks": 2,
-    "act6-reassign": 2,
-    "act2-reply": 1
+  "correlation_pairs": [
+    [
+      "act1-acks",
+      [
+        "lena-po",
+        "board_item_jun-dev"
+      ],
+      [
+        "jun-dev",
+        "received_item"
+      ]
+    ],
+    [
+      "act1-acks",
+      [
+        "lena-po",
+        "board_item_nina-ux"
+      ],
+      [
+        "nina-ux",
+        "received_item"
+      ]
+    ],
+    [
+      "act2-reply",
+      [
+        "jun-dev",
+        "thread_item"
+      ],
+      [
+        "marcus-arch",
+        "received_item"
+      ]
+    ],
+    [
+      "act5-handoff",
+      [
+        "sami-qa",
+        "thread_item"
+      ],
+      [
+        "tom-dev",
+        "received_item"
+      ]
+    ],
+    [
+      "act6-reassign",
+      [
+        "lena-po",
+        "board_item_tom-dev"
+      ],
+      [
+        "tom-dev",
+        "received_item"
+      ]
+    ],
+    [
+      "act6-reassign",
+      [
+        "lena-po",
+        "board_item_yuki-dev"
+      ],
+      [
+        "yuki-dev",
+        "received_item"
+      ]
+    ]
+  ],
+  "carried": {
+    "path": "tests_tui/journeys/j10/receipts/19-21b-80x24-20261111T204303Z-51a29360ed29499d8768539cd249c85e/identity.json",
+    "sha256": "2e307c6d715ff0886d5e0d5578dd1d875e48dbac1c1d1ea77d13305ddef73c15",
+    "run": "19-21b-80x24-20261111T204303Z-51a29360ed29499d8768539cd249c85e",
+    "checkpoints_sha256": "37ed7debfa97c1eefe7d7745960c48799673e7281c36e44dea9a4655423b0537"
   }
 }

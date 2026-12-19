@@ -1,0 +1,24 @@
+│   not granted│
+│   - yuki-dev│
+│   (1220f2833884ac362c1a64984f3f4cffbee0ca4994374c3bb2f375dd57fccb806f7a):│
+│   not granted│
+│ ℹ Send · story_assignment · marcus-arch awaiting their approval · jun-dev│
+│   awaiting their approval · aisha-dev awaiting their approval · tom-dev│
+│   awaiting their approval · yuki-dev awaiting their approval · nina-ux│
+│   awaiting their approval · sami-qa awaiting their approval│
+│ ℹ Send · story_assignment · ● jun-dev delivered · ● tom-dev delivered · ●│
+│   yuki-dev delivered · ● aisha-dev delivered · ● nina-ux delivered · ●│
+│   sami-qa delivered│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220fad3b2a82228b6e99340a0e9368f2d16citing their approval│
+│ ℹ Send · story_assignment · ● jun-dev delivered · ● tom-dev delivered · ●│
+│   yuki-dev delivered · ● aisha-dev delivered · ● nina-ux delivered · ●│
+│   sami-qa delivered│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220fad3b2a82228b6e99340a0e9368f2d16c2db98acff90731cae4f85b091e4ad29 ·│
+│   task rustain-1797704119593540718-1c84714eca1a659a · task accepted and│
+Decisions 1
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready       Needs you (1) ^X q log: 37
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

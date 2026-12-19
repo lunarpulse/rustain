@@ -99,8 +99,7 @@ def test_a_beat_resting_only_on_scripted_dialogue_is_rejected(copy):
             item["kind"] = "scripted"
         _save(copy, alias, path, document)
     problems = J10.check_receipt(copy)
-    assert any(p.startswith("FAIL act2-adr-edit:") and "not a product-observed witness" in p for p in problems), problems
-    assert any(p.startswith("FAIL act2-adr-edit:") and "solely scripted" in p for p in problems), problems
+    assert any(p.startswith("FAIL act2-adr-edit:") and "pinned kind, predicate or derivation" in p for p in problems), problems
 
 
 def test_missing_negative_control_is_rejected(copy):
@@ -155,3 +154,231 @@ def test_carried_conflict_witness_cannot_pose_as_this_runs_delivery(copy):
     index_path.write_text(json.dumps(index, indent=2) + "\n")
     problems = J10.check_receipt(copy)
     assert any(p.startswith("FAIL act3-carried-conflict:") and "presented as this run's delivery" in p for p in problems), problems
+
+
+# ── Artifact-level controls: mutate the retained evidence, not the summary rows ────────────────
+
+
+def _reindex_ledger(copy: Path, ledger: dict):
+    path = copy / "http-ledger.json"
+    path.write_text(json.dumps(ledger, indent=1) + "\n")
+    index_path = copy / "index.json"
+    index = json.loads(index_path.read_text())
+    index["http_ledger"]["sha256"] = J10.sha256_path(path)
+    index_path.write_text(json.dumps(index, indent=2, ensure_ascii=False) + "\n")
+
+
+def test_deleted_http_ledger_is_rejected(copy):
+    (copy / "http-ledger.json").unlink()
+    problems = J10.check_receipt(copy)
+    assert any(p.startswith("FAIL boot:") and "http-ledger.json is missing" in p for p in problems), problems
+
+
+def test_duplicate_post_in_the_ledger_is_rejected_even_with_a_fresh_digest(copy):
+    ledger = json.loads((copy / "http-ledger.json").read_text())
+    rows = [r for r in ledger["marcus-arch"] if r.get("method") == "POST" and r.get("text_sha256")]
+    ledger["marcus-arch"].append(dict(rows[0], sequence=10_000))
+    _reindex_ledger(copy, ledger)
+    problems = J10.check_receipt(copy)
+    assert any(p.startswith("FAIL boot:") and "scene_message_posted_once" in p and "retained artifacts" in p for p in problems), problems
+    assert any("delivery_reconciled" in p for p in problems), problems
+
+
+def test_arrival_removed_from_a_journal_is_rejected_even_with_a_fresh_digest(copy):
+    path, document = _persona(copy, "marcus-arch")
+    rows = document["journal"]["recipient_item_received"]
+    document["journal"]["recipient_item_received"] = [r for r in rows if "J10-ACT1-STORY-LIST" not in r["content"]]
+    _save(copy, "marcus-arch", path, document)
+    problems = J10.check_receipt(copy)
+    assert any(p.startswith("FAIL boot:") and "scene_message_received_once" in p and "retained artifacts" in p for p in problems), problems
+
+
+def test_duplicate_recipient_item_is_rejected_by_reconciliation(copy):
+    path, document = _persona(copy, "jun-dev")
+    rows = document["journal"]["recipient_item_received"]
+    document["journal"]["recipient_item_received"] = rows + [dict(next(r for r in rows if "J10-CONSULT" not in r["content"] and r["content"]))]
+    _save(copy, "jun-dev", path, document)
+    problems = J10.check_receipt(copy)
+    assert any("delivery_reconciled" in p and "retained artifacts" in p for p in problems), problems
+
+
+def test_cited_screen_replaced_with_unrelated_text_is_rejected(copy):
+    screen = copy / "screens/lena-po/act4-board-bottom.screen.txt"
+    screen.write_text("an unrelated screen\n")
+    problems = J10.check_receipt(copy)
+    assert any(p.startswith("FAIL act4-status:") and "retained artifacts" in p for p in problems), problems
+
+
+def test_retro_report_with_an_extra_field_is_rejected_from_the_screen_itself(copy):
+    screen = copy / "screens/lena-po/res-board-bottom.screen.txt"
+    text = screen.read_text()
+    assert "or how many." in text
+    screen.write_text(text.replace("or how many.", "or how many. 2/3 members contributed"))
+    problems = J10.check_receipt(copy)
+    assert any(p.startswith("FAIL res-retro:") and "report_region_has_no_extra_fields" in p for p in problems), problems
+
+
+def test_a_witness_cannot_weaken_its_own_pinned_predicate_or_kind(copy):
+    path, document = _persona(copy, "marcus-arch")
+    row = next(x for x in document["beats"]["boot"]["witnesses"] if x["key"] == "scene_message_received_once")
+    row["expect"] = {"op": "nonempty"}
+    row["value"] = 7
+    _save(copy, "marcus-arch", path, document)
+    assert any("pinned kind, predicate or derivation" in p for p in J10.check_receipt(copy))
+    row["expect"] = {"op": "count", "arg": 1}
+    row["value"] = 1
+    row["kind"] = "scripted"
+    _save(copy, "marcus-arch", path, document)
+    assert any("pinned kind, predicate or derivation" in p for p in J10.check_receipt(copy))
+
+
+def test_duplicated_correlation_endpoint_pair_is_rejected(copy):
+    index_path = copy / "index.json"
+    index = json.loads(index_path.read_text())
+    acks = [c for c in index["correlations"] if c["beat"] == "act1-acks"]
+    other = next(c for c in acks if c["a"][1].endswith("nina-ux"))
+    jun = next(c for c in acks if c["a"][1].endswith("jun-dev"))
+    index["correlations"][index["correlations"].index(other)] = dict(jun)
+    index_path.write_text(json.dumps(index, indent=2, ensure_ascii=False) + "\n")
+    problems = J10.check_receipt(copy)
+    assert any("correlation endpoint pairs differ from the pinned set" in p for p in problems), problems
+
+
+def test_story_list_with_a_wrong_holder_identity_is_rejected_from_the_event(copy):
+    path, document = _persona(copy, "jun-dev")
+    event = next(e for e in document["journal"]["recipient_item_received"] if "J10-HOLDERS" in e["content"])
+    member = next(x for x in event["stories"]["stories"] if x["holder"]["kind"] == "Member")
+    member["holder"]["peer"] = "1220" + "0" * 64
+    _save(copy, "jun-dev", path, document)
+    problems = J10.check_receipt(copy)
+    assert any(p.startswith("FAIL act1-holders:") and "story_list_exact" in p and "retained artifacts" in p for p in problems), problems
+
+
+def test_decline_reply_event_removed_from_the_journal_is_rejected(copy):
+    path, document = _persona(copy, "sami-qa")
+    item = next(e["address"]["item"] for e in document["journal"]["recipient_item_received"] if "J10-RETRO" in e["content"])
+    rows = document["journal"]["recipient_item_replied"]
+    assert any(r["answers"] == item for r in rows)
+    document["journal"]["recipient_item_replied"] = [r for r in rows if r["answers"] != item]
+    _save(copy, "sami-qa", path, document)
+    problems = J10.check_receipt(copy)
+    assert any(p.startswith("FAIL res-retro:") and "decline_recorded_as_empty_human_decided_retro" in p
+               and "retained artifacts" in p for p in problems), problems
+
+
+def test_ack_row_hiding_extra_text_is_rejected_from_the_screen(copy):
+    screen = copy / "screens/lena-po/res-board-bottom.screen.txt"
+    text = screen.read_text()
+    assert "This report contains" in text
+    screen.write_text(text.replace("This report contains", "Time to acknowledge: median 99h \u00b7 400 acknowledgements \u00b7 2/3 members contributed\nThis report contains", 1))
+    problems = J10.check_receipt(copy)
+    assert any("report_region_has_no_extra_fields" in p for p in problems), problems
+
+
+def test_auto_send_text_cannot_be_emptied_and_must_name_this_item(copy):
+    path, document = _persona(copy, "tom-dev")
+    row = next(x for x in document["beats"]["act5-bug"]["witnesses"] if x["key"] == "recipient_sees_auto_sent_mark")
+    row["expect"]["arg"] = []
+    _save(copy, "tom-dev", path, document)
+    assert any("pinned kind, predicate or derivation" in p for p in J10.check_receipt(copy))
+    path, document = _persona(copy, "tom-dev")
+    row = next(x for x in document["beats"]["act5-bug"]["witnesses"] if x["key"] == "recipient_sees_auto_sent_mark")
+    row["expect"]["arg"] = ["[auto-sent]", "Received. Reviewing."]
+    _save(copy, "tom-dev", path, document)
+    (copy / "screens/tom-dev/act5-tom-auto-sent.screen.txt").write_text("[auto-sent]\nReceived. Reviewing. Open: /team view ri_some_other_item\n")
+    problems = J10.check_receipt(copy)
+    assert any(p.startswith("FAIL act5-bug:") and "auto_sent_mark_names_this_item" in p for p in problems), problems
+
+
+def test_painted_claim_without_a_designated_screen_is_rejected(copy):
+    path, document = _persona(copy, "lena-po")
+    row = next(x for x in document["beats"]["act4-status"]["witnesses"] if x["key"] == "report_labels_each_member_source")
+    row["screens"] = []
+    _save(copy, "lena-po", path, document)
+    assert any("act4-status" in p and "pinned kind, predicate or derivation" in p for p in J10.check_receipt(copy))
+
+
+def _rows(*lines):
+    return ["\n".join("\u2502\u2502 " + line for line in lines)]
+
+
+def test_preview_with_an_extra_quoted_row_is_not_the_approved_body():
+    body = "line one\nline two wraps\nacross rows"
+    assert J10.reviewed_matches(_rows("line one", "line two wraps", "across rows"), body)
+    assert not J10.reviewed_matches(_rows("Do not approve", "line one", "line two wraps", "across rows"), body)
+    assert J10.reviewed_matches(_rows("line one", "line two") + _rows("line two", "wraps", "across rows"), body)
+
+
+def test_policy_decision_must_join_the_delivered_task(copy):
+    path, document = _persona(copy, "tom-dev")
+    for event in document["journal"]["peer_interaction_surfaced"]:
+        if event["provenance"]["message_type"] == "design_update":
+            event["peer"] = "1220" + "f" * 64
+    _save(copy, "tom-dev", path, document)
+    problems = J10.check_receipt(copy)
+    assert any(p.startswith("FAIL act7-policy:") and "loosening_does_not_defeat_floor" in p and "retained artifacts" in p for p in problems), problems
+
+
+def test_carried_checkpoints_digest_is_pinned(copy):
+    index_path = copy / "index.json"
+    index = json.loads(index_path.read_text())
+    index["carried_witnesses"]["conflict"]["checkpoints_sha256"] = "0" * 64
+    index_path.write_text(json.dumps(index, indent=2) + "\n")
+    assert any("act3-carried-conflict" in p and "pinned" in p for p in J10.check_receipt(copy))
+
+
+def test_verdict_claims_no_unattested_build_revision(copy):
+    index = json.loads((copy / "index.json").read_text())
+    assert index["binary"]["build_provenance"] == {"attested_revision": None, "verified": False}
+    assert not any("built from the recorded revision" in line for line in index["verdict"]["unsupported"])
+
+
+def test_wrapped_rows_join_with_a_space_but_words_do_not_merge():
+    tail = "filler filler filler filler"
+    assert J10.reviewed_matches(_rows("payment", "timeout", tail), "payment timeout " + tail)
+    assert not J10.reviewed_matches(_rows("payment", "timeout", tail), "paymenttimeout " + tail)
+    assert not J10.reviewed_matches(_rows("paymenttimeout", tail), "payment timeout " + tail)
+    # A full-width row may split a word at the terminal edge; a short row may not.
+    assert J10.reviewed_matches(_rows("aaaaaaaaaa sav", "ed x"), "aaaaaaaaaa saved x")
+    assert not J10.reviewed_matches(_rows("aaa sav", "ed x", "bbbbbbbbbbbbbbbbbbbb"), "aaa saved x bbbbbbbbbbbbbbbbbbbb")
+
+
+def test_decline_reply_carrying_data_is_rejected(copy):
+    path, document = _persona(copy, "sami-qa")
+    item = next(e["address"]["item"] for e in document["journal"]["recipient_item_received"] if "J10-RETRO" in e["content"])
+    for r in document["journal"]["recipient_item_replied"]:
+        if r["answers"] == item:
+            r["retro"] = {"received": {"story_assignment": 3}}
+    _save(copy, "sami-qa", path, document)
+    problems = J10.check_receipt(copy)
+    assert any(p.startswith("FAIL res-retro:") and "decline_recorded_as_empty_human_decided_retro" in p for p in problems), problems
+
+
+def test_ack_summary_is_recomputed_from_retained_samples(copy):
+    path, document = _persona(copy, "jun-dev")
+    for r in document["journal"]["recipient_item_replied"]:
+        if (r.get("retro") or {}).get("ackTimes"):
+            r["retro"]["ackTimes"] = [r["retro"]["ackTimes"][0] + 90]
+    _save(copy, "jun-dev", path, document)
+    problems = J10.check_receipt(copy)
+    assert any(p.startswith("FAIL res-retro:") and "aggregate_ack_time_summary_equals_consented" in p for p in problems), problems
+
+
+def test_ack_row_with_another_unit_is_not_an_acknowledgement_summary():
+    parsed = J10.parse_retro_report("Retrospective report · retro_request attempted 1m ago Time to acknowledge: median <1m · 4 contributors "
+                                    + J10.RETRO_FOOTER)
+    assert parsed["ack"] is None and "contributors" in parsed["leftover"]
+
+
+def test_item_id_must_equal_the_viewed_argument_not_a_prefix():
+    assert J10.viewed_ids("Open: /team view ri_abc123xyz") == ["ri_abc123xyz"]
+    assert "ri_abc" not in J10.viewed_ids("Open: /team view ri_abc123xyz")
+
+
+def test_minimal_member_entry_with_a_state_word_is_rejected(copy):
+    screen = copy / "screens/lena-po/act4-board-bottom.screen.txt"
+    text = screen.read_text()
+    assert "shares minimal)" in text
+    screen.write_text(text.replace("shares minimal)", "shares minimal) State: received", 1))
+    problems = J10.check_receipt(copy)
+    assert any(p.startswith("FAIL act4-status:") and "withheld_state_not_painted_in_minimal_members_entry" in p for p in problems), problems

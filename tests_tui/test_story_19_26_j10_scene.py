@@ -37,6 +37,7 @@ def test_gate_j10_scene_capture_80x24(monkeypatch):
     monkeypatch.setattr(harness, "TERM_ROWS", 24)
     run_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}-{uuid.uuid4().hex}"
     root = Path(tempfile.mkdtemp(dir="/tmp", prefix=f"r19-26-{run_id[:15]}-"))
+    info = J10.binary_identity(binary, client)   # hashed before anything launches
     world = J10.World(binary, 80, 24, root, client_binary=client)
     passed = False
     try:
@@ -57,8 +58,9 @@ def test_gate_j10_scene_capture_80x24(monkeypatch):
         sources = {name: J10.sha256_path(Path(__file__).parent / name)
                    for name in ("j10_scene_capture.py", "test_story_19_26_j10_scene.py")}
         run = J10.RunIdentity(run_id, root, world.data_root, binary, "80x24", 80, 24, J10.SCENE, sources)
-        info = J10.binary_identity(binary)
-        assert J10.sha256_path(binary) == info["sha256"], "binary changed during the run"
+        after = J10.binary_identity(binary, client)
+        for field in ("daemon_sha256", "client_sha256", "bytes"):
+            assert after[field] == info[field], f"{field} changed during the run"
         publish = os.environ.get("RUSTAIN_J10_PUBLISH_DIR")
         out_root = Path(publish) if publish else Path(tempfile.gettempdir()) / "j10-19-26-receipts"
         out_root.mkdir(parents=True, exist_ok=True)

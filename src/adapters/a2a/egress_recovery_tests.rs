@@ -21,12 +21,14 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::adapters::a2a::client::CardSlot;
 use crate::adapters::a2a::error::{AnchorCause, AnchorFailure};
+use crate::adapters::a2a::send::deliver_text;
 use crate::adapters::a2a::test_fixtures::{
     CardAnswer, PeerFixture, Validity, leaf_issued_by, test_ca, unreachable_origin, write_pem,
 };
 use crate::domain::events::AppEvent;
 use crate::domain::models::{
-    A2aPeerSource, A2aPeerSpec, PinnedKey, PinnedKeyAlgorithm, RedactedUrl, RoomEvent, TrustTier,
+    A2aPeerSource, A2aPeerSpec, PinnedKey, PinnedKeyAlgorithm, RecipientOutcome, RedactedUrl,
+    RoomEvent, TrustTier,
 };
 use crate::domain::ports::{RoomJournal, RoomJournalError};
 
@@ -202,6 +204,107 @@ async fn expect_all_senders_gone(events: &mut UnboundedReceiver<AppEvent>) {
     assert!(next.is_none(), "a task survived its owner: {next:?}");
 }
 
+/// One ordinary operator send through the production send path.
+async fn send(egress: &A2aEgress, alias: &str) -> RecipientOutcome {
+    deliver_text(egress.runtime(), alias, "df189 body", None, None).await
+}
+
+/// The operator-visible refusal for a peer whose card is not usable.
+fn assert_refused(outcome: &RecipientOutcome) {
+    match outcome {
+        RecipientOutcome::Unreachable { cause: Some(cause) } => {
+            assert!(cause.as_str().contains("not cached"), "{}", cause.as_str());
+        }
+        other => panic!("expected an operator-visible refusal, got {other:?}"),
+    }
+}
+
+/// Every discovery request the fixture saw was anonymous: no credential header
+/// of any kind (including `Authorization`), no sentinel value, an empty body.
+async fn assert_discovery_anonymous(fixture: &PeerFixture, sentinel: Option<&str>) {
+    let gets: Vec<_> = fixture
+        .requests()
+        .await
+        .into_iter()
+        .filter(|request| request.method == "GET")
+        .collect();
+    assert!(
+        !gets.is_empty(),
+        "control: discovery requests were recorded"
+    );
+    for request in gets {
+        assert!(!request.head.contains("authorization"), "{}", request.head);
+        assert!(!request.head.contains("x-api-key"), "{}", request.head);
+        assert!(
+            !request.head.contains("transfer-encoding"),
+            "a chunked discovery body would hide behind the empty-body check: {}",
+            request.head
+        );
+        if let Some(sentinel) = sentinel {
+            // The fixture lowercases the whole request head, values included.
+            assert!(
+                !request.head.contains(&sentinel.to_ascii_lowercase()),
+                "{}",
+                request.head
+            );
+        }
+        assert!(request.body.is_empty(), "discovery carries no body");
+    }
+}
+
+/// Positive control: the same credential does ride an RPC POST, so its absence
+/// from every discovery GET is a property of discovery, not of a missing key.
+async fn assert_credential_rides_posts_only(
+    egress: &A2aEgress,
+    fixture: &PeerFixture,
+    sentinel: &str,
+) {
+    send(egress, "pa").await;
+    assert_eq!(fixture.api_keys_seen().await, vec![sentinel.to_owned()]);
+}
+
+/// Captures this thread's tracing output (spawned tasks of a current-thread
+/// test runtime included).
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<StdMutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+    type Writer = LogBuffer;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+impl LogBuffer {
+    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        let buffer = Self::default();
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .with_writer(buffer.clone())
+                .finish(),
+        );
+        (buffer, guard)
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
 /// AC2 — the capped schedule, one GET per due time, no catch-up, then one
 /// notification and silence (AC3). Mutant: remove the retry.
 #[tokio::test]
@@ -298,6 +401,14 @@ async fn df189_a_held_request_is_never_overlapped_and_other_peers_recover() {
     expect_catalog(&mut events, "free", 1).await;
     held.wait_card_gets(2).await;
 
+    // Ordinary sends while the recovery GET is held are refused and neither
+    // trigger a GET of their own nor reach the peer.
+    let (first, second) = tokio::join!(send(&egress, "held"), send(&egress, "held"));
+    assert_refused(&first);
+    assert_refused(&second);
+    assert_eq!(held.card_gets(), 2);
+    assert!(held.posts().await.is_empty());
+
     // Several due times pass while the request is held.
     sleeper.release(6);
     assert!(
@@ -352,11 +463,23 @@ async fn df189_dropping_the_owner_cancels_a_held_retry() {
 /// Mutant: remove the origin check.
 #[tokio::test]
 async fn df189_recovery_never_dials_another_origin_on_redirect() {
+    // A credential that really exists in this process without mutating the
+    // environment: the peer's `auth` names `PATH`. The positive control below
+    // shows a POST does carry it, so its absence from discovery is meaningful.
+    const KEY_VAR: &str = "PATH";
+    let sentinel = std::env::var(KEY_VAR)
+        .expect("PATH is set")
+        .trim()
+        .to_owned();
+    let sentinel = sentinel.as_str();
     let a = PeerFixture::plaintext().await;
     let b = PeerFixture::plaintext().await;
     a.answer_card(CardAnswer::Status(503)).await;
     let sleeper = ManualSleep::new();
-    let (egress, mut events) = compose(vec![peer("pa", &a.origin)], &sleeper);
+    let (egress, mut events) = compose(
+        vec![peer("pa", &a.origin).with_auth(Some(KEY_VAR.to_owned()))],
+        &sleeper,
+    );
     boot_settled(&egress, "pa").await;
     sleeper.wait_sleeps(1).await;
 
@@ -381,22 +504,29 @@ async fn df189_recovery_never_dials_another_origin_on_redirect() {
     sleeper.release(1);
     expect_catalog(&mut events, "pa", 1).await;
     assert_eq!(b.accepted_connections(), 0);
-    assert!(
-        a.api_keys_seen().await.is_empty(),
-        "discovery is credential-free"
-    );
+    assert_discovery_anonymous(&a, Some(sentinel)).await;
+    assert_credential_rides_posts_only(&egress, &a, sentinel).await;
 }
 
 /// AC4 — a recovered card selecting an RPC endpoint on another origin is not
 /// published; the same-origin one is.
 #[tokio::test]
 async fn df189_recovery_refuses_a_card_selecting_another_origin_endpoint() {
+    // A credential that really exists in this process without mutating the
+    // environment: the peer's `auth` names `PATH`. The positive control below
+    // shows a POST does carry it, so its absence from discovery is meaningful.
+    const KEY_VAR: &str = "PATH";
+    let sentinel = std::env::var(KEY_VAR)
+        .expect("PATH is set")
+        .trim()
+        .to_owned();
+    let sentinel = sentinel.as_str();
     let a = PeerFixture::plaintext().await;
     let b = PeerFixture::plaintext().await;
     a.answer_card(CardAnswer::Status(503)).await;
     let sleeper = ManualSleep::new();
     let (egress, mut events) = compose(
-        vec![peer("pa", &a.origin).with_auth(Some("RUSTAIN_DF189_UNSET_KEY".to_owned()))],
+        vec![peer("pa", &a.origin).with_auth(Some(KEY_VAR.to_owned()))],
         &sleeper,
     );
     boot_settled(&egress, "pa").await;
@@ -413,7 +543,8 @@ async fn df189_recovery_refuses_a_card_selecting_another_origin_endpoint() {
     a.serve_endpoint(&format!("{}/", a.origin)).await;
     sleeper.release(1);
     expect_catalog(&mut events, "pa", 1).await;
-    assert!(a.api_keys_seen().await.is_empty());
+    assert_discovery_anonymous(&a, Some(sentinel)).await;
+    assert_credential_rides_posts_only(&egress, &a, sentinel).await;
     assert_eq!(b.accepted_connections(), 0);
 }
 
@@ -473,8 +604,12 @@ async fn df189_recovery_keeps_refusing_cards_the_pin_rejects() {
         sleeper.wait_sleeps(round + 2).await;
         assert!(client_of(&egress, "pa").ready_card().await.is_none());
         no_event(&mut events);
+        assert_refused(&send(&egress, "pa").await);
+        assert!(
+            fixture.posts().await.is_empty(),
+            "no POST for a refused card"
+        );
     }
-    assert!(fixture.posts().await.is_empty());
 
     let good = sign(card_for(&fixture.origin), &pinned);
     fixture.answer_card(CardAnswer::Raw(good.to_string())).await;
@@ -482,6 +617,13 @@ async fn df189_recovery_keeps_refusing_cards_the_pin_rejects() {
     expect_catalog(&mut events, "pa", 1).await;
     let (_, trust) = client_of(&egress, "pa").ready_card().await.expect("ready");
     assert_eq!(trust, TrustTier::Verified);
+    let outcome = send(&egress, "pa").await;
+    // The fixture peer completes the task without an item: accepted, not refused.
+    assert!(
+        matches!(outcome, RecipientOutcome::AcceptedWithoutItem),
+        "{outcome:?}"
+    );
+    assert_eq!(fixture.posts().await.len(), 1);
 }
 
 /// AC5 — a mismatching TLS leaf keeps its anchor refusal across retries; a
@@ -535,4 +677,198 @@ async fn df189_an_unloadable_anchor_issues_no_requests_and_no_retries() {
         CardSlot::AnchorRefused(AnchorCause::Unloadable { .. })
     ));
     no_event(&mut events);
+}
+
+/// S1 — userinfo is a credential (reqwest sends it as `Authorization: Basic`):
+/// a redirect or endpoint carrying it is refused before any request is built.
+#[tokio::test]
+async fn df189_recovery_refuses_urls_carrying_userinfo() {
+    let a = PeerFixture::plaintext().await;
+    a.answer_card(CardAnswer::Status(503)).await;
+    let sleeper = ManualSleep::new();
+    let (egress, mut events) = compose(vec![peer("pa", &a.origin)], &sleeper);
+    boot_settled(&egress, "pa").await;
+    sleeper.wait_sleeps(1).await;
+
+    let with_userinfo = a.origin.replacen("://", "://operator:hunter2@", 1);
+    a.answer_card(CardAnswer::Redirect(format!("{with_userinfo}/moved-card")))
+        .await;
+    sleeper.release(1);
+    sleeper.wait_sleeps(2).await;
+    assert_eq!(a.card_gets(), 2, "the userinfo hop is never dialled");
+    assert!(client_of(&egress, "pa").ready_card().await.is_none());
+    no_event(&mut events);
+
+    a.answer_card(CardAnswer::Served).await;
+    a.serve_endpoint(&format!("{with_userinfo}/")).await;
+    sleeper.release(1);
+    sleeper.wait_sleeps(3).await;
+    assert!(client_of(&egress, "pa").ready_card().await.is_none());
+    no_event(&mut events);
+
+    a.serve_endpoint(&format!("{}/", a.origin)).await;
+    sleeper.release(1);
+    expect_catalog(&mut events, "pa", 1).await;
+    assert_discovery_anonymous(&a, Some("hunter2")).await;
+}
+
+/// S2 — signature work is bounded before any entry is verified: a card with
+/// a thousand entries is refused outright, and stays refused by recovery.
+#[tokio::test]
+async fn df189_recovery_refuses_a_card_with_unbounded_signatures() {
+    let pinned = SigningKey::from_bytes(&[7u8; 32]);
+    let pin = PinnedKey::new(
+        PinnedKeyAlgorithm::EdDsa,
+        URL_SAFE_NO_PAD.encode(pinned.verifying_key().to_bytes()),
+        None,
+    );
+    let fixture = PeerFixture::plaintext().await;
+    fixture.answer_card(CardAnswer::Status(503)).await;
+    let sleeper = ManualSleep::new();
+    let (egress, mut events) = compose(
+        vec![peer("pa", &fixture.origin).with_pinned_key(Some(pin.clone()))],
+        &sleeper,
+    );
+    boot_settled(&egress, "pa").await;
+    sleeper.wait_sleeps(1).await;
+
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","kid":"df189"}"#);
+    let entry = serde_json::json!({
+        "protected": header,
+        "signature": URL_SAFE_NO_PAD.encode([0u8; 64]),
+    });
+    let mut card = card_for(&fixture.origin);
+    card["signatures"] = serde_json::Value::Array(vec![entry; 1000]);
+    let body = card.to_string();
+    assert!(matches!(
+        crate::adapters::a2a::jws::verify_card(&body, &pin),
+        Err(crate::adapters::a2a::error::A2aError::TooManySignatures { .. })
+    ));
+    fixture.answer_card(CardAnswer::Raw(body)).await;
+    sleeper.release(1);
+    sleeper.wait_sleeps(2).await;
+    assert!(client_of(&egress, "pa").ready_card().await.is_none());
+    no_event(&mut events);
+    assert_refused(&send(&egress, "pa").await);
+}
+
+/// S3 — retry logs carry a fixed category, never the peer's own text.
+#[tokio::test]
+async fn df189_retry_logs_a_category_not_peer_controlled_text() {
+    let (logs, _guard) = LogBuffer::capture();
+    let pinned = SigningKey::from_bytes(&[7u8; 32]);
+    let pin = PinnedKey::new(
+        PinnedKeyAlgorithm::EdDsa,
+        URL_SAFE_NO_PAD.encode(pinned.verifying_key().to_bytes()),
+        None,
+    );
+    let fixture = PeerFixture::plaintext().await;
+    fixture.answer_card(CardAnswer::Status(503)).await;
+    let sleeper = ManualSleep::new();
+    let (egress, _events) = compose(
+        vec![peer("pa", &fixture.origin).with_pinned_key(Some(pin))],
+        &sleeper,
+    );
+    boot_settled(&egress, "pa").await;
+    sleeper.wait_sleeps(1).await;
+
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"df189-peer-sentinel-alg","kid":"k"}"#);
+    let mut card = card_for(&fixture.origin);
+    card["signatures"] = serde_json::json!([{
+        "protected": header,
+        "signature": URL_SAFE_NO_PAD.encode([0u8; 64]),
+    }]);
+    fixture.answer_card(CardAnswer::Raw(card.to_string())).await;
+    sleeper.release(1);
+    sleeper.wait_sleeps(2).await;
+    let text = logs.text();
+    assert!(text.contains("card-signature"), "control: {text}");
+    assert!(!text.contains("df189-peer-sentinel-alg"), "{text}");
+}
+
+/// C7 — a terminal (unloadable) anchor is not described as retrying.
+#[tokio::test]
+async fn df189_an_unloadable_anchor_is_logged_as_terminal() {
+    let (logs, _guard) = LogBuffer::capture();
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = PeerFixture::plaintext().await;
+    let sleeper = ManualSleep::new();
+    let (egress, _events) = compose(
+        vec![peer("pa", &fixture.origin).with_ca_cert(Some(dir.path().join("absent.pem")))],
+        &sleeper,
+    );
+    boot_settled(&egress, "pa").await;
+    assert!(sleeper.stays_at(0).await);
+    let text = logs.text();
+    assert!(
+        text.contains("repair the configured anchor and restart"),
+        "{text}"
+    );
+    assert!(!text.contains("retrying in the background"), "{text}");
+}
+
+/// S4 — the BOOT path refuses credential-bearing URLs too: a redirect hop
+/// with userinfo is never dialled, and a card selecting such an endpoint is
+/// never published.
+#[tokio::test]
+async fn df189_boot_discovery_refuses_userinfo_redirects_and_endpoints() {
+    let target = PeerFixture::plaintext().await;
+    let with_userinfo = target.origin.replacen("://", "://operator:hunter2@", 1);
+
+    let redirecting = PeerFixture::plaintext().await;
+    redirecting
+        .answer_card(CardAnswer::Redirect(format!("{with_userinfo}/moved-card")))
+        .await;
+    let selecting = PeerFixture::plaintext().await;
+    selecting.serve_endpoint(&format!("{with_userinfo}/")).await;
+    let sleeper = ManualSleep::new();
+    let (egress, mut events) = compose(
+        vec![
+            peer("redirect", &redirecting.origin),
+            peer("endpoint", &selecting.origin),
+        ],
+        &sleeper,
+    );
+    boot_settled(&egress, "redirect").await;
+    boot_settled(&egress, "endpoint").await;
+    for alias in ["redirect", "endpoint"] {
+        assert!(client_of(&egress, alias).ready_card().await.is_none());
+    }
+    no_event(&mut events);
+    assert_eq!(
+        (target.card_gets(), target.accepted_connections()),
+        (0, 0),
+        "the credential-bearing destination received no request"
+    );
+    assert!(target.requests().await.is_empty());
+}
+
+/// S5 — the first (boot) failure logs a category too, not the peer's text.
+#[tokio::test]
+async fn df189_first_failure_logs_a_category_not_peer_controlled_text() {
+    let (logs, _guard) = LogBuffer::capture();
+    let pinned = SigningKey::from_bytes(&[7u8; 32]);
+    let pin = PinnedKey::new(
+        PinnedKeyAlgorithm::EdDsa,
+        URL_SAFE_NO_PAD.encode(pinned.verifying_key().to_bytes()),
+        None,
+    );
+    let fixture = PeerFixture::plaintext().await;
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"df189-boot-sentinel-alg","kid":"k"}"#);
+    let mut card = card_for(&fixture.origin);
+    card["signatures"] = serde_json::json!([{
+        "protected": header,
+        "signature": URL_SAFE_NO_PAD.encode([0u8; 64]),
+    }]);
+    fixture.answer_card(CardAnswer::Raw(card.to_string())).await;
+    let sleeper = ManualSleep::new();
+    let (egress, _events) = compose(
+        vec![peer("pa", &fixture.origin).with_pinned_key(Some(pin))],
+        &sleeper,
+    );
+    boot_settled(&egress, "pa").await;
+    sleeper.wait_sleeps(1).await;
+    let text = logs.text();
+    assert!(text.contains("card-signature"), "control: {text}");
+    assert!(!text.contains("df189-boot-sentinel-alg"), "{text}");
 }
