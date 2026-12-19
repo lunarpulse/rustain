@@ -24,6 +24,25 @@ pub(crate) fn mcp_oauth_root() -> Result<PathBuf> {
     Ok(data_dir_path()?.join("mcp-oauth"))
 }
 
+/// The reserved private namespace of the paired conversation (`<data dir>/conversation`):
+/// the sender's attempt store lives here, never in a workspace, and the sandbox denies it
+/// to tool children whole (Story 26.3, ADR-26-3-01 §2).
+pub(crate) fn conversation_root() -> Result<PathBuf> {
+    Ok(data_dir_path()?.join("conversation"))
+}
+
+/// The sender attempt-store directory, created owner-only on first use.
+pub fn conversation_attempts_dir() -> Result<PathBuf> {
+    let dir = conversation_root()?;
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
+}
+
 /// Resolve the `~/.rustain/` data directory, creating it if it doesn't exist.
 pub fn data_dir() -> Result<PathBuf> {
     let dir = data_dir_path()?;

@@ -88,6 +88,11 @@ impl HostPaths {
         if let Ok(root) = crate::infrastructure::paths::mcp_oauth_root() {
             credential_files.push(root);
         }
+        // Story 26.3: the paired conversation's private sender attempts. A tool child
+        // that could rewrite them could erase an uncertainty the operator is shown.
+        if let Ok(root) = crate::infrastructure::paths::conversation_root() {
+            credential_files.push(root);
+        }
         Self {
             home,
             temp_dirs,
@@ -1497,6 +1502,12 @@ mod tests {
     #[test]
     fn the_mcp_oauth_subtree_is_in_the_credential_deny_set_in_every_build() {
         let root = crate::infrastructure::paths::mcp_oauth_root().unwrap();
+        assert!(HostPaths::detect().credential_files.contains(&root));
+    }
+
+    #[test]
+    fn the_conversation_attempt_namespace_is_in_the_tool_child_deny_set() {
+        let root = crate::infrastructure::paths::conversation_root().unwrap();
         assert!(HostPaths::detect().credential_files.contains(&root));
     }
 

@@ -66,7 +66,11 @@ pub(crate) mod pair;
 mod parked_cancel;
 mod peer_rows;
 use peer_rows::{peer_row_control, rap_rooted_peer, snapshot_peer_row_controls};
+pub mod conversation_policy;
 mod rap_inbound;
+pub use rap_inbound::{
+    Admission, ConversationReceiver, SenderConsent, VerifiedArrival, monotonic_ms,
+};
 mod reply_acts;
 mod retro_share;
 use rap_inbound::DaemonPeerConsumer;

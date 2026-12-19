@@ -25,6 +25,147 @@ tokio::task_local! {
     pub(crate) static STEERING: SteeringMailbox;
 }
 
+/// A peer conversation block taken for exactly one provider request (Story 26.3).
+pub struct ConversationInjection {
+    /// The receiver's own handle for this take.
+    pub id: u64,
+    /// The discrete, origin-labelled model-context block.
+    pub block: String,
+    /// A printable token inside `block` that the provider adapter looks for in the
+    /// serialized request to know an exchange carried it.
+    pub marker: String,
+}
+
+/// The receiving session's side of the paired conversation as the turn runtime
+/// sees it (ADR-26-3-01 §§4-5). It is separate from [`SteeringMailbox`]: the local
+/// `/steer` slot, its consent and its text are unchanged, and nothing here can
+/// answer a permission or consent prompt. A turn without a scoped hook never
+/// reaches any of it.
+pub trait ConversationRequestHook: Send + Sync {
+    /// A new step (one provider call and its tools) of the outermost turn began.
+    fn step_began(&self);
+    /// That step ended, however it ended.
+    fn step_ended(&self);
+    /// A step result is in and the next request of this generation is being
+    /// admitted. `can_prove_acceptance` is whether the destination adapter reports
+    /// acceptance of the exact request; a hook never hands out a block when it is
+    /// `false` and refuses what would have been eligible.
+    fn take(&self, can_prove_acceptance: bool) -> Option<ConversationInjection>;
+    /// The taken block did not ride a request (fit check, cancellation).
+    fn unsent(&self, id: u64);
+    /// The adapter's witness for the request that carried the block advanced.
+    fn witness(&self, id: u64, witness: crate::adapters::provider::request_evidence::Witness);
+    /// The provider call ended with `witness` as its final evidence.
+    fn settled(&self, id: u64, witness: crate::adapters::provider::request_evidence::Witness);
+}
+
+tokio::task_local! {
+    /// Scoped, like [`STEERING`], around exactly one producer task by the
+    /// composition that owns a receiving session; unset everywhere else.
+    pub static CONVERSATION: std::sync::Arc<dyn ConversationRequestHook>;
+}
+
+/// A block taken from the hook and not yet on a request. Dropping it unused (a fit
+/// refusal, a cancelled turn, a dropped call) tells the hook it never rode one, so
+/// no taken item is left waiting.
+pub(crate) struct TakenBlock {
+    hook: std::sync::Arc<dyn ConversationRequestHook>,
+    injection: Option<ConversationInjection>,
+}
+
+impl TakenBlock {
+    pub(crate) fn new(
+        hook: &std::sync::Arc<dyn ConversationRequestHook>,
+        injection: ConversationInjection,
+    ) -> Self {
+        Self {
+            hook: std::sync::Arc::clone(hook),
+            injection: Some(injection),
+        }
+    }
+
+    pub(crate) fn tokens(&self) -> usize {
+        self.injection
+            .as_ref()
+            .map_or(0, |taken| taken.block.len().div_ceil(4) + 1)
+    }
+
+    /// Put the block on a request: the returned guard owns its evidence.
+    pub(crate) fn onto_request(
+        &mut self,
+        tail: &mut crate::domain::models::Message,
+    ) -> Option<CarriedRequest> {
+        let taken = self.injection.take()?;
+        if !tail.content.is_empty() {
+            tail.content.push_str("\n\n");
+        }
+        tail.content.push_str(&taken.block);
+        Some(CarriedRequest::new(&self.hook, &taken))
+    }
+}
+
+impl Drop for TakenBlock {
+    fn drop(&mut self) {
+        if let Some(taken) = self.injection.take() {
+            self.hook.unsent(taken.id);
+        }
+    }
+}
+
+/// One step of the outermost turn; the hook sees it end however the step exits.
+pub(crate) struct ConversationStep(std::sync::Arc<dyn ConversationRequestHook>);
+
+impl ConversationStep {
+    pub(crate) fn begin(hook: &std::sync::Arc<dyn ConversationRequestHook>) -> Self {
+        hook.step_began();
+        Self(std::sync::Arc::clone(hook))
+    }
+}
+
+impl Drop for ConversationStep {
+    fn drop(&mut self) {
+        self.0.step_ended();
+    }
+}
+
+/// A block that rides one provider request. The adapter reports into `sink`; the
+/// hook sees every advance and, when the call ends or is dropped, the final one.
+pub(crate) struct CarriedRequest {
+    hook: std::sync::Arc<dyn ConversationRequestHook>,
+    id: u64,
+    sink: std::sync::Arc<crate::adapters::provider::request_evidence::RequestEvidence>,
+}
+
+impl CarriedRequest {
+    pub(crate) fn new(
+        hook: &std::sync::Arc<dyn ConversationRequestHook>,
+        injection: &ConversationInjection,
+    ) -> Self {
+        let observer = std::sync::Arc::clone(hook);
+        let id = injection.id;
+        Self {
+            hook: std::sync::Arc::clone(hook),
+            id,
+            sink: crate::adapters::provider::request_evidence::RequestEvidence::new(
+                &injection.marker,
+                move |witness| observer.witness(id, witness),
+            ),
+        }
+    }
+
+    pub(crate) fn sink(
+        &self,
+    ) -> std::sync::Arc<crate::adapters::provider::request_evidence::RequestEvidence> {
+        std::sync::Arc::clone(&self.sink)
+    }
+}
+
+impl Drop for CarriedRequest {
+    fn drop(&mut self) {
+        self.hook.settled(self.id, self.sink.witness());
+    }
+}
+
 /// Why a steering offer was not taken. The texts are the local TUI's own, body-free.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SteerRefusal {

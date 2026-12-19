@@ -43,6 +43,9 @@ mod conformance_cancellation;
 #[path = "../conformance_26_3_delivery_seam.rs"]
 mod conformance_26_3_delivery_seam;
 
+#[path = "../conformance_26_3_slice2_request_evidence.rs"]
+mod conformance_26_3_slice2_request_evidence;
+
 #[path = "../conformance_provider.rs"]
 mod conformance_provider;
 

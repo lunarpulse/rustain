@@ -740,6 +740,17 @@ impl ConversationMailbox {
     /// then one principal's eligible items start under a single reservation of
     /// both meters, or are held without any cancel or provider call.
     pub fn activate(&mut self, boundary: Boundary, now_ms: u64, can_interrupt: bool) -> Activation {
+        self.activate_with(boundary, now_ms, &|_| can_interrupt)
+    }
+
+    /// [`Self::activate`] with the receiver-owned interrupt permission looked up
+    /// per sending principal at the moment of execution.
+    pub fn activate_with(
+        &mut self,
+        boundary: Boundary,
+        now_ms: u64,
+        can_interrupt: &dyn Fn(&PrincipalKey) -> bool,
+    ) -> Activation {
         let mut out = Activation::default();
         let stale: Vec<(ItemKey, RefusalReason)> = self
             .entries
@@ -749,7 +760,8 @@ impl ConversationMailbox {
                 let reason = match e.bound_step {
                     None => (boundary != Boundary::Idle).then_some(RefusalReason::StaleStep),
                     Some(bound) if self.step != Some(bound) => Some(RefusalReason::StaleStep),
-                    Some(_) => (!can_interrupt).then_some(RefusalReason::InterruptNotPermitted),
+                    Some(_) => (!can_interrupt(&e.key.principal))
+                        .then_some(RefusalReason::InterruptNotPermitted),
                 };
                 reason.map(|r| (e.key.clone(), r))
             })
@@ -806,6 +818,21 @@ impl ConversationMailbox {
         out
     }
 
+    /// Refuse, without spending either wake meter, every item that would be
+    /// eligible at `boundary`: used when the destination cannot carry it.
+    pub fn refuse_eligible(&mut self, boundary: Boundary, reason: RefusalReason) -> Vec<ItemKey> {
+        let keys: Vec<ItemKey> = self
+            .entries
+            .iter()
+            .filter(|e| Self::eligible(e, boundary))
+            .map(|e| e.key.clone())
+            .collect();
+        for key in &keys {
+            self.retire(key, DeliveryReceipt::Refused(reason));
+        }
+        keys
+    }
+
     fn set_state(&mut self, key: &ItemKey, state: EntryState) -> &Entry {
         let at = self.position(key).expect("scheduled item exists");
         let entry = &mut self.entries[at];
@@ -828,13 +855,15 @@ impl ConversationMailbox {
     }
 
     /// The scheduler or provider adapter reports what happened to an item that
-    /// left the mailbox: only `Admitted` or a definite `Refused`.
+    /// left the mailbox: `Admitted` (acceptance evidence), a definite `Refused`
+    /// (no provider request carried it) or `Unknown` (it may have been sent and
+    /// nothing proved the outcome; never retried).
     pub fn settle(&mut self, key: &ItemKey, receipt: DeliveryReceipt) -> Result<(), DecisionError> {
         let at = self.position(key).ok_or(DecisionError::NoSuchItem)?;
         let delivering = self.entries[at].state == EntryState::Delivering;
         let allowed = matches!(
             receipt,
-            DeliveryReceipt::Admitted | DeliveryReceipt::Refused(_)
+            DeliveryReceipt::Admitted | DeliveryReceipt::Refused(_) | DeliveryReceipt::Unknown(_)
         );
         if !delivering || !allowed {
             return Err(DecisionError::BadSettlement);
