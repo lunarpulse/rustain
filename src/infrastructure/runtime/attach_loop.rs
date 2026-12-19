@@ -1249,10 +1249,10 @@ impl crate::adapters::tui::pair_ui::PairControl for AttachedPairControl {
             })
     }
 
-    fn vote(&mut self, yes: bool) -> bool {
+    fn vote(&mut self, yes: bool, decision: u64) -> bool {
         self.frames
             .send(ClientFrame::Pair {
-                action: PairAction::Vote { yes },
+                action: PairAction::Vote { yes, decision },
             })
             .is_ok()
     }

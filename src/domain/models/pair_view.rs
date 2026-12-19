@@ -31,6 +31,11 @@ pub enum PairStage {
         expires_in_secs: Option<u64>,
         /// This side has said *the words match* and waits for the other.
         voted: bool,
+        /// The one-use token of **this** comparison: a decision names it, so an
+        /// answer meant for an earlier comparison (a delayed frame, a replayed
+        /// key) can never authorize this one.
+        #[serde(default)]
+        decision: u64,
     },
     /// `n` was pressed: a cancellation was requested and claims nothing yet.
     Cancelling,
@@ -71,7 +76,7 @@ pub enum PairEnding {
     Version,
     /// A pasted view link.
     WrongKind,
-    /// The relay could not be reached; the link is still unused.
+    /// The relay could not be reached; the link may still be unused.
     Unreachable { relay: String },
     /// The registrar refuses this issuer or is over its budget.
     Refused { retry_after_secs: Option<u64> },
@@ -83,11 +88,14 @@ pub enum PairEnding {
     Cancelled,
     /// The other side ended it: nothing was trusted.
     PeerDeclined,
-    /// The decision had already been made when the cancel arrived.
+    /// The relay had already taken both confirmations when the cancel arrived. It
+    /// does not say the pairing was published or that anyone is admitted.
     CommitWon,
-    /// The cancel got no answer: the pairing may be complete.
+    /// The cancel got no answer (or the relay no longer knows the ceremony): the
+    /// pairing may still be live or decided.
     Unknown,
-    /// Both confirmed and the pin is saved, but reach was not shown.
+    /// Both confirmed, but this machine could not show the peer admitted through
+    /// the relay, so it kept nothing: the grant was provisional and was withdrawn.
     NotReached { detail: String },
     /// A failure with its own sentence (a write that was refused, no entropy).
     Failed { detail: String },
@@ -121,15 +129,34 @@ impl PairView {
     }
 }
 
+/// A pasted pair link, held only for the reader that parses it. Its `Debug` and
+/// `Display` never show the text: a `{:?}` of a paste, a panic message or a log line
+/// cannot carry the bearer secret.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PasteSecret(String);
+
+impl PasteSecret {
+    /// The text, for the one reader that parses it.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for PasteSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PasteSecret(********)")
+    }
+}
+
 /// What a pasted text is, judged before anything is inserted anywhere.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PasteKind {
     /// Ordinary text: the composer takes it as it always did.
     Ordinary,
-    /// A pair link, or anything that starts like one. It is **never** inserted,
-    /// logged or echoed; the Pair front door reads it. The token is returned only
-    /// for that reader.
-    Pair(String),
+    /// A pair link, or anything that carries a pair marker. It is **never**
+    /// inserted, logged or echoed; the Pair front door reads it.
+    Pair(PasteSecret),
     /// A pasted view link (`/watch`): a pointer, never a silent reroute.
     WatchLink,
 }
@@ -137,21 +164,33 @@ pub enum PasteKind {
 const PAIR_PREFIXES: [&str; 2] = ["rustain-pair-", "rustain://pair/"];
 const WATCH_PREFIX: &str = "rustain://watch/";
 
-/// Judge a paste. A text is a pair paste when **any** whitespace-separated token
-/// starts like a pair link: the secret never reaches the composer because it was
-/// pasted next to other words, and a damaged or foreign pair prefix is consumed
-/// too (the reader answers it) instead of being inserted.
+/// Characters that end a link inside surrounding prose: whitespace, quotes,
+/// backticks, brackets and Markdown or chat punctuation.
+fn ends_link(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(
+            c,
+            '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';'
+        )
+}
+
+/// Judge a paste. A text is a pair paste when a pair marker occurs **anywhere** in
+/// it, inside quotes, backticks, Markdown parentheses or beside other words: the
+/// secret never reaches the composer because of how it was wrapped, and a damaged
+/// link is consumed too (the reader answers it) instead of being inserted.
 #[must_use]
 pub fn classify_paste(text: &str) -> PasteKind {
-    let mut tokens = text.split_whitespace();
-    let mut watch = false;
-    for token in tokens.by_ref() {
-        if PAIR_PREFIXES.iter().any(|prefix| token.starts_with(prefix)) {
-            return PasteKind::Pair(token.to_owned());
-        }
-        watch |= token.starts_with(WATCH_PREFIX);
+    let first = PAIR_PREFIXES
+        .iter()
+        .filter_map(|prefix| text.find(prefix))
+        .min();
+    if let Some(start) = first {
+        let tail = &text[start..];
+        let end = tail.find(ends_link).unwrap_or(tail.len());
+        return PasteKind::Pair(PasteSecret(tail[..end].to_owned()));
     }
-    if watch {
+    if text.contains(WATCH_PREFIX) {
         PasteKind::WatchLink
     } else {
         PasteKind::Ordinary
@@ -187,8 +226,8 @@ impl PairEnding {
             }
             Self::WrongKind => "That is a view link. Open it with /watch.".to_owned(),
             Self::Unreachable { relay } => format!(
-                "Could not reach {relay}. The link is still unused: try again, or ask for a new \
-                 one if ten minutes have passed."
+                "Could not reach {relay}. If the link was not used it still works: try again, or ask \
+                 for a new one if ten minutes have passed."
             ),
             Self::Refused { retry_after_secs } => match retry_after_secs {
                 Some(secs) => format!(
@@ -209,17 +248,20 @@ impl PairEnding {
             }
             Self::PeerDeclined => format!("{peer} did not confirm. Nothing was trusted."),
             Self::CommitWon => format!(
-                "Pairing completed at the relay before the cancel arrived. This machine did not \
-                 pin {peer}. If {peer} lists this machine, revoke it there \
-                 (`rustain peer revoke`)."
+                "Too late to cancel: the relay had already taken both confirmations. This \
+                 machine pinned nothing. Whether {peer} now trusts this machine, and whether \
+                 the relay admits it, is not verified. If {peer} lists this machine, revoke it \
+                 there (`rustain peer revoke`)."
             ),
             Self::Unknown => format!(
-                "Unknown: {peer} did not confirm the cancel. This pairing may be complete. Check \
-                 `rustain peer list` and revoke {peer} with `rustain peer revoke` if it is listed."
+                "Unknown: the relay did not confirm the cancel, so this pairing may still be \
+                 live or already decided. This machine pinned nothing. Check `rustain peer \
+                 list` on {peer} and revoke this machine there if it is listed."
             ),
             Self::NotReached { detail } => format!(
-                "Paired: both of you confirmed and {peer} is saved on this machine, but its \
-                 reach was not shown. {detail}"
+                "Pairing did not finish: both of you confirmed, but this machine could not show \
+                 {peer} admitted through the relay, so it kept nothing. {detail} If {peer} lists \
+                 this machine, revoke it there (`rustain peer revoke`), or ask for a new link."
             ),
             Self::Failed { detail } => {
                 format!("Pairing did not complete: {detail} Nothing was trusted.")
@@ -269,7 +311,7 @@ mod tests {
         assert!(
             PairEnding::Unknown
                 .statement("srv")
-                .starts_with("Unknown: srv did not confirm")
+                .starts_with("Unknown: the relay did not confirm")
         );
         // A commit that won the race says where the revoke is.
         assert!(PairEnding::CommitWon.statement("srv").contains("revoke"));
@@ -282,24 +324,41 @@ mod tests {
     #[test]
     fn only_text_that_starts_like_a_pair_link_is_taken_from_a_paste() {
         let link = "rustain-pair-v1.aa.bb.cc.dd";
-        assert_eq!(classify_paste(link), PasteKind::Pair(link.to_owned()));
+        let taken = |text: &str| match classify_paste(text) {
+            PasteKind::Pair(secret) => Some(secret.expose().to_owned()),
+            _ => None,
+        };
+        assert_eq!(taken(link).as_deref(), Some(link));
         assert_eq!(
-            classify_paste(&format!("  look\n{link} \n")),
-            PasteKind::Pair(link.to_owned()),
+            taken(&format!("  look\n{link} \n")).as_deref(),
+            Some(link),
             "beside other words it is still taken"
         );
+        // However it is wrapped, a marker consumes the paste.
+        for wrapped in [
+            format!("\"{link}\""),
+            format!("`{link}`"),
+            format!("[link]({link})"),
+            format!("'{link}'"),
+            format!("<{link}>"),
+            format!("run: {link}, then"),
+            format!("see:{link}"),
+        ] {
+            assert_eq!(taken(&wrapped).as_deref(), Some(link), "{wrapped}");
+        }
         assert_eq!(
-            classify_paste("rustain://pair/7Q2K"),
-            PasteKind::Pair("rustain://pair/7Q2K".to_owned())
+            taken("rustain://pair/7Q2K").as_deref(),
+            Some("rustain://pair/7Q2K")
+        );
+        // A damaged or foreign marker is consumed too; nothing is inserted.
+        assert!(taken("xrustain-pair-v1.q").is_some());
+        let shown = format!("{:?}", classify_paste(link));
+        assert!(
+            !shown.contains("aa.bb") && shown.contains("********"),
+            "{shown}"
         );
         assert_eq!(classify_paste("rustain://watch/abc"), PasteKind::WatchLink);
-        for ordinary in [
-            "",
-            "hello",
-            "pair the two hosts",
-            "xrustain-pair-v1.q",
-            "```\nfn main() {}\n```",
-        ] {
+        for ordinary in ["", "hello", "pair the two hosts", "```\nfn main() {}\n```"] {
             assert_eq!(
                 classify_paste(ordinary),
                 PasteKind::Ordinary,
@@ -318,6 +377,7 @@ mod tests {
                 words: ["amber".into(), "fox".into(), "river".into()],
                 expires_in_secs: Some(521),
                 voted: false,
+                decision: 7,
             },
         };
         let text = serde_json::to_string(&view).expect("json");

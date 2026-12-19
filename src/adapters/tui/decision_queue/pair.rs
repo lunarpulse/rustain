@@ -42,6 +42,38 @@ pub enum PairRail {
     Closing,
 }
 
+/// Set by the frame when the words were drawn: the moment a comparison may start
+/// counting keys. Shared between the queue item and the host's pairing state so
+/// that the drawing code, which only reads the state, can record it.
+#[derive(Debug, Clone, Default)]
+pub struct PaintMark(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl PaintMark {
+    /// The words were drawn.
+    pub fn mark(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A new comparison begins: its words have not been drawn yet.
+    pub fn reset(&self) {
+        self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the current comparison's words have been drawn.
+    #[must_use]
+    pub fn is_marked(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl PartialEq for PaintMark {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for PaintMark {}
+
 /// What the Pair item remembers beside its text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairPayload {
@@ -52,6 +84,8 @@ pub struct PairPayload {
     pub armed_at: Option<Instant>,
     /// The three words, when they are on screen: the frame centres their row.
     pub words: Option<[String; 3]>,
+    /// Set by the frame when it draws the words.
+    pub painted: PaintMark,
 }
 
 /// The item's identity.

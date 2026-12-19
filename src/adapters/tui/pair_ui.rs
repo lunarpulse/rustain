@@ -39,7 +39,8 @@ pub trait PairControl: Send {
     /// Read `token` and start presenting it. A refusal means nothing was claimed.
     fn open(&mut self, token: &str) -> Result<(), PairEnding>;
     /// The person's answer; `false` when it could not be handed on.
-    fn vote(&mut self, yes: bool) -> bool;
+    /// `decision` is the token of the comparison the answer is for (0 for a `no`).
+    fn vote(&mut self, yes: bool, decision: u64) -> bool;
     /// A new view since the last call, if one arrived (`Some(None)`: nothing is
     /// pending). Hosts whose updates arrive as frames return `None` always.
     fn poll(&mut self) -> Option<Option<PairView>>;
@@ -50,7 +51,9 @@ pub trait PairControl: Send {
 pub struct PairUi {
     control: Option<Box<dyn PairControl>>,
     writer: bool,
-    outbox: VecDeque<bool>,
+    outbox: VecDeque<(bool, u64)>,
+    paint: pair::PaintMark,
+    comparison: u64,
     view: Option<PairView>,
     began: Option<Instant>,
     view_at: Option<Instant>,
@@ -121,7 +124,7 @@ pub fn intercept_paste(state: &mut TuiState, text: &str) -> bool {
             true
         }
         PasteKind::Pair(token) => {
-            read_link(state, &token);
+            read_link(state, token.expose());
             true
         }
     }
@@ -286,7 +289,14 @@ pub fn answer(state: &mut TuiState, yes: bool) {
     if !allowed {
         return;
     }
-    state.pair.outbox.push_back(yes);
+    let decision = match state.pair.view.as_ref().map(|view| &view.stage) {
+        Some(PairStage::Comparing { decision, .. }) => *decision,
+        _ => 0,
+    };
+    state
+        .pair
+        .outbox
+        .push_back((yes, if yes { decision } else { 0 }));
     // The frame answers at once about what this side did and claims nothing more:
     // `y` waits for the peer, `n` is only a request (CC-15).
     if let Some(PairStage::Comparing { voted, .. }) = state.pair.view.as_mut().map(|v| &mut v.stage)
@@ -323,7 +333,7 @@ pub fn escape(state: &mut TuiState) {
                 .as_ref()
                 .is_some_and(|view| !view.is_final())
             {
-                state.pair.outbox.push_back(false);
+                state.pair.outbox.push_back((false, 0));
             } else {
                 state.pair.view = None;
                 pair::remove(state);
@@ -336,12 +346,12 @@ pub fn escape(state: &mut TuiState) {
 /// Both hosts' tick: send what the person answered, read what the pairing did,
 /// and keep the countdown honest.
 pub fn tick(state: &mut TuiState) {
-    while let Some(yes) = state.pair.outbox.pop_front() {
+    while let Some((yes, decision)) = state.pair.outbox.pop_front() {
         let sent = state
             .pair
             .control
             .as_mut()
-            .is_some_and(|control| control.vote(yes));
+            .is_some_and(|control| control.vote(yes, decision));
         if !sent {
             notifications::warning(
                 state,
@@ -357,6 +367,19 @@ pub fn tick(state: &mut TuiState) {
         .and_then(|control| control.poll());
     if let Some(view) = polled {
         on_state(state, view);
+        return;
+    }
+    // The comparison's keys start counting 500 ms after its words were actually
+    // drawn, never from the moment the view arrived.
+    if state.pair.armed_at.is_none()
+        && state.pair.paint.is_marked()
+        && matches!(
+            state.pair.view.as_ref().map(|view| &view.stage),
+            Some(PairStage::Comparing { .. })
+        )
+    {
+        state.pair.armed_at = Some(state.notifications.now() + ARM_DELAY);
+        update(state, Arrival::Accumulate);
         return;
     }
     // The countdown and the elapsed seconds move without any event.
@@ -532,8 +555,12 @@ fn update(state: &mut TuiState, arrival: Arrival) {
                 finish_paired(state, &receipt);
                 return;
             }
-            PairStage::Comparing { .. } if state.pair.armed_at.is_none() => {
-                state.pair.armed_at = Some(state.notifications.now() + ARM_DELAY);
+            // A different comparison starts a new, unarmed window: its words are not
+            // drawn yet and no answer to an earlier one may be taken for it.
+            PairStage::Comparing { decision, .. } if *decision != state.pair.comparison => {
+                state.pair.comparison = *decision;
+                state.pair.armed_at = None;
+                state.pair.paint.reset();
             }
             PairStage::Ended(ending) if !state.pair.ended_noted => {
                 state.pair.ended_noted = true;
@@ -562,6 +589,7 @@ fn update(state: &mut TuiState, arrival: Arrival) {
             rail,
             armed_at,
             words,
+            painted: state.pair.paint.clone(),
         },
         arrival,
     );
@@ -571,6 +599,8 @@ fn finish_paired(state: &mut TuiState, receipt: &crate::domain::models::PairRece
     state.pair.view = None;
     state.pair.began = None;
     state.pair.armed_at = None;
+    state.pair.comparison = 0;
+    state.pair.paint.reset();
     state.pair.last_detail.clear();
     pair::remove(state);
     // Non-modal: nothing takes focus and the composer is untouched. The full
@@ -589,6 +619,7 @@ mod tests {
     struct Script {
         opened: Vec<String>,
         votes: Vec<bool>,
+        decisions: Vec<u64>,
         views: VecDeque<Option<PairView>>,
         refuse: Option<PairEnding>,
     }
@@ -601,8 +632,10 @@ mod tests {
             script.opened.push(token.to_owned());
             script.refuse.clone().map_or(Ok(()), Err)
         }
-        fn vote(&mut self, yes: bool) -> bool {
-            self.0.lock().votes.push(yes);
+        fn vote(&mut self, yes: bool, decision: u64) -> bool {
+            let mut script = self.0.lock();
+            script.votes.push(yes);
+            script.decisions.push(decision);
             true
         }
         fn poll(&mut self) -> Option<Option<PairView>> {
@@ -630,6 +663,7 @@ mod tests {
                 words: ["amber".into(), "fox".into(), "river".into()],
                 expires_in_secs: Some(521),
                 voted,
+                decision: 7,
             },
         }
     }
@@ -700,15 +734,31 @@ mod tests {
             pair::payload(&state).map(|p| p.rail),
             Some(PairRail::Compare)
         );
-        // A `y` typed right now is inside the 500 ms window.
+        // The view has arrived but its words have not been drawn: nothing is armed,
+        // and a `y` now is dropped.
+        assert!(state.pair.armed_at.is_none(), "not armed by arrival");
         answer(&mut state, true);
         tick(&mut state);
         assert!(script.lock().votes.is_empty());
+        // The frame draws the words: only then does the 500 ms window start, and a
+        // `y` inside it is still dropped.
+        pair::payload(&state).expect("payload").painted.mark();
+        tick(&mut state);
+        let armed = state.pair.armed_at.expect("armed by the paint");
+        assert!(armed > state.notifications.now(), "the window is ahead");
+        answer(&mut state, true);
+        tick(&mut state);
+        assert!(script.lock().votes.is_empty(), "inside the window");
         let now = state.notifications.now();
         state.pair.armed_at = Some(now);
         answer(&mut state, true);
         tick(&mut state);
         assert_eq!(script.lock().votes, vec![true]);
+        assert_eq!(
+            script.lock().decisions,
+            vec![7],
+            "the answer names its comparison"
+        );
         assert_eq!(
             pair::payload(&state).map(|p| p.rail),
             Some(PairRail::Waiting)

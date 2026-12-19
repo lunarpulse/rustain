@@ -766,6 +766,7 @@ mod tests {
                 Route::Status,
                 &StatusRequest {
                     ceremony: Hex([9; 16]),
+                    expiry: false,
                 },
             )
             .expect("answer");

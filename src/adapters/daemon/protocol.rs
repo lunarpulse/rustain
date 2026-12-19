@@ -1076,8 +1076,14 @@ impl std::fmt::Debug for PairSecret {
 pub enum PairAction {
     /// Read this link and start presenting it.
     Open { link: PairSecret },
-    /// `true`: the words match. `false`: they differ (requests cancellation).
-    Vote { yes: bool },
+    /// `true`: the words match. `false`: they differ (requests cancellation). A
+    /// `true` names the one-use decision token of the comparison it answers; a frame
+    /// without a matching token authorizes nothing.
+    Vote {
+        yes: bool,
+        #[serde(default)]
+        decision: u64,
+    },
     /// Report the current state again (a surface that just attached or resumed).
     Sync,
 }

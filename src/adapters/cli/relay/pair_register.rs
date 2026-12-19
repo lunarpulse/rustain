@@ -588,7 +588,11 @@ impl Registrar {
             voted: [votes[0].is_some(), votes[1].is_some()],
             votes,
             publication,
-            expires_in_secs,
+            expires_in_secs: if request.expiry {
+                expires_in_secs
+            } else {
+                None
+            },
         })
     }
 
@@ -1282,6 +1286,7 @@ mod tests {
             Route::Status,
             &serde_json::to_vec(&StatusRequest {
                 ceremony: outcome.link.ceremony,
+                expiry: false,
             })
             .expect("json"),
         );
@@ -1613,7 +1618,11 @@ mod tests {
         )
         .expect("restarted");
         let status = |registrar: &Registrar| {
-            let body = serde_json::to_vec(&StatusRequest { ceremony: id }).expect("json");
+            let body = serde_json::to_vec(&StatusRequest {
+                ceremony: id,
+                expiry: false,
+            })
+            .expect("json");
             let (code, reply) = registrar.handle(Route::Status, &body);
             assert_eq!(code, 200);
             serde_json::from_slice::<StatusReply>(&reply)
@@ -1667,9 +1676,14 @@ mod tests {
         let link = api.mint(&issuer_key()).expect("mint");
         api.claim(&link, &presenter_key()).expect("claim");
         let id = link.ceremony;
-        let status = serde_json::to_vec(&StatusRequest { ceremony: id }).expect("json");
+        let status = serde_json::to_vec(&StatusRequest {
+            ceremony: id,
+            expiry: false,
+        })
+        .expect("json");
         let unknown = serde_json::to_vec(&StatusRequest {
             ceremony: Hex([0xee; 16]),
+            expiry: false,
         })
         .expect("json");
         assert!(f.registrar.is_participant(Route::Status, &status));
@@ -1723,5 +1737,35 @@ mod tests {
                 status.phase
             );
         }
+    }
+
+    /// A client that does not ask for the countdown (every older build) gets the
+    /// reply shape it always got: its strict reader never meets the extra field.
+    #[test]
+    fn the_countdown_is_in_the_reply_only_for_a_client_that_asks() {
+        let f = fixture(1);
+        let api = f.api();
+        let link = api.mint(&issuer_key()).expect("mint");
+        let id = link.ceremony;
+        let plain = serde_json::to_vec(&StatusRequest {
+            ceremony: id,
+            expiry: false,
+        })
+        .expect("json");
+        assert!(
+            !String::from_utf8_lossy(&plain).contains("expiry"),
+            "old shape on the wire"
+        );
+        let (code, body) = f.registrar.handle(Route::Status, &plain);
+        assert_eq!(code, 200);
+        assert!(!String::from_utf8_lossy(&body).contains("expires_in_secs"));
+        let asking = serde_json::to_vec(&StatusRequest {
+            ceremony: id,
+            expiry: true,
+        })
+        .expect("json");
+        let (_, body) = f.registrar.handle(Route::Status, &asking);
+        let reply: StatusReply = serde_json::from_slice(&body).expect("status");
+        assert!(reply.expires_in_secs.is_some());
     }
 }

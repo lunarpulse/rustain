@@ -178,6 +178,13 @@ impl OwnerPort for IpcOwner {
         };
         probe_of(self.runtime.block_on(owner_call(&self.workspace, request)))
     }
+
+    fn remove_route(&self, peer: &str) {
+        let request = PeerOwnerRequest::RemoveRoute {
+            peer: peer.to_owned(),
+        };
+        let _ = self.runtime.block_on(owner_call(&self.workspace, request));
+    }
 }
 
 /// The daemon's own transport owner, called directly.
@@ -207,6 +214,13 @@ impl OwnerPort for InProcessOwner {
             alias: alias.to_owned(),
         };
         probe_of(Ok(self.runtime.block_on(self.owner.handle(request))))
+    }
+
+    fn remove_route(&self, peer: &str) {
+        let request = PeerOwnerRequest::RemoveRoute {
+            peer: peer.to_owned(),
+        };
+        let _ = self.runtime.block_on(self.owner.handle(request));
     }
 }
 
@@ -273,15 +287,25 @@ impl PairHost {
             .is_some_and(|session| session.send(command))
     }
 
-    /// Forget a pairing that has finished.
-    pub fn clear_if_final(&self) {
+    /// The identity of the current pairing, if any.
+    #[must_use]
+    pub fn generation(&self) -> Option<u64> {
+        self.live.lock().as_ref().map(Session::serial)
+    }
+
+    /// Forget the pairing `generation` if it has finished and is still the current
+    /// one. A retirement timer of an earlier pairing finds a different (or no)
+    /// session and removes nothing. Whether anything was forgotten.
+    pub fn clear_if_final(&self, generation: u64) -> bool {
         let mut live = self.live.lock();
         if live
             .as_ref()
-            .is_some_and(|session| session.view().is_final())
+            .is_some_and(|session| session.serial() == generation && session.view().is_final())
         {
             *live = None;
+            return true;
         }
+        false
     }
 
     /// The relay label of a link text, for a surface that must name it before the
@@ -299,8 +323,19 @@ impl crate::adapters::daemon::server::pair::PairPort for PairHost {
         PairHost::open(self, token)
     }
 
-    fn command(&self, yes: bool) -> bool {
-        PairHost::command(self, if yes { Command::Yes } else { Command::No })
+    fn command(&self, yes: bool, decision: u64) -> bool {
+        PairHost::command(
+            self,
+            if yes {
+                Command::Yes { decision }
+            } else {
+                Command::No
+            },
+        )
+    }
+
+    fn generation(&self) -> Option<u64> {
+        PairHost::generation(self)
     }
 
     fn view(&self) -> Option<PairView> {
@@ -311,8 +346,8 @@ impl crate::adapters::daemon::server::pair::PairPort for PairHost {
         PairHost::subscribe(self)
     }
 
-    fn clear_if_final(&self) {
-        PairHost::clear_if_final(self);
+    fn clear_if_final(&self, generation: u64) -> bool {
+        PairHost::clear_if_final(self, generation)
     }
 }
 
@@ -321,6 +356,7 @@ impl crate::adapters::daemon::server::pair::PairPort for PairHost {
 pub struct LocalControl {
     host: Arc<PairHost>,
     changes: Option<watch::Receiver<PairView>>,
+    generation: Option<u64>,
 }
 
 impl LocalControl {
@@ -331,6 +367,7 @@ impl LocalControl {
         Self {
             host: Arc::new(PairHost::new(workspace, owner)),
             changes: None,
+            generation: None,
         }
     }
 }
@@ -339,12 +376,16 @@ impl crate::adapters::tui::pair_ui::PairControl for LocalControl {
     fn open(&mut self, token: &str) -> Result<(), PairEnding> {
         self.host.open(token)?;
         self.changes = self.host.subscribe();
+        self.generation = self.host.generation();
         Ok(())
     }
 
-    fn vote(&mut self, yes: bool) -> bool {
-        self.host
-            .command(if yes { Command::Yes } else { Command::No })
+    fn vote(&mut self, yes: bool, decision: u64) -> bool {
+        self.host.command(if yes {
+            Command::Yes { decision }
+        } else {
+            Command::No
+        })
     }
 
     fn poll(&mut self) -> Option<Option<PairView>> {
@@ -359,7 +400,9 @@ impl crate::adapters::tui::pair_ui::PairControl for LocalControl {
         let view = changes.borrow_and_update().clone();
         if closed || view.is_final() {
             self.changes = None;
-            self.host.clear_if_final();
+            if let Some(generation) = self.generation {
+                self.host.clear_if_final(generation);
+            }
         }
         Some(Some(view))
     }

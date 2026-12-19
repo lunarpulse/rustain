@@ -31,8 +31,11 @@ use std::time::{Duration, Instant};
 use ed25519_dalek::SigningKey;
 use tokio::sync::watch;
 
-use crate::adapters::pair_client::{PairApi, SavedCeremony, approvals, derive, fresh_contribution};
-use crate::adapters::pair_journal::PairJournal;
+use crate::adapters::pair_client::{
+    Expectation, PairApi, SavedCeremony, approvals, bound_to_this_host, derive, fresh_contribution,
+    public_key,
+};
+use crate::adapters::pair_journal::{PairJournal, RevokeOutcome};
 use crate::adapters::pair_rendezvous::{CallError, Rendezvous};
 use crate::adapters::pair_wire::{ErrorCode, PairLink, StatusReply};
 use crate::domain::models::{PairEnding, PairReceipt, PairStage, PairView};
@@ -50,8 +53,13 @@ const REACH_PAUSE: Duration = Duration::from_millis(750);
 /// A person's act, passed by the surface that owns the decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
-    /// *The words match.*
-    Yes,
+    /// *The words match.* Names the one-use token of the comparison it answers
+    /// (carried by the view that showed the words): an answer meant for an earlier
+    /// comparison, or one that was already used, is dropped and counts for nothing.
+    Yes {
+        /// The comparison's token.
+        decision: u64,
+    },
     /// *They differ* (or: leave now). Requests cancellation; claims nothing.
     No,
 }
@@ -63,6 +71,9 @@ pub trait OwnerPort: Send + Sync + 'static {
     fn stage_route(&self, alias: &str) -> OwnerStep;
     /// One content-free probe through the paired route.
     fn probe(&self, alias: &str) -> OwnerProbe;
+    /// Drop the live route and any warm connection of a peer whose provisional
+    /// grant was withdrawn (best effort: the pin is already gone).
+    fn remove_route(&self, peer: &str);
 }
 
 /// The answer to a route request.
@@ -106,9 +117,20 @@ pub struct SessionEnv {
 pub struct Session {
     view: watch::Receiver<PairView>,
     commands: mpsc::Sender<Command>,
+    serial: u64,
 }
 
+/// Source of session identities: a late timer or a queued act of one session can
+/// never be taken for the next one's.
+static NEXT_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 impl Session {
+    /// This session's identity, unique in the process.
+    #[must_use]
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
     /// The current view.
     #[must_use]
     pub fn view(&self) -> PairView {
@@ -156,6 +178,7 @@ impl Session {
         minted: Option<()>,
     ) -> Self {
         let relay = relay_label(env.rendezvous.origin());
+        let link_issuer = link.as_ref().map(|link| link.issuer);
         let first = PairView {
             issuer: role == Role::Issuer,
             relay: relay.clone(),
@@ -188,6 +211,10 @@ impl Session {
             alias: None,
             expires_in_secs: None,
             voted: false,
+            link_issuer,
+            contribution: [0; 32],
+            decision: None,
+            token: 0,
         };
         let spawned = std::thread::Builder::new()
             .name("rustain-pair".to_owned())
@@ -203,7 +230,11 @@ impl Session {
                 }),
             });
         }
-        Self { view: rx, commands }
+        Self {
+            view: rx,
+            commands,
+            serial: NEXT_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        }
     }
 }
 
@@ -275,6 +306,16 @@ struct Worker {
     alias: Option<String>,
     expires_in_secs: Option<u64>,
     voted: bool,
+    /// The issuer the pasted link named (the presenter side).
+    link_issuer: Option<PublicKey>,
+    /// This endpoint's own contribution to the transcript.
+    contribution: [u8; 32],
+    /// The one-use token of the comparison now on screen; consumed by the first
+    /// matching `Yes`.
+    decision: Option<u64>,
+    /// The token shown with this comparison's words (kept after it is consumed so
+    /// every later view of the same comparison carries the same value).
+    token: u64,
 }
 
 /// What the comparison loop concluded.
@@ -355,6 +396,7 @@ impl Worker {
                 detail: "This machine has no source of randomness.".to_owned(),
             });
         };
+        self.contribution = contribution;
         let (mut committed, mut revealed) = (false, false);
         let mut quiet_since = Instant::now();
         loop {
@@ -442,6 +484,21 @@ impl Worker {
                     .to_owned(),
             });
         };
+        // Before any words are shown or anything is recorded: this must be **this
+        // host's** ceremony, whatever identities the registrar chose to present.
+        if !bound_to_this_host(
+            &Expectation {
+                ceremony: &self.ceremony,
+                role: self.role,
+                key: public_key(&self.env.key),
+                link_issuer: self.link_issuer,
+                origin: self.env.rendezvous.origin(),
+                contribution: &self.contribution,
+            },
+            status,
+        ) {
+            return Err(PairEnding::Invalid);
+        }
         let remote = match self.role {
             Role::Issuer => status.presenter,
             Role::Presenter => Some(status.issuer),
@@ -473,6 +530,16 @@ impl Worker {
         self.saved = Some(saved);
         self.words = Some(derived.words);
         self.alias = Some(alias);
+        // One fresh, unguessable token per comparison; zero is never issued.
+        let mut raw = [0_u8; 8];
+        let Some(fresh) = fresh_contribution() else {
+            return Err(PairEnding::Failed {
+                detail: "This machine has no source of randomness.".to_owned(),
+            });
+        };
+        raw.copy_from_slice(&fresh[..8]);
+        self.token = u64::from_le_bytes(raw) | 1;
+        self.decision = Some(self.token);
         self.show_comparing();
         Ok(())
     }
@@ -483,6 +550,7 @@ impl Worker {
             words: words.map(str::to_owned),
             expires_in_secs: self.expires_in_secs,
             voted: self.voted,
+            decision: self.token,
         });
     }
 
@@ -500,7 +568,9 @@ impl Worker {
         let mut quiet_since = Instant::now();
         loop {
             match self.inbox.recv_timeout(POLL) {
-                Ok(Command::Yes) if !self.voted => {
+                Ok(Command::Yes { decision }) if !self.voted && self.decision == Some(decision) => {
+                    // One use: a second `Yes` for this comparison finds no token.
+                    self.decision = None;
                     if let Some(saved) = &self.saved {
                         let transcript = saved.transcript;
                         match self.api.vote(&id, self.role, &self.env.key, &transcript) {
@@ -517,7 +587,9 @@ impl Worker {
                         self.show_comparing();
                     }
                 }
-                Ok(Command::Yes) => {}
+                // A decision for another comparison, or one already used, counts for
+                // nothing and is never replayed.
+                Ok(Command::Yes { .. }) => {}
                 Ok(Command::No) => {
                     self.set(PairStage::Cancelling);
                     return Concluded::Ended(self.cancel_request());
@@ -559,7 +631,7 @@ impl Worker {
             };
             self.note_expiry(&status);
             if let Some(saved) = &self.saved
-                && approvals(saved, &status) == [true, true]
+                && settled(self.voted, saved, &status)
             {
                 return Concluded::Both;
             }
@@ -571,21 +643,42 @@ impl Worker {
     }
 
     /// Ask the registrar to end the ceremony. The answer is authoritative only
-    /// when the registrar gave it: an acknowledged abort is `Cancelled`; a
-    /// decision that was already made is `CommitWon`; no answer is `Unknown`.
+    /// when the registrar gave it: an acknowledged abort is `Cancelled`; "the
+    /// decision already has both confirmations" is `CommitWon` (which says nothing
+    /// about publication or admission); an answer that proves neither is
+    /// reconciled against the ceremony's status and otherwise stays `Unknown`.
     fn cancel_request(&mut self) -> PairEnding {
         match self.api.cancel(&self.ceremony, self.role, &self.env.key) {
             Ok(()) => PairEnding::Cancelled,
             Err(CallError::Refused { reply, .. }) if reply.error == ErrorCode::WrongPhase => {
                 PairEnding::CommitWon
             }
-            Err(CallError::Refused { reply, .. })
-                if matches!(reply.error, ErrorCode::Unknown | ErrorCode::Expired) =>
-            {
+            Err(CallError::Refused { reply, .. }) if reply.error == ErrorCode::Expired => {
                 PairEnding::Expired
             }
-            Err(_) => PairEnding::Unknown,
+            Err(_) => self.reconcile(),
         }
+    }
+
+    /// A cancel that was lost, or that the relay could not match to a record: read
+    /// the ceremony back a few times. Only an aborted or a decided phase settles it;
+    /// a missing record or silence is `Unknown`, which claims nothing either way.
+    fn reconcile(&self) -> PairEnding {
+        for attempt in 0..4 {
+            if attempt > 0 {
+                std::thread::sleep(POLL);
+            }
+            match self.api.status(&self.ceremony) {
+                Ok(status) => match status.phase {
+                    Phase::Aborted(_) => return PairEnding::Cancelled,
+                    Phase::Committed => return PairEnding::CommitWon,
+                    _ => {}
+                },
+                Err(error) if terminal_call(&error) => break,
+                Err(_) => {}
+            }
+        }
+        PairEnding::Unknown
     }
 
     fn discard_pending(&self) {
@@ -594,78 +687,150 @@ impl Worker {
         let _ = self.journal.cancel(&self.ceremony);
     }
 
-    /// Both approvals are verified against what this side saved. Make the pin and
-    /// the route, then see the peer answer through the relay.
+    /// Both approvals are verified against what this side saved **and** this
+    /// session said yes. The grant is *provisional* from here until the evidence
+    /// exists (see [`conclude`]); only a concluded pairing is "paired".
     fn finalize(&mut self) {
         self.set(PairStage::Finalizing);
         let alias = self.alias.clone().unwrap_or_default();
-        match self.journal.commit(&self.ceremony) {
-            Ok(GrantState::Committed) => {}
-            Ok(_) => {
-                self.end(PairEnding::Failed {
-                    detail: "This machine's roster did not accept the peer.".to_owned(),
-                });
-                return;
-            }
-            Err(error) => {
-                self.end(PairEnding::Failed {
-                    detail: format!("This machine could not save the pairing ({error})."),
-                });
-                return;
-            }
-        }
         let words = self
             .words
             .map(|words| words.map(str::to_owned))
             .unwrap_or_default();
-        match self.env.owner.stage_route(&alias) {
-            OwnerStep::Done => {}
-            OwnerStep::NoOwner => {
-                self.end(PairEnding::NotReached {
-                    detail: format!(
-                        "No running rustain daemon carries this machine's peer transport, so \
-                         nothing could be probed. Start it (`rustain daemon start`), then run \
-                         `rustain peer probe {alias}`."
-                    ),
-                });
-                return;
-            }
-            OwnerStep::Refused(reason) => {
-                self.end(PairEnding::NotReached { detail: reason });
-                return;
-            }
-        }
-        let started = Instant::now();
-        let mut last: String;
-        loop {
-            match self.env.owner.probe(&alias) {
-                OwnerProbe::Reached { rtt_ms } => {
-                    self.set(PairStage::Paired(PairReceipt {
-                        alias,
-                        relay: self.relay.clone(),
-                        rtt_ms,
-                        words,
-                    }));
-                    return;
-                }
-                OwnerProbe::NoOwner => {
-                    self.end(PairEnding::NotReached {
-                        detail: format!(
-                            "The running daemon went away. Start it, then run `rustain peer \
-                             probe {alias}`."
-                        ),
-                    });
-                    return;
-                }
-                OwnerProbe::NotYet(reason) => last = reason,
-            }
-            if started.elapsed() > REACH_BUDGET {
-                self.end(PairEnding::NotReached { detail: last });
-                return;
-            }
-            std::thread::sleep(REACH_PAUSE);
+        match conclude(
+            &self.journal,
+            self.env.owner.as_ref(),
+            &self.ceremony,
+            &alias,
+            REACH_BUDGET,
+            REACH_PAUSE,
+        ) {
+            Conclusion::Paired { rtt_ms } => self.set(PairStage::Paired(PairReceipt {
+                alias,
+                relay: self.relay.clone(),
+                rtt_ms,
+                words,
+            })),
+            Conclusion::NotSaved(ending) => self.end(ending),
+            Conclusion::Withdrawn { detail } => self.end(PairEnding::NotReached { detail }),
         }
     }
+}
+
+/// How a finalization ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Conclusion {
+    /// The route is live and the peer answered through the relay: the pair is
+    /// currently admitted.
+    Paired { rtt_ms: u64 },
+    /// The roster would not take the grant: nothing was made.
+    NotSaved(PairEnding),
+    /// The grant was made provisionally and **withdrawn**: no pin, no route.
+    Withdrawn { detail: String },
+}
+
+/// Make the grant, then require the evidence before it stays. The pin and the route
+/// are made first because the proof needs them (the peer's frames must be admitted
+/// for a probe to be answered); from then until the probe is answered the grant is
+/// provisional. The owner must stage the route and the peer must answer a probe
+/// through the relay within `budget`. Any step that fails withdraws the pin and the
+/// route under the roster lock (a revoke, which also fences the grant) and drops the
+/// live route, so a pairing that did not finish never stays admitted.
+fn conclude(
+    journal: &PairJournal,
+    owner: &dyn OwnerPort,
+    ceremony: &CeremonyId,
+    alias: &str,
+    budget: Duration,
+    pause: Duration,
+) -> Conclusion {
+    match journal.commit(ceremony) {
+        Ok(GrantState::Committed) => {}
+        Ok(_) => {
+            return Conclusion::NotSaved(PairEnding::Failed {
+                detail: "This machine's roster did not accept the peer.".to_owned(),
+            });
+        }
+        Err(error) => {
+            return Conclusion::NotSaved(PairEnding::Failed {
+                detail: format!("This machine could not save the pairing ({error})."),
+            });
+        }
+    }
+    match owner.stage_route(alias) {
+        OwnerStep::Done => {}
+        OwnerStep::NoOwner => {
+            return withdraw(
+                journal,
+                owner,
+                alias,
+                "No running rustain daemon carries this machine's peer transport, so no route \
+                 could be made. Start it (`rustain daemon start`)."
+                    .to_owned(),
+            );
+        }
+        OwnerStep::Refused(reason) => return withdraw(journal, owner, alias, reason),
+    }
+    let started = Instant::now();
+    loop {
+        let last = match owner.probe(alias) {
+            OwnerProbe::Reached { rtt_ms } => return Conclusion::Paired { rtt_ms },
+            OwnerProbe::NoOwner => {
+                return withdraw(
+                    journal,
+                    owner,
+                    alias,
+                    "The running daemon went away.".to_owned(),
+                );
+            }
+            OwnerProbe::NotYet(reason) => reason,
+        };
+        if started.elapsed() > budget {
+            return withdraw(journal, owner, alias, last);
+        }
+        std::thread::sleep(pause);
+    }
+}
+
+/// Withdraw a provisional grant and say what is and is not true.
+fn withdraw(journal: &PairJournal, owner: &dyn OwnerPort, alias: &str, why: String) -> Conclusion {
+    let mut detail = why;
+    match journal.revoke(alias) {
+        Ok(RevokeOutcome::Removed { peer, .. }) => {
+            if let Some(peer) = peer {
+                owner.remove_route(peer.as_str());
+            }
+        }
+        Ok(RevokeOutcome::NothingRecorded) => {}
+        Ok(RevokeOutcome::RosterUnreadable(reason)) => detail.push_str(&format!(
+            " The saved pairing could not be removed ({reason}): run `rustain peer revoke \
+             {alias}`."
+        )),
+        Err(error) => detail.push_str(&format!(
+            " The saved pairing could not be removed ({error}): run `rustain peer revoke \
+             {alias}`."
+        )),
+    }
+    Conclusion::Withdrawn { detail }
+}
+
+/// Consume the comparison's one-use token: true only for the token of the comparison
+/// now on screen, and only once. An answer meant for an earlier comparison, a guess,
+/// or a repeat finds nothing and authorizes nothing.
+fn take_decision(slot: &mut Option<u64>, offered: u64) -> bool {
+    if *slot == Some(offered) {
+        *slot = None;
+        true
+    } else {
+        false
+    }
+}
+
+/// Both approvals verified **and** this session's own affirmative decision made.
+/// Two valid votes alone never finish a pairing on a machine whose operator did not
+/// say yes in this session.
+fn settled(voted: bool, saved: &SavedCeremony, status: &StatusReply) -> bool {
+    voted && approvals(saved, status) == [true, true]
 }
 
 /// A refusal that will not change on retry: stop instead of polling.
@@ -678,5 +843,150 @@ fn terminal_call(error: &CallError) -> bool {
         CallError::BadOrigin | CallError::UnsafeDestination(_) | CallError::Malformed => true,
         CallError::Redirect => true,
         CallError::Transport(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ed25519_dalek::Signer as _;
+
+    use super::*;
+    use crate::adapters::pair_client::testing::{key, status};
+    use crate::domain::services::pairing::{Hex, Vote, vote_message};
+
+    /// Two valid signed votes with no yes from this session never finish a pairing:
+    /// a registrar that presented both identities cannot pin anything here.
+    #[test]
+    fn two_valid_votes_alone_never_finish_without_this_sessions_own_yes() {
+        let id = Hex([9; 16]);
+        let (issuer, me) = (key(1), key(2));
+        let (mut reply, _, _) = status(&id, &issuer, &me);
+        let transcript = [5_u8; 32];
+        let vote = |role, signer: &SigningKey| Vote {
+            role,
+            transcript: Hex(transcript),
+            signature: Hex(signer.sign(&vote_message(role, &transcript)).to_bytes()),
+        };
+        reply.votes = [
+            Some(vote(Role::Issuer, &issuer)),
+            Some(vote(Role::Presenter, &me)),
+        ];
+        let saved = SavedCeremony {
+            ceremony: id,
+            origin: reply.origin.clone(),
+            deadline: reply.deadline,
+            issuer: reply.issuer,
+            presenter: reply.presenter.expect("presenter"),
+            transcript,
+            generation: 1,
+        };
+        assert_eq!(
+            approvals(&saved, &reply),
+            [true, true],
+            "control: both votes verify"
+        );
+        assert!(!settled(false, &saved, &reply), "no local yes, no pairing");
+        assert!(
+            settled(true, &saved, &reply),
+            "with the local yes it settles"
+        );
+    }
+
+    /// B04: a delayed decision from a previous comparison cannot authorize the next;
+    /// a token works once.
+    #[test]
+    fn a_decision_names_its_comparison_and_works_once() {
+        let (first, second) = (11_u64, 13_u64);
+        // The first comparison's token is spent, or never answered and replaced.
+        let mut slot = Some(first);
+        assert!(take_decision(&mut slot, first));
+        assert!(!take_decision(&mut slot, first), "a repeat is refused");
+        // The next comparison issues a new token: the delayed old one is refused.
+        slot = Some(second);
+        assert!(
+            !take_decision(&mut slot, first),
+            "a delayed decision is refused"
+        );
+        assert!(!take_decision(&mut slot, 0), "no token is not a token");
+        assert!(
+            take_decision(&mut slot, second),
+            "the right one still works"
+        );
+    }
+
+    struct FakeOwner {
+        step: OwnerStep,
+        probe: OwnerProbe,
+        removed: parking_lot::Mutex<Vec<String>>,
+    }
+
+    impl OwnerPort for FakeOwner {
+        fn stage_route(&self, _: &str) -> OwnerStep {
+            self.step.clone()
+        }
+        fn probe(&self, _: &str) -> OwnerProbe {
+            self.probe.clone()
+        }
+        fn remove_route(&self, peer: &str) {
+            self.removed.lock().push(peer.to_owned());
+        }
+    }
+
+    fn provisional(dir: &std::path::Path) -> (PairJournal, CeremonyId) {
+        let journal = PairJournal::for_workspace(dir);
+        let id = Hex([3_u8; 16]);
+        let peer = public_key(&key(5));
+        journal
+            .begin_pending_routed(
+                id,
+                "agent-x",
+                peer,
+                Some("https://relay.example".to_owned()),
+            )
+            .expect("pending");
+        (journal, id)
+    }
+
+    /// B02: a finalization that lacks any evidence leaves no admitted pin; the
+    /// control (everything succeeds) keeps it.
+    #[test]
+    fn a_grant_without_its_evidence_is_withdrawn_and_one_with_it_stays() {
+        let budget = Duration::from_millis(30);
+        let pause = Duration::from_millis(5);
+        let owner = |step, probe| FakeOwner {
+            step,
+            probe,
+            removed: parking_lot::Mutex::new(Vec::new()),
+        };
+        // Control: owner stages, the peer answers: paired, pin stays.
+        let dir = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(dir.path());
+        let good = owner(OwnerStep::Done, OwnerProbe::Reached { rtt_ms: 4 });
+        assert_eq!(
+            conclude(&journal, &good, &id, "agent-x", budget, pause),
+            Conclusion::Paired { rtt_ms: 4 }
+        );
+        assert!(journal.paired_route_ready("agent-x"), "control: pinned");
+        // Failing evidence, one case each: the pin and the route are gone.
+        for (step, probe) in [
+            (OwnerStep::NoOwner, OwnerProbe::NoOwner),
+            (OwnerStep::Refused("no".into()), OwnerProbe::NoOwner),
+            (OwnerStep::Done, OwnerProbe::NotYet("not yet".into())),
+            (OwnerStep::Done, OwnerProbe::NoOwner),
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let (journal, id) = provisional(dir.path());
+            let bad = owner(step.clone(), probe.clone());
+            let outcome = conclude(&journal, &bad, &id, "agent-x", budget, pause);
+            assert!(
+                matches!(outcome, Conclusion::Withdrawn { .. }),
+                "{step:?}/{probe:?}: {outcome:?}"
+            );
+            assert!(
+                !journal.paired_route_ready("agent-x") && !journal.is_paired("agent-x"),
+                "{step:?}/{probe:?}: the pin was left admitted"
+            );
+            assert!(!journal.any_paired(), "nothing is paired");
+        }
     }
 }

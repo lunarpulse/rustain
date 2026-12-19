@@ -112,16 +112,23 @@ Story 26.2, not the two-machine target):
    the paste and never opens a pairing.
 3. Both screens show the same **three words** (derived by each end itself from the
    signed exchange). Compare them in another channel. `y` says they match, `n` that
-   they differ; keys count 500 ms after the words appear. `Esc` is *Later*: the frame
+   they differ; keys count 500 ms after the words are drawn, and an answer belongs to
+   the comparison it was made for (a late answer from an earlier one counts for nothing). `Esc` is *Later*: the frame
    closes, the pairing stays counted in *Needs you* until its ten minutes end, and the
    draft stays. After `n` the screen says only `Cancellation requested`; it says
    `Pairing cancelled. Nothing was trusted and the link is used up.` only when the
    registrar acknowledged the abort before any decision.
-4. When both said yes, each end verifies both signed votes itself, saves the pin and
-   a route that names the agreed relay, composes its peer transport in place if the
-   daemon had none (no restart, no roster edit), and measures one round trip through
-   the relay. A non-modal receipt names the peer, relay, round trip, words and where to
-   revoke (`rustain peer revoke <alias>`).
+4. When both said yes, each end verifies both signed votes itself and that the
+   ceremony is its own (its key, the link's issuer, the contacted relay, its own
+   commitment), saves the pin and a route that names the agreed relay, composes its
+   peer transport in place if the daemon had none (no restart, no roster edit), and
+   measures one round trip through the relay. Until that round trip is answered the
+   pin is provisional: if the daemon, the route or the probe fails, this machine
+   removes it again and says the pairing did not finish (the peer may still list this
+   machine; revoke it there with `rustain peer revoke`). Only a measured pairing says
+   it is currently admitted. A non-modal receipt names the peer, relay, round trip,
+   words and where to revoke (`rustain peer revoke <alias>`; a Mission Control roster
+   `R` is 26.5's).
 
 The control centre's peer label is `agent-<first 8 hex of its key>`: derived locally,
 never taken from the link, always unverified. Both ends need a running `rustain daemon`

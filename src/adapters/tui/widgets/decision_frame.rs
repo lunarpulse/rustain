@@ -1200,6 +1200,12 @@ pub fn render(
         ),
         inner,
     );
+    // The words of a comparison are on the drawn frame: only now may its keys count.
+    if let DecisionSubject::Pair(payload) = &item.subject
+        && payload.words.is_some()
+    {
+        payload.painted.mark();
+    }
     true
 }
 

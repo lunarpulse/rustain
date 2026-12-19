@@ -172,6 +172,11 @@ pub struct VoteRequest {
 pub struct StatusRequest {
     /// The ceremony.
     pub ceremony: CeremonyId,
+    /// Also say how long the invitation has left (display only). Absent for a
+    /// client that does not ask, which then gets exactly the reply it always got:
+    /// an older client's strict reader never sees the extra field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expiry: bool,
 }
 
 /// `Cancel` request.

@@ -13,8 +13,8 @@ use rand_core::RngCore as _;
 
 use crate::adapters::pair_rendezvous::{CallError, Rendezvous};
 use crate::adapters::pair_wire::{
-    CancelRequest, ClaimRequest, CommitRequest, MintChallengeReply, MintReply, MintRequest,
-    PairLink, RevealRequest, Route, StatusReply, StatusRequest, VoteRequest,
+    CancelRequest, ClaimRequest, CommitRequest, ErrorCode, MintChallengeReply, MintReply,
+    MintRequest, PairLink, RevealRequest, Route, StatusReply, StatusRequest, VoteRequest,
 };
 use crate::domain::services::pairing::{
     CeremonyId, Hex, PublicKey, Role, SignedCommitment, TranscriptInputs, Vote, cancel_message,
@@ -169,9 +169,65 @@ pub fn approvals(saved: &SavedCeremony, status: &StatusReply) -> [bool; 2] {
     ]
 }
 
+/// What this endpoint knows for itself before it shows any words: independent of
+/// everything the registrar later reports about the ceremony.
+pub struct Expectation<'a> {
+    /// The ceremony this endpoint joined.
+    pub ceremony: &'a CeremonyId,
+    /// The role this endpoint plays.
+    pub role: Role,
+    /// This host's own identity key.
+    pub key: PublicKey,
+    /// The issuer named by the pasted link (the presenter's side only).
+    pub link_issuer: Option<PublicKey>,
+    /// The origin this endpoint actually contacted.
+    pub origin: &'a str,
+    /// This endpoint's own contribution.
+    pub contribution: &'a [u8; 32],
+}
+
+/// Whether `status` describes **this host's own** ceremony: the local role's key
+/// is this host's key, the issuer is the one the pasted link named, the origin is
+/// the one contacted, and the commitment and opening of the local role are the ones
+/// this host made. A registrar that presents two identities of its own choosing
+/// fails here, before any words are shown or any pending grant is recorded.
+#[must_use]
+pub fn bound_to_this_host(expected: &Expectation<'_>, status: &StatusReply) -> bool {
+    let index = match expected.role {
+        Role::Issuer => 0,
+        Role::Presenter => 1,
+    };
+    let local_key = match expected.role {
+        Role::Issuer => status.issuer == expected.key,
+        Role::Presenter => status.presenter == Some(expected.key),
+    };
+    let issuer = match expected.role {
+        Role::Issuer => true,
+        Role::Presenter => expected.link_issuer == Some(status.issuer),
+    };
+    let commitment = commitment_of(
+        expected.ceremony,
+        expected.role,
+        &expected.key,
+        expected.contribution,
+    );
+    local_key
+        && issuer
+        && status.origin == expected.origin
+        && status.commitments[index]
+            .as_ref()
+            .is_some_and(|signed| signed.commitment.0 == commitment)
+        && status.openings[index]
+            .as_ref()
+            .is_some_and(|opening| &opening.0 == expected.contribution)
+}
+
 /// The registrar's routes, typed.
 pub struct PairApi {
     rendezvous: Rendezvous,
+    /// Whether to ask status for the countdown. Cleared for a registrar that
+    /// answers the extra request field as malformed (an older build).
+    expiry: std::sync::atomic::AtomicBool,
 }
 
 fn nothing(_: serde_json::Value) {}
@@ -180,7 +236,10 @@ impl PairApi {
     /// Talk to `rendezvous`.
     #[must_use]
     pub fn new(rendezvous: Rendezvous) -> Self {
-        Self { rendezvous }
+        Self {
+            rendezvous,
+            expiry: std::sync::atomic::AtomicBool::new(true),
+        }
     }
 
     /// Mint an invitation as the delegated issuer `key`.
@@ -296,12 +355,28 @@ impl PairApi {
 
     /// The ceremony's public state.
     pub fn status(&self, ceremony: &CeremonyId) -> Result<StatusReply, CallError> {
-        self.rendezvous.call(
-            Route::Status,
-            &StatusRequest {
-                ceremony: *ceremony,
-            },
-        )
+        use std::sync::atomic::Ordering::Relaxed;
+        let ask = |expiry| {
+            self.rendezvous.call(
+                Route::Status,
+                &StatusRequest {
+                    ceremony: *ceremony,
+                    expiry,
+                },
+            )
+        };
+        if !self.expiry.load(Relaxed) {
+            return ask(false);
+        }
+        match ask(true) {
+            // An older registrar denies the extra field: ask the old way, once, and
+            // remember (the countdown is display only).
+            Err(CallError::Refused { reply, .. }) if reply.error == ErrorCode::BadRequest => {
+                self.expiry.store(false, Relaxed);
+                ask(false)
+            }
+            other => other,
+        }
     }
 
     /// End the ceremony: the words differ, or the person declined.
@@ -332,6 +407,54 @@ pub(crate) mod testing {
 
     use super::*;
     use crate::adapters::pair_wire::Publication;
+
+    pub(crate) fn key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    /// A status a registrar of our choosing could present: its issuer and presenter
+    /// are `issuer` and `presenter`, and both commitments and openings are valid
+    /// under those keys.
+    pub(crate) fn status(
+        id: &CeremonyId,
+        issuer: &SigningKey,
+        presenter: &SigningKey,
+    ) -> (StatusReply, [u8; 32], [u8; 32]) {
+        let (a, b) = ([1_u8; 32], [2_u8; 32]);
+        let commit = |role, signer: &SigningKey, c: &[u8; 32]| {
+            let commitment = commitment_of(id, role, &public_key(signer), c);
+            SignedCommitment {
+                commitment: Hex(commitment),
+                signature: sign(signer, commitment_message(id, role, &commitment)),
+            }
+        };
+        let deadline: crate::domain::services::pairing::Deadline = serde_json::from_str(&format!(
+            "{{\"boot\":\"{}\",\"expires_nanos\":5}}",
+            "00".repeat(16)
+        ))
+        .expect("deadline");
+        (
+            StatusReply {
+                phase: crate::domain::services::pairing::Phase::Comparing,
+                origin: "https://relay.example".to_owned(),
+                issuer: public_key(issuer),
+                presenter: Some(public_key(presenter)),
+                deadline,
+                commitments: [
+                    Some(commit(Role::Issuer, issuer, &a)),
+                    Some(commit(Role::Presenter, presenter, &b)),
+                ],
+                openings: [Some(Hex(a)), Some(Hex(b))],
+                transcript: None,
+                voted: [false, false],
+                votes: [None, None],
+                publication: Publication::NotDecided,
+                expires_in_secs: None,
+            },
+            a,
+            b,
+        )
+    }
 
     /// What a driven ceremony ended with.
     pub struct Outcome {
@@ -398,5 +521,76 @@ pub(crate) mod testing {
             presenter_words: presenter_view.words,
             status,
         })
+    }
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use super::testing::{key, status};
+    use super::*;
+
+    #[test]
+    fn a_registrar_presenting_identities_of_its_own_choosing_is_not_this_hosts_ceremony() {
+        let id = Hex([9; 16]);
+        let (issuer, me, stranger) = (key(1), key(2), key(3));
+        let (honest, _, mine) = status(&id, &issuer, &me);
+        let expected =
+            |role, own: &SigningKey, link_issuer, origin: &'static str, c: &'static [u8; 32]| {
+                Expectation {
+                    ceremony: Box::leak(Box::new(id)),
+                    role,
+                    key: public_key(own),
+                    link_issuer,
+                    origin,
+                    contribution: c,
+                }
+            };
+        let mine: &'static [u8; 32] = Box::leak(Box::new(mine));
+        let link_issuer = Some(public_key(&issuer));
+        let origin = "https://relay.example";
+        assert!(bound_to_this_host(
+            &expected(Role::Presenter, &me, link_issuer, origin, mine),
+            &honest
+        ));
+        // The registrar swaps in a presenter that is not this host.
+        let (other, _, _) = status(&id, &issuer, &stranger);
+        assert!(!bound_to_this_host(
+            &expected(Role::Presenter, &me, link_issuer, origin, mine),
+            &other
+        ));
+        // The registrar presents an issuer the pasted link never named.
+        let (impostor, _, _) = status(&id, &stranger, &me);
+        assert!(!bound_to_this_host(
+            &expected(Role::Presenter, &me, link_issuer, origin, mine),
+            &impostor
+        ));
+        // Another origin than the one contacted.
+        assert!(!bound_to_this_host(
+            &expected(
+                Role::Presenter,
+                &me,
+                link_issuer,
+                "https://elsewhere.example",
+                mine
+            ),
+            &honest
+        ));
+        // A commitment or opening that is not this host's own.
+        let foreign: &'static [u8; 32] = Box::leak(Box::new([7_u8; 32]));
+        assert!(!bound_to_this_host(
+            &expected(Role::Presenter, &me, link_issuer, origin, foreign),
+            &honest
+        ));
+        // The issuing side binds its own key the same way.
+        let (server_view, theirs, _) = status(&id, &issuer, &me);
+        let theirs: &'static [u8; 32] = Box::leak(Box::new(theirs));
+        assert!(bound_to_this_host(
+            &expected(Role::Issuer, &issuer, None, origin, theirs),
+            &server_view
+        ));
+        assert!(!bound_to_this_host(
+            &expected(Role::Issuer, &stranger, None, origin, theirs),
+            &server_view
+        ));
     }
 }

@@ -1302,6 +1302,13 @@ pub trait PeerOwnerPort: Send + Sync {
     fn principal(&self) -> Option<crate::domain::models::PeerId> {
         None
     }
+
+    /// Whether an unknown [`Self::principal`] means *deny* instead of *any*. An owner
+    /// that is bound to a host identity must say so: it can then never be driven
+    /// because its identity failed to load.
+    fn identity_required(&self) -> bool {
+        false
+    }
 }
 
 /// The longest a single transport-owner request may run, whatever the client does.
@@ -3013,12 +3020,20 @@ impl AttachServer {
                 reason: crate::adapters::cli::peer::probe::no_owner_text(),
             });
         };
-        if let Some(host) = owner.principal()
-            && principal != Some(&host)
-        {
-            return Err(refuse(
-                "peer transport requests are for this host's own identity only. Nothing was sent.",
-            ));
+        match owner.principal() {
+            Some(host) if principal != Some(&host) => {
+                return Err(refuse(
+                    "peer transport requests are for this host's own identity only. Nothing was \
+                     sent.",
+                ));
+            }
+            None if owner.identity_required() => {
+                return Err(refuse(
+                    "this host's identity could not be loaded, so no peer transport request is \
+                     served. Nothing was sent.",
+                ));
+            }
+            _ => {}
         }
         Ok(owner)
     }
@@ -13905,6 +13920,50 @@ mod tests {
         assert_eq!(seen.lock().len(), 2, "nothing reached the owner");
     }
 
+    /// An owner bound to the host identity whose identity cannot be loaded.
+    struct IdentityLessOwner(Arc<parking_lot::Mutex<Vec<PeerOwnerRequest>>>);
+
+    #[async_trait::async_trait]
+    impl PeerOwnerPort for IdentityLessOwner {
+        async fn handle(&self, request: PeerOwnerRequest) -> PeerOwnerOutcome {
+            self.0.lock().push(request);
+            PeerOwnerOutcome::Done
+        }
+
+        fn identity_required(&self) -> bool {
+            true
+        }
+    }
+
+    /// S5-B05: an owner that is bound to the host identity and cannot load it serves
+    /// nothing; `None` is "unknown", never "no restriction".
+    #[tokio::test]
+    async fn an_owner_whose_host_identity_cannot_load_serves_no_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, mut rx, conn_id) = setup_consolidation_test(tmp.path()).await;
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        assert!(server.set_peer_owner(Arc::new(IdentityLessOwner(seen.clone()))));
+        server
+            .handle_client_frame_tiered(
+                ClientFrame::PeerOwner {
+                    request: PeerOwnerRequest::StageRoute {
+                        alias: "srv".into(),
+                    },
+                },
+                AttachMode::ReadWrite,
+                ConnectionTier::TrustedLocal,
+                conn_id,
+            )
+            .await;
+        assert!(matches!(
+            rx.recv().await,
+            Some(DaemonFrame::PeerOwnerResult {
+                outcome: PeerOwnerOutcome::Refused { reason }
+            }) if reason.contains("identity could not be loaded")
+        ));
+        assert!(seen.lock().is_empty(), "nothing reached the owner");
+    }
+
     /// A pairing port that records what reached it.
     #[derive(Default)]
     struct SeenPair {
@@ -13919,9 +13978,12 @@ mod tests {
             self.0.opened.lock().push(token.to_owned());
             Ok(())
         }
-        fn command(&self, yes: bool) -> bool {
+        fn command(&self, yes: bool, _decision: u64) -> bool {
             self.0.votes.lock().push(yes);
             true
+        }
+        fn generation(&self) -> Option<u64> {
+            None
         }
         fn view(&self) -> Option<crate::domain::models::PairView> {
             None
@@ -13929,7 +13991,134 @@ mod tests {
         fn subscribe(&self) -> Option<watch::Receiver<crate::domain::models::PairView>> {
             None
         }
-        fn clear_if_final(&self) {}
+        fn clear_if_final(&self, _generation: u64) -> bool {
+            false
+        }
+    }
+
+    /// A port whose current pairing the test moves: for the retirement of an old
+    /// pairing while a newer one is live.
+    struct MovingPair {
+        generation: std::sync::atomic::AtomicU64,
+        views: Vec<(watch::Sender<crate::domain::models::PairView>, bool)>,
+    }
+
+    impl MovingPair {
+        fn current(&self) -> usize {
+            self.generation.load(std::sync::atomic::Ordering::SeqCst) as usize
+        }
+    }
+
+    impl pair::PairPort for MovingPair {
+        fn open(&self, _: &str) -> Result<(), crate::domain::models::PairEnding> {
+            Ok(())
+        }
+        fn command(&self, _: bool, _: u64) -> bool {
+            true
+        }
+        fn generation(&self) -> Option<u64> {
+            Some(self.generation.load(std::sync::atomic::Ordering::SeqCst))
+        }
+        fn view(&self) -> Option<crate::domain::models::PairView> {
+            Some(self.views[self.current()].0.borrow().clone())
+        }
+        fn subscribe(&self) -> Option<watch::Receiver<crate::domain::models::PairView>> {
+            Some(self.views[self.current()].0.subscribe())
+        }
+        fn clear_if_final(&self, generation: u64) -> bool {
+            generation as usize == self.current() && self.views[self.current()].1
+        }
+    }
+
+    fn pair_view_of(stage: crate::domain::models::PairStage) -> crate::domain::models::PairView {
+        crate::domain::models::PairView {
+            issuer: false,
+            relay: "relay.example".into(),
+            peer: Some("agent-1a2b3c4d".into()),
+            stage,
+        }
+    }
+
+    /// S5-04: the retirement timer of an earlier, finished pairing must not clear a
+    /// newer pairing that started before it ran out.
+    #[tokio::test(start_paused = true)]
+    async fn an_old_pairings_retirement_never_clears_a_newer_pairing() {
+        use crate::domain::models::{PairEnding, PairStage};
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, mut rx, _conn_id) = setup_consolidation_test(tmp.path()).await;
+        let old_final = pair_view_of(PairStage::Ended(PairEnding::Cancelled));
+        let live = pair_view_of(PairStage::Contacting);
+        let (old_tx, _) = watch::channel(old_final);
+        let (new_tx, _) = watch::channel(live.clone());
+        let port = Arc::new(MovingPair {
+            generation: std::sync::atomic::AtomicU64::new(0),
+            views: vec![(old_tx, true), (new_tx.clone(), false)],
+        });
+        let dyn_port: Arc<dyn pair::PairPort> = port.clone();
+        server.spawn_pair_pump(&dyn_port);
+        // The old pairing's card reaches the writer.
+        assert!(matches!(
+            rx.recv().await,
+            Some(DaemonFrame::PairState { view: Some(_) })
+        ));
+        // A newer pairing starts before the old one's retention runs out.
+        port.generation
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        server.registry.lock().await.fanout_pair(Some(&live));
+        let _ = rx.recv().await;
+        tokio::time::sleep(std::time::Duration::from_secs(130)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            rx.try_recv().is_err(),
+            "the old retirement published nothing over the live pairing"
+        );
+        assert_eq!(
+            server
+                .registry
+                .lock()
+                .await
+                .pair
+                .as_ref()
+                .map(|v| v.stage.clone()),
+            Some(PairStage::Contacting)
+        );
+    }
+
+    /// S5-03(B03): a former writer whose registration is gone, still carrying the
+    /// ReadWrite mode it attached with, reaches nothing.
+    #[tokio::test]
+    async fn a_deregistered_former_writer_with_its_original_mode_reaches_no_pairing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, _rx, conn_id) = setup_consolidation_test(tmp.path()).await;
+        let seen = Arc::new(SeenPair::default());
+        assert!(server.set_pair_port(Arc::new(RecordingPair(seen.clone()))));
+        let vote = || ClientFrame::Pair {
+            action: crate::adapters::daemon::protocol::PairAction::Vote {
+                yes: true,
+                decision: 1,
+            },
+        };
+        let send = |frame| {
+            server.handle_client_frame_tiered(
+                frame,
+                AttachMode::ReadWrite,
+                ConnectionTier::TrustedLocal,
+                conn_id,
+            )
+        };
+        send(vote()).await;
+        assert_eq!(
+            seen.votes.lock().as_slice(),
+            [true],
+            "control: the registered writer"
+        );
+        server.registry.lock().await.remove(conn_id);
+        send(vote()).await;
+        send(ClientFrame::Pair {
+            action: crate::adapters::daemon::protocol::PairAction::Sync,
+        })
+        .await;
+        assert_eq!(seen.votes.lock().as_slice(), [true], "no second vote");
     }
 
     /// Story 26.2 AC5: a pairing frame is judged **at dispatch, on every frame**. An
@@ -13952,7 +14141,10 @@ mod tests {
             },
         };
         let vote = || ClientFrame::Pair {
-            action: crate::adapters::daemon::protocol::PairAction::Vote { yes: true },
+            action: crate::adapters::daemon::protocol::PairAction::Vote {
+                yes: true,
+                decision: 1,
+            },
         };
         // An observer (no lease): refused as read-only, nothing reaches the pairing.
         for frame in [open(), vote()] {

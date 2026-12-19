@@ -377,8 +377,17 @@ def test_writer_pairs_with_the_server_in_one_exchange(monkeypatch, short_root, a
         (evidence / "hq.words.screen.txt").write_text(_screen_of(tui))
         frame = _wait(lambda: _strict_frame(tui, width, height, RAIL), "the Pair frame, whole")
         (evidence / "hq.words.frame.txt").write_text("\n".join(frame))
-        # An early `y` (inside the first 500 ms) answers nothing.
+        # An early `y`: sent as soon as the words are seen on a frame (inside the 500 ms that
+        # start at their paint). It is dropped, never replayed: the registrar, observed over
+        # the real TLS route until the window has surely passed (measured from the frame we
+        # saw, not slept), never receives a vote from hq, and the screen never says
+        # "You confirmed".
+        painted = time.monotonic()
         tui.send("y")
+        while time.monotonic() - painted < 0.9:
+            early = _registrar_status(run, link)
+            assert early["voted"] == [False, False], f"the early y was counted: {early}"
+            time.sleep(0.15)  # pacing the registrar's pre-auth budget, not evidence
         assert "You confirmed" not in _screen_of(tui)
         _press_until(tui, "y", lambda screen: "You confirmed. Waiting for" in screen,
                      "the waiting state after y")

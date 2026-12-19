@@ -93,6 +93,12 @@ impl PeerOwnerPort for LazyPeerOwner {
             .map(|signer| signer.identity().peer_id.clone())
     }
 
+    /// This owner is bound to the host's identity: when it cannot be loaded no
+    /// request is served (`principal()` being `None` must not mean *any*).
+    fn identity_required(&self) -> bool {
+        true
+    }
+
     async fn handle(&self, request: PeerOwnerRequest) -> PeerOwnerOutcome {
         if let Some(owner) = self.cell.get() {
             return owner.handle(request).await;
@@ -101,6 +107,21 @@ impl PeerOwnerPort for LazyPeerOwner {
         if !matches!(request, PeerOwnerRequest::StageRoute { .. }) {
             return PeerOwnerOutcome::Refused {
                 reason: crate::adapters::cli::peer::probe::no_owner_text(),
+            };
+        }
+        // Judged before anything is composed: the alias must be a confirmed pairing
+        // whose pin is in the roster now. An invalid alias binds nothing.
+        let PeerOwnerRequest::StageRoute { alias } = &request else {
+            unreachable!("only a route step reaches here");
+        };
+        if !crate::adapters::pair_journal::PairJournal::for_workspace(&self.workspace)
+            .paired_route_ready(alias)
+        {
+            return PeerOwnerOutcome::Refused {
+                reason: format!(
+                    "{alias} is not a confirmed pairing on this machine, so no peer transport \
+                     was brought up. Nothing was sent."
+                ),
             };
         }
         match self.cell.get_or_try_init(|| self.compose()).await {

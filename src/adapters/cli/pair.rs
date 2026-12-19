@@ -188,8 +188,15 @@ mod live {
                     let answer = line.trim().to_lowercase();
                     if live && matches!(view.stage, PairStage::Comparing { .. }) {
                         match answer.as_str() {
-                            "y" | "yes" if matches!(view.stage, PairStage::Comparing { voted: false, .. }) => {
-                                session.send(Command::Yes);
+                            "y" | "yes" => {
+                                if let PairStage::Comparing {
+                                    voted: false,
+                                    decision,
+                                    ..
+                                } = view.stage
+                                {
+                                    session.send(Command::Yes { decision });
+                                }
                             }
                             "n" | "no" => {
                                 session.send(Command::No);
@@ -233,6 +240,7 @@ mod tests {
                 words: ["amber".into(), "fox".into(), "river".into()],
                 expires_in_secs: Some(500),
                 voted,
+                decision: 7,
             },
         }
     }

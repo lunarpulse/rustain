@@ -33,14 +33,19 @@ const FINAL_VIEW_KEPT: Duration = Duration::from_secs(120);
 pub trait PairPort: Send + Sync {
     /// Read a pasted link; start presenting it.
     fn open(&self, token: &str) -> Result<(), PairEnding>;
-    /// The person's answer. `false` when there is nothing to answer.
-    fn command(&self, yes: bool) -> bool;
+    /// The person's answer. `decision` is the token of the comparison it answers.
+    /// `false` when there is nothing to answer.
+    fn command(&self, yes: bool, decision: u64) -> bool;
+    /// The identity of the current pairing: a timer or queued act of an earlier one
+    /// can tell it is not talking about this one.
+    fn generation(&self) -> Option<u64>;
     /// The current view.
     fn view(&self) -> Option<PairView>;
     /// A receiver for changes.
     fn subscribe(&self) -> Option<watch::Receiver<PairView>>;
-    /// Forget a finished pairing.
-    fn clear_if_final(&self);
+    /// Forget the pairing `generation` if it is finished and still the current one.
+    /// Whether anything was forgotten.
+    fn clear_if_final(&self, generation: u64) -> bool;
 }
 
 /// The notice an observer is given: whether a pairing is waiting, nothing else.
@@ -150,6 +155,22 @@ impl AttachServer {
                 .await;
             return;
         }
+        // The connection must still be the registered writer **now**: a former writer
+        // whose registration was dropped (a slow queue, a lease change) keeps the
+        // mode it attached with, and that is not authority.
+        let current = {
+            let registry = self.registry.lock().await;
+            registry.conns.iter().any(|conn| {
+                conn.id == conn_id
+                    && conn.mode == AttachMode::ReadWrite
+                    && conn.tier == ConnectionTier::TrustedLocal
+            })
+        };
+        if !current {
+            self.pair_reply(conn_id, DaemonFrame::Error(ProtocolError::ReadOnly))
+                .await;
+            return;
+        }
         let Some(port) = self.pair_port.get() else {
             let view = refused_view(PairEnding::Failed {
                 detail: "This build cannot pair: it needs Linux and the relay-server and p2p \
@@ -173,8 +194,8 @@ impl AttachServer {
                     .await;
                 }
             },
-            PairAction::Vote { yes } => {
-                if !port.command(yes) {
+            PairAction::Vote { yes, decision } => {
+                if !port.command(yes, decision) {
                     self.pair_reply(conn_id, DaemonFrame::PairState { view: port.view() })
                         .await;
                 }
@@ -188,8 +209,8 @@ impl AttachServer {
 
     /// Publish the pairing's changes until it is final, then keep the last view for a
     /// while and forget it.
-    fn spawn_pair_pump(&self, port: &Arc<dyn PairPort>) {
-        let Some(mut changes) = port.subscribe() else {
+    pub(in crate::adapters::daemon) fn spawn_pair_pump(&self, port: &Arc<dyn PairPort>) {
+        let (Some(mut changes), Some(generation)) = (port.subscribe(), port.generation()) else {
             return;
         };
         let registry = Arc::clone(&self.registry);
@@ -206,8 +227,11 @@ impl AttachServer {
                 }
             }
             tokio::time::sleep(FINAL_VIEW_KEPT).await;
-            port.clear_if_final();
-            publish(&registry, None).await;
+            // Only the pairing this pump belongs to is retired: a newer pairing
+            // started meanwhile keeps its card, its observer bit and its receipt.
+            if port.clear_if_final(generation) {
+                publish(&registry, None).await;
+            }
         });
     }
 }
@@ -248,6 +272,7 @@ mod tests {
                 words: ["amber".into(), "fox".into(), "river".into()],
                 expires_in_secs: Some(500),
                 voted: false,
+                decision: 7,
             },
         }
     }

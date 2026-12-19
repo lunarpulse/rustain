@@ -285,6 +285,25 @@ impl PairJournal {
         self.exists() && self.load().is_ok_and(|ledger| ledger.is_paired(alias))
     }
 
+    /// Whether any confirmed pairing exists here. A pending, cancelled or fenced
+    /// journal is not one: it must not bring a transport up at start.
+    #[must_use]
+    pub fn any_paired(&self) -> bool {
+        self.exists() && self.load().is_ok_and(|ledger| ledger.any_paired())
+    }
+
+    /// Whether `alias` is a confirmed pairing **and** its pin is in the roster now:
+    /// the current paired route joined to its pin, which is what a transport may be
+    /// composed for.
+    #[must_use]
+    pub fn paired_route_ready(&self, alias: &str) -> bool {
+        self.is_paired(alias)
+            && matches!(
+                peer_revoke_verdict(alias, &load_workspace_p2p_config(&self.config_path)),
+                PeerRevokeVerdict::Remove { .. }
+            )
+    }
+
     /// Accept the publisher's decision: durable intent to pin. Refused if a
     /// revoke fenced the grant, or the ID is unknown or ended.
     pub fn stage_commit(&self, ceremony: &CeremonyId) -> Result<Grant, JournalError> {
@@ -805,6 +824,34 @@ mod tests {
         assert!(first.nanos > 0 && second.nanos >= first.nanos);
         assert_eq!(first.boot, second.boot);
         assert_ne!(first.boot, Hex([0; 16]));
+    }
+
+    /// S5-B05: only a committed pairing whose pin is in the roster may bring a
+    /// transport up; a pending or withdrawn journal never does.
+    #[test]
+    fn only_a_committed_pairing_joined_to_its_pin_is_a_route_to_compose() {
+        let ws = Workspace::new();
+        assert!(!ws.journal.any_paired() && !ws.journal.paired_route_ready("srv"));
+        ws.journal
+            .begin_pending_routed(
+                id(1),
+                "srv",
+                key_bytes(7),
+                Some("https://relay.example".into()),
+            )
+            .unwrap();
+        assert!(
+            !ws.journal.any_paired() && !ws.journal.paired_route_ready("srv"),
+            "pending is not a pairing"
+        );
+        assert_eq!(ws.journal.commit(&id(1)).unwrap(), GrantState::Committed);
+        assert!(ws.journal.any_paired() && ws.journal.paired_route_ready("srv"));
+        assert!(
+            !ws.journal.paired_route_ready("somebody-else"),
+            "an unknown alias binds nothing"
+        );
+        ws.journal.revoke("srv").unwrap();
+        assert!(!ws.journal.any_paired() && !ws.journal.paired_route_ready("srv"));
     }
 }
 

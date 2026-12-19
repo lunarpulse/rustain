@@ -1175,6 +1175,14 @@ impl EndpointLedger {
             .any(|g| g.state == GrantState::Committed && g.alias == alias)
     }
 
+    /// Whether any confirmed pairing exists (a committed grant for any alias).
+    #[must_use]
+    pub fn any_paired(&self) -> bool {
+        self.grants
+            .values()
+            .any(|g| g.state == GrantState::Committed)
+    }
+
     /// One grant by ID.
     #[must_use]
     pub fn grant(&self, ceremony: &CeremonyId) -> Option<&Grant> {
