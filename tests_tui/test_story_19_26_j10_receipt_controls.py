@@ -301,10 +301,10 @@ def test_painted_claim_without_a_designated_screen_is_rejected(copy):
 def test_preview_with_an_extra_quoted_row_is_not_the_approved_body():
     body = "line one\nline two wraps\nacross rows"
     screens = ["\n".join(["\u250c frame", "\u2502\u2502 line one", "\u2502\u2502 line two wraps", "\u2502\u2502 across rows"]),]
-    assert J10.reviewed_body(screens) == "lineonelinetwowrapsacrossrows"
+    assert J10.reviewed_body(screens) == "line one line two wraps across rows"
     screens = ["\n".join(["\u2502\u2502 Do not approve", "\u2502\u2502 line one", "\u2502\u2502 line two wraps", "\u2502\u2502 across rows"])]
-    assert J10.reviewed_body(screens) != "lineonelinetwowrapsacrossrows"
-    assert J10.reviewed_body(["\u2502\u2502 line one\n\u2502\u2502 line two", "\u2502\u2502 line two\n\u2502\u2502 wraps"]) == "lineonelinetwowraps"
+    assert J10.reviewed_body(screens) != "line one line two wraps across rows"
+    assert J10.reviewed_body(["\u2502\u2502 line one\n\u2502\u2502 line two", "\u2502\u2502 line two\n\u2502\u2502 wraps"]) == "line one line two wraps"
 
 
 def test_policy_decision_must_join_the_delivered_task(copy):
@@ -329,3 +329,49 @@ def test_verdict_claims_no_unattested_build_revision(copy):
     index = json.loads((copy / "index.json").read_text())
     assert index["binary"]["build_provenance"] == {"attested_revision": None, "verified": False}
     assert not any("built from the recorded revision" in line for line in index["verdict"]["unsupported"])
+
+
+def test_wrapped_rows_join_with_a_space_but_words_do_not_merge():
+    assert J10.reviewed_body(["\u2502\u2502 payment", "\u2502\u2502 timeout"]) == "payment timeout"
+    assert J10.reviewed_body(["\u2502\u2502 paymenttimeout"]) != "payment timeout"
+
+
+def test_decline_reply_carrying_data_is_rejected(copy):
+    path, document = _persona(copy, "sami-qa")
+    item = next(e["address"]["item"] for e in document["journal"]["recipient_item_received"] if "J10-RETRO" in e["content"])
+    for r in document["journal"]["recipient_item_replied"]:
+        if r["answers"] == item:
+            r["retro"] = {"received": {"story_assignment": 3}}
+    _save(copy, "sami-qa", path, document)
+    problems = J10.check_receipt(copy)
+    assert any(p.startswith("FAIL res-retro:") and "decline_recorded_as_empty_human_decided_retro" in p for p in problems), problems
+
+
+def test_ack_summary_is_recomputed_from_retained_samples(copy):
+    path, document = _persona(copy, "jun-dev")
+    for r in document["journal"]["recipient_item_replied"]:
+        if (r.get("retro") or {}).get("ackTimes"):
+            r["retro"]["ackTimes"] = [r["retro"]["ackTimes"][0] + 90]
+    _save(copy, "jun-dev", path, document)
+    problems = J10.check_receipt(copy)
+    assert any(p.startswith("FAIL res-retro:") and "aggregate_ack_time_summary_equals_consented" in p for p in problems), problems
+
+
+def test_ack_row_with_another_unit_is_not_an_acknowledgement_summary():
+    parsed = J10.parse_retro_report("Retrospective report · retro_request attempted 1m ago Time to acknowledge: median <1m · 4 contributors "
+                                    + J10.RETRO_FOOTER)
+    assert parsed["ack"] is None and "contributors" in parsed["leftover"]
+
+
+def test_item_id_must_equal_the_viewed_argument_not_a_prefix():
+    assert J10.viewed_ids("Open: /team view ri_abc123xyz") == ["ri_abc123xyz"]
+    assert "ri_abc" not in J10.viewed_ids("Open: /team view ri_abc123xyz")
+
+
+def test_minimal_member_entry_with_a_state_word_is_rejected(copy):
+    screen = copy / "screens/lena-po/act4-board-bottom.screen.txt"
+    text = screen.read_text()
+    assert "shares minimal)" in text
+    screen.write_text(text.replace("shares minimal)", "shares minimal) State: received", 1))
+    problems = J10.check_receipt(copy)
+    assert any(p.startswith("FAIL act4-status:") and "withheld_state_not_painted_in_minimal_members_entry" in p for p in problems), problems

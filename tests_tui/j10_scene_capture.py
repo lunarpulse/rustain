@@ -396,6 +396,8 @@ def evaluate(expect: dict, value) -> bool:
         return value is True
     if op == "nonempty":
         return bool(value)
+    if op == "absent_any":
+        return isinstance(value, str) and not any(token in value for token in arg)
     if op == "includes":
         return isinstance(value, list) and arg in value
     if op == "sorted_equals":
@@ -518,7 +520,8 @@ def joined_policy(journal: dict, marker: str) -> list:
                 task = base64.urlsafe_b64decode(tail + "=" * (-len(tail) % 4)).decode()
             except ValueError:
                 continue
-            if task == arrival.get("task") and surfaced.get("peer") == arrival["address"].get("boundPeer"):
+            if (task == arrival.get("task") and surfaced.get("peer") == arrival["address"].get("boundPeer")
+                    and surfaced.get("provenance", {}).get("message_type") == arrival.get("message_type") == "design_update"):
                 resp = surfaced["provenance"]["response"]
                 out.append([resp["value"], resp["individual"], resp["team"], list(resp["source"])[0]])
     return out
@@ -530,8 +533,27 @@ def quoted_rows(screen: str) -> list[str]:
 
 
 def reviewed_body(screens: list[str]) -> str:
+    """Wrapped rows are joined with one space; spaces inside rows are kept, so word boundaries must match."""
     merged = merge_pages([quoted_rows(screen) for screen in screens])
-    return re.sub(r"\s", "", "".join(merged))
+    return " ".join(" ".join(merged).split())
+
+
+def viewed_ids(text: str) -> list[str]:
+    return re.findall(r"/team view (ri_[A-Za-z0-9_-]+)", text)
+
+
+def retro_expected(journals: dict, what: str):
+    """What the aggregate must show, recomputed from every retained retro reply (a decline carries no samples)."""
+    contributions = [r.get("retro") or {} for rows_ in journals.values() for r in rows_.get("recipient_item_replied", [])
+                     if r.get("kind") == {"type": "retro"}]
+    if what == "received":
+        total: dict = {}
+        for c in contributions:
+            for kind, count in c.get("received", {}).items():
+                total[kind] = total.get(kind, 0) + count
+        return total
+    samples = sorted(t for c in contributions for t in c.get("replyTimes" if what == "timing" else "ackTimes", []))
+    return [retro_duration(samples[(len(samples) - 1) // 2]), len(samples)] if samples else None
 
 
 def jc(marker: str) -> dict:
@@ -557,7 +579,7 @@ def parse_retro_report(c: str) -> dict:
     region = re.sub(r"^\s*attempted (?:just now|\S+ ago) ", "", region + " ").strip()
     received = re.search(r"Received items \(14 days\): (.*?)(?= Time to first reply:)", region)
     timing = re.search(r"Time to first reply: median (\S+(?: \d+[mh])?) · (\d+) repl(?:y|ies)", region)
-    ack = re.search(r"Time to acknowledg\w*:? median (\S+(?: \d+[mh])?) · (\d+) \w+", region)
+    ack = re.search(r"Time to acknowledg\w*:? median (\S+(?: \d+[mh])?) · (\d+) acknowledgements?", region)
     shown = {}
     for part in (received.group(1).split(" · ") if received else []):
         kind, _, count = part.rpartition(" ")
@@ -698,7 +720,7 @@ class Scene:
             tui.send("\x1b[6~")
             time.sleep(0.15)
         # The quoted rows of the review, in order and normalised only for terminal wrapping, ARE the approved body.
-        assert reviewed_body(pages) == re.sub(r"\s", "", body), f"review shows a different body:\n{reviewed_body(pages)}"
+        assert reviewed_body(pages) == " ".join(body.split()), f"review shows a different body:\n{reviewed_body(pages)}"
         tui.send("\x1b")
         wait(lambda: "Awaiting your decision" in tui.get_screen_text() and "[Esc] Back" not in tui.get_screen_text(),
              tui.get_screen_text, 30)
@@ -890,7 +912,7 @@ class Scene:
         rec.w("act1-acks", "tom-dev", "auto_sent_mark_painted", "painted", compact(tom_tui.get_screen_text()),
               {"op": "contains_all", "arg": ["[auto-sent]", "Received. Reviewing."]}, [shot])
         rec.w("act1-acks", "tom-dev", "auto_sent_mark_names_this_item", "painted",
-              f"/team view {holder_items['tom-dev']}" in compact(tom_tui.get_screen_text()), {"op": "true"}, [shot],
+              holder_items['tom-dev'] in viewed_ids(compact(tom_tui.get_screen_text())), {"op": "true"}, [shot],
               derive={"screen_has_item": {"marker": HOLD_MARK, "prefix": "/team view "}})
         self.act1_action = action
 
@@ -1105,8 +1127,10 @@ class Scene:
             "jun-dev PAY-7 acknowledged", "Source: manually shared (jun-dev's policy: status)",
             "yuki-dev PAY-9 (limited detail — yuki-dev shares minimal)", "Source: manually shared (yuki-dev's policy: minimal)",
             "aisha-dev no status shared"]}, [shot])
-        rec.negative("act4-status", "lena-po", "withheld_state_not_painted_for_minimal_member", "painted", c,
-                     {"op": "absent", "arg": "yuki-dev PAY-9 received"}, [shot])
+        entry = c.split("yuki-dev PAY-9", 1)[1].split("aisha-dev no status", 1)[0]
+        rec.negative("act4-status", "lena-po", "withheld_state_not_painted_in_minimal_members_entry", "painted", entry,
+                     {"op": "absent_any", "arg": ["received", "acknowledged", "State", "state"]}, [shot],
+                     derive={"member_entry": {"start": "yuki-dev PAY-9", "end": "aisha-dev no status"}})
 
     # ══ Act 5 — Handoff ════════════════════════════════════════════════
 
@@ -1132,7 +1156,7 @@ class Scene:
         auto_text = compact(tui.get_screen_text())
         rec.w("act5-bug", "tom-dev", "recipient_sees_auto_sent_mark", "painted", auto_text,
               {"op": "contains_all", "arg": ["[auto-sent]", "Received. Reviewing."]}, [shot])
-        rec.w("act5-bug", "tom-dev", "auto_sent_mark_names_this_item", "painted", f"/team view {bug}" in auto_text,
+        rec.w("act5-bug", "tom-dev", "auto_sent_mark_names_this_item", "painted", bug in viewed_ids(auto_text),
               {"op": "true"}, [shot], derive={"screen_has_item": {"marker": BUG_MARK, "prefix": "/team view "}})
         rec.negative("act5-bug", "tom-dev", "auto_reply_is_not_a_human_fix", "journal",
                      len(self.replies("tom-dev", bug)), {"op": "count", "arg": 0})
@@ -1291,7 +1315,7 @@ class Scene:
               {"op": "contains", "arg": "[a] Acknowledge"}, [shot])
         w.reset_ui("jun-dev")
         rec.negative("act7-policy", "tom-dev", "no_auto_reply_to_this_item", "painted",
-                     f"/team view {items['tom-dev']}" in tom_arrival, {"op": "equals", "arg": False}, [tom_arrival_shot],
+                     items["tom-dev"] in viewed_ids(tom_arrival), {"op": "equals", "arg": False}, [tom_arrival_shot],
                      derive={"screen_has_item": {"marker": POLICY_MARK, "prefix": "/team view "}})
         tom_files = {"individual": (w.workspaces["tom-dev"] / ".rustain/a2a-interaction.toml").read_text(),
                      "team": (w.workspaces["tom-dev"] / ".rustain/team-policy.toml").read_text()}
@@ -1341,8 +1365,9 @@ class Scene:
         wait(lambda: self.replies("sami-qa", items["sami-qa"]), w.tuis["sami-qa"].get_screen_text, 60)
         declined = self.replies("sami-qa", items["sami-qa"])
         rec.w("res-retro", "sami-qa", "decline_recorded_as_empty_human_decided_retro", "journal",
-              [[r["kind"], r["send_authorization"]] for r in declined], {"op": "equals", "arg": [[{"type": "retro"}, "human-decided"]]},
-              derive={"item_replies": {"marker": RETRO_MARK, "fields": ["kind", "send_authorization"]}})
+              [[r["kind"], r["send_authorization"], any(v for v in (r.get("retro") or {}).values())] for r in declined],
+              {"op": "equals", "arg": [[{"type": "retro"}, "human-decided", False]]},
+              derive={"item_replies": {"marker": RETRO_MARK, "fields": ["kind", "send_authorization", "retro_data"]}})
         w.reset_ui("sami-qa")
         for alias in ("jun-dev", "nina-ux", "yuki-dev"):
             rec.w("res-retro", alias, "shared_contribution_is_retro_kind", "journal",
@@ -1367,15 +1392,14 @@ class Scene:
         extra_fields = {k for a in ("jun-dev", "nina-ux", "yuki-dev") for k in shares[a]["retro"]} - {"received", "replyTimes", "ackTimes"}
         want_timing = None if not times else [retro_duration(times[(len(times) - 1) // 2]), len(times)]
         region = parsed["region"]
-        rec.w("res-retro", "lena-po", "aggregate_received_counts_equal_consented", "painted", parsed["received"],
-              {"op": "equals", "arg": expected}, [shot], derive={"retro_parse": "received"})
-        rec.w("res-retro", "lena-po", "aggregate_reply_time_summary_equals_consented", "painted", parsed["timing"],
-              {"op": "equals", "arg": want_timing}, [shot], derive={"retro_parse": "timing"})
-        ack_times = sorted(t for a in ("jun-dev", "nina-ux", "yuki-dev") for t in shares[a]["retro"].get("ackTimes", []))
+        live = {a: {"recipient_item_replied": w.events(a, "recipient_item_replied")} for a in ROSTER}
         assert not extra_fields, f"unmodelled consented fields: {extra_fields}"
-        want_ack = None if not ack_times else [retro_duration(ack_times[(len(ack_times) - 1) // 2]), len(ack_times)]
+        rec.w("res-retro", "lena-po", "aggregate_received_counts_equal_consented", "painted", parsed["received"],
+              {"op": "equals", "arg": retro_expected(live, "received")}, [shot], derive={"retro_parse": "received", "against": "received"})
+        rec.w("res-retro", "lena-po", "aggregate_reply_time_summary_equals_consented", "painted", parsed["timing"],
+              {"op": "equals", "arg": retro_expected(live, "timing")}, [shot], derive={"retro_parse": "timing", "against": "timing"})
         rec.w("res-retro", "lena-po", "aggregate_ack_time_summary_equals_consented", "painted", parsed["ack"],
-              {"op": "equals", "arg": want_ack}, [shot], derive={"retro_parse": "ack"})
+              {"op": "equals", "arg": retro_expected(live, "ack")}, [shot], derive={"retro_parse": "ack", "against": "ack"})
         rec.w("res-retro", "lena-po", "report_region_has_no_extra_fields", "painted", parsed["leftover"],
               {"op": "equals", "arg": RETRO_FOOTER}, [shot], derive={"retro_parse": "leftover"})
         for alias in ROSTER:
@@ -1469,6 +1493,7 @@ def project_journal(world: World, alias: str, run: RunIdentity) -> dict:
 def pin_of(x: dict) -> dict:
     expect = x["expect"]
     dynamic = bool(re.search(r"ri_[A-Za-z0-9_-]{10,}|rustain-[0-9a-f]{6}|[0-9a-f]{40,}|capture-", json.dumps(expect.get("arg"))))
+    dynamic = dynamic or bool((x.get("derive") or {}).get("against"))
     return {"persona": x["persona"], "key": x["key"], "kind": x["kind"],
             "expect": {"op": expect["op"]} if dynamic or "arg" not in expect else {"op": expect["op"], "arg": expect["arg"]},
             "derive": x.get("derive"), "screens": x.get("screens", [])}
@@ -1664,14 +1689,16 @@ def check_receipt(directory: Path) -> list[str]:
         if "screen_has_item" in spec:
             want = spec["screen_has_item"]
             item = next((e["address"]["item"] for e in rows.get("recipient_item_received", []) if want["marker"] in e.get("content", "")), None)
-            return item is not None and (want["prefix"] + item) in screens_text(found)
+            return item is not None and item in viewed_ids(screens_text(found))
         if "story_list" in spec:
             event = next((e for e in rows.get("recipient_item_received", []) if spec["story_list"]["marker"] in e.get("content", "")), None)
             return story_rows(event, pins_by_alias) if event else None
         if "item_replies" in spec:
             want = spec["item_replies"]
             item = next((e["address"]["item"] for e in rows.get("recipient_item_received", []) if want["marker"] in e.get("content", "")), None)
-            return [[r.get(f) for f in want["fields"]] for r in rows.get("recipient_item_replied", []) if r.get("answers") == item]
+            def field(r, f):
+                return any(v for v in (r.get("retro") or {}).values()) if f == "retro_data" else r.get(f)
+            return [[field(r, f) for f in want["fields"]] for r in rows.get("recipient_item_replied", []) if r.get("answers") == item]
         if "joined_policy" in spec:
             return joined_policy(rows, spec["joined_policy"]["marker"])
         if "board" in spec:
@@ -1701,6 +1728,13 @@ def check_receipt(directory: Path) -> list[str]:
         if "retro_parse" in spec:
             try:
                 return parse_retro_report(screens_text(found))[spec["retro_parse"]]
+            except IndexError:
+                return None
+        if "member_entry" in spec:
+            want = spec["member_entry"]
+            text = screens_text(found)
+            try:
+                return text.split(want["start"], 1)[1].split(want["end"], 1)[0]
             except IndexError:
                 return None
         expect = pin["expect"]
@@ -1752,6 +1786,13 @@ def check_receipt(directory: Path) -> list[str]:
                 artifact = derived(pin, found, document)
                 if (pin.get("derive") or {}).get("board", {}).get("must_equal_value") and artifact != found.get("value"):
                     fail(beat_id, f"{label} {persona}/{key}: the retained board shows {str(artifact)[:60]!r}, not the recorded value")
+                    continue
+                if (pin.get("derive") or {}).get("against"):
+                    recomputed = retro_expected({a: d.get("journal", {}) for a, d in persona_docs.items()}, pin["derive"]["against"])
+                    if artifact != recomputed or found.get("value") != recomputed:
+                        fail(beat_id, f"{label} {persona}/{key}: the screen shows {str(artifact)[:60]!r}, the retained consented samples give {str(recomputed)[:60]!r}")
+                        continue
+                    have_product = have_product or bucket == "witnesses"
                     continue
                 if artifact != "__none__" and not evaluate(effective, artifact):
                     fail(beat_id, f"{label} {persona}/{key}: the retained artifacts show {str(artifact)[:80]!r}, which violates its expectation")
