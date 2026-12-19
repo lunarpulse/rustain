@@ -541,6 +541,13 @@ impl A2aClientAdapter {
     /// Refuse `url` unless it shares the configured origin (scheme, host and
     /// effective port). Recovery only.
     fn require_configured_origin(&self, url: &url::Url) -> Result<(), A2aError> {
+        // Userinfo is refused outright: reqwest turns it into an
+        // `Authorization: Basic` header, i.e. a credential on discovery.
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(A2aError::UnsafeUrl {
+                reason: "automatic peer recovery refuses URLs carrying credentials".to_owned(),
+            });
+        }
         if url.origin() == self.credential_origin {
             return Ok(());
         }
@@ -578,7 +585,7 @@ impl A2aClientAdapter {
         let trust = spec.trust_tier();
         if let TrustTier::Verified = trust {
             let pinned = spec.pinned_key.as_ref().ok_or(A2aError::InvalidPinnedKey)?;
-            verify_card(raw, pinned)?;
+            verify_card_bounded(raw, pinned).await?;
         }
         let card = decode_and_validate(raw)?;
         if confined {
@@ -640,6 +647,36 @@ impl A2aClientAdapter {
         }
         Err(A2aError::TooManyRedirects)
     }
+}
+
+/// At most this many card verifications run at once, process-wide.
+const MAX_CONCURRENT_VERIFICATIONS: usize = 2;
+
+static VERIFICATION_SLOTS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_VERIFICATIONS))
+    });
+
+/// [`verify_card`] off the async worker and behind a small CPU budget. The
+/// permit travels into the blocking closure, so a cancelled caller cannot
+/// leave more than the budgeted verifications running.
+async fn verify_card_bounded(
+    raw: &str,
+    pinned: &crate::domain::models::PinnedKey,
+) -> Result<(), A2aError> {
+    let permit = VERIFICATION_SLOTS
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| A2aError::Request("AgentCard verification is unavailable".to_owned()))?;
+    let raw = raw.to_owned();
+    let pinned = pinned.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        verify_card(&raw, &pinned)
+    })
+    .await
+    .map_err(|_| A2aError::Request("AgentCard verification did not complete".to_owned()))?
 }
 
 /// Which slot a failed boot fetch leaves behind.

@@ -154,6 +154,9 @@ pub(crate) struct RecordedRequest {
     pub path: String,
     /// The `x-api-key` header, if the client sent one.
     pub api_key: Option<String>,
+    /// The raw request line and headers, lowercased: for "no credential of any
+    /// kind rode this request" assertions.
+    pub head: String,
     pub body: String,
 }
 
@@ -482,6 +485,7 @@ where
         method: method.clone(),
         path: path.clone(),
         api_key: headers.get("x-api-key").cloned(),
+        head: head.to_ascii_lowercase(),
         body: body.clone(),
     });
 

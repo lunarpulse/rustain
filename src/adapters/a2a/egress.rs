@@ -14,6 +14,7 @@ use crate::infrastructure::subagent::NodeTree;
 
 use super::client::A2aClientAdapter;
 use super::driver::A2aDelegationRuntime;
+use super::error::A2aError;
 use super::item_capability::ItemCapabilityKeyState;
 use super::provider::A2aProvider;
 
@@ -206,6 +207,17 @@ async fn discover_peer(
                 return;
             }
             Err(error) => {
+                if !client.can_fetch() {
+                    // Terminal: the local anchor cannot be loaded, so no retry
+                    // will ever fetch. Say so, and say what repairs it.
+                    tracing::warn!(
+                        peer_id = %spec.id,
+                        %error,
+                        "A2A AgentCard refresh failed and will not be retried; \
+                         repair the configured anchor and restart"
+                    );
+                    return;
+                }
                 if failures == 0 {
                     tracing::warn!(
                         peer_id = %spec.id,
@@ -213,19 +225,44 @@ async fn discover_peer(
                         "A2A AgentCard refresh failed; retrying in the background"
                     );
                 } else {
+                    // ⛔ A fixed category only: the error text can carry
+                    // peer-controlled strings, and this repeats forever.
                     tracing::debug!(
                         peer_id = %spec.id,
-                        %error,
+                        category = failure_category(&error),
                         "A2A AgentCard recovery attempt failed"
                     );
                 }
             }
         }
-        if !client.can_fetch() {
-            return;
-        }
         failures = failures.saturating_add(1);
         sleeper.sleep(recovery_delay(failures)).await;
+    }
+}
+
+/// A fixed, peer-independent label for a recovery failure.
+fn failure_category(error: &A2aError) -> &'static str {
+    match error {
+        A2aError::Connect(_) | A2aError::Request(_) => "unreachable",
+        A2aError::HttpStatus { .. } => "http-status",
+        A2aError::AnchorValidationFailed { .. } | A2aError::CaCertUnloadable { .. } => "tls-anchor",
+        A2aError::MissingSignatures
+        | A2aError::InvalidProtectedHeader
+        | A2aError::UnsupportedAlgorithm { .. }
+        | A2aError::KeyIdMismatch { .. }
+        | A2aError::InvalidPinnedKey
+        | A2aError::InvalidSignatureEncoding
+        | A2aError::BadSignature
+        | A2aError::TooManySignatures { .. } => "card-signature",
+        A2aError::UnsafeUrl { .. } | A2aError::InvalidRedirect(_) | A2aError::TooManyRedirects => {
+            "address-policy"
+        }
+        A2aError::UnexpectedContentType { .. }
+        | A2aError::BodyTooLarge { .. }
+        | A2aError::InvalidUtf8
+        | A2aError::InvalidJson(_)
+        | A2aError::MalformedCard { .. } => "invalid-card",
+        _ => "other",
     }
 }
 
