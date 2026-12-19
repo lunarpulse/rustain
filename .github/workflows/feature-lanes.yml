@@ -163,7 +163,7 @@ jobs:
   trace-export-macos-native:
     name: Story 23.8 trace export (${{ matrix.runner }} native ${{ matrix.arch }})
     # D-57: the integration release gate is the only native APFS proof.
-    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/gate/') }}
+    # Manual run for a candidate SHA: `gh workflow run feature-lanes.yml --ref <branch>` (D-139: no longer a gate/** push job).
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
     permissions:

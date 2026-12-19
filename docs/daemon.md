@@ -232,7 +232,9 @@ A recycled/foreign PID is treated as **stale** (reclaimable), never `Running` â€
 - Two consecutive scheduled reds = quarantine issue filed + gate RED.
 - `continue-on-error` is banned â€” an ignored lane gets deleted, not muted.
 
-### Epic-12 close gate
+### Epic-12 close gate (historical)
+
+This gate was met at the time. Since D-139 `nightly-daemon.yml` is deleted and the L3 tests run by hand.
 
 One green `workflow_dispatch` run of `nightly-daemon.yml` (both jobs, job-level reads)
 is required before Epic 12 closes. The evidence table in the Dev Agent Record captures
