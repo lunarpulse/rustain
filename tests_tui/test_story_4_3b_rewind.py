@@ -95,6 +95,7 @@ def test_scene_rewind_restores_and_conflict_preserves_external_bytes(tmp_path, m
                 "the scripted first reply and ready status", timeout=30,
             )
             assert not _checkpoint_dirs(tui)
+            assert not list(workspace.rglob("checkpoints.json"))  # nor a stray store inside the workspace
             assert (changed.read_bytes(), conflict.read_bytes(), created.exists()) == (original_a, original_c, False)
 
             # One tool-executing turn: three distinct real Write calls.

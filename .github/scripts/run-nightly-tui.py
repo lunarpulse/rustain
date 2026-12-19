@@ -239,10 +239,9 @@ def run_lane(lane, binary, root, interrupted):
                 if physical_path(report).is_file():
                     # Nightly selects a marker subset and tolerates no skip at all, so the CI
                     # allowlist (whole-suite skips, all "stale" here) is replaced by an empty one.
-                    no_skips = scratch / "no-skips.json"
-                    no_skips.write_text("{}", encoding="utf-8")
-                    skips = subprocess.run([sys.executable, str(SCRIPTS / "check-tui-skips.py"), str(report),
-                                            str(no_skips)], cwd=PRODUCT, env=env,
+                    # --no-skips needs no file: nothing the child controls is written or read.
+                    skips = subprocess.run([sys.executable, str(SCRIPTS / "check-tui-skips.py"), "--no-skips",
+                                            str(report)], cwd=PRODUCT, env=env,
                                            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT).returncode
                     if skips:
                         failures.append(f"TUI skip checker exited {skips}")

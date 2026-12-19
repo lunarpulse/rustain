@@ -46,6 +46,9 @@ Path(os.environ["RUSTAIN_CAPTURE_EVIDENCE_DIR"], "observer.txt").write_text("cap
 for key in ("RUSTAIN_J21_RECEIPT_DIR", "RUSTAIN_19_20C_EVIDENCE"):
     if key in os.environ:
         Path(os.environ[key], "observer.txt").write_text(key)
+if control.get("victim"):
+    # A hostile child pre-plants the old predictable allowlist path as a symlink.
+    Path(os.environ["TMPDIR"], "no-skips.json").symlink_to(control["victim"])
 if control.get("malformed"):
     report.write_text("<testsuite")
 else:
@@ -220,6 +223,13 @@ class NightlyRunner(unittest.TestCase):
                     self.assertIn("Unlisted Python TUI skip", (root / "pytest.log").read_text())
         self.assert_red(self.run_lane(root=self.root / "malformed", malformed=True), "skip checker exited 2")
         self.assert_red(self.run_lane(root=self.root / "red-exit", exit=3), "pytest exited 3")
+
+    def test_child_planted_symlink_in_its_tmpdir_is_never_written_through(self):
+        victim = self.base / "victim.txt"
+        victim.write_text("precious")
+        result = self.run_lane(root=self.root / "symlink", victim=str(victim))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(victim.read_text(), "precious")
 
     def test_default_feature_profile_matches_cargo_default(self):
         manifest = (PRODUCT / "Cargo.toml").read_text()
