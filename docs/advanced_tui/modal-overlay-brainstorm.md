@@ -89,6 +89,8 @@ When a user is scrolled up reviewing prior conversation, a plan proposed at the 
 
 ### 3.2 Architectural Decision (Winston)
 
+> **SUPERSEDED 2026-10-30 (Epic 21, OD-5):** the "No view-stack needed" decision below is superseded by the modal stack, shared presentation reducer, keymap registry and notification store in `_bmad-output/planning-artifacts/architecture/architecture-epic21-2026-10-30/ARCHITECTURE-SPINE.md` (planning workspace). The separate single-slot pending_permission/sidebar_panel state model in `architecture.md` §TUI State is superseded by the same spine. Modal operations preserve Stage geometry.
+
 **No view-stack needed.** Ratatui's imperative render model supports a simple "replace composer" approach. Two new modules:
 
 ```

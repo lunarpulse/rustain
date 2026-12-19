@@ -214,6 +214,7 @@ Run `scripts/release-check.sh vX.Y.Z` from a clean checkout of the release commi
 It then prints the owner-only steps below, which it cannot check:
 
 - [ ] Confirm the `release` environment, its required reviewers and both secrets still exist, and `main` branch protection is unchanged
+- [ ] Before tagging, run the plain native TUI pre-release smoke for the exact release-candidate source revision: `native_nightly and not a2a_binary and not p2p_binary` on its default-feature debug executable. Record the source SHA, executable SHA-256, selected test IDs and result; every selected case must run and pass. This is separate from the feature/federation scheduled workflow and from release-binary journey proofs.
 - [ ] Push the annotated tag for the new version to trigger `release.yml`, then approve the `release` deployment
 - [ ] After publication, verify the assets (binary per target, `install.sh`, `SHA256SUMS`, `SHA256SUMS.minisig`) and the signature against the pinned key from the Key Inventory (`PROD_KEY_1`): `minisign -V -m SHA256SUMS -x SHA256SUMS.minisig -P RWSUI8k3UrzEelNHSLUobmr5IbvKMx73rDg7gWVBy8vhID/OGxpiJKYF`
 - [ ] Verify 13-3a can update from this release (end-to-end test)
