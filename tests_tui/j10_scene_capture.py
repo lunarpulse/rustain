@@ -564,18 +564,25 @@ def viewed_ids(text: str) -> list[str]:
     return re.findall(r"/team view (ri_[A-Za-z0-9_-]+)", text)
 
 
-def retro_expected(journals: dict, what: str):
+def retro_journals(events, aliases) -> dict:
+    """The live journals `retro_expected` joins over: the arrival of each retro request and the replies answering it."""
+    return {a: {kind: events(a, kind) for kind in ("recipient_item_received", "recipient_item_replied")} for a in aliases}
+
+
+def retro_expected(journals: dict, what: str, sender_pin: str):
     """What the aggregate must show: each addressed persona's J10-RETRO item, and only that persona's bound, human-decided
     retro reply that answers it (a decline carries no samples)."""
+    sender = peer_id_of(sender_pin)
     contributions = []
     for rows_ in journals.values():
         for arrival in rows_.get("recipient_item_received", []):
             if RETRO_MARK not in arrival.get("content", "") or arrival.get("message_type") != "retro_request":
                 continue
-            bound = arrival["address"].get("boundPeer")
+            if arrival["address"].get("boundPeer") != sender:
+                continue
             contributions += [r.get("retro") or {} for r in rows_.get("recipient_item_replied", [])
                               if r.get("answers") == arrival["address"]["item"] and r.get("kind") == {"type": "retro"}
-                              and r.get("send_authorization") == "human-decided" and r["address"].get("boundPeer") == bound]
+                              and r.get("send_authorization") == "human-decided" and r["address"].get("boundPeer") == sender]
     if what == "received":
         total: dict = {}
         for c in contributions:
@@ -1422,14 +1429,14 @@ class Scene:
         extra_fields = {k for a in ("jun-dev", "nina-ux", "yuki-dev") for k in shares[a]["retro"]} - {"received", "replyTimes", "ackTimes"}
         want_timing = None if not times else [retro_duration(times[(len(times) - 1) // 2]), len(times)]
         region = parsed["region"]
-        live = {a: {"recipient_item_replied": w.events(a, "recipient_item_replied")} for a in ROSTER}
+        live = retro_journals(w.events, ROSTER)
         assert not extra_fields, f"unmodelled consented fields: {extra_fields}"
         rec.w("res-retro", "lena-po", "aggregate_received_counts_equal_consented", "painted", parsed["received"],
-              {"op": "equals", "arg": retro_expected(live, "received")}, [shot], derive={"retro_parse": "received", "against": "received"})
+              {"op": "equals", "arg": retro_expected(live, "received", w.pins["lena-po"])}, [shot], derive={"retro_parse": "received", "against": "received"})
         rec.w("res-retro", "lena-po", "aggregate_reply_time_summary_equals_consented", "painted", parsed["timing"],
-              {"op": "equals", "arg": retro_expected(live, "timing")}, [shot], derive={"retro_parse": "timing", "against": "timing"})
+              {"op": "equals", "arg": retro_expected(live, "timing", w.pins["lena-po"])}, [shot], derive={"retro_parse": "timing", "against": "timing"})
         rec.w("res-retro", "lena-po", "aggregate_ack_time_summary_equals_consented", "painted", parsed["ack"],
-              {"op": "equals", "arg": retro_expected(live, "ack")}, [shot], derive={"retro_parse": "ack", "against": "ack"})
+              {"op": "equals", "arg": retro_expected(live, "ack", w.pins["lena-po"])}, [shot], derive={"retro_parse": "ack", "against": "ack"})
         rec.w("res-retro", "lena-po", "report_region_has_no_extra_fields", "painted", parsed["leftover"],
               {"op": "equals", "arg": RETRO_FOOTER}, [shot], derive={"retro_parse": "leftover"})
         for alias in ROSTER:
@@ -1818,7 +1825,8 @@ def check_receipt(directory: Path) -> list[str]:
                     fail(beat_id, f"{label} {persona}/{key}: the retained board shows {str(artifact)[:60]!r}, not the recorded value")
                     continue
                 if (pin.get("derive") or {}).get("against"):
-                    recomputed = retro_expected({a: d.get("journal", {}) for a, d in persona_docs.items()}, pin["derive"]["against"])
+                    recomputed = retro_expected({a: d.get("journal", {}) for a, d in persona_docs.items()}, pin["derive"]["against"],
+                                              persona_docs["lena-po"].get("identity", {}).get("peer_pin", ""))
                     if artifact != recomputed or found.get("value") != recomputed:
                         fail(beat_id, f"{label} {persona}/{key}: the screen shows {str(artifact)[:60]!r}, the retained consented samples give {str(recomputed)[:60]!r}")
                         continue

@@ -403,3 +403,40 @@ def test_retro_aggregate_counts_only_the_reply_that_answers_the_persons_retro_it
     _save(copy, "jun-dev", path, document)
     problems = J10.check_receipt(copy)
     assert any(p.startswith("FAIL res-retro:") and "aggregate_received_counts_equal_consented" in p for p in problems), problems
+
+
+def _retro_journals(copy: Path):
+    return {a: _persona(copy, a)[1]["journal"] for a in J10.ROSTER}
+
+
+def _lena_pin(copy: Path) -> str:
+    return _persona(copy, "lena-po")[1]["identity"]["peer_pin"]
+
+
+def test_live_retro_journals_give_a_nonempty_aggregate_through_the_scene_path(copy):
+    docs = _retro_journals(copy)
+    live = J10.retro_journals(lambda alias, kind: docs[alias].get(kind, []), J10.ROSTER)
+    received = J10.retro_expected(live, "received", _lena_pin(copy))
+    assert received and received == J10.retro_expected(docs, "received", _lena_pin(copy))
+    assert J10.retro_expected(live, "timing", _lena_pin(copy))
+
+
+def _aggregate_fails(copy):
+    problems = J10.check_receipt(copy)
+    assert any(p.startswith("FAIL res-retro:") and "aggregate_received_counts_equal_consented" in p for p in problems), problems
+
+
+@pytest.mark.parametrize("change", ["missing", "substituted"])
+def test_retro_binding_must_name_the_request_senders_peer(copy, change):
+    path, document = _persona(copy, "jun-dev")
+    rows = document["journal"]
+    item = next(e["address"]["item"] for e in rows["recipient_item_received"] if "J10-RETRO" in e["content"])
+    events = [e for e in rows["recipient_item_received"] if e["address"].get("item") == item] + \
+             [r for r in rows["recipient_item_replied"] if r["answers"] == item]
+    for e in events:
+        if change == "missing":
+            e["address"].pop("boundPeer", None)
+        else:
+            e["address"]["boundPeer"] = J10.peer_id_of(_persona(copy, "tom-dev")[1]["identity"]["peer_pin"])
+    _save(copy, "jun-dev", path, document)
+    _aggregate_fails(copy)
