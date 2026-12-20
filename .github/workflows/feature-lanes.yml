@@ -200,7 +200,7 @@ jobs:
           test "$os" = "Darwin"
           test "$arch" = "$EXPECTED_ARCH"
           # Intel may omit the OID entirely; Rosetta reports 1.
-          translated="$(sysctl -in sysctl.proc_translated 2>/dev/null)"
+          translated="$(sysctl -in sysctl.proc_translated 2>/dev/null || true)"
           test "${translated:-0}" = "0"
           host="$(rustc -vV | sed -n 's/^host: //p')"
           echo "rust host=$host"
