@@ -9,7 +9,6 @@
 //! [`QUIET`] on a signal that would otherwise fire.
 
 use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -62,7 +61,7 @@ impl crate::domain::ports::RoomJournalReader for NullJournal {
 /// A retry timer advanced by the test: every `sleep` records its delay and
 /// parks until a permit is released.
 struct ManualSleep {
-    requested: StdMutex<Vec<Duration>>,
+    requested: tokio::sync::Mutex<Vec<Duration>>,
     count: tokio::sync::watch::Sender<usize>,
     permits: tokio::sync::Semaphore,
     dropped: AtomicUsize,
@@ -81,7 +80,7 @@ impl Drop for SleepGuard<'_> {
 #[async_trait]
 impl RecoverySleep for ManualSleep {
     async fn sleep(&self, delay: Duration) {
-        self.requested.lock().unwrap().push(delay);
+        self.requested.lock().await.push(delay);
         self.count.send_modify(|count| *count += 1);
         let mut guard = SleepGuard(&self.dropped, false);
         self.permits.acquire().await.expect("open").forget();
@@ -92,7 +91,7 @@ impl RecoverySleep for ManualSleep {
 impl ManualSleep {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            requested: StdMutex::new(Vec::new()),
+            requested: tokio::sync::Mutex::new(Vec::new()),
             count: tokio::sync::watch::Sender::new(0),
             permits: tokio::sync::Semaphore::new(0),
             dropped: AtomicUsize::new(0),
@@ -103,8 +102,8 @@ impl ManualSleep {
         self.permits.add_permits(permits);
     }
 
-    fn delays(&self) -> Vec<Duration> {
-        self.requested.lock().unwrap().clone()
+    async fn delays(&self) -> Vec<Duration> {
+        self.requested.lock().await.clone()
     }
 
     async fn wait_sleeps(&self, count: usize) {
@@ -136,7 +135,7 @@ fn compose(
     let keys = tempfile::tempdir().expect("key dir");
     let egress = A2aEgress::compose_with_recovery_sleep(
         peers,
-        NodeTree::new(),
+        Default::default(),
         Arc::new(NullJournal),
         Arc::new(NullJournal),
         event_tx,
@@ -265,12 +264,15 @@ async fn assert_credential_rides_posts_only(
 
 /// Captures this thread's tracing output (spawned tasks of a current-thread
 /// test runtime included).
-#[derive(Clone, Default)]
-struct LogBuffer(Arc<StdMutex<Vec<u8>>>);
+#[derive(Clone)]
+struct LogBuffer {
+    tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>>,
+}
 
 impl std::io::Write for LogBuffer {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
+        let _ = self.tx.send(bytes.to_vec());
         Ok(bytes.len())
     }
 
@@ -289,7 +291,11 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
 
 impl LogBuffer {
     fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
-        let buffer = Self::default();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let buffer = Self {
+            tx,
+            rx: Arc::new(tokio::sync::Mutex::new(rx)),
+        };
         let guard = tracing::subscriber::set_default(
             tracing_subscriber::fmt()
                 .with_max_level(tracing::Level::TRACE)
@@ -300,8 +306,14 @@ impl LogBuffer {
         (buffer, guard)
     }
 
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    /// Everything logged since the previous call.
+    async fn text(&self) -> String {
+        let mut rx = self.rx.lock().await;
+        let mut out = Vec::new();
+        while let Ok(chunk) = rx.try_recv() {
+            out.extend_from_slice(&chunk);
+        }
+        String::from_utf8_lossy(&out).into_owned()
     }
 }
 
@@ -329,7 +341,7 @@ async fn df189_retries_follow_the_capped_schedule_then_stop_after_one_notificati
             "exactly one GET per due time"
         );
     }
-    assert_eq!(sleeper.delays(), expected);
+    assert_eq!(sleeper.delays().await, expected);
     no_event(&mut events);
 
     fixture.answer_card(CardAnswer::Served).await;
@@ -467,10 +479,7 @@ async fn df189_recovery_never_dials_another_origin_on_redirect() {
     // environment: the peer's `auth` names `PATH`. The positive control below
     // shows a POST does carry it, so its absence from discovery is meaningful.
     const KEY_VAR: &str = "PATH";
-    let sentinel = std::env::var(KEY_VAR)
-        .expect("PATH is set")
-        .trim()
-        .to_owned();
+    let sentinel = crate::infrastructure::utils::env_var_trimmed(KEY_VAR).expect("PATH is set");
     let sentinel = sentinel.as_str();
     let a = PeerFixture::plaintext().await;
     let b = PeerFixture::plaintext().await;
@@ -516,10 +525,7 @@ async fn df189_recovery_refuses_a_card_selecting_another_origin_endpoint() {
     // environment: the peer's `auth` names `PATH`. The positive control below
     // shows a POST does carry it, so its absence from discovery is meaningful.
     const KEY_VAR: &str = "PATH";
-    let sentinel = std::env::var(KEY_VAR)
-        .expect("PATH is set")
-        .trim()
-        .to_owned();
+    let sentinel = crate::infrastructure::utils::env_var_trimmed(KEY_VAR).expect("PATH is set");
     let sentinel = sentinel.as_str();
     let a = PeerFixture::plaintext().await;
     let b = PeerFixture::plaintext().await;
@@ -781,7 +787,7 @@ async fn df189_retry_logs_a_category_not_peer_controlled_text() {
     fixture.answer_card(CardAnswer::Raw(card.to_string())).await;
     sleeper.release(1);
     sleeper.wait_sleeps(2).await;
-    let text = logs.text();
+    let text = logs.text().await;
     assert!(text.contains("card-signature"), "control: {text}");
     assert!(!text.contains("df189-peer-sentinel-alg"), "{text}");
 }
@@ -799,7 +805,7 @@ async fn df189_an_unloadable_anchor_is_logged_as_terminal() {
     );
     boot_settled(&egress, "pa").await;
     assert!(sleeper.stays_at(0).await);
-    let text = logs.text();
+    let text = logs.text().await;
     assert!(
         text.contains("repair the configured anchor and restart"),
         "{text}"
@@ -868,7 +874,7 @@ async fn df189_first_failure_logs_a_category_not_peer_controlled_text() {
     );
     boot_settled(&egress, "pa").await;
     sleeper.wait_sleeps(1).await;
-    let text = logs.text();
+    let text = logs.text().await;
     assert!(text.contains("card-signature"), "control: {text}");
     assert!(!text.contains("df189-boot-sentinel-alg"), "{text}");
 }
