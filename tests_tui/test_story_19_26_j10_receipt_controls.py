@@ -298,15 +298,17 @@ def test_painted_claim_without_a_designated_screen_is_rejected(copy):
     assert any("act4-status" in p and "pinned kind, predicate or derivation" in p for p in J10.check_receipt(copy))
 
 
-def _rows(*lines):
-    return ["\n".join("\u2502\u2502 " + line for line in lines)]
+def _rows(*lines, width=None):
+    """A painted quote frame: rows padded to the body width and closed by the right border."""
+    width = width or max(len(line) for line in lines)
+    return ["\n".join("\u2502\u2502 " + line.ljust(width) + "\u2502" for line in lines)]
 
 
 def test_preview_with_an_extra_quoted_row_is_not_the_approved_body():
     body = "line one\nline two wraps\nacross rows"
     assert J10.reviewed_matches(_rows("line one", "line two wraps", "across rows"), body)
     assert not J10.reviewed_matches(_rows("Do not approve", "line one", "line two wraps", "across rows"), body)
-    assert J10.reviewed_matches(_rows("line one", "line two") + _rows("line two", "wraps", "across rows"), body)
+    assert J10.reviewed_matches(_rows("line one", "line two", width=14) + _rows("line two", "wraps", "across rows", width=14), body)
 
 
 def test_policy_decision_must_join_the_delivered_task(copy):
@@ -382,3 +384,85 @@ def test_minimal_member_entry_with_a_state_word_is_rejected(copy):
     screen.write_text(text.replace("shares minimal)", "shares minimal) State: received", 1))
     problems = J10.check_receipt(copy)
     assert any(p.startswith("FAIL act4-status:") and "withheld_state_not_painted_in_minimal_members_entry" in p for p in problems), problems
+
+
+def test_word_split_across_padded_rows_is_not_a_full_width_wrap():
+    # The Act 4 80-column frame: the first row stops short of the right border, so `st`/`ories?` is two words, not one.
+    body = "what is your status on your stories?"
+    assert not J10.reviewed_matches(_rows("what is your status on your st", "ories?", width=76), body)
+    assert J10.reviewed_matches(_rows("what is your status on your st", "ories?", width=30), body)
+    full = "J10-CONFLICT-BYTES Nina's design update shows the card before the row is sav"
+    assert J10.reviewed_matches(_rows(full, "ed.", width=len(full)), full + "ed.")
+
+
+def test_retro_aggregate_counts_only_the_reply_that_answers_the_persons_retro_item(copy):
+    path, document = _persona(copy, "jun-dev")
+    for r in document["journal"]["recipient_item_replied"]:
+        if r.get("kind") == {"type": "retro"}:
+            r["answers"] = "ri_someOtherItem"
+    _save(copy, "jun-dev", path, document)
+    problems = J10.check_receipt(copy)
+    assert any(p.startswith("FAIL res-retro:") and "aggregate_received_counts_equal_consented" in p for p in problems), problems
+
+
+def _retro_journals(copy: Path):
+    return {a: _persona(copy, a)[1]["journal"] for a in J10.ROSTER}
+
+
+def _lena_pin(copy: Path) -> str:
+    return _persona(copy, "lena-po")[1]["identity"]["peer_pin"]
+
+
+def test_live_retro_journals_give_a_nonempty_aggregate_through_the_scene_path(copy):
+    docs = _retro_journals(copy)
+    live = J10.retro_journals(lambda alias, kind: docs[alias].get(kind, []), J10.ROSTER)
+    received = J10.retro_expected(live, "received", _lena_pin(copy))
+    assert received and received == J10.retro_expected(docs, "received", _lena_pin(copy))
+    assert J10.retro_expected(live, "timing", _lena_pin(copy))
+
+
+def _aggregate_fails(copy):
+    problems = J10.check_receipt(copy)
+    assert any(p.startswith("FAIL res-retro:") and "aggregate_received_counts_equal_consented" in p for p in problems), problems
+
+
+@pytest.mark.parametrize("change", ["missing", "substituted"])
+def test_retro_binding_must_name_the_request_senders_peer(copy, change):
+    path, document = _persona(copy, "jun-dev")
+    rows = document["journal"]
+    item = next(e["address"]["item"] for e in rows["recipient_item_received"] if "J10-RETRO" in e["content"])
+    events = [e for e in rows["recipient_item_received"] if e["address"].get("item") == item] + \
+             [r for r in rows["recipient_item_replied"] if r["answers"] == item]
+    for e in events:
+        if change == "missing":
+            e["address"].pop("boundPeer", None)
+        else:
+            e["address"]["boundPeer"] = J10.peer_id_of(_persona(copy, "tom-dev")[1]["identity"]["peer_pin"])
+    _save(copy, "jun-dev", path, document)
+    _aggregate_fails(copy)
+
+
+def test_misbound_reply_cannot_be_hidden_by_a_board_that_omits_its_share(copy):
+    path, document = _persona(copy, "nina-ux")
+    item = next(e["address"]["item"] for e in document["journal"]["recipient_item_received"] if "J10-RETRO" in e["content"])
+    for r in document["journal"]["recipient_item_replied"]:
+        if r["answers"] == item:
+            r["address"]["boundPeer"] = J10.peer_id_of(_persona(copy, "tom-dev")[1]["identity"]["peer_pin"])
+    _save(copy, "nina-ux", path, document)
+    # The board and Lena's recorded witnesses consistently leave Nina's two assignments and one acknowledgement out.
+    screen = copy / "screens/lena-po/res-board-bottom.screen.txt"
+    text = screen.read_text()
+    assert "story_assignment 7" in text and "4 acknowledgements" in text
+    screen.write_text(text.replace("story_assignment 7", "story_assignment 5").replace("4 acknowledgements", "3 acknowledgements"))
+    lpath, lena = _persona(copy, "lena-po")
+    for w in lena["beats"]["res-retro"]["witnesses"]:
+        if w["key"] == "aggregate_received_counts_equal_consented":
+            w["value"]["story_assignment"] = 5
+            w["expect"]["arg"]["story_assignment"] = 5
+        if w["key"] == "aggregate_ack_time_summary_equals_consented":
+            w["value"][1] = 3
+            w["expect"]["arg"][1] = 3
+    _save(copy, "lena-po", lpath, lena)
+    problems = J10.check_receipt(copy)
+    assert any(p.startswith("FAIL res-retro:") and "nina-ux" in p and "missing or misbound" in p for p in problems), problems
+    assert not any("the screen shows" in p for p in problems), problems

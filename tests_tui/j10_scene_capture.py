@@ -532,12 +532,19 @@ def quoted_rows(screen: str) -> list[str]:
     return [line[2:].rstrip().rstrip("│").strip() for line in screen.splitlines() if line.startswith("││")]
 
 
+def body_width(screens: list[str]) -> int:
+    """Physical text columns of the quoted rows: the span between the `││ ` margin and the right border, measured
+    from the painted frame itself (0 when no row shows a right border, so no word split can be vouched for)."""
+    return max((len(line) - 4 for screen in screens for line in screen.splitlines()
+                if line.startswith("││") and line.endswith("│")), default=0)
+
+
 def reviewed_matches(screens: list[str], body: str) -> bool:
     """The quoted review rows, in order, spell the approved body. Terminal wrapping may drop one space at a row
-    break or split a word only where the row is full width; spaces inside rows must match exactly."""
+    break or split a word only where the row is filled to the right body border; spaces inside rows must match."""
     rows_ = merge_pages([quoted_rows(screen) for screen in screens])
     expected = " ".join(body.split())
-    width = max((len(r) for r in rows_), default=0)
+    width = body_width(screens)
     pos = 0
     for index, row in enumerate(rows_):
         if not row:
@@ -548,7 +555,7 @@ def reviewed_matches(screens: list[str], body: str) -> bool:
         if index + 1 < len(rows_):
             if expected[pos:pos + 1] == " ":
                 pos += 1
-            elif len(row) < width - 2:
+            elif len(row) != width:
                 return False   # a word may be split only by a full-width row
     return pos == len(expected)
 
@@ -557,10 +564,41 @@ def viewed_ids(text: str) -> list[str]:
     return re.findall(r"/team view (ri_[A-Za-z0-9_-]+)", text)
 
 
-def retro_expected(journals: dict, what: str):
-    """What the aggregate must show, recomputed from every retained retro reply (a decline carries no samples)."""
-    contributions = [r.get("retro") or {} for rows_ in journals.values() for r in rows_.get("recipient_item_replied", [])
-                     if r.get("kind") == {"type": "retro"}]
+def retro_journals(events, aliases) -> dict:
+    """The live journals `retro_expected` joins over: the arrival of each retro request and the replies answering it."""
+    return {a: {kind: events(a, kind) for kind in ("recipient_item_received", "recipient_item_replied")} for a in aliases}
+
+
+RETRO_ADDRESSED = ("jun-dev", "nina-ux", "yuki-dev", "sami-qa")
+
+
+def retro_contributions(journals: dict, sender_pin: str):
+    """(contributions, problems): each addressed participant must hold the Lena-bound J10-RETRO request and exactly one
+    Lena-bound, human-decided retro reply answering it; a missing or misbound one is a problem naming the participant."""
+    sender = peer_id_of(sender_pin)
+    contributions, problems = [], []
+    for alias in RETRO_ADDRESSED:
+        rows_ = journals.get(alias, {})
+        arrivals = [a for a in rows_.get("recipient_item_received", [])
+                    if RETRO_MARK in a.get("content", "") and a.get("message_type") == "retro_request"
+                    and a["address"].get("boundPeer") == sender]
+        if len(arrivals) != 1:
+            problems.append(f"{alias} holds {len(arrivals)} retro requests bound to the sender, not exactly one")
+            continue
+        item = arrivals[0]["address"]["item"]
+        replies = [r for r in rows_.get("recipient_item_replied", [])
+                   if r.get("answers") == item and r.get("kind") == {"type": "retro"}
+                   and r.get("send_authorization") == "human-decided" and r["address"].get("boundPeer") == sender]
+        if len(replies) != 1:
+            problems.append(f"{alias} has {len(replies)} sender-bound, human-decided retro replies to its request, not exactly one")
+            continue
+        contributions.append(replies[0].get("retro") or {})
+    return contributions, problems
+
+
+def retro_expected(journals: dict, what: str, sender_pin: str):
+    """What the aggregate must show: the contributions of the required bound replies (a decline carries no samples)."""
+    contributions, _ = retro_contributions(journals, sender_pin)
     if what == "received":
         total: dict = {}
         for c in contributions:
@@ -1407,14 +1445,16 @@ class Scene:
         extra_fields = {k for a in ("jun-dev", "nina-ux", "yuki-dev") for k in shares[a]["retro"]} - {"received", "replyTimes", "ackTimes"}
         want_timing = None if not times else [retro_duration(times[(len(times) - 1) // 2]), len(times)]
         region = parsed["region"]
-        live = {a: {"recipient_item_replied": w.events(a, "recipient_item_replied")} for a in ROSTER}
+        live = retro_journals(w.events, ROSTER)
+        _, retro_problems = retro_contributions(live, w.pins["lena-po"])
+        assert not retro_problems, f"required retro replies missing or misbound: {retro_problems}"
         assert not extra_fields, f"unmodelled consented fields: {extra_fields}"
         rec.w("res-retro", "lena-po", "aggregate_received_counts_equal_consented", "painted", parsed["received"],
-              {"op": "equals", "arg": retro_expected(live, "received")}, [shot], derive={"retro_parse": "received", "against": "received"})
+              {"op": "equals", "arg": retro_expected(live, "received", w.pins["lena-po"])}, [shot], derive={"retro_parse": "received", "against": "received"})
         rec.w("res-retro", "lena-po", "aggregate_reply_time_summary_equals_consented", "painted", parsed["timing"],
-              {"op": "equals", "arg": retro_expected(live, "timing")}, [shot], derive={"retro_parse": "timing", "against": "timing"})
+              {"op": "equals", "arg": retro_expected(live, "timing", w.pins["lena-po"])}, [shot], derive={"retro_parse": "timing", "against": "timing"})
         rec.w("res-retro", "lena-po", "aggregate_ack_time_summary_equals_consented", "painted", parsed["ack"],
-              {"op": "equals", "arg": retro_expected(live, "ack")}, [shot], derive={"retro_parse": "ack", "against": "ack"})
+              {"op": "equals", "arg": retro_expected(live, "ack", w.pins["lena-po"])}, [shot], derive={"retro_parse": "ack", "against": "ack"})
         rec.w("res-retro", "lena-po", "report_region_has_no_extra_fields", "painted", parsed["leftover"],
               {"op": "equals", "arg": RETRO_FOOTER}, [shot], derive={"retro_parse": "leftover"})
         for alias in ROSTER:
@@ -1803,7 +1843,13 @@ def check_receipt(directory: Path) -> list[str]:
                     fail(beat_id, f"{label} {persona}/{key}: the retained board shows {str(artifact)[:60]!r}, not the recorded value")
                     continue
                 if (pin.get("derive") or {}).get("against"):
-                    recomputed = retro_expected({a: d.get("journal", {}) for a, d in persona_docs.items()}, pin["derive"]["against"])
+                    retro_pin = persona_docs["lena-po"].get("identity", {}).get("peer_pin", "")
+                    retro_rows = {a: d.get("journal", {}) for a, d in persona_docs.items()}
+                    _, retro_problems = retro_contributions(retro_rows, retro_pin)
+                    if retro_problems:
+                        fail(beat_id, f"{label} {persona}/{key}: required retro reply missing or misbound: {'; '.join(retro_problems)}")
+                        continue
+                    recomputed = retro_expected(retro_rows, pin["derive"]["against"], retro_pin)
                     if artifact != recomputed or found.get("value") != recomputed:
                         fail(beat_id, f"{label} {persona}/{key}: the screen shows {str(artifact)[:60]!r}, the retained consented samples give {str(recomputed)[:60]!r}")
                         continue
