@@ -10,6 +10,15 @@ use crate::adapters::tui::widgets::chat_pane::virtual_scroll::offset_to_message_
 use crate::adapters::tui::widgets::model_selector::humanize_ctx;
 use crate::domain::models::{ActiveProfileSnapshot, PermissionMode, StatusState, UsageInfo};
 use crate::infrastructure::clock_util::now_unix;
+use unicode_segmentation::UnicodeSegmentation as _;
+
+/// Cells the painter spends on `text`: Ratatui's `Paragraph` places one grapheme at a time,
+/// so the total is the sum of per-grapheme widths (what `geom::clip` also budgets), which can
+/// exceed the whole-string width for mixed-script runs (Arabic lam-alef pairs, for one). Every
+/// width the left row is laid out with must be this one, or prediction and paint drift apart.
+fn painted(text: &str) -> usize {
+    text.graphemes(true).map(geom::cells).sum()
+}
 
 /// Render the status bar with model name, current status, scroll position, and permission mode.
 // Covers: FR38, UX-DR76, UX-DR93
@@ -360,7 +369,7 @@ pub fn render(
 
     let (mut left_width, mut model_width) = (0, 0);
     for (index, span) in left_spans.iter().enumerate() {
-        let width = geom::cells(&span.content);
+        let width = painted(&span.content);
         left_width += width;
         if index == model_span_index {
             model_width = width;
@@ -404,7 +413,7 @@ pub fn render(
             // The renderer's own clip, measured: a prefix can be narrower than its budget.
             let budget = width.saturating_sub(rest + inspect);
             let kept = if model > budget {
-                geom::cells(geom::clip(&model_label, budget))
+                painted(geom::clip(&model_label, budget))
             } else {
                 model
             };
@@ -416,11 +425,11 @@ pub fn render(
                 && left + badge_cells + if hint { 1 + hint_cells } else { 0 } <= bar;
             (tail, badge)
         };
-        let marker_cells = geom::cells(&left_spans[index - 1].content);
-        let current_cells = geom::cells(&left_spans[index].content);
+        let marker_cells = painted(&left_spans[index - 1].content);
+        let current_cells = painted(&left_spans[index].content);
         let others = left_spans
             .iter()
-            .map(|span| geom::cells(&span.content))
+            .map(|span| painted(&span.content))
             .sum::<usize>()
             - marker_cells
             - current_cells;
@@ -433,7 +442,7 @@ pub fn render(
                 (!protected.0 || now.0) && (!protected.1 || now.1)
             }
         };
-        let compact_cells = geom::cells(&compact);
+        let compact_cells = painted(&compact);
         let (form, chip_cells) = if keeps(marker_cells + current_cells) {
             (None, current_cells)
         } else if keeps(marker_cells + compact_cells) {
@@ -459,18 +468,18 @@ pub fn render(
     if let Some(index) = attached_role_span {
         let core_width = left_spans[..optional_start]
             .iter()
-            .map(|span| geom::cells(&span.content))
+            .map(|span| painted(&span.content))
             .sum::<usize>()
-            + geom::cells(&left_spans[optional_end].content)
-            + geom::cells(&left_spans[optional_end + 1].content);
+            + painted(&left_spans[optional_end].content)
+            + painted(&left_spans[optional_end + 1].content);
         let deficit =
             (core_width - model_width + reserved_width).saturating_sub(usize::from(area.width));
         if deficit > 0 {
-            let old_width = geom::cells(&left_spans[index].content);
+            let old_width = painted(&left_spans[index].content);
             let budget = old_width.saturating_sub(deficit).max("read-only".len());
             left_spans[index].content =
                 geom::ellipsize("read-only — another client holds write", budget, "…");
-            left_width -= old_width - geom::cells(&left_spans[index].content);
+            left_width -= old_width - painted(&left_spans[index].content);
         }
     }
     // If context/budget details alone would crowd state/counters, let them
@@ -487,20 +496,20 @@ pub fn render(
         let bound = fact.split(" —").next().unwrap_or(fact);
         let core_width = left_spans[..optional_start]
             .iter()
-            .map(|span| geom::cells(&span.content))
+            .map(|span| painted(&span.content))
             .sum::<usize>()
-            + geom::cells(sep)
-            + geom::cells(bound);
+            + painted(sep)
+            + painted(bound);
         let deficit =
             (core_width - model_width + reserved_width).saturating_sub(usize::from(area.width));
         if deficit > 0 {
-            let old_width = geom::cells(&left_spans[index].content);
+            let old_width = painted(&left_spans[index].content);
             let title = left_spans[index].content.to_string();
             left_spans[index].content =
                 geom::ellipsize(&title, old_width.saturating_sub(deficit), "…")
                     .into_owned()
                     .into();
-            left_width -= old_width - geom::cells(&left_spans[index].content);
+            left_width -= old_width - painted(&left_spans[index].content);
         }
     }
     // A focused tool has no Stage marker in this slice: fit its compact,
@@ -519,7 +528,7 @@ pub fn render(
         let label = left_spans[model_span_index].content.to_mut();
         let end = geom::clip(label, model_budget).len();
         label.truncate(end);
-        left_width -= model_width - geom::cells(label);
+        left_width -= model_width - painted(label);
     }
     let required_width = left_width + reserved_width + inspect_width;
     // Key hints yield whole before state, tokens, mode/host, log or decision
@@ -1960,7 +1969,7 @@ mod tests {
     /// One status row of `width` cells with a model name of `model_len` cells.
     fn draw_fit(
         width: u16,
-        unit: &str,
+        model: &dyn Fn(usize) -> String,
         model_len: usize,
         hint: Option<&str>,
         unseen: u64,
@@ -1968,7 +1977,7 @@ mod tests {
     ) -> String {
         let mut t = Terminal::new(TestBackend::new(width, 1)).unwrap();
         let theme = Theme::dark();
-        let model = unit.repeat(model_len);
+        let model = model(model_len);
         let badges = NoticeBadges {
             unseen,
             ..effort.unwrap_or_default()
@@ -2018,7 +2027,7 @@ mod tests {
     /// the tail and the badge and the chip row painted `form`.
     fn chip_priority_sweep(
         width: u16,
-        unit: &str,
+        model: &dyn Fn(usize) -> String,
         hint: Option<&str>,
         unseen: u64,
         form: &str,
@@ -2027,8 +2036,8 @@ mod tests {
         let chip = effort_chip(Reasoning::Effort(Effort::High));
         let (mut chipped, mut badge_only) = (Vec::new(), Vec::new());
         for len in 1..usize::from(width) {
-            let bare = draw_fit(width, unit, len, hint, unseen, None);
-            let with = draw_fit(width, unit, len, hint, unseen, Some(chip));
+            let bare = draw_fit(width, model, len, hint, unseen, None);
+            let with = draw_fit(width, model, len, hint, unseen, Some(chip));
             let (tail, badge) = (bare.contains("^X menu"), bare.contains("Log !"));
             assert!(
                 !tail || with.contains("^X menu"),
@@ -2038,19 +2047,17 @@ mod tests {
                 !badge || with.contains("Log !"),
                 "{width} {hint:?} {unseen} len {len}: chip cost the badge\n{bare}\n{with}"
             );
-            // Where `geom` and the buffer disagree on a glyph's width (a lam-alef ligature is one
-            // cell to `geom`, two to the buffer's per-char count) the paint clip, not the fit,
-            // cuts the row; that is outside this fit and not checked here.
-            let buffer_cells: usize = unit
-                .chars()
-                .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0))
-                .sum();
-            let painted = with.contains("effort") && geom::cells(unit) == buffer_cells;
+            let painted = with.contains("effort");
             assert!(
                 !painted
                     || with.contains(" │ effort H? │")
                     || with.contains("effort high selected, unverified"),
                 "{width} len {len}: a half-clipped chip\n{with}"
+            );
+            // The status fact outranks every optional segment: a chip never costs the row it.
+            assert!(
+                !bare.contains("Ready") || with.contains("Ready"),
+                "{width} {hint:?} {unseen} len {len}: chip cost the status\n{bare}\n{with}"
             );
             if tail && badge && with.contains(form) {
                 chipped.push(len);
@@ -2068,8 +2075,8 @@ mod tests {
         let inspect = crate::adapters::tui::keymap::render_tips::inspect_tip().unwrap();
         for hint in [None, Some(inspect.as_str()), Some("^X d detach · i type")] {
             for unseen in [0, 1] {
-                chip_priority_sweep(80, "m", hint, unseen, "effort H?");
-                chip_priority_sweep(120, "m", hint, unseen, "effort H?");
+                chip_priority_sweep(80, &|n| "m".repeat(n), hint, unseen, "effort H?");
+                chip_priority_sweep(120, &|n| "m".repeat(n), hint, unseen, "effort H?");
             }
         }
     }
@@ -2082,8 +2089,27 @@ mod tests {
         for unit in ["لا", "界", "e\u{301}", "👨\u{200d}👩"] {
             for width in [36, 44, 80, 120] {
                 for unseen in [0, 1] {
-                    chip_priority_sweep(width, unit, None, unseen, "effort H?");
+                    chip_priority_sweep(width, &|n| unit.repeat(n), None, unseen, "effort H?");
                 }
+            }
+        }
+    }
+
+    /// Ratatui paints one grapheme at a time, so a mixed-script model (Arabic lam-alef pairs
+    /// are one cell as a string but two as graphemes) consumes more cells than its string
+    /// width. At 120 columns `لا`×10 + `m`×59 with a spelled-out chip used to leave the paint
+    /// 10 cells short: the predictor admitted the wide chip and the tail, and ` │ Ready` was cut.
+    #[test]
+    fn story22_2_the_chip_fit_uses_the_painters_grapheme_cell_accounting() {
+        use crate::domain::models::reasoning::{Effort, Reasoning};
+        let mixed = |n: usize| "لا".repeat(n.min(10)) + &"m".repeat(n.saturating_sub(10));
+        let chip = effort_chip(Reasoning::Effort(Effort::High));
+        let row = draw_fit(120, &mixed, 69, None, 0, Some(chip));
+        assert!(row.contains("Ready"), "{row}");
+        assert!(row.trim_end().ends_with("^X menu"), "{row}");
+        for width in [60, 80, 120] {
+            for unseen in [0, 1] {
+                chip_priority_sweep(width, &mixed, None, unseen, "effort H?");
             }
         }
     }
@@ -2093,9 +2119,15 @@ mod tests {
     /// of dropping them (or clipping the model).
     #[test]
     fn story22_2_a_wide_chip_that_would_cost_the_tail_falls_back_to_the_compact_code() {
-        let (compact, _) = chip_priority_sweep(120, "m", None, 1, " │ effort H? │");
+        let (compact, _) = chip_priority_sweep(120, &|n| "m".repeat(n), None, 1, " │ effort H? │");
         assert!(!compact.is_empty(), "no compact fallback row at 120");
-        let (wide, _) = chip_priority_sweep(120, "m", None, 1, "effort high selected, unverified");
+        let (wide, _) = chip_priority_sweep(
+            120,
+            &|n| "m".repeat(n),
+            None,
+            1,
+            "effort high selected, unverified",
+        );
         assert!(
             !wide.is_empty(),
             "the wide chip must still show where there is room"
@@ -2111,8 +2143,10 @@ mod tests {
     #[test]
     fn story22_2_the_chip_budget_includes_the_inspect_hint() {
         let inspect = crate::adapters::tui::keymap::render_tips::inspect_tip().unwrap();
-        let (chipped, _) = chip_priority_sweep(80, "m", Some(&inspect), 1, "effort H?");
-        let (tight, _) = chip_priority_sweep(80, "m", Some(&inspect), 1, "[Enter] Inspect");
+        let (chipped, _) =
+            chip_priority_sweep(80, &|n| "m".repeat(n), Some(&inspect), 1, "effort H?");
+        let (tight, _) =
+            chip_priority_sweep(80, &|n| "m".repeat(n), Some(&inspect), 1, "[Enter] Inspect");
         assert!(!tight.is_empty(), "hint, tail and badge never fit at 80");
         assert!(
             !chipped.is_empty(),
@@ -2123,7 +2157,7 @@ mod tests {
     /// When only the badge fits beside the row (the tail cannot), the chip yields to the badge.
     #[test]
     fn story22_2_a_badge_only_row_keeps_its_badge_over_the_chip() {
-        let (_, badge_only) = chip_priority_sweep(80, "m", None, 1, "effort H?");
+        let (_, badge_only) = chip_priority_sweep(80, &|n| "m".repeat(n), None, 1, "effort H?");
         assert!(!badge_only.is_empty(), "no badge-only boundary row at 80");
     }
 

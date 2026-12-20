@@ -1329,20 +1329,104 @@ pub enum FrameError {
 
 /// Write one length-delimited JSON frame. `u32` big-endian length prefix + body,
 /// then flush. Rejects an over-cap body before writing.
+///
+/// The prefix and body are assembled in one buffer and emitted by a single
+/// `write_all`, so a short write continues the same buffer and a failure leaves
+/// the caller one decision: retire the connection. Never retry a failed frame
+/// from zero on the same half — its prefix may already be on the wire.
 pub async fn write_frame<W, F>(w: &mut W, frame: &F) -> Result<(), FrameError>
 where
     W: AsyncWriteExt + Unpin,
     F: Serialize,
 {
-    let body = serde_json::to_vec(frame)?;
-    let len = body.len();
+    let mut buf = vec![0u8; 4];
+    serde_json::to_writer(&mut buf, frame)?;
+    let len = buf.len() - 4;
     if len > MAX_FRAME_BYTES as usize {
         return Err(FrameError::TooLarge(len as u32, MAX_FRAME_BYTES));
     }
-    w.write_all(&(len as u32).to_be_bytes()).await?;
-    w.write_all(&body).await?;
+    buf[..4].copy_from_slice(&(len as u32).to_be_bytes());
+    w.write_all(&buf).await?;
     w.flush().await?;
     Ok(())
+}
+
+/// Resumable decoder for length-delimited JSON frames.
+///
+/// A bare [`read_frame`] future owns its progress: dropping it (for example when
+/// another `select!` branch wins) discards bytes already consumed and the next
+/// read would take a body byte for a length prefix. `FrameReader` keeps that
+/// progress in the struct, so [`FrameReader::read`] is cancel-safe: it may lose a
+/// `select!` race at any await point and the next call resumes at the same byte.
+///
+/// It never reads past the end of the current frame, so a one-shot caller can
+/// hand the stream to another reader afterwards. A framing error (zero length,
+/// over-cap length) is sticky: later calls repeat it without consuming more
+/// bytes. An undecodable JSON body is consumed whole and the next call starts at
+/// the next frame.
+#[derive(Debug, Default)]
+pub struct FrameReader {
+    header: [u8; 4],
+    header_filled: usize,
+    body: Option<Vec<u8>>,
+    body_filled: usize,
+}
+
+impl FrameReader {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Read the next frame. `Ok(None)` is a clean EOF at a frame boundary.
+    ///
+    /// Cancel-safe: every await is a single `AsyncRead::read` whose result is
+    /// recorded before the next await.
+    pub async fn read<R, F>(&mut self, r: &mut R) -> Result<Option<F>, FrameError>
+    where
+        R: AsyncReadExt + Unpin,
+        F: DeserializeOwned,
+    {
+        loop {
+            if self.body.is_none() {
+                if self.header_filled < self.header.len() {
+                    let n = r
+                        .read(&mut self.header[self.header_filled..])
+                        .await
+                        .map_err(FrameError::Io)?;
+                    if n == 0 {
+                        if self.header_filled == 0 {
+                            return Ok(None); // clean EOF at frame boundary
+                        }
+                        return Err(FrameError::Io(std::io::ErrorKind::UnexpectedEof.into()));
+                    }
+                    self.header_filled += n;
+                    continue;
+                }
+                let len = u32::from_be_bytes(self.header);
+                if len == 0 {
+                    return Err(FrameError::Malformed("zero-length frame".into()));
+                }
+                if len > MAX_FRAME_BYTES {
+                    return Err(FrameError::TooLarge(len, MAX_FRAME_BYTES));
+                }
+                self.body = Some(vec![0u8; len as usize]);
+                self.body_filled = 0;
+            }
+            let body = self.body.as_mut().expect("body allocated above");
+            if self.body_filled < body.len() {
+                let n = r.read(&mut body[self.body_filled..]).await?;
+                if n == 0 {
+                    return Err(FrameError::Io(std::io::ErrorKind::UnexpectedEof.into()));
+                }
+                self.body_filled += n;
+                continue;
+            }
+            let body = self.body.take().expect("body complete");
+            self.header_filled = 0;
+            self.body_filled = 0;
+            return Ok(Some(serde_json::from_slice(&body)?));
+        }
+    }
 }
 
 /// Read one length-delimited JSON frame.
@@ -1350,36 +1434,16 @@ where
 /// Returns `Ok(None)` on a **clean** EOF at a frame boundary (the peer closed the
 /// connection) so a read loop can `while let Some(frame) = read_frame(..)?`.
 /// Rejects an over-cap length prefix before allocating.
+///
+/// **Not cancel-safe**: dropping the future loses consumed bytes. Use it only
+/// where nothing can win a race against it; a `select!` branch must hold a
+/// [`FrameReader`] outside the loop instead.
 pub async fn read_frame<R, F>(r: &mut R) -> Result<Option<F>, FrameError>
 where
     R: AsyncReadExt + Unpin,
     F: DeserializeOwned,
 {
-    // Read length prefix: distinguish clean EOF (zero bytes) from truncated
-    // frame (partial header) by probing the first byte.
-    let mut len_buf = [0u8; 4];
-    match r.read(&mut len_buf[..1]).await {
-        Ok(0) => return Ok(None), // clean EOF at frame boundary
-        Ok(1) => {
-            // At least one byte arrived — commit to reading the rest.
-            r.read_exact(&mut len_buf[1..])
-                .await
-                .map_err(FrameError::Io)?;
-        }
-        Ok(_) => unreachable!("read(..1) returned > 1"),
-        Err(e) => return Err(FrameError::Io(e)),
-    }
-    let len = u32::from_be_bytes(len_buf);
-    if len == 0 {
-        return Err(FrameError::Malformed("zero-length frame".into()));
-    }
-    if len > MAX_FRAME_BYTES {
-        return Err(FrameError::TooLarge(len, MAX_FRAME_BYTES));
-    }
-    let mut body = vec![0u8; len as usize];
-    r.read_exact(&mut body).await?;
-    let frame = serde_json::from_slice(&body)?;
-    Ok(Some(frame))
+    FrameReader::new().read(r).await
 }
 
 /// Client-side challenge-response for the attach handshake.
@@ -1431,6 +1495,66 @@ where
         },
     )
     .await
+}
+
+/// Test sink for the write side: accepts at most `chunk` bytes per `poll_write`
+/// and, once `fail_after` bytes were accepted, fails every write.
+#[cfg(test)]
+pub(crate) mod test_sink {
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::AsyncWrite;
+
+    pub(crate) struct ShortSink {
+        pub(crate) bytes: Vec<u8>,
+        pub(crate) chunk: usize,
+        pub(crate) fail_after: Option<usize>,
+        pub(crate) calls_after_failure: usize,
+        failed: bool,
+    }
+
+    impl ShortSink {
+        pub(crate) fn new(chunk: usize, fail_after: Option<usize>) -> Self {
+            Self {
+                bytes: Vec::new(),
+                chunk,
+                fail_after,
+                calls_after_failure: 0,
+                failed: false,
+            }
+        }
+    }
+
+    impl AsyncWrite for ShortSink {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = &mut *self;
+            if this.failed {
+                this.calls_after_failure += 1;
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            let room = this
+                .fail_after
+                .map_or(usize::MAX, |limit| limit - this.bytes.len());
+            if room == 0 {
+                this.failed = true;
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            let n = buf.len().min(this.chunk).min(room);
+            this.bytes.extend_from_slice(&buf[..n]);
+            Poll::Ready(Ok(n))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2470,5 +2594,85 @@ mod read_only_text_tests {
             ProtocolError::ReadOnly.to_string(),
             "this attachment is read-only; another client already has write access"
         );
+    }
+
+    /// Two producers feed one writer queue (the TUI shape) over a sink that takes
+    /// 3 bytes per write. Every frame must come out whole and in producer order.
+    #[tokio::test]
+    async fn afd_serialized_writes_survive_short_writes() {
+        use super::test_sink::ShortSink;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ClientFrame>();
+        let producers: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|who| {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    for i in 0..12 {
+                        let text = format!("{who}-{i}-{}", "x".repeat(i * 7));
+                        tx.send(ClientFrame::UserMessage {
+                            text,
+                            images: Vec::new(),
+                        })
+                        .unwrap();
+                        tokio::task::yield_now().await;
+                    }
+                })
+            })
+            .collect();
+        drop(tx);
+        for p in producers {
+            p.await.unwrap();
+        }
+        let mut sink = ShortSink::new(3, None);
+        while let Some(frame) = rx.recv().await {
+            write_frame(&mut sink, &frame).await.unwrap();
+        }
+        let mut reader = &sink.bytes[..];
+        let mut seen = Vec::new();
+        while let Some(frame) = read_frame::<_, ClientFrame>(&mut reader).await.unwrap() {
+            let ClientFrame::UserMessage { text, .. } = frame else {
+                panic!("unexpected frame");
+            };
+            seen.push(text);
+        }
+        for who in ["a", "b"] {
+            let mine: Vec<_> = seen.iter().filter(|t| t.starts_with(who)).collect();
+            assert_eq!(mine.len(), 12, "{who}: every frame decodes whole");
+            for (i, text) in mine.iter().enumerate() {
+                assert_eq!(**text, format!("{who}-{i}-{}", "x".repeat(i * 7)));
+            }
+        }
+        assert_eq!(seen.len(), 24);
+    }
+
+    /// A write that cannot finish reports the error; the bytes already accepted
+    /// are a strict prefix of the one encoded frame, and an over-cap body writes
+    /// nothing at all.
+    #[tokio::test]
+    async fn afd_failed_write_leaves_one_prefix_and_oversize_writes_nothing() {
+        use super::test_sink::ShortSink;
+        let frame = ClientFrame::UserMessage {
+            text: "y".repeat(40),
+            images: Vec::new(),
+        };
+        let mut whole = Vec::new();
+        write_frame(&mut whole, &frame).await.unwrap();
+        let mut sink = ShortSink::new(5, Some(9));
+        let err = write_frame(&mut sink, &frame).await.unwrap_err();
+        assert!(matches!(err, FrameError::Io(_)), "{err}");
+        assert_eq!(sink.bytes, whole[..9]);
+        assert_eq!(sink.calls_after_failure, 0);
+
+        let mut sink = ShortSink::new(5, None);
+        let big = ClientFrame::UserMessage {
+            text: "z".repeat(MAX_FRAME_BYTES as usize),
+            images: Vec::new(),
+        };
+        let err = write_frame(&mut sink, &big).await.unwrap_err();
+        assert!(
+            matches!(err, FrameError::TooLarge(_, MAX_FRAME_BYTES)),
+            "{err}"
+        );
+        assert!(sink.bytes.is_empty());
     }
 }

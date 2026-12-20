@@ -444,22 +444,18 @@ pub async fn run_attach(workspace: &Path) -> Result<()> {
         }
         // Drop `line_tx` → the async loop sees the channel close (Ctrl-D / EOF).
     });
-    while let Some(line) = line_rx.recv().await {
-        let frame = approvals.lock().await.stdin_frame(
-            line,
-            stdout_terminal_width(),
-            &mut std::io::stdout().lock(),
-        )?;
-        let Some(frame) = frame else {
-            continue;
-        };
-        if write_frame(&mut write_half, &frame).await.is_err() {
-            break;
-        }
+    // A failed write may have left a partial frame on the wire: retire the
+    // connection (no `Detach`, no further frame) and report the failure.
+    if let Err(e) = forward_lines(&mut line_rx, &approvals, &mut write_half).await {
+        reader.abort();
+        return Err(e);
     }
 
     // EOF (Ctrl-D) → detach cleanly.
-    let _ = write_frame(&mut write_half, &ClientFrame::Detach).await;
+    if let Err(e) = write_frame(&mut write_half, &ClientFrame::Detach).await {
+        reader.abort();
+        return Err(anyhow::Error::new(e).context("sending detach to the daemon"));
+    }
     match tokio::time::timeout(std::time::Duration::from_millis(100), &mut reader).await {
         Ok(Ok(Ok(()))) => {}
         Ok(Ok(Err(e))) => {
@@ -470,6 +466,34 @@ pub async fn run_attach(workspace: &Path) -> Result<()> {
     }
     reader.abort();
     println!("\n— detached —");
+    Ok(())
+}
+
+/// stdin lines → frames on the socket's write half, until stdin closes.
+///
+/// The first failed write ends the loop with its error: the failed frame may be
+/// partly on the wire, so nothing else (including `Detach`) is sent on this half.
+async fn forward_lines<W>(
+    line_rx: &mut tokio::sync::mpsc::Receiver<String>,
+    approvals: &Arc<Mutex<PlainApprovals>>,
+    write_half: &mut W,
+) -> Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    while let Some(line) = line_rx.recv().await {
+        let frame = approvals.lock().await.stdin_frame(
+            line,
+            stdout_terminal_width(),
+            &mut std::io::stdout().lock(),
+        )?;
+        let Some(frame) = frame else {
+            continue;
+        };
+        write_frame(write_half, &frame)
+            .await
+            .context("sending a frame to the daemon")?;
+    }
     Ok(())
 }
 
@@ -592,6 +616,36 @@ fn parse_approval_command(line: &str) -> Option<ClientFrame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first failed write retires the plain client's connection: the failed
+    /// frame is the last write attempted, no queued line follows it, and the error
+    /// reaches the caller (which then sends no `Detach`).
+    #[tokio::test]
+    async fn afd_partial_write_failure_retires_plain_client() {
+        use super::super::protocol::test_sink::ShortSink;
+        let approvals = Arc::new(Mutex::new(PlainApprovals::new(true)));
+        let (line_tx, mut line_rx) = tokio::sync::mpsc::channel::<String>(8);
+        line_tx.send("first line".into()).await.unwrap();
+        line_tx.send("second line".into()).await.unwrap();
+        drop(line_tx);
+        let mut sink = ShortSink::new(2, Some(6));
+        let err = forward_lines(&mut line_rx, &approvals, &mut sink)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("sending a frame"), "{err:#}");
+        assert_eq!(
+            sink.bytes.len(),
+            6,
+            "only the accepted prefix is on the wire"
+        );
+        let declared = u32::from_be_bytes(sink.bytes[..4].try_into().unwrap()) as usize;
+        assert!(declared > 2, "the cut is inside the first frame's body");
+        assert_eq!(sink.calls_after_failure, 0, "no write after the failure");
+        assert!(
+            line_rx.try_recv().is_ok(),
+            "the second line was never taken from the queue"
+        );
+    }
 
     #[test]
     fn parse_approval_commands_into_response_frames() {

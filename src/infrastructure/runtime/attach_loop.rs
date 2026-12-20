@@ -50,7 +50,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::adapters::daemon::protocol::{
-    AttachMode, AttachSnapshot, ClientFrame, ConnectionTier, DaemonFrame, FrameError,
+    AttachMode, AttachSnapshot, ClientFrame, ConnectionTier, DaemonFrame, FrameError, FrameReader,
     ProtocolError, answer_attach_challenge, read_frame, write_frame,
 };
 use crate::adapters::rap::{AgentSigner, IdentityKeyStore};
@@ -2278,6 +2278,12 @@ pub async fn run_attached(
     use futures::StreamExt;
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(120));
+    // One decoder for the whole session: a UI wake that wins the race against a
+    // half-delivered frame must not discard the bytes already consumed.
+    let mut frames = FrameReader::new();
+    // Set when the socket read fails (I/O, size or framing): the stream position
+    // is unknown, so the exit path must not send or read anything more.
+    let mut socket_lost = false;
     let loop_result: Result<()> = loop {
         // Story 19.25 `AC3` — a card that left takes its leave-out overlay.
         crate::adapters::tui::handlers::recipient_actions::prune_retro_left_out(
@@ -2305,49 +2311,49 @@ pub async fn run_attached(
             after_attached_draw(&mut state, drawn.is_ok());
         }
 
-        tokio::select! {
-            maybe_ev = events.next() => {
-                match maybe_ev {
-                    Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => {
-                        let mut key_ctx = attach_keys::KeyCtx {
-                            workspace,
-                            read_only,
-                            state: &mut state,
-                            conversation,
-                            streaming,
-                            frame_tx: &frame_tx,
-                            team_requests: &mut attached_team_requests,
-                            tab: &mut tab_render_state,
-                            view,
-                            interrupt: &attached_interrupt,
-                            driver: &driver,
-                            lifecycle: &mut lifecycle,
-                            session_manager: &mut session_manager,
-                            log_service: &log_service,
-                            chrome: &mut attached_chrome,
-                        };
-                        match attach_keys::handle_attached_key(&mut key_ctx, key).await {
-                            attach_keys::KeyFlow::Continue => {}
-                            attach_keys::KeyFlow::Detach | attach_keys::KeyFlow::Quit => break Ok(()),
-                        }
+        match next_wake(events.next(), tick.tick(), &mut frames, &mut read_half).await {
+            Wake::Input(maybe_ev) => match maybe_ev {
+                Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => {
+                    let mut key_ctx = attach_keys::KeyCtx {
+                        workspace,
+                        read_only,
+                        state: &mut state,
+                        conversation,
+                        streaming,
+                        frame_tx: &frame_tx,
+                        team_requests: &mut attached_team_requests,
+                        tab: &mut tab_render_state,
+                        view,
+                        interrupt: &attached_interrupt,
+                        driver: &driver,
+                        lifecycle: &mut lifecycle,
+                        session_manager: &mut session_manager,
+                        log_service: &log_service,
+                        chrome: &mut attached_chrome,
+                    };
+                    match attach_keys::handle_attached_key(&mut key_ctx, key).await {
+                        attach_keys::KeyFlow::Continue => {}
+                        attach_keys::KeyFlow::Detach | attach_keys::KeyFlow::Quit => break Ok(()),
                     }
-                    Some(Ok(Event::Paste(text))) => {
-                        let pending = false;
-                        attached_chrome.paste(&mut state, &text, pending, workspace).await;
-                    }
-                    Some(Ok(event @ Event::Mouse(_))) => {
-                        let _ = attach_keys::handle_attached_mouse(&mut state, view, &event);
-                    }
-                    Some(Ok(Event::Resize(w, h))) => {
-                        state.terminal_width = w;
-                        state.terminal_height = h;
-                    }
-                    Some(Ok(_)) => {}
-                    Some(Err(e)) => break Err(anyhow!("terminal input error: {e}")),
-                    None => break Ok(()),
                 }
-            }
-            frame = read_frame::<_, DaemonFrame>(&mut read_half) => {
+                Some(Ok(Event::Paste(text))) => {
+                    let pending = false;
+                    attached_chrome
+                        .paste(&mut state, &text, pending, workspace)
+                        .await;
+                }
+                Some(Ok(event @ Event::Mouse(_))) => {
+                    let _ = attach_keys::handle_attached_mouse(&mut state, view, &event);
+                }
+                Some(Ok(Event::Resize(w, h))) => {
+                    state.terminal_width = w;
+                    state.terminal_height = h;
+                }
+                Some(Ok(_)) => {}
+                Some(Err(e)) => break Err(anyhow!("terminal input error: {e}")),
+                None => break Ok(()),
+            },
+            Wake::Frame(frame) => {
                 match frame {
                         Ok(Some(DaemonFrame::PeerRowOperation(operation))) => {
                             let refresh_item = state.thread_inspector.as_ref().is_some_and(|inspector| {
@@ -2502,15 +2508,25 @@ pub async fn run_attached(
                     Err(FrameError::Json(e)) => {
                         tracing::warn!(error = %e, "attach: skipping undecodable frame (forward-compat)");
                     }
-                    Err(e) => break Err(anyhow!("attach socket read error: {e}")),
+                    Err(e) => {
+                        socket_lost = true;
+                        break Err(anyhow!("attach socket read error: {e}"));
+                    }
                 }
             }
-            _ = tick.tick() => {
+            Wake::Tick(_) => {
                 crate::adapters::tui::decision_queue::tick(&mut state);
                 log_awareness.tick(&mut state.log_awareness);
-                ticket_bridge.observe(&mut state, &log_awareness,
-                    crate::adapters::tui::decision_queue::Responder::Attached, read_only,
-                    #[cfg(feature = "mcp")] &[]).await;
+                ticket_bridge
+                    .observe(
+                        &mut state,
+                        &log_awareness,
+                        crate::adapters::tui::decision_queue::Responder::Attached,
+                        read_only,
+                        #[cfg(feature = "mcp")]
+                        &[],
+                    )
+                    .await;
                 if let Some(counts) = log_awareness.reply_counts() {
                     crate::adapters::tui::decision_queue::reply::journal_counts(&mut state, counts);
                 }
@@ -2523,18 +2539,60 @@ pub async fn run_attached(
         }
     };
 
-    // Clean detach (AC4): tell the daemon, briefly observe `Detached`, restore.
-    let _ = frame_tx.send(ClientFrame::Detach);
-    let _ = tokio::time::timeout(
-        Duration::from_millis(150),
-        read_frame::<_, DaemonFrame>(&mut read_half),
-    )
-    .await;
+    finish_session(socket_lost, &frame_tx, &mut frames, &mut read_half).await;
     let _ = terminal::teardown(false);
     writer.abort();
     loop_result
 }
 
+/// Clean detach (AC4): tell the daemon, briefly observe `Detached` through the
+/// session's own decoder (never a competing read). A lost socket skips both: its
+/// stream position is unknown, so nothing more is sent or read; the fresh attach
+/// starts a new connection and replays nothing.
+async fn finish_session(
+    socket_lost: bool,
+    frame_tx: &mpsc::UnboundedSender<ClientFrame>,
+    frames: &mut FrameReader,
+    read_half: &mut (impl tokio::io::AsyncRead + Unpin),
+) {
+    if socket_lost {
+        return;
+    }
+    let _ = frame_tx.send(ClientFrame::Detach);
+    let _ = tokio::time::timeout(
+        Duration::from_millis(150),
+        frames.read::<_, DaemonFrame>(read_half),
+    )
+    .await;
+}
+
+/// What woke one iteration of the attached UI loop.
+pub(crate) enum Wake<I, T> {
+    Input(I),
+    Frame(Result<Option<DaemonFrame>, FrameError>),
+    Tick(T),
+}
+
+/// Race terminal input, the next daemon frame and the UI tick.
+///
+/// The frame branch reads through the session's [`FrameReader`], so losing the
+/// race at any byte of a frame costs nothing: the next call resumes there.
+pub(crate) async fn next_wake<I, T>(
+    input: impl std::future::Future<Output = I>,
+    tick: impl std::future::Future<Output = T>,
+    frames: &mut FrameReader,
+    read_half: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> Wake<I, T> {
+    tokio::select! {
+        ev = input => Wake::Input(ev),
+        frame = frames.read::<_, DaemonFrame>(read_half) => Wake::Frame(frame),
+        t = tick => Wake::Tick(t),
+    }
+}
+
+#[cfg(test)]
+#[path = "attach_loop/afd_tests.rs"]
+mod afd_tests;
 #[cfg(test)]
 #[path = "attach_loop/channel_link_tests.rs"]
 mod channel_link_tests;
