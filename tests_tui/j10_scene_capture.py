@@ -532,12 +532,19 @@ def quoted_rows(screen: str) -> list[str]:
     return [line[2:].rstrip().rstrip("│").strip() for line in screen.splitlines() if line.startswith("││")]
 
 
+def body_width(screens: list[str]) -> int:
+    """Physical text columns of the quoted rows: the span between the `││ ` margin and the right border, measured
+    from the painted frame itself (0 when no row shows a right border, so no word split can be vouched for)."""
+    return max((len(line) - 4 for screen in screens for line in screen.splitlines()
+                if line.startswith("││") and line.endswith("│")), default=0)
+
+
 def reviewed_matches(screens: list[str], body: str) -> bool:
     """The quoted review rows, in order, spell the approved body. Terminal wrapping may drop one space at a row
-    break or split a word only where the row is full width; spaces inside rows must match exactly."""
+    break or split a word only where the row is filled to the right body border; spaces inside rows must match."""
     rows_ = merge_pages([quoted_rows(screen) for screen in screens])
     expected = " ".join(body.split())
-    width = max((len(r) for r in rows_), default=0)
+    width = body_width(screens)
     pos = 0
     for index, row in enumerate(rows_):
         if not row:
@@ -548,7 +555,7 @@ def reviewed_matches(screens: list[str], body: str) -> bool:
         if index + 1 < len(rows_):
             if expected[pos:pos + 1] == " ":
                 pos += 1
-            elif len(row) < width - 2:
+            elif len(row) != width:
                 return False   # a word may be split only by a full-width row
     return pos == len(expected)
 
@@ -558,9 +565,17 @@ def viewed_ids(text: str) -> list[str]:
 
 
 def retro_expected(journals: dict, what: str):
-    """What the aggregate must show, recomputed from every retained retro reply (a decline carries no samples)."""
-    contributions = [r.get("retro") or {} for rows_ in journals.values() for r in rows_.get("recipient_item_replied", [])
-                     if r.get("kind") == {"type": "retro"}]
+    """What the aggregate must show: each addressed persona's J10-RETRO item, and only that persona's bound, human-decided
+    retro reply that answers it (a decline carries no samples)."""
+    contributions = []
+    for rows_ in journals.values():
+        for arrival in rows_.get("recipient_item_received", []):
+            if RETRO_MARK not in arrival.get("content", "") or arrival.get("message_type") != "retro_request":
+                continue
+            bound = arrival["address"].get("boundPeer")
+            contributions += [r.get("retro") or {} for r in rows_.get("recipient_item_replied", [])
+                              if r.get("answers") == arrival["address"]["item"] and r.get("kind") == {"type": "retro"}
+                              and r.get("send_authorization") == "human-decided" and r["address"].get("boundPeer") == bound]
     if what == "received":
         total: dict = {}
         for c in contributions:

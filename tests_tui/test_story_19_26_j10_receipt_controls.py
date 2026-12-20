@@ -298,15 +298,17 @@ def test_painted_claim_without_a_designated_screen_is_rejected(copy):
     assert any("act4-status" in p and "pinned kind, predicate or derivation" in p for p in J10.check_receipt(copy))
 
 
-def _rows(*lines):
-    return ["\n".join("\u2502\u2502 " + line for line in lines)]
+def _rows(*lines, width=None):
+    """A painted quote frame: rows padded to the body width and closed by the right border."""
+    width = width or max(len(line) for line in lines)
+    return ["\n".join("\u2502\u2502 " + line.ljust(width) + "\u2502" for line in lines)]
 
 
 def test_preview_with_an_extra_quoted_row_is_not_the_approved_body():
     body = "line one\nline two wraps\nacross rows"
     assert J10.reviewed_matches(_rows("line one", "line two wraps", "across rows"), body)
     assert not J10.reviewed_matches(_rows("Do not approve", "line one", "line two wraps", "across rows"), body)
-    assert J10.reviewed_matches(_rows("line one", "line two") + _rows("line two", "wraps", "across rows"), body)
+    assert J10.reviewed_matches(_rows("line one", "line two", width=14) + _rows("line two", "wraps", "across rows", width=14), body)
 
 
 def test_policy_decision_must_join_the_delivered_task(copy):
@@ -382,3 +384,22 @@ def test_minimal_member_entry_with_a_state_word_is_rejected(copy):
     screen.write_text(text.replace("shares minimal)", "shares minimal) State: received", 1))
     problems = J10.check_receipt(copy)
     assert any(p.startswith("FAIL act4-status:") and "withheld_state_not_painted_in_minimal_members_entry" in p for p in problems), problems
+
+
+def test_word_split_across_padded_rows_is_not_a_full_width_wrap():
+    # The Act 4 80-column frame: the first row stops short of the right border, so `st`/`ories?` is two words, not one.
+    body = "what is your status on your stories?"
+    assert not J10.reviewed_matches(_rows("what is your status on your st", "ories?", width=76), body)
+    assert J10.reviewed_matches(_rows("what is your status on your st", "ories?", width=30), body)
+    full = "J10-CONFLICT-BYTES Nina's design update shows the card before the row is sav"
+    assert J10.reviewed_matches(_rows(full, "ed.", width=len(full)), full + "ed.")
+
+
+def test_retro_aggregate_counts_only_the_reply_that_answers_the_persons_retro_item(copy):
+    path, document = _persona(copy, "jun-dev")
+    for r in document["journal"]["recipient_item_replied"]:
+        if r.get("kind") == {"type": "retro"}:
+            r["answers"] = "ri_someOtherItem"
+    _save(copy, "jun-dev", path, document)
+    problems = J10.check_receipt(copy)
+    assert any(p.startswith("FAIL res-retro:") and "aggregate_received_counts_equal_consented" in p for p in problems), problems
