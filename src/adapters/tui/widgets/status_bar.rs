@@ -2127,6 +2127,79 @@ mod tests {
         assert!(!badge_only.is_empty(), "no badge-only boundary row at 80");
     }
 
+    /// The hosted 120x30 row (model, Normal, ctx 0/1m, Ready, `coding` profile): the
+    /// chip-free row is 82 cells, the tail 8, the spelled-out chip 34 (124 in all), so the
+    /// tail wins at 120 and the chip takes the compact code; at exactly 124 it spells out.
+    #[test]
+    fn story22_2_the_spelled_out_chip_appears_exactly_when_it_fits_beside_the_tail() {
+        use crate::domain::models::profile::ProfileIdentityColor;
+        use crate::domain::models::reasoning::{Effort, Reasoning};
+        let profile = ActiveProfileSnapshot {
+            name: "coding".into(),
+            identity_color: ProfileIdentityColor(4),
+            preview: false,
+        };
+        let draw = |width: u16, effort: Option<NoticeBadges>| {
+            let mut t = Terminal::new(TestBackend::new(width, 1)).unwrap();
+            let theme = Theme::dark();
+            t.draw(|frame| {
+                render(
+                    frame,
+                    frame.area(),
+                    "openrouter/anthropic/claude-opus-4.7",
+                    None,
+                    &StatusState::Idle,
+                    &theme,
+                    0,
+                    &[],
+                    0,
+                    20,
+                    PermissionMode::Normal,
+                    None,
+                    1_000_000,
+                    false,
+                    None,
+                    false,
+                    true,
+                    0,
+                    None,
+                    0,
+                    None,
+                    None,
+                    None,
+                    false,
+                    None,
+                    Some(&profile),
+                    false,
+                    None,
+                    LogAwareness::Hidden,
+                    effort.unwrap_or_default(),
+                );
+            })
+            .unwrap();
+            row_text(t.backend().buffer())
+        };
+        let low = effort_chip(Reasoning::Effort(Effort::Low));
+        let bare = draw(120, None);
+        assert_eq!(
+            geom::cells(bare.split("^X menu").next().unwrap().trim_end()),
+            82,
+            "{bare}"
+        );
+        let row = draw(120, Some(low));
+        assert!(row.contains(" │ effort L? │ ctx: 0/1m (0%)"), "{row}");
+        assert!(row.trim_end().ends_with("^X menu"), "{row}");
+        let row = draw(123, Some(low));
+        assert!(row.contains(" │ effort L? │ "), "{row}");
+        assert!(row.trim_end().ends_with("^X menu"), "{row}");
+        let row = draw(124, Some(low));
+        assert!(
+            row.contains(" │ effort low selected, unverified │ "),
+            "{row}"
+        );
+        assert!(row.trim_end().ends_with("^X menu"), "{row}");
+    }
+
     #[test]
     fn story21_4_model_budget_keeps_whole_graphemes_and_state() {
         let model = G.repeat(20);
