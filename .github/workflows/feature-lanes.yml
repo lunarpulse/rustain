@@ -1,0 +1,278 @@
+name: Feature lanes
+
+# Manual-only home of the hosted lanes for features that are default-off and not
+# in the release set (owner decision D-139: they no longer run per push). The
+# jobs stay here, unchanged, because the lib guard
+# `every_integration_test_root_runs_in_a_ci_lane_with_its_features` reads every
+# workflow for the invocation that enables a feature-gated test root, and the
+# local gate (tools/local-gate/gate.py) builds its T3 lanes from these jobs. Run
+# them locally with the gate; dispatch here only to prove a feature by hand.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTAIN_REQUIRE_LANDLOCK: "1"
+
+jobs:
+  skills-validation:
+    name: Skills Validation Feature
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: rui314/setup-mold@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Test with skills-validation feature (lib only)
+        run: cargo test --lib --features skills-validation
+
+  # Story 23.11 (D-77): the loopback-only MCP OAuth slice is compile-time off in
+  # `default` and the release set. This lane executes its witnesses (hermetic
+  # numeric-loopback TLS fixture; no external traffic) and the `mcp-oauth` lib tests.
+  mcp-oauth:
+    name: MCP OAuth Feature (default-off, loopback-only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: rui314/setup-mold@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Test the MCP OAuth witnesses and lib
+        run: |
+          set -o pipefail
+          cargo test --features test-mcp-oauth --lib --test mcp --no-fail-fast 2>&1 | tee test-output.log
+      - name: Annotate test failures
+        if: failure()
+        run: python3 .github/scripts/annotate-test-failures.py test-output.log
+
+  session-visit:
+    name: Session Visit + Local Engage Features (default-off)
+    runs-on: ubuntu-latest
+    steps:
+      # Full history, like the default `test` job: this lane runs the same whole suite, whose
+      # baseline-integrity tests (tests/conformance.rs) run `git show <SHA>:<path>`.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: rui314/setup-mold@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      # This lane executes tests/conformance.rs, including its fail-closed metric.
+      - name: Install pinned source-metric parser
+        run: python3 -m pip install -r tools/ci/requirements-metrics.txt
+
+      # Default-off features (visit-candidate-landing, engage-landing): clippy and the whole suite
+      # with `session-visit,local-engage` on, so the gated Visit and Engage code, keymap rows and
+      # ratchets never rot. `local-engage` implies `session-visit`; Visit alone must stay
+      # warning-free, which the `cargo check` step proves. The lib guard
+      # `every_integration_test_root_runs_in_a_ci_lane_with_its_features` counts these
+      # invocations for any root gated on either feature. Compile jobs run with `-j 2` for the
+      # same memory reason as the a2a lane.
+      - name: Check (session-visit alone)
+        run: cargo check --locked --all-targets --features session-visit -j 2
+      - name: Clippy (session-visit,local-engage)
+        run: cargo clippy --all-targets --features session-visit,local-engage -j 2 -- -D warnings
+      - name: Test with session-visit,local-engage features (lib + whole suite)
+        run: |
+          set -o pipefail
+          cargo test --features session-visit,local-engage --all-targets --no-run -j 2 2>&1 | tee test-output.log
+          cargo test --features session-visit,local-engage --all-targets --no-fail-fast 2>&1 | tee -a test-output.log
+      # The bounded-read counter is process-global, so its root keeps its own binary and
+      # needs `test-instrumentation`.
+      - name: Local Engage bounded reads (instrumented)
+        run: cargo test --locked --features session-visit,local-engage,test-instrumentation --test conformance_local_engage_reads -j 2
+
+      # Default-off feature (Story 23.12, language-server diagnostics): clippy and the
+      # feature's own lib witnesses (registration, framing, confinement, the scripted
+      # server and the native Landlock + seccomp probe), so the gated code never rots.
+      - name: Clippy (lsp-diagnostics)
+        run: cargo clippy --all-targets --features lsp-diagnostics -j 2 -- -D warnings
+      - name: Test with lsp-diagnostics feature (lib witnesses)
+        run: |
+          set -o pipefail
+          cargo test --lib --features lsp-diagnostics lsp_diagnostics 2>&1 | tee test-output.log
+          cargo test --lib --features lsp-diagnostics sandbox::seccomp 2>&1 | tee -a test-output.log
+          cargo test --lib --features lsp-diagnostics toolset_adapter::tests::diagnostics 2>&1 | tee -a test-output.log
+      - name: Annotate test failures
+        if: failure()
+        run: python3 .github/scripts/annotate-test-failures.py test-output.log
+
+  tool-output-offload:
+    name: Tool Output Offload Feature (default-off)
+    runs-on: ubuntu-latest
+    steps:
+      # Full history, like the default `test` job: this lane runs the same whole suite, whose
+      # baseline-integrity tests (tests/conformance.rs) run `git show <SHA>:<path>`.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: rui314/setup-mold@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      # This lane executes tests/conformance.rs, including its fail-closed metric.
+      - name: Install pinned source-metric parser
+        run: python3 -m pip install -r tools/ci/requirements-metrics.txt
+
+      # Default-off feature (story 23.3, D-73): clippy and the whole suite with the feature on,
+      # so the gated offload enablement and its sandbox read-denial witness never rot. The lib guard
+      # `every_integration_test_root_runs_in_a_ci_lane_with_its_features` counts this
+      # invocation for any root gated on `tool-output-offload`. Two compile jobs for the same
+      # memory reason as the a2a lane.
+      - name: Clippy (tool-output-offload)
+        run: cargo clippy --all-targets --features tool-output-offload -j 2 -- -D warnings
+      - name: Test with tool-output-offload feature (lib + whole suite)
+        run: |
+          set -o pipefail
+          cargo test --features tool-output-offload,test-instrumentation --all-targets --no-run -j 2 2>&1 | tee test-output.log
+          cargo test --features tool-output-offload,test-instrumentation --all-targets --no-fail-fast 2>&1 | tee -a test-output.log
+      # The TUI leg of the same story runs here, against a binary built with the feature
+      # (the core TUI lane's default binary skips it loudly; see tests_tui/skip-allowlist.json).
+      - name: TUI offload witness (feature binary)
+        run: |
+          cargo build --features tool-output-offload -j 2
+          pip install -e "./tests_tui[dev]"
+          pytest tests_tui/test_story_23_3_offload_tui.py -v --timeout=180
+        env:
+          RUSTAIN_REQUIRE_LANDLOCK: "1"
+          RUSTAIN_TUI_OFFLOAD: "1"
+          RUSTAIN_TUI_BINARY: ${{ github.workspace }}/target/debug/rustain
+      - name: Annotate test failures
+        if: failure()
+        run: python3 .github/scripts/annotate-test-failures.py test-output.log
+
+  trace-export-macos-native:
+    name: Story 23.8 trace export (${{ matrix.runner }} native ${{ matrix.arch }})
+    # D-57: the integration release gate is the only native APFS proof.
+    # Manual run for a candidate SHA: `gh workflow run feature-lanes.yml --ref <branch>` (D-139: no longer a gate/** push job).
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Assert event SHA and native Darwin architecture
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          actual_sha="$(git rev-parse HEAD)"
+          os="$(uname -s)"
+          arch="$(uname -m)"
+          echo "sha=$actual_sha os=$os arch=$arch runner=$RUNNER_OS/$RUNNER_ARCH image=${ImageOS:-unknown}"
+          test "$actual_sha" = "$EXPECTED_SHA"
+          test "$os" = "Darwin"
+          test "$arch" = "$EXPECTED_ARCH"
+          # Intel may omit the OID entirely; Rosetta reports 1.
+          translated="$(sysctl -in sysctl.proc_translated 2>/dev/null)"
+          test "${translated:-0}" = "0"
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          echo "rust host=$host"
+          case "$EXPECTED_ARCH" in
+            arm64) test "$host" = "aarch64-apple-darwin" ;;
+            x86_64) test "$host" = "x86_64-apple-darwin" ;;
+          esac
+
+      - name: Run Story 23.8 native export and trace authority unit tests
+        shell: bash
+        run: |
+          run_tests() {
+            cargo test --locked "$@" 2>&1 | tee trace-test.log
+            grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' trace-test.log
+          }
+          run_tests --lib export_file::tests
+          run_tests --lib record_authority::tests
+          rm trace-test.log
+
+      # The CLI fixtures need an owner-private test home directory on a volume
+      # mounted exactly once, whose ancestors carry no extended ACL. The hosted
+      # macos-15 arm64 /Users/runner has `group:everyone deny delete`, so the
+      # disposable APFS image lives under /private/var/tmp, never under $HOME or /tmp.
+      # scripts/ci/macos-dedicated-volume.sh attaches it once with ownership
+      # enforced and exports RUSTAIN_VOL_DATA_PARENT (a private runner-owned
+      # directory on it). Only the cargo test process gets it, via
+      # RUSTAIN_TRACE_TEST_HOME; HOME, the workspace and the runner temp
+      # directory are unchanged. Detach never forces and runs even when the
+      # tests fail.
+      - name: Attach a dedicated APFS volume
+        run: bash scripts/ci/macos-dedicated-volume.sh attach 1
+
+      - name: Run Story 23.8 native CLI tests on a dedicated APFS volume
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/trace-test.log"
+          test_rc=0
+          RUSTAIN_TRACE_TEST_HOME="$RUSTAIN_VOL_DATA_PARENT" \
+            cargo test --locked --test cli conformance_23_8_trace_export 2>&1 | tee "$log" || test_rc=$?
+          find "$RUSTAIN_VOL_DATA_PARENT" -maxdepth 4 -exec ls -lde@ {} + 2>/dev/null || true
+          [ "$test_rc" -eq 0 ] || exit "$test_rc"
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$log"
+
+      - name: Detach the dedicated APFS volume
+        if: always()
+        run: bash scripts/ci/macos-dedicated-volume.sh detach
+
+  heavy-lanes:
+    name: Heavy Feature Lanes (vector-search, wasm-sandbox)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: rui314/setup-mold@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # Compiles fastembed/ort + reqwest + bm25 and runs the vector-search lib
+      # tests plus the `memory` area binary, which owns tests/vector_search.rs
+      # and tests/regression_removal_integrity.rs (mockito-based, no real
+      # network). The #[ignore] real-model / network tests do NOT run here —
+      # they are no longer exercised by a hosted workflow (D-139).
+      - name: Test with vector-search feature
+        run: cargo test --features vector-search --test memory
+
+      # tests/wasm_execution_sandbox.rs (module of `orchestration`) is gated on
+      # `wasm-sandbox`; the lib guard
+      # `every_integration_test_root_runs_in_a_ci_lane_with_its_features` reads
+      # every workflow and finds this invocation. wasmtime is heavy, so it rides
+      # this lane rather than a per-push job.
+      - name: Test with wasm-sandbox feature
+        run: "cargo test --features wasm-sandbox --test orchestration wasm_execution_sandbox::"

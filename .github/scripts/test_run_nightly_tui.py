@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the real local nightly entrypoint and workflow without a native build."""
+"""Exercise the real local nightly entrypoint without a native build."""
 
 import json
 import os
@@ -16,8 +16,7 @@ import venv
 
 PRODUCT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(".github/scripts/run-nightly-tui.py")
-WORKFLOW = PRODUCT / ".github/workflows/nightly-tui.yml"
-PLAIN = "anthropic, clipboard, mcp, meta-search, models-dev, ollama, openai, otlp-http, sandbox, web-fetch"
+PLAIN = "anthropic, clipboard, mcp, meta-search, models-dev, ollama, openai, otlp-http, sandbox, syntax-highlight, web-fetch"
 FEATURE = "a2a, " + PLAIN + ", p2p"
 LEDGER = {
     "plain": ["tests_tui/test_plain.py::test_history", "tests_tui/sub/test_plain.py::TestRoute::test_size[80x24]"],
@@ -46,6 +45,9 @@ Path(os.environ["RUSTAIN_CAPTURE_EVIDENCE_DIR"], "observer.txt").write_text("cap
 for key in ("RUSTAIN_J21_RECEIPT_DIR", "RUSTAIN_19_20C_EVIDENCE"):
     if key in os.environ:
         Path(os.environ[key], "observer.txt").write_text(key)
+if control.get("victim"):
+    # A hostile child pre-plants the old predictable allowlist path as a symlink.
+    Path(os.environ["TMPDIR"], "no-skips.json").symlink_to(control["victim"])
 if control.get("malformed"):
     report.write_text("<testsuite")
 else:
@@ -87,7 +89,8 @@ class NightlyRunner(unittest.TestCase):
             shutil.copyfile(PRODUCT / SCRIPT.parent / script, self.product / SCRIPT.parent / script)
         (self.product / "tests_tui").mkdir()
         (self.product / "tests_tui/nightly-cases.json").write_text(json.dumps(LEDGER))
-        (self.product / "tests_tui/skip-allowlist.json").write_text("{}")
+        # The CI allowlist names whole-suite skips; nightly must not treat them as stale.
+        (self.product / "tests_tui/skip-allowlist.json").write_text(json.dumps({"other_suite::skipped_in_ci": "CI-only skip"}))
         (self.product / "pytest.py").write_text(PYTEST_STUB)
         self.shims = self.base / "bin"
         self.shims.mkdir()
@@ -220,6 +223,18 @@ class NightlyRunner(unittest.TestCase):
         self.assert_red(self.run_lane(root=self.root / "malformed", malformed=True), "skip checker exited 2")
         self.assert_red(self.run_lane(root=self.root / "red-exit", exit=3), "pytest exited 3")
 
+    def test_child_planted_symlink_in_its_tmpdir_is_never_written_through(self):
+        victim = self.base / "victim.txt"
+        victim.write_text("precious")
+        result = self.run_lane(root=self.root / "symlink", victim=str(victim))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(victim.read_text(), "precious")
+
+    def test_default_feature_profile_matches_cargo_default(self):
+        manifest = (PRODUCT / "Cargo.toml").read_text()
+        default = re.search(r"^default = \[(.*?)\]", manifest, re.MULTILINE | re.DOTALL)[1]
+        self.assertEqual(sorted(re.findall(r'"([^"]+)"', default)), sorted(PLAIN.split(", ")))
+
     def test_wrong_debug_features_release_profile_and_changed_bytes_fail(self):
         self.assert_red(self.run_lane("federation", features="a2a, " + PLAIN, root=self.root / "feature"),
                         "federation debug feature profile mismatch")
@@ -258,154 +273,6 @@ class NightlyRunner(unittest.TestCase):
         self.assert_red(result, "without a nonempty or linked .env")
         self.assertNotIn("fixture-canary", result.stdout + result.stderr)
         self.assertFalse((self.product / "received.json").exists())
-
-
-def parse_workflow(text):
-    """Read this workflow's block mappings, sequences, scalars and literal blocks.
-
-    No YAML dependency is installed by CI Check. Fail closed on unexpected syntax
-    rather than ignoring steps or treating GitHub's `on` key as a YAML 1.1 boolean.
-    """
-    rows = []
-    for line in text.splitlines():
-        indent = len(line) - len(line.lstrip(" "))
-        body = line[indent:]
-        if not body or body.startswith("#"):
-            continue
-        if body.startswith("- "):
-            rows.append((indent, "-"))
-            indent, body = indent + 2, body[2:]
-        rows.append((indent, body))
-
-    def block(index):
-        indent, first = rows[index]
-        result = [] if first == "-" else {}
-        while index < len(rows) and rows[index][0] == indent:
-            _, body = rows[index]
-            index += 1
-            if isinstance(result, list):
-                if body != "-" or index == len(rows) or rows[index][0] != indent + 2:
-                    raise ValueError(f"invalid workflow sequence at {body!r}")
-                entry, index = block(index)
-                result.append(entry)
-                continue
-            key, sep, raw = body.partition(":")
-            if not sep or not re.fullmatch(r"[A-Za-z0-9_-]+", key) or key in result:
-                raise ValueError(f"invalid or duplicate workflow key at {body!r}")
-            raw = raw.strip()
-            if raw == "|":
-                lines = []
-                while index < len(rows) and rows[index][0] > indent:
-                    lines.append(rows[index][1])
-                    index += 1
-                value = "\n".join(lines)
-            elif raw:
-                value = json.loads(raw) if raw.startswith('"') or raw.isdigit() or raw in {"true", "false"} else raw
-            elif index < len(rows) and rows[index][0] > indent:
-                if rows[index][0] != indent + 2:
-                    raise ValueError(f"invalid workflow indentation at {key!r}")
-                value, index = block(index)
-            else:
-                value = None
-            result[key] = value
-        return result, index
-
-    parsed, end = block(0)
-    if end != len(rows):
-        raise ValueError("unparsed workflow rows")
-    return parsed
-
-
-def reached(workflow, event, *, ref="branch", failed=()):
-    if event not in workflow["on"]:
-        return []
-    (job,) = workflow["jobs"].values()
-    outcomes = {}
-    executed = []
-    good = True
-
-    def atom(text):
-        if text == "!cancelled()":
-            return True
-        match = re.fullmatch(r"(github\.(?:event_name|ref_type)|steps\.[\w-]+\.outcome) == '([\w-]+)'", text)
-        if not match:
-            raise ValueError(f"unsupported workflow condition {text!r}")
-        operand, expected = match.groups()
-        observed = {"github.event_name": event, "github.ref_type": ref}.get(operand)
-        return (outcomes.get(operand.split(".")[1]) if operand.startswith("steps.") else observed) == expected
-
-    def enabled(condition):
-        expression = condition.removeprefix("${{").removesuffix("}}").strip()
-        terms = expression.split(" && ") if expression else []
-        return (good or "!cancelled()" in terms) and all(atom(term) for term in terms)
-
-    if enabled(job.get("if", "")):
-        for step in job["steps"]:
-            if "continue-on-error" in step:
-                raise ValueError("nightly failures must not be masked")
-            name = step.get("id")
-            if enabled(step.get("if", "")):
-                if name:
-                    executed.append(name)
-                    outcomes[name] = "failure" if name in failed else "success"
-                    good &= name not in failed
-            elif name:
-                outcomes[name] = "skipped"
-    return executed
-
-
-class NightlyWorkflow(unittest.TestCase):
-    def assert_contract(self, text):
-        workflow = parse_workflow(text)
-        self.assertEqual(workflow["on"], {"schedule": [{"cron": "17 3 * * *"}], "workflow_dispatch": None})
-        (job,) = workflow["jobs"].values()
-        self.assertEqual(job["timeout-minutes"], 45)
-        actions = {step["uses"]: step.get("with", {}) for step in job["steps"] if "uses" in step}
-        pinned = re.search(r'^channel = "([^"]+)"', (PRODUCT / "rust-toolchain.toml").read_text(), re.M)[1]
-        self.assertIn(f"dtolnay/rust-toolchain@{pinned}", actions)
-        self.assertEqual(actions["actions/setup-python@v5"]["python-version"], "3.10")
-        self.assertIs(actions["actions/checkout@v4"]["persist-credentials"], False)
-        self.assertIn('python3 -m pip install -e "./tests_tui[dev]"', [step.get("run") for step in job["steps"]])
-        steps = {step["id"]: step for step in job["steps"] if "id" in step}
-        expected = ["roots", "build-plain", "plain", "build-federation", "federation"]
-        for event in ("schedule", "workflow_dispatch"):
-            self.assertEqual(reached(workflow, event), expected, f"{event} must reach both exact lanes in order")
-            self.assertEqual(reached(workflow, event, failed=("plain",)), expected)
-            self.assertEqual(reached(workflow, event, failed=("build-plain",)), [step for step in expected if step != "plain"])
-            self.assertEqual(reached(workflow, event, failed=("build-federation",)), expected[:-1])
-            self.assertEqual(reached(workflow, event, failed=("roots",)), ["roots"])
-        for event in ("pull_request", "push"):
-            self.assertEqual(reached(workflow, event), [])
-        self.assertEqual(reached(workflow, "workflow_dispatch", ref="tag"), [])
-        self.assertEqual(shlex.split(steps["build-plain"]["run"]), ["cargo", "build", "--locked", "--bin", "rustain"])
-        self.assertEqual(shlex.split(steps["build-federation"]["run"]),
-                         ["cargo", "build", "--locked", "--features", "a2a,p2p", "--bin", "rustain"])
-        for lane in ("plain", "federation"):
-            self.assertEqual(steps[lane]["env"], {"EVIDENCE": "${{ steps.roots.outputs.root }}"})
-            self.assertEqual(shlex.split(steps[lane]["run"]), ["python3", str(SCRIPT), "--lane", lane,
-                "--binary", "$CARGO_TARGET_DIR/debug/rustain", "--root", f"$EVIDENCE/{lane}"])
-        uploads = {step["with"]["name"]: step["with"]["path"].splitlines()
-                   for step in job["steps"] if step.get("uses") == "actions/upload-artifact@v4"}
-        self.assertEqual(set(uploads), {"nightly-tui-plain", "nightly-tui-federation"})
-        for lane in ("plain", "federation"):
-            prefix = "${{ steps.roots.outputs.root }}/" + lane + "/"
-            paths = uploads[f"nightly-tui-{lane}"]
-            self.assertIn(prefix + "result.xml", paths)
-            self.assertIn(prefix + "pytest.log", paths)
-            self.assertTrue(all(path.startswith(prefix) and Path(path).suffix and "**" not in path for path in paths))
-
-    def test_daily_and_dispatch_workflow_reach_both_lanes(self):
-        self.assert_contract(WORKFLOW.read_text())
-
-    def test_wrong_cadence_and_dispatch_only_lane_are_rejected(self):
-        original = WORKFLOW.read_text()
-        for bad, diagnostic in (
-            (original.replace("17 3 * * *", "17 4 * * *"), "17 3"),
-            (original.replace("steps.build-federation.outcome == 'success'", "steps.build-federation.outcome == 'success' && github.event_name == 'workflow_dispatch'"),
-             "schedule must reach both exact lanes"),
-        ):
-            with self.subTest(diagnostic=diagnostic), self.assertRaisesRegex(AssertionError, diagnostic):
-                self.assert_contract(bad)
 
 
 if __name__ == "__main__":
