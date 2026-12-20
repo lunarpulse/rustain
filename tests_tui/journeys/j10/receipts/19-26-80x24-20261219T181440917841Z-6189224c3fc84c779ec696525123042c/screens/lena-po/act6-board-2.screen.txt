@@ -1,0 +1,24 @@
+│   task rustain-1797704119593640023-12f4cd8709a637ea · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220ba8829f3c138238290d47d1c2932bf80caa1df175e45d02ddaf99ed610f66c31 ·│
+│   task rustain-1797704119593735893-60880cc65680ca1e · task accepted and│
+│ ⚠ ← inbound ✓ accepted via A2A · peer│
+│   12205117686d2eb0ddb86d83022803e7d7324968ef3cb0b6d7c9739e354b0b78dc45 ·│
+│   task rustain-1797704167032974554-b761fccf866a318d · task accepted and│
+│ ℹ Send · status_request · ● jun-dev delivered · ● yuki-dev delivered · ●│
+│   aisha-dev delivered│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220f2833884ac362c1a64984f3f4cffbee0ca4994374c3bb2f375dd57fccb806f7a ·│
+│   task rustain-17977042193a0e9368f2d16c2db98acff90731cae4f85b091e4ad29 ·│
+│   task rustain-1797704219388868303-c534438bc7bc9560 · task accepted and│
+│ ℹ Send · story_assignment · ● yuki-dev delivered · ● tom-dev delivered│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220f2833884ac362c1a64984f3f4cffbee0ca4994374c3bb2f375dd57fccb806f7a ·│
+│   task rustain-1797704251549860184-801d5fe92b7c63d1 · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220fcf63fa38437f30c225f64580f347286a1c3319eb2dc8814ce4623c8e1522473 ·│
+Decisions 1
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready       Needs you (1) ^X q log: 37
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

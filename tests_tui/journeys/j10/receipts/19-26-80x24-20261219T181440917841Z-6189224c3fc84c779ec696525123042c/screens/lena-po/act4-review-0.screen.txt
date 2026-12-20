@@ -1,0 +1,24 @@
+┌ Decision: Team proposal ─────────────────────────────────────────────────────┐
+│Needs you › Team proposal jun-dev, yuki-dev, aisha-dev | 2 pending            │
+│Proposed message (not sent) · status_request                                  │
+│To: jun-dev, yuki-dev, aisha-dev                                              │
+││ J10-STATUS sprint-7: what is your status on your stories?                   │
+│[Esc] Back                                                                    │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+Decisions 2
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready       Needs you (2) ^X q log: 24
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
