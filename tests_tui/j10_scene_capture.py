@@ -569,20 +569,36 @@ def retro_journals(events, aliases) -> dict:
     return {a: {kind: events(a, kind) for kind in ("recipient_item_received", "recipient_item_replied")} for a in aliases}
 
 
-def retro_expected(journals: dict, what: str, sender_pin: str):
-    """What the aggregate must show: each addressed persona's J10-RETRO item, and only that persona's bound, human-decided
-    retro reply that answers it (a decline carries no samples)."""
+RETRO_ADDRESSED = ("jun-dev", "nina-ux", "yuki-dev", "sami-qa")
+
+
+def retro_contributions(journals: dict, sender_pin: str):
+    """(contributions, problems): each addressed participant must hold the Lena-bound J10-RETRO request and exactly one
+    Lena-bound, human-decided retro reply answering it; a missing or misbound one is a problem naming the participant."""
     sender = peer_id_of(sender_pin)
-    contributions = []
-    for rows_ in journals.values():
-        for arrival in rows_.get("recipient_item_received", []):
-            if RETRO_MARK not in arrival.get("content", "") or arrival.get("message_type") != "retro_request":
-                continue
-            if arrival["address"].get("boundPeer") != sender:
-                continue
-            contributions += [r.get("retro") or {} for r in rows_.get("recipient_item_replied", [])
-                              if r.get("answers") == arrival["address"]["item"] and r.get("kind") == {"type": "retro"}
-                              and r.get("send_authorization") == "human-decided" and r["address"].get("boundPeer") == sender]
+    contributions, problems = [], []
+    for alias in RETRO_ADDRESSED:
+        rows_ = journals.get(alias, {})
+        arrivals = [a for a in rows_.get("recipient_item_received", [])
+                    if RETRO_MARK in a.get("content", "") and a.get("message_type") == "retro_request"
+                    and a["address"].get("boundPeer") == sender]
+        if len(arrivals) != 1:
+            problems.append(f"{alias} holds {len(arrivals)} retro requests bound to the sender, not exactly one")
+            continue
+        item = arrivals[0]["address"]["item"]
+        replies = [r for r in rows_.get("recipient_item_replied", [])
+                   if r.get("answers") == item and r.get("kind") == {"type": "retro"}
+                   and r.get("send_authorization") == "human-decided" and r["address"].get("boundPeer") == sender]
+        if len(replies) != 1:
+            problems.append(f"{alias} has {len(replies)} sender-bound, human-decided retro replies to its request, not exactly one")
+            continue
+        contributions.append(replies[0].get("retro") or {})
+    return contributions, problems
+
+
+def retro_expected(journals: dict, what: str, sender_pin: str):
+    """What the aggregate must show: the contributions of the required bound replies (a decline carries no samples)."""
+    contributions, _ = retro_contributions(journals, sender_pin)
     if what == "received":
         total: dict = {}
         for c in contributions:
@@ -1430,6 +1446,8 @@ class Scene:
         want_timing = None if not times else [retro_duration(times[(len(times) - 1) // 2]), len(times)]
         region = parsed["region"]
         live = retro_journals(w.events, ROSTER)
+        _, retro_problems = retro_contributions(live, w.pins["lena-po"])
+        assert not retro_problems, f"required retro replies missing or misbound: {retro_problems}"
         assert not extra_fields, f"unmodelled consented fields: {extra_fields}"
         rec.w("res-retro", "lena-po", "aggregate_received_counts_equal_consented", "painted", parsed["received"],
               {"op": "equals", "arg": retro_expected(live, "received", w.pins["lena-po"])}, [shot], derive={"retro_parse": "received", "against": "received"})
@@ -1825,8 +1843,13 @@ def check_receipt(directory: Path) -> list[str]:
                     fail(beat_id, f"{label} {persona}/{key}: the retained board shows {str(artifact)[:60]!r}, not the recorded value")
                     continue
                 if (pin.get("derive") or {}).get("against"):
-                    recomputed = retro_expected({a: d.get("journal", {}) for a, d in persona_docs.items()}, pin["derive"]["against"],
-                                              persona_docs["lena-po"].get("identity", {}).get("peer_pin", ""))
+                    retro_pin = persona_docs["lena-po"].get("identity", {}).get("peer_pin", "")
+                    retro_rows = {a: d.get("journal", {}) for a, d in persona_docs.items()}
+                    _, retro_problems = retro_contributions(retro_rows, retro_pin)
+                    if retro_problems:
+                        fail(beat_id, f"{label} {persona}/{key}: required retro reply missing or misbound: {'; '.join(retro_problems)}")
+                        continue
+                    recomputed = retro_expected(retro_rows, pin["derive"]["against"], retro_pin)
                     if artifact != recomputed or found.get("value") != recomputed:
                         fail(beat_id, f"{label} {persona}/{key}: the screen shows {str(artifact)[:60]!r}, the retained consented samples give {str(recomputed)[:60]!r}")
                         continue

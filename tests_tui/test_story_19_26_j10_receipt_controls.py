@@ -440,3 +440,29 @@ def test_retro_binding_must_name_the_request_senders_peer(copy, change):
             e["address"]["boundPeer"] = J10.peer_id_of(_persona(copy, "tom-dev")[1]["identity"]["peer_pin"])
     _save(copy, "jun-dev", path, document)
     _aggregate_fails(copy)
+
+
+def test_misbound_reply_cannot_be_hidden_by_a_board_that_omits_its_share(copy):
+    path, document = _persona(copy, "nina-ux")
+    item = next(e["address"]["item"] for e in document["journal"]["recipient_item_received"] if "J10-RETRO" in e["content"])
+    for r in document["journal"]["recipient_item_replied"]:
+        if r["answers"] == item:
+            r["address"]["boundPeer"] = J10.peer_id_of(_persona(copy, "tom-dev")[1]["identity"]["peer_pin"])
+    _save(copy, "nina-ux", path, document)
+    # The board and Lena's recorded witnesses consistently leave Nina's two assignments and one acknowledgement out.
+    screen = copy / "screens/lena-po/res-board-bottom.screen.txt"
+    text = screen.read_text()
+    assert "story_assignment 7" in text and "4 acknowledgements" in text
+    screen.write_text(text.replace("story_assignment 7", "story_assignment 5").replace("4 acknowledgements", "3 acknowledgements"))
+    lpath, lena = _persona(copy, "lena-po")
+    for w in lena["beats"]["res-retro"]["witnesses"]:
+        if w["key"] == "aggregate_received_counts_equal_consented":
+            w["value"]["story_assignment"] = 5
+            w["expect"]["arg"]["story_assignment"] = 5
+        if w["key"] == "aggregate_ack_time_summary_equals_consented":
+            w["value"][1] = 3
+            w["expect"]["arg"][1] = 3
+    _save(copy, "lena-po", lpath, lena)
+    problems = J10.check_receipt(copy)
+    assert any(p.startswith("FAIL res-retro:") and "nina-ux" in p and "missing or misbound" in p for p in problems), problems
+    assert not any("the screen shows" in p for p in problems), problems
