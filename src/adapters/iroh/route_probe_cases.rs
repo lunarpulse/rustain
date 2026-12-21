@@ -474,7 +474,7 @@ async fn a_proof_route_is_never_an_ordinary_route() {
             .to_bytes();
         let proof_relay = "https://proof.example/";
         let proof = relay_only_address(&key, proof_relay).expect("address");
-        a.stage_proof_route(&b_id, &proof, Duration::from_secs(60))
+        a.stage_proof_route(&CEREMONY, &b_id, &proof, Duration::from_secs(60))
             .await
             .expect("stage proof");
         assert!(a.has_proof_route(&b_id));
@@ -495,7 +495,7 @@ async fn a_proof_route_is_never_an_ordinary_route() {
         // The same peer is independently pinned and routed elsewhere.
         let ordinary = relay_only_address(&key, "https://ordinary.example/").expect("address");
         a.stage_route(&b_id, &ordinary).await.expect("ordinary");
-        a.remove_proof_route(&b_id).await;
+        a.end_proof_route(&b_id, &CEREMONY).await;
         assert!(!a.has_proof_route(&b_id), "removed despite the pin");
         assert!(
             a.has_route(&b_id) && a.relays.allows(&b_id, "https://ordinary.example/"),
@@ -506,7 +506,7 @@ async fn a_proof_route_is_never_an_ordinary_route() {
             "the proof relay stayed on the shared endpoint"
         );
         // A route whose window ended is gone.
-        a.stage_proof_route(&b_id, &proof, Duration::ZERO)
+        a.stage_proof_route(&CEREMONY, &b_id, &proof, Duration::ZERO)
             .await
             .expect("stage");
         assert!(!a.has_proof_route(&b_id), "an expired proof route is live");
@@ -514,4 +514,219 @@ async fn a_proof_route_is_never_an_ordinary_route() {
     })
     .await
     .expect("the test must finish in bounded time");
+}
+
+/// The ceremony the proof-lease cases below stage under.
+const CEREMONY: [u8; 16] = [7; 16];
+const OTHER_CEREMONY: [u8; 16] = [8; 16];
+
+fn key_of(seed: u8) -> [u8; 32] {
+    ed25519_dalek::SigningKey::from_bytes(&secret(seed))
+        .verifying_key()
+        .to_bytes()
+}
+
+/// R3-262-06: a lease ends with **its** grant. A late end for another ceremony (an
+/// earlier grant's, retried) cannot take a later grant's lease or its relay, and an
+/// ordinary route of the same peer is never what an end touches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_end_of_another_ceremony_cannot_take_a_later_grants_lease() {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let a = bind(1).await;
+        let b_id = identity(2).peer_id;
+        let lease_relay = "https://lease.example/";
+        let lease = relay_only_address(&key_of(2), lease_relay).expect("address");
+        let ordinary = relay_only_address(&key_of(2), "https://ordinary.example/").expect("a");
+        a.stage_route(&b_id, &ordinary)
+            .await
+            .expect("ordinary route");
+        a.stage_proof_route(&CEREMONY, &b_id, &lease, Duration::from_secs(60))
+            .await
+            .expect("first grant");
+        // The first grant ended and a second one now holds the peer's lease.
+        a.stage_proof_route(&OTHER_CEREMONY, &b_id, &lease, Duration::from_secs(60))
+            .await
+            .expect("second grant");
+        a.end_proof_route(&b_id, &CEREMONY).await;
+        assert!(
+            a.has_proof_route(&b_id) && a.relays.allows_proof(&b_id, lease_relay),
+            "a late end of the first ceremony took the second's lease"
+        );
+        assert!(
+            a.has_route(&b_id) && a.relays.allows(&b_id, "https://ordinary.example/"),
+            "an end touched the ordinary route"
+        );
+        a.end_proof_route(&b_id, &OTHER_CEREMONY).await;
+        assert!(!a.has_proof_route(&b_id), "control: its own end ends it");
+        assert!(
+            a.endpoint.remove_relay(&relay(lease_relay)).await.is_none(),
+            "the ended lease's relay stayed on the shared endpoint"
+        );
+        assert!(a.has_route(&b_id), "the ordinary route stands");
+    })
+    .await
+    .expect("the test must finish in bounded time");
+}
+
+/// R3-262-06: with no further call of any kind, a lease whose deadline passed is gone
+/// and its relay is withdrawn (an independently scheduled end), and what an ordinary
+/// route of the same peer holds is untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lease_ends_at_its_deadline_without_any_further_call() {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let a = bind(1).await;
+        let b_id = identity(2).peer_id;
+        let lease_relay = "https://lease.example/";
+        let ordinary_relay = "https://ordinary.example/";
+        let lease = relay_only_address(&key_of(2), lease_relay).expect("address");
+        let ordinary = relay_only_address(&key_of(2), ordinary_relay).expect("address");
+        a.stage_route(&b_id, &ordinary)
+            .await
+            .expect("ordinary route");
+        let ended = Arc::clone(&a.proof_ended);
+        a.stage_proof_route(&CEREMONY, &b_id, &lease, Duration::from_millis(50))
+            .await
+            .expect("lease");
+        // The event, not a delay: the end signals when it has forgotten the lease.
+        ended.notified().await;
+        assert!(
+            a.relays.proof.lock().get(&b_id).is_none(),
+            "the lease lingers"
+        );
+        assert!(
+            a.endpoint.remove_relay(&relay(lease_relay)).await.is_none(),
+            "an expired lease left its relay on the shared endpoint"
+        );
+        assert!(
+            a.has_route(&b_id)
+                && a.endpoint
+                    .remove_relay(&relay(ordinary_relay))
+                    .await
+                    .is_some(),
+            "the ordinary route lost what it holds"
+        );
+    })
+    .await
+    .expect("the test must finish in bounded time");
+}
+
+/// R3-262-01: ending a lease whose relay an ordinary route of the same peer also
+/// names (the handoff after a promotion) keeps that relay on the endpoint: the one
+/// relay this host receives through is never withdrawn between the two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ending_a_lease_keeps_a_relay_the_ordinary_route_names() {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let a = bind(1).await;
+        let b_id = identity(2).peer_id;
+        let shared = "https://shared.example/";
+        let address = relay_only_address(&key_of(2), shared).expect("address");
+        a.stage_proof_route(&CEREMONY, &b_id, &address, Duration::from_secs(60))
+            .await
+            .expect("lease");
+        a.stage_route(&b_id, &address)
+            .await
+            .expect("ordinary route");
+        a.end_proof_route(&b_id, &CEREMONY).await;
+        assert!(!a.has_proof_route(&b_id));
+        assert!(
+            a.relays.allows(&b_id, shared) && a.has_route(&b_id),
+            "the ordinary route is gone"
+        );
+        assert!(
+            a.endpoint.remove_relay(&relay(shared)).await.is_some(),
+            "the relay the ordinary route names was withdrawn with the lease"
+        );
+    })
+    .await
+    .expect("the test must finish in bounded time");
+}
+
+/// R3-262-02: a reply is credited to the path observed **for it**. A path that changed
+/// while the answer was awaited is not credited to either path, and the path reported
+/// is the one seen after the answer, never the sample from before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_is_credited_to_the_path_observed_after_it_not_before() {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let (a, b) = (bind(1).await, bind(2).await);
+        let b_id = identity(2).peer_id;
+        b.set_probe_gate(Arc::new(FixedGate(ProbeAdmission::Admit)));
+        a.stage_route(&b_id, &reach(&b)).await.expect("stage");
+        let connection = a.connection(&b_id).await.expect("connection");
+        let relayed = |host: &str| PathObservation::Relayed {
+            host: host.to_owned(),
+        };
+        // The path migrates from one relay to another while the answer is awaited.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let migrating = |_: &Connection| {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                relayed("https://first.example/")
+            } else {
+                relayed("https://second.example/")
+            }
+        };
+        let outcome = a
+            .probe_exchange_observing(&connection, &migrating)
+            .await
+            .expect("an authenticated answer");
+        assert!(!outcome.path_stable, "a migration was read as one path");
+        assert_eq!(
+            outcome.path,
+            relayed("https://second.example/"),
+            "the path reported is the one observed after the answer"
+        );
+        // Control: a path that does not move is stable and is the path reported.
+        let steady = |_: &Connection| relayed("https://first.example/");
+        let outcome = a
+            .probe_exchange_observing(&connection, &steady)
+            .await
+            .expect("an authenticated answer");
+        assert!(outcome.path_stable);
+        assert_eq!(outcome.path, relayed("https://first.example/"));
+    })
+    .await
+    .expect("the test must finish in bounded time");
+}
+
+/// R3-262-02: what admits a request is the path at the handoff, after its body was
+/// read. A frame that began on an authorized route is refused when the path it is on
+/// now is only a proof path or no route of this peer; a probe may still arrive on a
+/// proof path.
+#[test]
+fn a_frame_is_admitted_on_the_path_at_the_handoff_not_the_sample_before_its_body() {
+    let scope = RelayScope::new(vec![relay("https://ops.example/")]);
+    let peer = identity(2).peer_id;
+    let (authorized, proof_only) = ("https://auth.example/", "https://proof.example/");
+    scope
+        .staged
+        .lock()
+        .insert(peer.clone(), vec![relay(authorized)]);
+    scope.proof.lock().insert(
+        peer.clone(),
+        ProofLease {
+            ceremony: CEREMONY,
+            address: EndpointAddr::new(identity(2).endpoint_id),
+            relays: vec![relay(proof_only)],
+            deadline: std::time::Instant::now() + Duration::from_secs(60),
+        },
+    );
+    let relayed = |host: &str| PathObservation::Relayed {
+        host: host.to_owned(),
+    };
+    let at =
+        |path: PathObservation, request| admit_at_handoff(scope.arrival(&peer, &path), request);
+    // The authorized route, and a direct path, carry frames and probes.
+    assert!(at(relayed(authorized), Request::Frame), "control");
+    assert!(at(PathObservation::Direct, Request::Frame), "control");
+    // The path the frame is on at the handoff is only the proof path: no frame.
+    assert!(!at(relayed(proof_only), Request::Frame));
+    assert!(
+        at(relayed(proof_only), Request::Probe),
+        "a probe still arrives"
+    );
+    // A relay no route of this peer named carries nothing.
+    assert!(!at(relayed("https://nobody.example/"), Request::Frame));
+    assert!(!at(relayed("https://nobody.example/"), Request::Probe));
+    // An expired lease is no path.
+    scope.proof.lock().get_mut(&peer).expect("lease").deadline = std::time::Instant::now();
+    assert!(!at(relayed(proof_only), Request::Probe));
 }

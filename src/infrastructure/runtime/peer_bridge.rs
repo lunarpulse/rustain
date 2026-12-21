@@ -119,11 +119,7 @@ pub(crate) async fn run_cli(action: &PeerAction) -> anyhow::Result<()> {
             // The route is decided by the durable current route authority (the
             // persisted paired route), never by prunable history; an unreadable
             // one in a workspace that has paired sends nothing.
-            let routing = crate::adapters::p2p_reach::owner_routing(
-                &crate::infrastructure::paths::workspace_p2p_reach_path(&workspace),
-                alias,
-                PairJournal::for_workspace(&workspace).exists(),
-            );
+            let routing = crate::adapters::p2p_reach::owner_routing(&workspace, alias);
             if let crate::adapters::p2p_reach::OwnerRouting::Unreadable(reason) = &routing {
                 anyhow::bail!(
                     "Nothing was sent: this workspace has paired, and the saved routes could not \
@@ -367,7 +363,7 @@ fn write_imported_reach(
         // exists: whatever is filed under this alias was recorded against a
         // previous key's ticket, and a stale address must not outlive the
         // trust decision that justified it.
-        return match crate::adapters::p2p_reach::clear_peer_reach(&reach_path, alias) {
+        return match crate::adapters::p2p_reach::clear_peer_reach(&reach_path, config_path, alias) {
             Ok(()) => None,
             Err(error) => Some(format!(
                 "The key is pinned, but a stale network address under {alias} could not be \
@@ -732,6 +728,15 @@ const OWNER_MAX_CONCURRENT: usize = 4;
 #[cfg(all(unix, feature = "p2p"))]
 const OWNER_CONTROL_SLOTS: usize = 2;
 
+/// A pairing ceremony ID as the owner protocol carries it (hex).
+#[cfg(all(unix, feature = "p2p"))]
+fn parse_ceremony(text: &str) -> Option<crate::domain::services::pairing::CeremonyId> {
+    hex::decode(text)
+        .ok()
+        .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
+        .map(crate::domain::services::pairing::Hex)
+}
+
 /// The running daemon's peer transport, as its local IPC drives it (Story 26.2,
 /// ADR-26-2-01 §5).
 ///
@@ -791,10 +796,10 @@ impl TransportOwner {
 
     /// Whether the saved routes carry a confirmed pairing's route for `alias`.
     async fn has_paired_route(&self, alias: &str) -> bool {
-        let reach = crate::infrastructure::paths::workspace_p2p_reach_path(&self.workspace);
+        let workspace = self.workspace.clone();
         let alias = alias.to_owned();
         tokio::task::spawn_blocking(move || {
-            crate::adapters::p2p_reach::owner_routing(&reach, &alias, true)
+            crate::adapters::p2p_reach::owner_routing(&workspace, &alias)
                 == crate::adapters::p2p_reach::OwnerRouting::Owner
         })
         .await
@@ -853,16 +858,7 @@ impl TransportOwner {
         // A paired peer is reached over the relay the pairing agreed, and a probe
         // proves reach through that relay or nothing: a direct path or another relay
         // is reported as exactly that. An ordinary peer keeps the ordinary report.
-        let paired = {
-            let reach = crate::infrastructure::paths::workspace_p2p_reach_path(&self.workspace);
-            let alias = alias.to_owned();
-            tokio::task::spawn_blocking(move || {
-                crate::adapters::p2p_reach::owner_routing(&reach, &alias, true)
-                    == crate::adapters::p2p_reach::OwnerRouting::Owner
-            })
-            .await
-            .unwrap_or(false)
-        };
+        let paired = self.has_paired_route(alias).await;
         let agreed = self.transport.route_relays(&peer);
         let report = match self.transport.probe(&peer).await {
             Ok(outcome) => {
@@ -895,21 +891,37 @@ impl TransportOwner {
         }
     }
 
-    /// The live probe-only grant of `ceremony`, read from the journal now.
-    async fn proving_grant(
+    /// The live probe-only grant of `ceremony` and what it still has left on its
+    /// original deadline, read from the journal now.
+    async fn proving_lease(
         &self,
         ceremony: crate::domain::services::pairing::CeremonyId,
-    ) -> Option<crate::domain::services::pairing::Grant> {
+    ) -> Option<(crate::domain::services::pairing::Grant, std::time::Duration)> {
         let workspace = self.workspace.clone();
         tokio::task::spawn_blocking(move || {
             PairJournal::for_workspace(&workspace)
-                .proving_grant(&ceremony)
+                .proving_lease(&ceremony)
                 .ok()
                 .flatten()
         })
         .await
         .ok()
         .flatten()
+    }
+
+    /// Stage `grant`'s proof lease for the time the grant itself has left, never a
+    /// fresh window, under the same serialization as every other route step.
+    async fn stage_pair_lease(
+        &self,
+        ceremony: &crate::domain::services::pairing::CeremonyId,
+        peer: &PeerId,
+        address: &PeerAddress,
+        remaining: std::time::Duration,
+    ) -> Result<(), crate::domain::ports::PeerTransportError> {
+        let _reconcile = self.reconcile.lock().await;
+        self.transport
+            .stage_proof_route(&ceremony.0, peer, address, remaining)
+            .await
     }
 
     /// Probe the peer of a **probe-only** pairing grant (RR-262-32/34).
@@ -927,14 +939,10 @@ impl TransportOwner {
         let refuse = |reason: &str| PeerOwnerOutcome::Refused {
             reason: reason.to_owned(),
         };
-        let Some(id) = hex::decode(ceremony)
-            .ok()
-            .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
-            .map(crate::domain::services::pairing::Hex)
-        else {
+        let Some(id) = parse_ceremony(ceremony) else {
             return refuse("That is not a pairing ceremony. Nothing was sent.");
         };
-        let Some(grant) = self.proving_grant(id).await else {
+        let Some((grant, remaining)) = self.proving_lease(id).await else {
             return refuse(
                 "No live pending pairing matches that request (it ended, expired or was \
                  revoked). Nothing was sent.",
@@ -954,14 +962,12 @@ impl TransportOwner {
             Err(error) => return refuse(&format!("The pending route is unusable ({error}).")),
         };
         let wanted = crate::domain::services::peer_reach_filter::relay_urls_of(&address);
-        // A proof route, not an ordinary one: nothing that sends, pings or dials for the
-        // roster can read it, and it goes when the grant does (see `EndProof`), pinned
-        // peer or not.
-        let window =
-            std::time::Duration::from_secs(crate::domain::services::pairing::PROVING_WINDOW_SECS);
+        // A proof lease, not an ordinary route: nothing that sends, pings or dials for
+        // the roster can read it, and it goes when the grant does (see `EndProof` and
+        // `FinishProof`), pinned peer or not. It lasts what the grant has left, so a
+        // retry does not renew it.
         if let Err(error) = self
-            .transport
-            .stage_proof_route(&peer_id, &address, window)
+            .stage_pair_lease(&id, &peer_id, &address, remaining)
             .await
         {
             return PeerOwnerOutcome::Rendered {
@@ -978,14 +984,14 @@ impl TransportOwner {
         self.transport.set_probe_gate(std::sync::Arc::new(
             crate::adapters::iroh::WorkspaceProbeGate::new(self.workspace.clone()),
         ));
-        let report = match self.transport.proof_probe(&peer_id).await {
+        let report = match self.transport.proof_probe(&id.0, &peer_id).await {
             Ok(outcome) => match outcome.path {
                 crate::domain::models::PathObservation::Relayed { host }
                     if wanted.contains(&host) =>
                 {
                     // The grant must still be the one that was probed for.
-                    let still = self.proving_grant(id).await;
-                    if still.as_ref().is_some_and(|now| {
+                    let still = self.proving_lease(id).await;
+                    if still.as_ref().is_some_and(|(now, _)| {
                         now.remote == grant.remote && now.generation == generation
                     }) {
                         return PeerOwnerOutcome::Proved {
@@ -1015,6 +1021,56 @@ impl TransportOwner {
         PeerOwnerOutcome::Rendered {
             text: probe_text(&grant.alias, &report),
             failed: true,
+        }
+    }
+
+    /// The one handoff of a promoted pairing: the ordinary route is installed in the
+    /// running transport **first**, from the durable promoted pairing, and the proof
+    /// lease that carried the proving probe ends only after it. Both under the one lock
+    /// every route step takes, so no request sees the relay withdrawn in between and
+    /// this host can receive the peer's first ordinary traffic without a probe, a ping
+    /// or a restart staging anything. The lease ends whether or not the ordinary route
+    /// could be installed (it ends with its grant); a refusal says what is not live.
+    async fn finish_proof(&self, ceremony: &str, peer: &str, alias: &str) -> PeerOwnerOutcome {
+        let refuse = |reason: String| PeerOwnerOutcome::Refused { reason };
+        let (Some(id), Ok(peer_id)) = (parse_ceremony(ceremony), PeerId::parse(peer)) else {
+            return refuse("That is not a pairing ceremony and peer identity.".to_owned());
+        };
+        let _reconcile = self.reconcile.lock().await;
+        let installed = match self.resolve(alias).await {
+            Ok((resolved, address)) if resolved == peer_id => {
+                if self.has_paired_route(alias).await {
+                    self.ensure_route(&peer_id, &address, true)
+                        .await
+                        .map_err(|error| {
+                            format!("The route for {alias} could not be staged ({error}).")
+                        })
+                } else {
+                    Err(format!(
+                        "{alias} has no confirmed pairing route on file; nothing was staged."
+                    ))
+                }
+            }
+            Ok(_) => Err(format!("{alias} names another peer; nothing was staged.")),
+            Err(refusal) => Err(rows::ping_refusal_text(alias, &refusal)),
+        };
+        if installed.is_ok() {
+            // A host that has just paired answers probes from here on (once; a second
+            // install is a no-op).
+            self.transport.set_probe_gate(std::sync::Arc::new(
+                crate::adapters::iroh::WorkspaceProbeGate::new(self.workspace.clone()),
+            ));
+        }
+        self.transport.end_proof_route(&peer_id, &id.0).await;
+        match installed {
+            Ok(()) => {
+                tracing::info!(
+                    alias,
+                    "pairing handed the ordinary route to the running transport"
+                );
+                PeerOwnerOutcome::Done
+            }
+            Err(reason) => refuse(reason),
         }
     }
 
@@ -1082,7 +1138,8 @@ impl crate::adapters::daemon::server::PeerOwnerPort for TransportOwner {
             | PeerOwnerRequest::PairProbe { .. } => &self.slots,
             PeerOwnerRequest::StageRoute { .. }
             | PeerOwnerRequest::RemoveRoute { .. }
-            | PeerOwnerRequest::EndProof { .. } => &self.control,
+            | PeerOwnerRequest::EndProof { .. }
+            | PeerOwnerRequest::FinishProof { .. } => &self.control,
         };
         let Ok(_slot) = pool.try_acquire() else {
             return PeerOwnerOutcome::Refused {
@@ -1133,17 +1190,26 @@ impl crate::adapters::daemon::server::PeerOwnerPort for TransportOwner {
                     },
                 }
             }
-            PeerOwnerRequest::EndProof { peer } => match PeerId::parse(&peer) {
-                Ok(peer) => {
-                    // Whether or not the peer is independently pinned: a proof route
-                    // is never an ordinary route and goes with its grant.
-                    self.transport.remove_proof_route(&peer).await;
-                    PeerOwnerOutcome::Done
+            PeerOwnerRequest::EndProof { ceremony, peer } => {
+                match (parse_ceremony(&ceremony), PeerId::parse(&peer)) {
+                    (Some(id), Ok(peer)) => {
+                        // Whether or not the peer is independently pinned: a proof lease
+                        // is never an ordinary route and goes with its grant, and only
+                        // this ceremony's.
+                        let _reconcile = self.reconcile.lock().await;
+                        self.transport.end_proof_route(&peer, &id.0).await;
+                        PeerOwnerOutcome::Done
+                    }
+                    _ => PeerOwnerOutcome::Refused {
+                        reason: "That is not a pairing ceremony and peer identity.".to_owned(),
+                    },
                 }
-                Err(_) => PeerOwnerOutcome::Refused {
-                    reason: "That is not a peer identity.".to_owned(),
-                },
-            },
+            }
+            PeerOwnerRequest::FinishProof {
+                ceremony,
+                peer,
+                alias,
+            } => self.finish_proof(&ceremony, &peer, &alias).await,
             PeerOwnerRequest::RemoveRoute { peer } => {
                 let _reconcile = self.reconcile.lock().await;
                 match PeerId::parse(&peer) {
@@ -2803,8 +2869,6 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(120), async {
             let workspace = tempfile::tempdir().expect("workspace");
             let config_path = workspace_p2p_config_path(workspace.path());
-            let reach_path =
-                crate::infrastructure::paths::workspace_p2p_reach_path(workspace.path());
             let journal = PairJournal::for_workspace(workspace.path());
             journal
                 .begin_pending_routed(
@@ -2815,9 +2879,7 @@ mod tests {
                 )
                 .unwrap();
             journal.commit(&ceremony(1)).unwrap();
-            let owner = |alias| {
-                crate::adapters::p2p_reach::owner_routing(&reach_path, alias, journal.exists())
-            };
+            let owner = |alias| crate::adapters::p2p_reach::owner_routing(workspace.path(), alias);
             assert_eq!(
                 owner("srv"),
                 crate::adapters::p2p_reach::OwnerRouting::Owner
@@ -3195,6 +3257,247 @@ mod owner_tests {
         .expect("the test must finish in bounded time");
     }
 
+    /// A promoted pairing for `alias` with the peer of host `seed`, and a probe-only
+    /// proof lease for the same ceremony on `owner`'s transport, as a probe leaves them.
+    async fn promoted_with_lease(
+        a: &Host,
+        owner: &TransportOwner,
+        alias: &str,
+        seed: u8,
+        relay: &str,
+    ) -> (crate::domain::services::pairing::CeremonyId, PeerId) {
+        use crate::domain::services::pairing::Hex;
+        let journal = PairJournal::for_workspace(a.dir.path());
+        let ceremony = Hex([5_u8; 16]);
+        let key = Hex(signing(seed).verifying_key().to_bytes());
+        journal
+            .begin_pending_routed(ceremony, alias, key, Some(relay.to_owned()))
+            .expect("pending");
+        let grant = journal
+            .begin_proving(&ceremony)
+            .expect("proving")
+            .expect("roster accepts");
+        let peer = pin(seed).peer_id().expect("peer id");
+        let (_, remaining) = owner
+            .proving_lease(ceremony)
+            .await
+            .expect("a live probe-only grant");
+        let address = crate::adapters::iroh::relay_only_address(&key.0, relay).expect("address");
+        owner
+            .stage_pair_lease(&ceremony, &peer, &address, remaining)
+            .await
+            .expect("lease");
+        assert!(a.transport.has_proof_route(&peer));
+        assert_eq!(
+            journal
+                .promote(&PairJournal::proof_for(&grant))
+                .expect("promoted"),
+            crate::domain::services::pairing::GrantState::Committed
+        );
+        (ceremony, peer)
+    }
+
+    /// R3-262-01: the handoff installs the promoted pairing's ordinary route in the
+    /// running transport and only then ends the proof lease, so the relay this host
+    /// receives through is never withdrawn in between: the route is live, the lease is
+    /// gone, and the relay is still on the endpoint, with no probe, ping or restart
+    /// staging anything first. Ending the lease alone (the old step) leaves the host
+    /// with neither.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_promotion_hands_the_ordinary_route_to_the_running_owner_before_the_lease_ends() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            let relay = "https://relay.example/";
+            let a = host(1).await;
+            let owner = a.owner(1);
+            let (ceremony, peer) = promoted_with_lease(&a, &owner, "agent-b", 2, relay).await;
+            assert!(
+                !a.transport.has_route(&peer),
+                "premise: no ordinary route yet"
+            );
+            let outcome = owner
+                .handle(PeerOwnerRequest::FinishProof {
+                    ceremony: hex::encode(ceremony.0),
+                    peer: peer.as_str().to_owned(),
+                    alias: "agent-b".to_owned(),
+                })
+                .await;
+            assert!(matches!(outcome, PeerOwnerOutcome::Done), "{outcome:?}");
+            assert!(
+                a.transport.has_route(&peer),
+                "the ordinary route was not installed by the handoff"
+            );
+            assert!(
+                !a.transport.has_proof_route(&peer),
+                "the lease outlived its grant"
+            );
+            assert_eq!(a.transport.route_relays(&peer), [relay]);
+            assert!(
+                a.transport.relay_registered(relay).await,
+                "the relay this host receives through was withdrawn by the handoff"
+            );
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
+
+    /// R3-262-01: a handoff that cannot install the ordinary route (nothing promoted
+    /// stands behind the alias) says so, installs nothing, and still ends the lease: a
+    /// lease ends with its grant.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_handoff_without_a_promoted_pairing_installs_nothing_and_still_ends_the_lease() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            use crate::domain::services::pairing::Hex;
+            let relay = "https://relay.example/";
+            let a = host(1).await;
+            let owner = a.owner(1);
+            let journal = PairJournal::for_workspace(a.dir.path());
+            let ceremony = Hex([6_u8; 16]);
+            journal
+                .begin_pending_routed(
+                    ceremony,
+                    "agent-b",
+                    Hex(signing(2).verifying_key().to_bytes()),
+                    Some(relay.to_owned()),
+                )
+                .expect("pending");
+            journal
+                .begin_proving(&ceremony)
+                .expect("proving")
+                .expect("grant");
+            let peer = pin(2).peer_id().expect("peer id");
+            let (_, remaining) = owner.proving_lease(ceremony).await.expect("lease");
+            let address = crate::adapters::iroh::relay_only_address(
+                &signing(2).verifying_key().to_bytes(),
+                relay,
+            )
+            .expect("address");
+            owner
+                .stage_pair_lease(&ceremony, &peer, &address, remaining)
+                .await
+                .expect("lease");
+            // Never promoted.
+            let outcome = owner
+                .handle(PeerOwnerRequest::FinishProof {
+                    ceremony: hex::encode(ceremony.0),
+                    peer: peer.as_str().to_owned(),
+                    alias: "agent-b".to_owned(),
+                })
+                .await;
+            match outcome {
+                PeerOwnerOutcome::Refused { reason } => {
+                    assert!(reason.contains("agent-b"), "{reason}");
+                }
+                other => panic!("a route nothing promoted was reported live: {other:?}"),
+            }
+            assert!(!a.transport.has_route(&peer), "an ordinary route appeared");
+            assert!(
+                !a.transport.has_proof_route(&peer),
+                "the lease outlived its grant"
+            );
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
+
+    /// R3-262-06: a lease lasts what its grant has left on the grant's own deadline.
+    /// The owner's real probe request, asked again after most of the window has passed
+    /// (an owner retry), never opens a fresh window: the lease's deadline is the grant's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retry_does_not_renew_the_lease_past_the_grants_own_deadline() {
+        tokio::time::timeout(std::time::Duration::from_secs(180), async {
+            use crate::domain::services::pairing::{Hex, PROVING_WINDOW_SECS};
+            let relay = "https://relay.example/";
+            let a = host(1).await;
+            let owner = a.owner(1);
+            let journal = PairJournal::for_workspace(a.dir.path());
+            let ceremony = Hex([4_u8; 16]);
+            let key = Hex(signing(2).verifying_key().to_bytes());
+            journal
+                .begin_pending_routed(ceremony, "agent-b", key, Some(relay.to_owned()))
+                .expect("pending");
+            let grant = journal
+                .begin_proving(&ceremony)
+                .expect("proving")
+                .expect("grant");
+            let peer = pin(2).peer_id().expect("peer id");
+            let ask = || PeerOwnerRequest::PairProbe {
+                ceremony: hex::encode(ceremony.0),
+                peer: peer.as_str().to_owned(),
+                generation: grant.generation,
+            };
+            // The relay does not exist: each probe stages its lease and then cannot dial.
+            let _ = owner.handle(ask()).await;
+            assert!(a.transport.proof_lease_deadline(&peer).is_some());
+            // A third of the window has passed when the owner retries (the lease is
+            // asked for again, and the dial that follows takes a while).
+            journal.advance_clock(PROVING_WINDOW_SECS - 60);
+            let retried = std::time::Instant::now();
+            let _ = owner.handle(ask()).await;
+            let second = a.transport.proof_lease_deadline(&peer).expect("a lease");
+            assert!(
+                second <= retried + std::time::Duration::from_secs(61),
+                "a retry opened a fresh window: {:?} left",
+                second.saturating_duration_since(retried)
+            );
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
+
+    /// R3-262-04: a paired route an earlier build left behind, with no promoted grant
+    /// behind it, is not reconciled into the running owner and is not "paired" for it:
+    /// the staging request is refused, nothing is installed, the pin is untouched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_legacy_paired_route_is_not_staged_by_the_running_owner() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            let relay = "https://relay.example/";
+            let a = host(1).await;
+            let b_id = pin(2).peer_id().expect("peer id");
+            pin_peer_in_workspace_config(&a.config(), "agent-b", &pin(2)).expect("pin");
+            let address = crate::adapters::iroh::relay_only_address(
+                &signing(2).verifying_key().to_bytes(),
+                relay,
+            )
+            .expect("address");
+            let lock = crate::adapters::p2p_config::P2pConfigWriteLock::acquire(&a.config())
+                .expect("lock");
+            crate::adapters::p2p_reach::stage_paired_reach_locked(
+                &crate::infrastructure::paths::workspace_p2p_reach_path(a.dir.path()),
+                "agent-b",
+                &address,
+                1,
+                &lock,
+            )
+            .expect("legacy route");
+            drop(lock);
+            let owner = a.owner(1);
+            for request in [
+                PeerOwnerRequest::StageRoute {
+                    alias: "agent-b".into(),
+                },
+                PeerOwnerRequest::FinishProof {
+                    ceremony: hex::encode([9_u8; 16]),
+                    peer: b_id.as_str().to_owned(),
+                    alias: "agent-b".into(),
+                },
+            ] {
+                let outcome = owner.handle(request.clone()).await;
+                assert!(
+                    matches!(outcome, PeerOwnerOutcome::Refused { .. }),
+                    "{request:?}: a legacy route was staged: {outcome:?}"
+                );
+            }
+            assert!(!a.transport.has_route(&b_id), "the legacy route went live");
+            assert_eq!(
+                crate::adapters::p2p_config::peer_dial_verdict_from_workspace(a.dir.path(), &b_id),
+                crate::domain::services::peer_dial::PeerDialVerdict::Admit,
+                "the operator's pin is untouched"
+            );
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
+
     /// SEC-B-09: stage/remove reconcile durable state. An alias with no confirmed
     /// pairing route is not staged, and a route is withdrawn only once its peer is
     /// no longer pinned.
@@ -3384,9 +3687,20 @@ mod owner_tests {
             b.transport.set_probe_gate(Arc::new(WorkspaceProbeGate::new(
                 b.dir.path().to_path_buf(),
             )));
-            pin_peer_in_workspace_config(&a.config(), "b", &pin(2)).expect("a pins b");
+            // A promoted pairing with b (its pin and its saved paired route)...
+            let journal = PairJournal::for_workspace(a.dir.path());
+            let ceremony = crate::domain::services::pairing::Hex([3_u8; 16]);
+            journal
+                .begin_pending_routed(
+                    ceremony,
+                    "b",
+                    crate::domain::services::pairing::Hex(signing(2).verifying_key().to_bytes()),
+                    Some("https://relay.example/".to_owned()),
+                )
+                .expect("pending");
+            journal.commit(&ceremony).expect("promoted");
             let b_id = pin(2).peer_id().expect("peer id");
-            // A paired route (as a pairing stages it), but over a direct address.
+            // ...whose saved route is then over a direct address.
             let lock =
                 crate::adapters::p2p_config::P2pConfigWriteLock::acquire(&a.config()).unwrap();
             crate::adapters::p2p_reach::stage_paired_reach_locked(

@@ -32,6 +32,7 @@ use crate::adapters::pair_session::{
 use crate::adapters::pair_tls::TlsScope;
 use crate::adapters::pair_wire::{LinkError, PairLink, canonical_origin};
 use crate::domain::models::{PairEnding, PairView, PeerId, RelayConfigState, RelayMode};
+use crate::domain::services::pairing::CeremonyId;
 use crate::infrastructure::runtime::peer_bridge::{OwnerCallError, owner_call};
 
 /// This host's identity key, the same one the peer transport signs with.
@@ -166,6 +167,17 @@ fn proof_of(
     }
 }
 
+/// The owner's answer to a handoff: `Ok` only when it says the ordinary route is live.
+fn handed_off(outcome: Result<PeerOwnerOutcome, OwnerCallError>) -> Result<(), String> {
+    match outcome {
+        Ok(PeerOwnerOutcome::Done) => Ok(()),
+        Ok(PeerOwnerOutcome::Refused { reason }) => Err(reason),
+        Ok(_) => Err("the owner answered something else".to_owned()),
+        Err(OwnerCallError::NoDaemon) => Err("no rustain daemon is running".to_owned()),
+        Err(OwnerCallError::Failed(reason)) => Err(reason),
+    }
+}
+
 /// The transport owner reached over the daemon's local IPC: the terminal and the
 /// local TUI have no transport of their own and never bind one.
 pub struct IpcOwner {
@@ -190,11 +202,21 @@ impl OwnerPort for IpcOwner {
         )
     }
 
-    fn end_proof(&self, peer: &str) {
+    fn end_proof(&self, ceremony: &CeremonyId, peer: &str) {
         let request = PeerOwnerRequest::EndProof {
+            ceremony: hex::encode(ceremony.0),
             peer: peer.to_owned(),
         };
         let _ = self.runtime.block_on(owner_call(&self.workspace, request));
+    }
+
+    fn hand_off(&self, ceremony: &CeremonyId, peer: &str, alias: &str) -> Result<(), String> {
+        let request = PeerOwnerRequest::FinishProof {
+            ceremony: hex::encode(ceremony.0),
+            peer: peer.to_owned(),
+            alias: alias.to_owned(),
+        };
+        handed_off(self.runtime.block_on(owner_call(&self.workspace, request)))
     }
 }
 
@@ -222,11 +244,21 @@ impl OwnerPort for InProcessOwner {
         )
     }
 
-    fn end_proof(&self, peer: &str) {
+    fn end_proof(&self, ceremony: &CeremonyId, peer: &str) {
         let request = PeerOwnerRequest::EndProof {
+            ceremony: hex::encode(ceremony.0),
             peer: peer.to_owned(),
         };
         let _ = self.runtime.block_on(self.owner.handle(request));
+    }
+
+    fn hand_off(&self, ceremony: &CeremonyId, peer: &str, alias: &str) -> Result<(), String> {
+        let request = PeerOwnerRequest::FinishProof {
+            ceremony: hex::encode(ceremony.0),
+            peer: peer.to_owned(),
+            alias: alias.to_owned(),
+        };
+        handed_off(Ok(self.runtime.block_on(self.owner.handle(request))))
     }
 }
 

@@ -1124,9 +1124,27 @@ pub enum PeerOwnerRequest {
         /// The grant generation the caller holds.
         generation: u64,
     },
-    /// End a peer's **proof route** (its probe-only grant ended or was promoted),
-    /// pinned or not. A proof route is never an ordinary route; this never touches one.
-    EndProof { peer: String },
+    /// End `ceremony`'s **proof lease** for `peer` (its probe-only grant ended without
+    /// being promoted), pinned or not. A proof lease is never an ordinary route; this
+    /// never touches one, nor another ceremony's lease.
+    EndProof {
+        /// The ceremony's ID (hex).
+        ceremony: String,
+        /// The peer identity the lease names.
+        peer: String,
+    },
+    /// The handoff of a **promoted** pairing: install `alias`'s ordinary route in the
+    /// running transport from the durable pairing, then (and only then) end
+    /// `ceremony`'s proof lease for `peer`, as one sequenced step. Answers `Done` only
+    /// when the ordinary route is live; otherwise a refusal says what is not.
+    FinishProof {
+        /// The ceremony's ID (hex).
+        ceremony: String,
+        /// The peer identity the pairing names.
+        peer: String,
+        /// The alias the promoted pairing gave the peer.
+        alias: String,
+    },
 }
 
 /// The answer to a [`ClientFrame::PeerOwner`].

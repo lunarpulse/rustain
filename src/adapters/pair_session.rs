@@ -40,7 +40,7 @@ use crate::adapters::pair_client::{
     Expectation, PairApi, SavedCeremony, approvals, bound_to_this_host, derive, fresh_contribution,
     public_key,
 };
-use crate::adapters::pair_journal::{JournalError, PairJournal};
+use crate::adapters::pair_journal::{JournalError, PairJournal, Saved};
 use crate::adapters::pair_rendezvous::{CallError, Rendezvous};
 use crate::adapters::pair_wire::{ErrorCode, PairLink, StatusReply};
 use crate::domain::models::{PairEnding, PairReceipt, PairStage, PairView};
@@ -96,10 +96,16 @@ pub struct ProofRequest {
 pub trait OwnerPort: Send + Sync + 'static {
     /// One content-free probe of the grant's peer through the grant's relay.
     fn prove(&self, request: &ProofRequest) -> OwnerProof;
-    /// End the **proof route** of a peer whose probe-only grant ended or was promoted
-    /// (best effort; it also lapses by itself). A proof route is never an ordinary
-    /// route, so this never depends on whether the peer is independently pinned.
-    fn end_proof(&self, peer: &str);
+    /// End `ceremony`'s **proof lease** for a peer whose probe-only grant ended without
+    /// being promoted (best effort; it also lapses by itself at the grant's own
+    /// deadline). A proof lease is never an ordinary route, so this never depends on
+    /// whether the peer is independently pinned, and it never ends another ceremony's.
+    fn end_proof(&self, ceremony: &CeremonyId, peer: &str);
+    /// The handoff of a **promoted** pairing, one sequenced step in the running owner:
+    /// install `alias`'s ordinary route in the live transport, then end the proof
+    /// lease. `Ok` only when the ordinary route is live there; otherwise the reason it
+    /// is not. A pairing is not reported ready before this has answered `Ok`.
+    fn hand_off(&self, ceremony: &CeremonyId, peer: &str, alias: &str) -> Result<(), String>;
 }
 
 /// The answer to a proof probe.
@@ -748,6 +754,11 @@ impl Worker {
             Conclusion::Withdrawn { detail, unresolved } => {
                 self.end(PairEnding::NotReached { detail, unresolved });
             }
+            Conclusion::NotPromoted { detail, unresolved } => {
+                self.end(PairEnding::NotPromoted { detail, unresolved });
+            }
+            Conclusion::Uncertain { detail } => self.end(PairEnding::Uncertain { detail }),
+            Conclusion::SavedNotLive { detail } => self.end(PairEnding::SavedNotLive { detail }),
         }
     }
 }
@@ -765,9 +776,21 @@ enum Conclusion {
     },
     /// The roster would not take the grant: nothing was made.
     NotSaved(PairEnding),
-    /// The grant never reached ordinary trust. `unresolved`: this machine could not
-    /// record that it ended (it expires by itself and trusts nothing meanwhile).
+    /// The peer never answered, or its answer was not for this grant: the grant never
+    /// reached ordinary trust. `unresolved`: this machine could not record that it
+    /// ended (it expires by itself and trusts nothing meanwhile).
     Withdrawn { detail: String, unresolved: bool },
+    /// The peer answered and the answer was for this grant, but the promotion did not
+    /// happen (a revoke, a roster conflict, a route another writer changed): the
+    /// grant ended. `detail` says what stayed on this machine, read from the files.
+    NotPromoted { detail: String, unresolved: bool },
+    /// The peer answered but what was durably saved is partial or cannot be read
+    /// back: `detail` says exactly which of the pin, the route and the ledger is
+    /// there. This machine may trust the peer.
+    Uncertain { detail: String },
+    /// Promoted and durable, but the running daemon could not install the ordinary
+    /// route: the pairing is on file and the peer is trusted, and it is not live.
+    SavedNotLive { detail: String },
 }
 
 /// Make the grant probe-only, require the evidence, then promote. The peer is **not
@@ -808,21 +831,20 @@ fn conclude(
         let last = match owner.prove(&request) {
             OwnerProof::Proved { proof, rtt_ms } => break (proof, rtt_ms),
             OwnerProof::NoOwner => {
-                owner.end_proof(&grant.remote);
+                owner.end_proof(ceremony, &grant.remote);
                 return withdraw(
                     journal,
                     &grant,
                     "No running rustain daemon carries this machine's peer transport, so the \
                      peer could not be probed. Start it (`rustain daemon start`)."
                         .to_owned(),
-                    None,
                 );
             }
             OwnerProof::NotYet(reason) => reason,
         };
         if started.elapsed() > budget {
-            owner.end_proof(&grant.remote);
-            return withdraw(journal, &grant, last, None);
+            owner.end_proof(ceremony, &grant.remote);
+            return withdraw(journal, &grant, last);
         }
         std::thread::sleep(pause);
     };
@@ -832,42 +854,60 @@ fn conclude(
         || proof.peer != grant.remote
         || proof.generation != grant.generation
     {
-        owner.end_proof(&grant.remote);
+        owner.end_proof(ceremony, &grant.remote);
         return withdraw(
             journal,
             &grant,
             "The probe answer was for another pairing.".to_owned(),
-            None,
         );
     }
-    let promoted = (&proof, rtt_ms);
-    let conclusion = match journal.promote(&proof) {
-        Ok(GrantState::Committed) => paired(&proof, rtt_ms),
-        Ok(_) => withdraw(
+    match journal.promote(&proof) {
+        Ok(GrantState::Committed) => handoff(owner, &grant, &proof, rtt_ms),
+        Ok(_) | Err(JournalError::Ledger(LedgerRefusal::Terminal | LedgerRefusal::Superseded)) => {
+            after_proof(
+                journal,
+                owner,
+                &grant,
+                (&proof, rtt_ms),
+                "The pairing was ended (revoked, or this machine's roster now names another key \
+                 for this peer) before it could be saved."
+                    .to_owned(),
+            )
+        }
+        Err(JournalError::Ledger(LedgerRefusal::Expired)) => after_proof(
             journal,
+            owner,
             &grant,
-            "The pairing was ended (revoked, or this machine's roster now names another key \
-             for this peer) before it could be saved."
-                .to_owned(),
-            Some(promoted),
+            (&proof, rtt_ms),
+            "The pairing ran out of time before it could be saved.".to_owned(),
         ),
-        Err(JournalError::Ledger(LedgerRefusal::RouteChanged)) => withdraw(
+        // Evidence the stored grant does not match (another relay): not an answer for
+        // this pairing, so nothing was proven.
+        Err(JournalError::Ledger(LedgerRefusal::ProofMismatch)) => {
+            owner.end_proof(ceremony, &grant.remote);
+            withdraw(
+                journal,
+                &grant,
+                "The probe answer was not for the relay this pairing agreed.".to_owned(),
+            )
+        }
+        Err(JournalError::Ledger(LedgerRefusal::RouteChanged)) => after_proof(
             journal,
+            owner,
             &grant,
+            (&proof, rtt_ms),
             "The saved route for this peer changed while the pairing was being proven, so this \
              pairing did not overwrite it. Pair again."
                 .to_owned(),
-            Some(promoted),
         ),
-        Err(error) => withdraw(
+        Err(error) => after_proof(
             journal,
+            owner,
             &grant,
-            format!("The proven pairing could not be saved ({error}). It is not paired."),
-            Some(promoted),
+            (&proof, rtt_ms),
+            format!("The proven pairing could not be saved ({error})."),
         ),
-    };
-    owner.end_proof(&grant.remote);
-    conclusion
+    }
 }
 
 fn paired(proof: &Proof, rtt_ms: u64) -> Conclusion {
@@ -879,28 +919,100 @@ fn paired(proof: &Proof, rtt_ms: u64) -> Conclusion {
     }
 }
 
-/// End a probe-only grant and say what is and is not true. Only the grant this
-/// ceremony recorded is ended: a pin, a route or a later replacement that exists
-/// independently is never removed. The result is the **reconciled durable state**: ending a
-/// grant runs recovery first, which can finish a proven promotion that was only
-/// partly written; then the grant is paired (and says so), not withdrawn. When the end
-/// cannot be recorded the surface is told so (an unproven grant lapses on its own).
-fn withdraw(
+/// The promoted pairing is durable: hand its ordinary route to the running owner and
+/// end the proof lease in one sequenced step, and say "paired" only if the route is
+/// live. A pairing whose live transition failed is saved and trusted but not ready,
+/// and is reported as exactly that.
+fn handoff(owner: &dyn OwnerPort, grant: &Grant, proof: &Proof, rtt_ms: u64) -> Conclusion {
+    match owner.hand_off(&grant.ceremony, &grant.remote, &grant.alias) {
+        Ok(()) => paired(proof, rtt_ms),
+        Err(reason) => Conclusion::SavedNotLive {
+            detail: format!(
+                "The pairing with {alias} is saved and this machine trusts it, but the running \
+                 daemon did not install its route ({reason}).",
+                alias = grant.alias
+            ),
+        },
+    }
+}
+
+/// What the files hold for a grant, in words: the pin, the route and the ledger, as
+/// read now.
+fn saved_facts(grant: &Grant, saved: &Saved) -> String {
+    let alias = &grant.alias;
+    let pin = if saved.pin {
+        format!(
+            "A pin for {alias} naming this peer IS on this machine's roster (whoever wrote it) \
+             and still admits it"
+        )
+    } else {
+        format!("No pin for {alias} naming this peer is on this machine's roster")
+    };
+    let route = if saved.route {
+        "a paired route for it is on file"
+    } else {
+        "no paired route for it is on file"
+    };
+    let ledger = match saved.state {
+        Some(GrantState::Committed) => "the pairing is recorded as saved",
+        Some(GrantState::Cancelled) => "the pairing is recorded as ended",
+        Some(GrantState::Committing) => "the pairing is recorded as half saved",
+        Some(GrantState::Proving | GrantState::Pending) => "the pairing is recorded as not saved",
+        None => "the pairing record cannot be read",
+    };
+    format!("{pin}; {route}; {ledger}.")
+}
+
+/// Report a failure **after** the peer answered, from what is durably there: end
+/// whatever is still live (which runs recovery first, so a promotion that was only
+/// partly written is finished, never reported as withdrawn), then read the pin, the
+/// route and the ledger back. A pairing that recovery finished is handed off and
+/// reported as it is; an ended grant says what stayed; anything partial or unreadable
+/// says it is uncertain and never "nothing was trusted".
+fn after_proof(
     journal: &PairJournal,
+    owner: &dyn OwnerPort,
     grant: &Grant,
-    why: String,
-    promoted: Option<(&Proof, u64)>,
+    (proof, rtt_ms): (&Proof, u64),
+    cause: String,
 ) -> Conclusion {
+    let ended = journal.cancel(&grant.ceremony);
+    let saved = journal.saved(grant);
+    if saved.joined {
+        return handoff(owner, grant, proof, rtt_ms);
+    }
+    owner.end_proof(&grant.ceremony, &grant.remote);
+    let facts = saved_facts(grant, &saved);
+    let alias = &grant.alias;
+    match (saved.state, ended) {
+        (Some(GrantState::Cancelled), Ok(())) => Conclusion::NotPromoted {
+            detail: format!("{cause} {facts}"),
+            unresolved: false,
+        },
+        (Some(GrantState::Cancelled), Err(error)) => Conclusion::NotPromoted {
+            detail: format!(
+                "{cause} {facts} This machine could not record that the pending pairing ended \
+                 ({error}); check `rustain peer list`."
+            ),
+            unresolved: true,
+        },
+        _ => Conclusion::Uncertain {
+            detail: format!(
+                "{cause} {facts} Check `rustain peer list`: if {alias} appears it is trusted now, \
+                 and `rustain peer revoke {alias}` removes it. Starting the daemon again \
+                 finishes or ends a half-saved pairing."
+            ),
+        },
+    }
+}
+
+/// End a probe-only grant the peer never proved and say what is and is not true. Only
+/// the grant this ceremony recorded is ended: a pin, a route or a later replacement that
+/// exists independently is never removed. When the end cannot be recorded the surface is
+/// told so (an unproven grant lapses on its own).
+fn withdraw(journal: &PairJournal, grant: &Grant, why: String) -> Conclusion {
     let mut detail = why;
     let ended = journal.cancel(&grant.ceremony);
-    if let Some((proof, rtt_ms)) = promoted
-        && matches!(
-            journal.grant(&grant.ceremony),
-            Ok(Some(ref now)) if now.state == GrantState::Committed
-        )
-    {
-        return paired(proof, rtt_ms);
-    }
     let mut unresolved = false;
     if let Err(error) = ended {
         unresolved = true;
@@ -1033,6 +1145,9 @@ mod tests {
         answers: parking_lot::Mutex<std::collections::VecDeque<OwnerProof>>,
         requests: parking_lot::Mutex<Vec<ProofRequest>>,
         removed: parking_lot::Mutex<Vec<String>>,
+        /// Each handoff asked for, as (ceremony, alias), and what the owner answers.
+        handoffs: parking_lot::Mutex<Vec<(CeremonyId, String)>>,
+        handoff: parking_lot::Mutex<Result<(), String>>,
         /// Runs on each probe (a test's way to act while the probe is in flight).
         during: Box<dyn Fn() + Send + Sync>,
     }
@@ -1043,6 +1158,8 @@ mod tests {
                 answers: parking_lot::Mutex::new(answers.into()),
                 requests: parking_lot::Mutex::new(Vec::new()),
                 removed: parking_lot::Mutex::new(Vec::new()),
+                handoffs: parking_lot::Mutex::new(Vec::new()),
+                handoff: parking_lot::Mutex::new(Ok(())),
                 during: Box::new(|| {}),
             }
         }
@@ -1059,8 +1176,12 @@ mod tests {
                 answers.front().cloned().expect("scripted")
             }
         }
-        fn end_proof(&self, peer: &str) {
+        fn end_proof(&self, _ceremony: &CeremonyId, peer: &str) {
             self.removed.lock().push(peer.to_owned());
+        }
+        fn hand_off(&self, ceremony: &CeremonyId, _peer: &str, alias: &str) -> Result<(), String> {
+            self.handoffs.lock().push((*ceremony, alias.to_owned()));
+            self.handoff.lock().clone()
         }
     }
 
@@ -1136,6 +1257,40 @@ mod tests {
         );
         assert_eq!(pinned_aliases(dir.path()), ["agent-x"]);
         assert_eq!(owner.requests.lock()[0].generation, proof.generation);
+        assert_eq!(
+            *owner.handoffs.lock(),
+            [(id, "agent-x".to_owned())],
+            "the ordinary route was handed to the running owner before the pairing was reported"
+        );
+    }
+
+    /// R3-262-01: "paired" is reported only once the running owner has installed the
+    /// ordinary route. When it cannot, the pairing is saved and trusted and is reported
+    /// as exactly that (never as ready, never as "nothing was trusted").
+    #[test]
+    fn a_pairing_is_not_ready_before_the_running_owner_has_its_route() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(dir.path());
+        let proof = evidence(&journal, &id);
+        let owner = FakeOwner::new(vec![OwnerProof::Proved { proof, rtt_ms: 3 }]);
+        *owner.handoff.lock() = Err("the daemon is stopping".to_owned());
+        let outcome = conclude(&journal, &owner, &id, BUDGET, PAUSE);
+        let Conclusion::SavedNotLive { detail } = &outcome else {
+            panic!("a route that was never installed was reported ready: {outcome:?}");
+        };
+        assert!(detail.contains("the daemon is stopping"), "{detail}");
+        assert!(
+            journal.is_paired("agent-x") && pinned_aliases(dir.path()) == ["agent-x"],
+            "the pairing itself is durable"
+        );
+        let statement = PairEnding::SavedNotLive {
+            detail: detail.clone(),
+        }
+        .statement("agent-x");
+        assert!(
+            statement.contains("not ready") && !statement.contains("Nothing was trusted"),
+            "{statement}"
+        );
     }
 
     /// B02: a finalization that lacks any evidence never pins, and says so.
@@ -1237,11 +1392,134 @@ mod tests {
             racing.revoke("agent-x").expect("revoke");
         });
         let outcome = conclude(&journal, &owner, &id, BUDGET, PAUSE);
+        // The peer did answer, so this is not "never answered": it is a proven pairing
+        // that was ended before it could be saved.
+        let Conclusion::NotPromoted { detail, unresolved } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(!unresolved, "{detail}");
         assert!(
-            matches!(outcome, Conclusion::Withdrawn { .. }),
-            "{outcome:?}"
+            detail.contains("No pin for agent-x") && detail.contains("recorded as ended"),
+            "the detail is read from the files: {detail}"
         );
         assert!(pinned_aliases(dir.path()).is_empty() && !journal.any_paired());
+        assert!(owner.handoffs.lock().is_empty(), "nothing was handed off");
+    }
+
+    /// R3-262-05: a promotion that wrote the pin and then could not record it (the
+    /// ledger write fails from then on) is reported from what is actually on disk: the
+    /// pin and route are there, the ledger says half saved, the peer is admitted. Never
+    /// "nothing was trusted", never "paired".
+    #[test]
+    fn a_pin_that_landed_before_its_marker_failed_is_reported_as_uncertain_and_trusted() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(dir.path());
+        let proof = evidence(&journal, &id);
+        let mut owner = FakeOwner::new(vec![OwnerProof::Proved { proof, rtt_ms: 5 }]);
+        let racing = journal.clone();
+        // The promotion's intent (the next write) is recorded; the write that marks it
+        // done, and every one after it, fails with nothing written.
+        owner.during = Box::new(move || racing.fail_saves(1, false));
+        let outcome = conclude(&journal, &owner, &id, BUDGET, PAUSE);
+        let Conclusion::Uncertain { detail } = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(
+            detail.contains("agent-x naming this peer IS on this machine's roster")
+                && detail.contains("a paired route for it is on file")
+                && detail.contains("half saved")
+                && detail.contains("rustain peer revoke agent-x"),
+            "{detail}"
+        );
+        assert_eq!(pinned_aliases(dir.path()), ["agent-x"], "the pin did land");
+        assert!(
+            !journal.is_paired("agent-x"),
+            "and the ledger never said so"
+        );
+        let statement = PairEnding::Uncertain {
+            detail: detail.clone(),
+        }
+        .statement("agent-x");
+        assert!(
+            !statement.contains("Nothing was trusted") && !statement.contains("kept nothing"),
+            "{statement}"
+        );
+        assert!(
+            owner.handoffs.lock().is_empty(),
+            "not ready, so not handed off"
+        );
+        // Control: once writes work again the next recovery finishes it.
+        journal.heal_saves();
+        journal.recover().expect("recovery");
+        assert!(journal.is_paired("agent-x"));
+    }
+
+    /// R3-262-05: a write that reached the disk and still reported an error (the
+    /// directory sync after the rename) is recognized from the files as the saved
+    /// pairing it is: reported paired after the handoff, not withdrawn.
+    #[test]
+    fn a_marker_that_landed_despite_its_error_is_recognized_as_saved() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(dir.path());
+        let proof = evidence(&journal, &id);
+        let mut owner = FakeOwner::new(vec![OwnerProof::Proved { proof, rtt_ms: 6 }]);
+        let racing = journal.clone();
+        owner.during = Box::new(move || racing.fail_saves(1, true));
+        let outcome = conclude(&journal, &owner, &id, BUDGET, PAUSE);
+        assert!(
+            matches!(outcome, Conclusion::Paired { rtt_ms: 6, .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(owner.handoffs.lock().len(), 1);
+        journal.heal_saves();
+        assert!(journal.is_paired("agent-x"));
+    }
+
+    /// R3-262-05: a route another writer changed while the pairing was proven ends the
+    /// grant, and the report says what is on file: the independent route stands, no pin
+    /// was written, nothing is trusted by this pairing.
+    #[test]
+    fn a_route_that_changed_is_reported_with_what_stays() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(dir.path());
+        let proof = evidence(&journal, &id);
+        let mut owner = FakeOwner::new(vec![OwnerProof::Proved { proof, rtt_ms: 2 }]);
+        let (reach, config) = (
+            crate::infrastructure::paths::workspace_p2p_reach_path(dir.path()),
+            crate::infrastructure::paths::workspace_p2p_config_path(dir.path()),
+        );
+        let peer =
+            crate::domain::models::PeerId::from_public_key(&public_key(&key(5)).0).expect("peer");
+        owner.during = Box::new(move || {
+            // The operator's own pin and a refreshed address for the same peer.
+            let x = base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                public_key(&key(5)).0,
+            );
+            let pinned = crate::domain::models::PinnedKey::parse("EdDSA", x, None).expect("key");
+            crate::adapters::p2p_config::pin_peer_in_workspace_config(&config, "agent-x", &pinned)
+                .expect("pin");
+            let newer = crate::adapters::iroh::relay_only_address(
+                &public_key(&key(5)).0,
+                "https://refreshed.example/",
+            )
+            .expect("address");
+            crate::adapters::p2p_reach::record_peer_reach(
+                &reach, &config, "agent-x", &peer, &newer, 2,
+            )
+            .expect("refresh");
+        });
+        let outcome = conclude(&journal, &owner, &id, BUDGET, PAUSE);
+        let Conclusion::NotPromoted { detail, .. } = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(
+            detail.contains("route for this peer changed")
+                && detail.contains("agent-x naming this peer IS on this machine's roster")
+                && detail.contains("no paired route for it is on file"),
+            "{detail}"
+        );
+        assert!(!journal.is_paired("agent-x"));
     }
 
     /// RR-262-33: a failed proof removes only what this ceremony wrote. A pin the
@@ -1312,24 +1590,68 @@ mod tests {
         // The promotion's intent is recorded and the process died before the pin.
         journal.stage_commit(&id).expect("intent");
         assert!(pinned_aliases(dir.path()).is_empty());
-        let outcome = withdraw(&journal, &grant, "later failure".into(), Some((&proof, 9)));
+        let owner = FakeOwner::new(vec![OwnerProof::NoOwner]);
+        let outcome = after_proof(
+            &journal,
+            &owner,
+            &grant,
+            (&proof, 9),
+            "later failure".into(),
+        );
         assert!(
             matches!(outcome, Conclusion::Paired { rtt_ms: 9, .. }),
             "recovery finished the promotion; reporting withdrawn would be false: {outcome:?}"
         );
         assert_eq!(pinned_aliases(dir.path()), ["agent-x"]);
+        assert_eq!(owner.handoffs.lock().len(), 1, "and it was handed off");
         // Control: a grant nothing proved is withdrawn.
         let dir = tempfile::tempdir().expect("dir");
         let (journal, id) = provisional(dir.path());
         let grant = journal.begin_proving(&id).expect("proving").expect("grant");
         assert!(matches!(
-            withdraw(&journal, &grant, "no answer".into(), None),
+            withdraw(&journal, &grant, "no answer".into()),
             Conclusion::Withdrawn {
                 unresolved: false,
                 ..
             }
         ));
         assert!(pinned_aliases(dir.path()).is_empty());
+    }
+
+    /// R3-262-05: "recorded as saved" is not "paired". A promoted grant whose pin is no
+    /// longer in the roster (removed by hand while the failure was being handled) is not
+    /// reported paired, is not handed off, and the report says what is on file.
+    #[test]
+    fn a_promoted_grant_that_lost_its_pin_is_not_reported_paired() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(dir.path());
+        let grant = journal.begin_proving(&id).expect("proving").expect("grant");
+        let proof = PairJournal::proof_for(&grant);
+        assert_eq!(
+            journal.promote(&proof).expect("promoted"),
+            GrantState::Committed
+        );
+        crate::adapters::p2p_config::remove_peer_from_workspace_config(
+            &crate::infrastructure::paths::workspace_p2p_config_path(dir.path()),
+            "agent-x",
+        )
+        .expect("the operator removes the pin");
+        let owner = FakeOwner::new(vec![OwnerProof::NoOwner]);
+        let outcome = after_proof(
+            &journal,
+            &owner,
+            &grant,
+            (&proof, 4),
+            "later failure".into(),
+        );
+        let Conclusion::Uncertain { detail } = &outcome else {
+            panic!("a pairing with no pin behind it was reported paired: {outcome:?}");
+        };
+        assert!(
+            detail.contains("No pin for agent-x") && detail.contains("recorded as saved"),
+            "{detail}"
+        );
+        assert!(owner.handoffs.lock().is_empty(), "nothing was handed off");
     }
 
     /// RR-262-36: a *no* names the comparison it answers; a delayed one for an earlier

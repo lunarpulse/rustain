@@ -109,7 +109,8 @@ impl PeerOwnerPort for LazyPeerOwner {
         // probe-only grant. An invalid alias or an expired grant binds nothing.
         let journal = crate::adapters::pair_journal::PairJournal::for_workspace(&self.workspace);
         let allowed = match &request {
-            PeerOwnerRequest::StageRoute { alias } => journal.is_paired(alias),
+            PeerOwnerRequest::StageRoute { alias }
+            | PeerOwnerRequest::FinishProof { alias, .. } => journal.is_paired(alias),
             PeerOwnerRequest::PairProbe { ceremony, .. } => hex::decode(ceremony)
                 .ok()
                 .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
@@ -124,7 +125,8 @@ impl PeerOwnerPort for LazyPeerOwner {
         if !allowed {
             return PeerOwnerOutcome::Refused {
                 reason: match &request {
-                    PeerOwnerRequest::StageRoute { alias } => format!(
+                    PeerOwnerRequest::StageRoute { alias }
+                    | PeerOwnerRequest::FinishProof { alias, .. } => format!(
                         "{alias} is not a confirmed pairing on this machine, so no peer \
                          transport was brought up. Nothing was sent."
                     ),

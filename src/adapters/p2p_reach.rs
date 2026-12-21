@@ -432,7 +432,8 @@ pub fn clear_paired_reach(
 }
 
 /// How `peer ping` must route for `alias`, from the durable **current** route
-/// authority (the persisted paired route), never from prunable history.
+/// authority (a persisted paired route that a promoted pairing stands behind), never
+/// from prunable history and never from the saved flag alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OwnerRouting {
     /// No pairing route is recorded for this alias: the ordinary path.
@@ -444,21 +445,27 @@ pub enum OwnerRouting {
     Unreadable(String),
 }
 
-/// Decide the routing for `alias`. `ever_paired` is whether this workspace has any
-/// pairing state: an unreadable reach store in such a workspace must never fall
-/// back to binding a fresh endpoint of this process for a peer that may be paired.
+/// Decide the routing for `alias` in `workspace`. A saved paired route is the owner's
+/// only while a **promoted** pairing for that alias is joined to it: a route a build
+/// without proof left behind keeps its pin (the roster's) but not the pairing's relay
+/// exception, so it routes as any ordinary entry. A workspace with any pairing state
+/// whose reach store cannot be read must never fall back to binding a fresh endpoint
+/// of this process for a peer that may be paired.
 #[must_use]
-pub fn owner_routing(reach_path: &Path, alias: &str, ever_paired: bool) -> OwnerRouting {
-    match load_workspace_p2p_reach(reach_path) {
+pub fn owner_routing(workspace: &Path, alias: &str) -> OwnerRouting {
+    let journal = crate::adapters::pair_journal::PairJournal::for_workspace(workspace);
+    match load_workspace_p2p_reach(&workspace_p2p_reach_path(workspace)) {
         PeerReachState::Present(store) => {
-            if store.peer(alias).is_some_and(|reach| reach.paired) {
+            if store.peer(alias).is_some_and(|reach| reach.paired) && journal.is_paired(alias) {
                 OwnerRouting::Owner
             } else {
                 OwnerRouting::Ordinary
             }
         }
         PeerReachState::Absent => OwnerRouting::Ordinary,
-        PeerReachState::Malformed { reason } if ever_paired => OwnerRouting::Unreadable(reason),
+        PeerReachState::Malformed { reason } if journal.exists() => {
+            OwnerRouting::Unreadable(reason)
+        }
         PeerReachState::Malformed { .. } => OwnerRouting::Ordinary,
     }
 }
@@ -471,13 +478,18 @@ pub fn owner_routing(reach_path: &Path, alias: &str, ever_paired: bool) -> Owner
 /// ticket, so keeping it would let a stale address outlive the trust decision
 /// that justified it. Absent entry is not an error.
 ///
+/// Under the roster lock, like every other writer of a peer's entry (config → reach):
+/// a pairing's route fence compares the entry under that same lock, so a clear cannot
+/// land between the fence and the write it protects.
+///
 /// # Errors
 ///
 /// Returns the reason. Every error means nothing was written.
-pub fn clear_peer_reach(reach_path: &Path, alias: &str) -> Result<(), String> {
+pub fn clear_peer_reach(reach_path: &Path, config_path: &Path, alias: &str) -> Result<(), String> {
     if alias.trim().is_empty() {
         return Err("a reach alias must not be empty or whitespace".to_owned());
     }
+    let _config_lock = P2pConfigWriteLock::acquire(config_path)?;
     rewrite_reach(reach_path, |store| Ok(store.peers.remove(alias).is_some()))
 }
 
@@ -590,6 +602,12 @@ pub fn peer_dial_map_from_workspace(workspace: &Path, relays: &RelaySet) -> Peer
     let Some(store) = reach.store() else {
         return map;
     };
+    // The pairing's relay exception belongs to a promoted pairing only. A paired route
+    // with no promoted grant joined to it (an earlier build's, which pinned and routed
+    // without proof) is judged as an ordinary entry: the pin it sits beside is the
+    // roster's and stays, the extra relay is not.
+    let promoted =
+        crate::adapters::pair_journal::PairJournal::for_workspace(workspace).promoted_aliases();
     let P2pConfigState::Present(peers) =
         load_workspace_p2p_config(&workspace_p2p_config_path(workspace))
     else {
@@ -611,8 +629,9 @@ pub fn peer_dial_map_from_workspace(workspace: &Path, relays: &RelaySet) -> Peer
         {
             continue;
         }
+        let promoted_route = reach.paired && promoted.contains(&peer.id);
         let scoped;
-        let relays = if reach.paired {
+        let relays = if promoted_route {
             scoped = relays_with(relays, &reach.address);
             &scoped
         } else {
@@ -620,7 +639,7 @@ pub fn peer_dial_map_from_workspace(workspace: &Path, relays: &RelaySet) -> Peer
         };
         match dialable_reach(&reach.address, relays) {
             DialableReach::Dialable(address) => {
-                if reach.paired {
+                if promoted_route {
                     map.paired.insert(peer_id.clone());
                 }
                 map.dialable.insert(peer_id, address);
@@ -638,30 +657,113 @@ pub fn peer_dial_map_from_workspace(workspace: &Path, relays: &RelaySet) -> Peer
 mod tests {
     use super::*;
 
-    /// SEC-B-05: owner-only routing comes from the persisted current route, not
-    /// from history, and an unreadable store in a workspace that paired sends
-    /// nothing instead of falling back to an endpoint of this process.
+    /// SEC-B-05: owner-only routing comes from the persisted current route **of a
+    /// promoted pairing**, not from history and not from the saved flag alone, and an
+    /// unreadable store in a workspace that paired sends nothing instead of falling
+    /// back to an endpoint of this process.
     #[test]
     fn owner_routing_follows_the_saved_route_and_fails_closed() {
+        use crate::domain::services::pairing::Hex;
         let dir = tempfile::tempdir().expect("tempdir");
         let config = workspace_p2p_config_path(dir.path());
         let path = workspace_p2p_reach_path(dir.path());
         std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
-        assert_eq!(owner_routing(&path, "srv", true), OwnerRouting::Ordinary);
+        assert_eq!(owner_routing(dir.path(), "srv"), OwnerRouting::Ordinary);
+        // A paired entry nothing stands behind (an earlier build's) is not the owner's.
         let lock = P2pConfigWriteLock::acquire(&config).expect("lock");
         let address = PeerAddress::from_bytes(b"x".to_vec()).expect("address");
         stage_paired_reach_locked(&path, "srv", &address, 1, &lock).expect("stage");
-        assert_eq!(owner_routing(&path, "srv", true), OwnerRouting::Owner);
-        assert_eq!(owner_routing(&path, "other", true), OwnerRouting::Ordinary);
-        clear_paired_reach_locked(&path, &["srv".to_owned()], None, &lock).expect("clear");
-        assert_eq!(owner_routing(&path, "srv", true), OwnerRouting::Ordinary);
         drop(lock);
+        assert_eq!(
+            owner_routing(dir.path(), "srv"),
+            OwnerRouting::Ordinary,
+            "a flag with no promoted pairing behind it keeps no owner routing"
+        );
+        clear_paired_reach(&path, &config, &["srv".to_owned()], None).expect("clear");
+        // A promoted pairing: its saved route is the owner's.
+        let journal = crate::adapters::pair_journal::PairJournal::for_workspace(dir.path());
+        let key = Hex(ed25519_dalek::SigningKey::from_bytes(&[3; 32])
+            .verifying_key()
+            .to_bytes());
+        journal
+            .begin_pending_routed(
+                Hex([1; 16]),
+                "srv",
+                key,
+                Some("https://relay.example/".to_owned()),
+            )
+            .expect("pending");
+        journal.commit(&Hex([1; 16])).expect("promoted");
+        // A build without the transport stages no route of its own; the saved route is
+        // still what owner routing reads.
+        #[cfg(not(feature = "p2p"))]
+        {
+            let lock = P2pConfigWriteLock::acquire(&config).expect("lock");
+            stage_paired_reach_locked(&path, "srv", &address, 1, &lock).expect("stage");
+        }
+        assert_eq!(owner_routing(dir.path(), "srv"), OwnerRouting::Owner);
+        assert_eq!(owner_routing(dir.path(), "other"), OwnerRouting::Ordinary);
+        clear_paired_reach(&path, &config, &["srv".to_owned()], None).expect("clear");
+        assert_eq!(owner_routing(dir.path(), "srv"), OwnerRouting::Ordinary);
         std::fs::write(&path, "garbage").expect("damage");
         assert!(matches!(
-            owner_routing(&path, "srv", true),
+            owner_routing(dir.path(), "srv"),
             OwnerRouting::Unreadable(_)
         ));
-        assert_eq!(owner_routing(&path, "srv", false), OwnerRouting::Ordinary);
+    }
+
+    /// R3-262-04: a paired route an earlier build left, with a pin beside it and no
+    /// promoted grant, keeps its pin and loses the pairing's relay exception: the dial
+    /// map does not extend the relay set for it and does not call it paired. The
+    /// control, the same workspace once a promoted pairing stands behind the route,
+    /// is dialable through the same relay and paired.
+    #[cfg(feature = "p2p")]
+    #[test]
+    fn a_legacy_paired_route_keeps_its_pin_and_loses_the_relay_exception() {
+        use crate::domain::services::pairing::Hex;
+        const RELAY: &str = "https://relay.example/";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = workspace_p2p_config_path(dir.path());
+        let path = workspace_p2p_reach_path(dir.path());
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+        let key_bytes = signing.verifying_key().to_bytes();
+        let peer = PeerId::from_public_key(&key_bytes).expect("peer");
+        pin_peer_in_workspace_config(&config, "srv", &key(5)).expect("the operator's pin");
+        let relay_only = crate::adapters::iroh::relay_only_address(&key_bytes, RELAY).expect("a");
+        let lock = P2pConfigWriteLock::acquire(&config).expect("lock");
+        stage_paired_reach_locked(&path, "srv", &relay_only, 1, &lock).expect("legacy route");
+        drop(lock);
+        let map = peer_dial_map_from_workspace(dir.path(), &RelaySet::empty());
+        assert!(
+            map.get(&peer).is_none() && !map.is_paired(&peer),
+            "the legacy route kept the pairing's relay exception"
+        );
+        assert!(
+            map.excluded_by_relay_set("srv"),
+            "it reads as outside the set"
+        );
+        // The pin itself is untouched and still admits.
+        assert_eq!(
+            crate::adapters::p2p_config::peer_dial_verdict_from_workspace(dir.path(), &peer),
+            crate::domain::services::peer_dial::PeerDialVerdict::Admit
+        );
+        // Control: the operator names that relay themselves, so it is an ordinary route.
+        let named: RelaySet = [RELAY.to_owned()].into_iter().collect();
+        let map = peer_dial_map_from_workspace(dir.path(), &named);
+        assert!(map.get(&peer).is_some() && !map.is_paired(&peer));
+        // Control: a promoted pairing behind the same route restores the exception.
+        let journal = crate::adapters::pair_journal::PairJournal::for_workspace(dir.path());
+        journal
+            .begin_pending_routed(Hex([2; 16]), "srv", Hex(key_bytes), Some(RELAY.to_owned()))
+            .expect("pending");
+        // The saved route is an earlier build's: promotion would overwrite it only if
+        // proving began on it, which is exactly the upgrade case.
+        journal.commit(&Hex([2; 16])).expect("promoted");
+        let map = peer_dial_map_from_workspace(dir.path(), &RelaySet::empty());
+        assert!(
+            map.get(&peer).is_some() && map.is_paired(&peer),
+            "a promoted pairing carries the relay exception"
+        );
     }
 
     /// A reach file that carries a field a reader does not know is `Malformed`: the
@@ -903,7 +1005,7 @@ mod tests {
         )
         .expect("record");
 
-        clear_peer_reach(&reach_path, "b").expect("clear");
+        clear_peer_reach(&reach_path, &config_path, "b").expect("clear");
         assert!(
             load_workspace_p2p_reach(&reach_path)
                 .store()
@@ -912,7 +1014,7 @@ mod tests {
             "the stale entry must be gone"
         );
         // Clearing twice is a no-op, and the store still parses.
-        clear_peer_reach(&reach_path, "b").expect("clearing nothing is fine");
+        clear_peer_reach(&reach_path, &config_path, "b").expect("clearing nothing is fine");
         assert!(matches!(
             load_workspace_p2p_reach(&reach_path),
             PeerReachState::Present(_)

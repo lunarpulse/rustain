@@ -201,8 +201,14 @@ pub(super) fn answer_bytes(
 pub struct ProbeOutcome {
     /// Challenge written to answer read, on this host's own clock.
     pub rtt: Duration,
-    /// How the challenge travelled, observed on the connection that carried it.
+    /// How the exchange travelled: the path selected **after** the answer was read,
+    /// which is the path that carried it unless it changed meanwhile
+    /// ([`Self::path_stable`]).
     pub path: PathObservation,
+    /// The selected path was the same before the challenge was answered and after the
+    /// answer was in. When it is not, a path migrated during the exchange and no path
+    /// can be credited with the reply.
+    pub path_stable: bool,
 }
 
 /// Why a probe did not report the peer reached.

@@ -876,9 +876,16 @@ async fn run_daemon_foreground(
     install_pairing(&server, &workspace, &lazy_owner);
     // A workspace that has paired keeps its transport across a restart: the route a
     // pairing agreed is live again without anyone enabling `listen` by hand.
+    //
+    // ⚑ Asked unconditionally, and first: with `listen` already on the helper must still
+    // run, because it is also what tells the operator about a pairing left unresolved
+    // by an earlier build (the listener's own recovery composes later and says nothing).
     #[cfg(feature = "p2p")]
-    let p2p_listen = p2p_listen
-        || crate::adapters::pair_journal::PairJournal::for_workspace(&workspace).recover_at_start();
+    let p2p_listen = {
+        let paired = crate::adapters::pair_journal::PairJournal::for_workspace(&workspace)
+            .recover_at_start();
+        p2p_listen || paired
+    };
     let p2p_task = spawn_p2p_listener(
         p2p_listen,
         &workspace,
