@@ -48,7 +48,7 @@ and do not append `&&` or `||` after the closing parenthesis: that can disable
 `set -e`.
 
 ```sh
-VERSION=1.0.1
+VERSION=1.0.2
 TARGET=aarch64-apple-darwin
 
 (
