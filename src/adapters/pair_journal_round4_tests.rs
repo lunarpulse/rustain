@@ -302,6 +302,10 @@ enum Standing {
     OwnWrite,
     /// An independent entry that is not what proving began on.
     Foreign,
+    /// A newer build's entry (it carries a revision) whose content equals the base.
+    ModernEqual,
+    /// A newer build cleared the entry: nothing is saved but a revision-bearing tombstone.
+    Tombstoned,
 }
 
 /// Interrupted intent of `shape` over `standing`, as the predecessor left it. The
@@ -317,8 +321,24 @@ fn interrupted(fx: &Fx, shape: Shape, standing: Standing) -> (Grant, Option<Peer
         rev: String::new(),
     };
     // The entry proving began on, written the way that build wrote it.
-    if matches!(standing, Standing::OnBase | Standing::Foreign) {
+    if matches!(
+        standing,
+        Standing::OnBase | Standing::Foreign | Standing::ModernEqual | Standing::Tombstoned
+    ) {
         legacy_independent(fx, &independent, 10);
+    }
+    match standing {
+        Standing::ModernEqual => edit_entry_keeping_revision(&fx.reach(), "srv", |entry| {
+            entry.rev = "a-newer-builds-revision".to_owned();
+        }),
+        Standing::Tombstoned => {
+            edit_entry_keeping_revision(&fx.reach(), "srv", |entry| {
+                entry.rev = "a-newer-builds-revision".to_owned();
+            });
+            crate::adapters::p2p_reach::clear_peer_reach(&fx.reach(), &fx.config(), "srv")
+                .expect("clear");
+        }
+        _ => {}
     }
     fx.pending(1, "srv", 3);
     let grant = fx.journal.stage_commit(&id(1)).unwrap();
@@ -329,8 +349,10 @@ fn interrupted(fx: &Fx, shape: Shape, standing: Standing) -> (Grant, Option<Peer
         rev: String::new(),
     };
     let base_digest = match standing {
-        Standing::OnBase | Standing::Foreign => legacy_entry_digest(&base_entry()),
-        Standing::Empty | Standing::OwnWrite => "none".to_owned(),
+        Standing::OnBase | Standing::Foreign | Standing::ModernEqual => {
+            legacy_entry_digest(&base_entry())
+        }
+        Standing::Empty | Standing::OwnWrite | Standing::Tombstoned => "none".to_owned(),
     };
     match standing {
         Standing::OwnWrite => legacy_paired_entry(&fx.reach(), "srv", &post.address, 77),
@@ -377,7 +399,7 @@ fn legacy_independent(fx: &Fx, address: &PeerAddress, stamp: i64) {
 #[test]
 fn a_predecessors_interrupted_intents_are_migrated_by_what_they_recorded() {
     use Shape::{BaseOnly, MissingAll, Recorded};
-    use Standing::{Empty, Foreign, OnBase, OwnWrite};
+    use Standing::{Empty, Foreign, ModernEqual, OnBase, OwnWrite, Tombstoned};
     // (shape, standing, completed)
     let cases = [
         (MissingAll, Empty, true),
@@ -390,6 +412,13 @@ fn a_predecessors_interrupted_intents_are_migrated_by_what_they_recorded() {
         (Recorded, OnBase, true),
         (Recorded, OwnWrite, true),
         (Recorded, Foreign, false),
+        // R1a: a newer revision or tombstone is another intent's, however equal its
+        // content to the recorded base (or empty in the legacy digest).
+        (BaseOnly, ModernEqual, false),
+        (Recorded, ModernEqual, false),
+        (BaseOnly, Tombstoned, false),
+        (Recorded, Tombstoned, false),
+        (MissingAll, Tombstoned, false),
     ];
     for (shape, standing, completed) in cases {
         let label = format!("{shape:?} over {standing:?}");

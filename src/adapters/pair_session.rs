@@ -114,6 +114,10 @@ pub enum Readiness {
 /// The running transport owner, as a session needs it: blocking, because a session
 /// runs on its own thread.
 pub trait OwnerPort: Send + Sync + 'static {
+    /// Whether this owner can serve a pairing of this build at all, asked **before** any
+    /// link is minted, any pairing state is written or any vote is sent. `Err` carries
+    /// the reason (an older agent, or none running).
+    fn preflight(&self) -> Result<(), String>;
     /// One content-free probe of the grant's peer through the grant's relay.
     fn prove(&self, request: &ProofRequest) -> OwnerProof;
     /// End the **proof lease** of `tuple` for a peer whose probe-only grant ended
@@ -214,6 +218,9 @@ impl Session {
     /// when someone presents it. The link is returned **once**, here, and is held
     /// by nothing else.
     pub fn issue(env: SessionEnv) -> Result<(Self, PairLink), PairEnding> {
+        env.owner
+            .preflight()
+            .map_err(|detail| PairEnding::OwnerIncompatible { detail })?;
         let api = PairApi::new(env.rendezvous.clone());
         let relay = relay_label(env.rendezvous.origin());
         let link = api
@@ -393,6 +400,11 @@ impl Worker {
     }
 
     fn run(mut self, link: Option<PairLink>) {
+        if let Err(detail) = self.env.owner.preflight() {
+            // Before the claim, the words, a vote or any pairing state.
+            self.end(PairEnding::OwnerIncompatible { detail });
+            return;
+        }
         if let Some(link) = link {
             if let Some(ending) = self.claim(&link) {
                 self.end(ending);
@@ -1220,6 +1232,72 @@ mod tests {
     use crate::adapters::pair_client::testing::{key, status};
     use crate::domain::services::pairing::{Hex, Vote, vote_message};
 
+    /// R5-262-07 / R7a: an owner that cannot serve a pairing of this build (an older agent
+    /// that answers the version handshake with a refusal) stops **both** entries before any
+    /// side effect: the issuer mints no link, the presenter claims none, no pairing state is
+    /// written and no vote is sent. (The registrar here is unreachable, so any attempt to
+    /// mint or claim would end as "unreachable", never as this refusal.)
+    #[test]
+    fn an_incompatible_owner_stops_both_entries_before_any_side_effect() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let owner = Arc::new(FakeOwner::new(vec![]));
+        *owner.preflight.lock() = Err(
+            "attach protocol version mismatch: daemon speaks v17, client speaks v18".to_owned(),
+        );
+        let env = |owner: Arc<FakeOwner>| SessionEnv {
+            workspace: dir.path().to_path_buf(),
+            key: key(1),
+            rendezvous: crate::adapters::pair_rendezvous::Rendezvous::new(
+                "https://127.0.0.1:9",
+                crate::adapters::pair_tls::TlsScope::Normal,
+                true,
+            )
+            .expect("origin"),
+            relay_url: "https://relay.example/".to_owned(),
+            owner,
+        };
+        let refused = |ending: &PairEnding| matches!(ending, PairEnding::OwnerIncompatible { detail } if detail.contains("v17"));
+        // The issuer.
+        let ending = match Session::issue(env(Arc::clone(&owner))) {
+            Err(ending) => ending,
+            Ok(_) => panic!("a link was minted for an incompatible owner"),
+        };
+        assert!(refused(&ending), "{ending:?}");
+        // The presenter.
+        let link = PairLink {
+            origin: "https://127.0.0.1:9".to_owned(),
+            issuer: crate::adapters::pair_client::public_key(&key(2)),
+            ceremony: Hex([1; 16]),
+            secret: Hex([2; 32]),
+        };
+        let session = Session::present(env(Arc::clone(&owner)), link);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let ended = loop {
+            if let PairStage::Ended(ending) = session.view().stage {
+                break ending;
+            }
+            assert!(Instant::now() < deadline, "the session never ended");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(refused(&ended), "{ended:?}");
+        assert!(
+            !PairJournal::for_workspace(dir.path()).exists(),
+            "an incompatible owner left pairing state"
+        );
+        assert!(
+            owner.requests.lock().is_empty(),
+            "the owner was asked to prove"
+        );
+        // Control: a compatible owner gets past the preflight (and then fails at the
+        // unreachable registrar, which is a different ending).
+        *owner.preflight.lock() = Ok(());
+        let ending = match Session::issue(env(Arc::clone(&owner))) {
+            Err(ending) => ending,
+            Ok(_) => panic!("an unreachable registrar minted a link"),
+        };
+        assert!(!refused(&ending), "{ending:?}");
+    }
+
     /// Two valid signed votes with no yes from this session never finish a pairing:
     /// a registrar that presented both identities cannot pin anything here.
     #[test]
@@ -1307,6 +1385,8 @@ mod tests {
         handoff: parking_lot::Mutex<HandOff>,
         /// What the owner says when asked whether it holds the route.
         readiness: parking_lot::Mutex<Readiness>,
+        /// What the owner says to the preflight compatibility check.
+        preflight: parking_lot::Mutex<Result<(), String>>,
         /// Runs on each probe (a test's way to act while the probe is in flight).
         during: Box<dyn Fn() + Send + Sync>,
         /// Runs when the handoff is asked for, before the owner answers.
@@ -1321,6 +1401,7 @@ mod tests {
                 removed: parking_lot::Mutex::new(Vec::new()),
                 handoffs: parking_lot::Mutex::new(Vec::new()),
                 handoff: parking_lot::Mutex::new(HandOff::Done),
+                preflight: parking_lot::Mutex::new(Ok(())),
                 readiness: parking_lot::Mutex::new(Readiness::Ready),
                 during: Box::new(|| {}),
                 before_handoff: Box::new(|| {}),
@@ -1329,6 +1410,10 @@ mod tests {
     }
 
     impl OwnerPort for FakeOwner {
+        fn preflight(&self) -> Result<(), String> {
+            self.preflight.lock().clone()
+        }
+
         fn prove(&self, request: &ProofRequest) -> OwnerProof {
             self.requests.lock().push(request.clone());
             (self.during)();

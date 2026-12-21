@@ -77,6 +77,10 @@ pub enum PairEnding {
     Expired,
     /// The link was already used.
     AlreadyUsed,
+    /// The running agent cannot take part in a pairing of this build (another protocol
+    /// version, or no answer): refused before any link was minted, any pairing state was
+    /// written or any vote was sent.
+    OwnerIncompatible { detail: String },
     /// Not a link this build can use (damaged, or the registrar does not know it).
     Invalid,
     /// A link of another protocol version.
@@ -285,6 +289,11 @@ impl PairEnding {
                  machine pinned nothing. Whether {peer} now trusts this machine, and whether \
                  the relay admits it, is not verified. If {peer} lists this machine, revoke it \
                  there (`rustain peer revoke`)."
+            ),
+            Self::OwnerIncompatible { detail } => format!(
+                "Pairing did not start: this agent's own transport could not be used ({detail}). \
+                 Nothing was made, saved or sent. Restart the agent with this build, then try \
+                 again."
             ),
             Self::Unknown => format!(
                 "Unknown: the relay did not confirm the cancel, so this pairing may still be \

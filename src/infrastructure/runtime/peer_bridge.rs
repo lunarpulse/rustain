@@ -386,7 +386,12 @@ fn write_imported_reach(
                 identity,
             )
             .map(|_| ()),
-            None => crate::adapters::p2p_reach::clear_peer_reach(&reach_path, config_path, alias),
+            // The route could not be read when the key was judged: nothing is known about
+            // what is filed there now, so nothing is cleared (never an unconditional
+            // fallback that could remove a pairing's or a refresh's newer route).
+            None => {
+                Err("the saved routes could not be read when the new key was judged".to_owned())
+            }
         };
         return match cleared {
             Ok(()) => None,
@@ -698,7 +703,11 @@ async fn run_cli_via_owner(
             anyhow::bail!("peer command refused before anything was sent");
         }
         // Only a pairing's own proof probe is answered this way; no CLI verb asks it.
-        Ok(PeerOwnerOutcome::Proved { .. } | PeerOwnerOutcome::Handed { .. }) => {
+        Ok(
+            PeerOwnerOutcome::Proved { .. }
+            | PeerOwnerOutcome::Handed { .. }
+            | PeerOwnerOutcome::Unknown { .. },
+        ) => {
             writeln!(
                 out,
                 "The running daemon answered unexpectedly. Nothing is claimed about the peer."
@@ -1329,6 +1338,14 @@ impl OwnerCore {
             | PeerOwnerRequest::Ready { .. } => &self.control,
         };
         let Ok(_slot) = pool.try_acquire() else {
+            // An observation that did not run says nothing about what is installed.
+            if matches!(request, PeerOwnerRequest::Ready { .. }) {
+                return PeerOwnerOutcome::Unknown {
+                    reason: "The transport owner is busy; whether it holds the route is not \
+                             known."
+                        .to_owned(),
+                };
+            }
             return PeerOwnerOutcome::Refused {
                 reason: "The transport owner is busy with other requests. Nothing was sent; try \
                          again in a moment."
@@ -1362,10 +1379,35 @@ impl OwnerCore {
             }
             PeerOwnerRequest::FinishProof { tuple } => self.finish_proof(tuple).await,
             PeerOwnerRequest::Ready { tuple } => {
-                let held = PeerId::parse(&tuple.peer).is_ok_and(|peer| {
-                    self.installed.lock().get(&peer) == Some(&tuple)
-                        && self.transport.has_route(&peer)
-                });
+                // Installation and observation are serialized: the owner lock (held), then
+                // the roster lock with one barrier-confirmed snapshot. The tuple must be
+                // the one the files make current **and** the one this owner installed.
+                let _reconcile = self.reconcile.lock().await;
+                let (guard, snapshot) = match self.hold_snapshot().await {
+                    Ok(held) => held,
+                    Err(error) => {
+                        return PeerOwnerOutcome::Unknown {
+                            reason: format!(
+                                "The saved pairing state could not be confirmed ({error})."
+                            ),
+                        };
+                    }
+                };
+                let current = snapshot.current(&tuple).is_some();
+                if !current && let Some(reason) = snapshot.unreadable() {
+                    return PeerOwnerOutcome::Unknown {
+                        reason: format!(
+                            "The saved pairing state could not be read ({reason}); whether \
+                             that pairing is current is not known."
+                        ),
+                    };
+                }
+                drop(guard);
+                let held = current
+                    && PeerId::parse(&tuple.peer).is_ok_and(|peer| {
+                        self.installed.lock().get(&peer) == Some(&tuple)
+                            && self.transport.has_route(&peer)
+                    });
                 if held {
                     PeerOwnerOutcome::Handed {
                         tuple: Box::new(tuple),
@@ -2778,6 +2820,60 @@ impl TransportOwner {
 mod tests {
     use super::*;
 
+    /// R5-262-03: an empty-address import whose initial read of the saved routes failed
+    /// clears **nothing** (there is no unconditional fallback that could remove a newer
+    /// route); with the identity it judged and an unchanged route it clears exactly that
+    /// entry, and a changed identity refuses.
+    #[test]
+    fn an_empty_import_whose_read_failed_clears_nothing_and_a_changed_revision_survives() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = workspace_p2p_config_path(dir.path());
+        let reach = workspace_p2p_reach_path(dir.path());
+        std::fs::create_dir_all(reach.parent().expect("parent")).expect("dir");
+        let address = PeerAddress::from_bytes(b"x".to_vec()).expect("address");
+        crate::adapters::p2p_reach::legacy_paired_entry(&reach, "srv", &address, 1);
+        let peer = crate::domain::models::PeerTicket::mint(
+            &ed25519_dalek::SigningKey::from_bytes(&[2; 32]),
+            Vec::new(),
+            i64::MAX,
+            None,
+        )
+        .expect("ticket")
+        .offered_key
+        .peer_id()
+        .expect("peer id");
+        let identity = crate::adapters::p2p_reach::route_identity(&reach, "srv").expect("read");
+        assert_ne!(identity, "none");
+        // The read failed when the key was judged: nothing is cleared.
+        let problem = write_imported_reach(dir.path(), &config, "srv", &peer, None, None);
+        assert!(problem.is_some_and(|text| text.contains("could not be read")));
+        assert_eq!(
+            crate::adapters::p2p_reach::route_identity(&reach, "srv").expect("read"),
+            identity,
+            "an unconditional clear removed the entry"
+        );
+        // A route replaced since the key was judged survives a clear judged on the old one.
+        crate::adapters::p2p_reach::legacy_paired_entry(&reach, "srv", &address, 2);
+        let problem =
+            write_imported_reach(dir.path(), &config, "srv", &peer, None, Some(&identity));
+        assert!(problem.is_none());
+        assert_ne!(
+            crate::adapters::p2p_reach::route_identity(&reach, "srv").expect("read"),
+            "none",
+            "a successor's route was cleared by a stale judgement"
+        );
+        // Control: judged on the current identity, the clear happens.
+        let now = crate::adapters::p2p_reach::route_identity(&reach, "srv").expect("read");
+        assert!(
+            write_imported_reach(dir.path(), &config, "srv", &peer, None, Some(&now)).is_none()
+        );
+        assert!(
+            crate::adapters::p2p_reach::route_identity(&reach, "srv")
+                .expect("read")
+                .starts_with("tomb:")
+        );
+    }
+
     fn test_key(seed: u8) -> PinnedKey {
         let signer = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
         PeerTicket::mint(&signer, Vec::new(), i64::MAX, None)
@@ -3808,6 +3904,73 @@ mod owner_tests {
                 owner.handle(PeerOwnerRequest::Ready { tuple: other }).await,
                 PeerOwnerOutcome::Refused { .. }
             ));
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
+
+    /// R5-262-04: `Ready` is one observation under the owner and roster locks: the exact
+    /// tuple must be current in the files **and** installed. A revoke written after the
+    /// install (the route still live) answers "not held", never "ready"; a busy control
+    /// slot and an unreadable roster answer *unknown*, never "not installed".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ready_is_one_coherent_observation_and_unknown_is_not_not_installed() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            let relay = "https://relay.example/";
+            let a = host(1).await;
+            let owner = a.owner(1);
+            let (tuple, peer) = promoted_with_lease(&a, &owner, "agent-b", 2, relay).await;
+            assert!(matches!(
+                owner
+                    .handle(PeerOwnerRequest::FinishProof {
+                        tuple: tuple.clone()
+                    })
+                    .await,
+                PeerOwnerOutcome::Handed { .. }
+            ));
+            let ready = |tuple: AuthorityTuple| PeerOwnerRequest::Ready { tuple };
+            // Control: stable, current and installed.
+            assert!(matches!(
+                owner.handle(ready(tuple.clone())).await,
+                PeerOwnerOutcome::Handed { .. }
+            ));
+            // A busy control slot is unknown.
+            let slots = owner
+                .core
+                .control
+                .acquire_many(u32::try_from(OWNER_CONTROL_SLOTS).expect("slots"))
+                .await
+                .expect("slots");
+            assert!(
+                matches!(
+                    owner.handle(ready(tuple.clone())).await,
+                    PeerOwnerOutcome::Unknown { .. }
+                ),
+                "a request that never ran was reported as an observation"
+            );
+            drop(slots);
+            // An unreadable roster is unknown.
+            let config = workspace_p2p_config_path(a.dir.path());
+            let kept = std::fs::read(&config).expect("roster");
+            std::fs::write(&config, b"{not json").expect("damage");
+            let unreadable = owner.handle(ready(tuple.clone())).await;
+            std::fs::write(&config, kept).expect("repair");
+            assert!(
+                matches!(unreadable, PeerOwnerOutcome::Unknown { .. }),
+                "{unreadable:?}"
+            );
+            // A revoke after the install: the route is still live, the tuple is not current.
+            PairJournal::for_workspace(a.dir.path())
+                .revoke("agent-b")
+                .expect("revoke");
+            assert!(a.transport.has_route(&peer), "premise: still installed");
+            assert!(
+                matches!(
+                    owner.handle(ready(tuple)).await,
+                    PeerOwnerOutcome::Refused { .. }
+                ),
+                "a revoked pairing was reported ready"
+            );
         })
         .await
         .expect("the test must finish in bounded time");

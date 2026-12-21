@@ -1179,6 +1179,9 @@ pub enum PeerOwnerOutcome {
         /// The measured round trip, in milliseconds.
         rtt_ms: u64,
     },
+    /// The owner could not observe what was asked (a busy control slot, an unreadable
+    /// file, a failed barrier): neither held nor refused.
+    Unknown { reason: String },
     /// The handoff of exactly this tuple is done (or, for `Ready`, the owner holds it).
     Handed {
         /// The tuple acknowledged.

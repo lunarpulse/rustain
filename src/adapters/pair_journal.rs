@@ -190,6 +190,22 @@ impl Snapshot {
         }
     }
 
+    /// Why this snapshot cannot be trusted to say a grant is absent: a file that exists
+    /// and cannot be read (ledger, roster or saved routes). `None` when every file was
+    /// read or is confirmed absent.
+    pub fn unreadable(&self) -> Option<String> {
+        if let LedgerState::Unreadable(reason) = &self.ledger {
+            return Some(reason.clone());
+        }
+        if let P2pConfigState::Malformed { reason } = &self.config {
+            return Some(reason.clone());
+        }
+        if let PeerReachState::Malformed { reason } = &self.reach {
+            return Some(reason.clone());
+        }
+        None
+    }
+
     /// One grant by ceremony.
     pub fn grant(&self, ceremony: &CeremonyId) -> Option<&Grant> {
         self.grants_ledger()?.grant(ceremony)
@@ -801,7 +817,11 @@ impl PairJournal {
             } else {
                 digest == grant.route_rev
             };
-            if !(own_write || on_base) {
+            // A revision or a tombstone is a newer build's (another intent's) state: a
+            // legacy digest cannot vouch for it, whatever its content, and a digest that
+            // reads "absent" under a tombstone is not absence.
+            let modern = now.starts_with("rev:") || now.starts_with("tomb:");
+            if modern || !(own_write || on_base) {
                 tracing::warn!(
                     alias = %grant.alias,
                     "an interrupted pairing of an earlier build could not be completed because \

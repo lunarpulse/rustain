@@ -773,13 +773,21 @@ use crate::domain::services::pairing::Hex;
 struct ManualClock {
     boot: Hex<16>,
     nanos: std::sync::atomic::AtomicU64,
+    /// Readings that fail (the clockless reading) before the clock works again.
+    failing: std::sync::atomic::AtomicU32,
 }
 
 impl ManualClock {
+    fn fail_next_reads(&self, reads: u32) {
+        self.failing
+            .store(reads, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn new(boot: u8, secs: u64) -> Arc<Self> {
         Arc::new(Self {
             boot: Hex([boot; 16]),
             nanos: std::sync::atomic::AtomicU64::new(secs * 1_000_000_000),
+            failing: std::sync::atomic::AtomicU32::new(0),
         })
     }
 
@@ -791,6 +799,20 @@ impl ManualClock {
 
 impl LeaseClock for ManualClock {
     fn now(&self) -> ClockReading {
+        let failed = self
+            .failing
+            .fetch_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |left| left.checked_sub(1),
+            )
+            .is_ok();
+        if failed {
+            return ClockReading {
+                boot: Hex([0; 16]),
+                nanos: 0,
+            };
+        }
         ClockReading {
             boot: self.boot,
             nanos: self.nanos.load(std::sync::atomic::Ordering::SeqCst),
@@ -1249,6 +1271,108 @@ async fn a_probe_is_answered_on_the_path_after_its_gate_not_before() {
             raw_probe(&connection, [5; 16])
                 .await
                 .is_some_and(|reply| !reply.is_empty())
+        );
+    })
+    .await
+    .expect("the test must finish in bounded time");
+}
+
+/// R5-262-05: a lease whose boot deadline passes **while the dial is awaited** opens and
+/// writes no challenge. The probe re-checks the exact live lease after the connect, right
+/// before the exchange; the peer's gate is never asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lease_that_expires_during_the_dial_writes_no_challenge() {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        for expire in [true, false] {
+            let (a, b) = (bind(1).await, bind(2).await);
+            let b_id = identity(2).peer_id;
+            let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            struct CountingGate(Arc<std::sync::atomic::AtomicUsize>);
+            #[async_trait::async_trait]
+            impl ProbeGate for CountingGate {
+                async fn admit(&self, _peer: &PeerId) -> ProbeAdmission {
+                    self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    ProbeAdmission::Admit
+                }
+            }
+            b.set_probe_gate(Arc::new(CountingGate(Arc::clone(&asked))));
+            let clock = ManualClock::new(5, 1_000);
+            a.use_lease_clock(clock.clone());
+            a.stage_proof_route(
+                &CEREMONY,
+                &b_id,
+                &reach(&b),
+                a.deadline_in(Duration::from_secs(60)),
+            )
+            .await
+            .expect("lease");
+            let pause = a.pause_at("proof-after-connect");
+            let probing = {
+                let (a, b_id) = (Arc::clone(&a), b_id.clone());
+                tokio::spawn(async move { a.proof_probe(&CEREMONY, &b_id).await })
+            };
+            pause.reached.notified().await;
+            if expire {
+                clock.advance(61);
+            }
+            pause.resume.notify_one();
+            let outcome = probing.await.expect("join");
+            if expire {
+                assert!(
+                    matches!(&outcome, Err(ProbeFailure::Unreachable(why)) if why.contains("ended while connecting")),
+                    "{outcome:?}"
+                );
+                assert_eq!(
+                    asked.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "a challenge reached the peer after the deadline"
+                );
+            } else {
+                // Control: the same probe inside its window reaches the peer's gate.
+                assert!(
+                    asked.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+                    "control: a live lease probes ({outcome:?})"
+                );
+            }
+        }
+    })
+    .await
+    .expect("the test must finish in bounded time");
+}
+
+/// R5-262-05: a clock that fails once (reads "not live") must not abandon the watch. The
+/// locked reread under the route lock finds the lease live and declines; the watcher keeps
+/// watching and retires the lease at its real deadline with no later request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transient_clock_failure_does_not_abandon_the_expiry_watch() {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let a = bind(1).await;
+        let b_id = identity(2).peer_id;
+        let clock = ManualClock::new(5, 1_000);
+        a.use_lease_clock(clock.clone());
+        let address = relay_only_address(&key_of(2), "https://shared.example/").expect("address");
+        let ended = a.proof_ended();
+        a.stage_proof_route(
+            &CEREMONY,
+            &b_id,
+            &address,
+            a.deadline_in(Duration::from_secs(60)),
+        )
+        .await
+        .expect("lease");
+        // One reading the watcher takes fails (no boot); the lease is live.
+        clock.fail_next_reads(1);
+        // Give the watcher its (failed) first read and its retry.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert!(
+            a.has_proof_route(&b_id),
+            "a live lease was retired by a clock failure"
+        );
+        clock.advance(61);
+        ended.notified().await;
+        assert!(
+            !a.has_proof_route(&b_id),
+            "the abandoned watch left the lease alive"
         );
     })
     .await

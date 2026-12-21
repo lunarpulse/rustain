@@ -233,19 +233,23 @@ impl ProofEnder {
         ceremony: &[u8; 16],
         tuple: Option<&AuthorityTuple>,
         only_if_expired: bool,
-    ) {
+    ) -> bool {
         let _routes = self.relays.route_lock.lock().await;
         let owned = {
             let now = self.relays.now();
             let mut proof = self.relays.proof.lock();
             let Some(lease) = proof.get_mut(peer) else {
-                return;
+                return true;
             };
             if lease.ceremony != *ceremony
                 || tuple.is_some_and(|tuple| lease.tuple.as_ref() != Some(tuple))
-                || (only_if_expired && !lease.retired && lease.deadline.is_live(&now))
             {
-                return;
+                return true;
+            }
+            // Declined: the clock read under the lock says the lease is still live (an
+            // earlier read failed, or it was re-staged). The caller must keep watching.
+            if only_if_expired && !lease.retired && lease.deadline.is_live(&now) {
+                return false;
             }
             lease.retired = true;
             lease.relays.clone()
@@ -266,6 +270,7 @@ impl ProofEnder {
             #[cfg(test)]
             self.ended.notify_one();
         }
+        true
     }
 }
 
@@ -1084,17 +1089,28 @@ impl IrohPeerTransport {
         let ender = self.proof_ender();
         let cancel = self.accept_cancel.clone();
         tokio::spawn(async move {
+            // The watch ends only when the lease is retired (or no longer this one): a
+            // transient clock failure that reads "not live" must not abandon it when the
+            // locked reread in `end` finds the lease live after all.
             loop {
-                let now = ender.relays.now();
-                let Some(left) = deadline.remaining(&now) else {
-                    break;
-                };
+                loop {
+                    let now = ender.relays.now();
+                    let Some(left) = deadline.remaining(&now) else {
+                        break;
+                    };
+                    tokio::select! {
+                        () = cancel.cancelled() => return,
+                        () = tokio::time::sleep(left.min(LEASE_RECHECK)) => {}
+                    }
+                }
+                if ender.end(&peer, &ceremony, None, true).await {
+                    return;
+                }
                 tokio::select! {
                     () = cancel.cancelled() => return,
-                    () = tokio::time::sleep(left.min(LEASE_RECHECK)) => {}
+                    () = tokio::time::sleep(LEASE_RECHECK) => {}
                 }
             }
-            ender.end(&peer, &ceremony, None, true).await;
         });
     }
 
@@ -1237,6 +1253,23 @@ impl IrohPeerTransport {
         if remote.peer_id != *peer {
             connection.close(0u32.into(), b"peer identity mismatch");
             return Err(ProbeFailure::Mismatch);
+        }
+        // The dial awaited: the lease may have expired, been replaced or ended since the
+        // check above. Nothing (no challenge) is opened or written for a lease that is
+        // not this live one now.
+        #[cfg(test)]
+        self.relays.pause_point("proof-after-connect").await;
+        let still_live = self
+            .relays
+            .proof
+            .lock()
+            .get(peer)
+            .is_some_and(|lease| lease.ceremony == *ceremony && self.relays.lease_live(lease));
+        if !still_live {
+            connection.close(0u32.into(), b"proof lease ended");
+            return Err(ProbeFailure::Unreachable(
+                "the proof lease ended while connecting".to_owned(),
+            ));
         }
         let outcome = self.probe_exchange(&connection).await;
         connection.close(0u32.into(), b"proof probe done");

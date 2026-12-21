@@ -153,7 +153,9 @@ fn proof_of(
             }
         }
         Ok(PeerOwnerOutcome::Rendered { text, .. }) => OwnerProof::NotYet(text),
-        Ok(PeerOwnerOutcome::Refused { reason }) => OwnerProof::NotYet(reason),
+        Ok(PeerOwnerOutcome::Refused { reason } | PeerOwnerOutcome::Unknown { reason }) => {
+            OwnerProof::NotYet(reason)
+        }
         Ok(PeerOwnerOutcome::Done | PeerOwnerOutcome::Handed { .. }) => {
             OwnerProof::NotYet("the owner answered no probe".to_owned())
         }
@@ -193,6 +195,7 @@ fn readiness_of(
     match outcome {
         Ok(PeerOwnerOutcome::Handed { tuple: held }) if *held == *tuple => Readiness::Ready,
         Ok(PeerOwnerOutcome::Refused { reason }) => Readiness::NotInstalled(reason),
+        Ok(PeerOwnerOutcome::Unknown { reason }) => Readiness::Unknown(reason),
         Ok(_) => Readiness::Unknown("the owner answered something else".to_owned()),
         Err(OwnerCallError::NoDaemon) => {
             Readiness::NotInstalled("no rustain daemon is running".to_owned())
@@ -217,6 +220,16 @@ impl IpcOwner {
 }
 
 impl OwnerPort for IpcOwner {
+    fn preflight(&self) -> Result<(), String> {
+        use crate::adapters::daemon::attach_client::attach_one_shot_observer;
+        // A real attach to the running agent: the exact-version handshake is the
+        // compatibility check, made against the actual owner transport.
+        self.runtime
+            .block_on(attach_one_shot_observer(&self.workspace))
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
     fn prove(&self, request: &ProofRequest) -> OwnerProof {
         proof_of(
             request,
@@ -268,6 +281,11 @@ impl InProcessOwner {
 }
 
 impl OwnerPort for InProcessOwner {
+    fn preflight(&self) -> Result<(), String> {
+        // The daemon's own owner, in this process: always this build.
+        Ok(())
+    }
+
     fn prove(&self, request: &ProofRequest) -> OwnerProof {
         proof_of(
             request,
