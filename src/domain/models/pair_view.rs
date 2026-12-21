@@ -121,9 +121,15 @@ pub enum PairEnding {
     /// The peer answered, but what was durably saved is partial or cannot be read
     /// back. This machine may trust the peer; `detail` says which part exists.
     Uncertain { detail: String },
-    /// Promoted and saved, so the peer is trusted, but the running daemon did not
-    /// install the route: the pairing is not ready.
+    /// Promoted and saved (confirmed from the files), so the peer is trusted, but the
+    /// running daemon confirmed it does not hold the route: the pairing is not ready.
     SavedNotLive { detail: String },
+    /// Promoted and saved (confirmed from the files), but whether the running daemon
+    /// holds the route could not be established: readiness is **unknown**.
+    ReadinessUnknown { detail: String },
+    /// The pairing was saved or acknowledged and then replaced or revoked: `detail` says
+    /// what this machine holds now. The old pairing is not trusted.
+    Ended { detail: String },
     /// A failure with its own sentence (a write that was refused, no entropy).
     Failed { detail: String },
 }
@@ -311,6 +317,17 @@ impl PairEnding {
                 "Pairing is not settled: both of you confirmed and {peer} answered a probe \
                  through the relay, but this machine could not finish saving the pairing. {detail} \
                  If {peer} lists this machine, revoke it there (`rustain peer revoke`)."
+            ),
+            Self::ReadinessUnknown { detail } => format!(
+                "Pairing saved, readiness unknown: {peer} is trusted on this machine and the \
+                 pairing is on file. {detail} Run `rustain peer probe {peer}` to find out, or \
+                 `rustain daemon start` (or restart it) first. Revoke any time with `rustain peer \
+                 revoke {peer}`."
+            ),
+            Self::Ended { detail } => format!(
+                "Pairing ended: both of you confirmed and {peer} answered a probe through the \
+                 relay, but the pairing no longer stands. {detail} If {peer} lists this machine, \
+                 revoke it there (`rustain peer revoke`), or ask for a new link."
             ),
             Self::SavedNotLive { detail } => format!(
                 "Pairing saved but not ready: {peer} is trusted on this machine and the pairing \

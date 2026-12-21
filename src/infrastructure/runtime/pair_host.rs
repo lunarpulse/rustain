@@ -27,12 +27,13 @@ use crate::adapters::daemon::protocol::{PeerOwnerOutcome, PeerOwnerRequest};
 use crate::adapters::daemon::server::PeerOwnerPort;
 use crate::adapters::pair_rendezvous::Rendezvous;
 use crate::adapters::pair_session::{
-    Command, OwnerPort, OwnerProof, ProofRequest, Session, SessionEnv, relay_label,
+    Command, HandOff, OwnerPort, OwnerProof, ProofRequest, Readiness, Session, SessionEnv,
+    relay_label,
 };
 use crate::adapters::pair_tls::TlsScope;
 use crate::adapters::pair_wire::{LinkError, PairLink, canonical_origin};
 use crate::domain::models::{PairEnding, PairView, PeerId, RelayConfigState, RelayMode};
-use crate::domain::services::pairing::CeremonyId;
+use crate::domain::services::pairing::AuthorityTuple;
 use crate::infrastructure::runtime::peer_bridge::{OwnerCallError, owner_call};
 
 /// This host's identity key, the same one the peer transport signs with.
@@ -124,57 +125,79 @@ fn env_for(
 
 fn request_of(request: &ProofRequest) -> PeerOwnerRequest {
     PeerOwnerRequest::PairProbe {
-        ceremony: hex::encode(request.ceremony.0),
-        peer: request.peer.clone(),
-        generation: request.generation,
+        tuple: request.tuple.clone(),
     }
 }
 
 /// The owner's answer as evidence: a proof is accepted only when it names the very
-/// ceremony, peer and generation that were asked about (the journal checks the stored
-/// grant again at promotion); every other answer is "not yet", with its words.
+/// tuple that was asked about (the journal checks the stored grant again at
+/// promotion); every other answer is "not yet", with its words. The evidence is a
+/// candidate for the tuple's route revision, never proof that revision is committed.
 fn proof_of(
     request: &ProofRequest,
     outcome: Result<PeerOwnerOutcome, OwnerCallError>,
 ) -> OwnerProof {
     match outcome {
         Ok(PeerOwnerOutcome::Proved {
-            ceremony,
-            peer,
+            tuple,
             relay,
-            generation,
             rtt_ms,
         }) => {
-            let asked = hex::encode(request.ceremony.0);
-            if ceremony != asked || peer != request.peer || generation != request.generation {
+            if *tuple != request.tuple {
                 return OwnerProof::NotYet("the owner answered for another pairing".to_owned());
             }
             OwnerProof::Proved {
-                proof: crate::domain::services::pairing::Proof {
-                    ceremony: request.ceremony,
-                    peer,
-                    relay,
-                    generation,
-                },
+                tuple: *tuple,
+                relay,
                 rtt_ms,
             }
         }
         Ok(PeerOwnerOutcome::Rendered { text, .. }) => OwnerProof::NotYet(text),
         Ok(PeerOwnerOutcome::Refused { reason }) => OwnerProof::NotYet(reason),
-        Ok(PeerOwnerOutcome::Done) => OwnerProof::NotYet("the owner answered no probe".to_owned()),
+        Ok(PeerOwnerOutcome::Done | PeerOwnerOutcome::Handed { .. }) => {
+            OwnerProof::NotYet("the owner answered no probe".to_owned())
+        }
         Err(OwnerCallError::NoDaemon) => OwnerProof::NoOwner,
         Err(OwnerCallError::Failed(reason)) => OwnerProof::NotYet(reason),
     }
 }
 
-/// The owner's answer to a handoff: `Ok` only when it says the ordinary route is live.
-fn handed_off(outcome: Result<PeerOwnerOutcome, OwnerCallError>) -> Result<(), String> {
+/// The owner's answer to a handoff: `Done` only when it acknowledges **exactly** this
+/// tuple; a refusal is a refusal, and a lost or unreadable reply is *unknown* (the
+/// owner may have acted), never a refusal.
+fn handed_off(
+    outcome: Result<PeerOwnerOutcome, OwnerCallError>,
+    tuple: &AuthorityTuple,
+) -> HandOff {
     match outcome {
-        Ok(PeerOwnerOutcome::Done) => Ok(()),
-        Ok(PeerOwnerOutcome::Refused { reason }) => Err(reason),
-        Ok(_) => Err("the owner answered something else".to_owned()),
-        Err(OwnerCallError::NoDaemon) => Err("no rustain daemon is running".to_owned()),
-        Err(OwnerCallError::Failed(reason)) => Err(reason),
+        Ok(PeerOwnerOutcome::Handed {
+            tuple: acknowledged,
+        }) if *acknowledged == *tuple => HandOff::Done,
+        Ok(PeerOwnerOutcome::Handed { .. }) => {
+            HandOff::Refused("the owner acknowledged another pairing".to_owned())
+        }
+        Ok(PeerOwnerOutcome::Refused { reason }) => HandOff::Refused(reason),
+        Ok(_) => HandOff::Unknown("the owner answered something else".to_owned()),
+        Err(OwnerCallError::NoDaemon) => {
+            HandOff::Refused("no rustain daemon is running".to_owned())
+        }
+        Err(OwnerCallError::Failed(reason)) => HandOff::Unknown(reason),
+    }
+}
+
+/// The owner's answer to "do you hold this tuple's route".
+fn readiness_of(
+    outcome: Result<PeerOwnerOutcome, OwnerCallError>,
+    tuple: &AuthorityTuple,
+) -> Readiness {
+    match outcome {
+        Ok(PeerOwnerOutcome::Handed { tuple: held }) if *held == *tuple => Readiness::Ready,
+        Ok(PeerOwnerOutcome::Refused { reason }) => Readiness::NotInstalled(reason),
+        Ok(_) => Readiness::Unknown("the owner answered something else".to_owned()),
+        Err(OwnerCallError::NoDaemon) => {
+            Readiness::NotInstalled("no rustain daemon is running".to_owned())
+        }
+        Err(OwnerCallError::Failed(reason)) => Readiness::Unknown(reason),
     }
 }
 
@@ -202,21 +225,31 @@ impl OwnerPort for IpcOwner {
         )
     }
 
-    fn end_proof(&self, ceremony: &CeremonyId, peer: &str) {
+    fn end_proof(&self, tuple: &AuthorityTuple) {
         let request = PeerOwnerRequest::EndProof {
-            ceremony: hex::encode(ceremony.0),
-            peer: peer.to_owned(),
+            tuple: tuple.clone(),
         };
         let _ = self.runtime.block_on(owner_call(&self.workspace, request));
     }
 
-    fn hand_off(&self, ceremony: &CeremonyId, peer: &str, alias: &str) -> Result<(), String> {
+    fn hand_off(&self, tuple: &AuthorityTuple) -> HandOff {
         let request = PeerOwnerRequest::FinishProof {
-            ceremony: hex::encode(ceremony.0),
-            peer: peer.to_owned(),
-            alias: alias.to_owned(),
+            tuple: tuple.clone(),
         };
-        handed_off(self.runtime.block_on(owner_call(&self.workspace, request)))
+        handed_off(
+            self.runtime.block_on(owner_call(&self.workspace, request)),
+            tuple,
+        )
+    }
+
+    fn ready(&self, tuple: &AuthorityTuple) -> Readiness {
+        let request = PeerOwnerRequest::Ready {
+            tuple: tuple.clone(),
+        };
+        readiness_of(
+            self.runtime.block_on(owner_call(&self.workspace, request)),
+            tuple,
+        )
     }
 }
 
@@ -244,21 +277,25 @@ impl OwnerPort for InProcessOwner {
         )
     }
 
-    fn end_proof(&self, ceremony: &CeremonyId, peer: &str) {
+    fn end_proof(&self, tuple: &AuthorityTuple) {
         let request = PeerOwnerRequest::EndProof {
-            ceremony: hex::encode(ceremony.0),
-            peer: peer.to_owned(),
+            tuple: tuple.clone(),
         };
         let _ = self.runtime.block_on(self.owner.handle(request));
     }
 
-    fn hand_off(&self, ceremony: &CeremonyId, peer: &str, alias: &str) -> Result<(), String> {
+    fn hand_off(&self, tuple: &AuthorityTuple) -> HandOff {
         let request = PeerOwnerRequest::FinishProof {
-            ceremony: hex::encode(ceremony.0),
-            peer: peer.to_owned(),
-            alias: alias.to_owned(),
+            tuple: tuple.clone(),
         };
-        handed_off(Ok(self.runtime.block_on(self.owner.handle(request))))
+        handed_off(Ok(self.runtime.block_on(self.owner.handle(request))), tuple)
+    }
+
+    fn ready(&self, tuple: &AuthorityTuple) -> Readiness {
+        let request = PeerOwnerRequest::Ready {
+            tuple: tuple.clone(),
+        };
+        readiness_of(Ok(self.runtime.block_on(self.owner.handle(request))), tuple)
     }
 }
 
@@ -466,20 +503,27 @@ mod tests {
     use super::*;
     use crate::domain::services::pairing::Hex;
 
+    fn tuple(ceremony: [u8; 16], peer: &str, generation: u64, rev: &str) -> AuthorityTuple {
+        AuthorityTuple {
+            ceremony: Hex(ceremony),
+            generation,
+            alias: "agent-a".to_owned(),
+            peer: peer.to_owned(),
+            relay: "https://relay.example/".to_owned(),
+            route_rev: rev.to_owned(),
+        }
+    }
+
     fn request() -> ProofRequest {
         ProofRequest {
-            ceremony: Hex([3; 16]),
-            peer: "peer-a".to_owned(),
-            generation: 4,
+            tuple: tuple([3; 16], "peer-a", 4, "rev-1"),
         }
     }
 
     fn answer(ceremony: [u8; 16], peer: &str, generation: u64) -> PeerOwnerOutcome {
         PeerOwnerOutcome::Proved {
-            ceremony: hex::encode(ceremony),
-            peer: peer.to_owned(),
+            tuple: Box::new(tuple(ceremony, peer, generation, "rev-1")),
             relay: "https://relay.example/".to_owned(),
-            generation,
             rtt_ms: 7,
         }
     }
@@ -489,12 +533,16 @@ mod tests {
     #[test]
     fn an_owner_answer_for_another_grant_is_not_evidence() {
         match proof_of(&request(), Ok(answer([3; 16], "peer-a", 4))) {
-            OwnerProof::Proved { proof, rtt_ms } => {
+            OwnerProof::Proved {
+                tuple: proof,
+                relay,
+                rtt_ms,
+            } => {
                 assert_eq!(
                     (
                         proof.peer.as_str(),
                         proof.generation,
-                        proof.relay.as_str(),
+                        relay.as_str(),
                         rtt_ms
                     ),
                     ("peer-a", 4, "https://relay.example/", 7),
@@ -507,6 +555,11 @@ mod tests {
             answer([9; 16], "peer-a", 4),
             answer([3; 16], "peer-b", 4),
             answer([3; 16], "peer-a", 5),
+            PeerOwnerOutcome::Proved {
+                tuple: Box::new(tuple([3; 16], "peer-a", 4, "rev-2")),
+                relay: "https://relay.example/".to_owned(),
+                rtt_ms: 7,
+            },
         ] {
             assert!(
                 matches!(

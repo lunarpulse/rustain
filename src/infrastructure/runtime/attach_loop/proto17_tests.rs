@@ -3,6 +3,7 @@
 //! wrote for a v17 attach (the shape captured in the 23.9 plan, Task 0b); nothing is
 //! decoded through this build's types on the daemon side.
 use super::*;
+use crate::adapters::daemon::protocol::PROTOCOL_VERSION;
 use tokio::io::AsyncWriteExt as _;
 
 /// What a v16 daemon wrote to a client that declared version 17.
@@ -64,7 +65,7 @@ async fn proto17_a_v17_rich_client_refuses_a_v16_daemon_with_both_versions() {
         format!("{error:#}"),
         "daemon rejected attach: attach protocol version mismatch: daemon speaks v16, client speaks v17"
     );
-    assert_eq!(daemon.await.unwrap(), (17, false));
+    assert_eq!(daemon.await.unwrap(), (PROTOCOL_VERSION, false));
 }
 
 /// The same refusal reaches the one-shot command clients as a typed error that names
@@ -92,7 +93,7 @@ async fn proto17_a_v17_one_shot_client_classifies_the_v16_refusal() {
         error.to_string(),
         "attach protocol version mismatch: daemon speaks v16, client speaks v17"
     );
-    assert_eq!(daemon.await.unwrap(), (17, false));
+    assert_eq!(daemon.await.unwrap(), (PROTOCOL_VERSION, false));
 }
 
 /// What a v16 daemon's refusal looks like on the wire is pinned byte for byte, and a
@@ -110,7 +111,82 @@ fn proto17_the_v16_refusal_bytes_decode_in_this_build() {
     assert_eq!(serde_json::to_vec(&frame).unwrap(), V16_DAEMON_REFUSAL);
     assert_eq!(
         crate::adapters::daemon::protocol::PROTOCOL_VERSION,
-        17,
-        "this build declares 17 in its Attach"
+        18,
+        "this build declares 18 in its Attach (26.2 owner IPC tuple)"
     );
+}
+
+/// What a v17 candidate daemon (the owner IPC before it carried its authority tuple,
+/// on the same version number) wrote to a client that declared version 18.
+const V17_CANDIDATE_REFUSAL: &[u8] = br#"{"error":{"versionMismatch":{"daemon":17,"client":18}}}"#;
+
+/// A v17 candidate daemon: challenge, read the client's `Attach`, refuse it by version,
+/// and report what the client declared and whether it sent anything after (an owner
+/// request in the old shape or the new one).
+async fn v17_candidate_daemon(mut socket: UnixStream) -> (u32, bool) {
+    write_frame(
+        &mut socket,
+        &DaemonFrame::AttachChallenge { nonce: vec![7; 32] },
+    )
+    .await
+    .unwrap();
+    let declared = match read_frame::<_, ClientFrame>(&mut socket).await.unwrap() {
+        Some(ClientFrame::Attach {
+            protocol_version, ..
+        }) => protocol_version,
+        other => panic!("expected Attach, got {other:?}"),
+    };
+    socket
+        .write_all(&(V17_CANDIDATE_REFUSAL.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    socket.write_all(V17_CANDIDATE_REFUSAL).await.unwrap();
+    socket.flush().await.unwrap();
+    let followed_up = matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            read_frame::<_, ClientFrame>(&mut socket)
+        )
+        .await,
+        Ok(Ok(Some(_)))
+    );
+    (declared, followed_up)
+}
+
+/// R4-262-07 / R7: this build's attach against a v17 candidate fails at the handshake,
+/// naming both versions, before it can send any owner request: from the rich client and
+/// from the one-shot client the pairing handoff itself uses.
+#[tokio::test]
+async fn proto18_this_builds_clients_refuse_a_v17_candidate_before_any_owner_request() {
+    use crate::adapters::daemon::attach_client::{OneShotAttachError, attach_writer_over};
+    let (client, server) = UnixStream::pair().unwrap();
+    let daemon = tokio::spawn(v17_candidate_daemon(server));
+    let (mut read_half, mut write_half) = client.into_split();
+    let error = attach_handshake(&mut read_half, &mut write_half, false, &signer())
+        .await
+        .expect_err("a v17 candidate must not yield an attach");
+    drop((read_half, write_half));
+    assert_eq!(
+        format!("{error:#}"),
+        "daemon rejected attach: attach protocol version mismatch: daemon speaks v17, client speaks v18"
+    );
+    assert_eq!(daemon.await.unwrap(), (PROTOCOL_VERSION, false));
+
+    let (client, server) = UnixStream::pair().unwrap();
+    let daemon = tokio::spawn(v17_candidate_daemon(server));
+    let (mut read_half, mut write_half) = client.into_split();
+    let error = attach_writer_over(&mut read_half, &mut write_half, &signer())
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(
+            error,
+            OneShotAttachError::VersionMismatch {
+                daemon: 17,
+                client: 18
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(daemon.await.unwrap(), (PROTOCOL_VERSION, false));
 }

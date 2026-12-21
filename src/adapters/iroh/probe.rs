@@ -209,6 +209,12 @@ pub struct ProbeOutcome {
     /// answer was in. When it is not, a path migrated during the exchange and no path
     /// can be credited with the reply.
     pub path_stable: bool,
+    /// The one path this exchange's own stream traffic travelled, from per-path counters
+    /// read before and after it; `None` when that cannot be told (traffic on two paths,
+    /// a path that closed meanwhile, no path at all). Equal samples of the selected path
+    /// are **not** evidence of this, so a relay is credited with an exchange only
+    /// through this field.
+    pub attributed: Option<PathObservation>,
 }
 
 /// Why a probe did not report the peer reached.

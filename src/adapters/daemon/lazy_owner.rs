@@ -107,28 +107,34 @@ impl PeerOwnerPort for LazyPeerOwner {
         // anything is composed: a route step for a **promoted** pairing (matching key
         // and saved paired route joined to its pin), or the proof probe of a live
         // probe-only grant. An invalid alias or an expired grant binds nothing.
-        let journal = crate::adapters::pair_journal::PairJournal::for_workspace(&self.workspace);
-        let allowed = match &request {
-            PeerOwnerRequest::StageRoute { alias }
-            | PeerOwnerRequest::FinishProof { alias, .. } => journal.is_paired(alias),
-            PeerOwnerRequest::PairProbe { ceremony, .. } => hex::decode(ceremony)
-                .ok()
-                .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
-                .map(crate::domain::services::pairing::Hex)
-                .is_some_and(|id| {
-                    journal
-                        .proving_grant(&id)
-                        .is_ok_and(|grant| grant.is_some())
-                }),
-            _ => false,
-        };
+        // The questions read files under the roster lock, so they run on a blocking
+        // thread, never on a runtime worker.
+        let workspace = self.workspace.clone();
+        let asked = request.clone();
+        let allowed = tokio::task::spawn_blocking(move || {
+            let journal = crate::adapters::pair_journal::PairJournal::for_workspace(&workspace);
+            match &asked {
+                PeerOwnerRequest::StageRoute { alias } => journal.is_paired(alias),
+                PeerOwnerRequest::FinishProof { tuple } => journal.is_paired(&tuple.alias),
+                PeerOwnerRequest::PairProbe { tuple } => journal
+                    .proving_grant(&tuple.ceremony)
+                    .is_ok_and(|grant| grant.is_some()),
+                _ => false,
+            }
+        })
+        .await
+        .unwrap_or(false);
         if !allowed {
             return PeerOwnerOutcome::Refused {
                 reason: match &request {
-                    PeerOwnerRequest::StageRoute { alias }
-                    | PeerOwnerRequest::FinishProof { alias, .. } => format!(
+                    PeerOwnerRequest::StageRoute { alias } => format!(
                         "{alias} is not a confirmed pairing on this machine, so no peer \
                          transport was brought up. Nothing was sent."
+                    ),
+                    PeerOwnerRequest::FinishProof { tuple } => format!(
+                        "{} is not a confirmed pairing on this machine, so no peer \
+                         transport was brought up. Nothing was sent.",
+                        tuple.alias
                     ),
                     PeerOwnerRequest::PairProbe { .. } => "No live pending pairing matches that \
                          request, so no peer transport was brought up. Nothing was sent."

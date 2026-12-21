@@ -51,6 +51,11 @@ pub struct PeerReach {
     /// ceremony, so it is dialable for **this peer only** without being added to
     /// the operator's relay set. Never set for this host's own record.
     pub paired: bool,
+    /// The opaque, never-reused identity of **this write** (Story 26.2, R1): fresh for
+    /// every mutation of the entry, an equal-bytes rewrite included, and never derived
+    /// from the content, the clock, the peer or a ceremony. Empty only for an entry an
+    /// earlier build wrote, whose identity is therefore unknown.
+    pub rev: String,
 }
 
 /// The reach store: this host's own record plus one record per pinned alias.
@@ -62,6 +67,10 @@ pub struct PeerReachStore {
     pub own: Option<PeerReach>,
     /// Imported peer reach, keyed by the operator's own alias.
     pub peers: BTreeMap<String, PeerReach>,
+    /// The identity of the clear that removed an alias's entry: a clear is a write
+    /// too, so an entry that is later written again can never be mistaken for the
+    /// absence a ceremony began on.
+    pub tombstones: BTreeMap<String, String>,
 }
 
 impl PeerReachStore {

@@ -950,11 +950,106 @@ fn write_config_atomically_planned(
     temporary
         .persist(path)
         .map_err(|error| format!("rename: {}", error.error))?;
+    // From here the file is visible but not yet durable: an error below leaves it
+    // **durability-unknown**, and the pairing journal's barrier (taken before any
+    // transition consumes the file) is what settles that, never the fact that the
+    // bytes read back.
+    sync_directory_of(path)
+}
+
+/// The durability barrier for a file's directory entry: open the directory afresh
+/// and sync it. Atomic replacement is the temp file's sync, the rename and **this**;
+/// a reader that sees the new bytes has not established the last step. Called after
+/// every rename, and again, by the pairing journal, before any transition consumes a
+/// file whose earlier write may have failed here.
+pub(crate) fn sync_directory_of(path: &Path) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+    #[cfg(test)]
+    if let Some(error) = dir_sync_fault::check(parent) {
+        return Err(error);
+    }
     #[cfg(unix)]
     std::fs::File::open(parent)
         .and_then(|directory| directory.sync_all())
         .map_err(|error| format!("syncing config directory: {error}"))?;
+    #[cfg(not(unix))]
+    let _ = parent;
     Ok(())
+}
+
+/// Failure injection at the **actual** parent-directory sync (test builds): the call
+/// every atomic replacement and every durability barrier makes returns an error
+/// while a fault is armed for that directory, exactly where a failed `fsync(dir)`
+/// would, and succeeds again once it is healed.
+#[cfg(test)]
+pub(crate) mod dir_sync_fault {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    #[derive(Default)]
+    struct Fault {
+        /// Syncs that still succeed before the failures begin.
+        skip: usize,
+        /// Failures left; `None`: until healed.
+        remaining: Option<usize>,
+        armed: bool,
+        attempts: usize,
+    }
+
+    static FAULTS: std::sync::LazyLock<parking_lot::Mutex<HashMap<PathBuf, Fault>>> =
+        std::sync::LazyLock::new(Default::default);
+
+    /// Fail the directory sync of `dir` `times` times (`None`: until [`heal`]).
+    pub(crate) fn inject(dir: &Path, times: Option<usize>) {
+        inject_after(dir, 0, times);
+    }
+
+    /// Let the next `skip` syncs of `dir` succeed, then fail `times` of them (`None`:
+    /// until [`heal`]): the way a test makes one particular write's directory sync, the
+    /// one after its rename, the one that fails.
+    pub(crate) fn inject_after(dir: &Path, skip: usize, times: Option<usize>) {
+        let mut faults = FAULTS.lock();
+        let fault = faults.entry(dir.to_path_buf()).or_default();
+        fault.skip = skip;
+        fault.remaining = times;
+        fault.armed = true;
+    }
+
+    /// Stop failing `dir`'s sync.
+    pub(crate) fn heal(dir: &Path) {
+        if let Some(fault) = FAULTS.lock().get_mut(dir) {
+            fault.armed = false;
+        }
+    }
+
+    /// How many syncs of `dir` have been attempted since the first fault was armed.
+    pub(crate) fn attempts(dir: &Path) -> usize {
+        FAULTS.lock().get(dir).map_or(0, |fault| fault.attempts)
+    }
+
+    pub(super) fn check(dir: &Path) -> Option<String> {
+        let mut faults = FAULTS.lock();
+        let fault = faults.entry(dir.to_path_buf()).or_default();
+        fault.attempts += 1;
+        if !fault.armed {
+            return None;
+        }
+        if fault.skip > 0 {
+            fault.skip -= 1;
+            return None;
+        }
+        match fault.remaining.as_mut() {
+            Some(0) => {
+                fault.armed = false;
+                return None;
+            }
+            Some(left) => *left -= 1,
+            None => {}
+        }
+        Some("syncing config directory: input/output error (injected at the sync)".to_owned())
+    }
 }
 
 #[cfg(test)]

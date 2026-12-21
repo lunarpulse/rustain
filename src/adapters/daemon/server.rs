@@ -13263,7 +13263,9 @@ mod tests {
         stream.read_exact(&mut body).await.unwrap();
         assert_eq!(
             std::str::from_utf8(&body).unwrap(),
-            r#"{"error":{"versionMismatch":{"daemon":17,"client":16}}}"#
+            format!(
+                r#"{{"error":{{"versionMismatch":{{"daemon":{PROTOCOL_VERSION},"client":16}}}}}}"#
+            )
         );
         // Then the daemon closes: nothing is granted, registered or read further.
         let mut rest = Vec::new();
@@ -13274,6 +13276,98 @@ mod tests {
             server.last_writer_conn_id.load(Ordering::SeqCst),
             0,
             "no writer was granted"
+        );
+        shutdown.cancel();
+        h.await.unwrap();
+    }
+
+    /// R4-262-07 / R7: a v17 candidate (built before the owner IPC carried its authority
+    /// tuple, on the same version number) is refused **before** any affected operation:
+    /// the owner is never asked, no pairing state is created, and the connection is closed.
+    /// The refusal names both versions, so neither side finds out after persisting.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proto18_a_v17_candidate_is_refused_before_any_owner_operation_and_nothing_persists() {
+        use tokio::io::AsyncReadExt as _;
+        struct CountingOwner(Arc<std::sync::atomic::AtomicUsize>);
+        #[async_trait::async_trait]
+        impl PeerOwnerPort for CountingOwner {
+            async fn handle(&self, _request: PeerOwnerRequest) -> PeerOwnerOutcome {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                PeerOwnerOutcome::Done
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let (core, _storage) = mock_core(ws, vec![]);
+        let conversation = Arc::new(Mutex::new(Conversation {
+            id: "v".into(),
+            ..Default::default()
+        }));
+        let (bus, domain_rx) = EventBus::new(16);
+        let socket = ws.join("v17.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = AttachServer::new(core, conversation, bus.domain_tx.clone());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        assert!(server.set_peer_owner(Arc::new(CountingOwner(Arc::clone(&calls)))));
+        let shutdown = CancellationToken::new();
+        let srv = server.clone();
+        let sd = shutdown.clone();
+        let h = tokio::spawn(async move { srv.run(listener, domain_rx, None, None, sd).await });
+
+        let mut stream = UnixStream::connect(&socket).await.unwrap();
+        let signer = test_signer(1);
+        let nonce = read_attach_challenge(&mut stream).await;
+        // A v17 candidate's attach, correctly signed for its own version.
+        let proof =
+            signer.attach_proof(&nonce, 17, ConnectionTier::TrustedLocal.proof_tag(), false);
+        write_frame(
+            &mut stream,
+            &ClientFrame::Attach {
+                protocol_version: 17,
+                read_only_ok: false,
+                tier: ConnectionTier::TrustedLocal,
+                challenge_nonce: nonce,
+                identity: signer.identity().clone(),
+                proof,
+            },
+        )
+        .await
+        .unwrap();
+        let mut prefix = [0u8; 4];
+        stream.read_exact(&mut prefix).await.unwrap();
+        let mut body = vec![0u8; u32::from_be_bytes(prefix) as usize];
+        stream.read_exact(&mut body).await.unwrap();
+        assert_eq!(
+            std::str::from_utf8(&body).unwrap(),
+            format!(
+                r#"{{"error":{{"versionMismatch":{{"daemon":{PROTOCOL_VERSION},"client":17}}}}}}"#
+            )
+        );
+        // What the candidate would have sent next (its old-shaped handoff) is never read.
+        let _ = write_frame(
+            &mut stream,
+            &ClientFrame::PeerOwner {
+                request: PeerOwnerRequest::StageRoute {
+                    alias: "agent-b".to_owned(),
+                },
+            },
+        )
+        .await;
+        let mut rest = Vec::new();
+        let _ = stream.read_to_end(&mut rest).await;
+        assert!(
+            rest.is_empty(),
+            "the daemon kept talking to a refused candidate"
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the owner was asked by a refused connection"
+        );
+        assert!(
+            !crate::infrastructure::paths::workspace_p2p_pairing_path(ws).exists()
+                && !crate::infrastructure::paths::workspace_p2p_config_path(ws).exists(),
+            "a refused candidate persisted pairing state"
         );
         shutdown.cancel();
         h.await.unwrap();

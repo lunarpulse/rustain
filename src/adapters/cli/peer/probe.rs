@@ -41,6 +41,13 @@ pub enum ProbeReport {
         /// How the challenge actually travelled.
         path: PathObservation,
     },
+    /// A matched, authenticated answer from a **paired** peer whose path could not be
+    /// attributed: the exchange's own counters do not name one path (traffic on two,
+    /// or a path that changed). Reach through the agreed relay is not credited.
+    PathUnknown {
+        /// The relay(s) the pairing agreed, as saved.
+        expected: String,
+    },
     /// The peer answered that it does not admit this host.
     NotAdmitted,
     /// The peer is over its probe rate.
@@ -80,6 +87,12 @@ pub fn probe_text(alias: &str, report: &ProbeReport) -> String {
              ({}). {} Reach through the paired relay is not shown. No message was sent.",
             sanitize_for_terminal(expected),
             ping_path_text(path)
+        ),
+        ProbeReport::PathUnknown { expected } => format!(
+            "{alias} answered a probe, but which path carried it could not be established, so \
+             reach through the relay agreed when you paired ({}) is not shown. No message was \
+             sent.",
+            sanitize_for_terminal(expected)
         ),
         ProbeReport::NotAdmitted => {
             format!("{alias} did not admit this frame. Nothing was delivered.")

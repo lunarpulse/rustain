@@ -498,6 +498,8 @@ async fn a_probe_only_pairing_grant_admits_no_frame_until_it_is_promoted() {
             peer: grant.remote.clone(),
             relay: String::new(),
             generation: grant.generation,
+            alias: grant.alias.clone(),
+            route_rev: grant.route_new.clone(),
         })
         .expect("promote");
     assert_eq!(promoted, GrantState::Committed);

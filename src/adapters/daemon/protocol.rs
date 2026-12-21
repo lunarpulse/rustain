@@ -39,6 +39,7 @@ use crate::domain::models::{
     PeerIdentity, PermissionMode, SemanticMessageType, SendActionId, TeamProposalDecision,
     ToolRisk,
 };
+use crate::domain::services::pairing::AuthorityTuple;
 use crate::infrastructure::runtime::event_bus::RawEvent;
 
 /// Current wire protocol version. Bump on ANY breaking frame-shape change so an
@@ -60,7 +61,13 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// Story 22.5 — `AttachSnapshot.effort`, `SetEffort` / `InspectEffort` and `EffortResult`;
 /// Story 23.9 — `Steer` and `SteerOutcome`. The version stays exact-match: a v16 peer on
 /// either side is refused with `VersionMismatch` before proof, registration or any grant.
-pub const PROTOCOL_VERSION: u32 = 17;
+/// v18 (Story 26.2, R7): the pairing owner IPC carries the whole authority tuple
+/// (`PairProbe`, `EndProof`, `FinishProof` and the new `Ready` name it; `Proved` and the
+/// new `Handed` return it). A v17 candidate built before the tuple spoke different shapes
+/// on the same version and failed *after* local persistence; the exact-match version makes
+/// either combination fail before any affected operation. Local IPC only: no peer wire
+/// changes.
+pub const PROTOCOL_VERSION: u32 = 18;
 
 /// Hard cap on a single frame's JSON body (8 MiB). A length prefix larger than
 /// this is rejected before allocation — a garbled or hostile peer cannot force
@@ -1117,33 +1124,32 @@ pub enum PeerOwnerRequest {
     /// caller names the grant's `peer` and `generation`; a request that does not
     /// match the stored grant is refused.
     PairProbe {
-        /// The ceremony's ID (hex).
-        ceremony: String,
-        /// The peer identity the grant names.
-        peer: String,
-        /// The grant generation the caller holds.
-        generation: u64,
+        /// The authority tuple the caller holds.
+        tuple: AuthorityTuple,
     },
-    /// End `ceremony`'s **proof lease** for `peer` (its probe-only grant ended without
-    /// being promoted), pinned or not. A proof lease is never an ordinary route; this
-    /// never touches one, nor another ceremony's lease.
+    /// End the **proof lease** of `tuple` (its probe-only grant ended without being
+    /// promoted), pinned or not. A proof lease is never an ordinary route; this never
+    /// touches one, nor another ceremony's lease, and a late end for another tuple is a
+    /// no-op.
     EndProof {
-        /// The ceremony's ID (hex).
-        ceremony: String,
-        /// The peer identity the lease names.
-        peer: String,
+        /// The tuple whose lease ends.
+        tuple: AuthorityTuple,
     },
-    /// The handoff of a **promoted** pairing: install `alias`'s ordinary route in the
-    /// running transport from the durable pairing, then (and only then) end
-    /// `ceremony`'s proof lease for `peer`, as one sequenced step. Answers `Done` only
-    /// when the ordinary route is live; otherwise a refusal says what is not.
+    /// The handoff of a **promoted** pairing: install the ordinary route of exactly
+    /// `tuple` in the running transport (the roster lock is held from the durable joined
+    /// snapshot through the installation and the ownership transfer), then end that
+    /// tuple's proof lease. Answers `Handed` for the same tuple only when it is live; a
+    /// pairing that was replaced or revoked first is refused, never acknowledged.
     FinishProof {
-        /// The ceremony's ID (hex).
-        ceremony: String,
-        /// The peer identity the pairing names.
-        peer: String,
-        /// The alias the promoted pairing gave the peer.
-        alias: String,
+        /// The tuple handed off.
+        tuple: AuthorityTuple,
+    },
+    /// Whether the owner holds the ordinary route of exactly `tuple` right now: the
+    /// query that tells a lost acknowledgement from a refusal. `Handed` if so,
+    /// `Refused` if the owner has no such route.
+    Ready {
+        /// The tuple asked about.
+        tuple: AuthorityTuple,
     },
 }
 
@@ -1165,16 +1171,18 @@ pub enum PeerOwnerOutcome {
     /// granted relay: what was proved, for the grant it was made for.
     #[serde(rename_all = "camelCase")]
     Proved {
-        /// The ceremony's ID (hex).
-        ceremony: String,
-        /// The peer identity whose signed reply verified.
-        peer: String,
-        /// The canonical relay URL the reply travelled over.
+        /// The tuple the probe was made for (the evidence is a candidate for its route
+        /// revision, not proof that revision is committed).
+        tuple: Box<AuthorityTuple>,
+        /// The canonical relay URL this exchange was attributed to.
         relay: String,
-        /// The grant generation the probe was made under.
-        generation: u64,
         /// The measured round trip, in milliseconds.
         rtt_ms: u64,
+    },
+    /// The handoff of exactly this tuple is done (or, for `Ready`, the owner holds it).
+    Handed {
+        /// The tuple acknowledged.
+        tuple: Box<AuthorityTuple>,
     },
 }
 
@@ -2570,7 +2578,7 @@ mod selection_version_tests {
 
     #[test]
     fn story19_23_selection_frame_round_trips_under_the_current_attach_protocol() {
-        assert_eq!(PROTOCOL_VERSION, 17);
+        assert_eq!(PROTOCOL_VERSION, 18);
         let frame = ClientFrame::TeamSend {
             request: "selection".into(),
             recipients: vec![],

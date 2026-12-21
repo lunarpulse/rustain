@@ -994,14 +994,24 @@ pub struct Grant {
     /// only while no saved route exists for the alias at all.
     #[serde(default)]
     pub route_rev: String,
-    /// The digest of the exact route entry [`EndpointLedger::begin_promote`] recorded
-    /// the intent to write, and the timestamp that entry carries. Recovery recognizes
-    /// this grant's own earlier write by this digest and by nothing inferred from the
-    /// entry's contents. Empty: no route is written, or an earlier build recorded none.
+    /// What an earlier build recorded as the digest of the exact route entry it meant to
+    /// write. Read only to migrate that intent; this build records [`Self::route_new`].
     #[serde(default)]
     pub route_post: String,
-    /// The capture time of the entry whose digest is [`Self::route_post`] (zero when
-    /// none was recorded).
+    /// The identity of the saved route for this alias as proving began (a revision, a
+    /// tombstone's, or absence), recorded durably with the `Proving` record. Promotion
+    /// writes the route only while the entry still has exactly this identity.
+    #[serde(default)]
+    pub route_base: String,
+    /// The route revision `R` this pairing **proposes** (R1): allocated, fresh, with the
+    /// `Proving` record before any proof is issued, carried by the proof, the lease, the
+    /// intent, the saved entry and the acknowledgement. The proof is a candidate for `R`,
+    /// never evidence that `R` is already committed. Empty only in a record an earlier
+    /// build wrote.
+    #[serde(default)]
+    pub route_new: String,
+    /// The capture time of the entry the promotion recorded the intent to write (zero
+    /// when none was recorded).
     #[serde(default)]
     pub route_stamp: i64,
     /// Set only by [`EndpointLedger::begin_promote`], i.e. after matching evidence:
@@ -1025,6 +1035,60 @@ pub struct Proof {
     pub relay: String,
     /// The grant generation the probe was made under.
     pub generation: u64,
+    /// The alias the grant gave the peer.
+    pub alias: String,
+    /// The route revision the probe was made for.
+    pub route_rev: String,
+}
+
+/// The immutable authority tuple of one pairing (R1): the ceremony, the local grant
+/// generation, the alias, the peer's identity, the canonical agreed relay (empty when
+/// none was agreed) and the route revision. The proof request and evidence, the proof
+/// lease, the `Committing` intent, the saved entry, the committed grant, the owner's
+/// route and the acknowledgement all carry **this**, and a tuple is never adopted from a
+/// later lookup by alias.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorityTuple {
+    /// The ceremony.
+    pub ceremony: CeremonyId,
+    /// The local grant generation.
+    pub generation: u64,
+    /// The alias.
+    pub alias: String,
+    /// The peer's identity.
+    pub peer: String,
+    /// The canonical agreed relay URL, or empty when the pairing named none.
+    pub relay: String,
+    /// The route revision.
+    pub route_rev: String,
+}
+
+impl Grant {
+    /// This grant's authority tuple.
+    #[must_use]
+    pub fn tuple(&self) -> AuthorityTuple {
+        AuthorityTuple {
+            ceremony: self.ceremony,
+            generation: self.generation,
+            alias: self.alias.clone(),
+            peer: self.remote.clone(),
+            relay: self
+                .relay
+                .as_deref()
+                .and_then(crate::domain::services::peer_reach_filter::canonical_relay_url)
+                .unwrap_or_default(),
+            route_rev: self.route_new.clone(),
+        }
+    }
+
+    /// Whether this record says **promoted**: committed, with evidence behind it, and
+    /// (when it agreed a relay) carrying the route revision its saved entry must join.
+    /// A record without the revision is a predecessor's: it is never a pairing here.
+    pub fn is_promoted(&self) -> bool {
+        self.state == GrantState::Committed
+            && self.proven
+            && (self.relay.is_none() || !self.route_new.is_empty())
+    }
 }
 
 /// What promotion does to the saved route of the grant's alias, decided by the caller
@@ -1033,13 +1097,11 @@ pub struct Proof {
 pub enum RoutePlan {
     /// The grant writes no route.
     None,
-    /// The entry is as it was when proving began (strictly), so this grant may write
-    /// exactly this entry.
+    /// The entry has exactly the identity proving began on, so this grant may write
+    /// its recorded revision.
     Write {
         /// The capture time the entry will carry.
         stamp: i64,
-        /// The digest of the exact entry.
-        post: String,
     },
     /// The saved entry changed since proving began: this ceremony never overwrites it.
     Fenced,
@@ -1165,6 +1227,8 @@ impl EndpointLedger {
                 expires: None,
                 route_rev: String::new(),
                 route_post: String::new(),
+                route_base: String::new(),
+                route_new: String::new(),
                 route_stamp: 0,
                 proven: false,
                 seq: self.next_seq,
@@ -1183,7 +1247,7 @@ impl EndpointLedger {
         &mut self,
         ceremony: &CeremonyId,
         now: &ClockReading,
-        route_rev: String,
+        route_base: String,
     ) -> Result<Grant, LedgerRefusal> {
         let key = hex::encode(ceremony.0);
         let grant = self.grants.get(&key).ok_or(LedgerRefusal::Unknown)?;
@@ -1208,7 +1272,53 @@ impl EndpointLedger {
             now,
             Duration::from_secs(PROVING_WINDOW_SECS),
         ));
-        grant.route_rev = route_rev;
+        grant.route_base = route_base;
+        Ok(grant.clone())
+    }
+
+    /// Record the route revision `rev` a `Proving` grant proposes (R1), once: a resumed
+    /// finalizer keeps the one the first proof was issued for. Returns the grant as it
+    /// stands. Nothing is issued until this is durable (the caller saves it with the
+    /// `Proving` record, in the same transition).
+    pub fn propose_route(
+        &mut self,
+        ceremony: &CeremonyId,
+        rev: &str,
+    ) -> Result<Grant, LedgerRefusal> {
+        let grant = self
+            .grants
+            .get_mut(&hex::encode(ceremony.0))
+            .ok_or(LedgerRefusal::Unknown)?;
+        if grant.state != GrantState::Proving {
+            return Err(LedgerRefusal::Terminal);
+        }
+        if grant.route_new.is_empty() {
+            grant.route_new = rev.to_owned();
+        }
+        Ok(grant.clone())
+    }
+
+    /// Migrate a predecessor's proven, interrupted `Committing` intent: give it the
+    /// route revision `rev` and the base it was verified against, so the rest of
+    /// recovery is the one path. Durable before the route is written (the caller saves).
+    /// Refused for anything but a proven `Committing` grant that has no revision yet.
+    pub fn adopt_route(
+        &mut self,
+        ceremony: &CeremonyId,
+        base: &str,
+        rev: &str,
+        stamp: i64,
+    ) -> Result<Grant, LedgerRefusal> {
+        let grant = self
+            .grants
+            .get_mut(&hex::encode(ceremony.0))
+            .ok_or(LedgerRefusal::Unknown)?;
+        if grant.state != GrantState::Committing || !grant.proven || !grant.route_new.is_empty() {
+            return Err(LedgerRefusal::Terminal);
+        }
+        grant.route_base = base.to_owned();
+        grant.route_new = rev.to_owned();
+        grant.route_stamp = stamp;
         Ok(grant.clone())
     }
 
@@ -1246,15 +1356,21 @@ impl EndpointLedger {
             Some(url) => crate::domain::services::peer_reach_filter::canonical_relay_url(url),
             None => Some(String::new()),
         };
+        // The evidence is for **this** tuple: the proof is a candidate for the revision
+        // the grant proposed, and a grant that proposed none (a predecessor's) cannot be
+        // promoted on evidence at all.
         if proof.peer != grant.remote
             || proof.generation != grant.generation
+            || proof.alias != grant.alias
+            || grant.route_new.is_empty()
+            || proof.route_rev != grant.route_new
             || expected_relay.as_deref() != Some(proof.relay.as_str())
         {
             return Err(LedgerRefusal::ProofMismatch);
         }
-        let (stamp, post) = match route {
-            RoutePlan::None => (0, String::new()),
-            RoutePlan::Write { stamp, post } => (stamp, post),
+        let stamp = match route {
+            RoutePlan::None => 0,
+            RoutePlan::Write { stamp } => stamp,
             RoutePlan::Fenced => {
                 self.end(&key);
                 return Err(LedgerRefusal::RouteChanged);
@@ -1264,7 +1380,6 @@ impl EndpointLedger {
         grant.state = GrantState::Committing;
         grant.proven = true;
         grant.route_stamp = stamp;
-        grant.route_post = post;
         Ok(grant.clone())
     }
 
@@ -1311,12 +1426,29 @@ impl EndpointLedger {
         grant.state == GrantState::Proving && Self::unexpired(grant, now) && !self.superseded(grant)
     }
 
-    /// The pin is in place.
+    /// The route and the pin are in place: the **committed marker**, the commit point of
+    /// ordinary authority. The grant it replaces for the same alias or the same peer is
+    /// retired here (a replacement retires its predecessor, and nothing else does).
     pub fn finish_commit(&mut self, ceremony: &CeremonyId) {
-        if let Some(grant) = self.grants.get_mut(&hex::encode(ceremony.0))
-            && grant.state == GrantState::Committing
-        {
-            grant.state = GrantState::Committed;
+        let key = hex::encode(ceremony.0);
+        let Some((alias, remote)) = self
+            .grants
+            .get_mut(&key)
+            .filter(|grant| grant.state == GrantState::Committing)
+            .map(|grant| {
+                grant.state = GrantState::Committed;
+                (grant.alias.clone(), grant.remote.clone())
+            })
+        else {
+            return;
+        };
+        for (other_key, other) in &mut self.grants {
+            if *other_key != key
+                && other.state == GrantState::Committed
+                && (other.alias == alias || other.remote == remote)
+            {
+                other.state = GrantState::Cancelled;
+            }
         }
     }
 
@@ -1392,21 +1524,21 @@ impl EndpointLedger {
             .map(|g| (g.alias.as_str(), g.generation))
     }
 
-    /// Every promoted grant: committed **and** proven.
+    /// Every promoted grant: committed, with evidence behind it, and carrying the route
+    /// revision its saved entry must join.
     pub fn committed(&self) -> impl Iterator<Item = &Grant> {
-        self.grants
-            .values()
-            .filter(|g| g.state == GrantState::Committed && g.proven)
+        self.grants.values().filter(|g| g.is_promoted())
     }
 
-    /// Committed records no evidence ever promoted (a predecessor's pin-on-votes
-    /// commit that survived a crash before its probe). They are not pairings for
-    /// ordinary-ready or conversation purposes; the pin and route they left are the
-    /// operator's to keep or revoke, and the operator is told to pair again.
+    /// Committed records that are not pairings here: no evidence ever promoted them (a
+    /// predecessor's pin-on-votes commit that survived a crash before its probe), or
+    /// they promoted a route without recording its revision. They grant no relay
+    /// exception and no owner routing; the pin and route they left are the operator's
+    /// to keep or revoke, and the operator is told to pair again.
     pub fn legacy_unproven(&self) -> impl Iterator<Item = &Grant> {
         self.grants
             .values()
-            .filter(|g| g.state == GrantState::Committed && !g.proven)
+            .filter(|g| g.state == GrantState::Committed && !g.is_promoted())
     }
 
     /// Whether any promoted pairing exists.
@@ -1424,10 +1556,13 @@ impl EndpointLedger {
     /// Bound the ledger: drop old ended grants and the fences no live grant can
     /// still be older than. Dropping either never authorizes anything.
     fn compact(&mut self) {
+        // A **current** committed grant is authority, not history: only an ended one is
+        // pruned. A replacement or a revoke retires the authority it replaces; an
+        // unrelated ceremony cannot.
         let mut ended: Vec<(u64, String)> = self
             .grants
             .iter()
-            .filter(|(_, g)| !Self::live(g))
+            .filter(|(_, g)| !Self::live(g) && g.state != GrantState::Committed)
             .map(|(key, g)| (g.seq, key.clone()))
             .collect();
         ended.sort();
@@ -2054,7 +2189,16 @@ mod tests {
                 .and_then(crate::domain::services::peer_reach_filter::canonical_relay_url)
                 .unwrap_or_default(),
             generation: grant.generation,
+            alias: grant.alias.clone(),
+            route_rev: grant.route_new.clone(),
         }
+    }
+
+    /// Probe-only with the route revision the grant proposes (the journal allocates it
+    /// in the same durable record).
+    fn proving(ledger: &mut EndpointLedger, ceremony: &CeremonyId) -> Result<Grant, LedgerRefusal> {
+        ledger.begin_proving(ceremony, &now(), String::new())?;
+        ledger.propose_route(ceremony, "rev-under-test")
     }
 
     /// Probe-only, then promoted on matching evidence (the only road to `Committing`).
@@ -2062,7 +2206,7 @@ mod tests {
         ledger: &mut EndpointLedger,
         ceremony: &CeremonyId,
     ) -> Result<Grant, LedgerRefusal> {
-        let grant = ledger.begin_proving(ceremony, &now(), String::new())?;
+        let grant = proving(ledger, ceremony)?;
         ledger.begin_promote(&proof_of(&grant), &now(), RoutePlan::None)
     }
 
@@ -2173,7 +2317,7 @@ mod tests {
             !ledger.proving_peer(&peer(3), &now()),
             "pending is not answerable"
         );
-        let grant = ledger.begin_proving(&id(1), &now(), String::new()).unwrap();
+        let grant = proving(&mut ledger, &id(1)).unwrap();
         assert_eq!(grant.state, GrantState::Proving);
         assert!(ledger.proving_peer(&peer(3), &now()));
         assert!(
@@ -2218,7 +2362,7 @@ mod tests {
             ledger
                 .begin_pending_routed(id(1), "srv", key(3), Some(relay.into()))
                 .unwrap();
-            let grant = ledger.begin_proving(&id(1), &now(), String::new()).unwrap();
+            let grant = proving(&mut ledger, &id(1)).unwrap();
             (ledger, grant)
         };
         let (mut ledger, grant) = fresh();
@@ -2404,9 +2548,7 @@ mod tests {
         ledger
             .begin_pending_routed(id(1), "srv", key(3), Some("https://relay.example/".into()))
             .unwrap();
-        let grant = ledger
-            .begin_proving(&id(1), &now(), "base".to_owned())
-            .unwrap();
+        let grant = proving(&mut ledger, &id(1)).unwrap();
         let mut fenced = ledger.clone();
         assert_eq!(
             fenced.begin_promote(&proof_of(&grant), &now(), RoutePlan::Fenced),
@@ -2414,26 +2556,19 @@ mod tests {
         );
         let ended = fenced.grant(&id(1)).unwrap();
         assert_eq!(ended.state, GrantState::Cancelled);
-        assert!(ended.route_post.is_empty(), "nothing is recorded to write");
+        assert_eq!(ended.route_stamp, 0, "nothing is recorded to write");
         let promoted = ledger
-            .begin_promote(
-                &proof_of(&grant),
-                &now(),
-                RoutePlan::Write {
-                    stamp: 77,
-                    post: "digest".into(),
-                },
-            )
+            .begin_promote(&proof_of(&grant), &now(), RoutePlan::Write { stamp: 77 })
             .unwrap();
         assert_eq!(
-            (promoted.route_stamp, promoted.route_post.as_str()),
-            (77, "digest")
+            (promoted.route_stamp, promoted.route_new.as_str()),
+            (77, "rev-under-test")
         );
         // A resumed promotion is the same promotion: its recorded write is not replaced.
         let resumed = ledger
             .begin_promote(&proof_of(&grant), &now(), RoutePlan::Fenced)
             .unwrap();
-        assert_eq!(resumed.route_post, "digest");
+        assert_eq!(resumed.route_stamp, 77);
     }
 
     #[test]
