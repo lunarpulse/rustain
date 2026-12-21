@@ -717,8 +717,8 @@ fn the_published_schema_agrees_with_the_validator() {
 //   * string length is counted in UTF-8 bytes (schema `maxLength` counts characters);
 //   * `id`/`requires` must fit `u8` and token counts `u32` (the schema's integers are
 //     unbounded above);
-//   * a number written with a fraction or exponent is never an integer (so `1.0` is
-//     refused, while the schema's `integer` is silent on it);
+//   * a number written with a fraction or exponent is refused (`9.0`, `1e1`), while the
+//     schema's `integer` accepts any integral value, `9.0` included (Draft 2020-12);
 //   * tool-input object keys and nested strings get the text rules (a schema cannot
 //     reach them), and every string refuses the C1 controls the schema also lists.
 // ---------------------------------------------------------------------------
@@ -742,8 +742,17 @@ fn pattern_matches(pattern: &str, text: &str) -> bool {
     }
 }
 
+/// Draft 2020-12: a number is an `integer` when its value is integral, however written.
 fn is_integer(value: &Value) -> bool {
-    value.as_i64().is_some() || value.as_u64().is_some()
+    value.as_f64().is_some_and(|v| v.fract() == 0.0)
+}
+
+/// Draft 2020-12 equality: numbers are equal by value (`1.0` equals `1`).
+fn json_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
+        _ => a == b,
+    }
 }
 
 fn schema_errors(root: &Value, schema: &Value, instance: &Value, at: &str) -> Vec<String> {
@@ -769,25 +778,25 @@ fn schema_errors(root: &Value, schema: &Value, instance: &Value, at: &str) -> Ve
                     errors.push(format!("{at}: not of type {rule}"));
                 }
             }
-            "const" if instance != rule => errors.push(format!("{at}: not {rule}")),
+            "const" if !json_equal(instance, rule) => errors.push(format!("{at}: not {rule}")),
             "const" => {}
-            "enum" if !rule.as_array().unwrap().contains(instance) => {
+            "enum"
+                if !rule
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| json_equal(v, instance)) =>
+            {
                 errors.push(format!("{at}: not one of {rule}"));
             }
             "enum" => {}
             "minimum" | "maximum" if instance.is_number() => {
-                let (value, bound) = (instance.as_i64(), rule.as_i64().unwrap());
-                let bad = value.is_none_or(|v| {
-                    if keyword == "minimum" {
-                        v < bound
-                    } else {
-                        v > bound
-                    }
-                }) && instance.as_u64().is_none_or(|v| {
-                    // a `u64` above `i64::MAX` is above any maximum this schema states
-                    keyword == "minimum" && bound > 0 && v < bound.unsigned_abs()
-                        || keyword == "maximum" && v > bound.unsigned_abs()
-                });
+                let (value, bound) = (instance.as_f64().unwrap(), rule.as_f64().unwrap());
+                let bad = if keyword == "minimum" {
+                    value < bound
+                } else {
+                    value > bound
+                };
                 if bad {
                     errors.push(format!("{at}: outside {keyword} {bound}"));
                 }
@@ -1256,12 +1265,75 @@ fn the_loader_is_only_stricter_than_the_schema_where_documented() {
     assert!(published_schema_errors(&wide).is_empty());
     let message = load_alone("09-rich.json", &wide.to_string()).unwrap_err();
     assert!(message.contains("800 bytes; at most 600"), "{message}");
-    // A whole number written as a float is not an integer for either.
-    let text = rich_scene()
-        .to_string()
-        .replacen("\"id\":9", "\"id\":9.0", 1);
-    assert!(!published_schema_errors(&serde_json::from_str(&text).unwrap()).is_empty());
-    assert!(load_alone("09-rich.json", &text).is_err());
+}
+
+/// The evaluator itself follows Draft 2020-12 for numbers: integral values are
+/// integers whatever their spelling, bounds and `const` compare by value.
+#[test]
+fn the_schema_evaluator_treats_integral_numbers_as_draft_2020_12_does() {
+    let check = |schema: Value, instance: &str| {
+        schema_errors(
+            &schema,
+            &schema,
+            &serde_json::from_str(instance).unwrap(),
+            "$",
+        )
+    };
+    let bounded = json!({"type": "integer", "minimum": 0, "maximum": 99});
+    assert!(check(bounded.clone(), "9.0").is_empty(), "integer");
+    assert!(
+        check(bounded.clone(), "99.0").is_empty(),
+        "maximum is inclusive"
+    );
+    assert!(
+        check(bounded.clone(), "0.0").is_empty(),
+        "minimum is inclusive"
+    );
+    assert!(
+        !check(bounded.clone(), "9.5").is_empty(),
+        "a fraction is not an integer"
+    );
+    assert!(
+        !check(bounded.clone(), "100.0").is_empty(),
+        "above the maximum"
+    );
+    assert!(!check(bounded, "-1.0").is_empty(), "below the minimum");
+    assert!(
+        check(json!({"const": 1}), "1.0").is_empty(),
+        "const compares by value"
+    );
+    assert!(!check(json!({"const": 1}), "2.0").is_empty());
+}
+
+/// The documented "stricter than the schema" point for numbers, each side on its own:
+/// the published schema accepts an integral float, the loader refuses its spelling.
+#[test]
+fn an_integral_float_is_valid_for_the_schema_but_refused_by_the_loader() {
+    for (name, from, to, message) in [
+        (
+            "id (bounded integer)",
+            "\"id\":9",
+            "\"id\":9.0",
+            "invalid type",
+        ),
+        (
+            "version (const)",
+            "\"version\":1",
+            "\"version\":1.0",
+            "`version` must be the number 1",
+        ),
+    ] {
+        let text = rich_scene().to_string().replacen(from, to, 1);
+        assert!(text.contains(to), "{name}: the case must edit the text");
+        let instance: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            published_schema_errors(&instance),
+            Vec::<String>::new(),
+            "{name}: the published schema accepts the integral float"
+        );
+        let refusal = load_alone("09-rich.json", &text).expect_err(name);
+        assert!(refusal.contains(message), "{name}: {refusal}");
+    }
 }
 
 #[test]
