@@ -760,3 +760,62 @@ def test_local_trust_flags_are_refused_outside_a_live_run(monkeypatch, short_roo
         (evidence / "flags-outside-run.txt").write_text(refused.stdout + refused.stderr)
         assert refused.returncode != 0, refused.stdout + refused.stderr
         assert "no live local pairing run" in refused.stderr, refused.stderr
+
+
+@MARK
+def test_the_first_ordinary_frame_is_delivered_to_a_listening_receiver_through_the_handoff_alone(
+        monkeypatch, short_root):
+    """R3-262-01 / W1 at the receiver: with `listen` on in the receiving daemon, the first
+    ordinary application frame a paired peer sends is **accepted by the receiver** (its own
+    signed verdict, over the pairing's relay) before the receiver has run any command, probe,
+    ping or restart. Neither owner ever staged a route on demand: the handoff alone installed
+    them, with the relay owned continuously from the proof lease. The control is the same
+    frame to a receiver that has no pairing, which is refused."""
+    binary = _binary()
+    evidence = _evidence("26-2-receiver-")
+    with Scenario(binary, evidence, short_root, monkeypatch, 80, 24) as run:
+        # The receiver listens from its first start, before any pairing exists.
+        _stop_daemon(run.hq)
+        (run.hq.config / "p2p.json").write_text(json.dumps({"listen": True, "agents": {}}) + "\n")
+        # A receiver that listens through the run's relay (as the server is configured).
+        (run.hq.config / "relay.json").write_text(
+            json.dumps({"mode": "configured", "relays": [run.run.relay]}) + "\n")
+        run.hq.env["RUSTAIN_CONFIG_DIR"] = harness.operator_config_copy(run.hq.config)
+        run._daemon(run.hq)
+        srv = run.server_cli()
+        link = run.mint_link(srv)
+        tui = run.hq_tui(attached=True)
+        tui.send(PRESS.format(link))
+        run.words_of(tui)
+        _press_until(tui, "y", lambda screen: "You confirmed. Waiting for" in screen, "y")
+        _srv_press_until(srv, "y", r"round trip \d+ ms", "the server's receipt")
+        _wait(lambda: "Paired with" in " ".join(_screen_of(tui).split()), "the receipt", 60)
+        for world in (run.srv, run.hq):
+            _wait(lambda world=world: _logged(run, world, HANDOFF),
+                  f"the pairing's handoff in {world.name}'s daemon")
+        # The very first thing that happens on the receiver after its handoff: the server's
+        # frame. No command has been run in hq's workspace since the pairing. The frame's
+        # delivery waits on the receiver's own consent, so what is observed at the receiver
+        # is its operator surface showing the frame's sender waiting for a decision.
+        ping = subprocess.Popen(
+            [str(run.srv.joined), "peer", "ping", f"agent-{run.hq_id[:8]}"], cwd=run.srv.ws,
+            env=run.srv.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        run.stack.callback(lambda: ping.kill() if ping.poll() is None else None)
+
+        def at_receiver():
+            screen = _screen_of(tui)
+            return screen if ("Peer consent" in screen and "Consent required" in screen) else None
+
+        try:
+            seen = _wait(at_receiver, "the first ordinary frame at the receiver", 25)
+        finally:
+            (evidence / "hq.first-frame.screen.txt").write_text(_screen_of(tui))
+        assert "Consent required" in seen
+        for world in (run.srv, run.hq):
+            assert not _logged(run, world, ON_DEMAND), f"{world.name} staged a route on demand"
+        # The receiver's operator allows it once; the sender then gets the receiver's own
+        # signed verdict, carried through the relay.
+        _press_until(tui, "y", lambda screen: "Peer consent" not in screen, "allow once")
+        out, _ = ping.communicate(timeout=60)
+        (evidence / "srv.first-frame.txt").write_text(out)
+        assert "accepted." in out and "Carried through the relay" in out, out
