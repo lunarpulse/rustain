@@ -286,6 +286,18 @@ def _secrets_absent(scenario: Scenario, extra_roots=()):
     assert not found, f"the pair link reached: {found}"
 
 
+HANDOFF = "pairing handed the ordinary route to the running transport"
+LEGACY = "was paired by an earlier build without proof that the peer answered"
+
+
+def _logged(scenario: Scenario, world: World, needle: str) -> bool:
+    """Whether `needle` is in a world's daemon output or runtime log so far."""
+    # The runtime log rolls by date (`<name>.runtime.log.<date>`).
+    paths = [scenario.evidence / (world.name + ".daemon.log"),
+             *scenario.evidence.glob(world.name + ".runtime.log*")]
+    return any(path.exists() and needle in path.read_text(errors="replace") for path in paths)
+
+
 def _binary() -> Path:
     path = Path(os.environ["RUSTAIN_TUI_BINARY"]).resolve()
     assert path.is_file(), path
@@ -410,6 +422,12 @@ def test_writer_pairs_with_the_server_in_one_exchange(monkeypatch, short_root, a
         srv_roster, hq_roster = run.srv.roster(), run.hq.roster()
         assert list(srv_roster.get("agents", {})) == [f"agent-{run.hq_id[:8]}"], srv_roster
         assert list(hq_roster.get("agents", {})) == [f"agent-{run.srv_id[:8]}"], hq_roster
+        # R3-262-01: each running daemon took the pairing's ordinary route in the
+        # pairing's own handoff, before anything below (a probe, a ping, a restart, a
+        # route step) could have staged one.
+        for world in (run.srv, run.hq):
+            _wait(lambda world=world: _logged(run, world, HANDOFF),
+                  f"the pairing's handoff in {world.name}'s daemon")
         for world, other in ((run.srv, run.hq_id), (run.hq, run.srv_id)):
             probe = world.run(["peer", "probe", f"agent-{other[:8]}"])
             (evidence / (world.name + ".probe.txt")).write_text(probe.stdout + probe.stderr)
@@ -518,6 +536,87 @@ def test_revoke_makes_the_next_probe_on_the_warm_pair_refused(monkeypatch, short
         (evidence / "hq.probe-after-revoke.txt").write_text(refused.stdout + refused.stderr)
         assert refused.returncode != 0
         assert "did not admit this frame. Nothing was delivered." in refused.stdout, refused.stdout
+
+
+def _stop_daemon(world: World):
+    stop_process_group(world.daemon)
+    _wait(lambda: world.daemon.poll() is not None, world.name + " daemon exit", 30)
+
+
+def _rewrite(path: Path, edit):
+    data = json.loads(path.read_text())
+    edit(data)
+    path.write_text(json.dumps(data) + "\n")
+
+
+@MARK
+def test_a_real_restart_finishes_a_proven_promotion_and_reports_old_state_truthfully(
+        monkeypatch, short_root):
+    """R3-262-08/09 through the shipped daemon: with `listen` unset, a restart after a
+    crash that left only evidence-backed intent finishes it **before** deciding whether
+    to listen, and the peer is then reachable (a qualified round trip). A record no
+    evidence ever backed is told to the operator, binds nothing on its own, and is told
+    again with `listen` on; once the peer is paired again the notice is gone."""
+    binary = _binary()
+    evidence = _evidence("26-2-restart-")
+    with Scenario(binary, evidence, short_root, monkeypatch, 80, 24) as run:
+        srv = run.server_cli()
+        link = run.mint_link(srv)
+        tui = run.hq_tui(attached=True)
+        tui.send(PRESS.format(link))
+        run.words_of(tui)
+        _press_until(tui, "y", lambda screen: "You confirmed. Waiting for" in screen, "y")
+        _srv_press_until(srv, "y", r"round trip \d+ ms", "the server's receipt")
+        _wait(lambda: "Paired with" in " ".join(_screen_of(tui).split()), "the receipt", 60)
+        alias = f"agent-{run.srv_id[:8]}"
+        ledger = run.hq.config / "p2p-pairing.json"
+        reach = run.hq.config / "p2p-reach.json"
+
+        # The process died between recording the proven intent and the pin and route.
+        _stop_daemon(run.hq)
+
+        def crash(data):
+            for grant in data["grants"].values():
+                assert grant["state"] == "Committed" and grant["proven"] is True, grant
+                grant["state"] = "Committing"
+        _rewrite(ledger, crash)
+        _rewrite(run.hq.config / "p2p.json", lambda data: data["agents"].pop(alias))
+        _rewrite(reach, lambda data: data["peers"].pop(alias))
+        assert run.hq.roster().get("agents", {}) == {}, "premise: the crash left no pin"
+        assert "listen" not in run.hq.roster(), "premise: listen is unset"
+
+        run._daemon(run.hq)
+        _wait(lambda: alias in run.hq.roster().get("agents", {}),
+              "the restart finishing the proven promotion")
+        assert alias in json.loads(reach.read_text())["peers"], "the route came back with it"
+        probe = run.hq.run(["peer", "probe", alias])
+        (evidence / "hq.probe-after-restart.txt").write_text(probe.stdout + probe.stderr)
+        assert probe.returncode == 0 and "is reachable" in probe.stdout, probe.stdout + probe.stderr
+        assert not _logged(run, run.hq, LEGACY), "a proven pairing was reported as legacy"
+
+        # A record that no evidence ever backed (an earlier build's): no implicit bind.
+        _stop_daemon(run.hq)
+
+        def unproven(data):
+            for grant in data["grants"].values():
+                grant["proven"] = False
+        _rewrite(ledger, unproven)
+        run._daemon(run.hq)
+        _wait(lambda: _logged(run, run.hq, LEGACY), "the legacy notice at start (listen unset)")
+        refused = run.hq.run(["peer", "probe", alias])
+        (evidence / "hq.probe-legacy.txt").write_text(refused.stdout + refused.stderr)
+        assert refused.returncode != 0 and "is reachable" not in refused.stdout, \
+            refused.stdout + refused.stderr
+        assert alias in run.hq.roster().get("agents", {}), "the operator's pin was not deleted"
+
+        # The same notice with `listen` explicitly on (the listener's own path).
+        _stop_daemon(run.hq)
+        _rewrite(run.hq.config / "p2p.json", lambda data: data.update({"listen": True}))
+        # Fresh output only: the notice of the earlier start must not satisfy this one.
+        for rolled in evidence.glob("hq.runtime.log*"):
+            rolled.write_text("")
+        run._daemon(run.hq)
+        _wait(lambda: _logged(run, run.hq, LEGACY), "the legacy notice at start (listen on)")
 
 
 @MARK
