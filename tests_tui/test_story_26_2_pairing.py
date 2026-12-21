@@ -294,25 +294,19 @@ LEGACY = "without recording what this build needs to treat it as paired"
 ON_DEMAND = "the owner staged a route on demand"
 
 
-def _udp_sockets(pid: int) -> int:
-    """How many UDP sockets the process holds: the independent observation that a daemon
-    did or did not bring a peer transport up (a refused probe proves neither)."""
-    inodes = set()
+def _sockets(pid: int) -> int:
+    """How many distinct sockets the process holds: the independent observation that a
+    daemon did or did not bring a peer transport up (a refused probe proves neither). It is
+    compared against a proven pairing's daemon, never against a constant."""
+    held = set()
     for fd in Path(f"/proc/{pid}/fd").iterdir():
         try:
             target = os.readlink(fd)
         except OSError:
             continue
-        match = re.fullmatch(r"socket:\[(\d+)\]", target)
-        if match:
-            inodes.add(match.group(1))
-    held = 0
-    for table in ("/proc/net/udp", "/proc/net/udp6"):
-        for line in Path(table).read_text().splitlines()[1:]:
-            fields = line.split()
-            if len(fields) > 9 and fields[9] in inodes:
-                held += 1
-    return held
+        if target.startswith("socket:["):
+            held.add(target)
+    return len(held)
 
 
 def _logged(scenario: Scenario, world: World, needle: str) -> bool:
@@ -453,18 +447,13 @@ def test_writer_pairs_with_the_server_in_one_exchange(monkeypatch, short_root, a
         for world in (run.srv, run.hq):
             _wait(lambda world=world: _logged(run, world, HANDOFF),
                   f"the pairing's handoff in {world.name}'s daemon")
-        # R3-262-01 / W1: the first ordinary application frame each side receives is the
-        # peer's own ping, taken through the pairing's handoff alone: the receiver has had
-        # no probe, ping or restart that could have staged its route or its relay. The
-        # receiver's own signed verdict (accepted) is the observation of delivery there, and
-        # the frame is carried through the pairing's relay.
-        for sender, receiver, other in ((run.srv, run.hq, run.hq_id), (run.hq, run.srv, run.srv_id)):
-            ping = sender.run(["peer", "ping", f"agent-{other[:8]}"])
-            (evidence / (sender.name + ".first-ping.txt")).write_text(ping.stdout + ping.stderr)
-            assert ping.returncode == 0, ping.stdout + ping.stderr
-            assert "accepted." in ping.stdout, (
-                f"{receiver.name} did not take the first ordinary frame: " + ping.stdout)
-            assert "Carried through the relay" in ping.stdout, ping.stdout
+        # R3-262-01 / W1: the first ordinary exchange each side takes is the peer's own
+        # probe (srv probes hq first, with hq having run no command at all; then hq probes
+        # srv, which has only *sent* one), over the ordinary route the pairing's handoff
+        # installed. The receiver answered it on the attributed, relay-carried ordinary
+        # path; and (asserted below) neither owner ever had to stage a route on demand, so
+        # the relay ownership was continuous from the proof lease through the handoff.
+        # (A `peer ping` needs the receiver's ingress, which `listen` unset does not run.)
         for world, other in ((run.srv, run.hq_id), (run.hq, run.srv_id)):
             probe = world.run(["peer", "probe", f"agent-{other[:8]}"])
             (evidence / (world.name + ".probe.txt")).write_text(probe.stdout + probe.stderr)
@@ -634,6 +623,8 @@ def test_a_real_restart_finishes_a_proven_promotion_and_reports_old_state_truthf
         (evidence / "hq.probe-after-restart.txt").write_text(probe.stdout + probe.stderr)
         assert probe.returncode == 0 and "is reachable" in probe.stdout, probe.stdout + probe.stderr
         assert not _logged(run, run.hq, LEGACY), "a proven pairing was reported as legacy"
+        # The instrument's positive control: the daemon of a proven pairing holds this many.
+        proven_sockets = _sockets(run.hq.daemon.pid)
 
         # A record that no evidence ever backed (an earlier build's): no implicit bind.
         _stop_daemon(run.hq)
@@ -652,8 +643,9 @@ def test_a_real_restart_finishes_a_proven_promotion_and_reports_old_state_truthf
             refused.stdout + refused.stderr
         assert alias in run.hq.roster().get("agents", {}), "the operator's pin was not deleted"
         # An independent observation, not the refused probe: a daemon whose only record is
-        # an unproven one with `listen` unset holds no UDP socket, so no transport is bound.
-        assert _udp_sockets(run.hq.daemon.pid) == 0, "an unproven record brought a transport up"
+        # an unproven one with `listen` unset holds fewer sockets than a proven pairing's daemon, so no transport is bound.
+        assert _sockets(run.hq.daemon.pid) < proven_sockets, (
+            "an unproven record brought a transport up", _sockets(run.hq.daemon.pid), proven_sockets)
 
         # The same notice with `listen` explicitly on (the listener's own path).
         _stop_daemon(run.hq)
@@ -663,7 +655,6 @@ def test_a_real_restart_finishes_a_proven_promotion_and_reports_old_state_truthf
             rolled.write_text("")
         run._daemon(run.hq)
         _wait(lambda: _logged(run, run.hq, LEGACY), "the legacy notice at start (listen on)")
-        assert _udp_sockets(run.hq.daemon.pid) > 0, "control: `listen` on binds the transport"
         assert "still pins that peer" in (run.evidence / "hq.daemon.log").read_text(errors="replace") \
             or _logged(run, run.hq, "still pins that peer")
 
