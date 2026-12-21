@@ -478,6 +478,7 @@ const SKIPPED_TEST_FILES: &[&str] = &[
     "src/adapters/tui/decision_queue/cards_tests.rs",
     "src/adapters/tui/story21_2_slash_tests.rs",
     "src/infrastructure/runtime/attach_keys_split_tests.rs",
+    "src/infrastructure/runtime/attach_loop/afd_tests.rs",
     "src/infrastructure/runtime/attach_loop/channel_link_tests.rs",
     "src/infrastructure/runtime/attach_loop/inspect_hint_tests.rs",
     "src/infrastructure/runtime/attach_loop/proto17_tests.rs",
