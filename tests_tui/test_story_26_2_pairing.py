@@ -287,7 +287,32 @@ def _secrets_absent(scenario: Scenario, extra_roots=()):
 
 
 HANDOFF = "pairing handed the ordinary route to the running transport"
-LEGACY = "was paired by an earlier build without proof that the peer answered"
+# The one operator notice for an old record, in the daemon's log and on the issuer's terminal.
+LEGACY = "without recording what this build needs to treat it as paired"
+# What a probe, a ping or a route step logs when it had to stage a route itself, which the
+# pairing's own handoff makes unnecessary.
+ON_DEMAND = "the owner staged a route on demand"
+
+
+def _udp_sockets(pid: int) -> int:
+    """How many UDP sockets the process holds: the independent observation that a daemon
+    did or did not bring a peer transport up (a refused probe proves neither)."""
+    inodes = set()
+    for fd in Path(f"/proc/{pid}/fd").iterdir():
+        try:
+            target = os.readlink(fd)
+        except OSError:
+            continue
+        match = re.fullmatch(r"socket:\[(\d+)\]", target)
+        if match:
+            inodes.add(match.group(1))
+    held = 0
+    for table in ("/proc/net/udp", "/proc/net/udp6"):
+        for line in Path(table).read_text().splitlines()[1:]:
+            fields = line.split()
+            if len(fields) > 9 and fields[9] in inodes:
+                held += 1
+    return held
 
 
 def _logged(scenario: Scenario, world: World, needle: str) -> bool:
@@ -428,6 +453,18 @@ def test_writer_pairs_with_the_server_in_one_exchange(monkeypatch, short_root, a
         for world in (run.srv, run.hq):
             _wait(lambda world=world: _logged(run, world, HANDOFF),
                   f"the pairing's handoff in {world.name}'s daemon")
+        # R3-262-01 / W1: the first ordinary application frame each side receives is the
+        # peer's own ping, taken through the pairing's handoff alone: the receiver has had
+        # no probe, ping or restart that could have staged its route or its relay. The
+        # receiver's own signed verdict (accepted) is the observation of delivery there, and
+        # the frame is carried through the pairing's relay.
+        for sender, receiver, other in ((run.srv, run.hq, run.hq_id), (run.hq, run.srv, run.srv_id)):
+            ping = sender.run(["peer", "ping", f"agent-{other[:8]}"])
+            (evidence / (sender.name + ".first-ping.txt")).write_text(ping.stdout + ping.stderr)
+            assert ping.returncode == 0, ping.stdout + ping.stderr
+            assert "accepted." in ping.stdout, (
+                f"{receiver.name} did not take the first ordinary frame: " + ping.stdout)
+            assert "Carried through the relay" in ping.stdout, ping.stdout
         for world, other in ((run.srv, run.hq_id), (run.hq, run.srv_id)):
             probe = world.run(["peer", "probe", f"agent-{other[:8]}"])
             (evidence / (world.name + ".probe.txt")).write_text(probe.stdout + probe.stderr)
@@ -437,6 +474,10 @@ def test_writer_pairs_with_the_server_in_one_exchange(monkeypatch, short_root, a
             (evidence / (world.name + ".peer-list.json")).write_text(listed.stdout)
         relay_agents = run.run.roster().get("agents", {})
         assert len(relay_agents) == 2, relay_agents
+        # Nothing above ever had to stage a route: the handoff installed it, continuously.
+        for world in (run.srv, run.hq):
+            assert not _logged(run, world, ON_DEMAND), (
+                f"{world.name}'s owner staged a route on demand: the handoff did not install it")
         _secrets_absent(run)
         (evidence / "measure.txt").write_text(
             "ONE-HOST MEASUREMENT (scripted operator; not the owner's two-machine target)\n"
@@ -603,11 +644,16 @@ def test_a_real_restart_finishes_a_proven_promotion_and_reports_old_state_truthf
         _rewrite(ledger, unproven)
         run._daemon(run.hq)
         _wait(lambda: _logged(run, run.hq, LEGACY), "the legacy notice at start (listen unset)")
+        assert "still pins that peer" in (run.evidence / "hq.daemon.log").read_text(errors="replace") \
+            or _logged(run, run.hq, "still pins that peer"), "the notice names the pin it found"
         refused = run.hq.run(["peer", "probe", alias])
         (evidence / "hq.probe-legacy.txt").write_text(refused.stdout + refused.stderr)
         assert refused.returncode != 0 and "is reachable" not in refused.stdout, \
             refused.stdout + refused.stderr
         assert alias in run.hq.roster().get("agents", {}), "the operator's pin was not deleted"
+        # An independent observation, not the refused probe: a daemon whose only record is
+        # an unproven one with `listen` unset holds no UDP socket, so no transport is bound.
+        assert _udp_sockets(run.hq.daemon.pid) == 0, "an unproven record brought a transport up"
 
         # The same notice with `listen` explicitly on (the listener's own path).
         _stop_daemon(run.hq)
@@ -617,6 +663,39 @@ def test_a_real_restart_finishes_a_proven_promotion_and_reports_old_state_truthf
             rolled.write_text("")
         run._daemon(run.hq)
         _wait(lambda: _logged(run, run.hq, LEGACY), "the legacy notice at start (listen on)")
+        assert _udp_sockets(run.hq.daemon.pid) > 0, "control: `listen` on binds the transport"
+        assert "still pins that peer" in (run.evidence / "hq.daemon.log").read_text(errors="replace") \
+            or _logged(run, run.hq, "still pins that peer")
+
+        # The notice states what the roster holds now: no pin, then another key, each in
+        # the daemon (listen unset again) and nowhere does it claim all traffic is lost.
+        other_key = run.srv.roster()["agents"][f"agent-{run.hq_id[:8]}"]
+        for label, edit, expected in (
+                ("the pin is gone", lambda data: data["agents"].pop(alias),
+                 "no pin for that peer is on this machine's roster"),
+                ("the alias pins another key",
+                 lambda data: data["agents"].__setitem__(alias, other_key),
+                 "no longer pins that peer")):
+            _stop_daemon(run.hq)
+            _rewrite(run.hq.config / "p2p.json", lambda data: data.pop("listen", None))
+            _rewrite(run.hq.config / "p2p.json", edit)
+            for rolled in evidence.glob("hq.runtime.log*"):
+                rolled.write_text("")
+            run._daemon(run.hq)
+            _wait(lambda: _logged(run, run.hq, LEGACY), f"the legacy notice ({label})")
+            assert _logged(run, run.hq, expected), (label, expected)
+            assert not _logged(run, run.hq, "still pins that peer"), label
+            assert not _logged(run, run.hq, "no longer carries"), label
+        _stop_daemon(run.hq)
+
+        # The issuer's own terminal says the same, from the same snapshot: here the
+        # server's record is the unproven one.
+        _rewrite(run.srv.config / "p2p-pairing.json", unproven)
+        issuer = run.server_cli()
+        issuer.expect(re.escape("without recording what this build needs to treat it as paired"),
+                      timeout=30)
+        issuer.expect(re.escape("pairing-specific relay exception"), timeout=10)
+        issuer.sendintr()
 
 
 @MARK
