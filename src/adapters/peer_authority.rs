@@ -201,8 +201,10 @@ static CACHE: LazyLock<parking_lot::Mutex<HashMap<PathBuf, Cached>>> =
 /// Joins read from disk, per workspace (test builds), so a test can tell a hit from a
 /// fill.
 #[cfg(test)]
-static FILLS: LazyLock<parking_lot::Mutex<HashMap<PathBuf, usize>>> =
-    LazyLock::new(Default::default);
+type FillCounts = parking_lot::Mutex<HashMap<PathBuf, usize>>;
+
+#[cfg(test)]
+static FILLS: LazyLock<FillCounts> = LazyLock::new(Default::default);
 
 /// How many fresh joins `workspace` has read (test builds).
 #[cfg(test)]
