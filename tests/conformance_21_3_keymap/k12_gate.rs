@@ -475,6 +475,7 @@ const SKIPPED_TEST_FILES: &[&str] = &[
     "src/adapters/hooks/tests.rs",
     "src/adapters/lsp_diagnostics/tests.rs",
     "src/adapters/pair_journal_round4_tests.rs",
+    "src/adapters/peer_authority_round6_tests.rs",
     "src/adapters/responses/tests.rs",
     "src/adapters/tui/auth_outcome_tests.rs",
     "src/adapters/tui/decision_queue/cards_tests.rs",

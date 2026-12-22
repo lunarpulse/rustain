@@ -124,7 +124,7 @@ fn k11_production_code_of_both_hosts_carries_no_deleted_mechanism_and_one_view_w
     // checked == total: the only files not scanned are the `*_tests.rs` test modules.
     let test_modules = total - files.len();
     assert!(
-        files.len() > 100 && test_modules < 20,
+        files.len() > 100 && test_modules < 30,
         "{} scanned of {total}: the scan must cover the whole source tree",
         files.len()
     );
