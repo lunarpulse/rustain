@@ -23,6 +23,7 @@ use crate::conformance_23_8_acp_trace::data_root_parent;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,6 +41,7 @@ const KEY: &str = "off233-canary-credential";
 const FIRST: &str = "OFF233-PROMPT-ONE";
 const SECOND: &str = "OFF233-PROMPT-TWO";
 const HANG: &str = "OFF233-PROMPT-HANG";
+const HOLD: &str = "OFF233-PROMPT-HOLD";
 const PLAIN: &str = "OFF233-PROMPT-PLAIN";
 const DONE_ONE: &str = "OFF233-ANSWER-ONE";
 const DONE_TWO: &str = "OFF233-ANSWER-TWO";
@@ -121,7 +123,7 @@ fn next_step(body: &Value, file: &str) -> String {
         },
         _ => {
             let prompt = last.to_string();
-            if prompt.contains(FIRST) || prompt.contains(HANG) {
+            if prompt.contains(FIRST) || prompt.contains(HANG) || prompt.contains(HOLD) {
                 tool_reply(
                     "c-read",
                     "Read",
@@ -136,11 +138,50 @@ fn next_step(body: &Value, file: &str) -> String {
     }
 }
 
+/// A barrier the scripted provider waits on: the follow-up request of a `HOLD` turn announces
+/// itself and is answered only after the test releases it.
+#[derive(Clone, Default)]
+struct Gate {
+    arrived: Arc<AtomicBool>,
+    release: Arc<AtomicBool>,
+}
+
+impl Gate {
+    fn hold(&self) {
+        self.arrived.store(true, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        while !self.release.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(90) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    async fn arrived(&self) {
+        let end = tokio::time::Instant::now() + STEP;
+        while !self.arrived.load(Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < end,
+                "the held request never arrived"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn reset(&self) {
+        self.arrived.store(false, Ordering::SeqCst);
+        self.release.store(false, Ordering::SeqCst);
+    }
+
+    fn open(&self) {
+        self.release.store(true, Ordering::SeqCst);
+    }
+}
+
 struct Fx {
     root: tempfile::TempDir,
     data: tempfile::TempDir,
     server: MockServer,
     bodies: Arc<Mutex<Vec<Value>>>,
+    gate: Gate,
 }
 
 impl Fx {
@@ -169,6 +210,7 @@ impl Fx {
             data,
             server,
             bodies: Arc::default(),
+            gate: Gate::default(),
         };
         fs::write(fx.workspace().join("big.txt"), {
             let lines: Vec<String> = (1..=LINES).map(filler).collect();
@@ -177,6 +219,7 @@ impl Fx {
         .unwrap();
         let file = fx.workspace().join("big.txt").display().to_string();
         let bodies = fx.bodies.clone();
+        let gate = fx.gate.clone();
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .respond_with(move |request: &Request| {
@@ -188,6 +231,15 @@ impl Fx {
                         .as_array()
                         .and_then(|m| m.last())
                         .is_some_and(|m| m["role"] == "tool");
+                // The request carrying a `HOLD` turn's published excerpt waits for the test.
+                if body.to_string().contains(HOLD)
+                    && body["messages"]
+                        .as_array()
+                        .and_then(|m| m.last())
+                        .is_some_and(|m| m["role"] == "tool" && m["tool_call_id"] == "c-read")
+                {
+                    gate.hold();
+                }
                 bodies.lock().unwrap().push(body);
                 let template = ResponseTemplate::new(200).set_body_raw(reply, "text/event-stream");
                 if hangs {
@@ -302,6 +354,15 @@ impl Acp {
             &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
         )
         .unwrap();
+        line.push(b'\n');
+        self.stdin.write_all(&line).await.unwrap();
+        self.stdin.flush().await.unwrap();
+    }
+
+    async fn notify(&mut self, method: &str, params: Value) {
+        let mut line =
+            serde_json::to_vec(&json!({"jsonrpc": "2.0", "method": method, "params": params}))
+                .unwrap();
         line.push(b'\n');
         self.stdin.write_all(&line).await.unwrap();
         self.stdin.flush().await.unwrap();
@@ -547,5 +608,166 @@ async fn acp_an_interrupted_turn_leaves_no_object_the_history_does_not_carry_aft
     let handles = history_handles(fx.data.path());
     assert_eq!(fx.objects("body"), handles.len(), "objects {handles:?}");
     assert_eq!(fx.objects("receipt"), handles.len(), "receipts {handles:?}");
+    let _ = acp.finish().await;
+}
+
+/// Remove every write permission from the session store's non-object directories: the next
+/// save of the session is deterministically refused while the private object directories (and
+/// so a sweep) stay writable.
+fn refuse_session_writes(data: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fn walk(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+        out.push(dir.to_path_buf());
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && path.file_name().is_none_or(|n| n != "tool-output") {
+                walk(&path, out);
+            }
+        }
+    }
+    let mut dirs = Vec::new();
+    walk(&data.join("session-stores"), &mut dirs);
+    for dir in dirs {
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o500));
+    }
+}
+
+fn allow_session_writes(data: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fn walk(dir: &std::path::Path) {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                walk(&entry.path());
+            }
+        }
+    }
+    walk(&data.join("session-stores"));
+}
+
+/// [AC4, ACP] A prompt that issued a reference answers only after its tool output is settled:
+/// at the end of a normal turn every pair matches accepted history; under a live
+/// `session/cancel` and under a refused final save the turn's unadopted pair is gone before
+/// the answer, with no second prompt and no restart, and the earlier saved pair stays readable.
+#[tokio::test]
+async fn acp_settles_offloads_at_turn_end() {
+    const NAME: &str = "acp_settles_offloads_at_turn_end";
+    if !require_landlock(NAME, MIN_ABI) {
+        eprintln!("SKIPPED {NAME}: Landlock ABI {MIN_ABI} is unavailable");
+        return;
+    }
+    let fx = Fx::new().await;
+    let whole = rendering();
+    let mut acp = Acp::spawn(&fx).await;
+    let session = acp.new_session(2).await;
+    // The earlier accepted pair.
+    acp.prompt(3, &session, FIRST).await;
+    assert_eq!(fx.objects("receipt"), 1);
+
+    // Normal end of a turn that issued a second reference: both pairs are accepted.
+    fx.gate.reset();
+    acp.send(
+        4,
+        "session/prompt",
+        json!({"sessionId": session, "prompt": [{"type": "text", "text": HOLD}]}),
+    )
+    .await;
+    fx.gate.arrived().await;
+    assert_eq!(fx.objects("receipt"), 2, "issued, not yet adopted");
+    fx.gate.open();
+    acp.wait_for(&[4]).await;
+    assert_eq!(
+        acp.response(4)["result"]["stopReason"],
+        "end_turn",
+        "{:?}",
+        acp.raw
+    );
+    let handles = history_handles(fx.data.path());
+    assert_eq!(handles.len(), 2, "{handles:?}");
+    assert_eq!(
+        fx.objects("receipt"),
+        handles.len(),
+        "pairs match accepted history at the answer"
+    );
+    assert_eq!(fx.objects("body"), handles.len());
+
+    // Live cancel: the answer arrives after the interrupted turn is settled.
+    fx.gate.reset();
+    acp.send(
+        5,
+        "session/prompt",
+        json!({"sessionId": session, "prompt": [{"type": "text", "text": HOLD}]}),
+    )
+    .await;
+    fx.gate.arrived().await;
+    assert_eq!(
+        fx.objects("receipt"),
+        3,
+        "the interrupted turn really issued a pair"
+    );
+    acp.notify("session/cancel", json!({"sessionId": session}))
+        .await;
+    fx.gate.open();
+    acp.wait_for(&[5]).await;
+    assert_eq!(
+        acp.response(5)["result"]["stopReason"],
+        "cancelled",
+        "{:?}",
+        acp.raw
+    );
+    let handles = history_handles(fx.data.path());
+    assert_eq!(
+        fx.objects("receipt"),
+        handles.len(),
+        "pairs match accepted history after a cancel: {handles:?}"
+    );
+    assert!(
+        handles.len() >= 2,
+        "the earlier accepted pairs survive: {handles:?}"
+    );
+    let kept = handles.len();
+    let _ = acp.finish().await;
+
+    // Refused final save (a fresh process; the session was cancelled in the old one).
+    let mut acp = Acp::spawn(&fx).await;
+    acp.load_session(2, &session).await;
+    fx.gate.reset();
+    acp.send(
+        3,
+        "session/prompt",
+        json!({"sessionId": session, "prompt": [{"type": "text", "text": HOLD}]}),
+    )
+    .await;
+    fx.gate.arrived().await;
+    assert_eq!(fx.objects("receipt"), kept + 1);
+    refuse_session_writes(fx.data.path());
+    fx.gate.open();
+    acp.wait_for(&[3]).await;
+    allow_session_writes(fx.data.path());
+    let handles = history_handles(fx.data.path());
+    assert_eq!(
+        handles.len(),
+        kept,
+        "the refused turn adopted nothing: {handles:?}"
+    );
+    assert_eq!(
+        fx.objects("receipt"),
+        kept,
+        "its unadopted pair is gone at the answer"
+    );
+    // The adopted positive control is still readable afterwards.
+    acp.prompt(4, &session, SECOND).await;
+    let bodies = fx.bodies();
+    let page = tool_message(bodies.last().unwrap(), "c-page");
+    assert!(
+        page.ends_with(&whole[PAGE_AT..PAGE_AT + PAGE_LEN]),
+        "{page}"
+    );
     let _ = acp.finish().await;
 }

@@ -45,6 +45,8 @@ struct ActiveSlot {
 #[derive(Clone)]
 pub struct HookHost {
     workspace: PathBuf,
+    /// The resolved sandbox facts of the session, for its work record (Story 24.3).
+    session: Arc<crate::domain::models::sandbox::SandboxSession>,
     sandbox: Arc<arc_swap::ArcSwap<Arc<dyn SandboxManager>>>,
     trusted_files: Vec<PathBuf>,
     writable_roots: Vec<PathBuf>,
@@ -89,6 +91,7 @@ impl HookHost {
     ) -> Self {
         Self {
             workspace: workspace.to_path_buf(),
+            session: Arc::new(session.clone()),
             sandbox,
             trusted_files: session.provenance.trusted_files.clone(),
             writable_roots: session.scope.writable_roots.clone(),
@@ -96,6 +99,20 @@ impl HookHost {
             location: None,
             gate: HookGate::default(),
         }
+    }
+
+    /// The record scope of a turn on this host's surface (Story 24.3).
+    pub fn work_scope(
+        &self,
+        surface: crate::domain::models::work_record::Surface,
+        config: &crate::domain::models::AppConfig,
+    ) -> crate::infrastructure::runtime::work_record::WorkScope {
+        crate::infrastructure::runtime::work_record::WorkScope::new(
+            surface,
+            Arc::clone(&self.session),
+            &self.workspace,
+            config,
+        )
     }
 
     /// Read the registration at `location` instead of the platform one (test harnesses).

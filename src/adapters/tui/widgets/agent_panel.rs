@@ -211,10 +211,17 @@ fn cost_text(entry: &AgentRowView) -> String {
     let cost = if entry.effective_model.is_empty() {
         None
     } else {
-        crate::domain::services::cost_calculator::cost_for_model_tokens(
+        // A ledger row's arithmetic: cache and reasoning tokens at their own rates.
+        crate::domain::services::cost_calculator::cost_for_model_usage(
             &entry.effective_model,
-            entry.tokens_in,
-            entry.tokens_out,
+            &crate::domain::models::TokenUsage {
+                tokens_in: entry.tokens_in,
+                tokens_out: entry.tokens_out,
+                parent_ctx: 0,
+                cache_creation_tokens: entry.cache_creation_tokens,
+                cache_read_tokens: entry.cache_read_tokens,
+                reasoning_tokens: entry.reasoning_tokens,
+            },
             pricing,
         )
     };
@@ -258,6 +265,27 @@ pub fn detail_text(entry: &AgentRowView, entries: &[AgentRowView], tail: &str) -
 
 #[cfg(test)]
 mod tests {
+    /// DF-EVAL-2-AGENTS-PANEL-COST-NO-CACHE (Story 24.3): the panel prices cache and reasoning
+    /// tokens with a ledger row's arithmetic, so a subagent's cost no longer drops them.
+    #[test]
+    fn cache_and_reasoning_are_priced() {
+        let mut plain = make_entry("worker", 1, NodeState::Completed);
+        plain.effective_model = "claude-sonnet-4-6".into();
+        plain.tokens_in = 1_000_000;
+        plain.tokens_out = 1_000_000;
+        let mut cached = plain.clone();
+        cached.cache_creation_tokens = Some(1_000_000);
+        cached.cache_read_tokens = Some(1_000_000);
+        cached.reasoning_tokens = Some(500_000);
+        let (plain_cost, cached_cost) = (cost_text(&plain), cost_text(&cached));
+        assert_ne!(plain_cost, cached_cost, "{plain_cost} vs {cached_cost}");
+        assert!(
+            plain_cost.starts_with('$'),
+            "a priced model shows a price: {plain_cost}"
+        );
+        assert!(cached_cost.starts_with('$'), "{cached_cost}");
+    }
+
     use super::*;
 
     fn make_entry(name: &str, depth: usize, status: NodeState) -> AgentRowView {
@@ -274,6 +302,9 @@ mod tests {
             tools_summary: String::new(),
             tokens_in: 0,
             tokens_out: 0,
+            cache_creation_tokens: None,
+            cache_read_tokens: None,
+            reasoning_tokens: None,
             turns: 0,
             wait_reason: None,
         }

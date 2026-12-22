@@ -1,0 +1,24 @@
+┌Thread · sent · tom-dev───────────────────────────────────────────────────────┐
+│thread · tom-dev · ri_lQRmHTdInx8xIBfCdqrYWZjX_ET3BofA                        │
+│  you       ri_lQRmHTdInx8xIBfCdqrYWZjX_ET3BofA                               │
+│      J10-BUG PAY-8: refund webhook retries twice on 504. Expected: single    │
+│      refund. Observed: two ledger rows.                                      │
+│                                                                              │
+│  tom-dev   rr_Uq0TMvDq7B3AdATxeY4LLMX4sPMbD4oP                               │
+│      J10-FIX PAY-8: webhook retry is now idempotent; PR #251 ready for       │
+│      re-test.                                                                │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│  [x] Retract                                                                 │
+│  [c] Copy  [/] Search  [v] Source  [PgUp/PgDn] Scroll  [Esc] Close           │
+└──────────────────────────────────────────────────────────────────────────────┘
+^X l Messages
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready                           log: 9
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

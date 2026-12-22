@@ -1,0 +1,20 @@
+; rustain macOS Seatbelt profile (generated; mechanism-neutral SBPL).
+; CAPTURED from the native spike profile: version, deny default, process-exec*,
+;   process-fork, sysctl-read, mach-lookup, file-map-executable, signal (target self),
+;   file-read*, the two device writes, write subpaths, the deny of protected paths
+;   for read and write, and (deny network*).
+; UNVERIFIED until a native macOS run accepts them: the (allow network*) variant,
+;   the read-only variant, (subpath ...) deny rules, any number of write subpaths.
+; Network claim: outbound TCP only. UDP, DNS and Unix sockets are not claimed.
+(version 1)
+(deny default)
+(allow process-exec*)
+(allow process-fork)
+(allow sysctl-read)
+(allow mach-lookup)
+(allow file-map-executable)
+(allow signal (target self))
+(allow file-read*)
+(allow file-write* (literal "/dev/null") (literal "/dev/dtracehelper"))
+(deny file-read* file-write* (subpath "/work/data/auth.json") (subpath "/work/data/auth.json.tmp") (subpath "/work/ws/protected.txt") (subpath "/work/data/session-stores") (subpath "/work/data/mcp-oauth"))
+(allow network*)

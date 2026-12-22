@@ -107,6 +107,22 @@ pub struct DocumentGrant {
     pub ino: u64,
 }
 
+/// The strict profile of one operator-registered external ACP agent (Story 24.5): a
+/// positive allowlist, never the session ceiling and never the child checkout's writable
+/// policy. The peer and every descendant can read exactly `read_paths` (its runtime
+/// assets), read and write only the private `scratch` directory, open no socket of any
+/// family and signal nothing outside their own tree. The brokered workspace of the spoke is
+/// reachable only through the host's broker, never by the process itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalAgentProfile {
+    /// Read-only (and execute) grants: the executable, its loader and libraries and the
+    /// operator's other runtime inputs, each pinned by device and inode.
+    pub read_paths: Vec<DocumentGrant>,
+    /// The private scratch directory (the child's working directory): the only writable
+    /// object, pinned by device and inode.
+    pub scratch: DocumentGrant,
+}
+
 /// The strict profile of one operator-registered hook check (Story 23.2a): a positive
 /// allowlist, never the session ceiling. The check and every descendant can read
 /// exactly the grants below and the designated workspace, write only inside that
@@ -160,6 +176,25 @@ pub enum SandboxStatus {
     Off,
     /// No sandbox exists for this OS yet.
     NotSupported { os: String },
+    /// A macOS Seatbelt profile confines every tool command (Story 23.16).
+    /// Reached only through a feature-enabled macOS build whose applier passed
+    /// its self-check; the profile carries the complete deny set, so nothing in
+    /// it is reported as unprotected.
+    MacosEnforced {
+        /// The mechanism that applies the profile.
+        mechanism: String,
+        /// Configured or default writable roots that do not exist (skipped).
+        missing_roots: Vec<PathBuf>,
+        /// Writable roots that are `/`, the home directory or an ancestor of
+        /// it: YOLO is refused.
+        broad_roots: Vec<PathBuf>,
+        /// Trusted configuration a tool command could write: YOLO is refused.
+        exposed_config: Vec<PathBuf>,
+    },
+    /// A feature-enabled macOS build could not apply the sandbox (no usable
+    /// mechanism, a failed self-check, or an untranslatable policy): every tool
+    /// command is refused, in every permission mode, and YOLO is refused.
+    MacosRefused { reason: String },
 }
 
 /// One rendered status line, the same words on every surface.
@@ -172,7 +207,10 @@ pub struct SandboxNotice {
 impl SandboxStatus {
     /// Whether commands are confined by the kernel.
     pub fn is_enforced(&self) -> bool {
-        matches!(self, SandboxStatus::Enforced { .. })
+        matches!(
+            self,
+            SandboxStatus::Enforced { .. } | SandboxStatus::MacosEnforced { .. }
+        )
     }
 
     /// The status part of the notice (ADR-23-1-01 §7); the session adds the
@@ -198,19 +236,11 @@ impl SandboxStatus {
                 let mut level = NoticeLevel::Info;
                 if !broad_roots.is_empty() {
                     level = NoticeLevel::Advisory;
-                    text.push_str(&format!(
-                        " The writable root {} covers your home directory, so writes are not \
-                         bounded and YOLO is disabled.",
-                        join_paths(broad_roots)
-                    ));
+                    text.push_str(&broad_roots_text(broad_roots));
                 }
                 if !exposed_config.is_empty() {
                     level = NoticeLevel::Advisory;
-                    text.push_str(&format!(
-                        " Tool commands can write rustain's trusted configuration ({}), so they \
-                         could switch the sandbox off for the next session; YOLO is disabled.",
-                        join_paths(exposed_config)
-                    ));
+                    text.push_str(&exposed_config_text(exposed_config));
                 }
                 if *credentials_unprotected {
                     level = NoticeLevel::Advisory;
@@ -267,8 +297,56 @@ impl SandboxStatus {
                     "Sandbox not available on {os}: tool commands run without OS confinement."
                 ),
             },
+            SandboxStatus::MacosEnforced {
+                mechanism,
+                broad_roots,
+                exposed_config,
+                ..
+            } => {
+                let mut text = format!(
+                    "Sandbox on (macOS {mechanism}): tool commands can write only inside the \
+                     workspace, temp and cache directories. Only outbound TCP blocking is verified; \
+                     the behaviour of other network traffic (UDP, DNS, Unix sockets) is not \
+                     claimed."
+                );
+                let mut level = NoticeLevel::Info;
+                if !broad_roots.is_empty() {
+                    level = NoticeLevel::Advisory;
+                    text.push_str(&broad_roots_text(broad_roots));
+                }
+                if !exposed_config.is_empty() {
+                    level = NoticeLevel::Advisory;
+                    text.push_str(&exposed_config_text(exposed_config));
+                }
+                SandboxNotice { level, text }
+            }
+            SandboxStatus::MacosRefused { reason } => SandboxNotice {
+                level: NoticeLevel::Advisory,
+                text: format!(
+                    "Sandbox unavailable on macOS: no Seatbelt confinement is active, so tool \
+                     commands will not run in any permission mode and YOLO is disabled \
+                     (Seatbelt is verified for outbound TCP blocking only). Cause: {reason}. \
+                     Set [sandbox].adapter = \"noop\" to run commands without OS confinement."
+                ),
+            },
         }
     }
+}
+
+fn broad_roots_text(broad_roots: &[PathBuf]) -> String {
+    format!(
+        " The writable root {} covers your home directory, so writes are not bounded and YOLO \
+         is disabled.",
+        join_paths(broad_roots)
+    )
+}
+
+fn exposed_config_text(exposed_config: &[PathBuf]) -> String {
+    format!(
+        " Tool commands can write rustain's trusted configuration ({}), so they could switch \
+         the sandbox off for the next session; YOLO is disabled.",
+        join_paths(exposed_config)
+    )
 }
 
 fn network_unenforced_text(abi: u32) -> String {
@@ -287,18 +365,27 @@ fn join_paths(paths: &[PathBuf]) -> String {
 }
 
 /// The one "YOLO permitted" decision for `/mode yolo` and `ask --yolo`. YOLO
-/// is refused when `auto` found no usable Landlock, and when a writable root
+/// is refused when `auto` found no usable Landlock (or, on macOS, no usable
+/// mechanism: `MacosRefused`), and when a writable root
 /// covers the home directory: in YOLO the sandbox is the only boundary left.
 /// `Err` carries the notice to show.
 pub fn yolo_permitted(session: &SandboxSession) -> Result<(), SandboxNotice> {
     match &session.status {
-        SandboxStatus::Unavailable { .. } => Err(session.notice()),
+        SandboxStatus::Unavailable { .. } | SandboxStatus::MacosRefused { .. } => {
+            Err(session.notice())
+        }
         SandboxStatus::Enforced {
+            broad_roots,
+            exposed_config,
+            ..
+        }
+        | SandboxStatus::MacosEnforced {
             broad_roots,
             exposed_config,
             ..
         } if !broad_roots.is_empty() || !exposed_config.is_empty() => Err(session.notice()),
         SandboxStatus::Enforced { .. }
+        | SandboxStatus::MacosEnforced { .. }
         | SandboxStatus::Off
         | SandboxStatus::NotSupported { .. } => Ok(()),
     }
@@ -494,6 +581,85 @@ mod tests {
              processes outside it; services reachable over Unix socket files (D-Bus, tmux, \
              Docker, X11) act outside the sandbox."
         );
+    }
+
+    fn macos_enforced(broad_roots: Vec<PathBuf>) -> SandboxStatus {
+        SandboxStatus::MacosEnforced {
+            mechanism: "Seatbelt".into(),
+            missing_roots: vec![],
+            broad_roots,
+            exposed_config: vec![],
+        }
+    }
+
+    /// AC7: the macOS notices name the mechanism, claim outbound TCP only, carry
+    /// no Linux advice and say nothing about descendants.
+    #[test]
+    fn macos_notices_are_truthful_and_carry_no_linux_words() {
+        let enforced = macos_enforced(vec![]).notice();
+        assert_eq!(enforced.level, NoticeLevel::Info);
+        for part in [
+            "Sandbox on (macOS Seatbelt)",
+            "write only inside the workspace, temp and cache directories",
+            "Only outbound TCP blocking is verified",
+            "other network traffic (UDP, DNS, Unix sockets) is not claimed",
+        ] {
+            assert!(enforced.text.contains(part), "{part}: {}", enforced.text);
+        }
+        assert!(
+            !enforced.text.contains("not restricted"),
+            "{}",
+            enforced.text
+        );
+        // The refusal words do not depend on the caller's reason.
+        for reason in ["none", "no sandbox mechanism is available: x"] {
+            let refused = SandboxStatus::MacosRefused {
+                reason: reason.into(),
+            }
+            .notice();
+            assert_eq!(refused.level, NoticeLevel::Advisory);
+            for part in [
+                "Sandbox unavailable on macOS",
+                "Seatbelt",
+                "no Seatbelt confinement is active",
+                "tool commands will not run in any permission mode",
+                "YOLO is disabled",
+                "outbound TCP blocking only",
+                "[sandbox].adapter = \"noop\"",
+            ] {
+                assert!(refused.text.contains(part), "{part}: {}", refused.text);
+            }
+            assert!(refused.text.contains(reason));
+        }
+        let refused_text = SandboxStatus::MacosRefused { reason: "x".into() }
+            .notice()
+            .text;
+        for text in [&enforced.text, &refused_text] {
+            for word in [
+                "Landlock",
+                "ABI",
+                "kernel",
+                "descendant",
+                "without OS confinement and",
+            ] {
+                assert!(!text.contains(word), "{word}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn macos_yolo_is_permitted_only_when_enforced_and_bounded() {
+        let session = |status| SandboxSession {
+            status,
+            ..SandboxSession::off()
+        };
+        assert!(yolo_permitted(&session(macos_enforced(vec![]))).is_ok());
+        assert!(yolo_permitted(&session(macos_enforced(vec![PathBuf::from("/")]))).is_err());
+        assert!(
+            yolo_permitted(&session(SandboxStatus::MacosRefused { reason: "x".into() })).is_err()
+        );
+        assert!(macos_enforced(vec![]).is_enforced());
+        assert!(!SandboxStatus::MacosRefused { reason: "x".into() }.is_enforced());
     }
 
     fn enforced(abi: u32) -> SandboxStatus {

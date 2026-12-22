@@ -1,0 +1,24 @@
+┌ Decision: Team proposal ─────────────────────────────────────────────────────┐
+│Needs you › Team proposal jun-dev, yuki-dev, aisha-dev | 2 pending            │
+│Your agent proposes a message. Nothing has been sent. Awaiting your decision. │
+│To: jun-dev, yuki-dev, aisha-dev                                              │
+│Type: status_request                                                          │
+││ J10-STATUS sprint-7: what is your status on your stories?                   │
+│[y] Send to jun-dev, yuki-dev, aisha-dev  [r] Review first  [n] Dismiss       │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+Decisions 2
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready       Needs you (2) ^X q log: 24
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

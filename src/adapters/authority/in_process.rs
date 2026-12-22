@@ -106,6 +106,18 @@ impl AuthorityProvider for InProcessAuthorityProvider {
         self.ledger.prune_terminal(terminal)
     }
 
+    async fn debit_reservation(&self, token: &CapabilityTokenId) -> Result<(), AuthorityError> {
+        let remaining = self.ledger.conservation(token)?.available;
+        self.ledger.debit_budget(token, remaining)?;
+        self.ledger
+            .journal_head()
+            .await
+            .map_err(|error| AuthorityError::Durability {
+                reason: error.to_string(),
+            })?;
+        Ok(())
+    }
+
     async fn spend_use(&self, token: &CapabilityTokenId) -> Result<(), AuthorityError> {
         self.ledger.spend_use(token)?;
         // [17-2c / D4] Write-ahead the use-count debit's conservation head.

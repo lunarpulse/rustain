@@ -30,6 +30,9 @@ mod conformance_acp_zed;
 #[path = "../hooks_2br_acp.rs"]
 mod hooks_2br_acp;
 
+#[path = "../work_record_24_3_acp.rs"]
+mod work_record_24_3_acp;
+
 mod failover_23_6;
 #[cfg(all(target_os = "linux", feature = "lsp-diagnostics"))]
 mod lsp_diagnostics_not_offered;

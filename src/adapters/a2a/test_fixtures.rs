@@ -154,6 +154,9 @@ pub(crate) struct RecordedRequest {
     pub path: String,
     /// The `x-api-key` header, if the client sent one.
     pub api_key: Option<String>,
+    /// The raw request line and headers, lowercased: for "no credential of any
+    /// kind rode this request" assertions.
+    pub head: String,
     pub body: String,
 }
 
@@ -173,7 +176,24 @@ pub(crate) enum RpcAnswer {
     InputRequiredCancelFails,
 }
 
+/// How a fixture answers the AgentCard `GET`.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum CardAnswer {
+    /// The ordinary served card.
+    Served,
+    /// A bare HTTP status (a peer that is up but not ready).
+    Status(u16),
+    /// `302` to this absolute URL. `{origin}/moved-card` serves the card.
+    Redirect(String),
+    /// This exact body as `application/json` (signed / unsigned / forged cards).
+    Raw(String),
+}
+
 struct FixtureState {
+    card_answer: Mutex<CardAnswer>,
+    /// While `false`, an AgentCard `GET` is read and recorded but not answered.
+    card_gate: tokio::sync::watch::Sender<bool>,
+    card_seen: tokio::sync::watch::Sender<usize>,
     accepted: AtomicUsize,
     requests: Mutex<Vec<RecordedRequest>>,
     tls: Mutex<Option<Arc<rustls::ServerConfig>>>,
@@ -213,7 +233,53 @@ impl PeerFixture {
         Self::start(Some(leaf)).await
     }
 
+    /// A plaintext peer on a port [`unreachable_origin`] reserved earlier: the
+    /// peer that "starts after the daemon".
+    pub(crate) async fn plaintext_at(origin: &str) -> Self {
+        Self::start_at(None, origin.rsplit(':').next().and_then(|p| p.parse().ok())).await
+    }
+
+    /// A TLS peer on a reserved port.
+    pub(crate) async fn tls_at(origin: &str, leaf: &TestLeaf) -> Self {
+        Self::start_at(
+            Some(leaf),
+            origin.rsplit(':').next().and_then(|p| p.parse().ok()),
+        )
+        .await
+    }
+
+    pub(crate) async fn answer_card(&self, answer: CardAnswer) {
+        *self.state.card_answer.lock().await = answer;
+    }
+
+    /// Hold (`false`) or release (`true`) every AgentCard answer.
+    pub(crate) fn gate_cards(&self, open: bool) {
+        self.state.card_gate.send_replace(open);
+    }
+
+    /// AgentCard `GET`s received so far, held ones included.
+    pub(crate) fn card_gets(&self) -> usize {
+        *self.state.card_seen.borrow()
+    }
+
+    /// Wait (event-driven, bounded) until at least `count` AgentCard `GET`s
+    /// have arrived.
+    pub(crate) async fn wait_card_gets(&self, count: usize) {
+        let mut seen = self.state.card_seen.subscribe();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            seen.wait_for(|seen| *seen >= count),
+        )
+        .await
+        .expect("fixture saw the expected AgentCard GETs")
+        .expect("fixture state lives");
+    }
+
     async fn start(leaf: Option<&TestLeaf>) -> Self {
+        Self::start_at(leaf, None).await
+    }
+
+    async fn start_at(leaf: Option<&TestLeaf>, port: Option<u16>) -> Self {
         let (tls, tls_dir) = match leaf {
             None => (None, None),
             Some(leaf) => {
@@ -222,7 +288,7 @@ impl PeerFixture {
             }
         };
         let scheme = if tls.is_some() { "https" } else { "http" };
-        let listener = TcpListener::bind("127.0.0.1:0")
+        let listener = TcpListener::bind(("127.0.0.1", port.unwrap_or(0)))
             .await
             .expect("bind fixture listener");
         let port = listener.local_addr().expect("fixture port").port();
@@ -230,6 +296,9 @@ impl PeerFixture {
         // certificate's name check is what `AnchorFailure::WrongName` is about.
         let origin = format!("{scheme}://localhost:{port}");
         let state = Arc::new(FixtureState {
+            card_answer: Mutex::new(CardAnswer::Served),
+            card_gate: tokio::sync::watch::Sender::new(true),
+            card_seen: tokio::sync::watch::Sender::new(0),
             accepted: AtomicUsize::new(0),
             requests: Mutex::new(Vec::new()),
             tls: Mutex::new(tls),
@@ -416,6 +485,7 @@ where
         method: method.clone(),
         path: path.clone(),
         api_key: headers.get("x-api-key").cloned(),
+        head: head.to_ascii_lowercase(),
         body: body.clone(),
     });
 
@@ -427,14 +497,32 @@ where
         _ => None,
     };
 
-    let response = if method == "GET" && path == "/.well-known/agent-card.json" {
-        let card = serde_json::json!({
+    let is_card =
+        method == "GET" && (path == "/.well-known/agent-card.json" || path == "/moved-card");
+    let response = if is_card {
+        state.card_seen.send_modify(|seen| *seen += 1);
+        let mut gate = state.card_gate.subscribe();
+        tokio::select! {
+            _ = state.cancel.cancelled() => return Ok(()),
+            _ = gate.wait_for(|open| *open) => {}
+        }
+        let served = serde_json::json!({
             "name": "Fixture Peer",
             "url": state.card_endpoint.lock().await.clone(),
             "preferredTransport": "JSONRPC",
             "skills": [{ "id": "scan", "name": "Scan" }],
-        });
-        http_response(200, "application/json", &card.to_string())
+        })
+        .to_string();
+        match state.card_answer.lock().await.clone() {
+            _ if path == "/moved-card" => http_response(200, "application/json", &served),
+            CardAnswer::Served => http_response(200, "application/json", &served),
+            CardAnswer::Status(status) => http_response(status, "text/plain", ""),
+            CardAnswer::Raw(body) => http_response(200, "application/json", &body),
+            CardAnswer::Redirect(location) => format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\
+                 Connection: close\r\n\r\n"
+            ),
+        }
     } else if let Some(result) = scripted {
         http_response(
             200,
@@ -524,6 +612,7 @@ fn http_response(status: u16, content_type: &str, body: &str) -> String {
     let reason = match status {
         200 => "OK",
         401 => "Unauthorized",
+        503 => "Service Unavailable",
         403 => "Forbidden",
         404 => "Not Found",
         _ => "Error",

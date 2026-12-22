@@ -18,12 +18,12 @@ use rustain::domain::models::{
 use rustain::domain::ports::ToolSetPort;
 use rustain::infrastructure::composition::{ComposeContext, build_tools};
 use rustain::infrastructure::sandbox::{
-    HostPaths, LandlockProbe, ResolvedSandbox, SandboxProbe, resolve_sandbox,
+    HostPaths, LandlockProbe, MacosProbe, ResolvedSandbox, SandboxProbe, resolve_sandbox,
 };
 
 use crate::common;
 
-fn outside() -> tempfile::TempDir {
+pub(crate) fn outside() -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix("sandbox-23-1-mcp-out")
         .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
@@ -37,6 +37,7 @@ fn resolved(workspace: &Path, out: &Path) -> ResolvedSandbox {
         landlock: LandlockProbe::detect(),
         host,
         inject_not_enforced: false,
+        macos: Default::default(),
     };
     let resolved = resolve_sandbox(
         &AppConfig::default(),
@@ -60,7 +61,7 @@ fn resolved(workspace: &Path, out: &Path) -> ResolvedSandbox {
     resolved
 }
 
-fn wrapper(id: &str, script: &str) -> McpServerSpec {
+pub(crate) fn wrapper(id: &str, script: &str) -> McpServerSpec {
     let mut env = BTreeMap::new();
     env.insert(
         "FAKE_MCP".to_string(),
@@ -78,7 +79,11 @@ fn wrapper(id: &str, script: &str) -> McpServerSpec {
     }
 }
 
-fn ctx(workspace: &Path, sandbox: &ResolvedSandbox, spec: McpServerSpec) -> ComposeContext {
+pub(crate) fn ctx(
+    workspace: &Path,
+    sandbox: &ResolvedSandbox,
+    spec: McpServerSpec,
+) -> ComposeContext {
     ComposeContext {
         workspace_path: workspace.to_path_buf(),
         config_dir: std::path::PathBuf::new(),
@@ -112,7 +117,7 @@ fn ctx(workspace: &Path, sandbox: &ResolvedSandbox, spec: McpServerSpec) -> Comp
 }
 
 /// Compose, connect, and wait until the server's tools are listed.
-async fn connected(tools: &Arc<dyn ToolSetPort>, id: &str) -> bool {
+pub(crate) async fn connected(tools: &Arc<dyn ToolSetPort>, id: &str) -> bool {
     let composite = tools
         .as_any()
         .downcast_ref::<CompositeToolsetAdapter>()
@@ -225,4 +230,68 @@ async fn k11_shutdown_stops_the_servers_process_group() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Story 23.16 AC5: a macOS host that cannot enforce refuses the MCP stdio spawn before the
+/// process exists: the wrapper's marker is absent and the server never connects. The dormant
+/// macOS state (today's NoOp) is the positive control: the same wrapper creates the marker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn k16_a_macos_refusal_status_never_spawns_the_mcp_server() {
+    let marker_of = |ws: &Path| ws.join("spawned");
+    let resolve = |ws: &Path, macos: MacosProbe| {
+        let mut host = HostPaths::detect();
+        host.credential_files = vec![];
+        let probe = SandboxProbe {
+            landlock: LandlockProbe::NotSupported { os: "macos".into() },
+            host,
+            inject_not_enforced: false,
+            macos,
+        };
+        resolve_sandbox(&AppConfig::default(), ws, PermissionMode::Normal, &probe)
+            .expect("auto resolves on a simulated macOS host")
+    };
+    let script = |ws: &Path| format!("touch '{}'; exec \"$FAKE_MCP\"", marker_of(ws).display());
+
+    let ws = tempfile::tempdir().unwrap();
+    let control = resolve(ws.path(), MacosProbe::NotSupported);
+    let tools = build_tools(
+        "composite",
+        None,
+        &ctx(ws.path(), &control, wrapper("k16c", &script(ws.path()))),
+    )
+    .expect("composite composes");
+    assert!(
+        connected(&tools, "k16c").await,
+        "control: the server connects"
+    );
+    assert!(marker_of(ws.path()).exists(), "control: the wrapper ran");
+    tools
+        .as_any()
+        .downcast_ref::<CompositeToolsetAdapter>()
+        .unwrap()
+        .shutdown_mcp_clients(Duration::from_secs(3))
+        .await;
+
+    let ws = tempfile::tempdir().unwrap();
+    let refused = resolve(
+        ws.path(),
+        MacosProbe::Unavailable {
+            reason: "no sandbox mechanism".into(),
+        },
+    );
+    let tools = build_tools(
+        "composite",
+        None,
+        &ctx(ws.path(), &refused, wrapper("k16r", &script(ws.path()))),
+    )
+    .expect("composite composes");
+    assert!(
+        !connected(&tools, "k16r").await,
+        "a refused server must not connect"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !marker_of(ws.path()).exists(),
+        "the refused server's process must not start"
+    );
 }

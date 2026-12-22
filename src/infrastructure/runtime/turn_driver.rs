@@ -1088,6 +1088,11 @@ impl LocalTurnDriver {
                 .as_ref()
                 .and_then(crate::infrastructure::hooks::HookHost::scope_for_turn)
         };
+        // Story 24.3: the task's durable work record, on this surface.
+        let work_scope = self.hook_host.as_ref().map(|host| {
+            host.work_scope(crate::domain::models::work_record::Surface::Tui, config)
+                .with_agent(agent_snapshot.as_ref().map(|agent| agent.name.as_str()))
+        });
         let (producer_id, producer_tx) = lifecycle.register(
             conversation.id.clone(),
             turn_cancel.clone(),
@@ -1106,34 +1111,37 @@ impl LocalTurnDriver {
                 destinations,
                 super::tui_turn_lifecycle::STEERING.scope(
                     steering,
-                    turn::with_hooks(
-                        hook_scope,
-                        turn::run_turn_recorded(
-                            provider.clone(),
-                            messages,
-                            options,
-                            producer_tx,
-                            security.clone(),
-                            tools.clone(),
-                            tool_scheduler.clone(),
-                            conversation.id.clone(),
-                            storage.clone(),
-                            conversation.capture(),
-                            activation_set,
-                            agent_restriction,
-                            turn_cancel,
-                            usage_ledger.clone(),
-                            resolved,
-                            None,
-                            parent_ctx_tokens,
-                            parent_trace,
-                            session_id,
-                            TurnOrigin::Interactive,
-                            context_tainted,
-                            Some(skill_activator.clone()),
-                            None,
-                            recording,
-                            route,
+                    super::work_record::with_work_record(
+                        work_scope,
+                        turn::with_hooks(
+                            hook_scope,
+                            turn::run_turn_recorded(
+                                provider.clone(),
+                                messages,
+                                options,
+                                producer_tx,
+                                security.clone(),
+                                tools.clone(),
+                                tool_scheduler.clone(),
+                                conversation.id.clone(),
+                                storage.clone(),
+                                conversation.capture(),
+                                activation_set,
+                                agent_restriction,
+                                turn_cancel,
+                                usage_ledger.clone(),
+                                resolved,
+                                None,
+                                parent_ctx_tokens,
+                                parent_trace,
+                                session_id,
+                                TurnOrigin::Interactive,
+                                context_tainted,
+                                Some(skill_activator.clone()),
+                                None,
+                                recording,
+                                route,
+                            ),
                         ),
                     ),
                 ),

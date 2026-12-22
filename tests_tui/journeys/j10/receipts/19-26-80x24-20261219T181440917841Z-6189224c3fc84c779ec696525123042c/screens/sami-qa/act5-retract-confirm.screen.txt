@@ -1,0 +1,24 @@
+┌ Thread · sent · tom-dev › Decision: Retract ─────────────────────────────────┐
+│Needs you › Retract tom-dev ri_lQRmHTdInx8xIBfCdqrYWZjX_ET3BofA | 1 pending   │
+│Interrupted: Thread · sent · tom-dev                                          │
+│  Retract on tom-dev's host                                                   │
+│  Principal:                                                                  │
+│1220fcf63fa38437f30c225f64580f347286a1c3319eb2dc8814ce4623c8e1522473          │
+│                                                                              │
+│  item         ri_lQRmHTdInx8xIBfCdqrYWZjX_ET3BofA                            │
+│  their state  received                                                       │
+│  sent as      rustain-1797704245350107778-2beea2cc722f5b04                   │
+│  mark         none — not yet retracted                                       │
+│                                                                              │
+│  This marks the item on their host. It does not delete it, and there is no   │
+│un-retract. What they already read, they already read.                        │
+│                                                                              │
+│  Awaiting your decision.                                                     │
+│[y] Retract  [n] Cancel  [Esc] Later                                          │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+Decisions 1
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready       Needs you (1) ^X q log: 10
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

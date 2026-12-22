@@ -68,4 +68,14 @@ pub trait AuthorityProvider: Send + Sync {
     /// is the check; this is the commit — each authority-gated action consumes
     /// one use. A token past its `uses_limit` is denied its next gated action.
     async fn spend_use(&self, token: &CapabilityTokenId) -> Result<(), AuthorityError>;
+
+    /// Consume everything still reserved to `token` as spent, so that settlement refunds
+    /// nothing of it. Used for a delegated peer that STARTED: what it used is unknowable, and
+    /// the reservation is the only bound the host can trust. Providers that cannot do this
+    /// refuse, and the caller treats a refusal as an unproved bound.
+    async fn debit_reservation(&self, _token: &CapabilityTokenId) -> Result<(), AuthorityError> {
+        Err(AuthorityError::Malformed {
+            reason: "this authority provider cannot debit a reservation",
+        })
+    }
 }

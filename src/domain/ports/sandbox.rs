@@ -109,6 +109,24 @@ pub trait SandboxManager: Send + Sync {
         })
     }
 
+    /// Confine `cmd` to the strict external-agent profile (Story 24.5) before `spawn()`:
+    /// read-only access to `profile.read_paths`, read and write access to the private
+    /// scratch directory only, no network and no socket of any family, signals and ptrace
+    /// confined to its own tree. A restriction that is not fully enforced fails the spawn.
+    ///
+    /// The default is `Unsupported`: a backend that cannot prove this profile runs
+    /// nothing. `NoOpSandbox` therefore never launches an external agent.
+    async fn apply_external_agent(
+        &self,
+        _cmd: &mut tokio::process::Command,
+        _profile: &crate::domain::models::sandbox::ExternalAgentProfile,
+    ) -> Result<(), crate::adapters::sandbox::SandboxError> {
+        Err(crate::adapters::sandbox::SandboxError::Unsupported {
+            adapter: self.kind(),
+            reason: "this sandbox cannot confine an external agent".into(),
+        })
+    }
+
     /// Confine `cmd` to the strict hook-check profile (Story 23.2a) before `spawn()`:
     /// reads only the profile's grants and the designated workspace, writes only inside
     /// that workspace (the child's working directory, entered by descriptor), no network,

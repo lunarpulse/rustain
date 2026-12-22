@@ -914,10 +914,9 @@ impl Held {
             Err(e) => return Err(io_err("read authority record", e)),
         };
         serde_json::from_slice(&bytes).map(Some).map_err(|e| {
-            StorageError::Indeterminate(format!(
-                "authority record for {} is unreadable: {e}",
-                self.id
-            ))
+            // The parse error can quote stored text; say only that the record is unusable.
+            let _ = e;
+            StorageError::Indeterminate(format!("authority record for {} is unreadable", self.id))
         })
     }
 
@@ -1122,7 +1121,15 @@ where
     F: FnOnce(Held) -> Fut + Send + 'static,
     Fut: Future<Output = Result<T, StorageError>> + Send + 'static,
 {
-    tokio::spawn(op(held)).await.map_err(|e| {
+    #[cfg(test)]
+    let root = held.root().to_path_buf();
+    let task = async move {
+        // Test seam: parked before the operation's first poll (the caller may be dropped now).
+        #[cfg(test)]
+        let _ = fault::hit(&root, "owned_task_start").await;
+        op(held).await
+    };
+    tokio::spawn(task).await.map_err(|e| {
         StorageError::Indeterminate(format!("session operation did not finish: {e}"))
     })?
 }
@@ -1147,6 +1154,29 @@ pub(crate) mod fault {
 
     static ARMED: LazyLock<Mutex<HashMap<(PathBuf, &'static str), Action>>> =
         LazyLock::new(Default::default);
+
+    /// A pause for code that runs inside a synchronous critical section (it blocks the thread).
+    pub(crate) struct SyncPause {
+        pub(crate) reached: std::sync::mpsc::Sender<()>,
+        pub(crate) release: std::sync::mpsc::Receiver<()>,
+    }
+
+    static ARMED_SYNC: LazyLock<Mutex<HashMap<(PathBuf, &'static str), SyncPause>>> =
+        LazyLock::new(Default::default);
+
+    pub(crate) fn arm_sync(sessions_dir: &Path, point: &'static str, pause: SyncPause) {
+        let root = std::fs::canonicalize(sessions_dir).expect("sessions dir exists before arming");
+        ARMED_SYNC.lock().insert((root, point), pause);
+    }
+
+    /// Block the calling thread at `point` until released (no-op when not armed).
+    pub(crate) fn hit_sync(root: &Path, point: &'static str) {
+        let pause = ARMED_SYNC.lock().remove(&(root.to_path_buf(), point));
+        if let Some(SyncPause { reached, release }) = pause {
+            let _ = reached.send(());
+            let _ = release.recv();
+        }
+    }
 
     pub(crate) fn arm(sessions_dir: &Path, point: &'static str, action: Action) {
         let root = std::fs::canonicalize(sessions_dir).expect("sessions dir exists before arming");

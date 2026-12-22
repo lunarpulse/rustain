@@ -372,6 +372,9 @@ mod tests {
             tools_summary: "t".to_owned(),
             tokens_in: 1,
             tokens_out: 2,
+            cache_creation_tokens: None,
+            cache_read_tokens: None,
+            reasoning_tokens: None,
             turns: 3,
             wait_reason: None,
         }

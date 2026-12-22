@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "id": 7,
+  "scene": "stranger",
+  "requires": [0],
+  "playbook": {
+    "type": "Point a third, unpaired rustain at the relay.",
+    "expect": "The relay refuses it, and its operator sees one REFUSED line.",
+    "proves": "A rustain that was never paired cannot use the relay."
+  },
+  "steps": [
+    {"side": "relay", "await": {"kind": "visible", "text": "REFUSED", "timeout_ms": 30000}}
+  ],
+  "personas": {}
+}

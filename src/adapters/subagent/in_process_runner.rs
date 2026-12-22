@@ -86,6 +86,12 @@ pub struct InProcessSubagentRunner {
         tokio::sync::Mutex<std::collections::HashMap<AgentId, tokio::sync::oneshot::Sender<()>>>,
     >,
     capture_ack_bound: std::time::Duration,
+    /// Story 24.5: the operator's external ACP agents, when a registration exists. `None`
+    /// means no external agent can be launched.
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    external_agents: Option<Arc<crate::adapters::acp_client::ExternalAgents>>,
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    external_limits: crate::adapters::acp_client::ingress::IngressLimits,
     #[cfg(feature = "session-visit")]
     session_history: Option<Arc<SessionHistory>>,
 }
@@ -142,9 +148,38 @@ impl InProcessSubagentRunner {
             child_spends: Arc::default(),
             capture_acks: Arc::default(),
             capture_ack_bound: CAPTURE_ACK_BOUND,
+            #[cfg(all(target_os = "linux", feature = "sandbox"))]
+            external_agents: None,
+            #[cfg(all(target_os = "linux", feature = "sandbox"))]
+            external_limits: crate::adapters::acp_client::ingress::IngressLimits::default(),
             #[cfg(feature = "session-visit")]
             session_history: None,
         }
+    }
+
+    /// Story 24.5: bind the operator's external ACP agents. Without this call a spoke that
+    /// names an external profile is refused before any reservation. Call before the runner is
+    /// cloned.
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    #[must_use]
+    pub fn with_external_agents(
+        mut self,
+        agents: Arc<crate::adapters::acp_client::ExternalAgents>,
+    ) -> Self {
+        self.external_agents = Some(agents);
+        self
+    }
+
+    /// Test seam: ingress limits other than the owner-approved defaults.
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_external_ingress_limits(
+        mut self,
+        limits: crate::adapters::acp_client::ingress::IngressLimits,
+    ) -> Self {
+        self.external_limits = limits;
+        self
     }
 
     /// Story 23.7 (AC7): bound live child attempts runtime-wide and under one
@@ -275,6 +310,26 @@ impl SubagentRunner for InProcessSubagentRunner {
                 limit: refusal.limit,
                 attempt: agent_id.as_str().to_string(),
             })?;
+        // Story 24.5: an external ACP spoke is admitted (a trusted, valid profile and an
+        // enforcing sandbox) before ANY reservation, workspace or process exists, in every
+        // permission mode.
+        let external_profile = match &spec.delegation {
+            DelegationProfile::External { profile } => Some(profile.clone()),
+            _ => None,
+        };
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        let external_admission = match &external_profile {
+            Some(profile) => Some(self.admit_external(profile, &spec).await?),
+            None => None,
+        };
+        #[cfg(not(all(target_os = "linux", feature = "sandbox")))]
+        let external_admission: Option<ExternalAdmission> = if external_profile.is_some() {
+            return Err(SubagentError::Internal(
+                "external agents need Linux with the sandbox feature".into(),
+            ));
+        } else {
+            None
+        };
         // Story 23.7 (AC5): the child's absolute monotonic deadline: its own
         // allowance, capped by what its immediate parent has left.
         let admitted_at = tokio::time::Instant::now();
@@ -304,7 +359,7 @@ impl SubagentRunner for InProcessSubagentRunner {
         // A coordinator spends nothing itself (it never calls a provider), so it
         // holds no allowance for its children to share: each leaf has its own.
         let child_spend = match &self.child_budget {
-            Some(policy) if !matches!(spec.delegation, DelegationProfile::Coordinator { .. }) => {
+            Some(policy) if matches!(spec.delegation, DelegationProfile::Child) => {
                 let spends = self.child_spends.lock().await;
                 let parent_spend = parent.and_then(|handle| spends.get(&handle.agent_id));
                 Some(crate::infrastructure::subagent::ChildSpend::new(
@@ -320,7 +375,9 @@ impl SubagentRunner for InProcessSubagentRunner {
         let parent_agent_id = parent
             .map(|handle| handle.agent_id.clone())
             .unwrap_or_else(AgentId::root);
-        let patch_provenance = if parent.is_some() {
+        // A peer's change is never the human's own: an external spoke's patch always needs
+        // operator review, whatever the host's auto-approval of user-originated patches.
+        let patch_provenance = if parent.is_some() || external_profile.is_some() {
             crate::domain::models::ProvenanceTag::SelfOriginated
         } else {
             crate::domain::models::ProvenanceTag::UserOriginated
@@ -369,10 +426,34 @@ impl SubagentRunner for InProcessSubagentRunner {
         // 4. Generate the task id; the node identity is caller-chosen.
         let task_id = nanoid::nanoid!(12);
         let started_at_ms = self.clock.wall_now_ms();
-        let delegation_request = match spec.delegation {
+        let delegation_request = match &spec.delegation {
             DelegationProfile::Child => Ok(CapabilityToken::r1_child_request(agent_id.clone())),
             DelegationProfile::Coordinator { grandchild_count } => {
-                CapabilityToken::r1_coordinator(agent_id.clone(), grandchild_count)
+                CapabilityToken::r1_coordinator(agent_id.clone(), *grandchild_count)
+            }
+            DelegationProfile::External { .. } => {
+                // Only the file capabilities the operator's profile grants, no coordinator
+                // authority, no delegation. A terminal is a command in the spoke's checkout,
+                // so it needs the same capabilities as a read and a write.
+                #[cfg(all(target_os = "linux", feature = "sandbox"))]
+                let grants = external_admission
+                    .as_ref()
+                    .map(|admission| admission.admitted.profile.grants)
+                    .unwrap_or_default();
+                #[cfg(not(all(target_os = "linux", feature = "sandbox")))]
+                let grants = (false, false);
+                #[cfg(all(target_os = "linux", feature = "sandbox"))]
+                let (read, write) = (
+                    grants.fs_read || grants.terminal,
+                    grants.fs_write || grants.terminal,
+                );
+                #[cfg(not(all(target_os = "linux", feature = "sandbox")))]
+                let (read, write) = grants;
+                Ok(CapabilityToken::r1_external_agent_request(
+                    agent_id.clone(),
+                    read,
+                    write,
+                ))
             }
         }
         .map_err(|error| {
@@ -442,7 +523,7 @@ impl SubagentRunner for InProcessSubagentRunner {
             // descendants can inherit state, but its Spawn-only token never
             // authorizes filesystem use and its no-provider branch cannot run
             // tools. Ordinary leaves must hold WriteFs before isolation starts.
-            if !is_coordinator {
+            if !is_coordinator && external_profile.is_none() {
                 if let Err(err) = self
                     .authority
                     .validate(&child_token, &CapabilityFlag::WriteFs, &agent_id)
@@ -485,6 +566,18 @@ impl SubagentRunner for InProcessSubagentRunner {
                     }
                     return Err(error);
                 }
+            };
+            // An external spoke's tools re-read its own grant at execution, after any review.
+            #[cfg(all(target_os = "linux", feature = "sandbox"))]
+            let tools = match &external_admission {
+                Some(admission) => Arc::new(crate::adapters::acp_client::guard::GuardedTools::new(
+                    tools,
+                    self.authority.clone(),
+                    child_token.clone(),
+                    agent_id.clone(),
+                    admission.ceilings.clone(),
+                )) as Arc<dyn crate::domain::ports::ToolSetPort>,
+                None => tools,
             };
             let mut child_security = crate::adapters::security_adapter::SecurityAdapter::new(
                 handle.path().to_path_buf(),
@@ -582,46 +675,97 @@ impl SubagentRunner for InProcessSubagentRunner {
         let engagement_on_panic = visit
             .as_ref()
             .map(|visit| (visit.history.clone(), agent_id.clone()));
+        // Story 24.5: what the external body needs, captured before `spec` moves.
+        let external_prompt = spec.prompt.clone();
+        let external_tier = spec.tier;
+        let dispatch_task = crate::domain::ports::DISPATCH_TASK
+            .try_with(Clone::clone)
+            .ok();
+        let external_workspace = effective_workspace.clone();
+        let external_scheduler = scheduler.clone();
+        let external_security = security.clone();
+        let external_cancel_remaining = remaining;
+        let child_spool = self.spool.clone();
+        let external_authority = self.authority.clone();
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        let external_limits = self.external_limits;
         let _handle = tokio::spawn(async move {
             // Declared first, dropped last: the live-child slot spans the
             // child's whole life through workspace teardown.
             let _live_permit = live_permit;
             // Dropped after teardown: stops the deadline watchdog.
             let _finish_guard = finish_guard;
-            let result = std::panic::AssertUnwindSafe(run_child(
-                spec,
-                provider,
-                scheduler,
-                approval,
-                event_bus,
-                registry_for_spawn,
-                spool,
-                tools,
-                security,
-                status_tx,
-                bridge_tx_for_spawn,
-                command_rx,
-                child_cancel_for_spawn.clone(),
-                OwnershipKind::Owned,
-                parent_disconnect_rx,
-                child_agent_id,
-                child_task_id,
-                subagent_type_for_spawn.clone(),
-                started_at_ms,
-                child_state_for_spawn,
-                child_token_for_spawn,
-                authority_for_spawn,
-                yield_tx,
-                mailbox_budget_for_spawn,
-                ledger_for_spawn,
-                trace_for_spawn,
-                child_spend,
-                effort_config_for_spawn,
-                #[cfg(feature = "session-visit")]
-                visit,
-            ))
-            .catch_unwind()
-            .await;
+            let result = match external_admission {
+                // Story 24.5: the same admitted child, whose work is an external ACP agent.
+                Some(admission) => {
+                    std::panic::AssertUnwindSafe(run_external(
+                        admission,
+                        ExternalArgs {
+                            prompt: external_prompt,
+                            tier: external_tier,
+                            scheduler: external_scheduler,
+                            approval: approval.clone(),
+                            security: external_security,
+                            authority: external_authority,
+                            token: child_token_for_spawn.clone(),
+                            agent_id: child_agent_id.clone(),
+                            task_id: child_task_id.clone(),
+                            subagent_type: subagent_type_for_spawn.clone(),
+                            started_at_ms,
+                            workspace: external_workspace,
+                            cancel: child_cancel_for_spawn.clone(),
+                            remaining: external_cancel_remaining,
+                            spool: child_spool,
+                            status_tx: status_tx.clone(),
+                            bridge_tx: bridge_tx_for_spawn.clone(),
+                            child_state: child_state_for_spawn.clone(),
+                            yield_tx: yield_tx.clone(),
+                            dispatch: dispatch_task,
+                            held: (command_rx, parent_disconnect_rx),
+                            #[cfg(all(target_os = "linux", feature = "sandbox"))]
+                            limits: external_limits,
+                        },
+                    ))
+                    .catch_unwind()
+                    .await
+                }
+                None => {
+                    std::panic::AssertUnwindSafe(run_child(
+                        spec,
+                        provider,
+                        scheduler,
+                        approval,
+                        event_bus,
+                        registry_for_spawn,
+                        spool,
+                        tools,
+                        security,
+                        status_tx,
+                        bridge_tx_for_spawn,
+                        command_rx,
+                        child_cancel_for_spawn.clone(),
+                        OwnershipKind::Owned,
+                        parent_disconnect_rx,
+                        child_agent_id,
+                        child_task_id,
+                        subagent_type_for_spawn.clone(),
+                        started_at_ms,
+                        child_state_for_spawn,
+                        child_token_for_spawn,
+                        authority_for_spawn,
+                        yield_tx,
+                        mailbox_budget_for_spawn,
+                        ledger_for_spawn,
+                        trace_for_spawn,
+                        child_spend,
+                        effort_config_for_spawn,
+                        #[cfg(feature = "session-visit")]
+                        visit,
+                    ))
+                    .catch_unwind()
+                    .await
+                }
+            };
             #[cfg(feature = "local-engage")]
             if result.is_err()
                 && let Some((history, attempt)) = engagement_on_panic
@@ -929,6 +1073,145 @@ impl SubagentRunner for InProcessSubagentRunner {
         if let Some(ack) = self.capture_acks.lock().await.remove(agent_id) {
             let _ = ack.send(());
         }
+    }
+}
+
+/// An admitted external agent: its validated profile and the sandbox that will confine it.
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+struct ExternalAdmission {
+    agents: Arc<crate::adapters::acp_client::ExternalAgents>,
+    admitted: crate::adapters::acp_client::Admitted,
+    ceilings: Arc<crate::adapters::acp_client::guard::TerminalCeilings>,
+}
+
+/// Nothing is admitted without Linux and the sandbox feature.
+#[cfg(not(all(target_os = "linux", feature = "sandbox")))]
+type ExternalAdmission = std::convert::Infallible;
+
+/// What the external body needs from the launch that admitted it.
+struct ExternalArgs {
+    prompt: String,
+    tier: crate::domain::models::ModelTier,
+    scheduler: Arc<crate::domain::services::tool_scheduler::ToolScheduler>,
+    approval: Arc<crate::domain::services::approval_runtime::ApprovalRuntime>,
+    security: Arc<dyn crate::domain::ports::SecurityPort>,
+    authority: Arc<dyn AuthorityProvider>,
+    token: CapabilityToken,
+    agent_id: AgentId,
+    task_id: String,
+    subagent_type: String,
+    started_at_ms: i64,
+    workspace: PathBuf,
+    cancel: CancellationToken,
+    remaining: Option<std::time::Duration>,
+    spool: Arc<SubagentSpool>,
+    status_tx: mpsc::Sender<NodeState>,
+    bridge_tx: mpsc::Sender<NodeState>,
+    child_state: Arc<crate::adapters::subagent::ChildState>,
+    yield_tx: mpsc::Sender<String>,
+    dispatch: Option<Arc<dyn crate::domain::ports::DispatchTask>>,
+    /// The child's command and disconnect channels stay open until it ends.
+    #[allow(clippy::type_complexity)]
+    held: (mpsc::Receiver<Op>, tokio::sync::mpsc::UnboundedReceiver<()>),
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    limits: crate::adapters::acp_client::ingress::IngressLimits,
+}
+
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+async fn run_external(admission: ExternalAdmission, args: ExternalArgs) {
+    let ExternalArgs {
+        prompt,
+        tier,
+        scheduler,
+        approval,
+        security,
+        authority,
+        token,
+        agent_id,
+        task_id,
+        subagent_type,
+        started_at_ms,
+        workspace,
+        cancel,
+        remaining,
+        spool,
+        status_tx,
+        bridge_tx,
+        child_state,
+        yield_tx,
+        dispatch,
+        held,
+        limits,
+    } = args;
+    let _held = held;
+    super::external_child::run_external_child(super::external_child::ExternalChild {
+        agents: admission.agents,
+        admitted: admission.admitted,
+        ceilings: admission.ceilings,
+        prompt,
+        tier,
+        scheduler,
+        approval,
+        security,
+        authority,
+        token,
+        agent_id,
+        task_id,
+        subagent_type,
+        started_at_ms,
+        workspace,
+        cancel,
+        remaining,
+        spool,
+        status_tx,
+        bridge_tx,
+        child_state,
+        yield_tx,
+        dispatch,
+        limits,
+    })
+    .await;
+}
+
+#[cfg(not(all(target_os = "linux", feature = "sandbox")))]
+async fn run_external(admission: ExternalAdmission, _args: ExternalArgs) {
+    match admission {}
+}
+
+impl InProcessSubagentRunner {
+    /// Story 24.5: admit the external agent `profile` for `spec`, or refuse. Runs before the
+    /// child's reservation: a spoke the host cannot confine or that its operator never
+    /// registered starts nothing and costs nothing.
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    async fn admit_external(
+        &self,
+        profile: &str,
+        spec: &AgentLaunchSpec,
+    ) -> Result<ExternalAdmission, SubagentError> {
+        let agents = self.external_agents.clone().ok_or_else(|| {
+            SubagentError::Internal("external agents are not configured on this host".into())
+        })?;
+        // The peer's workspace is the spoke's own brokered checkout.
+        if !spec.isolated || !self.isolation_configured {
+            return Err(SubagentError::Internal(
+                "an external agent needs its own brokered workspace".into(),
+            ));
+        }
+        let admitted = agents.admit(profile).await.map_err(|refusal| {
+            SubagentError::Internal(format!("external agent refused: {refusal}"))
+        })?;
+        let ceilings =
+            crate::adapters::acp_client::guard::TerminalCeilings::new(admitted.profile.env.clone());
+        #[cfg(feature = "test-acp-fixture")]
+        let ceilings = ceilings.with_group_present_injection(agents.group_present());
+        let ceilings = Arc::new(ceilings);
+        #[cfg(feature = "test-acp-fixture")]
+        agents.track_ceilings(&ceilings);
+        Ok(ExternalAdmission {
+            agents,
+            admitted,
+            ceilings,
+        })
     }
 }
 
@@ -1351,6 +1634,14 @@ async fn run_child(
     effort_config: Option<Arc<crate::domain::models::AppConfig>>,
     #[cfg(feature = "session-visit")] mut visit: Option<ChildVisit>,
 ) {
+    // Story 24.3: when this child exits, in whatever state, it links itself into the work
+    // record of the task running under the token it was delegated from.
+    let _work_link = ChildWorkLink {
+        parent: child_token.parent,
+        token: child_token.id,
+        agent_id: agent_id.as_str().to_owned(),
+        state: Arc::clone(&child_state),
+    };
     // Story 22.5: what this child asks for; it is resolved against the child's own model on
     // every request below, never taken as the parent's effective value.
     let requested_effort = spec.effort;
@@ -1818,6 +2109,9 @@ async fn run_child(
         }
     };
 
+    // Story 24.3: usage of the provider calls this child has finished; the panel and the work
+    // record show these plus the call in flight, never only the latest snapshot.
+    let mut settled_usage = RunningUsage::default();
     for _iteration in 0..max_iterations {
         // Check cancellation first
         if cancel.is_cancelled() {
@@ -2619,6 +2913,7 @@ async fn run_child(
         };
 
         let mut accumulated_text = String::new();
+        let mut call_usage: Option<crate::domain::models::UsageInfo> = None;
         let mut tool_calls: Vec<ToolCallInfo> = Vec::new();
         // Story 20.1d1b: replayed on this subagent's next request, never spooled.
         let mut provider_replay = Vec::new();
@@ -2870,10 +3165,11 @@ async fn run_child(
                     }
                 }
                 StreamChunk::Usage { usage, .. } => {
-                    child_state.update_metrics(|m| {
-                        m.tokens_in = usage.input_tokens;
-                        m.tokens_out = usage.output_tokens;
-                    });
+                    // A snapshot is cumulative within its own call: it replaces the call's
+                    // earlier snapshot, and the totals add every earlier call.
+                    call_usage = Some(usage.clone());
+                    let shown = settled_usage.plus(usage);
+                    child_state.update_metrics(|m| shown.write(m));
                 }
                 StreamChunk::ToolUse { id, name, input } => {
                     tool_calls.push(ToolCallInfo {
@@ -3025,6 +3321,10 @@ async fn run_child(
             .filter(|_| !visit_stream_failed && !cancel.is_cancelled());
 
         child_state.update_metrics(|m| m.turns = m.turns.saturating_add(1));
+        // This call is settled: its last snapshot joins the totals of the calls before it.
+        if let Some(usage) = call_usage.take() {
+            settled_usage = settled_usage.plus(&usage);
+        }
         match stop_reason {
             StopReason::ToolUse => {
                 if tool_calls.is_empty() {
@@ -3873,6 +4173,80 @@ impl ChildVisit {
             // The ledger already settles a failed reply commit as Unknown.
             Err(error) => tracing::debug!(%error, "Local engagement reply not committed"),
         }
+    }
+}
+
+/// The usage a child has accumulated over its finished provider calls.
+#[derive(Clone, Copy, Default)]
+struct RunningUsage {
+    tokens_in: u32,
+    tokens_out: u32,
+    cache_creation: Option<u32>,
+    cache_read: Option<u32>,
+    reasoning: Option<u32>,
+}
+
+impl RunningUsage {
+    /// These totals plus one call's usage snapshot.
+    fn plus(self, call: &crate::domain::models::UsageInfo) -> Self {
+        let add = |a: Option<u32>, b: Option<u32>| match (a, b) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(0).saturating_add(b.unwrap_or(0))),
+        };
+        Self {
+            tokens_in: self.tokens_in.saturating_add(call.input_tokens),
+            tokens_out: self.tokens_out.saturating_add(call.output_tokens),
+            cache_creation: add(self.cache_creation, call.cache_creation_input_tokens),
+            cache_read: add(self.cache_read, call.cache_read_input_tokens),
+            reasoning: add(self.reasoning, call.reasoning_tokens),
+        }
+    }
+
+    fn write(self, metrics: &mut crate::domain::models::AgentMetrics) {
+        metrics.tokens_in = self.tokens_in;
+        metrics.tokens_out = self.tokens_out;
+        metrics.cache_creation_tokens = self.cache_creation;
+        metrics.cache_read_tokens = self.cache_read;
+        metrics.reasoning_tokens = self.reasoning;
+    }
+}
+
+/// Reports a settled delegated child to the work record of the task that delegated it
+/// (Story 24.3). Dropped when the child's run ends, whichever way it ended.
+struct ChildWorkLink {
+    parent: Option<crate::domain::models::CapabilityTokenId>,
+    token: crate::domain::models::CapabilityTokenId,
+    agent_id: String,
+    state: Arc<crate::adapters::subagent::ChildState>,
+}
+
+impl Drop for ChildWorkLink {
+    fn drop(&mut self) {
+        let Some(parent) = self.parent else { return };
+        let outcome = match *self.state.status.borrow() {
+            NodeState::Completed => crate::domain::models::work_record::ChildOutcome::Completed,
+            NodeState::Failed => crate::domain::models::work_record::ChildOutcome::Failed,
+            NodeState::Cancelled => crate::domain::models::work_record::ChildOutcome::Cancelled,
+            _ => return,
+        };
+        let m = self.state.current_metrics();
+        crate::domain::ports::settle_child(
+            &parent,
+            crate::domain::ports::ChildSettlement {
+                child_id: self.agent_id.clone(),
+                token: self.token,
+                outcome,
+                model: m.effective_model,
+                usage: crate::domain::models::TokenUsage {
+                    tokens_in: m.tokens_in,
+                    tokens_out: m.tokens_out,
+                    parent_ctx: 0,
+                    cache_creation_tokens: m.cache_creation_tokens,
+                    cache_read_tokens: m.cache_read_tokens,
+                    reasoning_tokens: m.reasoning_tokens,
+                },
+            },
+        );
     }
 }
 
@@ -4862,8 +5236,20 @@ mod tests {
     }
 
     async fn make_usage_runner() -> (InProcessSubagentRunner, tempfile::TempDir) {
+        let (runner, tmp, _) =
+            make_usage_runner_with(Arc::new(UsageOnceProvider) as Arc<dyn StreamingProvider>).await;
+        (runner, tmp)
+    }
+
+    /// The runner of `provider`, and the id of the root token its children are delegated from.
+    async fn make_usage_runner_with(
+        provider: Arc<dyn StreamingProvider>,
+    ) -> (
+        InProcessSubagentRunner,
+        tempfile::TempDir,
+        crate::domain::models::CapabilityTokenId,
+    ) {
         let tmp = tempfile::tempdir().unwrap();
-        let provider = Arc::new(UsageOnceProvider) as Arc<dyn StreamingProvider>;
         let storage = Arc::new(FileSystemStorage::new(tmp.path().to_path_buf()))
             as Arc<dyn crate::domain::ports::StoragePort>;
         let security = Arc::new(SecurityAdapter::new(PathBuf::from(".")))
@@ -4902,9 +5288,9 @@ mod tests {
             parent_sandbox,
             spool,
             authority,
-            root_authority,
+            root_authority.clone(),
         );
-        (runner, tmp)
+        (runner, tmp, root_authority.id)
     }
 
     #[tokio::test]
@@ -5711,6 +6097,169 @@ mod tests {
         assert_eq!(entries.len(), 1);
 
         handle.cancel.cancel();
+    }
+
+    /// Two provider calls: the first reports two cumulative snapshots and asks for a tool, the
+    /// second reports its own usage.
+    struct TwoCallUsageProvider(std::sync::atomic::AtomicU32);
+
+    #[async_trait::async_trait]
+    impl StreamingProvider for TwoCallUsageProvider {
+        async fn stream_completion(
+            &self,
+            _messages: Vec<Message>,
+            _options: CompletionOptions,
+        ) -> Result<BoxStream<'static, StreamChunk>, crate::domain::errors::ProviderError> {
+            let usage = |input, output, cache| StreamChunk::Usage {
+                usage: crate::domain::models::UsageInfo {
+                    input_tokens: input,
+                    output_tokens: output,
+                    cache_creation_input_tokens: cache,
+                    cache_read_input_tokens: None,
+                    reasoning_tokens: None,
+                    counters_observed: true,
+                },
+                session_id: None,
+            };
+            let chunks = if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                vec![
+                    usage(3, 4, Some(1)),
+                    usage(5, 7, Some(2)),
+                    StreamChunk::ToolUse {
+                        id: "probe".into(),
+                        name: "Read".into(),
+                        input: serde_json::json!({"file_path": "no-such-file-24-3.txt"}),
+                    },
+                    StreamChunk::TurnComplete {
+                        stop_reason: crate::domain::models::StopReason::ToolUse,
+                        explicit_terminal: true,
+                    },
+                ]
+            } else {
+                vec![
+                    usage(11, 13, None),
+                    StreamChunk::Text {
+                        content: "done".into(),
+                        parent_tool_use_id: None,
+                    },
+                    StreamChunk::TurnComplete {
+                        stop_reason: crate::domain::models::StopReason::EndTurn,
+                        explicit_terminal: true,
+                    },
+                ]
+            };
+            Ok(Box::pin(futures::stream::iter(chunks)))
+        }
+        async fn abort(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        fn provider_id(&self) -> String {
+            "two-call-usage".into()
+        }
+        fn list_models(&self) -> Vec<ModelDescriptor> {
+            vec![]
+        }
+        async fn health_check(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        async fn connectivity_probe(
+            &self,
+        ) -> Result<crate::domain::ports::ProbeOutcome, crate::domain::errors::ProviderError>
+        {
+            Ok(crate::domain::ports::ProbeOutcome {
+                latency: std::time::Duration::ZERO,
+            })
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct CapturedChildren(parking_lot::Mutex<Vec<crate::domain::ports::ChildSettlement>>); // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: test recorder, never held across an await. Story 24.3.
+
+    impl crate::domain::ports::WorkEvents for CapturedChildren {
+        fn hook(
+            &self,
+            _: crate::domain::models::hooks::HookPhase,
+            _: &crate::domain::models::hooks::HookOutcome,
+            _: Option<&str>,
+        ) {
+        }
+        fn decision(
+            &self,
+            _: &str,
+            _: crate::domain::models::ToolRisk,
+            _: &crate::domain::models::ApprovalOutcome,
+            _: crate::domain::models::PermissionResolution,
+            _: Option<&crate::domain::models::work_record::ChannelRef>,
+        ) {
+        }
+        fn child(&self, child: crate::domain::ports::ChildSettlement) {
+            self.0.lock().push(child);
+        }
+        fn limit(&self, _: bool) {}
+    }
+
+    /// AC6: a child that makes two provider calls reports the usage of both (a call's last
+    /// snapshot, summed over calls), to the panel and to the task's record, not the last
+    /// snapshot alone.
+    #[tokio::test]
+    async fn a_child_with_two_provider_calls_reports_the_sum_not_the_last_call() {
+        let (runner, _tmp, root) = make_usage_runner_with(Arc::new(TwoCallUsageProvider(
+            std::sync::atomic::AtomicU32::new(0),
+        )))
+        .await;
+        let captured = Arc::new(CapturedChildren::default());
+        let events: Arc<dyn crate::domain::ports::WorkEvents> = captured.clone();
+        crate::domain::ports::register_task_token(root, &events);
+        let spec = AgentLaunchSpec {
+            prompt: String::from("hello"),
+            effective_model: String::from("test-model"),
+            tier: crate::domain::models::ModelTier::CheapAgentic,
+            tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
+            parent_ctx_tokens: 0,
+            sandbox_override: None,
+            parent_trace: None,
+            isolated: false,
+            delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
+            inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
+            effort: None,
+        };
+        let handle = runner
+            .launch(
+                spec,
+                CancellationToken::new(),
+                None,
+                crate::domain::models::AgentId::new(),
+            )
+            .await
+            .unwrap();
+        let settled = tokio::time::timeout(tokio::time::Duration::from_secs(5), async {
+            loop {
+                // Other tests' children share the root token: only this child's settlement.
+                if let Some(child) = captured
+                    .0
+                    .lock()
+                    .iter()
+                    .find(|c| c.child_id == handle.agent_id.as_str())
+                    .cloned()
+                {
+                    return child;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the child settled into its parent task");
+        crate::domain::ports::unregister_task_token(&root);
+        // Call one ends at its last snapshot (5, 7, cache 2); call two adds (11, 13).
+        assert_eq!(
+            (settled.usage.tokens_in, settled.usage.tokens_out),
+            (16, 20),
+            "{settled:?}"
+        );
+        assert_eq!(settled.usage.cache_creation_tokens, Some(2));
+        drop(handle);
     }
 
     #[tokio::test]
@@ -6973,6 +7522,9 @@ mod tests {
         ) -> Result<TaskHandle, SubagentError> {
             let parent_id = parent.map(|handle| handle.agent_id.clone());
             let handle = match spec.delegation {
+                DelegationProfile::External { .. } => {
+                    panic!("the nested test runner never launches an external agent")
+                }
                 DelegationProfile::Coordinator { .. } => {
                     let handle = self
                         .coordinator
@@ -9305,6 +9857,7 @@ mod tests {
             wait_policy: crate::domain::models::WaitPolicy::All,
             concurrency: 1,
             session_id: None,
+            groups: Vec::new(),
         }
     }
 
@@ -9943,7 +10496,8 @@ mod tests {
             crate::domain::models::orchestration::SpokeRole::Coordinator {
                 grandchildren, ..
             } => grandchildren[0].id.clone(),
-            crate::domain::models::orchestration::SpokeRole::Leaf => {
+            crate::domain::models::orchestration::SpokeRole::Leaf
+            | crate::domain::models::orchestration::SpokeRole::External { .. } => {
                 panic!("front-door fixture must contain a coordinator")
             }
         };
@@ -11036,6 +11590,7 @@ mod tests {
                     wait_policy: crate::domain::models::WaitPolicy::All,
                     concurrency: 2,
                     session_id: None,
+                    groups: Vec::new(),
                 };
                 crate::infrastructure::runtime::event_loop::spawn_wave_run(
                     executor as Arc<dyn crate::domain::ports::Orchestrator>,
@@ -11438,6 +11993,7 @@ mod tests {
                     wait_policy: crate::domain::models::WaitPolicy::All,
                     concurrency: 2,
                     session_id: None,
+                    groups: Vec::new(),
                 };
                 crate::infrastructure::runtime::event_loop::spawn_wave_run(
                     executor as Arc<dyn crate::domain::ports::Orchestrator>,
@@ -13033,6 +13589,7 @@ mod tests {
             wait_policy: crate::domain::models::WaitPolicy::All,
             concurrency: 1,
             session_id: None,
+            groups: Vec::new(),
         };
         let run = executor
             .run_fork_join_run(request, CancellationToken::new(), None)

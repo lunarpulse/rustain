@@ -1,0 +1,24 @@
+
+[terminal] Assistant:  [agent-composed]
+┆ [auto-sent]  [✗] Retract
+Received. Reviewing. Open: /team view ri_lQRmHTdInx8xIBfCdqrYWZjX_ET3BofA
+
+
+
+│ ⚠ ← inbound ✓ accepted via A2A · peer│
+│   1220f7037bc5420573c31e070ef5fbe2049971e865ad25858545af135d239899e377 ·│
+│   task rustain-1797704108512597808-eafd754d62fd7fde · task accepted and│
+│ ⚠ ← inbound ✓ accepted via A2A · peer│
+│   1220f7037bc5420573c31e070ef5fbe2049971e865ad25858545af135d239899e377 ·│
+│   task rustain-1797704119593245285-5ba0e7abdbf5e5e5 · task accepted and│
+│ ⚠ ← inbound ✓ accepted via A2A · peer│
+│   12205bd2c8e320f813036c54f18c0490654a3a8761f22c8c2769cb9c6ea21ebf5430 ·│
+│   task rustain-1797704173720045194-b4e32048710fafe6 · task accepted and│
+│ ⚠ ← inbound ✓ accepted via A2A · peer│
+│   1220ba8829f3c138238290d47d1c2932bf80caa1df175e45d02ddaf99ed610f66c31 ·│
+│   task rustain-1797704245350107778-2beea2cc722f5b04 · task accepted and│
+^X l Messages
+ (daemon) │ attached │ Normal │ ↑30 ↓22 │ Ready      ^X d detach log: 20 ^X menu
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
