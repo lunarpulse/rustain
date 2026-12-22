@@ -82,6 +82,7 @@ pub mod template;
 pub mod tls_provider;
 pub mod tool_exposure;
 pub mod toolset_adapter;
+pub mod try_pack;
 pub mod tui;
 #[cfg(feature = "web-fetch")]
 mod web_fetch;
