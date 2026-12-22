@@ -181,6 +181,9 @@ impl AskExecution {
 
     fn publish(&mut self, stop: Option<AskStop>) -> bool {
         if let Some(stop) = stop {
+            if let Some(events) = crate::domain::ports::work_events() {
+                events.limit(stop.reason == AskLimitReason::MaxTurns);
+            }
             if let Some(tx) = self.stop_tx.take() {
                 let _ = tx.send(stop);
             }

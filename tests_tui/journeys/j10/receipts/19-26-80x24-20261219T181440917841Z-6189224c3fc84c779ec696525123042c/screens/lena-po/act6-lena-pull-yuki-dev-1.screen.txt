@@ -1,0 +1,24 @@
+┌Thread · sent · yuki-dev──────────────────────────────────────────────────────┐
+│thread · yuki-dev · ri_m_DP1MSulMJTMsYPCz_no64-nO-Hmxc_                       │
+│  you       ri_m_DP1MSulMJTMsYPCz_no64-nO-Hmxc_                               │
+│      J10-URGENT PAY-8 moves from tom-dev to yuki-dev now; urgent.            │
+│                                                                              │
+│  yuki-dev  rr_0t7LCzP9izQ9YszJ_CX-zaq1NSc826Sj [verdict: accept]             │
+│      Accepted.                                                               │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│  [x] Retract                                                                 │
+│  [c] Copy  [/] Search  [v] Source  [PgUp/PgDn] Scroll  [Esc] Close           │
+└──────────────────────────────────────────────────────────────────────────────┘
+^X l Messages
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready                          log: 37
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

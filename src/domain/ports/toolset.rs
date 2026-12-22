@@ -25,6 +25,23 @@ use crate::domain::models::{ToolDefinition, ToolResult};
 // 2026-05-21 — Story 9.3b added `describe() -> Vec<ToolDescriptor>` sibling to
 // `available_tools()`. Default returns `Vec::new()` so existing implementors
 // compile unchanged.
+/// The tool-call error text of a command whose process group could not be proved empty.
+pub const CONTAINMENT_UNPROVED: &str = "containment-unproved";
+
+/// Host-constructed ceilings of a delegated command (Story 24.5). They travel as an argument
+/// of [`ToolSetPort::execute_confined_command`], never inside a tool call's JSON, so a model
+/// cannot supply them.
+#[derive(Clone, Debug, Default)]
+pub struct CommandCeilings {
+    /// Exactly these variables; nothing of the host's environment.
+    pub env: Vec<(String, String)>,
+    /// The most output bytes retained (and the most any single read holds).
+    pub output_cap: usize,
+    /// Fixture-only: report the command's group as still present after the stop.
+    #[cfg(feature = "test-acp-fixture")]
+    pub inject_group_present: bool,
+}
+
 #[async_trait]
 pub trait ToolSetPort: Send + Sync {
     fn available_tools(&self) -> Vec<ToolDefinition>;
@@ -144,6 +161,20 @@ pub trait ToolSetPort: Send + Sync {
     ) -> Result<ToolResult, ToolError> {
         self.execute_with_id(tool_name, tool_use_id, input, cancel, progress_tx)
             .await
+    }
+
+    /// Run `Bash` under host-set ceilings. A tool set that cannot confine a command refuses.
+    async fn execute_confined_command(
+        &self,
+        _tool_use_id: &str,
+        _input: serde_json::Value,
+        _cancel: CancellationToken,
+        _progress_tx: Option<mpsc::UnboundedSender<ToolProgressEvent>>,
+        _ceilings: &CommandCeilings,
+    ) -> Result<ToolResult, ToolError> {
+        Err(ToolError::ExecutionFailed(
+            "this tool set cannot confine a delegated command".into(),
+        ))
     }
 
     /// Publish one executed call's outcome: the scheduler hands every result through here

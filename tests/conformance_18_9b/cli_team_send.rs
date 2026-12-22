@@ -17,6 +17,9 @@ struct Workspace {
 }
 impl Workspace {
     fn new(host: &ObservedHost) -> Self {
+        Self::for_url(host.peer("lena-po").url.expose_url())
+    }
+    fn for_url(url: &str) -> Self {
         let this = Self {
             workspace: tempfile::tempdir().unwrap(),
             data: tempfile::tempdir_in(env!("HOME")).unwrap(),
@@ -26,7 +29,7 @@ impl Workspace {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("a2a.json"),
-            serde_json::json!({"agents":{"lena-po":{"url":host.peer("lena-po").url}}}).to_string(),
+            serde_json::json!({"agents":{"lena-po":{"url":url}}}).to_string(),
         )
         .unwrap();
         this
@@ -112,6 +115,105 @@ impl Workspace {
             })
             .collect()
     }
+}
+
+/// DF-18-9 AC1 — the peer starts after the daemon. The configured address is
+/// a bound, non-listening socket, so the daemon's boot discovery is refused at
+/// connect; the real host then starts on that very socket. Same daemon process
+/// throughout; one ordinary `team send`; exactly one matching POST.
+#[tokio::test]
+async fn df189_peer_started_after_the_daemon_receives_one_send_without_restart() {
+    use rustain::adapters::daemon::protocol::DaemonFrame;
+    use rustain::infrastructure::runtime::event_bus::RawEventKind;
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let authority = socket.local_addr().unwrap();
+    let workspace = Workspace::for_url(&format!("http://{authority}/"));
+    let log_dir = tempfile::tempdir().unwrap();
+
+    let mut daemon = workspace
+        .command()
+        .env("RUSTAIN_LOG_PATH", log_dir.path().join("rustain.log"))
+        // An inherited RUST_LOG would override the level and could hide the WARN.
+        .env("RUST_LOG", "rustain=warn")
+        .args(["daemon", "start", "--foreground"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = daemon.id();
+    let boot_refused = || {
+        std::fs::read_dir(log_dir.path())
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+            .any(|log| log.contains("AgentCard refresh failed"))
+    };
+    tokio::time::timeout(FIXTURE_TIMEOUT, async {
+        loop {
+            assert!(daemon.try_wait().unwrap().is_none(), "daemon exited");
+            if tokio::net::UnixStream::connect(workspace.socket())
+                .await
+                .is_ok()
+                && boot_refused()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("daemon socket and refused boot discovery");
+
+    // Attached before the peer exists, so the catalog notification cannot be missed.
+    let mut reader = AttachedClient::attach_without_proposals(
+        &workspace.socket(),
+        ConnectionTier::TrustedLocal,
+        true,
+    )
+    .await;
+    let host = ObservedHost::start_on(
+        socket.listen(1024).unwrap(),
+        A2aAdmissionPolicy::Allow,
+        ResponseMode::NotifyAndWait,
+    )
+    .await;
+    reader
+        .wait_for(|frame| {
+            matches!(
+                frame,
+                DaemonFrame::Event(event)
+                    if matches!(&event.kind, RawEventKind::A2aCatalogChanged { peer_id, .. } if peer_id == "lena-po")
+            )
+        })
+        .await;
+    reader.detach().await;
+    let seen = host.counts();
+    assert!(seen.get >= 1, "the host served the recovery card GET");
+    assert_eq!(seen.post, 0, "recovery sends nothing");
+    host.reset_counts();
+
+    let body = "df189 unique body";
+    let output = workspace.run(&["team", "send", "lena-po", body]).await;
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows = render_team_send_rows(&[TeamSendRow {
+        alias: "lena-po".into(),
+        outcome: Some(RecipientOutcome::Delivered),
+        message_type: rustain::domain::models::SemanticMessageType::Unknown,
+    }]);
+    assert!(stdout.ends_with(&format!("{rows}\n")), "{stdout}");
+    assert_eq!(
+        host.counts(),
+        HttpCounts { get: 0, post: 1 },
+        "the send itself neither rediscovers nor repeats"
+    );
+    let post: serde_json::Value = serde_json::from_slice(host.posts()[0].body()).unwrap();
+    assert_eq!(post["params"]["message"]["parts"][0]["text"], body);
+    assert_eq!(daemon.id(), pid, "the same daemon child throughout");
+    assert!(daemon.try_wait().unwrap().is_none());
+    daemon.kill().await.unwrap();
+    daemon.wait().await.unwrap();
+    host.stop().await;
 }
 
 #[tokio::test]

@@ -1,0 +1,1667 @@
+{
+ "lena-po": [
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 1
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 2
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 3
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 4
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 5
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 6
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 7
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 8
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 9
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 10
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 11
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 12
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 13
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "8fa04f31ac05b5665320077c451956352b1f7abc49ad4939945e7b87bcfd3a34",
+   "message_id": "rustain-1797704167032974554-b761fccf866a318d",
+   "text_sha256": [
+    "182b19d4b962c71ba988ddbf8ebf2adf1fdf51987897f24e938ee9db3d9b8fb8"
+   ],
+   "text_bytes": [
+    175
+   ],
+   "message_type": "architecture_update",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization"
+   ],
+   "sequence": 14
+  }
+ ],
+ "marcus-arch": [
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 1
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 2
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 3
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 4
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 5
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 6
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 7
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 8
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 9
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 10
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 11
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 12
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 13
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 14
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "a13ecb8e677c82d1460fefe5b6120babac3cd9b7b2253195d26770caa39749bb",
+   "message_id": "rustain-1797704108512216736-f6de6c2e4a870b8c",
+   "text_sha256": [
+    "339d37269597c94940f7529e7d679d3707b46bf27a9a40d4950991bc119d9dc4"
+   ],
+   "text_bytes": [
+    280
+   ],
+   "message_type": "story_assignment",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization"
+   ],
+   "sequence": 15
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 16
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "c0b27a516009d7d75eeb90843cc14aab3d067c31a96f8c411c00dd28618ab13c",
+   "message_id": "rustain-1797704153308987446-6eeec2ada775ca97",
+   "text_sha256": [
+    "0531e7a5d42331136faf277fc166777f0fd53a530218a14d479dd42e940b630c"
+   ],
+   "text_bytes": [
+    135
+   ],
+   "message_type": "consultation",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization"
+   ],
+   "sequence": 17
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 18
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/thread",
+   "request_sha256": "382d6b551011d78deb5baab9037cf00c79c9027697b7ccb613d35cd26046746d",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 19
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 20
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/thread",
+   "request_sha256": "382d6b551011d78deb5baab9037cf00c79c9027697b7ccb613d35cd26046746d",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 21
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "430189293a154ec194d6baa4a58275e332dfca21fc46181ac91fba5c24a8c47c",
+   "message_id": "rustain-1797704200470321532-1fe1ea043419de75",
+   "text_sha256": [
+    "fd1795fc4fed5885f2dc0e0b480901589e6e0da8890305264c2f09fd2367c7a1"
+   ],
+   "text_bytes": [
+    129
+   ],
+   "message_type": "consultation",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization"
+   ],
+   "sequence": 22
+  }
+ ],
+ "jun-dev": [
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 1
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 2
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 3
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 4
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 5
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 6
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 7
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "ecce9e585639ff7ac3a7b2170a418813f19286589cc2ac292b17681b494df43b",
+   "message_id": "rustain-1797704108512428642-df64ee3a7dad3df3",
+   "text_sha256": [
+    "339d37269597c94940f7529e7d679d3707b46bf27a9a40d4950991bc119d9dc4"
+   ],
+   "text_bytes": [
+    280
+   ],
+   "message_type": "story_assignment",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization"
+   ],
+   "sequence": 8
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "d7e663d86bda96527929ff1ca366d13ededa63049c9116aeaceefdf76139e173",
+   "message_id": "rustain-1797704119593044069-a6a0d68abe17a394",
+   "text_sha256": [
+    "d0c69bc32f560043fa37b40b62a138c099349c28a4e4eb30ccb0e746307fae12"
+   ],
+   "text_bytes": [
+    67
+   ],
+   "message_type": "story_assignment",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization",
+    "x-rustain-stories"
+   ],
+   "sequence": 9
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 10
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "ac8a5bfe254267b8342ec4b8b020c1edb7d39573defe71a8fbd72bbd4f8da12d",
+   "message_id": "rustain-1797704167033194034-d230e74c6af2fe12",
+   "text_sha256": [
+    "182b19d4b962c71ba988ddbf8ebf2adf1fdf51987897f24e938ee9db3d9b8fb8"
+   ],
+   "text_bytes": [
+    175
+   ],
+   "message_type": "architecture_update",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization"
+   ],
+   "sequence": 11
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "554de5ca91170803ed8743c7d8eeec4f6ad775305db40fe658432fa61fa36066",
+   "message_id": "rustain-1797704173719805857-60efebe0a6ea60e5",
+   "text_sha256": [
+    "b3108e472ef407712d38b4214d2f18db534f37e2cdfda9ff768943fe9964fb43"
+   ],
+   "text_bytes": [
+    74
+   ],
+   "message_type": "design_update",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-selected-for",
+    "x-rustain-send-authorization"
+   ],
+   "sequence": 12
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "a45a7072c2fecf1645d2bf72d3e4fbbf9b490c865bdf0f5c0e79d270ff9c6da1",
+   "message_id": "rustain-1797704219388595623-6dde0146b713f70a",
+   "text_sha256": [
+    "0c6b6b26d0f32a5942964459bb45107ae57d2079881e8544978fe47738f152f5"
+   ],
+   "text_bytes": [
+    57
+   ],
+   "message_type": "status_request",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization"
+   ],
+   "sequence": 13
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 14
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 15
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/thread",
+   "request_sha256": "eb0636e118fa4abc5daf3b2eb896ed40a2e1f6f2013c9bc178ca9379ba82631d",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 16
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "c4daa6c65e2fda8832874caeeedab100f4cd181966dd3ab867106333af179ec6",
+   "message_id": "rustain-1797704270067276669-7fea24abcb4fa6ec",
+   "text_sha256": [
+    "9376d779bf9c9944a0559628357260781d65918b8a915cb836b697bb9dc05c26"
+   ],
+   "text_bytes": [
+    51
+   ],
+   "message_type": "scope_change",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization",
+    "x-rustain-stories"
+   ],
+   "sequence": 17
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "2a89bc733c4705226308dd0f27ab89ea81a5d81e1693642b51755c89d50917d3",
+   "message_id": "rustain-1797704284571636356-7577ff5e31c4937a",
+   "text_sha256": [
+    "326da2bc46ef8c3717464f95782f5450f5ccc32765acf85b532133886abc921b"
+   ],
+   "text_bytes": [
+    71
+   ],
+   "message_type": "design_update",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization"
+   ],
+   "sequence": 18
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "3cd834e5a9860661bf304e62bdababe60cfa3409f0f15d70e3d9326283b18dc8",
+   "message_id": "rustain-1797704306274386309-641e071059984ec6",
+   "text_sha256": [
+    "2e532aef6c144de80d1ef7c0335d3575dda4bd7a18891cdb88b4333c03720ab4"
+   ],
+   "text_bytes": [
+    82
+   ],
+   "message_type": "retro_request",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization"
+   ],
+   "sequence": 19
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 20
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 21
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/thread",
+   "request_sha256": "e8e0609aaeb16a92fc9098eeb3587662141b9811dbf0c9392af734be2cfeb053",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 22
+  }
+ ],
+ "aisha-dev": [
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 1
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 2
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 3
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 4
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 5
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 6
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 7
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 8
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "2ddabdbd57ea688741c58eec7e2980f5479db7141e7a178d17395664e8bd9da5",
+   "message_id": "rustain-1797704108512516586-0aa5d044cf30222c",
+   "text_sha256": [
+    "339d37269597c94940f7529e7d679d3707b46bf27a9a40d4950991bc119d9dc4"
+   ],
+   "text_bytes": [
+    280
+   ],
+   "message_type": "story_assignment",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization"
+   ],
+   "sequence": 9
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "fb00c1e7043e55696d328c6f1f01a598a70b706ea8ebd61856b8cafeb3993b81",
+   "message_id": "rustain-1797704119593540718-1c84714eca1a659a",
+   "text_sha256": [
+    "d0c69bc32f560043fa37b40b62a138c099349c28a4e4eb30ccb0e746307fae12"
+   ],
+   "text_bytes": [
+    67
+   ],
+   "message_type": "story_assignment",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization",
+    "x-rustain-stories"
+   ],
+   "sequence": 10
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 11
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "9e42bc9d23a3be2a71cecd2e3c33e8e4b50828d1ee2a5347f210fdd735c8ecbc",
+   "message_id": "rustain-1797704167033270698-9a499b77751fdb53",
+   "text_sha256": [
+    "182b19d4b962c71ba988ddbf8ebf2adf1fdf51987897f24e938ee9db3d9b8fb8"
+   ],
+   "text_bytes": [
+    175
+   ],
+   "message_type": "architecture_update",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization"
+   ],
+   "sequence": 12
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "e953337d80bf04b093676573c62b1e8c1e299196e3d6aa8796b9c5a0f6174c50",
+   "message_id": "rustain-1797704219388868303-c534438bc7bc9560",
+   "text_sha256": [
+    "0c6b6b26d0f32a5942964459bb45107ae57d2079881e8544978fe47738f152f5"
+   ],
+   "text_bytes": [
+    57
+   ],
+   "message_type": "status_request",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization"
+   ],
+   "sequence": 13
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 14
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 15
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/thread",
+   "request_sha256": "941385b2a7d741ee6d88fd024603e00d9b694d933b7bdc8cff125abade9db60c",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 16
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "6a309c9cb35f1c6ecffce2931111593f4253c8805966c54cb4320901f82a1f87",
+   "message_id": "rustain-1797704284571928081-c5964b3f12896755",
+   "text_sha256": [
+    "326da2bc46ef8c3717464f95782f5450f5ccc32765acf85b532133886abc921b"
+   ],
+   "text_bytes": [
+    71
+   ],
+   "message_type": "design_update",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization"
+   ],
+   "sequence": 17
+  }
+ ],
+ "tom-dev": [
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 1
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 2
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 3
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 4
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 5
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 6
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 7
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 8
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 9
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "88220f23367984fed6134aaabaa464eb7f4243d5acd7e822a83f0be20a054716",
+   "message_id": "rustain-1797704108512597808-eafd754d62fd7fde",
+   "text_sha256": [
+    "339d37269597c94940f7529e7d679d3707b46bf27a9a40d4950991bc119d9dc4"
+   ],
+   "text_bytes": [
+    280
+   ],
+   "message_type": "story_assignment",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization"
+   ],
+   "sequence": 10
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "ffe777942513cf92510aa224cf15d5a0eb556d9f9c19ce614e82dc0c72dc371d",
+   "message_id": "rustain-1797704119593245285-5ba0e7abdbf5e5e5",
+   "text_sha256": [
+    "d0c69bc32f560043fa37b40b62a138c099349c28a4e4eb30ccb0e746307fae12"
+   ],
+   "text_bytes": [
+    67
+   ],
+   "message_type": "story_assignment",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization",
+    "x-rustain-stories"
+   ],
+   "sequence": 11
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 12
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "5bdc858d713a327b1450390ac6f994a7a11212df66a902e5ff5b0d922402d43a",
+   "message_id": "rustain-1797704173720045194-b4e32048710fafe6",
+   "text_sha256": [
+    "b3108e472ef407712d38b4214d2f18db534f37e2cdfda9ff768943fe9964fb43"
+   ],
+   "text_bytes": [
+    74
+   ],
+   "message_type": "design_update",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-selected-for",
+    "x-rustain-send-authorization"
+   ],
+   "sequence": 13
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "2f1f502753454b1c0410dcad4b71f8734a2d9d659fb06576fef8a4fd6e21462a",
+   "message_id": "rustain-1797704245350107778-2beea2cc722f5b04",
+   "text_sha256": [
+    "4d11adbaab1764e117528b4bb413da05fc48d4ca2567bc9cd041759f2f412f58"
+   ],
+   "text_bytes": [
+    103
+   ],
+   "message_type": "bug_report",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization"
+   ],
+   "sequence": 14
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 15
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/thread",
+   "request_sha256": "786068c35ceb32e72a4b15c68f352369eefcff320319a7500f1cc36938011951",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 16
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 17
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/retract",
+   "request_sha256": "e712ff6f0ba7157132141e2d56e01f897518e9c5c74987ee35be5574c8ab6320",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 18
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "11ebedb80caf5393d76f81d8e8547c05ea544ac0926c0232994254f7b44c6841",
+   "message_id": "rustain-1797704251550009223-f01b02e884cab762",
+   "text_sha256": [
+    "4a0826bf69aa9e1f16ad082765c0eb35a4968ad877413eff0c27d6b28b04e782"
+   ],
+   "text_bytes": [
+    60
+   ],
+   "message_type": "story_assignment",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization",
+    "x-rustain-stories"
+   ],
+   "sequence": 19
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 20
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 21
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/thread",
+   "request_sha256": "9b8e2c872337d79b0ac29879e2ca9b506ed62c8871ea4c1d9c6e6411d42d45cf",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 22
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "b28544a414d342b49346b76b73465534722aa2e6f400f77fa4dcd732cd74d0f5",
+   "message_id": "rustain-1797704284571839165-b087d487db336045",
+   "text_sha256": [
+    "326da2bc46ef8c3717464f95782f5450f5ccc32765acf85b532133886abc921b"
+   ],
+   "text_bytes": [
+    71
+   ],
+   "message_type": "design_update",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization"
+   ],
+   "sequence": 23
+  }
+ ],
+ "yuki-dev": [
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 1
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 2
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 3
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 4
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 5
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 6
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 7
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 8
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 9
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 10
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "217d405657789d1d210f66ab8c153c9be8a0810b226c8b1a601554ae062da8ca",
+   "message_id": "rustain-1797704108512676596-575fcb8b934375ca",
+   "text_sha256": [
+    "339d37269597c94940f7529e7d679d3707b46bf27a9a40d4950991bc119d9dc4"
+   ],
+   "text_bytes": [
+    280
+   ],
+   "message_type": "story_assignment",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization"
+   ],
+   "sequence": 11
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "18450f6a478db851cd0ff3784145e3adebb5e776b98781999778d7574b6946a8",
+   "message_id": "rustain-1797704119593352396-505ee2f88dd83ee3",
+   "text_sha256": [
+    "d0c69bc32f560043fa37b40b62a138c099349c28a4e4eb30ccb0e746307fae12"
+   ],
+   "text_bytes": [
+    67
+   ],
+   "message_type": "story_assignment",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization",
+    "x-rustain-stories"
+   ],
+   "sequence": 12
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 13
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "e936c18544575cb3b4efd659d60c1d3e7dc3d8c5651454a659f6b3ea5ab9364d",
+   "message_id": "rustain-1797704219388783324-f0936e546310d640",
+   "text_sha256": [
+    "0c6b6b26d0f32a5942964459bb45107ae57d2079881e8544978fe47738f152f5"
+   ],
+   "text_bytes": [
+    57
+   ],
+   "message_type": "status_request",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization"
+   ],
+   "sequence": 14
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 15
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 16
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/thread",
+   "request_sha256": "2546a1b7f214dc100553b85f05320a64d9deeaee4cee9430c50570184fa71c0e",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 17
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "2ba070ed15621de50a700798c3c2c8dd70bf8289428aa6d4d678ac6e6314a042",
+   "message_id": "rustain-1797704251549860184-801d5fe92b7c63d1",
+   "text_sha256": [
+    "4a0826bf69aa9e1f16ad082765c0eb35a4968ad877413eff0c27d6b28b04e782"
+   ],
+   "text_bytes": [
+    60
+   ],
+   "message_type": "story_assignment",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization",
+    "x-rustain-stories"
+   ],
+   "sequence": 18
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 19
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 20
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/thread",
+   "request_sha256": "e44c50dd9a5f87fb18d6846d4fa93275197e3c8815e4ce89a4ac2678c87fc0a8",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 21
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "feb2ebc9581c12ba3e121fb637e537028979067b577a1988225b55cab35a3af0",
+   "message_id": "rustain-1797704306274616389-d4573ecb3c743b48",
+   "text_sha256": [
+    "2e532aef6c144de80d1ef7c0335d3575dda4bd7a18891cdb88b4333c03720ab4"
+   ],
+   "text_bytes": [
+    82
+   ],
+   "message_type": "retro_request",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization"
+   ],
+   "sequence": 22
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 23
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 24
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/thread",
+   "request_sha256": "3da2522c7e9b641295ceb654f481e096a838e0cacc356585415e3d90e3c774d0",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 25
+  }
+ ],
+ "nina-ux": [
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 1
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 2
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 3
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 4
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 5
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 6
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 7
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 8
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 9
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 10
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 11
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "edc0703ac858af141b73419b32a6404fc3070583a267745dd66927b2058df455",
+   "message_id": "rustain-1797704108512753730-fab18937fec6d2e8",
+   "text_sha256": [
+    "339d37269597c94940f7529e7d679d3707b46bf27a9a40d4950991bc119d9dc4"
+   ],
+   "text_bytes": [
+    280
+   ],
+   "message_type": "story_assignment",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization"
+   ],
+   "sequence": 12
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "1646a235995a85afd6d7ae2169fcfb83905c298494bda03a3016ed8c87f95af9",
+   "message_id": "rustain-1797704119593640023-12f4cd8709a637ea",
+   "text_sha256": [
+    "d0c69bc32f560043fa37b40b62a138c099349c28a4e4eb30ccb0e746307fae12"
+   ],
+   "text_bytes": [
+    67
+   ],
+   "message_type": "story_assignment",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization",
+    "x-rustain-stories"
+   ],
+   "sequence": 13
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 14
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "3de7edd4b919a5d86a0080275a6c30ad52d3e6daa80c042be7c313b16a7f4106",
+   "message_id": "rustain-1797704306274716526-464524e9ca63b943",
+   "text_sha256": [
+    "2e532aef6c144de80d1ef7c0335d3575dda4bd7a18891cdb88b4333c03720ab4"
+   ],
+   "text_bytes": [
+    82
+   ],
+   "message_type": "retro_request",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization"
+   ],
+   "sequence": 15
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 16
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 17
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/thread",
+   "request_sha256": "5d011f332d513e57c6764d955ebceed43f3e821e551fecdd67694176fc314f64",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 18
+  }
+ ],
+ "sami-qa": [
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 1
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 2
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 3
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 4
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 5
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 6
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 7
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 8
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 9
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 10
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 11
+  },
+  {
+   "method": "GET",
+   "path": "/.well-known/agent-card.json",
+   "sequence": 12
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "bbcba917a59cadfe231106e7b67077f63cabc6e53ea23684005a404d354f2c43",
+   "message_id": "rustain-1797704108512830794-95f74f37952b7aa5",
+   "text_sha256": [
+    "339d37269597c94940f7529e7d679d3707b46bf27a9a40d4950991bc119d9dc4"
+   ],
+   "text_bytes": [
+    280
+   ],
+   "message_type": "story_assignment",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization"
+   ],
+   "sequence": 13
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "2d2df977a3b4b2cc5408bd8dc757f84ae9cd11a27df03589507f93b455139821",
+   "message_id": "rustain-1797704119593735893-60880cc65680ca1e",
+   "text_sha256": [
+    "d0c69bc32f560043fa37b40b62a138c099349c28a4e4eb30ccb0e746307fae12"
+   ],
+   "text_bytes": [
+    67
+   ],
+   "message_type": "story_assignment",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization",
+    "x-rustain-stories"
+   ],
+   "sequence": 14
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 15
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "message/send",
+   "request_sha256": "56692544adac5831675edd1c3816d93a2829f315e9e9e0ce6290c924e39a6d06",
+   "message_id": "rustain-1797704306274811674-70fe34ad31126e91",
+   "text_sha256": [
+    "2e532aef6c144de80d1ef7c0335d3575dda4bd7a18891cdb88b4333c03720ab4"
+   ],
+   "text_bytes": [
+    82
+   ],
+   "message_type": "retro_request",
+   "metadata_keys": [
+    "x-rustain-authorship",
+    "x-rustain-item-capability",
+    "x-rustain-message-type",
+    "x-rustain-send-authorization"
+   ],
+   "sequence": 16
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 17
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/list",
+   "request_sha256": "1796cfde4d176d7735f1a1694f36bad2ac2a1807f486f9e774e4598b31677e0f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 18
+  },
+  {
+   "method": "POST",
+   "path": "/",
+   "rpc_method": "x-rustain-items/thread",
+   "request_sha256": "4ac48168dbcf45e0515e68837c537f209297e69aafbd261b890b77530568ad8f",
+   "message_id": null,
+   "text_sha256": [],
+   "text_bytes": [],
+   "message_type": null,
+   "metadata_keys": [],
+   "sequence": 19
+  }
+ ]
+}

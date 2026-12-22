@@ -10,6 +10,39 @@ use clap::Subcommand;
 pub mod delete;
 pub mod list;
 pub mod rows;
+pub mod work_receipt;
+pub mod work_record;
+
+/// What `session work-record` can do besides listing and showing.
+#[derive(Subcommand, Debug, Clone)]
+pub enum WorkRecordAction {
+    /// Export one ended task's record as a new file signed by this node's identity key.
+    /// Refuses an open or unsettled task, an existing output and the session store.
+    Export {
+        /// Session id.
+        #[arg(allow_hyphen_values = true)]
+        session: String,
+        /// The task to export.
+        #[arg(long)]
+        task: String,
+        /// The new file to write (must not exist).
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Verify an exported file offline, with no session store, key or network. Exit 0 only when
+    /// the file is signed by the peer given with `--expect-peer`.
+    Verify {
+        /// The exported file.
+        #[arg(allow_hyphen_values = true)]
+        file: PathBuf,
+        /// The PeerId you trust, obtained independently of this file.
+        #[arg(long, value_name = "PEER_ID")]
+        expect_peer: Option<String>,
+        /// Machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
 
 /// Session subcommand actions.
 #[derive(Subcommand, Debug, Clone)]
@@ -24,6 +57,25 @@ pub enum SessionAction {
         /// Include sessions from every registered workspace.
         #[arg(long)]
         all: bool,
+    },
+    /// Show a session's durable work records: one per task, with the agent, model, authority,
+    /// sandbox, hook results, cost and approval decisions. Read-only. The stored record is
+    /// unsigned: a process with the same user id can delete or cut it. `export` writes one ended
+    /// task as a file signed by this node; `verify` checks such a file offline. A session whose
+    /// id is `export` or `verify` is selected with `--` (`work-record -- export`).
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+    WorkRecord {
+        /// Session id.
+        #[arg(allow_hyphen_values = true, required = true)]
+        session: Option<String>,
+        /// Show this task in full instead of listing the session's tasks.
+        #[arg(long)]
+        task: Option<String>,
+        /// Machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<WorkRecordAction>,
     },
     /// Upgrade legacy sessions after all existing writers have been stopped.
     UpgradeStore {

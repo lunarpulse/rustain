@@ -89,6 +89,10 @@ impl SessionStoreAddress {
     pub fn data_root(&self) -> &Path {
         &self.data_root
     }
+    /// The directory that holds every workspace's session store (`<data>/session-stores`).
+    pub fn namespace(&self) -> &Path {
+        &self.namespace
+    }
     pub fn version_dir(&self) -> &Path {
         &self.version_dir
     }

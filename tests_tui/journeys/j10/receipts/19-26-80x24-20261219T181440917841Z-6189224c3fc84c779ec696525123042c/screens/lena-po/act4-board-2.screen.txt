@@ -1,0 +1,24 @@
+│   task rustain-1797704119593352396-505ee2f88dd83ee3 · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   12205bd2c8e320f813036c54f18c0490654a3a8761f22c8c2769cb9c6ea21ebf5430 ·│
+│   task rustain-1797704119593640023-12f4cd8709a637ea · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220ba8829f3c138238290d47d1c2932bf80caa1df175e45d02ddaf99ed610f66c31 ·│
+│   task rustain-1797704119593735893-60880cc65680ca1e · task accepted and│
+│ ⚠ ← inbound ✓ accepted via A2A · peer│
+│   12205117686d2eb0ddb86d83022803e7d7324968ef3cb0b6d7c9739e354b0b78dc45 ·│
+│   task rustain-1797704167032974554-b761fccf866a318d · task accepted and│
+│ ℹ Send · status_request · ● jun-dev delivered · ● yuki-dev delivered · ●│
+│   aisha-dev0405806a8415ffd7a1c107ab9b08c8792963af9753f9b04891a9edd6558 ·│
+│   task rustain-1797704219388595623-6dde0146b713f70a · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220fad3b2a82228b6e99340a0e9368f2d16c2db98acff90731cae4f85b091e4ad29 ·│
+│   task rustain-1797704219388868303-c534438bc7bc9560 · task accepted and│
+│ ℹ Distribution board · status_request│
+│   attempted just now · 3 addressed│
+│     jun-dev     PAY-7 acknowledged│
+Decisions 1
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready       Needs you (1) ^X q log: 30
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

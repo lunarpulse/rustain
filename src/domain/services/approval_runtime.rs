@@ -144,6 +144,8 @@ pub struct ResolvedApproval {
     pub outcome: ApprovalOutcome,
     pub fp: crate::domain::models::invocation_fingerprint::InvocationFingerprint,
     pub resolution: PermissionResolution,
+    /// For a channel decision, the sender as digest and length only (Story 24.3).
+    pub channel: Option<crate::domain::models::work_record::ChannelRef>,
 }
 
 /// Internal request struct.
@@ -400,6 +402,7 @@ impl ApprovalRuntime {
             Err(_) => {
                 let (tx, rx) = oneshot::channel();
                 let _ = tx.send(ResolvedApproval {
+                    channel: None,
                     resolution: PermissionResolution::Policy,
                     outcome: ApprovalOutcome::Reject {
                         feedback: Some(
@@ -414,6 +417,7 @@ impl ApprovalRuntime {
         if self.shut_down.load(Ordering::Acquire) {
             let (tx, rx) = oneshot::channel();
             let _ = tx.send(ResolvedApproval {
+                channel: None,
                 resolution: PermissionResolution::Policy,
                 outcome: ApprovalOutcome::Cancel,
                 fp,
@@ -430,6 +434,7 @@ impl ApprovalRuntime {
                         tracing::info!(tool = %tool, "subagent_auto_approve=deny: rejecting subagent tool call");
                         let (tx, rx) = oneshot::channel();
                         let _ = tx.send(ResolvedApproval {
+                            channel: None,
                             resolution: PermissionResolution::Policy,
                             outcome: ApprovalOutcome::Reject {
                                 feedback: Some("subagent_auto_approve=deny".into()),
@@ -442,6 +447,7 @@ impl ApprovalRuntime {
                         tracing::debug!(tool = %tool, "subagent_auto_approve=allow: auto-approving subagent tool call");
                         let (tx, rx) = oneshot::channel();
                         let _ = tx.send(ResolvedApproval {
+                            channel: None,
                             resolution: PermissionResolution::Policy,
                             outcome: ApprovalOutcome::Once,
                             fp,
@@ -473,6 +479,7 @@ impl ApprovalRuntime {
             if self.shut_down.load(Ordering::Acquire) {
                 let (tx, rx) = oneshot::channel();
                 let _ = tx.send(ResolvedApproval {
+                    channel: None,
                     resolution: PermissionResolution::Policy,
                     outcome: ApprovalOutcome::Cancel,
                     fp,
@@ -482,6 +489,7 @@ impl ApprovalRuntime {
             if set.is_auto_approved(&tool, server_id, path_hint) {
                 let (tx, rx) = oneshot::channel();
                 let _ = tx.send(ResolvedApproval {
+                    channel: None,
                     resolution: PermissionResolution::Policy,
                     outcome: ApprovalOutcome::Once,
                     fp,
@@ -498,6 +506,7 @@ impl ApprovalRuntime {
         if self.shut_down.load(Ordering::Acquire) {
             let (tx, rx) = oneshot::channel();
             let _ = tx.send(ResolvedApproval {
+                channel: None,
                 resolution: PermissionResolution::Policy,
                 outcome: ApprovalOutcome::Cancel,
                 fp,
@@ -557,6 +566,28 @@ impl ApprovalRuntime {
         id: &RequestId,
         outcome: ApprovalOutcome,
         resolver: PermissionResolution,
+    ) -> bool {
+        self.resolve_inner(id, outcome, resolver, None).await
+    }
+
+    /// [`Self::resolve`] for an allow-listed channel user's decision: the sender travels with
+    /// the resolution as a digest and length only, never the raw id (Story 24.3).
+    pub async fn resolve_from_channel(
+        &self,
+        id: &RequestId,
+        outcome: ApprovalOutcome,
+        sender: crate::domain::models::work_record::ChannelRef,
+    ) -> bool {
+        self.resolve_inner(id, outcome, PermissionResolution::Channel, Some(sender))
+            .await
+    }
+
+    async fn resolve_inner(
+        &self,
+        id: &RequestId,
+        outcome: ApprovalOutcome,
+        resolver: PermissionResolution,
+        channel: Option<crate::domain::models::work_record::ChannelRef>,
     ) -> bool {
         let record = self.pending.write().await.remove(id);
         if let Some(record) = record {
@@ -639,6 +670,7 @@ impl ApprovalRuntime {
                 for pid in to_resolve {
                     if let Some(rec) = self.pending.write().await.remove(&pid) {
                         let _ = rec.responder.send(ResolvedApproval {
+                            channel: None,
                             resolution: PermissionResolution::Policy,
                             outcome: ApprovalOutcome::Once,
                             fp: rec.fp,
@@ -652,6 +684,7 @@ impl ApprovalRuntime {
             }
 
             let _ = record.responder.send(ResolvedApproval {
+                channel,
                 resolution: resolver,
                 outcome: outcome.clone(),
                 fp: record.fp,
@@ -678,6 +711,7 @@ impl ApprovalRuntime {
         for id in ids {
             if let Some(record) = self.pending.write().await.remove(&id) {
                 let _ = record.responder.send(ResolvedApproval {
+                    channel: None,
                     resolution: PermissionResolution::Policy,
                     outcome: ApprovalOutcome::Cancel,
                     fp: record.fp,
@@ -704,6 +738,7 @@ impl ApprovalRuntime {
         };
         for (id, record) in records {
             let _ = record.responder.send(ResolvedApproval {
+                channel: None,
                 resolution: PermissionResolution::Policy,
                 outcome: ApprovalOutcome::Cancel,
                 fp: record.fp,

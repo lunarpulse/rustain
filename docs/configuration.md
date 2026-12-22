@@ -873,6 +873,19 @@ refused). Set `context_window` explicitly to use a second model on one server un
 Without a limit the default is accepted. A corrupt usage-ledger row under a daily limit stops
 daemon/cron paid dispatch with an "unreadable ledger" notice instead of being skipped.
 
+## Work record (`[work_record]`)
+
+```toml
+[work_record]
+enabled = true   # the default; false turns off the per-task work record
+```
+
+Each admitted turn writes a durable, append-only record of the agent, model, sandbox, hook
+results, cost and approval decisions into the session's protected store (see
+[sessions](sessions.md#the-work-record-rustain-session-work-record)). Only an operator-owned
+layer (your user config, `--config-file`, the environment, `-c`) can set this key; the workspace
+file, the local override and every profile are ignored for it.
+
 ## Oversized tool output (`[tool_output]`)
 
 ```toml

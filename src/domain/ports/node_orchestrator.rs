@@ -53,6 +53,22 @@ pub struct ForkJoinRequest {
     /// Story 23.6: the conversation/session owning this wave. Routed spokes carry
     /// it into their receipts, spans and notices; `None` for unowned waves.
     pub session_id: Option<String>,
+    /// Story 24.5: governed dispatch groups. Each group is one actual coordinator assignment
+    /// to dispatch and collect its spokes; when the host admits recording for it, a durable
+    /// work-record task is opened at the group's admission (before its first launch) and kept
+    /// open until every spoke of the group has settled. Empty (the ungrouped `/fanout`)
+    /// binds no parent task.
+    pub groups: Vec<DispatchGroup>,
+}
+
+/// One governed dispatch group of a [`ForkJoinRequest`] (Story 24.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DispatchGroup {
+    /// Short human label of the assignment.
+    pub label: String,
+    /// The `SpokeSpec::id`s the group dispatches and collects; a spoke belongs to at most one
+    /// group.
+    pub spokes: Vec<crate::domain::models::AgentId>,
 }
 
 /// Fork-join orchestration port. The executor impl drives children through the

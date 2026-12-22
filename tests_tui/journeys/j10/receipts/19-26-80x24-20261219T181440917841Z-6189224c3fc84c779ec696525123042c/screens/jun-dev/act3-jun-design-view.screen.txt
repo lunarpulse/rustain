@@ -1,0 +1,24 @@
+┌Thread · design_update────────────────────────────────────────────────────────┐
+│  item actions · ri_TZaEfmZvqemQtEgCSx-Q7E2W38cODapl                          │
+│  design_update                                                               │
+│  design_update · nina-ux                                                     │
+│  received thread · nina-ux · ri_TZaEfmZvqemQtEgCSx-Q7E2W38cODapl             │
+│  nina-ux selected you for story PAY-7                                        │
+│  Context received: 1 text body · 74 bytes                                    │
+│      J10-DESIGN checkout: show the card before the row is saved (PAY-7,      │
+│      PAY-8).                                                                 │
+│                                                                              │
+│  ri_TZaEfmZvqemQtEgCSx-Q7E2W38cODapl · received                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│  [r] Respond  [a] Acknowledge  [u] Use as context                            │
+│  [Tab] Response  [c] Copy  [/] Search  [v] Source  [PgUp/PgDn] Scroll  [Esc] │
+│  Close                                                                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+Decisions 2
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready       Needs you (2) ^X q log: 23
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

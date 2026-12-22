@@ -237,6 +237,9 @@ pub struct ForkJoinExecutor {
     /// Story 23.6: per-launch model/route resolution for spokes (role map,
     /// pinned-pair chains). `None` launches with the spoke's own model.
     spoke_router: Option<Arc<dyn SpokeRouter>>,
+    /// Story 24.5: opens the work-record task of each governed dispatch group. `None`
+    /// dispatches grouped requests like ungrouped ones, with no parent record.
+    dispatch_admitter: Option<Arc<dyn crate::domain::ports::DispatchAdmitter>>,
 }
 
 /// Cloneable per-wave execution dependencies. Nested recursion carries this
@@ -257,6 +260,7 @@ struct WaveCtx {
     merge_back_policy: MergeBackPolicy,
     permission_source: Option<Arc<dyn SecurityPort>>,
     spoke_router: Option<Arc<dyn SpokeRouter>>,
+    dispatch_admitter: Option<Arc<dyn crate::domain::ports::DispatchAdmitter>>,
     /// Owning session of the wave being run (set per wave from the request).
     session_id: Option<String>,
 }
@@ -299,6 +303,7 @@ impl ForkJoinExecutor {
             merge_back_policy: MergeBackPolicy::default(),
             permission_source: None,
             spoke_router: None,
+            dispatch_admitter: None,
         }
     }
 
@@ -318,8 +323,20 @@ impl ForkJoinExecutor {
             merge_back_policy: self.merge_back_policy,
             permission_source: self.permission_source.clone(),
             spoke_router: self.spoke_router.clone(),
+            dispatch_admitter: self.dispatch_admitter.clone(),
             session_id: None,
         }
+    }
+
+    /// Story 24.5: bind the admitter that opens each governed dispatch group's work-record
+    /// task. Without it grouped requests run as ungrouped ones.
+    #[must_use]
+    pub fn with_dispatch_admitter(
+        mut self,
+        admitter: Option<Arc<dyn crate::domain::ports::DispatchAdmitter>>,
+    ) -> Self {
+        self.dispatch_admitter = admitter;
+        self
     }
 
     /// Bind the canonical durable room-event sink.
@@ -426,6 +443,9 @@ fn launch_spec_for(spec: &SpokeSpec) -> AgentLaunchSpec {
         SpokeRole::Coordinator { grandchildren, .. } => DelegationProfile::Coordinator {
             grandchild_count: grandchildren.len(),
         },
+        SpokeRole::External { profile } => DelegationProfile::External {
+            profile: profile.clone(),
+        },
     };
     AgentLaunchSpec {
         prompt: spec.prompt.clone(),
@@ -516,7 +536,13 @@ async fn dispatch_launch_routed(
     }
 
     let mut launch_spec = launch_spec_for(spec);
-    if let Some(router) = router {
+    // Story 24.5: an external agent's spoke calls no provider of Rustain's, so it has no
+    // model to resolve; its operator profile (not a model route) defines what runs.
+    let external = matches!(
+        launch_spec.delegation,
+        crate::domain::models::launch_spec::DelegationProfile::External { .. }
+    );
+    if let Some(router) = router.filter(|_| !external) {
         if let Err(refusal) = router
             .route_spoke(&mut launch_spec, session.unwrap_or(""))
             .await
@@ -525,7 +551,7 @@ async fn dispatch_launch_routed(
             return Err(OrchestrationError::SpawnRefused(refusal));
         }
     }
-    if launch_spec.effective_model.is_empty() {
+    if launch_spec.effective_model.is_empty() && !external {
         let _ = authority.settle(&gate_token.id).await;
         return Err(OrchestrationError::SpawnRefused(format!(
             "spoke {} has no model and none could be resolved",
@@ -994,6 +1020,7 @@ impl ForkJoinExecutor {
                 wait_policy: WaitPolicy::All,
                 concurrency,
                 session_id: None,
+                groups: Vec::new(),
             };
             let seed = ResumeSeed {
                 wave_nonce: wave_nonce.clone(),
@@ -1987,6 +2014,35 @@ impl WaveCtx {
                 }
             }
 
+            // Story 24.5: each governed dispatch group opens its own work-record task here,
+            // before the wave's first launch and under the live coordinator grant. The
+            // parent's identity travels with the launch itself (never a token lookup), so two
+            // overlapping groups of one coordinator never share a record.
+            let mut group_of: Vec<Option<usize>> = vec![None; n];
+            let mut groups: Vec<GroupRun> = Vec::new();
+            if let (Some(admitter), Some(session)) = (&ctx.dispatch_admitter, &ctx.session_id) {
+                for group in &request.groups {
+                    let task = admitter
+                        .admit(crate::domain::ports::DispatchAdmission {
+                            label: group.label.clone(),
+                            session: session.clone(),
+                            token: coordinator_authority.clone(),
+                            ledger: Arc::clone(&ctx.ledger),
+                        })
+                        .await;
+                    let index = groups.len();
+                    for member in &group.spokes {
+                        if let Some(slot) = spokes.iter().position(|spoke| &spoke.id == member) {
+                            group_of[slot] = Some(index);
+                        }
+                    }
+                    groups.push(GroupRun {
+                        task,
+                        remaining: group.spokes.len(),
+                    });
+                }
+            }
+
             let mut store = ResultStore::new();
             let mut spec_by_agent = std::collections::HashMap::<AgentId, SpokeSpec>::new();
             let mut outcomes: Vec<Option<(AgentId, SpokeResult)>> = (0..n).map(|_| None).collect();
@@ -2079,9 +2135,12 @@ impl WaveCtx {
                     let tx = result_tx.clone();
                     let clock = Arc::clone(&ctx.clock);
                     let parent = parent.clone();
+                    let dispatch_task = group_of[idx].and_then(|group| groups[group].task.clone());
                     join_set.spawn(async move {
                         let admission_class = match &spoke.role {
-                            SpokeRole::Leaf => AdmissionClass::LeafExecution,
+                            SpokeRole::Leaf | SpokeRole::External { .. } => {
+                                AdmissionClass::LeafExecution
+                            }
                             SpokeRole::Coordinator { .. } => AdmissionClass::Delegation,
                         };
                         let admitted = tokio::select! {
@@ -2126,23 +2185,30 @@ impl WaveCtx {
                             }
                         };
                         let dispatched_at_ms = clock.wall_now_ms();
-                        let launched = crate::domain::ports::LAUNCH_PARENT
-                            .scope(
-                                launch_parent_for_dispatch,
-                                dispatch_one(
-                                    &ctx.runner,
-                                    &ctx.authority,
-                                    &spoke,
-                                    gate_token,
-                                    wave_cancel_child.clone(),
-                                    parent.as_deref(),
-                                    &wave_nonce_for_dispatch,
-                                    0,
-                                    ctx.spoke_router.as_ref(),
-                                    ctx.session_id.as_deref(),
-                                ),
-                            )
-                            .await;
+                        let launch = crate::domain::ports::LAUNCH_PARENT.scope(
+                            launch_parent_for_dispatch,
+                            dispatch_one(
+                                &ctx.runner,
+                                &ctx.authority,
+                                &spoke,
+                                gate_token,
+                                wave_cancel_child.clone(),
+                                parent.as_deref(),
+                                &wave_nonce_for_dispatch,
+                                0,
+                                ctx.spoke_router.as_ref(),
+                                ctx.session_id.as_deref(),
+                            ),
+                        );
+                        // A grouped spoke launches under its own dispatch task.
+                        let launched = match dispatch_task {
+                            Some(task) => {
+                                crate::domain::ports::DISPATCH_TASK
+                                    .scope(task, launch)
+                                    .await
+                            }
+                            None => launch.await,
+                        };
                         let (
                             agent_id,
                             label,
@@ -2164,7 +2230,9 @@ impl WaveCtx {
                                         concurrency,
                                         wait_policy,
                                     } => (grandchildren.to_vec(), concurrency, wait_policy),
-                                    SpokeRole::Leaf => unreachable!("guarded coordinator branch"),
+                                    SpokeRole::Leaf | SpokeRole::External { .. } => {
+                                        unreachable!("guarded coordinator branch")
+                                    }
                                 };
                                 let nested_request = ForkJoinRequest {
                                     coordinator: agent_id.clone(),
@@ -2172,6 +2240,7 @@ impl WaveCtx {
                                     spokes: grandchildren,
                                     wait_policy: *wait_policy,
                                     session_id: ctx.session_id.clone(),
+                                    groups: Vec::new(),
                                 };
                                 match Box::pin(ctx.run_wave_body(
                                     nested_request,
@@ -2335,6 +2404,11 @@ impl WaveCtx {
                         nested_deltas,
                         nested_patches,
                     } = outcome;
+                    // The spoke has settled into its parent task: when it was the group's
+                    // last, the parent's own record ends (before any later group's work).
+                    if let Some(group) = group_of[idx] {
+                        groups[group].settled(wave_cancel.is_cancelled()).await;
+                    }
                     delta_store.extend(nested_deltas);
                     patch_by_agent.extend(nested_patches);
                     // A worktree child's change that cannot be stored for review
@@ -2774,6 +2848,35 @@ fn agent_id_for(spec: &SpokeSpec, idx: usize) -> AgentId {
 /// Also drains the optional structured-yield channel (AC6) and reads the
 /// injected `Clock` to escalate a stuck spoke to a hazard after the threshold
 /// (AC10 — `elapsed_ms`/`should_escalate` drive this, not wall clock).
+/// One governed dispatch group of a running wave (Story 24.5): its open work-record task and
+/// how many of its spokes have yet to settle. Dropped open (the wave ended early), the task
+/// ends as cancelled, so no parent record stays open for work nobody is running.
+struct GroupRun {
+    task: Option<Arc<dyn crate::domain::ports::DispatchTask>>,
+    remaining: usize,
+}
+
+impl GroupRun {
+    async fn settled(&mut self, cancelled: bool) {
+        self.remaining = self.remaining.saturating_sub(1);
+        if self.remaining == 0
+            && let Some(task) = self.task.take()
+        {
+            task.close(cancelled).await;
+        }
+    }
+}
+
+impl Drop for GroupRun {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move { task.close(true).await });
+        }
+    }
+}
+
 async fn collect_terminal(
     handle: &mut crate::domain::models::TaskHandle,
     clock: &dyn Clock,
@@ -3414,6 +3517,7 @@ mod tests {
             wait_policy: crate::domain::models::orchestration::WaitPolicy::All,
             concurrency: 1,
             session_id: Some(session.to_owned()),
+            groups: Vec::new(),
         };
         use crate::domain::ports::Orchestrator;
         let (first, second) = tokio::join!(
@@ -3453,6 +3557,7 @@ mod tests {
             wait_policy: crate::domain::models::orchestration::WaitPolicy::All,
             concurrency: 1,
             session_id: None,
+            groups: Vec::new(),
         };
         use crate::domain::ports::Orchestrator;
         exe.run_wave(req_a, CancellationToken::new(), None)
@@ -3483,6 +3588,7 @@ mod tests {
             wait_policy: crate::domain::models::orchestration::WaitPolicy::All,
             concurrency: 1,
             session_id: None,
+            groups: Vec::new(),
         };
         exe.run_wave(req_b, CancellationToken::new(), None)
             .await
@@ -3581,6 +3687,7 @@ mod tests {
             wait_policy: crate::domain::models::orchestration::WaitPolicy::All,
             concurrency: 2,
             session_id: None,
+            groups: Vec::new(),
         };
 
         exe.run_wave(request, CancellationToken::new(), None)
@@ -3636,6 +3743,7 @@ mod tests {
             wait_policy: crate::domain::models::orchestration::WaitPolicy::All,
             concurrency: 1,
             session_id: None,
+            groups: Vec::new(),
         };
 
         let run = exe
@@ -3845,6 +3953,7 @@ mod tests {
             wait_policy: crate::domain::models::orchestration::WaitPolicy::All,
             concurrency: 2,
             session_id: None,
+            groups: Vec::new(),
         };
         let run = exe
             .run_fork_join_run(request, CancellationToken::new(), None)
@@ -3970,6 +4079,7 @@ mod tests {
             wait_policy: WaitPolicy::All,
             concurrency: 2,
             session_id: None,
+            groups: Vec::new(),
         };
         let _ = exe
             .run_wave(request, CancellationToken::new(), None)
