@@ -221,13 +221,20 @@ impl IpcOwner {
 
 impl OwnerPort for IpcOwner {
     fn preflight(&self) -> Result<(), String> {
-        use crate::adapters::daemon::attach_client::attach_one_shot_observer;
+        use crate::adapters::daemon::attach_client::{
+            OneShotAttachError, attach_one_shot_observer,
+        };
         // A real attach to the running agent: the exact-version handshake is the
-        // compatibility check, made against the actual owner transport.
-        self.runtime
+        // compatibility check, made against the actual owner transport. No agent running
+        // is not an *incompatible* one: that case keeps its own ending at the proof step
+        // (`NoOwner`), as before.
+        match self
+            .runtime
             .block_on(attach_one_shot_observer(&self.workspace))
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        {
+            Ok(_) | Err(OneShotAttachError::NoDaemon) => Ok(()),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     fn prove(&self, request: &ProofRequest) -> OwnerProof {
