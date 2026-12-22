@@ -14,67 +14,67 @@ use crate::domain::models::RelaySet;
 use crate::domain::ports::PeerAddress;
 use crate::domain::services::peer_dial::PeerDialVerdict;
 
-const RELAY: &str = "https://relay.example/";
+pub(super) const RELAY: &str = "https://relay.example/";
 
-fn key_bytes(seed: u8) -> PublicKey {
+pub(super) fn key_bytes(seed: u8) -> PublicKey {
     Hex(SigningKey::from_bytes(&[seed; 32])
         .verifying_key()
         .to_bytes())
 }
 
-fn pinned(seed: u8) -> PinnedKey {
+pub(super) fn pinned(seed: u8) -> PinnedKey {
     let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key_bytes(seed).0);
     PinnedKey::parse("EdDSA", x, None).unwrap()
 }
 
-fn peer(seed: u8) -> PeerId {
+pub(super) fn peer(seed: u8) -> PeerId {
     PeerId::from_public_key(&key_bytes(seed).0).unwrap()
 }
 
-fn id(byte: u8) -> CeremonyId {
+pub(super) fn id(byte: u8) -> CeremonyId {
     Hex([byte; 16])
 }
 
-fn relay_address(seed: u8, relay: &str) -> PeerAddress {
+pub(super) fn relay_address(seed: u8, relay: &str) -> PeerAddress {
     crate::adapters::iroh::relay_only_address(&key_bytes(seed).0, relay).unwrap()
 }
 
-struct Fx {
-    dir: tempfile::TempDir,
-    journal: PairJournal,
+pub(super) struct Fx {
+    pub(super) dir: tempfile::TempDir,
+    pub(super) journal: PairJournal,
 }
 
 impl Fx {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let journal = PairJournal::for_workspace(dir.path());
         Self { dir, journal }
     }
 
-    fn ws(&self) -> &std::path::Path {
+    pub(super) fn ws(&self) -> &std::path::Path {
         self.dir.path()
     }
 
-    fn config(&self) -> PathBuf {
+    pub(super) fn config(&self) -> PathBuf {
         crate::infrastructure::paths::workspace_p2p_config_path(self.dir.path())
     }
 
-    fn reach(&self) -> PathBuf {
+    pub(super) fn reach(&self) -> PathBuf {
         crate::infrastructure::paths::workspace_p2p_reach_path(self.dir.path())
     }
 
-    fn rustain(&self) -> PathBuf {
+    pub(super) fn rustain(&self) -> PathBuf {
         self.dir.path().join(".rustain")
     }
 
-    fn pending(&self, n: u8, alias: &str, seed: u8) {
+    pub(super) fn pending(&self, n: u8, alias: &str, seed: u8) {
         self.journal
             .begin_pending_routed(id(n), alias, key_bytes(seed), Some(RELAY.to_owned()))
             .unwrap();
     }
 
     /// An operator-owned peer: a pin nobody's ceremony claims, and its ordinary route.
-    fn independent(&self, alias: &str, seed: u8) {
+    pub(super) fn independent(&self, alias: &str, seed: u8) {
         pin_peer_in_workspace_config(&self.config(), alias, &pinned(seed)).unwrap();
         record_peer_reach(
             &self.reach(),
@@ -87,11 +87,11 @@ impl Fx {
         .unwrap();
     }
 
-    fn verdict(&self, seed: u8) -> PeerDialVerdict {
+    pub(super) fn verdict(&self, seed: u8) -> PeerDialVerdict {
         authority::admission(self.ws(), &peer(seed))
     }
 
-    fn admitted(&self, seed: u8) -> bool {
+    pub(super) fn admitted(&self, seed: u8) -> bool {
         self.verdict(seed) == PeerDialVerdict::Admit
     }
 
@@ -106,7 +106,7 @@ impl Fx {
     }
 }
 
-fn configured() -> RelaySet {
+pub(super) fn configured() -> RelaySet {
     [RELAY.to_owned()].into_iter().collect()
 }
 
@@ -356,81 +356,6 @@ fn unreadable_pairing_state_is_unknown_and_a_workspace_that_never_paired_is_ordi
         authority::standing(fx.ws(), &peer(4)),
         Standing::Unknown(_)
     ));
-}
-
-// ── hot path: bounded, coherent, fail closed ─────────────────────────────────────
-
-/// Past the racy window, lookups on unchanged files read nothing and sync nothing (one
-/// fresh join, zero directory syncs); a restart starts empty; a writer that does not go
-/// through the accessor (an in-place rewrite of the same length) is noticed by the file
-/// identity the next lookup takes; a state that cannot be identified is not served from
-/// the kept join.
-#[test]
-fn a_kept_join_serves_unchanged_files_without_io_and_never_a_stale_or_unidentifiable_one() {
-    authority::forget_all();
-    let fx = Fx::new();
-    fx.independent("mine", 4);
-    fx.pending(1, "srv", 3);
-    std::thread::sleep(authority::RACY_WINDOW + std::time::Duration::from_millis(100));
-    let rustain = fx.rustain();
-    assert!(fx.admitted(4));
-    let (fills, syncs) = (
-        authority::fills(fx.ws()),
-        dir_sync_fault::attempts(&rustain),
-    );
-    for _ in 0..200 {
-        assert!(fx.admitted(4));
-    }
-    assert_eq!(
-        authority::fills(fx.ws()),
-        fills,
-        "a lookup re-read unchanged files"
-    );
-    assert_eq!(
-        dir_sync_fault::attempts(&rustain),
-        syncs,
-        "a lookup took the durability barrier per frame"
-    );
-    // A restart keeps nothing.
-    authority::forget_all();
-    assert!(fx.admitted(4));
-    assert_eq!(authority::fills(fx.ws()), fills + 1);
-
-    // An uncoordinated writer: the roster rewritten in place, same length, other key.
-    let before = std::fs::read(fx.config()).unwrap();
-    let (old_x, new_x) = (
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key_bytes(4).0),
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key_bytes(6).0),
-    );
-    assert_eq!(old_x.len(), new_x.len());
-    let swapped = String::from_utf8(before.clone())
-        .unwrap()
-        .replace(&old_x, &new_x);
-    std::fs::write(fx.config(), swapped).unwrap();
-    assert!(
-        !fx.admitted(4) && fx.admitted(6),
-        "a same-length in-place rewrite was served from the kept join"
-    );
-
-    // A kept join is not served once its files cannot be identified.
-    std::fs::write(fx.config(), before).unwrap();
-    std::thread::sleep(authority::RACY_WINDOW + std::time::Duration::from_millis(100));
-    assert!(fx.admitted(4));
-    // SAFETY: a plain geteuid call.
-    if unsafe { libc::geteuid() } != 0 {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(fx.rustain(), std::fs::Permissions::from_mode(0o000)).unwrap();
-        let denied = !fx.admitted(4);
-        std::fs::set_permissions(fx.rustain(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(
-            denied,
-            "a join was served although its files could not be identified"
-        );
-        assert!(
-            fx.admitted(4),
-            "control: the same state, identifiable again"
-        );
-    }
 }
 
 // ── R2: metadata precedes the final file sync ────────────────────────────────────

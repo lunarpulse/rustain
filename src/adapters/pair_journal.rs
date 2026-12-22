@@ -559,6 +559,8 @@ impl PairJournal {
     /// pairing claims a peer at all when the barrier could not be taken; nothing may be
     /// admitted, consumed or reported saved on it.
     pub(crate) fn read_locked(&self, _lock: &P2pConfigWriteLock) -> Snapshot {
+        #[cfg(test)]
+        crate::adapters::peer_authority::trace::note_join(&self.config_path);
         let ledger = match std::fs::read_to_string(&self.path) {
             Ok(text) => match serde_json::from_str(&text) {
                 Ok(ledger) => LedgerState::Present(ledger),
@@ -571,6 +573,30 @@ impl PairJournal {
             ledger,
             config: load_workspace_p2p_config(&self.config_path),
             reach: load_workspace_p2p_reach(&self.reach_path),
+        }
+    }
+
+    /// One authority decision's read (R8a), under the roster lock the caller holds: the
+    /// three files together, the ledger's absence established **by that read** (never by
+    /// a check before the lock), and the durability barrier confirmed whenever a ledger
+    /// is visible (a rename whose directory sync failed is visible to every reader and
+    /// durable to none). Where the barrier fails, what was readable comes back with the
+    /// error: it can speak only for a peer no ceremony claims.
+    ///
+    /// # Errors
+    ///
+    /// The barrier could not be taken.
+    pub(crate) fn decide_locked(
+        &self,
+        lock: &P2pConfigWriteLock,
+    ) -> Result<Snapshot, (JournalError, Box<Snapshot>)> {
+        let snapshot = self.read_locked(lock);
+        if matches!(snapshot.ledger, LedgerState::Absent) {
+            return Ok(snapshot);
+        }
+        match self.barrier() {
+            Ok(()) => Ok(snapshot),
+            Err(error) => Err((error, Box::new(snapshot))),
         }
     }
 
@@ -1061,8 +1087,18 @@ impl PairJournal {
     /// names it. The one question the pending state answers; it admits no frame.
     #[must_use]
     pub fn proving_peer(&self, peer: &PeerId) -> bool {
-        self.exists()
-            && self.confirmed_ledger().is_ok_and(|ledger| {
+        // A decision (R8a): the ledger's absence is what the read under the lock finds, not
+        // what a check before it found; a directory nobody ever wrote has no grant.
+        let Ok(crate::adapters::p2p_config::DecisionLock::Held(_lock)) =
+            P2pConfigWriteLock::acquire_for_decision(
+                &self.config_path,
+                std::time::Duration::from_secs(2),
+            )
+        else {
+            return false;
+        };
+        self.barrier().is_ok()
+            && self.load().is_ok_and(|ledger| {
                 let now = self.now();
                 ledger.proving_peer(peer.as_str(), &now)
             })
@@ -1492,6 +1528,10 @@ mod round4_tests;
 #[cfg(all(test, feature = "p2p"))]
 #[path = "peer_authority_round6_tests.rs"]
 mod round6_tests;
+
+#[cfg(all(test, feature = "p2p"))]
+#[path = "peer_authority_round8_tests.rs"]
+pub(crate) mod round8_tests;
 
 /// The registrar's persisted [`Registry`].
 #[derive(Debug, Clone)]

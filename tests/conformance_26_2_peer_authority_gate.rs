@@ -33,8 +33,10 @@ const STORAGE: &[&str] = &[
 /// the raw storage directly, by name. Not a directory, not a production module.
 const TEST_ONLY_FILES: &[&str] = &[
     "src/adapters/iroh/route_probe_cases.rs",
+    "src/adapters/iroh/route_publication_cases.rs",
     "src/adapters/pair_journal_round4_tests.rs",
     "src/adapters/peer_authority_round6_tests.rs",
+    "src/adapters/peer_authority_round8_tests.rs",
 ];
 
 /// The identifiers only the accessor and storage may name in production: the raw reads of

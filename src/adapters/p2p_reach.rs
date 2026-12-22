@@ -642,12 +642,9 @@ pub enum OwnerRouting {
 /// of this process for a peer that may be paired.
 #[must_use]
 pub fn owner_routing(workspace: &Path, alias: &str) -> OwnerRouting {
-    let journal = crate::adapters::pair_journal::PairJournal::for_workspace(workspace);
-    if !journal.exists() {
-        return OwnerRouting::Ordinary;
-    }
     // One lock-held, barrier-confirmed snapshot of the ledger, the pin and the route:
-    // the decision is made on what was read together, never on two reads.
+    // the decision is made on what was read together, never on two reads, and the
+    // ledger's absence is what that same read found (R8a).
     let confirmed = match crate::adapters::peer_authority::gather(workspace) {
         crate::adapters::peer_authority::Gathered::Confirmed(confirmed) => confirmed,
         crate::adapters::peer_authority::Gathered::Unconfirmed { why, .. } => {
@@ -655,6 +652,12 @@ pub fn owner_routing(workspace: &Path, alias: &str) -> OwnerRouting {
         }
     };
     let snapshot = &confirmed.snapshot;
+    if matches!(
+        snapshot.ledger,
+        crate::adapters::pair_journal::LedgerState::Absent
+    ) {
+        return OwnerRouting::Ordinary;
+    }
     match &snapshot.reach {
         PeerReachState::Present(store) => {
             // A tombstone (or any non-paired entry) is no saved pairing route.

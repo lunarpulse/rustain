@@ -25,28 +25,28 @@
 //!   denies use and credit. It is **never** turned into absence, into an independent pin
 //!   or into a prior snapshot.
 //!
-//! # The hot path
+//! # The decision fence (R8a)
 //!
-//! A frame's admission does not re-read and re-parse three files and re-take the barrier:
-//! a confirmed snapshot is kept in memory, keyed by the workspace and by the identity of
-//! the three files it was read from (device, inode, length, modification and change times
-//! to the nanosecond). Every lookup first re-takes that identity (a `stat` of each file,
-//! no read, no parse, no lock, no sync); any difference, any file that cannot be
-//! identified, and any snapshot read within [`RACY_WINDOW`] of a file's change time (a
-//! second write could still land inside the same clock tick) is a miss, and a miss is a
-//! fresh locked, barrier-confirmed join. An unconfirmed result is never kept. A restart
-//! starts with an empty cache, and no clock, timer or watcher decides anything.
+//! Every authority decision is a **fresh** join taken under the stable `p2p.json.lock`:
+//! the ledger, the roster and the saved routes are read together while the lock is held,
+//! the ledger's absence is established by that same read (never by a check before the
+//! lock), and the durability barrier is confirmed when a ledger exists, all before the
+//! lock is released. Every cooperating writer takes the same lock and finishes its
+//! durable mutation before it returns, so a decision made after a successful revoke or
+//! replacement command returned sees that mutation, or fails closed on state it cannot
+//! establish. A frame authorized before the command returned may still be delivered
+//! after it; the receiver's next decision observes the command.
 //!
-//! Writers need not coordinate with the cache: they replace files by rename, so their
-//! write changes the identity the next lookup compares. The coherence fence is therefore
-//! check-at-use, not a writer-side epoch.
+//! Nothing is cached: no file fingerprint, no timer and no watcher supplies correctness.
+//! The cost is one cross-process lock acquisition, one read of the three files and (once
+//! a pairing exists) one directory sync per decision, with no fixed latency bound. A
+//! caller on an async worker takes the decision on a blocking worker (see
+//! `off_the_worker`, and the ingress' own `spawn_blocking`), never on the executor.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use crate::adapters::p2p_config::P2pConfigWriteLock;
+use crate::adapters::p2p_config::{DecisionLock, P2pConfigWriteLock};
 use crate::adapters::pair_journal::{JournalError, LedgerState, PairJournal, Snapshot};
 use crate::domain::models::{P2pConfigState, PeerId, PeerReachState, PinnedKey, RelaySet};
 use crate::domain::ports::PeerAddress;
@@ -60,13 +60,6 @@ pub use crate::adapters::p2p_reach::{OwnerRouting, PeerDialMap};
 /// *unknown*: a holder across an await (the owner's handoff) can only make a frame
 /// refused for a moment, never stall the worker.
 const LOCK_WAIT: Duration = Duration::from_secs(2);
-
-/// A file changed this recently when it was read may change again inside the same clock
-/// tick: a snapshot that recent is used once and not kept.
-pub(crate) const RACY_WINDOW: Duration = Duration::from_millis(250);
-
-/// The most workspaces the cache keeps (a daemon has one; tests make many).
-const CACHE_LIMIT: usize = 64;
 
 /// Which component an answer could not establish.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,7 +158,7 @@ pub(crate) struct Confirmed {
 /// What reading the join came to.
 pub(crate) enum Gathered {
     /// A barrier-confirmed join.
-    Confirmed(Arc<Confirmed>),
+    Confirmed(Box<Confirmed>),
     /// The barrier or a lock failed: nothing is confirmed. `visible` is what could be
     /// read anyway (never a basis for admitting a claimed peer), when anything could.
     Unconfirmed {
@@ -174,183 +167,124 @@ pub(crate) enum Gathered {
     },
 }
 
-/// The identity of one file as one `stat` read it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum FileId {
-    Absent,
-    Present {
-        device: u64,
-        inode: u64,
-        length: u64,
-        modified: (i64, i64),
-        changed: (i64, i64),
-    },
-}
-
-/// The identity of the three files a join is read from.
-type Fingerprint = [FileId; 3];
-
-struct Cached {
-    fingerprint: Fingerprint,
-    confirmed: Arc<Confirmed>,
-}
-
-static CACHE: LazyLock<parking_lot::Mutex<HashMap<PathBuf, Cached>>> =
-    LazyLock::new(Default::default);
-
-/// Joins read from disk, per workspace (test builds), so a test can tell a hit from a
-/// fill.
+/// Test builds: counters and pause points on the decision, so a witness can tell one lock
+/// and one fresh join per decision from a cached answer, and hold a decision still at the
+/// two points that matter (before the lock; after the lock is released).
 #[cfg(test)]
-type FillCounts = parking_lot::Mutex<HashMap<PathBuf, usize>>;
+pub(crate) mod trace {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, LazyLock};
 
-#[cfg(test)]
-static FILLS: LazyLock<FillCounts> = LazyLock::new(Default::default);
-
-/// How many fresh joins `workspace` has read (test builds).
-#[cfg(test)]
-pub(crate) fn fills(workspace: &Path) -> usize {
-    FILLS
-        .lock()
-        .get(&workspace_p2p_config_path(workspace))
-        .copied()
-        .unwrap_or(0)
-}
-
-/// Forget every kept join (test builds): the state of a restarted process.
-#[cfg(test)]
-pub(crate) fn forget_all() {
-    CACHE.lock().clear();
-}
-
-#[cfg(unix)]
-fn identify(path: &Path) -> Option<FileId> {
-    use std::os::unix::fs::MetadataExt as _;
-    match std::fs::metadata(path) {
-        Ok(meta) => Some(FileId::Present {
-            device: meta.dev(),
-            inode: meta.ino(),
-            length: meta.len(),
-            modified: (meta.mtime(), meta.mtime_nsec()),
-            changed: (meta.ctime(), meta.ctime_nsec()),
-        }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(FileId::Absent),
-        Err(_) => None,
+    /// What one workspace's decisions cost so far.
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct Counts {
+        /// Decisions begun.
+        pub(crate) decisions: usize,
+        /// Roster-lock acquisitions by decisions.
+        pub(crate) locks: usize,
+        /// Reads of the three files (ledger, roster, routes) as one join.
+        pub(crate) joins: usize,
     }
-}
 
-#[cfg(not(unix))]
-fn identify(_path: &Path) -> Option<FileId> {
-    None
-}
+    pub(crate) type Hook = Arc<dyn Fn() + Send + Sync>;
 
-fn paths_of(workspace: &Path) -> [PathBuf; 3] {
-    [
-        crate::infrastructure::paths::workspace_p2p_pairing_path(workspace),
-        workspace_p2p_config_path(workspace),
-        workspace_p2p_reach_path(workspace),
-    ]
-}
+    static COUNTS: LazyLock<parking_lot::Mutex<HashMap<PathBuf, Counts>>> =
+        LazyLock::new(Default::default);
+    static BEFORE_LOCK: LazyLock<parking_lot::Mutex<HashMap<PathBuf, Hook>>> =
+        LazyLock::new(Default::default);
+    static AFTER_DECISION: LazyLock<parking_lot::Mutex<HashMap<PathBuf, Hook>>> =
+        LazyLock::new(Default::default);
 
-fn fingerprint(paths: &[PathBuf; 3]) -> Option<Fingerprint> {
-    Some([
-        identify(&paths[0])?,
-        identify(&paths[1])?,
-        identify(&paths[2])?,
-    ])
-}
+    fn key(workspace: &Path) -> PathBuf {
+        crate::infrastructure::paths::workspace_p2p_config_path(workspace)
+    }
 
-/// Whether any file of `fingerprint` changed within [`RACY_WINDOW`] of `now`.
-fn racy(fingerprint: &Fingerprint, now: std::time::SystemTime) -> bool {
-    let now = now
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos());
-    fingerprint.iter().any(|file| match file {
-        FileId::Absent => false,
-        FileId::Present {
-            modified, changed, ..
-        } => [modified, changed].iter().any(|(secs, nanos)| {
-            let at = u128::try_from(*secs).unwrap_or(0) * 1_000_000_000
-                + u128::try_from(*nanos).unwrap_or(0);
-            now.saturating_sub(at) < RACY_WINDOW.as_nanos()
-        }),
-    })
-}
-
-/// The join of the pairing ledger, the roster and the saved routes for `workspace`:
-/// from the kept one when the files are the very ones it was read from, otherwise from a
-/// fresh locked, barrier-confirmed read.
-pub(crate) fn gather(workspace: &Path) -> Gathered {
-    let paths = paths_of(workspace);
-    let key = paths[1].clone();
-    let before = fingerprint(&paths);
-    if let Some(print) = &before
-        && let Some(hit) = CACHE
+    pub(crate) fn counts(workspace: &Path) -> Counts {
+        COUNTS
             .lock()
-            .get(&key)
-            .filter(|cached| &cached.fingerprint == print)
-            .map(|cached| Arc::clone(&cached.confirmed))
-    {
-        return Gathered::Confirmed(hit);
+            .get(&key(workspace))
+            .copied()
+            .unwrap_or_default()
     }
+
+    pub(super) fn bump(config_path: &Path, step: impl FnOnce(&mut Counts)) {
+        step(COUNTS.lock().entry(config_path.to_path_buf()).or_default());
+    }
+
+    /// A join was read under a lock held for `config_path`.
+    pub(crate) fn note_join(config_path: &Path) {
+        bump(config_path, |counts| counts.joins += 1);
+    }
+
+    /// Run `hook` (once) at the next decision on `workspace`, before it takes the lock.
+    pub(crate) fn before_lock(workspace: &Path, hook: impl Fn() + Send + Sync + 'static) {
+        BEFORE_LOCK.lock().insert(key(workspace), Arc::new(hook));
+    }
+
+    /// Run `hook` (once) at the next decision on `workspace`, after its lock was released.
+    pub(crate) fn after_decision(workspace: &Path, hook: impl Fn() + Send + Sync + 'static) {
+        AFTER_DECISION.lock().insert(key(workspace), Arc::new(hook));
+    }
+
+    pub(super) fn run_before_lock(config_path: &Path) {
+        let hook = BEFORE_LOCK.lock().remove(config_path);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    pub(super) fn run_after_decision(config_path: &Path) {
+        let hook = AFTER_DECISION.lock().remove(config_path);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+/// One authority decision's join (R8a): under the roster lock, taken fresh for this
+/// decision, read the ledger, the roster and the saved routes together; the ledger's
+/// absence is what that read found, not what a check before the lock found; confirm the
+/// durability barrier when a ledger exists; release the lock. Nothing is kept.
+pub(crate) fn gather(workspace: &Path) -> Gathered {
     let journal = PairJournal::for_workspace(workspace);
+    let config_path = workspace_p2p_config_path(workspace);
     #[cfg(test)]
     {
-        *FILLS.lock().entry(key.clone()).or_default() += 1;
+        trace::bump(&config_path, |counts| counts.decisions += 1);
+        trace::run_before_lock(&config_path);
     }
-    let snapshot = if journal.exists() {
-        let lock = match P2pConfigWriteLock::acquire_within(&paths[1], LOCK_WAIT) {
-            Ok(Some(lock)) => lock,
-            Ok(None) => {
-                return Gathered::Unconfirmed {
-                    why: Unconfirmed::new(Component::Lock, "the roster is being changed right now"),
-                    visible: None,
-                };
-            }
-            Err(reason) => {
-                return Gathered::Unconfirmed {
-                    why: Unconfirmed::new(Component::Lock, reason),
-                    visible: None,
-                };
-            }
-        };
-        match journal.snapshot_locked(&lock) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                return Gathered::Unconfirmed {
-                    why: Unconfirmed::of_journal(&error),
-                    visible: Some(Box::new(journal.read_locked(&lock))),
-                };
-            }
-        }
-    } else {
-        // Never paired: no ceremony exists to claim a pin, so the roster and the routes
-        // are read as the operator wrote them.
-        Snapshot {
-            ledger: LedgerState::Absent,
-            config: crate::adapters::p2p_config::load_workspace_p2p_config(&paths[1]),
-            reach: crate::adapters::p2p_reach::load_workspace_p2p_reach(&paths[2]),
-        }
-    };
-    let confirmed = Arc::new(Confirmed { snapshot });
-    // Kept only when the files are still the ones just read, and not so fresh that a
-    // second write could hide inside the same clock tick.
-    if let Some(print) = before
-        && fingerprint(&paths).as_ref() == Some(&print)
-        && !racy(&print, std::time::SystemTime::now())
-    {
-        let mut cache = CACHE.lock();
-        if cache.len() >= CACHE_LIMIT && !cache.contains_key(&key) {
-            cache.clear();
-        }
-        cache.insert(
-            key,
-            Cached {
-                fingerprint: print,
-                confirmed: Arc::clone(&confirmed),
+    let gathered = match P2pConfigWriteLock::acquire_for_decision(&config_path, LOCK_WAIT) {
+        Ok(DecisionLock::NothingWritten) => Gathered::Confirmed(Box::new(Confirmed {
+            snapshot: Snapshot {
+                ledger: LedgerState::Absent,
+                config: P2pConfigState::Absent,
+                reach: PeerReachState::Absent,
             },
-        );
-    }
-    Gathered::Confirmed(confirmed)
+        })),
+        Ok(DecisionLock::Held(lock)) => {
+            #[cfg(test)]
+            trace::bump(&config_path, |counts| counts.locks += 1);
+            match journal.decide_locked(&lock) {
+                Ok(snapshot) => Gathered::Confirmed(Box::new(Confirmed { snapshot })),
+                Err((error, visible)) => Gathered::Unconfirmed {
+                    why: Unconfirmed::of_journal(&error),
+                    visible: Some(visible),
+                },
+            }
+        }
+        Ok(DecisionLock::Busy) => Gathered::Unconfirmed {
+            why: Unconfirmed::new(Component::Lock, "the roster is being changed right now"),
+            visible: None,
+        },
+        Err(reason) => Gathered::Unconfirmed {
+            why: Unconfirmed::new(Component::Lock, reason),
+            visible: None,
+        },
+    };
+    #[cfg(test)]
+    trace::run_after_decision(&config_path);
+    gathered
 }
 
 /// Whether a recorded ceremony claims the pin of `alias` for `peer` in any state past
@@ -905,53 +839,5 @@ impl crate::adapters::iroh::RouteAuthority for WorkspaceRouteAuthority {
                 .flatten()
                 .is_some_and(|(grant, _)| grant.tuple() == *tuple)
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A join is read from disk once while the three files are unchanged, and again
-    /// after any of them changes: the lookup the hot path does is a file identity check,
-    /// never a read.
-    #[test]
-    fn an_unchanged_join_is_kept_and_a_changed_one_is_read_again() {
-        forget_all();
-        let dir = tempfile::tempdir().expect("tempdir");
-        let key = PinnedKey::parse(
-            "EdDSA",
-            base64::Engine::encode(
-                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-                ed25519_dalek::SigningKey::from_bytes(&[4; 32])
-                    .verifying_key()
-                    .to_bytes(),
-            ),
-            None,
-        )
-        .expect("key");
-        let peer = key.peer_id().expect("peer");
-        pin(&workspace_p2p_config_path(dir.path()), "kept", &key).expect("pin");
-        // Past the racy window, so the join may be kept.
-        std::thread::sleep(RACY_WINDOW + Duration::from_millis(50));
-        let first = fills(dir.path());
-        for _ in 0..5 {
-            assert_eq!(admission(dir.path(), &peer), PeerDialVerdict::Admit);
-        }
-        assert_eq!(
-            fills(dir.path()),
-            first + 1,
-            "five lookups on unchanged files read the files once"
-        );
-        unpin(&workspace_p2p_config_path(dir.path()), "kept").expect("unpin");
-        assert!(matches!(
-            admission(dir.path(), &peer),
-            PeerDialVerdict::Refuse(_)
-        ));
-        assert_eq!(
-            fills(dir.path()),
-            first + 2,
-            "a changed roster is read again, and the removal takes effect"
-        );
     }
 }

@@ -4099,12 +4099,14 @@ mod owner_tests {
             pause.reached.notified().await;
             let config = a.config();
             let free = tokio::task::spawn_blocking(move || {
-                crate::adapters::p2p_config::P2pConfigWriteLock::acquire_within(
-                    &config,
-                    std::time::Duration::from_millis(200),
+                matches!(
+                    crate::adapters::p2p_config::P2pConfigWriteLock::acquire_for_decision(
+                        &config,
+                        std::time::Duration::from_millis(200),
+                    )
+                    .expect("lock"),
+                    crate::adapters::p2p_config::DecisionLock::Held(_)
                 )
-                .expect("lock")
-                .is_some()
             })
             .await
             .expect("join");
@@ -4119,12 +4121,14 @@ mod owner_tests {
             ));
             let config = a.config();
             assert!(
-                crate::adapters::p2p_config::P2pConfigWriteLock::acquire_within(
-                    &config,
-                    std::time::Duration::from_millis(200)
-                )
-                .expect("lock")
-                .is_some(),
+                matches!(
+                    crate::adapters::p2p_config::P2pConfigWriteLock::acquire_for_decision(
+                        &config,
+                        std::time::Duration::from_millis(200)
+                    )
+                    .expect("lock"),
+                    crate::adapters::p2p_config::DecisionLock::Held(_)
+                ),
                 "control: the roster is released once the observation ends"
             );
         })

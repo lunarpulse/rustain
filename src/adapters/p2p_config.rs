@@ -305,24 +305,41 @@ pub(crate) struct P2pConfigWriteLock {
     path: std::path::PathBuf,
 }
 
+/// What an authority decision's attempt on the roster lock came to.
+pub(crate) enum DecisionLock {
+    /// The lock, held.
+    Held(P2pConfigWriteLock),
+    /// The directory the roster, the routes and the ledger live in does not exist: no
+    /// writer has ever created any of them. Every writer creates it *before* it takes the
+    /// lock, so a decision that finds it absent precedes every mutation.
+    NothingWritten,
+    /// The holder kept the lock for the whole wait.
+    Busy,
+}
+
 impl P2pConfigWriteLock {
-    /// [`Self::acquire`] that gives up after `within` instead of waiting for the holder:
-    /// the lock a reader on an async worker takes, so a long holder (the owner's handoff,
-    /// held across an await) can only make that reader answer *unknown*, never stall the
-    /// worker. Always one attempt at least.
+    /// [`Self::acquire`] for an authority **decision** (a reader): gives up after `within`
+    /// instead of waiting for the holder, so a long holder (the owner's handoff, held
+    /// across an await) can only make that decision answer *unknown*; and creates nothing
+    /// when nothing was ever written. Always one attempt at least.
     #[cfg(unix)]
-    pub(crate) fn acquire_within(
+    pub(crate) fn acquire_for_decision(
         path: &Path,
         within: std::time::Duration,
-    ) -> Result<Option<Self>, String> {
+    ) -> Result<DecisionLock, String> {
         use std::os::fd::AsRawFd as _;
         use std::os::unix::fs::OpenOptionsExt as _;
 
         let parent = path
             .parent()
             .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
+        match std::fs::metadata(parent) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(DecisionLock::NothingWritten);
+            }
+            Err(error) => return Err(format!("reading {}: {error}", parent.display())),
+        }
         let lock_path = path.with_extension("json.lock");
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -336,26 +353,26 @@ impl P2pConfigWriteLock {
         loop {
             // SAFETY: `file` owns this descriptor for the guard's lifetime.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(Some(Self { file: Some(file) }));
+                return Ok(DecisionLock::Held(Self { file: Some(file) }));
             }
             let error = std::io::Error::last_os_error();
             if error.kind() != std::io::ErrorKind::WouldBlock {
                 return Err(format!("locking config {}: {error}", lock_path.display()));
             }
             if started.elapsed() >= within {
-                return Ok(None);
+                return Ok(DecisionLock::Busy);
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
 
-    /// [`Self::acquire`] where no bounded wait exists: the plain lock.
+    /// [`Self::acquire_for_decision`] where no bounded wait exists: the plain lock.
     #[cfg(not(unix))]
-    pub(crate) fn acquire_within(
+    pub(crate) fn acquire_for_decision(
         path: &Path,
         _within: std::time::Duration,
-    ) -> Result<Option<Self>, String> {
-        Self::acquire(path).map(Some)
+    ) -> Result<DecisionLock, String> {
+        Self::acquire(path).map(DecisionLock::Held)
     }
 
     pub(crate) fn acquire(path: &Path) -> Result<Self, String> {

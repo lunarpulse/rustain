@@ -235,7 +235,7 @@ fn a_pairing_relay_belongs_to_its_peer_and_never_to_the_self_address() {
     scope
         .staged
         .lock()
-        .insert(owner.clone(), vec![pairing.clone()]);
+        .insert(owner.clone(), vec![StagedRelay::ordinary(pairing.clone())]);
 
     assert!(scope.allows(&owner, pairing.as_str()));
     assert!(
@@ -727,7 +727,7 @@ fn a_frame_is_admitted_on_the_path_at_the_handoff_not_the_sample_before_its_body
     scope
         .staged
         .lock()
-        .insert(peer.clone(), vec![relay(authorized)]);
+        .insert(peer.clone(), vec![StagedRelay::ordinary(relay(authorized))]);
     scope.proof.lock().insert(
         peer.clone(),
         ProofLease {

@@ -2,6 +2,8 @@ mod ingress;
 mod probe;
 #[cfg(test)]
 mod route_probe_cases;
+#[cfg(test)]
+mod route_publication_cases;
 
 pub use ingress::{IrohPeerIngress, PeerIngressError, WorkspaceProbeGate};
 pub use probe::{PROBE_TIMEOUT, ProbeAdmission, ProbeFailure, ProbeGate, ProbeOutcome};
@@ -160,6 +162,26 @@ struct ProofLease {
     retired: bool,
 }
 
+/// One relay a peer's route staged, and what scopes it: the relay URL and the exact
+/// route revision a pairing named it for (`None` for an ordinary route's relay), as one
+/// immutable record. A record is replaced whole and read by copy, so a URL from one
+/// observation is never combined with a revision from another (R8c).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StagedRelay {
+    url: ::iroh::RelayUrl,
+    /// The revision of the saved route a pairing staged this relay for: it carries
+    /// traffic only while current authority names a promoted pairing joined to exactly it.
+    rev: Option<String>,
+}
+
+impl StagedRelay {
+    /// A relay of an ordinary route: the peer's own, with no pairing to confirm.
+    #[cfg(test)]
+    fn ordinary(url: ::iroh::RelayUrl) -> Self {
+        Self { url, rev: None }
+    }
+}
+
 /// The relays this endpoint knows and who may use them.
 ///
 /// The endpoint's relay map is shared by everyone, so a relay that only one
@@ -170,12 +192,11 @@ struct RelayScope {
     /// The operator's relays (configured, or the preset's defaults). Never
     /// withdrawn, usable by every peer.
     composed: Vec<::iroh::RelayUrl>,
-    /// Relays added by one peer's route, for that peer alone.
-    staged: parking_lot::Mutex<HashMap<PeerId, Vec<::iroh::RelayUrl>>>,
-    /// The route revision a peer's staged relays were added for, when a pairing added
-    /// them: they carry traffic only while the current authority names a promoted
-    /// pairing joined to that very revision.
-    scoped: parking_lot::Mutex<HashMap<PeerId, String>>,
+    /// Relays added by one peer's route, for that peer alone, each with the revision it
+    /// was staged for. The one live-route lock (R8c): held only to copy or to replace a
+    /// record, never across the authority accessor or any I/O, and never while waiting
+    /// for the roster lock.
+    staged: parking_lot::Mutex<HashMap<PeerId, Vec<StagedRelay>>>,
     /// Where current authority is read from, once the composition installs it.
     authority: parking_lot::RwLock<Option<Arc<dyn RouteAuthority>>>,
     /// The proof leases (route and relays together, one registry so the two can never
@@ -307,7 +328,6 @@ impl RelayScope {
         Self {
             composed,
             staged: parking_lot::Mutex::new(HashMap::new()),
-            scoped: parking_lot::Mutex::new(HashMap::new()),
             authority: parking_lot::RwLock::new(None),
             proof: parking_lot::Mutex::new(HashMap::new()),
             route_lock: tokio::sync::Mutex::new(()),
@@ -372,7 +392,7 @@ impl RelayScope {
         self.staged
             .lock()
             .values()
-            .any(|relays| relays.contains(url))
+            .any(|relays| relays.iter().any(|staged| &staged.url == url))
             || self.proof.lock().iter().any(|(other, lease)| {
                 lease.relays.contains(url) && !(other == peer && lease.ceremony == *ceremony)
             })
@@ -410,28 +430,29 @@ impl RelayScope {
         if self.composed.iter().any(|relay| relay.as_str() == url) {
             return true;
         }
-        let staged = self
+        // The whole record is copied and the live-route lock released **before** the
+        // authority accessor is asked (R8c): the accessor waits for the roster lock, and
+        // the owner publishes a route while holding it.
+        let record = self
             .staged
             .lock()
             .get(peer)
-            .is_some_and(|relays| relays.iter().any(|relay| relay.as_str() == url));
-        if !staged {
+            .and_then(|relays| relays.iter().find(|relay| relay.url.as_str() == url))
+            .cloned();
+        let Some(record) = record else {
             return false;
-        }
+        };
         // A relay a pairing added is that pairing's, at exactly the revision it was
         // staged for: a successor's (even for the same key), a revoke, or a state that
         // cannot be confirmed leaves it carrying nothing.
-        match self.scoped.lock().get(peer) {
-            None => true,
-            Some(rev) => {
-                self.authority
-                    .read()
-                    .as_ref()
-                    .and_then(|authority| authority.pairing_route_rev(peer))
-                    .as_ref()
-                    == Some(rev)
-            }
-        }
+        let Some(rev) = record.rev else {
+            return true;
+        };
+        let authority = self.authority.read().clone();
+        authority
+            .and_then(|authority| authority.pairing_route_rev(peer))
+            .as_ref()
+            == Some(&rev)
     }
 
     /// Whether `route` is still what current authority names for `peer`. A route staged
@@ -827,7 +848,6 @@ impl IrohPeerTransport {
         // operator's set, so for every legacy host this loop adds nothing.
         let relays = Arc::new(RelayScope::new(composed_relays));
         let mut staged_relays = HashMap::new();
-        let mut scoped_relays = HashMap::new();
         for (peer, address) in &decoded {
             let extra: Vec<::iroh::RelayUrl> = relay_urls_of(address)
                 .into_iter()
@@ -842,14 +862,20 @@ impl IrohPeerTransport {
                     .await;
             }
             if !extra.is_empty() {
-                staged_relays.insert(peer.clone(), extra);
-                if let Some(rev) = revisions.get(peer) {
-                    scoped_relays.insert(peer.clone(), rev.clone());
-                }
+                let rev = revisions.get(peer).cloned();
+                staged_relays.insert(
+                    peer.clone(),
+                    extra
+                        .into_iter()
+                        .map(|url| StagedRelay {
+                            url,
+                            rev: rev.clone(),
+                        })
+                        .collect::<Vec<_>>(),
+                );
             }
         }
         *relays.staged.lock() = staged_relays;
-        *relays.scoped.lock() = scoped_relays;
         let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_CAPACITY);
         let accept_cancel = CancellationToken::new();
         let signing = ed25519_dalek::SigningKey::from_bytes(&secret_key_bytes);
@@ -988,17 +1014,28 @@ impl IrohPeerTransport {
         // what the replaced route held stays recorded until it is withdrawn: a
         // request cancelled anywhere in here leaves every relay on the endpoint with
         // a recorded owner (and so denied to everyone else), never an unowned one.
-        let previous = {
+        // Each relay is one whole record (URL and the revision it is staged for), replaced
+        // by a single insert: what the predecessor held keeps its own revision until
+        // withdrawn, what the successor adds carries the successor's, and no URL is ever
+        // combined with a revision it was not staged for (R8c).
+        let successor: Vec<StagedRelay> = wanted
+            .iter()
+            .map(|url| StagedRelay {
+                url: url.clone(),
+                rev: rev.map(str::to_owned),
+            })
+            .collect();
+        let previous: Vec<::iroh::RelayUrl> = {
             let mut staged = self.relays.staged.lock();
-            let previous = staged.get(peer).cloned().unwrap_or_default();
-            let mut owned = previous.clone();
-            for url in &wanted {
-                if !owned.contains(url) {
-                    owned.push(url.clone());
-                }
-            }
+            let held = staged.get(peer).cloned().unwrap_or_default();
+            let mut owned: Vec<StagedRelay> = held
+                .iter()
+                .filter(|old| !wanted.contains(&old.url))
+                .cloned()
+                .collect();
+            owned.extend(successor.iter().cloned());
             staged.insert(peer.clone(), owned);
-            previous
+            held.into_iter().map(|old| old.url).collect()
         };
         #[cfg(test)]
         self.pause_point("route-registered").await;
@@ -1034,18 +1071,7 @@ impl IrohPeerTransport {
             .filter(|url| !wanted.contains(url))
             .collect();
         self.withdraw_relays(peer, &stale).await;
-        {
-            let mut scoped = self.relays.scoped.lock();
-            match rev {
-                Some(rev) if !wanted.is_empty() => {
-                    scoped.insert(peer.clone(), rev.to_owned());
-                }
-                _ => {
-                    scoped.remove(peer);
-                }
-            }
-        }
-        self.relays.staged.lock().insert(peer.clone(), wanted);
+        self.relays.staged.lock().insert(peer.clone(), successor);
         Ok(())
     }
 
@@ -1057,18 +1083,17 @@ impl IrohPeerTransport {
         if let Some((connection, _)) = self.connections.write().await.remove(peer) {
             connection.close(0u32.into(), b"route removed");
         }
-        let owned = self
+        let owned: Vec<::iroh::RelayUrl> = self
             .relays
             .staged
             .lock()
             .get(peer)
-            .cloned()
+            .map(|relays| relays.iter().map(|relay| relay.url.clone()).collect())
             .unwrap_or_default();
         // Withdrawn first, forgotten after: cancelled in between, the relay is still
         // recorded as this peer's (denied to everyone else), never unowned.
         self.withdraw_relays(peer, &owned).await;
         self.relays.staged.lock().remove(peer);
-        self.relays.scoped.lock().remove(peer);
     }
 
     /// Give this transport a **proof lease** to one peer for one ceremony: where a
@@ -1367,7 +1392,7 @@ impl IrohPeerTransport {
                 .staged
                 .lock()
                 .values()
-                .any(|relays| relays.contains(url))
+                .any(|relays| relays.iter().any(|staged| &staged.url == url))
                 || self.relays.proof_names(url);
             if !used && !self.relays.is_operators(url) {
                 self.endpoint.remove_relay(url).await;
@@ -1492,12 +1517,9 @@ impl IrohPeerTransport {
     /// peer's route still names them. An operator relay is never withdrawn.
     async fn withdraw_relays(&self, owner: &PeerId, urls: &[::iroh::RelayUrl]) {
         for url in urls {
-            let used_elsewhere = self
-                .relays
-                .staged
-                .lock()
-                .iter()
-                .any(|(other, relays)| other != owner && relays.contains(url));
+            let used_elsewhere = self.relays.staged.lock().iter().any(|(other, relays)| {
+                other != owner && relays.iter().any(|staged| &staged.url == url)
+            });
             if !used_elsewhere && !self.relays.proof_names(url) && !self.relays.is_operators(url) {
                 self.endpoint.remove_relay(url).await;
             }
@@ -1692,6 +1714,13 @@ impl IrohPeerTransport {
     }
 
     async fn connection(&self, peer: &PeerId) -> Result<Connection, PeerTransportError> {
+        self.connection_at(peer)
+            .await
+            .map(|(connection, _generation)| connection)
+    }
+
+    /// A connection to `peer` and the generation of the route it was made under.
+    async fn connection_at(&self, peer: &PeerId) -> Result<(Connection, u64), PeerTransportError> {
         {
             let mut connections = self.connections.write().await;
             if let Some((connection, generation)) = connections.get(peer) {
@@ -1699,7 +1728,7 @@ impl IrohPeerTransport {
                     && self.route_is_current(peer, *generation)
                     && self.path_permitted(peer, connection)
                 {
-                    return Ok(connection.clone());
+                    return Ok((connection.clone(), *generation));
                 }
                 connection.close(0u32.into(), b"path not permitted");
             }
@@ -1709,10 +1738,40 @@ impl IrohPeerTransport {
         let connections = self.connections.read().await;
         match connections.get(peer) {
             Some((connection, generation)) if self.route_is_current(peer, *generation) => {
-                Ok(connection.clone())
+                Ok((connection.clone(), *generation))
             }
             _ => Err(PeerTransportError::Unreachable(peer.clone())),
         }
+    }
+
+    /// Open the stream a frame travels on, and decide **after** that await whether this
+    /// peer's route is still the one authority names (R8a, R8c): the whole live route
+    /// (the route's revision and the relay path's record) is copied and compared with a
+    /// fresh decision at the moment before the first byte. A route replaced, revoked or
+    /// no longer confirmed while the stream was being opened writes nothing.
+    async fn open_authorized(
+        &self,
+        peer: &PeerId,
+    ) -> Result<
+        (
+            Connection,
+            ::iroh::endpoint::SendStream,
+            ::iroh::endpoint::RecvStream,
+        ),
+        PeerTransportError,
+    > {
+        let (connection, generation) = self.connection_at(peer).await?;
+        let (send, recv) = connection
+            .open_bi()
+            .await
+            .map_err(|error| PeerTransportError::Send(error.to_string()))?;
+        #[cfg(test)]
+        self.relays.pause_point("send-stream-open").await;
+        if !self.route_is_current(peer, generation) || !self.path_permitted(peer, &connection) {
+            connection.close(0u32.into(), b"route changed");
+            return Err(PeerTransportError::Unreachable(peer.clone()));
+        }
+        Ok((connection, send, recv))
     }
 
     /// Whether the path `connection` is on right now is one `peer` may use: the
@@ -2019,7 +2078,6 @@ impl PeerTransport for IrohPeerTransport {
         peer: &PeerId,
         envelope: AgentEnvelope<Value>,
     ) -> Result<FrameVerdict, PeerTransportError> {
-        let connection = self.connection(peer).await?;
         let bytes = serde_json::to_vec(&envelope)
             .map_err(|error| PeerTransportError::Send(error.to_string()))?;
         if bytes.len() > MAX_FRAME_BYTES {
@@ -2029,11 +2087,9 @@ impl PeerTransport for IrohPeerTransport {
         }
         // A frame is a request, so it travels on a bidirectional stream: the
         // receiver answers on the same authenticated connection, which is what
-        // lets a short-lived sender learn the feed position it must chain to.
-        let (mut send, mut recv) = connection
-            .open_bi()
-            .await
-            .map_err(|error| PeerTransportError::Send(error.to_string()))?;
+        // lets a short-lived sender learn the feed position it must chain to. The
+        // route is judged again after that stream is open, just before the write.
+        let (connection, mut send, mut recv) = self.open_authorized(peer).await?;
         send.write_all(&bytes)
             .await
             .map_err(|error| PeerTransportError::Send(error.to_string()))?;
@@ -2091,7 +2147,6 @@ impl PeerTransport for IrohPeerTransport {
         peer: &PeerId,
         envelope: AgentEnvelope<Value>,
     ) -> Result<Option<crate::domain::models::FeedPosition>, PeerTransportError> {
-        let connection = self.connection(peer).await?;
         let bytes = serde_json::to_vec(&envelope)
             .map_err(|error| PeerTransportError::Send(error.to_string()))?;
         if bytes.len() > MAX_FRAME_BYTES {
@@ -2099,10 +2154,7 @@ impl PeerTransport for IrohPeerTransport {
                 "frame exceeds {MAX_FRAME_BYTES} bytes"
             )));
         }
-        let (mut send, mut recv) = connection
-            .open_bi()
-            .await
-            .map_err(|error| PeerTransportError::Send(error.to_string()))?;
+        let (_connection, mut send, mut recv) = self.open_authorized(peer).await?;
         send.write_all(&bytes)
             .await
             .map_err(|error| PeerTransportError::Send(error.to_string()))?;
