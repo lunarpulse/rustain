@@ -834,14 +834,20 @@ pub fn peer_dial_map_from_workspace(workspace: &Path, relays: &RelaySet) -> Peer
     // the roster's and stays, the extra relay is not. A pin a ceremony wrote and has not
     // durably committed is **not dialable**, and a pairing state that cannot be confirmed
     // yields no map at all (and says why): neither is turned into "reach on file".
-    let confirmed = match crate::adapters::peer_authority::gather(workspace) {
-        crate::adapters::peer_authority::Gathered::Confirmed(confirmed) => confirmed,
-        crate::adapters::peer_authority::Gathered::Unconfirmed { why, .. } => {
+    let gathered = crate::adapters::peer_authority::gather(workspace);
+    // A join that could not be confirmed still speaks for the operator's own pins (nobody's
+    // ceremony claims them); it never speaks for a claimed one.
+    let view = match gathered.view() {
+        Ok(view) => view,
+        Err(why) => {
             map.unconfirmed = Some(why.to_string());
             return map;
         }
     };
-    let snapshot = &confirmed.snapshot;
+    if let crate::adapters::peer_authority::View::Unconfirmed { why, .. } = &view {
+        map.unconfirmed = Some(why.to_string());
+    }
+    let snapshot = view.snapshot();
     let promoted = snapshot.promoted_aliases();
     let Some(store) = snapshot.reach.store() else {
         return map;
@@ -853,7 +859,7 @@ pub fn peer_dial_map_from_workspace(workspace: &Path, relays: &RelaySet) -> Peer
         let Some(peer_id) = peer.pinned_identity() else {
             continue;
         };
-        match crate::adapters::peer_authority::judge(snapshot, &peer_id) {
+        match view.standing(&peer_id) {
             crate::adapters::peer_authority::Standing::Pairing { .. }
             | crate::adapters::peer_authority::Standing::Independent { .. } => {}
             crate::adapters::peer_authority::Standing::Unknown(why) => {

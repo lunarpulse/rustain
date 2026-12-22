@@ -4698,6 +4698,266 @@ mod owner_tests {
         .expect("the test must finish in bounded time");
     }
 
+    /// Give the saved route of `alias` a direct address of `target` as well, without
+    /// changing its revision: the route stays exactly the pairing's own write, and an
+    /// exchange can reach the peer without a relay that does not exist.
+    fn add_direct_address(reach_path: &std::path::Path, alias: &str, target: &IrohPeerTransport) {
+        let direct = target.local_address().expect("address");
+        crate::adapters::p2p_reach::edit_entry_keeping_revision(reach_path, alias, |entry| {
+            let mut bundle: serde_json::Value =
+                serde_json::from_slice(entry.address.as_bytes()).expect("bundle");
+            let direct: serde_json::Value =
+                serde_json::from_slice(direct.as_bytes()).expect("direct");
+            for addr in direct["addrs"].as_array().expect("addrs") {
+                bundle["addrs"]
+                    .as_array_mut()
+                    .expect("addrs")
+                    .push(addr.clone());
+            }
+            entry.address = PeerAddress::from_bytes(serde_json::to_vec(&bundle).expect("json"))
+                .expect("address");
+        });
+    }
+
+    /// Run `request` on `owner` for at most `limit`: a ping to a host that has no ingress
+    /// waits a long time for its verdict, and what is asked here is only which route it
+    /// used.
+    async fn run_for(
+        owner: &TransportOwner,
+        request: PeerOwnerRequest,
+        limit: std::time::Duration,
+    ) {
+        let _ = tokio::time::timeout(limit, owner.handle(request)).await;
+    }
+
+    /// R5-262-02 / R8, items 3 and 4: a pairing is replaced by the **same key through a
+    /// different relay**, durably, and the successor's live handoff fails or never comes.
+    /// The warm predecessor route and its relay stay on the transport, and neither may be
+    /// used or credited: the relay carries no ordinary arrival, the route names no relay to
+    /// credit, a handoff for the replaced tuple is refused, and a normal owner probe stages
+    /// the **successor's** route (never reusing the cached predecessor). The exact handoff
+    /// then succeeds, and an independent operator route survives the whole time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_successor_revision_retires_the_predecessors_live_route_and_relay_when_its_handoff_fails()
+     {
+        tokio::time::timeout(std::time::Duration::from_secs(240), async {
+            use crate::domain::services::pairing::{GrantState, Hex};
+            let (relay_one, relay_two) =
+                ("https://relay-one.example/", "https://relay-two.example/");
+            let (a, b, c) = (host(1).await, host(2).await, host(3).await);
+            for host in [&b, &c] {
+                pin_peer_in_workspace_config(&host.config(), "a", &pin(1)).expect("pins a");
+                host.transport
+                    .set_probe_gate(Arc::new(WorkspaceProbeGate::new(
+                        host.dir.path().to_path_buf(),
+                    )));
+            }
+            // The independent operator route: an ordinary pin and route to c.
+            let c_id = pin(3).peer_id().expect("peer id");
+            pin_peer_in_workspace_config(&a.config(), "c", &pin(3)).expect("a pins c");
+            peer_authority::record_route(
+                &workspace_p2p_reach_path(a.dir.path()),
+                &a.config(),
+                "c",
+                &c_id,
+                &c.transport.local_address().expect("address"),
+                1,
+            )
+            .expect("c's route");
+            let owner = a.owner(1);
+            let reach_path = workspace_p2p_reach_path(a.dir.path());
+
+            // The predecessor: promoted, handed off, warmed by a normal probe and ping.
+            let (first, peer) = promoted_with_lease(&a, &owner, "b", 2, relay_one).await;
+            add_direct_address(&reach_path, "b", &b.transport);
+            let handed = owner
+                .handle(PeerOwnerRequest::FinishProof {
+                    tuple: first.clone(),
+                })
+                .await;
+            assert!(
+                matches!(handed, PeerOwnerOutcome::Handed { .. }),
+                "{handed:?}"
+            );
+            let probe = |alias: &str| PeerOwnerRequest::Probe {
+                alias: alias.to_owned(),
+            };
+            let (text, _) = rendered(owner.handle(probe("b")).await);
+            assert!(text.contains("b"), "{text}");
+            run_for(
+                &owner,
+                PeerOwnerRequest::Ping {
+                    alias: "b".into(),
+                    count: 1,
+                    interval_ms: 0,
+                },
+                std::time::Duration::from_secs(4),
+            )
+            .await;
+            let (text, failed) = rendered(owner.handle(probe("c")).await);
+            assert!(!failed, "control: the independent route is usable: {text}");
+            assert_eq!(
+                a.transport.route_rev(&peer).as_deref(),
+                Some(first.route_rev.as_str()),
+                "premise: the predecessor's route is live and warm"
+            );
+            assert!(a.transport.relay_permits(&peer, relay_one));
+            assert_eq!(a.transport.route_relays(&peer), [relay_one]);
+
+            // Same key, different relay, durably.
+            let journal = PairJournal::for_workspace(a.dir.path());
+            let second_id = Hex([6_u8; 16]);
+            journal
+                .begin_pending_routed(
+                    second_id,
+                    "b",
+                    Hex(signing(2).verifying_key().to_bytes()),
+                    Some(relay_two.to_owned()),
+                )
+                .expect("pending");
+            assert_eq!(
+                journal.commit(&second_id).expect("replaced"),
+                GrantState::Committed
+            );
+            let second = journal
+                .grant(&second_id)
+                .expect("read")
+                .expect("grant")
+                .tuple();
+            assert_ne!(first.route_rev, second.route_rev);
+            add_direct_address(&reach_path, "b", &b.transport);
+
+            // The successor's live handoff has not happened: the predecessor's route is
+            // still on the transport and is neither usable nor credited.
+            assert_eq!(
+                a.transport.route_rev(&peer).as_deref(),
+                Some(first.route_rev.as_str()),
+                "premise: the cached predecessor route is still live"
+            );
+            assert!(
+                !a.transport.relay_permits(&peer, relay_one),
+                "the predecessor's relay still carries traffic for the replaced pairing"
+            );
+            assert!(
+                !a.transport.relayed_arrival_is_ordinary(&peer, relay_one),
+                "an ordinary frame was admitted on the predecessor's relay"
+            );
+            assert!(
+                a.transport.route_relays(&peer).is_empty(),
+                "the predecessor's route earns relay credit"
+            );
+            // A failed handoff: the replaced tuple is refused and changes nothing.
+            let refused = owner
+                .handle(PeerOwnerRequest::FinishProof {
+                    tuple: first.clone(),
+                })
+                .await;
+            assert!(
+                matches!(refused, PeerOwnerOutcome::Refused { .. }),
+                "{refused:?}"
+            );
+            assert!(!a.transport.relay_permits(&peer, relay_one));
+            assert!(a.transport.route_relays(&peer).is_empty());
+
+            // A normal owner probe reuses nothing of the predecessor: it stages the route
+            // of the revision that is current, and says nothing of the old relay.
+            let (text, _) = rendered(owner.handle(probe("b")).await);
+            assert!(!text.contains(relay_one), "{text}");
+            assert_eq!(
+                a.transport.route_rev(&peer).as_deref(),
+                Some(second.route_rev.as_str()),
+                "a normal probe reused the predecessor's cached route"
+            );
+            assert_eq!(a.transport.route_relays(&peer), [relay_two]);
+            assert!(!a.transport.relay_permits(&peer, relay_one));
+            assert!(a.transport.relay_permits(&peer, relay_two));
+
+            // The exact handoff of the current tuple is acknowledged; the independent
+            // operator route was never disturbed.
+            let handed = owner
+                .handle(PeerOwnerRequest::FinishProof {
+                    tuple: second.clone(),
+                })
+                .await;
+            assert!(
+                matches!(&handed, PeerOwnerOutcome::Handed { tuple } if **tuple == second),
+                "{handed:?}"
+            );
+            let (text, failed) = rendered(owner.handle(probe("c")).await);
+            assert!(!failed, "the independent route did not survive: {text}");
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
+
+    /// R5-262-02 for an ordinary route: the same key and **equal bytes**, rewritten, is a
+    /// different write. The next normal probe and ping stage the new write; neither reuses
+    /// the cached one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rewritten_ordinary_route_is_restaged_by_the_next_probe_and_ping() {
+        tokio::time::timeout(std::time::Duration::from_secs(240), async {
+            let (a, b) = (host(1).await, host(2).await);
+            pin_peer_in_workspace_config(&b.config(), "a", &pin(1)).expect("b pins a");
+            b.transport.set_probe_gate(Arc::new(WorkspaceProbeGate::new(
+                b.dir.path().to_path_buf(),
+            )));
+            pin_peer_in_workspace_config(&a.config(), "b", &pin(2)).expect("a pins b");
+            let b_id = pin(2).peer_id().expect("peer id");
+            let reach_path = workspace_p2p_reach_path(a.dir.path());
+            let address = b.transport.local_address().expect("address");
+            let record = || {
+                peer_authority::record_route(&reach_path, &a.config(), "b", &b_id, &address, 1)
+                    .expect("route");
+                match peer_authority::saved_routes_at(&reach_path) {
+                    crate::domain::models::PeerReachState::Present(store) => {
+                        store.peer("b").expect("entry").rev.clone()
+                    }
+                    other => panic!("{other:?}"),
+                }
+            };
+            let owner = a.owner(1);
+            let probe = || PeerOwnerRequest::Probe {
+                alias: "b".to_owned(),
+            };
+            let first = record();
+            let (text, failed) = rendered(owner.handle(probe()).await);
+            assert!(!failed, "{text}");
+            assert_eq!(
+                a.transport.route_rev(&b_id).as_deref(),
+                Some(first.as_str())
+            );
+            // Equal bytes, written again: a new revision.
+            let second = record();
+            assert_ne!(first, second, "premise: the rewrite is a new write");
+            let (text, failed) = rendered(owner.handle(probe()).await);
+            assert!(!failed, "{text}");
+            assert_eq!(
+                a.transport.route_rev(&b_id).as_deref(),
+                Some(second.as_str()),
+                "a normal probe reused the cached route of an earlier write"
+            );
+            // And again for a ping.
+            let third = record();
+            run_for(
+                &owner,
+                PeerOwnerRequest::Ping {
+                    alias: "b".into(),
+                    count: 1,
+                    interval_ms: 0,
+                },
+                std::time::Duration::from_secs(4),
+            )
+            .await;
+            assert_eq!(
+                a.transport.route_rev(&b_id).as_deref(),
+                Some(third.as_str()),
+                "a normal ping reused the cached route of an earlier write"
+            );
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
+
     /// No owner, no probe: the CLI never falls back to an endpoint of its own.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn without_a_running_owner_a_probe_sends_nothing_and_says_so() {

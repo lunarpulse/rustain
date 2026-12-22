@@ -1489,6 +1489,10 @@ impl PairJournal {
 #[path = "pair_journal_round4_tests.rs"]
 mod round4_tests;
 
+#[cfg(all(test, feature = "p2p"))]
+#[path = "peer_authority_round6_tests.rs"]
+mod round6_tests;
+
 /// The registrar's persisted [`Registry`].
 #[derive(Debug, Clone)]
 pub struct RegistrarStore {

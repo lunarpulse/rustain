@@ -427,7 +427,7 @@ pub(crate) fn judge(snapshot: &Snapshot, peer: &PeerId) -> Standing {
 /// [`judge`] for a snapshot whose barrier could **not** be taken: a peer no ceremony
 /// claims is judged as the operator's own pin (what the roster says, which every writer
 /// of it syncs itself); a peer a ceremony claims in any recorded state is unknown.
-fn judge_unconfirmed(why: &Unconfirmed, visible: &Snapshot, peer: &PeerId) -> Standing {
+pub(crate) fn judge_unconfirmed(why: &Unconfirmed, visible: &Snapshot, peer: &PeerId) -> Standing {
     if let LedgerState::Unreadable(reason) = &visible.ledger {
         return Standing::Unknown(Unconfirmed::new(Component::Ledger, reason.clone()));
     }
@@ -452,12 +452,53 @@ fn judge_unconfirmed(why: &Unconfirmed, visible: &Snapshot, peer: &PeerId) -> St
 /// What `peer` stands at in `workspace` right now.
 #[must_use]
 pub fn standing(workspace: &Path, peer: &PeerId) -> Standing {
-    match gather(workspace) {
-        Gathered::Confirmed(confirmed) => judge(&confirmed.snapshot, peer),
-        Gathered::Unconfirmed { why, visible } => match visible {
-            Some(visible) => judge_unconfirmed(&why, &visible, peer),
-            None => Standing::Unknown(why),
-        },
+    let gathered = gather(workspace);
+    match gathered.view() {
+        Ok(view) => view.standing(peer),
+        Err(why) => Standing::Unknown(why.clone()),
+    }
+}
+
+/// What a join says: the confirmed one, or the visible one a failed barrier left, which
+/// can only ever speak for a peer no ceremony claims.
+pub(crate) enum View<'a> {
+    /// A barrier-confirmed join.
+    Confirmed(&'a Snapshot),
+    /// The barrier or a lock failed; this is what was readable anyway.
+    Unconfirmed {
+        why: &'a Unconfirmed,
+        visible: &'a Snapshot,
+    },
+}
+
+impl View<'_> {
+    pub(crate) fn snapshot(&self) -> &Snapshot {
+        match self {
+            Self::Confirmed(snapshot) => snapshot,
+            Self::Unconfirmed { visible, .. } => visible,
+        }
+    }
+
+    /// What `peer` stands at in this view.
+    pub(crate) fn standing(&self, peer: &PeerId) -> Standing {
+        match self {
+            Self::Confirmed(snapshot) => judge(snapshot, peer),
+            Self::Unconfirmed { why, visible } => judge_unconfirmed(why, visible, peer),
+        }
+    }
+}
+
+impl Gathered {
+    /// The join to judge on, or why there is none at all (not even a visible one).
+    pub(crate) fn view(&self) -> Result<View<'_>, &Unconfirmed> {
+        match self {
+            Self::Confirmed(confirmed) => Ok(View::Confirmed(&confirmed.snapshot)),
+            Self::Unconfirmed {
+                why,
+                visible: Some(visible),
+            } => Ok(View::Unconfirmed { why, visible }),
+            Self::Unconfirmed { why, visible: None } => Err(why),
+        }
     }
 }
 
@@ -474,10 +515,8 @@ pub fn admission(workspace: &Path, peer: &PeerId) -> PeerDialVerdict {
 /// or nothing is saved for it.
 #[must_use]
 pub fn current_route(workspace: &Path, peer: &PeerId) -> Option<CurrentRoute> {
-    let Gathered::Confirmed(confirmed) = gather(workspace) else {
-        return None;
-    };
-    route_in(&confirmed.snapshot, peer)
+    let gathered = gather(workspace);
+    route_in(&gathered.view().ok()?, peer)
 }
 
 /// One peer's current saved route.
@@ -489,8 +528,9 @@ pub struct CurrentRoute {
     pub pairing: bool,
 }
 
-pub(crate) fn route_in(snapshot: &Snapshot, peer: &PeerId) -> Option<CurrentRoute> {
-    let standing = judge(snapshot, peer);
+pub(crate) fn route_in(view: &View<'_>, peer: &PeerId) -> Option<CurrentRoute> {
+    let snapshot = view.snapshot();
+    let standing = view.standing(peer);
     let (alias, pairing) = match &standing {
         Standing::Pairing { alias, .. } => (alias.as_str(), true),
         Standing::Independent { alias } => (alias.as_str(), false),

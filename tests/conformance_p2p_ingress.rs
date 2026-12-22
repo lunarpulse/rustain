@@ -511,6 +511,119 @@ async fn a_probe_only_pairing_grant_admits_no_frame_until_it_is_promoted() {
     assert_eq!(consumer.bodies().await.as_slice(), &["while probe-only"]);
 }
 
+/// Story 26.2 R5-262-01 at the receiver: a pin a pairing wrote is not ordinary authority
+/// until the pairing's committed marker is recorded. The crash image is the one a restart
+/// between the pin and the marker leaves (the pin is on the roster, the ledger still says
+/// `Committing`): the very frame the committed pairing delivers is refused, an operator's
+/// own pin beside it is delivered throughout, and the recovery that records the marker
+/// restores the first.
+#[tokio::test]
+async fn a_ceremony_pin_without_its_committed_marker_delivers_no_frame_until_the_marker() {
+    use rustain::adapters::pair_journal::PairJournal;
+    use rustain::domain::services::pairing::{GrantState, Hex, Proof};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // An operator-owned pin first (seed 41): nobody's ceremony claims it.
+    write_allowlist_pins(tmp.path(), &[41]);
+    let (ingress, frames, consumer, _domain_rx) = hermetic_ingress(tmp.path());
+    let paired = AgentSigner::from_signing_key(signing_key(23));
+    let own = AgentSigner::from_signing_key(signing_key(41));
+    let (paired_peer, own_peer) = (
+        paired.identity().peer_id.clone(),
+        own.identity().peer_id.clone(),
+    );
+    let journal = PairJournal::for_workspace(tmp.path());
+    let ceremony = Hex([1_u8; 16]);
+    journal
+        .begin_pending(
+            ceremony,
+            "client-23",
+            Hex(signing_key(23).verifying_key().to_bytes()),
+        )
+        .expect("pending");
+    let grant = journal
+        .begin_proving(&ceremony)
+        .expect("proving")
+        .expect("roster accepts");
+    assert_eq!(
+        journal
+            .promote(&Proof {
+                ceremony,
+                peer: grant.remote.clone(),
+                relay: String::new(),
+                generation: grant.generation,
+                alias: grant.alias.clone(),
+                route_rev: grant.route_new.clone(),
+            })
+            .expect("promote"),
+        GrantState::Committed
+    );
+    // Control: the committed pairing's frame is delivered.
+    let first = signed_envelope(&paired, 1, Vec::new(), "committed-1", "committed");
+    frames
+        .send(inbound(first.clone(), &paired_peer))
+        .await
+        .expect("queue");
+    assert_eq!(ingress.accept_next().await.expect("admitted"), 1);
+
+    // The crash image: the pin stays, the marker is not recorded.
+    let ledger = tmp.path().join(".rustain/p2p-pairing.json");
+    let text = std::fs::read_to_string(&ledger).expect("ledger");
+    assert!(
+        text.contains("\"Committed\""),
+        "premise: the ledger's own spelling"
+    );
+    std::fs::write(&ledger, text.replace("\"Committed\"", "\"Committing\"")).expect("crash image");
+    let second = signed_envelope(
+        &paired,
+        2,
+        entry_hash(&first.header).expect("hash"),
+        "committed-2",
+        "after the crash",
+    );
+    frames
+        .send(inbound(second.clone(), &paired_peer))
+        .await
+        .expect("queue");
+    assert!(
+        matches!(
+            ingress.accept_next().await,
+            Err(PeerIngressError::Transport(_))
+        ),
+        "a pin with no committed marker admitted a frame"
+    );
+    assert_eq!(consumer.bodies().await.as_slice(), &["committed"]);
+    // The operator's own pin is delivered throughout.
+    frames
+        .send(inbound(
+            signed_envelope(&own, 1, Vec::new(), "own-1", "own"),
+            &own_peer,
+        ))
+        .await
+        .expect("queue");
+    assert_eq!(ingress.accept_next().await.expect("own pin admitted"), 1);
+
+    // The recovery records the marker: the same frame is then the pairing's.
+    journal.recover().expect("recover");
+    assert_eq!(
+        journal
+            .grant(&ceremony)
+            .expect("read")
+            .expect("grant")
+            .state,
+        GrantState::Committed
+    );
+    frames
+        .send(inbound(second, &paired_peer))
+        .await
+        .expect("queue");
+    assert_eq!(ingress.accept_next().await.expect("admitted again"), 2);
+    assert_eq!(
+        consumer.bodies().await.as_slice(),
+        &["committed", "own", "after the crash"]
+    );
+}
+
 #[test]
 fn p2p_listen_config_requests_listener() {
     let tmp = tempfile::tempdir().expect("tempdir");

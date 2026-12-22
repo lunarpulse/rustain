@@ -34,6 +34,7 @@ const STORAGE: &[&str] = &[
 const TEST_ONLY_FILES: &[&str] = &[
     "src/adapters/iroh/route_probe_cases.rs",
     "src/adapters/pair_journal_round4_tests.rs",
+    "src/adapters/peer_authority_round6_tests.rs",
 ];
 
 /// The identifiers only the accessor and storage may name in production: the raw reads of

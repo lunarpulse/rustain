@@ -1309,6 +1309,25 @@ impl IrohPeerTransport {
             .is_some()
     }
 
+    /// Whether `peer` may use the relay at `url` right now, by the scope's own rule
+    /// (test builds).
+    #[cfg(test)]
+    pub(crate) fn relay_permits(&self, peer: &PeerId, url: &str) -> bool {
+        self.relays.allows(peer, url)
+    }
+
+    /// Whether a frame from `peer` arriving over the relay `host` is an ordinary arrival
+    /// (test builds).
+    #[cfg(test)]
+    pub(crate) fn relayed_arrival_is_ordinary(&self, peer: &PeerId, host: &str) -> bool {
+        self.relays.arrival(
+            peer,
+            &PathObservation::Relayed {
+                host: host.to_owned(),
+            },
+        ) == Arrival::Ordinary
+    }
+
     /// Whether a live proof lease exists for `peer`.
     #[must_use]
     pub fn has_proof_route(&self, peer: &PeerId) -> bool {
