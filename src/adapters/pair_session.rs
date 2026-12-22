@@ -1053,7 +1053,27 @@ fn settle_handoff(
         };
     }
     match owner.ready(&tuple) {
-        Readiness::Ready => paired(proof, rtt_ms),
+        Readiness::Ready => {
+            // The files were read before the owner was asked: a revoke or a replacement
+            // between the two observations must not be reported as a pairing. The exact
+            // tuple is revalidated at the final outcome boundary.
+            let after = journal.saved(grant);
+            if let Some(why) = &after.unknown {
+                return Conclusion::Uncertain {
+                    detail: format!(
+                        "{cause} What this machine saved could not be confirmed ({why}) after \
+                         the daemon answered: whether the pairing stands is unknown."
+                    ),
+                };
+            }
+            if !after.joined {
+                owner.end_proof(&tuple);
+                return Conclusion::Ended {
+                    detail: format!("{cause} {}", saved_facts(grant, &after)),
+                };
+            }
+            paired(proof, rtt_ms)
+        }
         Readiness::NotInstalled(reason) => Conclusion::SavedNotLive {
             detail: format!(
                 "The pairing with {alias} is saved (confirmed from the files) and this machine \
@@ -1391,6 +1411,8 @@ mod tests {
         during: Box<dyn Fn() + Send + Sync>,
         /// Runs when the handoff is asked for, before the owner answers.
         before_handoff: Box<dyn Fn() + Send + Sync>,
+        /// Runs when readiness is asked for, before the owner answers.
+        during_ready: Box<dyn Fn() + Send + Sync>,
     }
 
     impl FakeOwner {
@@ -1405,6 +1427,7 @@ mod tests {
                 readiness: parking_lot::Mutex::new(Readiness::Ready),
                 during: Box::new(|| {}),
                 before_handoff: Box::new(|| {}),
+                during_ready: Box::new(|| {}),
             }
         }
     }
@@ -1451,6 +1474,7 @@ mod tests {
             self.handoff.lock().clone()
         }
         fn ready(&self, _tuple: &AuthorityTuple) -> Readiness {
+            (self.during_ready)();
             self.readiness.lock().clone()
         }
     }
@@ -2031,6 +2055,37 @@ mod tests {
                 statement.contains("no longer stands") && !statement.contains("is trusted"),
                 "{statement}"
             );
+        }
+    }
+
+    /// R5-262-04: a revoke that lands **between** the saved-facts read and the owner's
+    /// "ready" answer (after a lost acknowledgement) is never reported as a pairing: the
+    /// exact tuple is revalidated at the final boundary. Control: nothing changed.
+    #[test]
+    fn a_revoke_between_the_facts_and_the_ready_answer_is_not_reported_paired() {
+        for revoke in [false, true] {
+            let dir = tempfile::tempdir().expect("dir");
+            let (journal, id) = provisional(dir.path());
+            let proof = evidence(&journal, &id);
+            let mut owner = FakeOwner::new(vec![proved(proof, 3)]);
+            let racing = PairJournal::for_workspace(dir.path());
+            if revoke {
+                owner.during_ready = Box::new(move || {
+                    racing.revoke("agent-x").expect("revoke");
+                });
+            }
+            *owner.handoff.lock() = HandOff::Unknown("the connection closed".into());
+            *owner.readiness.lock() = Readiness::Ready;
+            let outcome = conclude(&journal, &owner, &id, BUDGET, PAUSE);
+            if revoke {
+                assert!(matches!(outcome, Conclusion::Ended { .. }), "{outcome:?}");
+                assert!(!journal.is_paired("agent-x"));
+            } else {
+                assert!(
+                    matches!(outcome, Conclusion::Paired { .. }),
+                    "control: {outcome:?}"
+                );
+            }
         }
     }
 
