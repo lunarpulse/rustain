@@ -115,9 +115,7 @@ mod live {
                 return 1;
             }
         };
-        if let Some(notice) =
-            crate::adapters::pair_journal::PairJournal::for_workspace(&workspace).legacy_notice()
-        {
+        if let Some(notice) = crate::adapters::peer_authority::legacy_notice(&workspace) {
             eprintln!("rustain pair: {notice}");
         }
         let runtime = tokio::runtime::Handle::current();

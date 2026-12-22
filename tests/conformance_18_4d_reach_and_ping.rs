@@ -151,9 +151,11 @@ fn ac4_ratchet_the_allowlist_loader_knows_nothing_about_reach() {
         .expect("production half");
     assert!(
         // ⚠ Story 18.4c extended the builder with the composed relay set (D13),
-        // so the call now carries a second argument. The rule this pins is
-        // unchanged: the daemon binds with **the builder's** output.
-        production.contains("peer_dial_map_from_workspace(workspace, &relay_set)"),
+        // so the call now carries a second argument. Story 26.2 (R8) made the builder
+        // reachable only through the current-authority accessor (`peer_authority::dial_map`
+        // is the one production door to `peer_dial_map_from_workspace`). The rule this
+        // pins is unchanged: the daemon binds with **the builder's** output.
+        production.contains("peer_authority::dial_map(workspace, &relay_set)"),
         "the daemon listener must bind with the builder's output"
     );
     assert!(
@@ -162,8 +164,13 @@ fn ac4_ratchet_the_allowlist_loader_knows_nothing_about_reach() {
     );
     let bridge = source("src/infrastructure/runtime/peer_bridge.rs");
     assert!(
-        bridge.contains("peer_dial_map_from_workspace(workspace, &relay_set)"),
+        bridge.contains("peer_authority::dial_map(workspace, &relay_set)"),
         "`peer ping` must resolve reach through the same builder"
+    );
+    let authority = source("src/adapters/peer_authority.rs");
+    assert!(
+        authority.contains("peer_dial_map_from_workspace(workspace, relays)"),
+        "the accessor's dial map is the one builder, not a second one"
     );
 }
 

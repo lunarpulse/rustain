@@ -112,13 +112,16 @@ impl PeerOwnerPort for LazyPeerOwner {
         let workspace = self.workspace.clone();
         let asked = request.clone();
         let allowed = tokio::task::spawn_blocking(move || {
-            let journal = crate::adapters::pair_journal::PairJournal::for_workspace(&workspace);
+            use crate::adapters::peer_authority as authority;
             match &asked {
-                PeerOwnerRequest::StageRoute { alias } => journal.is_paired(alias),
-                PeerOwnerRequest::FinishProof { tuple } => journal.is_paired(&tuple.alias),
-                PeerOwnerRequest::PairProbe { tuple } => journal
-                    .proving_grant(&tuple.ceremony)
-                    .is_ok_and(|grant| grant.is_some()),
+                PeerOwnerRequest::StageRoute { alias } => authority::is_paired(&workspace, alias),
+                // The exact tuple, never the alias: a successor's pairing, a revoke, or a
+                // state that cannot be confirmed brings no transport up for a stale intent.
+                PeerOwnerRequest::FinishProof { tuple } => authority::is_current(&workspace, tuple),
+                PeerOwnerRequest::PairProbe { tuple } => {
+                    authority::proving_grant(&workspace, &tuple.ceremony)
+                        .is_ok_and(|grant| grant.is_some_and(|grant| grant.tuple() == *tuple))
+                }
                 _ => false,
             }
         })

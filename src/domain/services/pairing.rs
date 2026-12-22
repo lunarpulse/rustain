@@ -1547,6 +1547,12 @@ impl EndpointLedger {
         self.committed().next().is_some()
     }
 
+    /// Every recorded grant, in any state: what a reader that must know whether a
+    /// ceremony claims a pin asks, whatever state the claim is in.
+    pub fn grants(&self) -> impl Iterator<Item = &Grant> {
+        self.grants.values()
+    }
+
     /// One grant by ID.
     #[must_use]
     pub fn grant(&self, ceremony: &CeremonyId) -> Option<&Grant> {

@@ -610,10 +610,13 @@ pub fn owner_routing(workspace: &Path, alias: &str) -> OwnerRouting {
     }
     // One lock-held, barrier-confirmed snapshot of the ledger, the pin and the route:
     // the decision is made on what was read together, never on two reads.
-    let snapshot = match journal.snapshot() {
-        Ok(snapshot) => snapshot,
-        Err(error) => return OwnerRouting::Unreadable(error.to_string()),
+    let confirmed = match crate::adapters::peer_authority::gather(workspace) {
+        crate::adapters::peer_authority::Gathered::Confirmed(confirmed) => confirmed,
+        crate::adapters::peer_authority::Gathered::Unconfirmed { why, .. } => {
+            return OwnerRouting::Unreadable(why.to_string());
+        }
     };
+    let snapshot = &confirmed.snapshot;
     match &snapshot.reach {
         PeerReachState::Present(store) => {
             // A tombstone (or any non-paired entry) is no saved pairing route.
@@ -706,9 +709,32 @@ pub struct PeerDialMap {
     /// Dialable peers whose route a confirmed pairing agreed, from the same read of
     /// the reach store as `dialable`: routing mode and target cannot disagree.
     paired: BTreeSet<PeerId>,
+    /// The identity (write revision) of the saved route each dialable peer's address
+    /// came from: what a live route is compared with to know it is still current.
+    revisions: HashMap<PeerId, String>,
+    /// Why nothing could be built: the join of the pairing state could not be confirmed.
+    /// Nothing is dialable then, and that is unknown, not "no reach on file".
+    unconfirmed: Option<String>,
 }
 
 impl PeerDialMap {
+    /// The revision of the saved route `peer`'s address came from.
+    #[must_use]
+    pub fn revision(&self, peer: &PeerId) -> Option<&str> {
+        self.revisions.get(peer).map(String::as_str)
+    }
+
+    /// The route revisions of every dialable peer.
+    #[must_use]
+    pub fn revisions(&self) -> HashMap<PeerId, String> {
+        self.revisions.clone()
+    }
+
+    /// Why the map could not be built, when the pairing state was not confirmed.
+    #[must_use]
+    pub fn unconfirmed(&self) -> Option<&str> {
+        self.unconfirmed.as_deref()
+    }
     /// The addresses the transport binds with.
     #[must_use]
     pub fn addresses(&self) -> HashMap<PeerId, PeerAddress> {
@@ -717,7 +743,7 @@ impl PeerDialMap {
 
     /// Whether this peer's dialable route is a pairing's (owner-only) route.
     #[must_use]
-    pub fn is_paired(&self, peer: &PeerId) -> bool {
+    pub fn is_pairing_route(&self, peer: &PeerId) -> bool {
         self.paired.contains(peer)
     }
 
@@ -805,35 +831,37 @@ pub fn peer_dial_map_from_workspace(workspace: &Path, relays: &RelaySet) -> Peer
     // the exception and the entry it is granted to cannot come from two reads. A paired
     // route with no promoted grant joined to it (an earlier build's, which pinned and
     // routed without proof) is judged as an ordinary entry: the pin it sits beside is
-    // the roster's and stays, the extra relay is not. A workspace that never paired
-    // (or whose pairing state cannot be snapshotted) reads the two files as before.
-    let journal = crate::adapters::pair_journal::PairJournal::for_workspace(workspace);
-    let snapshot = if journal.exists() {
-        journal.snapshot().ok()
-    } else {
-        None
-    };
-    let (reach, config, promoted) = match snapshot {
-        Some(snapshot) => {
-            let promoted = snapshot.promoted_aliases();
-            (snapshot.reach, snapshot.config, promoted)
+    // the roster's and stays, the extra relay is not. A pin a ceremony wrote and has not
+    // durably committed is **not dialable**, and a pairing state that cannot be confirmed
+    // yields no map at all (and says why): neither is turned into "reach on file".
+    let confirmed = match crate::adapters::peer_authority::gather(workspace) {
+        crate::adapters::peer_authority::Gathered::Confirmed(confirmed) => confirmed,
+        crate::adapters::peer_authority::Gathered::Unconfirmed { why, .. } => {
+            map.unconfirmed = Some(why.to_string());
+            return map;
         }
-        None => (
-            load_workspace_p2p_reach(&workspace_p2p_reach_path(workspace)),
-            load_workspace_p2p_config(&workspace_p2p_config_path(workspace)),
-            BTreeSet::new(),
-        ),
     };
-    let Some(store) = reach.store() else {
+    let snapshot = &confirmed.snapshot;
+    let promoted = snapshot.promoted_aliases();
+    let Some(store) = snapshot.reach.store() else {
         return map;
     };
-    let P2pConfigState::Present(peers) = config else {
+    let P2pConfigState::Present(peers) = &snapshot.config else {
         return map;
     };
-    for peer in &peers {
+    for peer in peers {
         let Some(peer_id) = peer.pinned_identity() else {
             continue;
         };
+        match crate::adapters::peer_authority::judge(snapshot, &peer_id) {
+            crate::adapters::peer_authority::Standing::Pairing { .. }
+            | crate::adapters::peer_authority::Standing::Independent { .. } => {}
+            crate::adapters::peer_authority::Standing::Unknown(why) => {
+                map.unconfirmed.get_or_insert_with(|| why.to_string());
+                continue;
+            }
+            crate::adapters::peer_authority::Standing::Absent(_) => continue,
+        }
         let Some(reach) = store.peer(&peer.id) else {
             continue;
         };
@@ -859,6 +887,7 @@ pub fn peer_dial_map_from_workspace(workspace: &Path, relays: &RelaySet) -> Peer
                 if promoted_route {
                     map.paired.insert(peer_id.clone());
                 }
+                map.revisions.insert(peer_id.clone(), reach.rev.clone());
                 map.dialable.insert(peer_id, address);
             }
             DialableReach::RelayNotConfigured => {
@@ -948,7 +977,7 @@ mod tests {
         legacy_paired_entry(&path, "srv", &relay_only, 1);
         let map = peer_dial_map_from_workspace(dir.path(), &RelaySet::empty());
         assert!(
-            map.get(&peer).is_none() && !map.is_paired(&peer),
+            map.get(&peer).is_none() && !map.is_pairing_route(&peer),
             "the legacy route kept the pairing's relay exception"
         );
         assert!(
@@ -963,7 +992,7 @@ mod tests {
         // Control: the operator names that relay themselves, so it is an ordinary route.
         let named: RelaySet = [RELAY.to_owned()].into_iter().collect();
         let map = peer_dial_map_from_workspace(dir.path(), &named);
-        assert!(map.get(&peer).is_some() && !map.is_paired(&peer));
+        assert!(map.get(&peer).is_some() && !map.is_pairing_route(&peer));
         // Control: a promoted pairing behind the same route restores the exception.
         let journal = crate::adapters::pair_journal::PairJournal::for_workspace(dir.path());
         journal
@@ -974,7 +1003,7 @@ mod tests {
         journal.commit(&Hex([2; 16])).expect("promoted");
         let map = peer_dial_map_from_workspace(dir.path(), &RelaySet::empty());
         assert!(
-            map.get(&peer).is_some() && map.is_paired(&peer),
+            map.get(&peer).is_some() && map.is_pairing_route(&peer),
             "a promoted pairing carries the relay exception"
         );
     }

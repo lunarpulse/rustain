@@ -1533,7 +1533,7 @@ pub async fn run() -> Result<()> {
                 .map_err(anyhow::Error::msg)?;
             if p2p_listen {
                 if let crate::domain::models::P2pConfigState::Malformed { reason } =
-                    crate::adapters::p2p_config::load_workspace_p2p_config(&p2p_config_path)
+                    crate::adapters::peer_authority::roster_at(&p2p_config_path)
                 {
                     anyhow::bail!(
                         "P2P listener configuration in {} is malformed: {reason}",

@@ -306,6 +306,58 @@ pub(crate) struct P2pConfigWriteLock {
 }
 
 impl P2pConfigWriteLock {
+    /// [`Self::acquire`] that gives up after `within` instead of waiting for the holder:
+    /// the lock a reader on an async worker takes, so a long holder (the owner's handoff,
+    /// held across an await) can only make that reader answer *unknown*, never stall the
+    /// worker. Always one attempt at least.
+    #[cfg(unix)]
+    pub(crate) fn acquire_within(
+        path: &Path,
+        within: std::time::Duration,
+    ) -> Result<Option<Self>, String> {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let parent = path
+            .parent()
+            .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
+        let lock_path = path.with_extension("json.lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .map_err(|error| format!("opening config lock {}: {error}", lock_path.display()))?;
+        let started = std::time::Instant::now();
+        loop {
+            // SAFETY: `file` owns this descriptor for the guard's lifetime.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(Some(Self { file: Some(file) }));
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::WouldBlock {
+                return Err(format!("locking config {}: {error}", lock_path.display()));
+            }
+            if started.elapsed() >= within {
+                return Ok(None);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// [`Self::acquire`] where no bounded wait exists: the plain lock.
+    #[cfg(not(unix))]
+    pub(crate) fn acquire_within(
+        path: &Path,
+        _within: std::time::Duration,
+    ) -> Result<Option<Self>, String> {
+        Self::acquire(path).map(Some)
+    }
+
     pub(crate) fn acquire(path: &Path) -> Result<Self, String> {
         let parent = path
             .parent()
@@ -931,11 +983,11 @@ fn write_config_atomically_planned(
     temporary
         .write_all(body.as_bytes())
         .map_err(|error| format!("writing a temporary file: {error}"))?;
-    temporary
-        .as_file()
-        .sync_all()
-        .map_err(|error| format!("fsync: {error}"))?;
-    // Last: only now may group or other read bits appear.
+    atomic_trace::note("write");
+    // Every metadata change lands **before** the final file sync, so the sync makes
+    // the file's content and its final mode durable together (R2). Group and other read
+    // bits appear only now, after the content, and the file is still unreachable under
+    // its name until the rename.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -947,14 +999,43 @@ fn write_config_atomically_planned(
     }
     #[cfg(not(unix))]
     let _ = plan;
+    atomic_trace::note("metadata");
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|error| format!("fsync: {error}"))?;
+    atomic_trace::note("file-sync");
     temporary
         .persist(path)
         .map_err(|error| format!("rename: {}", error.error))?;
+    atomic_trace::note("rename");
     // From here the file is visible but not yet durable: an error below leaves it
     // **durability-unknown**, and the pairing journal's barrier (taken before any
     // transition consumes the file) is what settles that, never the fact that the
     // bytes read back.
     sync_directory_of(path)
+}
+
+/// The order of one atomic replacement's steps (test builds), so a test can assert
+/// that metadata precedes the final file sync, and that the directory sync is last.
+#[cfg(test)]
+pub(crate) mod atomic_trace {
+    thread_local! {
+        static STEPS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    pub(crate) fn note(step: &'static str) {
+        STEPS.with(|steps| steps.borrow_mut().push(step));
+    }
+    /// The steps this thread's replacements took since the last call.
+    pub(crate) fn take() -> Vec<&'static str> {
+        STEPS.with(|steps| std::mem::take(&mut *steps.borrow_mut()))
+    }
+}
+
+/// Non-test builds record nothing.
+#[cfg(not(test))]
+mod atomic_trace {
+    pub(super) fn note(_step: &'static str) {}
 }
 
 /// The durability barrier for a file's directory entry: open the directory afresh
@@ -976,6 +1057,7 @@ pub(crate) fn sync_directory_of(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("syncing config directory: {error}"))?;
     #[cfg(not(unix))]
     let _ = parent;
+    atomic_trace::note("dir-sync");
     Ok(())
 }
 

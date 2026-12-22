@@ -109,11 +109,28 @@ pub struct RunScope {
     pub ca: ::iroh::tls::CaTlsConfig,
 }
 
-/// One peer's route: where to dial, and the generation it was staged under.
+/// What the transport asks of the pairing state at every use of a route (R8): the
+/// identity of the saved route that is current **now**, from the single current-authority
+/// accessor. A route or a pairing-scoped relay staged under another identity (a
+/// predecessor's, the same key and equal bytes included) is not used and earns no credit.
+/// `None` is "nothing confirmed": unknown, absent or unreadable all deny.
+pub trait RouteAuthority: Send + Sync + std::fmt::Debug {
+    /// The revision of `peer`'s current saved route, ordinary or a pairing's.
+    fn route_rev(&self, peer: &PeerId) -> Option<String>;
+    /// The revision of `peer`'s route when a promoted pairing joined to that exact route
+    /// stands; `None` otherwise.
+    fn pairing_route_rev(&self, peer: &PeerId) -> Option<String>;
+}
+
+/// One peer's route: where to dial, the generation it was staged under, and the identity
+/// of the saved route it was staged from (when it was staged from one).
 #[derive(Clone, Debug)]
 struct Route {
     address: EndpointAddr,
     generation: u64,
+    /// The write revision of the saved route this came from. A route that carries one is
+    /// used only while the current authority names that very revision.
+    rev: Option<String>,
 }
 
 /// One peer's **proof lease**: where a pairing's liveness probe dials, the relays that
@@ -150,6 +167,12 @@ struct RelayScope {
     composed: Vec<::iroh::RelayUrl>,
     /// Relays added by one peer's route, for that peer alone.
     staged: parking_lot::Mutex<HashMap<PeerId, Vec<::iroh::RelayUrl>>>,
+    /// The route revision a peer's staged relays were added for, when a pairing added
+    /// them: they carry traffic only while the current authority names a promoted
+    /// pairing joined to that very revision.
+    scoped: parking_lot::Mutex<HashMap<PeerId, String>>,
+    /// Where current authority is read from, once the composition installs it.
+    authority: parking_lot::RwLock<Option<Arc<dyn RouteAuthority>>>,
     /// The proof leases (route and relays together, one registry so the two can never
     /// disagree), for that peer's liveness probe alone, until the deadline. Never
     /// consulted for an ordinary frame: see [`Self::allows_proof`].
@@ -279,6 +302,8 @@ impl RelayScope {
         Self {
             composed,
             staged: parking_lot::Mutex::new(HashMap::new()),
+            scoped: parking_lot::Mutex::new(HashMap::new()),
+            authority: parking_lot::RwLock::new(None),
             proof: parking_lot::Mutex::new(HashMap::new()),
             route_lock: tokio::sync::Mutex::new(()),
             clock: parking_lot::RwLock::new(Arc::new(HostLeaseClock)),
@@ -380,10 +405,43 @@ impl RelayScope {
         if self.composed.iter().any(|relay| relay.as_str() == url) {
             return true;
         }
-        self.staged
+        let staged = self
+            .staged
             .lock()
             .get(peer)
-            .is_some_and(|relays| relays.iter().any(|relay| relay.as_str() == url))
+            .is_some_and(|relays| relays.iter().any(|relay| relay.as_str() == url));
+        if !staged {
+            return false;
+        }
+        // A relay a pairing added is that pairing's, at exactly the revision it was
+        // staged for: a successor's (even for the same key), a revoke, or a state that
+        // cannot be confirmed leaves it carrying nothing.
+        match self.scoped.lock().get(peer) {
+            None => true,
+            Some(rev) => {
+                self.authority
+                    .read()
+                    .as_ref()
+                    .and_then(|authority| authority.pairing_route_rev(peer))
+                    .as_ref()
+                    == Some(rev)
+            }
+        }
+    }
+
+    /// Whether `route` is still what current authority names for `peer`. A route staged
+    /// without an identity (a local run, a test fixture) has nothing to compare; one that
+    /// carries a revision needs an installed authority that names the same one.
+    fn route_authorized(&self, peer: &PeerId, route: &Route) -> bool {
+        let Some(rev) = &route.rev else {
+            return true;
+        };
+        self.authority
+            .read()
+            .as_ref()
+            .and_then(|authority| authority.route_rev(peer))
+            .as_ref()
+            == Some(rev)
     }
 
     /// `address` with only the operator's relays: what this host may say about
@@ -554,11 +612,40 @@ impl IrohPeerTransport {
         Self::compose(
             secret_key_bytes,
             peer_addresses,
+            HashMap::new(),
             relay,
             true,
             process_run_scope().as_ref(),
         )
         .await
+    }
+
+    /// [`Self::bind`] for routes that come from saved routes: `revisions` names, per
+    /// peer, the write revision of the saved route its address came from, so each initial
+    /// route (and the relay a pairing named for it) is used only while that revision is
+    /// still the current one.
+    pub async fn bind_with_revisions(
+        secret_key_bytes: [u8; 32],
+        peer_addresses: HashMap<PeerId, PeerAddress>,
+        revisions: HashMap<PeerId, String>,
+        relay: &RelayMode,
+    ) -> Result<Self, PeerTransportError> {
+        Self::compose(
+            secret_key_bytes,
+            peer_addresses,
+            revisions,
+            relay,
+            true,
+            process_run_scope().as_ref(),
+        )
+        .await
+    }
+
+    /// Install where current authority is read from. Once the composition has paired
+    /// state to consult, every route and pairing-scoped relay that carries a revision is
+    /// compared with it at each use.
+    pub fn use_route_authority(&self, authority: Arc<dyn RouteAuthority>) {
+        *self.relays.authority.write() = Some(authority);
     }
 
     /// Bind inside one local pairing run (Story 26.2): the endpoint talks to that
@@ -569,7 +656,15 @@ impl IrohPeerTransport {
         relay: &RelayMode,
         scope: &RunScope,
     ) -> Result<Self, PeerTransportError> {
-        Self::compose(secret_key_bytes, peer_addresses, relay, true, Some(scope)).await
+        Self::compose(
+            secret_key_bytes,
+            peer_addresses,
+            HashMap::new(),
+            relay,
+            true,
+            Some(scope),
+        )
+        .await
     }
 
     /// Bind with the direct (IP) transport removed, so the only way out is the
@@ -595,7 +690,15 @@ impl IrohPeerTransport {
         peer_addresses: HashMap<PeerId, PeerAddress>,
         relay: &RelayMode,
     ) -> Result<Self, PeerTransportError> {
-        Self::compose(secret_key_bytes, peer_addresses, relay, false, None).await
+        Self::compose(
+            secret_key_bytes,
+            peer_addresses,
+            HashMap::new(),
+            relay,
+            false,
+            None,
+        )
+        .await
     }
 
     /// The one endpoint composition. `direct_paths` is `true` on every
@@ -603,6 +706,7 @@ impl IrohPeerTransport {
     async fn compose(
         secret_key_bytes: [u8; 32],
         peer_addresses: HashMap<PeerId, PeerAddress>,
+        revisions: HashMap<PeerId, String>,
         relay: &RelayMode,
         direct_paths: bool,
         scope: Option<&RunScope>,
@@ -718,6 +822,7 @@ impl IrohPeerTransport {
         // operator's set, so for every legacy host this loop adds nothing.
         let relays = Arc::new(RelayScope::new(composed_relays));
         let mut staged_relays = HashMap::new();
+        let mut scoped_relays = HashMap::new();
         for (peer, address) in &decoded {
             let extra: Vec<::iroh::RelayUrl> = relay_urls_of(address)
                 .into_iter()
@@ -733,9 +838,13 @@ impl IrohPeerTransport {
             }
             if !extra.is_empty() {
                 staged_relays.insert(peer.clone(), extra);
+                if let Some(rev) = revisions.get(peer) {
+                    scoped_relays.insert(peer.clone(), rev.clone());
+                }
             }
         }
         *relays.staged.lock() = staged_relays;
+        *relays.scoped.lock() = scoped_relays;
         let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_CAPACITY);
         let accept_cancel = CancellationToken::new();
         let signing = ed25519_dalek::SigningKey::from_bytes(&secret_key_bytes);
@@ -753,11 +862,13 @@ impl IrohPeerTransport {
             .into_iter()
             .map(|(peer, address)| {
                 let generation = route_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let rev = revisions.get(&peer).cloned();
                 (
                     peer,
                     Route {
                         address,
                         generation,
+                        rev,
                     },
                 )
             })
@@ -818,6 +929,28 @@ impl IrohPeerTransport {
         &self,
         peer: &PeerId,
         address: &PeerAddress,
+    ) -> Result<(), PeerTransportError> {
+        self.stage_route_with(peer, address, None).await
+    }
+
+    /// [`Self::stage_route`] for a route that comes from a saved route: `rev` is the
+    /// write revision of that entry. The route, and any relay a pairing named for it, is
+    /// used only while the current authority names that same revision; a successor's
+    /// (same key, even equal bytes) retires it, and so does anything unconfirmed.
+    pub async fn stage_route_as(
+        &self,
+        peer: &PeerId,
+        address: &PeerAddress,
+        rev: &str,
+    ) -> Result<(), PeerTransportError> {
+        self.stage_route_with(peer, address, Some(rev)).await
+    }
+
+    async fn stage_route_with(
+        &self,
+        peer: &PeerId,
+        address: &PeerAddress,
+        rev: Option<&str>,
     ) -> Result<(), PeerTransportError> {
         let endpoint_addr = decode_address(address)?;
         match derive_peer_endpoint_identity(endpoint_addr.id.as_bytes()) {
@@ -883,6 +1016,7 @@ impl IrohPeerTransport {
             Route {
                 address: endpoint_addr,
                 generation,
+                rev: rev.map(str::to_owned),
             },
         );
         if let Some((connection, _)) = self.connections.write().await.remove(peer) {
@@ -895,6 +1029,17 @@ impl IrohPeerTransport {
             .filter(|url| !wanted.contains(url))
             .collect();
         self.withdraw_relays(peer, &stale).await;
+        {
+            let mut scoped = self.relays.scoped.lock();
+            match rev {
+                Some(rev) if !wanted.is_empty() => {
+                    scoped.insert(peer.clone(), rev.to_owned());
+                }
+                _ => {
+                    scoped.remove(peer);
+                }
+            }
+        }
         self.relays.staged.lock().insert(peer.clone(), wanted);
         Ok(())
     }
@@ -918,6 +1063,7 @@ impl IrohPeerTransport {
         // recorded as this peer's (denied to everyone else), never unowned.
         self.withdraw_relays(peer, &owned).await;
         self.relays.staged.lock().remove(peer);
+        self.relays.scoped.lock().remove(peer);
     }
 
     /// Give this transport a **proof lease** to one peer for one ceremony: where a
@@ -1316,9 +1462,10 @@ impl IrohPeerTransport {
     /// path really is the one the pairing agreed.
     #[must_use]
     pub fn route_relays(&self, peer: &PeerId) -> Vec<String> {
-        self.peer_addresses
-            .read()
-            .get(peer)
+        // A route that is not the current authority's names no relay to credit.
+        let route = self.peer_addresses.read().get(peer).cloned();
+        route
+            .filter(|route| self.relays.route_authorized(peer, route))
             .map(|route| {
                 relay_urls_of(&route.address)
                     .iter()
@@ -1326,6 +1473,17 @@ impl IrohPeerTransport {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// The revision of the saved route `peer`'s live route was staged from, if it was
+    /// staged from one: what a caller compares with the current saved route to know the
+    /// live route is not a predecessor's.
+    #[must_use]
+    pub fn route_rev(&self, peer: &PeerId) -> Option<String> {
+        self.peer_addresses
+            .read()
+            .get(peer)
+            .and_then(|route| route.rev.clone())
     }
 
     /// The relay this endpoint holds a **connected** session with right now, if any:
@@ -1501,10 +1659,12 @@ impl IrohPeerTransport {
 
     /// Whether `generation` is still `peer`'s current route.
     fn route_is_current(&self, peer: &PeerId, generation: u64) -> bool {
-        self.peer_addresses
-            .read()
-            .get(peer)
-            .is_some_and(|route| route.generation == generation)
+        // The route is copied out first: the authority may read files, and no route lock
+        // is held across that.
+        let route = self.peer_addresses.read().get(peer).cloned();
+        route.is_some_and(|route| {
+            route.generation == generation && self.relays.route_authorized(peer, &route)
+        })
     }
 
     /// Cache a freshly dialed connection, **only** if the route it was dialed under
@@ -1756,6 +1916,11 @@ impl PeerTransport for IrohPeerTransport {
             .get(peer)
             .cloned()
             .ok_or_else(|| PeerTransportError::Unreachable(peer.clone()))?;
+        // Nothing is dialed over a route the current authority no longer names (a
+        // predecessor's revision, or state that cannot be confirmed).
+        if !self.relays.route_authorized(peer, &route) {
+            return Err(PeerTransportError::Unreachable(peer.clone()));
+        }
         let connection = self
             .endpoint
             .connect(route.address, PEER_ALPN)

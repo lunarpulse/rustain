@@ -997,7 +997,7 @@ fn handoff(
     let tuple = grant.tuple();
     let acknowledged = match owner.hand_off(&tuple) {
         HandOff::Done => {
-            let saved = journal.saved(grant);
+            let saved = crate::adapters::peer_authority::saved(journal, grant);
             if saved.unknown.is_none() && saved.joined {
                 return paired(proof, rtt_ms);
             }
@@ -1031,7 +1031,7 @@ fn settle_handoff(
     cause: &str,
 ) -> Conclusion {
     let tuple = grant.tuple();
-    let saved = journal.saved(grant);
+    let saved = crate::adapters::peer_authority::saved(journal, grant);
     if let Some(why) = &saved.unknown {
         return Conclusion::Uncertain {
             detail: format!(
@@ -1057,7 +1057,7 @@ fn settle_handoff(
             // The files were read before the owner was asked: a revoke or a replacement
             // between the two observations must not be reported as a pairing. The exact
             // tuple is revalidated at the final outcome boundary.
-            let after = journal.saved(grant);
+            let after = crate::adapters::peer_authority::saved(journal, grant);
             if let Some(why) = &after.unknown {
                 return Conclusion::Uncertain {
                     detail: format!(
@@ -1137,7 +1137,7 @@ fn after_proof(
     cause: String,
 ) -> Conclusion {
     let ended = journal.cancel(&grant.ceremony);
-    let saved = journal.saved(grant);
+    let saved = crate::adapters::peer_authority::saved(journal, grant);
     if let Some(why) = &saved.unknown {
         return Conclusion::Uncertain {
             detail: format!(

@@ -427,30 +427,8 @@ fn prepare(args: &LocalArgs) -> Result<(PathBuf, PathBuf, (u64, u64)), LocalRefu
     make_dir(&workspace)?;
     make_dir(&workspace.join(".rustain"))?;
     make_dir(&state)?;
-    let roster = workspace.join(".rustain").join("p2p.json");
-    {
-        use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode_0600()
-            .open(&roster)
-            .map_err(io)?;
-        file.write_all(b"{\"agents\":{}}\n").map_err(io)?;
-        file.sync_all().map_err(io)?;
-    }
+    crate::adapters::peer_authority::create_private_roster(&workspace).map_err(io)?;
     Ok((workspace, state, identity))
-}
-
-trait Mode0600 {
-    fn mode_0600(&mut self) -> &mut Self;
-}
-
-impl Mode0600 for std::fs::OpenOptions {
-    fn mode_0600(&mut self) -> &mut Self {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        self.mode(0o600)
-    }
 }
 
 fn start_control(

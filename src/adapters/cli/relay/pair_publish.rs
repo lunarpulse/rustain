@@ -36,8 +36,8 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
-use crate::adapters::p2p_config::write_config_atomically;
 use crate::adapters::pair_wire::Publication;
+use crate::adapters::peer_authority::write_atomically;
 use crate::adapters::relay_admission::{
     PairPin, PairWriteRefusal, PreparedPair, RosterTransaction,
 };
@@ -338,7 +338,7 @@ impl Publisher {
     fn persist(&self, state: &State) -> Result<(), PublishRefusal> {
         let body = serde_json::to_string_pretty(&state.persisted)
             .map_err(|_| PublishRefusal::Unavailable)?;
-        write_config_atomically(
+        write_atomically(
             &self.config.state_dir.join(STATE_FILE),
             ".pair-publisher-",
             &format!("{body}\n"),

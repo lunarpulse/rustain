@@ -1285,16 +1285,22 @@ async fn compose_p2p_listener(
     // cut adds no daemon-initiated dial at all; the map is supplied so reach is
     // in place for a future dialer and so the listener and `peer ping` share one
     // source. The only exercised dialer is `peer ping`.
+    let dial_map = crate::adapters::peer_authority::dial_map(workspace, &relay_set);
     let transport = std::sync::Arc::new(
-        crate::adapters::iroh::IrohPeerTransport::bind(
+        crate::adapters::iroh::IrohPeerTransport::bind_with_revisions(
             transport_secret_key,
-            crate::adapters::p2p_reach::peer_dial_map_from_workspace(workspace, &relay_set)
-                .addresses(),
+            dial_map.addresses(),
+            dial_map.revisions(),
             &relay_mode,
         )
         .await
         .context("binding the P2P listener")?,
     );
+    // From the first frame, every route and pairing-scoped relay is compared with the
+    // current authority at each use (the owner installs the same on its own).
+    transport.use_route_authority(std::sync::Arc::new(
+        crate::adapters::peer_authority::WorkspaceRouteAuthority::new(workspace),
+    ));
     // Probes are answered only on a host that has paired: the gate is the same
     // per-frame pin check every frame gets, and a host with no pairing state has
     // no probe responder at all (a probe is then an unreadable frame, as before).
@@ -1314,7 +1320,7 @@ async fn compose_p2p_listener(
     // may name a port nobody is listening on. A reach write failure degrades —
     // the listener still serves, and `peer invite` then emits its honest
     // no-address copy — because reach is reachability, not admission.
-    if let Err(error) = crate::adapters::p2p_reach::publish_self_reach(
+    if let Err(error) = crate::adapters::peer_authority::publish_own_address(
         &crate::infrastructure::paths::workspace_p2p_reach_path(workspace),
         &local_address,
         chrono::Utc::now().timestamp(),
@@ -1340,7 +1346,7 @@ async fn compose_p2p_listener(
         tokio::spawn(async move {
             watcher_transport
                 .republish_address_on_change(watcher_cancel, |address| {
-                    match crate::adapters::p2p_reach::publish_self_reach_on_change(
+                    match crate::adapters::peer_authority::publish_own_address_on_change(
                         &reach_path,
                         &address,
                         chrono::Utc::now().timestamp(),
@@ -1364,9 +1370,7 @@ async fn compose_p2p_listener(
     // silently admits nobody. The refusal path names the peer that knocked, not
     // this hole, so the operator hears about it here instead.
     if let crate::domain::models::P2pConfigState::Present(peers) =
-        crate::adapters::p2p_config::load_workspace_p2p_config(
-            &crate::infrastructure::paths::workspace_p2p_config_path(workspace),
-        )
+        crate::adapters::peer_authority::roster(workspace)
     {
         let unpinned: Vec<&str> = peers
             .iter()

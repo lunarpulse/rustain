@@ -30,11 +30,8 @@ use crate::adapters::cli::peer::PeerAction;
 use crate::adapters::cli::peer::rows;
 use crate::adapters::cli::peer::{add, invite, list, ping, revoke, show};
 use crate::adapters::daemon::protocol::{PeerOwnerOutcome, PeerOwnerRequest};
-use crate::adapters::p2p_config::{
-    load_workspace_p2p_config, pin_peer_in_workspace_config, remove_peer_from_workspace_config,
-};
-use crate::adapters::p2p_reach::record_peer_reach;
 use crate::adapters::pair_journal::{JournalError, PairJournal, RevokeOutcome};
+use crate::adapters::peer_authority;
 use crate::adapters::tui::decision_queue::{self, PendingPeerAdd};
 use crate::adapters::tui::state::TuiState;
 use crate::domain::models::{
@@ -121,8 +118,8 @@ pub(crate) async fn run_cli(action: &PeerAction) -> anyhow::Result<()> {
             // The route is decided by the durable current route authority (the
             // persisted paired route), never by prunable history; an unreadable
             // one in a workspace that has paired sends nothing.
-            let routing = crate::adapters::p2p_reach::owner_routing(&workspace, alias);
-            if let crate::adapters::p2p_reach::OwnerRouting::Unreadable(reason) = &routing {
+            let routing = peer_authority::owner_route(&workspace, alias);
+            if let peer_authority::OwnerRouting::Unreadable(reason) = &routing {
                 anyhow::bail!(
                     "Nothing was sent: this workspace has paired, and the saved routes could not \
                      be read ({reason}). Fix .rustain/p2p-reach.json first; no second endpoint \
@@ -195,7 +192,7 @@ pub(crate) async fn run_cli(action: &PeerAction) -> anyhow::Result<()> {
             .await
         }
         PeerAction::List { json } => {
-            let config = load_workspace_p2p_config(&config_path);
+            let config = peer_authority::roster_at(&config_path);
             list::render_peer_list(
                 &peer_roster(&config),
                 list::listen_flag(&config_path),
@@ -205,7 +202,7 @@ pub(crate) async fn run_cli(action: &PeerAction) -> anyhow::Result<()> {
             )
         }
         PeerAction::Show { alias } => {
-            let config = load_workspace_p2p_config(&config_path);
+            let config = peer_authority::roster_at(&config_path);
             show::render_peer_show(alias, &config, &relay, &mut stdout)
         }
         PeerAction::Revoke { target, now } => {
@@ -242,7 +239,7 @@ async fn run_cli_add(
     let offered_id = decoded
         .peer_id()
         .map_err(|error| anyhow::anyhow!("could not derive the offered peer id: {error}"))?;
-    let config = load_workspace_p2p_config(config_path);
+    let config = peer_authority::roster_at(config_path);
     // D15 — the claimed reach is untrusted remote input and is filtered **before**
     // anything is persisted or dialed. A refusal here refuses the whole import:
     // silently dropping the address while keeping the pin would leave the operator
@@ -310,11 +307,8 @@ async fn run_cli_add(
             // decided: a new key under the alias makes it stale. The identity of that write
             // is kept, so the empty-address clear after the pin removes this entry and
             // never a replacement written since.
-            let stale_route = crate::adapters::p2p_reach::route_identity(
-                &workspace_p2p_reach_path(workspace),
-                alias,
-            )
-            .ok();
+            let stale_route =
+                peer_authority::route_stamp(&workspace_p2p_reach_path(workspace), alias).ok();
             let card = rows::confirm_card_text(alias, &decoded, &offered_id);
             let mut stdin = std::io::BufReader::new(std::io::stdin());
             if !add::confirm_on_terminal(&card, &mut stdin, out)? {
@@ -379,13 +373,10 @@ fn write_imported_reach(
         // since (a pairing's replacement, a refresh) is somebody's newer decision and
         // survives, and the check and the clear are one roster-locked transaction.
         let cleared = match stale_route {
-            Some(identity) => crate::adapters::p2p_reach::clear_peer_reach_if(
-                &reach_path,
-                config_path,
-                alias,
-                identity,
-            )
-            .map(|_| ()),
+            Some(identity) => {
+                peer_authority::clear_route_if(&reach_path, config_path, alias, identity)
+                    .map(|_| ())
+            }
             // The route could not be read when the key was judged: nothing is known about
             // what is filed there now, so nothing is cleared (never an unconditional
             // fallback that could remove a pairing's or a refresh's newer route).
@@ -402,7 +393,7 @@ fn write_imported_reach(
             )),
         };
     };
-    match record_peer_reach(
+    match peer_authority::record_route(
         &reach_path,
         config_path,
         alias,
@@ -443,16 +434,15 @@ async fn run_cli_reach_refresh(
         )?;
         return Ok(());
     };
-    let on_file =
-        crate::adapters::p2p_reach::load_workspace_p2p_reach(&workspace_p2p_reach_path(workspace))
-            .store()
-            .and_then(|store| store.peer(alias))
-            .map(|reach| (reach.address.clone(), reach.paired));
+    let on_file = peer_authority::saved_routes_at(&workspace_p2p_reach_path(workspace))
+        .store()
+        .and_then(|store| store.peer(alias))
+        .map(|reach| (reach.address.clone(), reach.paired));
     // Only a route a **current** pairing stands behind is the pairing's; the raw `paired`
     // bit of an earlier build's entry is not that authority, and such a route is
     // refreshed like any ordinary one.
     if on_file.as_ref().is_some_and(|(_, paired)| *paired)
-        && PairJournal::for_workspace(workspace).is_paired(alias)
+        && peer_authority::is_paired(workspace, alias)
     {
         writeln!(
             out,
@@ -491,7 +481,7 @@ async fn run_cli_reach_refresh(
         writeln!(out, "{}", add::AddRefusal::Ticket(error).message())?;
         anyhow::bail!("peer add refused: the ticket expired before confirmation");
     }
-    match record_peer_reach(
+    match peer_authority::record_route(
         &workspace_p2p_reach_path(workspace),
         config_path,
         alias,
@@ -522,6 +512,7 @@ pub(crate) fn resolve_ping_route(
     alias: &str,
 ) -> Result<(PeerId, PeerAddress, crate::domain::models::RelayMode, bool), ping::PingRefusal> {
     resolve_ping(workspace, config_path, alias)
+        .map(|(peer, address, relay, paired, _)| (peer, address, relay, paired))
 }
 
 /// Resolve an alias to the identity and address `peer ping` would use.
@@ -534,15 +525,25 @@ pub(crate) fn resolve_ping_target(
     alias: &str,
 ) -> Result<(PeerId, PeerAddress, crate::domain::models::RelayMode), ping::PingRefusal> {
     resolve_ping(workspace, config_path, alias)
-        .map(|(peer, address, relay, _)| (peer, address, relay))
+        .map(|(peer, address, relay, _, _)| (peer, address, relay))
 }
+
+/// The resolution with the revision of the saved route the address came from, read from
+/// the same confirmed join as the address.
+type Resolved = (
+    PeerId,
+    PeerAddress,
+    crate::domain::models::RelayMode,
+    bool,
+    Option<String>,
+);
 
 fn resolve_ping(
     workspace: &std::path::Path,
     config_path: &std::path::Path,
     alias: &str,
-) -> Result<(PeerId, PeerAddress, crate::domain::models::RelayMode, bool), ping::PingRefusal> {
-    let peers = match load_workspace_p2p_config(config_path) {
+) -> Result<Resolved, ping::PingRefusal> {
+    let peers = match peer_authority::roster_at(config_path) {
         P2pConfigState::Present(peers) => peers,
         P2pConfigState::Absent => return Err(ping::PingRefusal::UnknownAlias),
         P2pConfigState::Malformed { reason } => {
@@ -566,17 +567,24 @@ fn resolve_ping(
     )
     .mode();
     let relay_set = crate::adapters::relay_config::relay_url_set(&relay);
-    let mut dial_map =
-        crate::adapters::p2p_reach::peer_dial_map_from_workspace(workspace, &relay_set);
-    let paired = dial_map.is_paired(&peer_id);
+    let mut dial_map = peer_authority::dial_map(workspace, &relay_set);
+    let paired = dial_map.is_pairing_route(&peer_id);
+    let rev = dial_map.revision(&peer_id).map(str::to_owned);
     let address = match dial_map.remove(&peer_id) {
         Some(address) => address,
         None if dial_map.excluded_by_relay_set(alias) => {
             return Err(ping::PingRefusal::RelayNotConfigured);
         }
+        // The pairing state could not be confirmed (or a ceremony's pin is not durably
+        // committed): that is not "no reach on file", and nothing is dialed on it.
+        None if dial_map.unconfirmed().is_some() => {
+            return Err(ping::PingRefusal::LocalFault {
+                reason: dial_map.unconfirmed().unwrap_or_default().to_owned(),
+            });
+        }
         None => return Err(ping::PingRefusal::NoReach),
     };
-    Ok((peer_id, address, relay, paired))
+    Ok((peer_id, address, relay, paired, rev))
 }
 
 /// `peer ping` on the CLI for an ordinary (not paired) route, already resolved:
@@ -844,6 +852,11 @@ impl TransportOwner {
         transport.use_lease_clock(std::sync::Arc::new(JournalClock(
             PairJournal::for_workspace(&workspace),
         )));
+        // Every route and pairing-scoped relay this transport holds is compared with the
+        // current authority at each use.
+        transport.use_route_authority(std::sync::Arc::new(
+            peer_authority::WorkspaceRouteAuthority::new(&workspace),
+        ));
         Self {
             core: std::sync::Arc::new(OwnerCore {
                 transport,
@@ -861,14 +874,20 @@ impl TransportOwner {
 
 #[cfg(all(unix, feature = "p2p"))]
 impl OwnerCore {
-    /// Where this alias is reached, from the files on disk right now.
-    async fn resolve(&self, alias: &str) -> Result<(PeerId, PeerAddress), ping::PingRefusal> {
+    /// Where this alias is reached, from the files on disk right now, and the revision of
+    /// the saved route that address came from (the identity a live route must carry to be
+    /// reused).
+    async fn resolve(
+        &self,
+        alias: &str,
+    ) -> Result<(PeerId, PeerAddress, Option<String>), ping::PingRefusal> {
         let workspace = self.workspace.clone();
         let alias = alias.to_owned();
         tokio::task::spawn_blocking(move || {
             let config_path = workspace_p2p_config_path(&workspace);
-            resolve_ping_target(&workspace, &config_path, &alias)
-                .map(|(peer, address, _relay)| (peer, address))
+            let (peer, address, _relay, _paired, rev) =
+                resolve_ping(&workspace, &config_path, &alias)?;
+            Ok((peer, address, rev))
         })
         .await
         .unwrap_or_else(|error| {
@@ -883,8 +902,7 @@ impl OwnerCore {
         let workspace = self.workspace.clone();
         let alias = alias.to_owned();
         tokio::task::spawn_blocking(move || {
-            crate::adapters::p2p_reach::owner_routing(&workspace, &alias)
-                == crate::adapters::p2p_reach::OwnerRouting::Owner
+            peer_authority::owner_route(&workspace, &alias) == peer_authority::OwnerRouting::Owner
         })
         .await
         .unwrap_or(false)
@@ -895,26 +913,35 @@ impl OwnerCore {
         let workspace = self.workspace.clone();
         let peer = peer.clone();
         tokio::task::spawn_blocking(move || {
-            crate::adapters::p2p_config::peer_dial_verdict_from_workspace(&workspace, &peer)
+            peer_authority::admission(&workspace, &peer)
                 == crate::domain::services::peer_dial::PeerDialVerdict::Admit
         })
         .await
         .unwrap_or(true)
     }
 
-    /// Persisted route to live route: stage it unless this transport already holds
-    /// one for the peer (`force` re-stages after a change on disk).
+    /// Persisted route to live route: stage it unless this transport already holds the
+    /// route of **exactly** the saved revision `rev` for the peer. A live route of
+    /// another revision (a predecessor's, the same key and equal bytes included) is
+    /// replaced through the same registration path, never reused.
     async fn ensure_route(
         &self,
         peer: &PeerId,
         address: &PeerAddress,
-        force: bool,
+        rev: Option<&str>,
     ) -> Result<(), crate::domain::ports::PeerTransportError> {
-        if force || !self.transport.has_route(peer) {
+        let Some(rev) = rev else {
+            // The saved route has no identity this owner can confirm: nothing is staged
+            // or reused for it.
+            return Err(crate::domain::ports::PeerTransportError::Unreachable(
+                peer.clone(),
+            ));
+        };
+        if self.transport.route_rev(peer).as_deref() != Some(rev) {
             // Logged: a pairing's handoff installs the route before anyone asks, so a
             // witness can tell "installed by the handoff" from "staged by this request".
             tracing::info!("the owner staged a route on demand");
-            self.transport.stage_route(peer, address).await?;
+            self.transport.stage_route_as(peer, address, rev).await?;
         }
         Ok(())
     }
@@ -924,7 +951,7 @@ impl OwnerCore {
         use crate::adapters::iroh::ProbeFailure;
 
         let reconcile = self.reconcile.lock().await;
-        let (peer, address) = match self.resolve(alias).await {
+        let (peer, address, rev) = match self.resolve(alias).await {
             Ok(target) => target,
             Err(refusal) => {
                 return PeerOwnerOutcome::Refused {
@@ -932,7 +959,7 @@ impl OwnerCore {
                 };
             }
         };
-        if let Err(error) = self.ensure_route(&peer, &address, false).await {
+        if let Err(error) = self.ensure_route(&peer, &address, rev.as_deref()).await {
             let report = ProbeReport::Unreachable {
                 reason: error.to_string(),
             };
@@ -997,7 +1024,7 @@ impl OwnerCore {
 
     /// The live probe-only grant of `ceremony` and its **original** deadline, read from
     /// the journal now.
-    async fn proving_lease(
+    async fn live_proof_grant(
         &self,
         ceremony: crate::domain::services::pairing::CeremonyId,
     ) -> Option<(
@@ -1006,8 +1033,7 @@ impl OwnerCore {
     )> {
         let workspace = self.workspace.clone();
         tokio::task::spawn_blocking(move || {
-            PairJournal::for_workspace(&workspace)
-                .proving_lease(&ceremony)
+            peer_authority::proving_lease(&workspace, &ceremony)
                 .ok()
                 .flatten()
         })
@@ -1033,7 +1059,7 @@ impl OwnerCore {
         };
         let _reconcile = self.reconcile.lock().await;
         self.holds.hold("stage-lease-after-lock").await;
-        let Some((grant, deadline)) = self.proving_lease(tuple.ceremony).await else {
+        let Some((grant, deadline)) = self.live_proof_grant(tuple.ceremony).await else {
             return Err(refuse(
                 "No live pending pairing matches that request (it ended, expired or was \
                  revoked). Nothing was sent.",
@@ -1119,7 +1145,7 @@ impl OwnerCore {
         // probe: whatever waited (the owner lock, the staging) cannot probe for a pairing
         // that ended meanwhile.
         if !self
-            .proving_lease(tuple.ceremony)
+            .live_proof_grant(tuple.ceremony)
             .await
             .is_some_and(|(now, _)| now.tuple() == tuple)
         {
@@ -1137,7 +1163,7 @@ impl OwnerCore {
                     if wanted.contains(&host) =>
                 {
                     // The grant must still be the one that was probed for.
-                    let still = self.proving_lease(tuple.ceremony).await;
+                    let still = self.live_proof_grant(tuple.ceremony).await;
                     if still.as_ref().is_some_and(|(now, _)| now.tuple() == tuple) {
                         return PeerOwnerOutcome::Proved {
                             tuple: Box::new(tuple),
@@ -1169,17 +1195,17 @@ impl OwnerCore {
 
     /// The roster lock and one snapshot, taken on a blocking thread (the lock is a file
     /// lock and the caller may be a task).
-    async fn hold_snapshot(
+    async fn hold_join(
         &self,
     ) -> Result<
         (
-            crate::adapters::p2p_config::P2pConfigWriteLock,
+            peer_authority::RosterGuard,
             crate::adapters::pair_journal::Snapshot,
         ),
         String,
     > {
         let workspace = self.workspace.clone();
-        tokio::task::spawn_blocking(move || PairJournal::for_workspace(&workspace).hold_snapshot())
+        tokio::task::spawn_blocking(move || peer_authority::hold_join(&workspace))
             .await
             .map_err(|error| error.to_string())?
             .map_err(|error| error.to_string())
@@ -1197,7 +1223,7 @@ impl OwnerCore {
         expected: Option<&AuthorityTuple>,
         alias: &str,
     ) -> Result<AuthorityTuple, String> {
-        let (guard, snapshot) = self.hold_snapshot().await.map_err(|error| {
+        let (guard, snapshot) = self.hold_join().await.map_err(|error| {
             format!(
                 "The saved pairing state could not be confirmed ({error}); nothing was installed."
             )
@@ -1230,7 +1256,11 @@ impl OwnerCore {
             drop(guard);
             return Err("The pairing names no valid peer.".to_owned());
         };
-        if let Err(error) = self.transport.stage_route(&peer_id, &address).await {
+        if let Err(error) = self
+            .transport
+            .stage_route_as(&peer_id, &address, &tuple.route_rev)
+            .await
+        {
             drop(guard);
             return Err(format!(
                 "The route for {alias} could not be staged ({error})."
@@ -1287,7 +1317,7 @@ impl OwnerCore {
             };
         }
         let reconcile = self.reconcile.lock().await;
-        let (peer, address) = match self.resolve(alias).await {
+        let (peer, address, rev) = match self.resolve(alias).await {
             Ok(target) => target,
             Err(refusal) => {
                 return PeerOwnerOutcome::Refused {
@@ -1295,7 +1325,7 @@ impl OwnerCore {
                 };
             }
         };
-        if let Err(error) = self.ensure_route(&peer, &address, false).await {
+        if let Err(error) = self.ensure_route(&peer, &address, rev.as_deref()).await {
             return PeerOwnerOutcome::Refused {
                 reason: rows::ping_refusal_text(
                     alias,
@@ -1383,7 +1413,7 @@ impl OwnerCore {
                 // the roster lock with one barrier-confirmed snapshot. The tuple must be
                 // the one the files make current **and** the one this owner installed.
                 let _reconcile = self.reconcile.lock().await;
-                let (guard, snapshot) = match self.hold_snapshot().await {
+                let (guard, snapshot) = match self.hold_join().await {
                     Ok(held) => held,
                     Err(error) => {
                         return PeerOwnerOutcome::Unknown {
@@ -1997,13 +2027,27 @@ async fn batch_still_trusted(
     route_at_start: Option<u64>,
 ) -> bool {
     let (workspace, presented) = (workspace.to_path_buf(), peer.clone());
-    let admitted = tokio::task::spawn_blocking(move || {
-        crate::adapters::p2p_config::peer_dial_verdict_from_workspace(&workspace, &presented)
-            == crate::domain::services::peer_dial::PeerDialVerdict::Admit
+    // The pin, and the saved route the live route was staged from, are judged together on
+    // the current authority: a replaced route (another revision) ends the batch even
+    // when the key is the same.
+    let current = tokio::task::spawn_blocking(move || {
+        let admitted = peer_authority::admission(&workspace, &presented)
+            == crate::domain::services::peer_dial::PeerDialVerdict::Admit;
+        admitted.then(|| peer_authority::current_route(&workspace, &presented))
     })
     .await
-    .unwrap_or(false);
-    admitted && route_at_start.is_some() && transport.route_generation(peer) == route_at_start
+    .unwrap_or(None);
+    let Some(route) = current else {
+        return false;
+    };
+    // A route with no saved identity (a CLI's own endpoint) has nothing to compare; one
+    // staged from a saved route must be the current one.
+    let same_revision = match (transport.route_rev(peer), route) {
+        (None, _) => true,
+        (Some(live), Some(current)) => live == current.rev,
+        (Some(_), None) => false,
+    };
+    same_revision && route_at_start.is_some() && transport.route_generation(peer) == route_at_start
 }
 
 /// Append the outbound frame-attempt record (D10).
@@ -2051,7 +2095,7 @@ pub(crate) async fn record_pin(
     key: &PinnedKey,
     peer_id: &PeerId,
 ) -> PeerOutcome {
-    let current = load_workspace_p2p_config(config_path);
+    let current = peer_authority::roster_at(config_path);
     match peer_import_verdict(alias, key, &current) {
         PeerImportVerdict::Pin => {}
         PeerImportVerdict::AlreadyPinned => {
@@ -2134,7 +2178,7 @@ fn pin_manually(
             .pin_after_owed_revokes(alias, key)
             .map_err(|error| error.to_string())
     } else {
-        pin_peer_in_workspace_config(config_path, alias, key)
+        peer_authority::pin(config_path, alias, key)
     }
 }
 
@@ -2192,7 +2236,7 @@ pub(crate) async fn revoke_peer(
     config_path: &std::path::Path,
     target: &str,
 ) -> PeerOutcome {
-    let config = load_workspace_p2p_config(config_path);
+    let config = peer_authority::roster_at(config_path);
     let journal = PairJournal::for_workspace(workspace);
     let verdict = peer_revoke_verdict(target, &config);
     if let PeerRevokeVerdict::RefuseUnreadable { reason } = &verdict {
@@ -2219,7 +2263,7 @@ pub(crate) async fn revoke_peer(
     if !journal.exists() {
         return match verdict {
             PeerRevokeVerdict::Remove { alias, peer_id } => {
-                if let Err(error) = remove_peer_from_workspace_config(config_path, &alias) {
+                if let Err(error) = peer_authority::unpin(config_path, &alias) {
                     return PeerOutcome {
                         text: format!(
                             "The revocation was recorded but .rustain/p2p.json could not be \
@@ -2294,7 +2338,7 @@ pub(crate) async fn revoke_peer(
                 }
                 _ => (vec![target.to_owned()], PeerId::parse(target).ok()),
             };
-            let route_note = crate::adapters::p2p_reach::clear_paired_reach(
+            let route_note = peer_authority::clear_pairing_routes(
                 &workspace_p2p_reach_path(workspace),
                 config_path,
                 &route_aliases,
@@ -2308,7 +2352,7 @@ pub(crate) async fn revoke_peer(
             let note = format!("{note}{route_note}");
             match verdict {
                 PeerRevokeVerdict::Remove { alias, peer_id } => {
-                    if let Err(error) = remove_peer_from_workspace_config(config_path, &alias) {
+                    if let Err(error) = peer_authority::unpin(config_path, &alias) {
                         return PeerOutcome {
                             text: format!(
                                 "The revocation was recorded but .rustain/p2p.json could not be \
@@ -2336,7 +2380,7 @@ pub(crate) async fn revoke_peer(
             // The fence may be recorded and the removal still owed. Say which
             // half stands, from the roster as it is now.
             let still_pinned = matches!(
-                peer_revoke_verdict(target, &load_workspace_p2p_config(config_path)),
+                peer_revoke_verdict(target, &peer_authority::roster_at(config_path)),
                 PeerRevokeVerdict::Remove { .. }
             );
             let text = if still_pinned {
@@ -2407,7 +2451,7 @@ fn mint_local_ticket(
     let public_key = signer.identity().public_key.clone();
     // Exactly one bundle, or none (D4). One `EndpointAddr` is one endpoint; two
     // elements would be two endpoints, which this format does not mean.
-    let addresses = crate::adapters::p2p_reach::load_workspace_p2p_reach(
+    let addresses = peer_authority::saved_routes_at(
         &crate::infrastructure::paths::workspace_p2p_reach_path(workspace),
     )
     .own()
@@ -2455,7 +2499,7 @@ pub(crate) async fn peer_command(
         PeerCommandArgs::List { json } => {
             let mut buffer = Vec::new();
             let rendered = list::render_peer_list(
-                &peer_roster(&load_workspace_p2p_config(&config_path)),
+                &peer_roster(&peer_authority::roster_at(&config_path)),
                 list::listen_flag(&config_path),
                 &relay,
                 json,
@@ -2465,7 +2509,7 @@ pub(crate) async fn peer_command(
         }
         PeerCommandArgs::Show { alias } => {
             let mut buffer = Vec::new();
-            let config = load_workspace_p2p_config(&config_path);
+            let config = peer_authority::roster_at(&config_path);
             let rendered = show::render_peer_show(&alias, &config, &relay, &mut buffer);
             handler::show_peer_message(state, render_or_error(rendered, buffer));
         }
@@ -2550,7 +2594,7 @@ async fn raise_peer_add_confirm(
             );
         }
     };
-    let config = load_workspace_p2p_config(&config_path);
+    let config = peer_authority::roster_at(&config_path);
     // D15 — filter before the card is raised: the operator must be shown what
     // this host would actually dial, and a hostile bundle must never get as far
     // as a keypress.
@@ -2563,12 +2607,10 @@ async fn raise_peer_add_confirm(
         // reach-only refresh card. ⛔ Not a re-pin: the key is not up for
         // decision, and the card says so.
         PeerImportVerdict::AlreadyPinned => {
-            let on_file = crate::adapters::p2p_reach::load_workspace_p2p_reach(
-                &workspace_p2p_reach_path(&workspace),
-            )
-            .store()
-            .and_then(|store| store.peer(alias))
-            .map(|entry| entry.address.clone());
+            let on_file = peer_authority::saved_routes_at(&workspace_p2p_reach_path(&workspace))
+                .store()
+                .and_then(|store| store.peer(alias))
+                .map(|entry| entry.address.clone());
             if reach.is_none() || on_file == reach {
                 return handler::show_peer_message(
                     state,
@@ -2687,7 +2729,7 @@ pub async fn resolve_peer_add(
                 rows::nothing_changed_text("This key is already pinned", &pending.alias),
             );
         };
-        match record_peer_reach(
+        match peer_authority::record_route(
             &workspace_p2p_reach_path(&workspace),
             &config_path,
             &pending.alias,
@@ -2711,11 +2753,8 @@ pub async fn resolve_peer_add(
     }
     // The entry filed under this alias when the key was decided is the stale one: its
     // identity is kept so the empty-address clear never removes a later write.
-    let stale_route = crate::adapters::p2p_reach::route_identity(
-        &workspace_p2p_reach_path(&workspace),
-        &pending.alias,
-    )
-    .ok();
+    let stale_route =
+        peer_authority::route_stamp(&workspace_p2p_reach_path(&workspace), &pending.alias).ok();
     let outcome = record_pin(
         &workspace,
         &config_path,
@@ -2819,6 +2858,10 @@ impl TransportOwner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapters::p2p_config::{
+        load_workspace_p2p_config, pin_peer_in_workspace_config, remove_peer_from_workspace_config,
+    };
+    use crate::adapters::p2p_reach::record_peer_reach;
 
     /// R5-262-03: an empty-address import whose initial read of the saved routes failed
     /// clears **nothing** (there is no unconditional fallback that could remove a newer
@@ -3483,6 +3526,7 @@ mod tests {
 /// is felt on the very next probe over the same warm connection.
 #[cfg(all(test, unix, feature = "p2p"))]
 mod owner_tests {
+    use crate::adapters::p2p_config::remove_peer_from_workspace_config;
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -3650,7 +3694,7 @@ mod owner_tests {
         let peer = pin(seed).peer_id().expect("peer id");
         let (_, deadline) = owner
             .core
-            .proving_lease(ceremony)
+            .live_proof_grant(ceremony)
             .await
             .expect("a live probe-only grant");
         let address = crate::adapters::iroh::relay_only_address(&key.0, relay).expect("address");
@@ -4084,7 +4128,7 @@ mod owner_tests {
                 .expect("ordinary route");
             let (_, deadline) = owner
                 .core
-                .proving_lease(grant.ceremony)
+                .live_proof_grant(grant.ceremony)
                 .await
                 .expect("lease");
             a.transport
@@ -4224,7 +4268,7 @@ mod owner_tests {
                 .expect("proving")
                 .expect("grant");
             let peer = pin(2).peer_id().expect("peer id");
-            let (_, deadline) = owner.core.proving_lease(ceremony).await.expect("lease");
+            let (_, deadline) = owner.core.live_proof_grant(ceremony).await.expect("lease");
             let address = crate::adapters::iroh::relay_only_address(
                 &signing(2).verifying_key().to_bytes(),
                 relay,

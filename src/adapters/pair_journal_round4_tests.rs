@@ -217,7 +217,7 @@ fn the_read_side_join_is_exact_about_revision_and_relay() {
     );
     let map = peer_dial_map_from_workspace(fx.dir.path(), &RelaySet::empty());
     assert!(
-        map.get(&peer(3)).is_none() && !map.is_paired(&peer(3)),
+        map.get(&peer(3)).is_none() && !map.is_pairing_route(&peer(3)),
         "the relay exception reached an entry that is not the pairing's"
     );
     // Control: the grant's own write restores it.
@@ -556,7 +556,7 @@ fn current_authority_survives_terminal_history_pressure_and_is_retired_only_by_r
     assert_eq!(owner_routing(fx.dir.path(), "srv"), OwnerRouting::Owner);
     let map = peer_dial_map_from_workspace(fx.dir.path(), &RelaySet::empty());
     assert!(
-        map.get(&peer(3)).is_some() && map.is_paired(&peer(3)),
+        map.get(&peer(3)).is_some() && map.is_pairing_route(&peer(3)),
         "the relay exception disappeared with the history"
     );
     assert!(
@@ -591,7 +591,7 @@ fn a_legacy_paired_route_refreshes_without_losing_its_pin_or_gaining_the_excepti
     legacy_paired_entry(&fx.reach(), "srv", &relay_address(3, RELAY), 1);
     let denied = |fx: &Fx| {
         let map = peer_dial_map_from_workspace(fx.dir.path(), &RelaySet::empty());
-        map.get(&peer(3)).is_none() && !map.is_paired(&peer(3))
+        map.get(&peer(3)).is_none() && !map.is_pairing_route(&peer(3))
     };
     assert!(denied(&fx), "premise: the legacy route holds no exception");
     let refreshed = relay_address(3, "https://refreshed.example/");
@@ -612,7 +612,7 @@ fn a_legacy_paired_route_refreshes_without_losing_its_pin_or_gaining_the_excepti
     let configured: RelaySet = [RELAY.to_owned()].into_iter().collect();
     legacy_paired_entry(&fx.reach(), "srv", &relay_address(3, RELAY), 1);
     let map = peer_dial_map_from_workspace(fx.dir.path(), &configured);
-    assert!(map.get(&peer(3)).is_some() && !map.is_paired(&peer(3)));
+    assert!(map.get(&peer(3)).is_some() && !map.is_pairing_route(&peer(3)));
     // Control: a route a current pairing stands behind is the pairing's.
     let paired = Fx::new();
     let grant = paired.promoted(1, "srv", 3);
@@ -807,7 +807,7 @@ fn legacy_notices_state_the_pin_the_roster_holds_and_only_the_exception_that_is_
     // The configured ordinary relay really does carry it.
     let configured: RelaySet = [RELAY.to_owned()].into_iter().collect();
     let map = peer_dial_map_from_workspace(fx.dir.path(), &configured);
-    assert!(map.get(&peer(3)).is_some() && !map.is_paired(&peer(3)));
+    assert!(map.get(&peer(3)).is_some() && !map.is_pairing_route(&peer(3)));
 
     // No pin at all.
     let fx = Fx::new();

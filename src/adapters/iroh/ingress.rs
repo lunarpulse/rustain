@@ -9,7 +9,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::IrohPeerTransport;
-use crate::adapters::p2p_config::peer_dial_verdict_from_workspace;
+use crate::adapters::peer_authority;
 use crate::adapters::rap::{
     FrameSettlement, PeerDeliveryError, ReplayReservation, ReplayWindow, VerifiedPeerFrameHandler,
     VerifyError, verify_envelope_reserved,
@@ -229,10 +229,8 @@ impl IrohPeerIngress {
         // Blocking file I/O, off the async worker thread — the same discipline
         // `admit_frame` uses for the same read.
         matches!(
-            tokio::task::spawn_blocking(move || peer_dial_verdict_from_workspace(
-                &workspace, &presented
-            ))
-            .await,
+            tokio::task::spawn_blocking(move || peer_authority::admission(&workspace, &presented))
+                .await,
             Ok(PeerDialVerdict::Admit)
         )
     }
@@ -329,11 +327,10 @@ impl IrohPeerIngress {
         // the async worker thread.
         let workspace = self.workspace.clone();
         let presented = frame.peer_id.clone();
-        let verdict = tokio::task::spawn_blocking(move || {
-            peer_dial_verdict_from_workspace(&workspace, &presented)
-        })
-        .await
-        .map_err(|error| PeerTransportError::Shutdown(error.to_string()))?;
+        let verdict =
+            tokio::task::spawn_blocking(move || peer_authority::admission(&workspace, &presented))
+                .await
+                .map_err(|error| PeerTransportError::Shutdown(error.to_string()))?;
         match verdict {
             PeerDialVerdict::Admit => {}
             PeerDialVerdict::Refuse(reason) => return Err(refusal_error(reason).into()),
@@ -594,10 +591,9 @@ impl super::probe::ProbeGate for WorkspaceProbeGate {
             // pairing grant that names this peer: the pending state of a pairing
             // that has not yet been proven. Ordinary frames never read it.
             matches!(
-                peer_dial_verdict_from_workspace(&workspace, &presented),
+                peer_authority::admission(&workspace, &presented),
                 PeerDialVerdict::Admit
-            ) || crate::adapters::pair_journal::PairJournal::for_workspace(&workspace)
-                .proving_peer(&presented)
+            ) || peer_authority::proving_peer(&workspace, &presented)
         })
         .await;
         match verdict {
@@ -742,7 +738,7 @@ mod gate_tests {
                 .expect("roster accepts");
             assert_eq!(gate.admit(&peer(7)).await, ProbeAdmission::Admit);
             assert_ne!(
-                peer_dial_verdict_from_workspace(dir.path(), &peer(7)),
+                peer_authority::admission(dir.path(), &peer(7)),
                 PeerDialVerdict::Admit,
                 "ordinary frame admission refuses the very same peer"
             );

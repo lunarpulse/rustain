@@ -548,9 +548,17 @@ impl PairJournal {
     /// lock the caller holds and **after** the durability barrier.
     pub(crate) fn snapshot_locked(
         &self,
-        _lock: &P2pConfigWriteLock,
+        lock: &P2pConfigWriteLock,
     ) -> Result<Snapshot, JournalError> {
         self.barrier()?;
+        Ok(self.read_locked(lock))
+    }
+
+    /// The same three reads **without** the barrier: what is visible, not what is known
+    /// durable. Only the accessor's fail-closed path asks for it, to tell whether a
+    /// pairing claims a peer at all when the barrier could not be taken; nothing may be
+    /// admitted, consumed or reported saved on it.
+    pub(crate) fn read_locked(&self, _lock: &P2pConfigWriteLock) -> Snapshot {
         let ledger = match std::fs::read_to_string(&self.path) {
             Ok(text) => match serde_json::from_str(&text) {
                 Ok(ledger) => LedgerState::Present(ledger),
@@ -559,11 +567,20 @@ impl PairJournal {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => LedgerState::Absent,
             Err(error) => LedgerState::Unreadable(error.to_string()),
         };
-        Ok(Snapshot {
+        Snapshot {
             ledger,
             config: load_workspace_p2p_config(&self.config_path),
             reach: load_workspace_p2p_reach(&self.reach_path),
-        })
+        }
+    }
+
+    /// The ledger as it is **after the durability barrier**, under the roster lock: what
+    /// a reader that is about to consume a record (a proof reader) must see, never a
+    /// visible-but-unsynced write.
+    fn confirmed_ledger(&self) -> Result<EndpointLedger, JournalError> {
+        let _lock = P2pConfigWriteLock::acquire(&self.config_path).map_err(JournalError::Write)?;
+        self.barrier()?;
+        self.load()
     }
 
     /// [`Self::snapshot_locked`] under a lock taken here.
@@ -1030,7 +1047,9 @@ impl PairJournal {
         &self,
         ceremony: &CeremonyId,
     ) -> Result<Option<(Grant, Deadline)>, JournalError> {
-        let ledger = self.load()?;
+        // The proof reader consumes the record: it reads it only after the barrier, so a
+        // proving grant whose directory sync failed answers no proof.
+        let ledger = self.confirmed_ledger()?;
         // After the load: a reading taken first could be stale by the file read.
         let now = self.now();
         Ok(ledger
@@ -1043,7 +1062,7 @@ impl PairJournal {
     #[must_use]
     pub fn proving_peer(&self, peer: &PeerId) -> bool {
         self.exists()
-            && self.load().is_ok_and(|ledger| {
+            && self.confirmed_ledger().is_ok_and(|ledger| {
                 let now = self.now();
                 ledger.proving_peer(peer.as_str(), &now)
             })
@@ -1277,6 +1296,9 @@ impl PairJournal {
     /// its next recovery.
     pub fn pin_after_owed_revokes(&self, alias: &str, key: &PinnedKey) -> Result<(), JournalError> {
         let lock = P2pConfigWriteLock::acquire(&self.config_path).map_err(JournalError::Write)?;
+        // A manual pin consumes the owed revokes the ledger records: it reads them only
+        // after the barrier (an explicit revoke, by contrast, never waits for one).
+        self.barrier()?;
         let mut ledger = self.load()?;
         self.settle_revokes(&mut ledger, &lock)?;
         pin_peer_locked(&self.config_path, alias, key, &lock).map_err(JournalError::Write)
