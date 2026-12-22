@@ -90,6 +90,8 @@ pub mod jws;
 #[cfg(feature = "a2a")]
 pub mod lifecycle;
 #[cfg(feature = "a2a")]
+pub(crate) mod observe;
+#[cfg(feature = "a2a")]
 pub mod projection;
 #[cfg(feature = "a2a")]
 pub mod provider;
@@ -112,3 +114,11 @@ pub(crate) mod test_fixtures;
 #[cfg(feature = "a2a")]
 pub mod tls;
 pub mod transparency;
+#[cfg(feature = "a2a")]
+pub mod v1_card;
+#[cfg(all(test, feature = "a2a"))]
+mod v1_client_tests;
+#[cfg(feature = "a2a")]
+pub(crate) mod v1_select;
+#[cfg(feature = "a2a")]
+pub mod v1_wire;

@@ -28,6 +28,22 @@ use super::auth::A2aServerAuth;
 use super::card::ServedAgentCard;
 use super::error::A2aError;
 use super::jws::sign_card;
+use super::v1_card::{signed_legacy_dual_card, signed_native_card};
+
+/// Which public representation of the one card a cached entry holds
+/// (ADR-26-6-01 decision 2). A signature covers exactly one representation,
+/// so each has its own slot: one dialect's signature can never be served with
+/// the other's body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardRepresentation {
+    /// Today's card, byte for byte (a listener without `server.allowV1`).
+    Legacy,
+    /// The opted-in listener's answer to a client that did not ask for 1.0:
+    /// the legacy card plus the 0.3 `url` and `preferredTransport`.
+    LegacyDual,
+    /// The native 1.0 card (`A2A-Version: 1.0`).
+    Native,
+}
 
 #[derive(Clone)]
 struct CachedCard {
@@ -36,7 +52,10 @@ struct CachedCard {
 }
 
 pub struct SignedCardCache {
+    /// The legacy representation ([`CardRepresentation::Legacy`]).
     current: tokio::sync::RwLock<Option<CachedCard>>,
+    dual: tokio::sync::RwLock<Option<CachedCard>>,
+    native: tokio::sync::RwLock<Option<CachedCard>>,
     rebuild: tokio::sync::Mutex<()>,
     /// Ed25519 signatures this cache has performed.
     ///
@@ -59,6 +78,8 @@ impl SignedCardCache {
     pub fn new() -> Self {
         Self {
             current: tokio::sync::RwLock::new(None),
+            dual: tokio::sync::RwLock::new(None),
+            native: tokio::sync::RwLock::new(None),
             rebuild: tokio::sync::Mutex::new(()),
             #[cfg(any(test, feature = "test-instrumentation"))]
             signatures: std::sync::atomic::AtomicU64::new(0),
@@ -74,7 +95,28 @@ impl SignedCardCache {
         endpoint_url: &str,
         auth: Option<&A2aServerAuth>,
     ) -> Result<Arc<str>, A2aError> {
-        self.signed_for_sampled_generation(
+        self.signed_representation(
+            CardRepresentation::Legacy,
+            registry,
+            signer,
+            endpoint_url,
+            auth,
+        )
+        .await
+    }
+
+    /// The signed card of `representation` for the registry's current
+    /// generation. Each representation is cached and counted on its own.
+    pub async fn signed_representation(
+        &self,
+        representation: CardRepresentation,
+        registry: &CapabilityRegistry,
+        signer: &AgentSigner,
+        endpoint_url: &str,
+        auth: Option<&A2aServerAuth>,
+    ) -> Result<Arc<str>, A2aError> {
+        self.signed_in(
+            representation,
             registry,
             signer,
             endpoint_url,
@@ -82,6 +124,14 @@ impl SignedCardCache {
             registry.generation(),
         )
         .await
+    }
+
+    fn slot(&self, representation: CardRepresentation) -> &tokio::sync::RwLock<Option<CachedCard>> {
+        match representation {
+            CardRepresentation::Legacy => &self.current,
+            CardRepresentation::LegacyDual => &self.dual,
+            CardRepresentation::Native => &self.native,
+        }
     }
 
     /// Complete a card lookup after the caller sampled `sampled_generation`.
@@ -97,7 +147,28 @@ impl SignedCardCache {
         auth: Option<&A2aServerAuth>,
         sampled_generation: u64,
     ) -> Result<Arc<str>, A2aError> {
-        if let Some(cached) = self.current.read().await.as_ref()
+        self.signed_in(
+            CardRepresentation::Legacy,
+            registry,
+            signer,
+            endpoint_url,
+            auth,
+            sampled_generation,
+        )
+        .await
+    }
+
+    async fn signed_in(
+        &self,
+        representation: CardRepresentation,
+        registry: &CapabilityRegistry,
+        signer: &AgentSigner,
+        endpoint_url: &str,
+        auth: Option<&A2aServerAuth>,
+        sampled_generation: u64,
+    ) -> Result<Arc<str>, A2aError> {
+        let slot = self.slot(representation);
+        if let Some(cached) = slot.read().await.as_ref()
             && cached.generation == sampled_generation
         {
             return Ok(cached.signed.clone());
@@ -107,7 +178,7 @@ impl SignedCardCache {
         // Re-read under the rebuild lock: a waiter may have sampled an older
         // generation while another builder published the current card.
         let generation = registry.generation();
-        if let Some(cached) = self.current.read().await.as_ref()
+        if let Some(cached) = slot.read().await.as_ref()
             && cached.generation == generation
         {
             return Ok(cached.signed.clone());
@@ -122,9 +193,14 @@ impl SignedCardCache {
         #[cfg(any(test, feature = "test-instrumentation"))]
         self.signatures
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let signed: Arc<str> = sign_card(&card, signer)?.into();
+        let signed: Arc<str> = match representation {
+            CardRepresentation::Legacy => sign_card(&card, signer)?,
+            CardRepresentation::LegacyDual => signed_legacy_dual_card(&card, signer)?,
+            CardRepresentation::Native => signed_native_card(&card, signer)?,
+        }
+        .into();
 
-        *self.current.write().await = Some(CachedCard {
+        *slot.write().await = Some(CachedCard {
             generation,
             signed: signed.clone(),
         });

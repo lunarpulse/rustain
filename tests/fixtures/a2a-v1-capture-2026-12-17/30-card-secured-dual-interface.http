@@ -1,0 +1,16 @@
+>>> REQUEST
+GET /.well-known/agent-card.json HTTP/1.1
+Host: 127.0.0.1:36480
+Connection: close
+
+
+<<< RESPONSE
+HTTP/1.1 200 OK
+date: Thu, 17 Dec 2026 20:27:56 GMT
+server: uvicorn
+etag: W/"055094f971b1bac997911157dd2865ba0c8a0af1303ab14e619177303afa01d4"
+content-length: 1008
+content-type: application/json
+Connection: close
+
+{"name":"Loopback","description":"Local task","supportedInterfaces":[{"url":"http://127.0.0.1:36480/rpc","protocolBinding":"JSONRPC","protocolVersion":"1.0"},{"url":"http://127.0.0.1:36480/rpc","protocolBinding":"JSONRPC","protocolVersion":"0.3"}],"version":"1","capabilities":{"streaming":false},"securitySchemes":{"apiKey":{"apiKeySecurityScheme":{"description":"Shared key","location":"header","name":"x-api-key"},"description":"Shared key","in":"header","name":"x-api-key","type":"apiKey"}},"securityRequirements":[{"schemes":{"apiKey":{}}}],"defaultInputModes":["text/plain"],"defaultOutputModes":["text/plain"],"skills":[{"id":"task","name":"Task","description":"Local task","tags":["text"]}],"signatures":[{"protected":"eyJhbGciOiJFZERTQSIsImtpZCI6Imxvb3BiYWNrIiwidHlwIjoiSldUIn0","signature":"P-UJ4WWkOjBA0KKqPs69ZPuG1xZfoPfqN4IBo0evIYqNqWrihkAtt2aHoDq9aFViLhadMIPJAHJvMUcCecdFDg"}],"preferredTransport":"JSONRPC","protocolVersion":"0.3","security":[{"apiKey":[]}],"url":"http://127.0.0.1:36480/rpc"}

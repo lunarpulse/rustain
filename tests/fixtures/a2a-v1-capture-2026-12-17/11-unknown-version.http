@@ -1,0 +1,18 @@
+>>> REQUEST
+POST /rpc HTTP/1.1
+Host: 127.0.0.1:36466
+Connection: close
+Content-Type: application/json
+Content-Length: 69
+A2A-Version: 9.0
+
+{"jsonrpc":"2.0","id":11,"method":"GetTask","params":{"id":"absent"}}
+<<< RESPONSE
+HTTP/1.1 200 OK
+date: Thu, 17 Dec 2026 15:38:28 GMT
+server: uvicorn
+content-length: 274
+content-type: application/json
+Connection: close
+
+{"error":{"code":-32009,"message":"A2A version '9.0' is not supported by this handler. Expected version '1.0'.","data":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VERSION_NOT_SUPPORTED","domain":"a2a-protocol.org","metadata":{}}]},"id":11,"jsonrpc":"2.0"}
