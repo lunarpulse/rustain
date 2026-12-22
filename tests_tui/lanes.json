@@ -73,7 +73,8 @@
     "test_story_j7_loopback_harness.py": "core",
     "test_story_agents_thread_smoke.py": "native_nightly",
     "test_story_visit_candidate_landing_smoke.py": "native_nightly",
-    "test_terminal_screen.py": "core"
+    "test_terminal_screen.py": "core",
+    "test_terminal_status_27_3.py": "core"
   },
   "tests": {
     "test_story_10_x_subagent_llm_smoke.py::test_scene_task_tool_dispatches_subagent": "native_nightly",
@@ -100,6 +101,9 @@
     "test_story_6_4_task_control.py::test_scene_completed_plan_panel_and_window_keys_act_only_where_the_rail_offers_them": "native_nightly",
     "test_story_9_x_mcp_llm_smoke.py::test_scene_mcp_echo_round_trip": "native_nightly",
     "test_story_9_x_mcp_llm_smoke.py::test_scene_mcp_writer_obeys_normal_and_plan_modes": "native_nightly",
+    "test_terminal_status_27_3.py::test_attached_failure_then_success_and_cancel": "native_nightly",
+    "test_terminal_status_27_3.py::test_attached_turn_and_detach": "native_nightly",
+    "test_terminal_status_27_3.py::test_sigterm_clears_a_rich_attachment": "native_nightly",
     "test_tui6_permission_decisions_scene.py::test_scene_permission_batch_of_bash_calls_prompts_one_at_a_time": "native_nightly",
     "test_tui6_permission_decisions_scene.py::test_scene_permission_decision_deferral_denial_and_feedback": "native_nightly",
     "test_tui6_permission_decisions_scene.py::test_scene_permission_queue_drains_distinct_requests": "native_nightly",

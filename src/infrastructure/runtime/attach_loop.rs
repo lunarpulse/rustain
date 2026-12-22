@@ -668,6 +668,8 @@ pub fn apply_peer_row_operation(
 struct AttachedToolInputs {
     reasons: HashMap<String, crate::adapters::daemon::protocol::ToolInputWithheld>,
     render_ids: HashMap<String, String>,
+    /// The session's own last turn outcome, for the terminal status report.
+    outcomes: crate::adapters::tui::terminal_status::OutcomeTracker,
 }
 
 impl AttachedToolInputs {
@@ -694,6 +696,11 @@ impl AttachedToolInputs {
         permission_mode: &mut PermissionMode,
         clock: &dyn Clock,
     ) {
+        if let RawEventKind::Provider(chunk) = &event.kind
+            && crate::adapters::tui::terminal_status::armed()
+        {
+            self.outcomes.observe(chunk);
+        }
         let (wire_id, invocation) = match &event.kind {
             RawEventKind::Provider(crate::domain::models::StreamChunk::ToolUse { id, .. })
             | RawEventKind::PeerProvider(crate::domain::models::StreamChunk::ToolUse {
@@ -2278,6 +2285,7 @@ pub async fn run_attached(
     use futures::StreamExt;
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(120));
+    let mut sigterm = super::terminal_status_bridge::sigterm_if_armed();
     // One decoder for the whole session: a UI wake that wins the race against a
     // half-delivered frame must not discard the bytes already consumed.
     let mut frames = FrameReader::new();
@@ -2293,6 +2301,13 @@ pub async fn run_attached(
         // Story 21.1 A4: every frame starts by archiving the toasts whose deadline
         // has been reached, so no frame at or after a deadline paints them.
         notifications::begin_draw(&mut state);
+        super::terminal_status_bridge::attached(
+            &state,
+            conversation,
+            reducer,
+            &attached_interrupt,
+            &tool_inputs.outcomes,
+        );
         let mut rendered = None;
         let drawn = term.draw(|f| {
             rendered = paint_attached(
@@ -2311,7 +2326,13 @@ pub async fn run_attached(
             after_attached_draw(&mut state, drawn.is_ok());
         }
 
-        match next_wake(events.next(), tick.tick(), &mut frames, &mut read_half).await {
+        // An armed terminal-status client claims SIGTERM; the wake race below
+        // stays cancel-safe because the frame decoder keeps its partial bytes.
+        let wake = tokio::select! {
+            () = super::terminal_status_bridge::sigterm(&mut sigterm) => break Ok(()),
+            wake = next_wake(events.next(), tick.tick(), &mut frames, &mut read_half) => wake,
+        };
+        match wake {
             Wake::Input(maybe_ev) => match maybe_ev {
                 Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => {
                     let mut key_ctx = attach_keys::KeyCtx {

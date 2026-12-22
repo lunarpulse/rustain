@@ -9,6 +9,10 @@
 //! - `both`: install the startup hook THEN the TUI hook (which sets the
 //!   supersession flag), then panic — verifies `panic.log` is NOT written
 //!   (AC4 — exactly one hook chain, no double writes).
+//! - `terminal` (Story 27.3 AC5): install the TUI hook, set the rich terminal up through
+//!   `terminal::setup` (which arms the OSC 7501 reporter when the gate is on and stdout is a
+//!   TTY), then panic — the hook's raw restore must write one `state=clear` frame and leave
+//!   the alternate screen. Run under a PTY by `tests_tui/test_terminal_status_27_3.py`.
 //!
 //! `RUSTAIN_DATA_DIR` (exported by the spawning test) controls where
 //! `panic.log` lands. The process is EXPECTED to exit non-zero on the panic.
@@ -18,6 +22,13 @@ fn main() {
 
     // AC1 — startup hook FIRST, before anything that could panic.
     rustain::infrastructure::signals::install_startup_panic_hook();
+
+    if mode == "terminal" {
+        rustain::infrastructure::signals::install_panic_hook();
+        let _terminal = rustain::adapters::tui::terminal::setup(false)
+            .expect("the rich terminal sets up on the PTY this mode needs");
+        panic!("TERMINAL_PANIC_SENTINEL_27_3");
+    }
 
     if mode == "both" {
         // AC4 — the TUI hook installs second and supersedes the startup hook via

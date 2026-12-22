@@ -34,6 +34,12 @@ pub fn env_var_trimmed(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// The raw value of an environment variable, exactly as set (no trimming, an empty value stays
+/// `Some("")`); `None` when unset or not Unicode. For gates that compare exact values.
+pub fn env_var_raw(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
 /// OAuth clocks share the instrumented override; production always uses wall time.
 pub fn auth_now_ms() -> i64 {
     #[cfg(feature = "test-instrumentation")]

@@ -76,6 +76,8 @@ pub fn setup(mouse_enabled: bool) -> Result<Tui> {
     }
     let backend = CrosstermBackend::new(out);
     let terminal = Terminal::new(backend)?;
+    // Terminal program status (OSC 7501): armed only once the rich terminal is up.
+    super::terminal_status::arm_if_enabled();
     Ok(terminal)
 }
 
@@ -85,6 +87,9 @@ pub fn setup(mouse_enabled: bool) -> Result<Tui> {
 /// Story 16.8, AC5: DisableMouseCapture before DisableFocusChange to avoid
 /// escape-sequence interleave.
 pub fn teardown(mouse_enabled: bool) -> Result<()> {
+    // One best-effort `state=clear` before the alternate screen is left; it never blocks
+    // the restoration below.
+    super::terminal_status::clear();
     disable_raw_mode()?;
     let mut out = stdout();
     if mouse_enabled {
@@ -105,6 +110,7 @@ pub fn teardown(mouse_enabled: bool) -> Result<()> {
 /// Story 16.8, AC5: includes DisableMouseCapture when mouse was enabled
 /// at setup time, preventing terminal lockup on crash.
 pub fn restore_terminal_raw() {
+    super::terminal_status::clear();
     let _ = disable_raw_mode();
     let mut out = stdout().lock();
     let mouse_was_enabled = MOUSE_ENABLED.load(Ordering::Acquire);
