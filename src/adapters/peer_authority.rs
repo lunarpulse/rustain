@@ -831,6 +831,21 @@ pub fn write_atomically(path: &Path, prefix: &str, body: &str) -> Result<(), Str
     crate::adapters::p2p_config::write_config_atomically(path, prefix, body)
 }
 
+/// Run a lookup that may, on a miss, wait up to [`LOCK_WAIT`] for the roster lock and take the
+/// durability barrier, without holding an async worker: on a multi-thread runtime the worker
+/// is handed over (`block_in_place`) while it waits. A hit (the file-identity check) costs
+/// nothing extra. Where no such runtime exists (a current-thread test runtime, a plain
+/// thread) it runs in place; an answer that cannot be had in time is still `None`, which
+/// denies.
+fn off_the_worker<T>(lookup: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(lookup)
+        }
+        _ => lookup(),
+    }
+}
+
 /// The transport's view of current authority: what a staged route and a pairing-scoped
 /// relay are compared with at every use.
 #[derive(Debug, Clone)]
@@ -850,11 +865,11 @@ impl WorkspaceRouteAuthority {
 
 impl crate::adapters::iroh::RouteAuthority for WorkspaceRouteAuthority {
     fn route_rev(&self, peer: &PeerId) -> Option<String> {
-        current_route(&self.workspace, peer).map(|route| route.rev)
+        off_the_worker(|| current_route(&self.workspace, peer).map(|route| route.rev))
     }
 
     fn pairing_route_rev(&self, peer: &PeerId) -> Option<String> {
-        pairing_route_rev(&self.workspace, peer)
+        off_the_worker(|| pairing_route_rev(&self.workspace, peer))
     }
 }
 
