@@ -1052,28 +1052,29 @@ fn settle_handoff(
             detail: format!("{cause} {}", saved_facts(grant, &saved)),
         };
     }
-    match owner.ready(&tuple) {
-        Readiness::Ready => {
-            // The files were read before the owner was asked: a revoke or a replacement
-            // between the two observations must not be reported as a pairing. The exact
-            // tuple is revalidated at the final outcome boundary.
-            let after = crate::adapters::peer_authority::saved(journal, grant);
-            if let Some(why) = &after.unknown {
-                return Conclusion::Uncertain {
-                    detail: format!(
-                        "{cause} What this machine saved could not be confirmed ({why}) after \
-                         the daemon answered: whether the pairing stands is unknown."
-                    ),
-                };
-            }
-            if !after.joined {
-                owner.end_proof(&tuple);
-                return Conclusion::Ended {
-                    detail: format!("{cause} {}", saved_facts(grant, &after)),
-                };
-            }
-            paired(proof, rtt_ms)
-        }
+    let readiness = owner.ready(&tuple);
+    // The files were read before the owner was asked: a revoke or a replacement between
+    // the two observations must not be reported as a pairing, **nor as saved and trusted**
+    // beside a refusal or a daemon that could not be asked. Every reply, positive,
+    // negative or unknown, is followed by a fresh barrier-confirmed read of the exact tuple,
+    // and the words come from that read, never from the earlier one.
+    let after = crate::adapters::peer_authority::saved(journal, grant);
+    if let Some(why) = &after.unknown {
+        return Conclusion::Uncertain {
+            detail: format!(
+                "{cause} What this machine saved could not be confirmed ({why}) after the \
+                 daemon answered: whether the pairing stands is unknown."
+            ),
+        };
+    }
+    if !after.joined {
+        owner.end_proof(&tuple);
+        return Conclusion::Ended {
+            detail: format!("{cause} {}", saved_facts(grant, &after)),
+        };
+    }
+    match readiness {
+        Readiness::Ready => paired(proof, rtt_ms),
         Readiness::NotInstalled(reason) => Conclusion::SavedNotLive {
             detail: format!(
                 "The pairing with {alias} is saved (confirmed from the files) and this machine \
@@ -2085,6 +2086,47 @@ mod tests {
                     matches!(outcome, Conclusion::Paired { .. }),
                     "control: {outcome:?}"
                 );
+            }
+        }
+    }
+
+    /// R6-262-05: a refusal or an unanswered readiness question is not followed by words
+    /// from the earlier read either: a revoke between the facts and the reply is
+    /// reported from the files as they are then, never as "saved and trusted".
+    #[test]
+    fn a_revoke_during_a_negative_or_unknown_readiness_reply_is_not_reported_saved_and_trusted() {
+        for reply in [
+            Readiness::NotInstalled("not held".into()),
+            Readiness::Unknown("no answer".into()),
+        ] {
+            for revoke in [true, false] {
+                let dir = tempfile::tempdir().expect("dir");
+                let (journal, id) = provisional(dir.path());
+                let proof = evidence(&journal, &id);
+                let mut owner = FakeOwner::new(vec![proved(proof, 3)]);
+                let racing = PairJournal::for_workspace(dir.path());
+                if revoke {
+                    owner.during_ready = Box::new(move || {
+                        racing.revoke("agent-x").expect("revoke");
+                    });
+                }
+                *owner.handoff.lock() = HandOff::Unknown("the connection closed".into());
+                *owner.readiness.lock() = reply.clone();
+                let outcome = conclude(&journal, &owner, &id, BUDGET, PAUSE);
+                if revoke {
+                    assert!(
+                        matches!(outcome, Conclusion::Ended { .. }),
+                        "{reply:?}: {outcome:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            outcome,
+                            Conclusion::SavedNotLive { .. } | Conclusion::ReadinessUnknown { .. }
+                        ),
+                        "control {reply:?}: {outcome:?}"
+                    );
+                }
             }
         }
     }

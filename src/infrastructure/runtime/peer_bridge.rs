@@ -869,6 +869,23 @@ impl TransportOwner {
         transport.use_route_authority(std::sync::Arc::new(
             peer_authority::WorkspaceRouteAuthority::new(&workspace),
         ));
+        // A transport bound with saved routes already holds the ordinary route of every
+        // promoted pairing joined now (it was built from the same join): the owner
+        // restores exactly those tuples, so `Ready` for a pairing installed before this
+        // owner existed is answered from what is held, never as "not installed". A route
+        // the transport carries under another revision, or none, is not restored; neither
+        // is anything when the join cannot be confirmed.
+        let installed: std::collections::HashMap<PeerId, AuthorityTuple> =
+            peer_authority::promoted_tuples(&workspace)
+                .into_iter()
+                .flatten()
+                .filter_map(|tuple| {
+                    let peer = PeerId::parse(&tuple.peer).ok()?;
+                    (transport.has_route(&peer)
+                        && transport.route_rev(&peer).as_deref() == Some(tuple.route_rev.as_str()))
+                    .then_some((peer, tuple))
+                })
+                .collect();
         Self {
             core: std::sync::Arc::new(OwnerCore {
                 transport,
@@ -877,7 +894,7 @@ impl TransportOwner {
                 slots: tokio::sync::Semaphore::new(OWNER_MAX_CONCURRENT),
                 control: tokio::sync::Semaphore::new(OWNER_CONTROL_SLOTS),
                 reconcile: tokio::sync::Mutex::new(()),
-                installed: parking_lot::Mutex::new(std::collections::HashMap::new()),
+                installed: parking_lot::Mutex::new(installed),
                 holds: HoldTable::new(),
             }),
         }
@@ -4047,6 +4064,108 @@ mod owner_tests {
                     PeerOwnerOutcome::Refused { .. }
                 ),
                 "a revoked pairing was reported ready"
+            );
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
+
+    /// R6-262-05: `Ready` judges "installed" **under** the roster lock it judged "current"
+    /// under: while the observation is still being made, no writer can take the roster.
+    /// Control: after the answer the lock is free again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ready_holds_the_roster_lock_until_it_has_judged_installation_too() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            let a = host(1).await;
+            let owner = Arc::new(a.owner(1));
+            let (tuple, _peer) =
+                promoted_with_lease(&a, &owner, "agent-b", 2, "https://relay.example/").await;
+            assert!(matches!(
+                owner
+                    .handle(PeerOwnerRequest::FinishProof {
+                        tuple: tuple.clone()
+                    })
+                    .await,
+                PeerOwnerOutcome::Handed { .. }
+            ));
+            let pause = owner.hold_at("ready-before-release");
+            let asking = {
+                let owner = Arc::clone(&owner);
+                tokio::spawn(async move { owner.handle(PeerOwnerRequest::Ready { tuple }).await })
+            };
+            pause.reached.notified().await;
+            let config = a.config();
+            let free = tokio::task::spawn_blocking(move || {
+                crate::adapters::p2p_config::P2pConfigWriteLock::acquire_within(
+                    &config,
+                    std::time::Duration::from_millis(200),
+                )
+                .expect("lock")
+                .is_some()
+            })
+            .await
+            .expect("join");
+            assert!(
+                !free,
+                "the roster was free to a writer between `current` and `installed`"
+            );
+            pause.resume.notify_one();
+            assert!(matches!(
+                asking.await.expect("join"),
+                PeerOwnerOutcome::Handed { .. }
+            ));
+            let config = a.config();
+            assert!(
+                crate::adapters::p2p_config::P2pConfigWriteLock::acquire_within(
+                    &config,
+                    std::time::Duration::from_millis(200)
+                )
+                .expect("lock")
+                .is_some(),
+                "control: the roster is released once the observation ends"
+            );
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
+
+    /// R6-262-05: an owner built over a transport that already holds a joined pairing's
+    /// route (a restart over saved routes) restores that **exact tuple**: it answers
+    /// `Ready` for it, and not for a tuple of another generation or route revision.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restarted_owner_answers_ready_for_the_exact_tuple_it_inherits() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            let a = host(1).await;
+            let first = a.owner(1);
+            let (tuple, peer) =
+                promoted_with_lease(&a, &first, "agent-b", 2, "https://relay.example/").await;
+            assert!(matches!(
+                first
+                    .handle(PeerOwnerRequest::FinishProof {
+                        tuple: tuple.clone()
+                    })
+                    .await,
+                PeerOwnerOutcome::Handed { .. }
+            ));
+            assert!(a.transport.has_route(&peer), "premise: the route is held");
+            // A second owner over the same transport and workspace: nothing installed it.
+            let restarted = a.owner(1);
+            let ready = |tuple: AuthorityTuple| PeerOwnerRequest::Ready { tuple };
+            assert!(
+                matches!(
+                    restarted.handle(ready(tuple.clone())).await,
+                    PeerOwnerOutcome::Handed { .. }
+                ),
+                "a held, current route was reported not installed after a restart"
+            );
+            let mut other = tuple.clone();
+            other.route_rev = "another-revision".to_owned();
+            assert!(
+                matches!(
+                    restarted.handle(ready(other)).await,
+                    PeerOwnerOutcome::Refused { .. }
+                ),
+                "an inherited tuple answered for another revision"
             );
         })
         .await

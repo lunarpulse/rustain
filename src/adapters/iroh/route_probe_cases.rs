@@ -1340,6 +1340,90 @@ async fn a_lease_that_expires_during_the_dial_writes_no_challenge() {
     .expect("the test must finish in bounded time");
 }
 
+/// R6-262-05: the challenge is written only while the lease's **exact durable tuple** is
+/// still the live probe-only grant, judged again after the stream is open: a grant ended,
+/// replaced or revoked during that await (the volatile lease still looking live) writes
+/// nothing. Control: the same probe with the grant standing reaches the peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_that_ends_while_the_stream_opens_writes_no_challenge() {
+    #[derive(Debug)]
+    struct Durable(std::sync::atomic::AtomicBool);
+    impl RouteAuthority for Durable {
+        fn route_rev(&self, _peer: &PeerId) -> Option<String> {
+            None
+        }
+        fn pairing_route_rev(&self, _peer: &PeerId) -> Option<String> {
+            None
+        }
+        fn proof_tuple_current(&self, _tuple: &AuthorityTuple) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(120), async {
+        for ends in [true, false] {
+            let (a, b) = (bind(1).await, bind(2).await);
+            let b_id = identity(2).peer_id;
+            let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            struct CountingGate(Arc<std::sync::atomic::AtomicUsize>);
+            #[async_trait::async_trait]
+            impl ProbeGate for CountingGate {
+                async fn admit(&self, _peer: &PeerId) -> ProbeAdmission {
+                    self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    ProbeAdmission::Admit
+                }
+            }
+            b.set_probe_gate(Arc::new(CountingGate(Arc::clone(&asked))));
+            let durable = Arc::new(Durable(std::sync::atomic::AtomicBool::new(true)));
+            a.use_route_authority(durable.clone());
+            let tuple = AuthorityTuple {
+                ceremony: Hex(CEREMONY),
+                generation: 1,
+                alias: "b".to_owned(),
+                peer: b_id.as_str().to_owned(),
+                relay: String::new(),
+                route_rev: "r".to_owned(),
+            };
+            a.stage_proof_lease(
+                &tuple,
+                &b_id,
+                &reach(&b),
+                a.deadline_in(Duration::from_secs(60)),
+            )
+            .await
+            .expect("lease");
+            let pause = a.pause_at("proof-before-write");
+            let probing = {
+                let (a, b_id) = (Arc::clone(&a), b_id.clone());
+                tokio::spawn(async move { a.proof_probe(&CEREMONY, &b_id).await })
+            };
+            pause.reached.notified().await;
+            if ends {
+                durable.0.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            pause.resume.notify_one();
+            let outcome = probing.await.expect("join");
+            if ends {
+                assert!(
+                    matches!(&outcome, Err(ProbeFailure::Unreachable(why)) if why.contains("before the challenge was written")),
+                    "{outcome:?}"
+                );
+                assert_eq!(
+                    asked.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "a challenge was written for a grant that no longer stands"
+                );
+            } else {
+                assert!(
+                    asked.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+                    "control: a standing grant probes ({outcome:?})"
+                );
+            }
+        }
+    })
+    .await
+    .expect("the test must finish in bounded time");
+}
+
 /// R5-262-05: a clock that fails once (reads "not live") must not abandon the watch. The
 /// locked reread under the route lock finds the lease live and declines; the watcher keeps
 /// watching and retires the lease at its real deadline with no later request.

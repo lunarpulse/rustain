@@ -120,6 +120,11 @@ pub trait RouteAuthority: Send + Sync + std::fmt::Debug {
     /// The revision of `peer`'s route when a promoted pairing joined to that exact route
     /// stands; `None` otherwise.
     fn pairing_route_rev(&self, peer: &PeerId) -> Option<String>;
+    /// Whether `tuple` is, **now**, the durable live probe-only grant it names (the exact
+    /// ceremony, generation, alias, peer, relay and route revision). A proof lease is
+    /// the volatile shadow of that grant: nothing is written for a lease whose grant is
+    /// not this tuple on disk at the moment of the write.
+    fn proof_tuple_current(&self, tuple: &AuthorityTuple) -> bool;
 }
 
 /// One peer's route: where to dial, the generation it was staged under, and the identity
@@ -1370,6 +1375,29 @@ impl IrohPeerTransport {
         }
     }
 
+    /// Whether `ceremony`'s proof lease for `peer` is the live one **and** its exact tuple
+    /// is the durable live probe-only grant now. The volatile lease is judged first and
+    /// copied out, so no lease lock is held while the authority reads files. A lease that
+    /// carries a tuple needs an installed authority that confirms it; a lease with none
+    /// (a bare transport) has only the volatile check.
+    fn proof_lease_authorized(&self, peer: &PeerId, ceremony: &[u8; 16]) -> bool {
+        let tuple = {
+            let proof = self.relays.proof.lock();
+            let Some(lease) = proof
+                .get(peer)
+                .filter(|lease| lease.ceremony == *ceremony && self.relays.lease_live(lease))
+            else {
+                return false;
+            };
+            lease.tuple.clone()
+        };
+        let Some(tuple) = tuple else {
+            return true;
+        };
+        let authority = self.relays.authority.read().clone();
+        authority.is_some_and(|authority| authority.proof_tuple_current(&tuple))
+    }
+
     /// One liveness probe of `peer` through `ceremony`'s **proof lease**, on a
     /// connection made for it alone and closed afterwards: nothing is cached or shared
     /// with ordinary traffic. The answer must verify against `peer`'s key; a path
@@ -1424,19 +1452,18 @@ impl IrohPeerTransport {
         // not this live one now.
         #[cfg(test)]
         self.relays.pause_point("proof-after-connect").await;
-        let still_live = self
-            .relays
-            .proof
-            .lock()
-            .get(peer)
-            .is_some_and(|lease| lease.ceremony == *ceremony && self.relays.lease_live(lease));
-        if !still_live {
+        if !self.proof_lease_authorized(peer, ceremony) {
             connection.close(0u32.into(), b"proof lease ended");
             return Err(ProbeFailure::Unreachable(
                 "the proof lease ended while connecting".to_owned(),
             ));
         }
-        let outcome = self.probe_exchange(&connection).await;
+        // The challenge is written only while the lease is still this exact durable
+        // tuple, judged again after the stream is opened (that await can outlast it).
+        let authorized = || self.proof_lease_authorized(peer, ceremony);
+        let outcome = self
+            .probe_exchange_core(&connection, &observe_path, &sample_paths, Some(&authorized))
+            .await;
         connection.close(0u32.into(), b"proof probe done");
         let outcome = outcome?;
         if !outcome.path_stable {
@@ -1593,6 +1620,20 @@ impl IrohPeerTransport {
         observe: &(dyn Fn(&Connection) -> PathObservation + Sync),
         sample: &(dyn Fn(&Connection) -> Vec<PathSample> + Sync),
     ) -> Result<ProbeOutcome, ProbeFailure> {
+        self.probe_exchange_core(connection, observe, sample, None)
+            .await
+    }
+
+    /// [`Self::probe_exchange_attributing`] with an optional gate on the **write**: after
+    /// the stream is open and before the challenge is written, `authorized` must still
+    /// hold, or nothing is written.
+    async fn probe_exchange_core(
+        &self,
+        connection: &Connection,
+        observe: &(dyn Fn(&Connection) -> PathObservation + Sync),
+        sample: &(dyn Fn(&Connection) -> Vec<PathSample> + Sync),
+        authorized: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<ProbeOutcome, ProbeFailure> {
         let before = sample(connection);
         let mut nonce = [0_u8; 16];
         rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut nonce)
@@ -1606,6 +1647,15 @@ impl IrohPeerTransport {
                 .open_bi()
                 .await
                 .map_err(|error| ProbeFailure::Unreachable(error.to_string()))?;
+            #[cfg(test)]
+            if authorized.is_some() {
+                self.pause_point("proof-before-write").await;
+            }
+            if authorized.is_some_and(|authorized| !authorized()) {
+                return Err(ProbeFailure::Unreachable(
+                    "the proof lease ended before the challenge was written".to_owned(),
+                ));
+            }
             send.write_all(&probe::challenge_bytes(&nonce))
                 .await
                 .map_err(|error| ProbeFailure::Unreachable(error.to_string()))?;

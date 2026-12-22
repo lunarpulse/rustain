@@ -565,6 +565,24 @@ pub fn pairing_route_rev(workspace: &Path, peer: &PeerId) -> Option<String> {
         .map(|route| route.rev)
 }
 
+/// The exact tuple of every promoted pairing joined to its pin and route now, from one
+/// confirmed read; `None` when the state cannot be confirmed (nothing is then assumed).
+/// A restarted owner restores what its transport already holds from this.
+#[cfg(feature = "p2p")]
+#[must_use]
+pub fn promoted_tuples(workspace: &Path) -> Option<Vec<AuthorityTuple>> {
+    off_the_worker(|| match gather(workspace) {
+        Gathered::Confirmed(confirmed) => Some(
+            confirmed
+                .snapshot
+                .promoted()
+                .map(crate::domain::services::pairing::Grant::tuple)
+                .collect(),
+        ),
+        Gathered::Unconfirmed { .. } => None,
+    })
+}
+
 /// [`PeerDialMap`]: what this host may dial, from one confirmed join.
 #[must_use]
 pub fn dial_map(workspace: &Path, relays: &RelaySet) -> PeerDialMap {
@@ -878,6 +896,15 @@ impl crate::adapters::iroh::RouteAuthority for WorkspaceRouteAuthority {
 
     fn pairing_route_rev(&self, peer: &PeerId) -> Option<String> {
         off_the_worker(|| pairing_route_rev(&self.workspace, peer))
+    }
+
+    fn proof_tuple_current(&self, tuple: &AuthorityTuple) -> bool {
+        off_the_worker(|| {
+            proving_lease(&self.workspace, &tuple.ceremony)
+                .ok()
+                .flatten()
+                .is_some_and(|(grant, _)| grant.tuple() == *tuple)
+        })
     }
 }
 
