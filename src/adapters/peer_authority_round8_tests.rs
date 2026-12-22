@@ -370,26 +370,46 @@ fn decision_cost() {
     let (p50, p95) = percentiles(measure(&fx, N));
     println!("decision, ledger + barrier, idle: p50 {p50:?}  p95 {p95:?}  (n={N})");
 
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let writer = {
-        let stop = std::sync::Arc::clone(&stop);
-        let config = fx.config();
-        std::thread::spawn(move || {
-            let key = super::round6_tests::pinned(6);
-            let mut writes = 0_usize;
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                authority::pin(&config, "noise", &key).expect("pin");
-                authority::unpin(&config, "noise").expect("unpin");
-                writes += 2;
-            }
-            writes
-        })
-    };
-    let (p50, p95) = percentiles(measure(&fx, N));
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let writes = writer.join().expect("writer");
-    println!(
-        "decision, ledger + barrier, concurrent writer ({writes} roster writes): \
-         p50 {p50:?}  p95 {p95:?}  (n={N})"
-    );
+    // A writer that holds the roster lock for each roster write (pin, then unpin, each a
+    // lock, a temp file, two syncs, a rename and a directory sync): flat out, and paced.
+    for (label, pause) in [
+        ("flat-out writer", std::time::Duration::ZERO),
+        ("writer every 5 ms", std::time::Duration::from_millis(5)),
+    ] {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let stop = std::sync::Arc::clone(&stop);
+            let config = fx.config();
+            std::thread::spawn(move || {
+                let key = super::round6_tests::pinned(6);
+                let mut writes = 0_usize;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    authority::pin(&config, "noise", &key).expect("pin");
+                    authority::unpin(&config, "noise").expect("unpin");
+                    writes += 2;
+                    std::thread::sleep(pause);
+                }
+                writes
+            })
+        };
+        let n = 300;
+        let mut denied = 0_usize;
+        let samples: Vec<std::time::Duration> = (0..n)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                if !fx.admitted(3) {
+                    denied += 1;
+                }
+                started.elapsed()
+            })
+            .collect();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let writes = writer.join().expect("writer");
+        let max = samples.iter().max().copied().unwrap_or_default();
+        let (p50, p95) = percentiles(samples);
+        println!(
+            "decision, ledger + barrier, {label} ({writes} roster writes): p50 {p50:?}  \
+             p95 {p95:?}  max {max:?}  denied (lock busy past 2 s) {denied}  (n={n})"
+        );
+    }
 }
