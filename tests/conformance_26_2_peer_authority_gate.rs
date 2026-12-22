@@ -1,0 +1,554 @@
+//! W8 (Story 26.2, R8): the structural gate of the one current-authority accessor.
+//!
+//! Production code learns what a peer may do **only** through `src/adapters/peer_authority.rs`.
+//! This scan reads every production module (comments, string literals and `#[cfg(test)]`
+//! items masked) and fails for any direct roster-pin, saved-route (relay map source) or
+//! reach-store read, for any writer that does not enter through the accessor's transaction
+//! functions, and for the journal's joined-authority readers, outside the accessor and the
+//! private storage it fronts. It follows aliases (a renamed import), wrappers (a function
+//! that calls a raw read) and re-exports, because it matches the **identifier** wherever it
+//! appears in production text.
+//!
+//! The allow-list is explicit and named: the accessor, the three storage files and the path
+//! definitions, plus individual test-only files. A test-only entry must exist and must be
+//! declared by a `#[cfg(test)] mod` of its parent, so an entry can never hide production
+//! code. There is no directory entry and no module-wide exemption.
+use regex::Regex;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+/// The accessor and the private storage it fronts: the only production files that may
+/// name the raw reads and writers.
+const ACCESSOR: &str = "src/adapters/peer_authority.rs";
+const STORAGE: &[&str] = &[
+    "src/adapters/p2p_config.rs",
+    "src/adapters/p2p_reach.rs",
+    "src/adapters/pair_journal.rs",
+    // The definition of where the files are, with no read of them.
+    "src/infrastructure/paths.rs",
+];
+
+/// Test-only files (each one declared by `#[cfg(test)] mod` in its parent) that exercise
+/// the raw storage directly, by name. Not a directory, not a production module.
+const TEST_ONLY_FILES: &[&str] = &[
+    "src/adapters/iroh/route_probe_cases.rs",
+    "src/adapters/pair_journal_round4_tests.rs",
+];
+
+/// The identifiers only the accessor and storage may name in production: the raw reads of
+/// the roster, the saved routes and the reach store, their writers and their locks.
+const FORBIDDEN: &[&str] = &[
+    "load_workspace_p2p_config",
+    "load_workspace_p2p_reach",
+    "peer_dial_verdict_from_workspace",
+    "peer_dial_map_from_workspace",
+    "owner_routing",
+    "route_identity",
+    "P2pConfigWriteLock",
+    "write_config_atomically",
+    "pin_peer_in_workspace_config",
+    "pin_peer_locked",
+    "remove_peer_from_workspace_config",
+    "remove_peer_locked",
+    "record_peer_reach",
+    "record_peer_reach_locked",
+    "stage_paired_reach_locked",
+    "clear_peer_reach",
+    "clear_peer_reach_if",
+    "clear_paired_reach",
+    "clear_paired_reach_locked",
+    "publish_self_reach",
+    "publish_self_reach_on_change",
+];
+
+/// The joined-authority readers of the pairing journal: a call to one is a read of the
+/// pin, the route and the ledger together, so only the accessor makes it. Matched only in
+/// a file that names `PairJournal`.
+const JOURNAL_READS: &[&str] = &[
+    "is_paired",
+    "paired_with",
+    "promoted_aliases",
+    "any_paired",
+    "hold_snapshot",
+    "snapshot_locked",
+    "read_locked",
+    "snapshot",
+    "saved",
+    "legacy_notice",
+    "proving_lease",
+    "proving_grant",
+    "proving_peer",
+];
+
+#[derive(Debug, PartialEq, Eq)]
+struct Violation {
+    file: String,
+    line: usize,
+    what: String,
+}
+
+fn re(pattern: &str) -> Regex {
+    Regex::new(pattern).unwrap()
+}
+
+fn blank(bytes: &mut [u8]) {
+    for byte in bytes {
+        if *byte != b'\n' {
+            *byte = b' ';
+        }
+    }
+}
+
+/// Comments, string literals and char literals masked; offsets and lines preserved.
+fn code_only(source: &str) -> String {
+    code_only_with(source, false)
+}
+
+/// [`code_only`], optionally leaving string literals readable (comments stay masked).
+fn code_only_with(source: &str, keep_strings: bool) -> String {
+    let mut b = source.as_bytes().to_vec();
+    let mut i = 0;
+    while i < b.len() {
+        let start = i;
+        let mut literal = false;
+        if b[i..].starts_with(b"//") {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if b[i..].starts_with(b"/*") {
+            i += 2;
+            let mut depth = 1;
+            while i < b.len() && depth > 0 {
+                if b[i..].starts_with(b"/*") {
+                    depth += 1;
+                    i += 2;
+                } else if b[i..].starts_with(b"*/") {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        } else if b[i] == b'r' && b.get(i + 1).is_some_and(|c| matches!(*c, b'#' | b'"')) {
+            let mut j = i + 1;
+            while b.get(j) == Some(&b'#') {
+                j += 1;
+            }
+            if b.get(j) != Some(&b'"') {
+                i += 1;
+                continue;
+            }
+            let hashes = j - i - 1;
+            literal = true;
+            i = j + 1;
+            while i < b.len() {
+                if b[i] == b'"'
+                    && b.get(i + 1..i + 1 + hashes)
+                        .is_some_and(|s| s.iter().all(|c| *c == b'#'))
+                {
+                    i += 1 + hashes;
+                    break;
+                }
+                i += 1;
+            }
+        } else if b[i] == b'"' {
+            literal = true;
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' {
+                    i = (i + 2).min(b.len());
+                } else if b[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+        } else if b[i] == b'\'' {
+            let rest = &source[i + 1..];
+            let length = if rest.starts_with('\\') {
+                2
+            } else {
+                rest.chars().next().map_or(0, char::len_utf8)
+            };
+            if b.get(i + 1 + length) != Some(&b'\'') {
+                i += 1;
+                continue;
+            }
+            i += length + 2;
+        } else {
+            i += 1;
+            continue;
+        }
+        if !(keep_strings && literal) {
+            blank(&mut b[start..i]);
+        }
+    }
+    String::from_utf8(b).unwrap()
+}
+
+fn item_end(code: &str, start: usize) -> usize {
+    let mut depth = 0;
+    for (off, c) in code[start..].char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth -= 1;
+                if depth == 0 && c == '}' {
+                    return start + off + 1;
+                }
+            }
+            ';' if depth == 0 => return start + off + 1,
+            _ => {}
+        }
+    }
+    panic!("unterminated source item at byte {start}")
+}
+
+/// Production text: masked, with every `#[cfg(test)]` item removed.
+fn production_part(source: &str) -> String {
+    production_with(source, false)
+}
+
+fn production_with(source: &str, keep_strings: bool) -> String {
+    // Item boundaries are found on the fully masked text (a brace inside a string cannot
+    // confuse them); the ranges are then removed from whichever text is asked for.
+    let mut code = code_only(source);
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    // `#[cfg(test)]` and `#[cfg(all(test, ...))]`: items that exist only in test builds.
+    // (`not(test)` and `any(test, ...)` items are production and stay.)
+    static CFG: LazyLock<Regex> =
+        LazyLock::new(|| re(r"#\s*\[\s*cfg\s*\(\s*(?:all\s*\(\s*)?test\s*[,)][^\]]*\]"));
+    let mut cursor = 0;
+    while let Some(m) = CFG.find_at(&code, cursor) {
+        let (start, mut at) = (m.start(), m.end());
+        loop {
+            at += code[at..].len() - code[at..].trim_start().len();
+            if !code[at..].starts_with("#[") {
+                break;
+            }
+            let mut depth = 0;
+            for (off, c) in code[at + 1..].char_indices() {
+                if c == '[' {
+                    depth += 1;
+                }
+                if c == ']' {
+                    depth -= 1;
+                    if depth == 0 {
+                        at += off + 2;
+                        break;
+                    }
+                }
+            }
+        }
+        cursor = item_end(&code, at);
+        ranges.push((start, cursor));
+        let mut bytes = code.into_bytes();
+        blank(&mut bytes[start..cursor]);
+        code = String::from_utf8(bytes).unwrap();
+    }
+    if !keep_strings {
+        return code;
+    }
+    let mut bytes = code_only_with(source, true).into_bytes();
+    for (start, end) in ranges {
+        blank(&mut bytes[start..end]);
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
+fn line_of(code: &str, at: usize) -> usize {
+    code[..at].bytes().filter(|byte| *byte == b'\n').count() + 1
+}
+
+static IDENT: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"\b(?:{})\b", FORBIDDEN.join("|"))));
+static JOURNAL_CALL: LazyLock<Regex> =
+    LazyLock::new(|| re(&format!(r"\.\s*(?:{})\s*\(", JOURNAL_READS.join("|"))));
+static JOURNAL_TYPE: LazyLock<Regex> = LazyLock::new(|| re(r"\bPairJournal\b"));
+static GLOB_IMPORT: LazyLock<Regex> =
+    LazyLock::new(|| re(r"\buse\s+[\w:]*(?:p2p_config|p2p_reach|pair_journal)::\*"));
+static FILE_JOIN: LazyLock<Regex> =
+    LazyLock::new(|| re(r#"join\s*\(\s*"p2p(?:-reach|-pairing)?\.json""#));
+
+/// Scan `(path, source)` pairs; `allowed` names every file the scan skips.
+fn scan(files: &[(String, String)], allowed: &[&str]) -> Vec<Violation> {
+    let mut found = Vec::new();
+    for (path, source) in files {
+        if allowed.contains(&path.as_str()) {
+            continue;
+        }
+        let code = std::panic::catch_unwind(|| production_part(source))
+            .unwrap_or_else(|_| panic!("could not mask the source of {path}"));
+        for hit in IDENT.find_iter(&code) {
+            found.push(Violation {
+                file: path.clone(),
+                line: line_of(&code, hit.start()),
+                what: format!("`{}` outside the accessor", hit.as_str()),
+            });
+        }
+        for hit in GLOB_IMPORT.find_iter(&code) {
+            found.push(Violation {
+                file: path.clone(),
+                line: line_of(&code, hit.start()),
+                what: "a glob import from the storage modules".to_owned(),
+            });
+        }
+        // The path definitions are the only place a roster or route file name is built.
+        let with_strings = production_with(source, true);
+        for hit in FILE_JOIN.find_iter(&with_strings) {
+            found.push(Violation {
+                file: path.clone(),
+                line: line_of(&with_strings, hit.start()),
+                what: "a roster, route or ledger file name built outside paths.rs".to_owned(),
+            });
+        }
+        if JOURNAL_TYPE.is_match(&code) {
+            for hit in JOURNAL_CALL.find_iter(&code) {
+                found.push(Violation {
+                    file: path.clone(),
+                    line: line_of(&code, hit.start()),
+                    what: format!(
+                        "journal read `{}` outside the accessor",
+                        hit.as_str().trim()
+                    ),
+                });
+            }
+        }
+    }
+    found
+}
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn sources_under(dir: &Path, out: &mut Vec<(String, String)>) {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .unwrap_or_else(|error| panic!("{}: {error}", dir.display()))
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            sources_under(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            let relative = path
+                .strip_prefix(root())
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((relative, fs::read_to_string(&path).unwrap()));
+        }
+    }
+}
+
+fn production_tree() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    sources_under(&root().join("src"), &mut out);
+    out
+}
+
+fn allowed() -> Vec<&'static str> {
+    let mut all = vec![ACCESSOR];
+    all.extend_from_slice(STORAGE);
+    all.extend_from_slice(TEST_ONLY_FILES);
+    all
+}
+
+/// Production code outside the accessor and its storage reads no roster pin, saved route
+/// or reach store, and writes none except through the accessor's transactions.
+#[test]
+fn conformance_26_2_w8_production_reads_authority_only_through_the_accessor() {
+    let tree = production_tree();
+    let violations = scan(&tree, &allowed());
+    assert!(
+        violations.is_empty(),
+        "direct reads or writers of roster pins, saved routes or the reach store outside \
+         `{ACCESSOR}` (R8): {violations:#?}"
+    );
+}
+
+/// The allow-list names files that exist, and every test-only entry is declared by a
+/// `#[cfg(test)] mod` of its parent: it cannot be a production module in disguise.
+#[test]
+fn conformance_26_2_w8_allow_list_names_real_test_only_files() {
+    let tree = production_tree();
+    let paths: Vec<&str> = tree.iter().map(|(path, _)| path.as_str()).collect();
+    for entry in std::iter::once(&ACCESSOR)
+        .chain(STORAGE)
+        .chain(TEST_ONLY_FILES)
+    {
+        assert!(
+            paths.contains(entry),
+            "allow-list entry {entry} does not exist"
+        );
+    }
+    for entry in TEST_ONLY_FILES {
+        let path = Path::new(entry);
+        let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let parent = path.parent().unwrap().to_string_lossy().replace('\\', "/");
+        let declaring = [format!("{parent}/mod.rs"), format!("{parent}.rs")];
+        let source = tree
+            .iter()
+            .find(|(candidate, _)| declaring.contains(candidate))
+            .map(|(_, source)| source.as_str())
+            .unwrap_or_else(|| panic!("no parent module declares {entry}"));
+        let declared = re(&format!(
+            r"#\s*\[\s*cfg\s*\(\s*(?:all\s*\()?[^\]]*\btest\b[^\]]*\)\s*\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+{stem}\s*;"
+        ));
+        // Or declared by `#[cfg(..test..)] #[path = "<file>"] mod x;` in the sibling module
+        // that owns it.
+        let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let by_path = re(&format!(
+            r#"#\s*\[\s*cfg\s*\(\s*(?:all\s*\()?[^\]]*\btest\b[^\]]*\)\s*\]\s*#\s*\[\s*path\s*=\s*"{}"\s*\]\s*mod\s+\w+\s*;"#,
+            regex::escape(&file_name)
+        ));
+        let sibling = tree
+            .iter()
+            .filter(|(candidate, _)| {
+                Path::new(candidate).parent() == path.parent() && candidate.as_str() != *entry
+            })
+            .any(|(_, text)| by_path.is_match(text));
+        assert!(
+            declared.is_match(source) || sibling,
+            "{entry} is on the test-only allow-list but its parent does not declare it under \
+             #[cfg(test)]: a production module cannot be exempted"
+        );
+    }
+    // No directory or wildcard entry can exist: every entry is a single .rs file.
+    for entry in allowed() {
+        assert!(
+            Path::new(entry).extension().is_some_and(|ext| ext == "rs") && !entry.contains('*'),
+            "allow-list entry {entry} must name one file"
+        );
+    }
+}
+
+/// The accessor itself is accepted, and the gate catches a deliberately introduced direct
+/// read, a renamed import, a wrapper, a re-export, a glob import and a journal read, while
+/// ignoring the same text in comments, strings and `#[cfg(test)]` items.
+#[test]
+fn conformance_26_2_w8_the_gate_catches_direct_reads_and_accepts_the_boundary() {
+    let file = |path: &str, text: &str| (path.to_owned(), text.to_owned());
+    let boundary = file(
+        "src/adapters/iroh/ingress.rs",
+        "use crate::adapters::peer_authority;\n\
+         fn admit() { let _ = peer_authority::admission(w, p); }\n",
+    );
+    assert!(
+        scan(&[boundary], &allowed()).is_empty(),
+        "the authorized boundary passes"
+    );
+
+    let direct = file(
+        "src/adapters/iroh/ingress.rs",
+        "fn admit() { let c = load_workspace_p2p_config(&path); }\n",
+    );
+    assert_eq!(
+        scan(&[direct], &allowed()).len(),
+        1,
+        "a direct read is caught"
+    );
+
+    let alias = file(
+        "src/adapters/foo.rs",
+        "use crate::adapters::p2p_config::load_workspace_p2p_config as read;\n",
+    );
+    assert_eq!(
+        scan(&[alias], &allowed()).len(),
+        1,
+        "a renamed import is caught"
+    );
+
+    let wrapper = file(
+        "src/adapters/foo.rs",
+        "fn roster() -> X { crate::adapters::p2p_reach::load_workspace_p2p_reach(p) }\n",
+    );
+    assert_eq!(scan(&[wrapper], &allowed()).len(), 1, "a wrapper is caught");
+
+    let reexport = file(
+        "src/adapters/foo.rs",
+        "pub use crate::adapters::p2p_config::pin_peer_in_workspace_config;\n",
+    );
+    assert_eq!(
+        scan(&[reexport], &allowed()).len(),
+        1,
+        "a re-export is caught"
+    );
+
+    let glob = file(
+        "src/adapters/foo.rs",
+        "use crate::adapters::p2p_reach::*;\n",
+    );
+    assert_eq!(
+        scan(&[glob], &allowed()).len(),
+        1,
+        "a glob import is caught"
+    );
+
+    let lock = file(
+        "src/adapters/foo.rs",
+        "fn w() { let _g = P2pConfigWriteLock::acquire(p); }\n",
+    );
+    assert_eq!(
+        scan(&[lock], &allowed()).len(),
+        1,
+        "a raw writer lock is caught"
+    );
+
+    let journal = file(
+        "src/adapters/foo.rs",
+        "fn j(w: &Path) { let _ = PairJournal::for_workspace(w).is_paired(\"a\"); }\n",
+    );
+    assert_eq!(
+        scan(&[journal], &allowed()).len(),
+        1,
+        "a joined journal read is caught"
+    );
+
+    let journal_free = file(
+        "src/adapters/foo.rs",
+        "fn j(v: &Vec<u8>) { let _ = v.snapshot(); }\n",
+    );
+    assert!(
+        scan(&[journal_free], &allowed()).is_empty(),
+        "positive control: a `.snapshot()` of another type in a file without PairJournal"
+    );
+
+    let join = file(
+        "src/adapters/foo.rs",
+        "fn p(d: &Path) -> PathBuf { d.join(\"p2p.json\") }\n",
+    );
+    assert_eq!(
+        scan(&[join], &allowed()).len(),
+        1,
+        "a hand-built roster path is caught"
+    );
+
+    let masked = file(
+        "src/adapters/foo.rs",
+        "// load_workspace_p2p_config is the raw read\n\
+         const M: &str = \"load_workspace_p2p_config\";\n\
+         #[cfg(test)]\n\
+         mod tests { fn t() { load_workspace_p2p_config(p); } }\n",
+    );
+    assert!(
+        scan(&[masked], &allowed()).is_empty(),
+        "comments, strings and cfg(test) items are not production reads"
+    );
+
+    // An entry on the allow-list hides nothing it should not: a production module named
+    // as an exemption is rejected by the declaration check, not accepted by name.
+    let production_in_disguise = file(
+        "src/adapters/iroh/ingress.rs",
+        "mod ingress_cases;\nfn x() { load_workspace_p2p_config(p); }\n",
+    );
+    let declared = re(
+        r"#\s*\[\s*cfg\s*\(\s*(?:all\s*\()?[^\]]*\btest\b[^\]]*\)\s*\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+ingress_cases\s*;",
+    );
+    assert!(
+        !declared.is_match(&production_in_disguise.1),
+        "an undeclared-under-cfg(test) module cannot satisfy the test-only check"
+    );
+}
