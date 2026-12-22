@@ -837,6 +837,7 @@ pub fn write_atomically(path: &Path, prefix: &str, body: &str) -> Result<(), Str
 /// nothing extra. Where no such runtime exists (a current-thread test runtime, a plain
 /// thread) it runs in place; an answer that cannot be had in time is still `None`, which
 /// denies.
+#[cfg(feature = "p2p")]
 fn off_the_worker<T>(lookup: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
@@ -848,11 +849,13 @@ fn off_the_worker<T>(lookup: impl FnOnce() -> T) -> T {
 
 /// The transport's view of current authority: what a staged route and a pairing-scoped
 /// relay are compared with at every use.
+#[cfg(feature = "p2p")]
 #[derive(Debug, Clone)]
 pub struct WorkspaceRouteAuthority {
     workspace: PathBuf,
 }
 
+#[cfg(feature = "p2p")]
 impl WorkspaceRouteAuthority {
     /// The authority of `workspace`.
     #[must_use]
@@ -863,6 +866,7 @@ impl WorkspaceRouteAuthority {
     }
 }
 
+#[cfg(feature = "p2p")]
 impl crate::adapters::iroh::RouteAuthority for WorkspaceRouteAuthority {
     fn route_rev(&self, peer: &PeerId) -> Option<String> {
         off_the_worker(|| current_route(&self.workspace, peer).map(|route| route.rev))

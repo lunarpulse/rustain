@@ -1938,7 +1938,9 @@ impl PeerTransport for IrohPeerTransport {
         // Nothing is dialed over a route the current authority no longer names (a
         // predecessor's revision, or state that cannot be confirmed).
         if !self.relays.route_authorized(peer, &route) {
-            return Err(PeerTransportError::Unreachable(peer.clone()));
+            return Err(PeerTransportError::Address(
+                "the saved route this transport holds is no longer the current one".to_owned(),
+            ));
         }
         let connection = self
             .endpoint
