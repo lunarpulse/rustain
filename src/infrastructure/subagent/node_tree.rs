@@ -446,6 +446,9 @@ pub struct RegistryEntry {
     pub tools_summary: String,
     pub tokens_in: u32,
     pub tokens_out: u32,
+    pub cache_creation_tokens: Option<u32>,
+    pub cache_read_tokens: Option<u32>,
+    pub reasoning_tokens: Option<u32>,
     pub turns: u32,
     /// P9 (TUI): renders the ⊙ iso indicator when true.
     pub isolated: bool,
@@ -467,6 +470,9 @@ impl RegistryEntry {
             tools_summary: self.tools_summary.clone(),
             tokens_in: self.tokens_in,
             tokens_out: self.tokens_out,
+            cache_creation_tokens: self.cache_creation_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            reasoning_tokens: self.reasoning_tokens,
             turns: self.turns,
             isolated: self.isolated,
             wait_reason: self.wait_reason,
@@ -1414,6 +1420,9 @@ impl NodeTree {
             effective_model: String::new(),
             tokens_in: 0,
             tokens_out: 0,
+            cache_creation_tokens: None,
+            cache_read_tokens: None,
+            reasoning_tokens: None,
             turns: 0,
             subagent_type: handle.subagent_type.clone(),
             spawned_at: handle.spawned_at,
@@ -1504,6 +1513,9 @@ impl NodeTree {
             tools_summary: String::new(),
             tokens_in: checkpoint.tokens_in,
             tokens_out: checkpoint.tokens_out,
+            cache_creation_tokens: None,
+            cache_read_tokens: None,
+            reasoning_tokens: None,
             turns: checkpoint.turns,
         };
         // 17.5b: a recovered node keeps its stamped reason in the side-table
@@ -1622,6 +1634,9 @@ impl NodeTree {
             tools_summary: String::new(),
             tokens_in: checkpoint.tokens_in,
             tokens_out: checkpoint.tokens_out,
+            cache_creation_tokens: None,
+            cache_read_tokens: None,
+            reasoning_tokens: None,
             turns: checkpoint.turns,
         };
         let node = checkpoint.into_node(CheckpointTrust::TrustedLocal);
@@ -1807,6 +1822,9 @@ impl NodeTree {
             node.effective_model.clear();
             node.tokens_in = 0;
             node.tokens_out = 0;
+            node.cache_creation_tokens = None;
+            node.cache_read_tokens = None;
+            node.reasoning_tokens = None;
             node.turns = 0;
         }
         guard.status_rx.insert(id.clone(), status_rx);
@@ -2305,6 +2323,9 @@ impl NodeTree {
                     tools_summary,
                     tokens_in: node.tokens_in,
                     tokens_out: node.tokens_out,
+                    cache_creation_tokens: node.cache_creation_tokens,
+                    cache_read_tokens: node.cache_read_tokens,
+                    reasoning_tokens: node.reasoning_tokens,
                     turns: node.turns,
                     isolated: guard
                         .isolated_agents
@@ -2613,6 +2634,9 @@ impl NodeTree {
             node.effective_model = metrics.effective_model;
             node.tokens_in = metrics.tokens_in;
             node.tokens_out = metrics.tokens_out;
+            node.cache_creation_tokens = metrics.cache_creation_tokens;
+            node.cache_read_tokens = metrics.cache_read_tokens;
+            node.reasoning_tokens = metrics.reasoning_tokens;
             node.turns = metrics.turns;
         }
     }

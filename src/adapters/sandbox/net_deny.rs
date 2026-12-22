@@ -23,8 +23,15 @@ use super::SandboxError;
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn denied_syscalls() -> Vec<u32> {
-    vec![libc::SYS_socket as u32, libc::SYS_io_uring_setup as u32]
+fn denied_syscalls(detach: bool) -> Vec<u32> {
+    let mut calls = vec![libc::SYS_socket as u32, libc::SYS_io_uring_setup as u32];
+    if detach {
+        // A delegated command's descendants stay in the command's own process group and
+        // session, where the host can reap them: no `setsid`, no `setpgid`.
+        calls.push(libc::SYS_setsid as u32);
+        calls.push(libc::SYS_setpgid as u32);
+    }
+    calls
 }
 
 /// Syscalls that return success without running (`errno` 0).
@@ -66,10 +73,14 @@ fn neutralized_syscalls() -> Vec<u32> {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn program() -> Vec<libc::sock_filter> {
+fn program(detach: bool) -> Vec<libc::sock_filter> {
     const BPF_LD_W_ABS: u16 = 0x20;
     const BPF_JEQ_K: u16 = 0x15;
     const BPF_RET_K: u16 = 0x06;
+    #[cfg(target_arch = "x86_64")]
+    const BPF_JSET_K: u16 = 0x45;
+    #[cfg(target_arch = "x86_64")]
+    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
     const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
     const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
     const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
@@ -84,11 +95,14 @@ fn program() -> Vec<libc::sock_filter> {
         jf: 0,
         k,
     };
-    let denied = denied_syscalls();
+    let denied = denied_syscalls(detach);
     let neutralized = neutralized_syscalls();
     let entries = denied.len() + neutralized.len();
-    // Layout: 0 ld arch, 1 jeq arch, 2 kill, 3 ld nr, [4, 4+entries) jumps,
-    // then allow, deny, neutralize.
+    // Layout: 0 ld arch, 1 jeq arch, 2 kill, 3 ld nr, [x86-64 only: 4 jset x32 bit, 5 kill],
+    // then the jumps, then allow, deny, neutralize.
+    #[cfg(target_arch = "x86_64")]
+    let first = 6;
+    #[cfg(not(target_arch = "x86_64"))]
     let first = 4;
     let allow_at = first + entries;
     let deny_at = allow_at + 1;
@@ -104,6 +118,19 @@ fn program() -> Vec<libc::sock_filter> {
         stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS),
         stmt(BPF_LD_W_ABS, 0),
     ];
+    // The x32 ABI shares the x86-64 audit architecture but numbers its calls `nr | 0x4000_0000`:
+    // none of the native numbers below match, so it would fall through to allow. No x32 call
+    // is ever allowed.
+    #[cfg(target_arch = "x86_64")]
+    {
+        out.push(libc::sock_filter {
+            code: BPF_JSET_K,
+            jt: 0,
+            jf: 1,
+            k: X32_SYSCALL_BIT,
+        });
+        out.push(stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS));
+    }
     for (index, (nr, target)) in denied
         .iter()
         .map(|nr| (*nr, deny_at))
@@ -129,9 +156,27 @@ fn program() -> Vec<libc::sock_filter> {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub fn deny_network(cmd: &mut tokio::process::Command) -> Result<(), SandboxError> {
+    install(cmd, false)
+}
+
+/// [`deny_network`], and the command's descendants also cannot leave its process group or
+/// session (`setsid`, `setpgid` fail), so killing the group reaches all of them.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub fn deny_network_and_detach(cmd: &mut tokio::process::Command) -> Result<(), SandboxError> {
+    install(cmd, true)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn install(cmd: &mut tokio::process::Command, detach: bool) -> Result<(), SandboxError> {
     const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
 
-    let program = program();
+    let program = program(detach);
     let len = u16::try_from(program.len()).map_err(|_| {
         SandboxError::RulesetBuildFailed("the confinement filter is too long".to_string())
     })?;
@@ -159,6 +204,14 @@ pub fn deny_network(cmd: &mut tokio::process::Command) -> Result<(), SandboxErro
         });
     }
     Ok(())
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+pub fn deny_network_and_detach(cmd: &mut tokio::process::Command) -> Result<(), SandboxError> {
+    deny_network(cmd)
 }
 
 #[cfg(not(all(
@@ -229,9 +282,30 @@ mod tests {
         assert_ne!(meta.mtime(), 0, "utime was a no-op");
     }
 
+    /// An x32-numbered call carries the x86-64 audit architecture; the filter kills it instead
+    /// of letting it fall through to allow (a native-number-only filter would let `setsid`
+    /// through under the x32 number). Without the filter the call is merely unknown.
+    #[cfg(target_arch = "x86_64")]
+    #[tokio::test]
+    async fn an_x32_numbered_call_is_killed_not_allowed() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let mut cmd = tokio::process::Command::new("true");
+        deny_network_and_detach(&mut cmd).unwrap();
+        // SAFETY: runs after the filter is installed, in the child, before exec; one raw
+        // syscall, no allocation.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::syscall(0x4000_0000 | libc::SYS_setsid, 0, 0, 0);
+                Ok(())
+            });
+        }
+        let status = cmd.status().await.unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGSYS), "{status:?}");
+    }
+
     #[test]
     fn every_jump_stays_inside_the_filter() {
-        let program = program();
+        let program = program(false);
         for (index, insn) in program.iter().enumerate() {
             if insn.code == 0x15 && index >= 4 {
                 assert!(index + 1 + usize::from(insn.jt) < program.len());

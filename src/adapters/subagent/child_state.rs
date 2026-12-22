@@ -53,6 +53,9 @@ impl ChildState {
             tools_summary: tool_policy_summary(&initial_tools),
             tokens_in: 0,
             tokens_out: 0,
+            cache_creation_tokens: None,
+            cache_read_tokens: None,
+            reasoning_tokens: None,
             turns: 0,
         };
         let (metrics_tx, _metrics_rx) = watch::channel(initial_metrics);

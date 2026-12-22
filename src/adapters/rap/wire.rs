@@ -57,6 +57,15 @@ impl AgentSigner {
         Ed25519Sig(self.key.sign(message).to_bytes().to_vec())
     }
 
+    /// Sign the 24.4 work-receipt transcript (domain, version, length-prefixed canonical seal)
+    /// with the node key. A typed transcript for one artifact, not a general message signer:
+    /// the caller supplies the canonical unsigned seal and nothing else reaches the key.
+    pub(crate) fn sign_work_receipt(&self, unsigned_seal: &[u8]) -> Ed25519Sig {
+        self.sign_detached(&crate::domain::models::work_receipt::preimage(
+            unsigned_seal,
+        ))
+    }
+
     pub fn sign<T: Serialize>(
         &self,
         sender: AgentId,
@@ -572,6 +581,27 @@ pub fn verify_attach_proof(
         .verify(&transcript, &Signature::from_bytes(&signature))
         .map_err(|_| VerifyError::BadSignature)?;
     Ok(())
+}
+
+/// Check a work-receipt signature (24.4): the key's PeerId is derived and bound, and the
+/// Ed25519 signature must verify strictly over the receipt transcript of exactly this canonical
+/// unsigned seal. There is no other domain and no fallback. Returns the signer's PeerId.
+pub fn verify_work_receipt(
+    public_key: &[u8; 32],
+    unsigned_seal: &[u8],
+    signature: &[u8; 64],
+) -> Result<PeerId, VerifyError> {
+    let identity = PeerIdentity::from_public_key(public_key.to_vec())?;
+    identity.verify_binding()?;
+    let verifying_key = VerifyingKey::from_bytes(public_key)
+        .map_err(|e| VerifyError::InvalidPublicKey(e.to_string()))?;
+    verifying_key
+        .verify_strict(
+            &crate::domain::models::work_receipt::preimage(unsigned_seal),
+            &Signature::from_bytes(signature),
+        )
+        .map_err(|_| VerifyError::BadSignature)?;
+    Ok(identity.peer_id)
 }
 
 fn attach_push_length_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {

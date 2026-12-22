@@ -135,6 +135,8 @@ pub enum A2aError {
     Canonicalization(String),
     #[error("AgentCard signature verification failed")]
     BadSignature,
+    #[error("AgentCard carries more than {max} signatures")]
+    TooManySignatures { max: usize },
     #[error("failed to build A2A HTTP client: {0}")]
     ClientBuild(String),
     #[error("unsafe A2A URL: {reason}")]

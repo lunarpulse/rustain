@@ -832,6 +832,65 @@ fn unsettled_text(outstanding: usize) -> String {
     )
 }
 
+/// How long a turn's final save and settlement may take before the surface stops waiting.
+const FINAL_SAVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Story 23.3r: the TUI's final save of a finished or interrupted turn, then the settlement of
+/// the tool output that turn issued. The settlement runs once the save has *resolved* (accepted
+/// or refused: a refused save retains the pairs, because the live conversation still shows their excerpts) and never after a save
+/// that outran its bound, whose outcome is unknown. The task is the one pending save of the
+/// surface; [`fence_final_save`] joins it before any later turn may start, so no producer
+/// can hold unadopted output while this settlement runs. A failure to establish what accepted
+/// history owns is shown to the operator and nothing is deleted.
+pub async fn spawn_final_save(
+    pending: &mut Option<JoinHandle<()>>,
+    storage: &std::sync::Arc<dyn crate::domain::ports::StoragePort>,
+    conversation: Conversation,
+    bus: &std::sync::Arc<crate::infrastructure::runtime::event_bus::EventBus>,
+) {
+    fence_final_save(pending).await;
+    let (storage, bus) = (storage.clone(), bus.clone());
+    *pending = Some(tokio::spawn(async move {
+        let id = conversation.id.clone();
+        match tokio::time::timeout(FINAL_SAVE_TIMEOUT, storage.save_conversation(&conversation))
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                // The live conversation still shows this turn's excerpts: collecting their
+                // objects now could leave an excerpt whose body is gone once writes return.
+                // The pairs stay until a later save accepts them (or recovery proves them dead).
+                tracing::error!(
+                    "Failed to persist session; its tool output is retained: {}",
+                    e
+                );
+                return;
+            }
+            Err(_) => {
+                tracing::warn!("Final session save timed out; its tool output is not settled");
+                return;
+            }
+        }
+        if let Err(e) = storage.settle_tool_outputs(&id).await {
+            tracing::error!("Tool-output settlement failed: {e}");
+            let _ = bus.emit_domain(AppEvent::SystemNotice {
+                conversation_id: Some(id),
+                level: crate::domain::models::NoticeLevel::Error,
+                message: format!(
+                    "Tool-output settlement failed ({e}); stored output is retained for recovery."
+                ),
+            });
+        }
+    }));
+}
+
+/// Join the surface's pending final save (and its settlement) before a new turn starts.
+pub async fn fence_final_save(pending: &mut Option<JoinHandle<()>>) {
+    if let Some(previous) = pending.take() {
+        let _ = previous.await;
+    }
+}
+
 /// Wait, bounded, for the usage receipts of calls that were interrupted or
 /// aborted (a TUI interrupt or quit retires the producer task) to be appended.
 /// Quit and shutdown paths call this before the process exits; the first yield

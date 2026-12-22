@@ -16,13 +16,35 @@ use super::client::A2aClientAdapter;
 pub struct A2aProvider {
     peers: super::driver::A2aPeerBindings,
     delegation: std::sync::OnceLock<Arc<super::driver::A2aDelegationRuntime>>,
+    /// Discovery/recovery tasks owned by this provider; aborted on drop.
+    discovery: std::sync::OnceLock<DiscoveryTasks>,
+}
+
+/// The per-peer boot-discovery and recovery tasks. Dropping the owner (the
+/// provider, hence the last egress holder) cancels them, including one that
+/// is waiting out a retry delay or holding a request.
+struct DiscoveryTasks(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for DiscoveryTasks {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
 }
 
 impl A2aProvider {
+    pub(crate) fn own_discovery_tasks(&self, tasks: Vec<tokio::task::JoinHandle<()>>) {
+        if let Err(rejected) = self.discovery.set(DiscoveryTasks(tasks)) {
+            drop(rejected);
+        }
+    }
+
     pub fn new(peers: Vec<(A2aPeerSpec, Arc<A2aClientAdapter>)>) -> Self {
         Self {
             peers: peers.into(),
             delegation: std::sync::OnceLock::new(),
+            discovery: std::sync::OnceLock::new(),
         }
     }
 

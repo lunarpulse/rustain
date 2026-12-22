@@ -285,6 +285,26 @@ impl A2aClientAdapter {
     }
 
     pub async fn refresh_agent_card(&self, spec: &A2aPeerSpec) -> Result<(), A2aError> {
+        self.refresh_with(spec, false).await
+    }
+
+    /// Story DF-18-9 — an automatic recovery attempt. Identical to
+    /// [`Self::refresh_agent_card`] (same client, verifier, decoder, caps)
+    /// except that network authority is confined to the roster entry's own
+    /// origin: every redirect hop is checked **before** it is dialled and the
+    /// card's selected JSON-RPC endpoint is checked before the card is
+    /// published. The card GET carries no credential.
+    pub(crate) async fn recover_agent_card(&self, spec: &A2aPeerSpec) -> Result<(), A2aError> {
+        self.refresh_with(spec, true).await
+    }
+
+    /// `false` once the client could not be built (unloadable anchor): no
+    /// fetch can ever succeed, so recovery has nothing to retry.
+    pub(crate) fn can_fetch(&self) -> bool {
+        self.client.is_ok()
+    }
+
+    async fn refresh_with(&self, spec: &A2aPeerSpec, confined: bool) -> Result<(), A2aError> {
         // `A28` item 1: with no client there is nothing to fetch — and nothing to
         // overwrite. ⛔ A refresh never replaces `AnchorRefused(Unloadable)` with a
         // weaker cause; doing so would render `CardNotCached` and tell the
@@ -293,7 +313,7 @@ impl A2aClientAdapter {
             self.mark_settled();
             return Err(anchor_error(&self.alias, cause));
         }
-        let result = self.fetch_agent_card(spec).await;
+        let result = self.fetch_agent_card(spec, confined).await;
         {
             let mut slot = self.card.write().await;
             *slot = match &result {
@@ -584,9 +604,21 @@ impl A2aClientAdapter {
         A2aError::HttpStatus { status }
     }
 
+    /// Refuse `url` unless it shares the configured origin (scheme, host and
+    /// effective port). Recovery only.
+    fn require_configured_origin(&self, url: &url::Url) -> Result<(), A2aError> {
+        if url.origin() == self.credential_origin {
+            return Ok(());
+        }
+        Err(A2aError::UnsafeUrl {
+            reason: "automatic peer recovery is confined to the configured origin".to_owned(),
+        })
+    }
+
     async fn fetch_agent_card(
         &self,
         spec: &A2aPeerSpec,
+        confined: bool,
     ) -> Result<
         (
             AgentCardView,
@@ -600,10 +632,13 @@ impl A2aClientAdapter {
             .as_deref()
             .unwrap_or_else(|| spec.url.expose_url());
         let url = agent_card_url(base)?;
+        if confined {
+            self.require_configured_origin(&url)?;
+        }
         // Only an opted-in peer asks for the native card; every other peer's
         // card GET is today's request.
         let version = spec.allow_v1.then_some(A2A_V1_PROTOCOL_VERSION);
-        let response = self.follow_redirects(url, version).await?;
+        let response = self.follow_redirects(url, version, confined).await?;
         let content_type = response
             .headers()
             .get(CONTENT_TYPE)
@@ -649,6 +684,18 @@ impl A2aClientAdapter {
                 }
                 Ok(selected)
             });
+            // The same publication rules as the legacy card below: an endpoint
+            // carrying userinfo is never published, and recovery confines the
+            // selected endpoint to the configured origin.
+            if let Ok(selected) = &selection {
+                if let Ok(endpoint) = url::Url::parse(&selected.url) {
+                    reject_userinfo(&endpoint)?;
+                }
+                if confined {
+                    let endpoint = parse_and_validate_url(&selected.url)?;
+                    self.require_configured_origin(&endpoint)?;
+                }
+            }
             return Ok((
                 card,
                 trust,
@@ -657,9 +704,22 @@ impl A2aClientAdapter {
         }
         if let TrustTier::Verified = trust {
             let pinned = spec.pinned_key.as_ref().ok_or(A2aError::InvalidPinnedKey)?;
-            verify_card(raw, pinned)?;
+            verify_card_bounded(raw, pinned).await?;
         }
         let card = decode_and_validate(raw)?;
+        // A card that selects a credential-bearing RPC endpoint is never
+        // published (boot or recovery); recovery additionally confines the
+        // endpoint to the configured origin. A card with no usable endpoint is
+        // left to the send path's own typed refusal.
+        if let Ok(endpoint) = super::endpoint::resolve_jsonrpc_endpoint(&card) {
+            if let Ok(selected) = url::Url::parse(endpoint.url()) {
+                reject_userinfo(&selected)?;
+            }
+            if confined {
+                let endpoint = parse_and_validate_url(endpoint.url())?;
+                self.require_configured_origin(&endpoint)?;
+            }
+        }
         Ok((card, trust, None))
     }
 
@@ -667,6 +727,7 @@ impl A2aClientAdapter {
         &self,
         mut url: url::Url,
         version: Option<&'static str>,
+        confined: bool,
     ) -> Result<reqwest::Response, A2aError> {
         for redirect_count in 0..=MAX_REDIRECTS {
             validate_url(&url)?;
@@ -698,6 +759,9 @@ impl A2aClientAdapter {
                     .join(location)
                     .map_err(|error| A2aError::InvalidRedirect(error.to_string()))?;
                 validate_url(&url)?;
+                if confined {
+                    self.require_configured_origin(&url)?;
+                }
                 continue;
             }
             if !response.status().is_success() {
@@ -709,6 +773,36 @@ impl A2aClientAdapter {
         }
         Err(A2aError::TooManyRedirects)
     }
+}
+
+/// At most this many card verifications run at once, process-wide.
+const MAX_CONCURRENT_VERIFICATIONS: usize = 2;
+
+static VERIFICATION_SLOTS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_VERIFICATIONS))
+    });
+
+/// [`verify_card`] off the async worker and behind a small CPU budget. The
+/// permit travels into the blocking closure, so a cancelled caller cannot
+/// leave more than the budgeted verifications running.
+async fn verify_card_bounded(
+    raw: &str,
+    pinned: &crate::domain::models::PinnedKey,
+) -> Result<(), A2aError> {
+    let permit = VERIFICATION_SLOTS
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| A2aError::Request("AgentCard verification is unavailable".to_owned()))?;
+    let raw = raw.to_owned();
+    let pinned = pinned.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        verify_card(&raw, &pinned)
+    })
+    .await
+    .map_err(|_| A2aError::Request("AgentCard verification did not complete".to_owned()))?
 }
 
 /// Which slot a failed boot fetch leaves behind.
@@ -780,7 +874,20 @@ pub(crate) fn parse_and_validate_url(raw: &str) -> Result<url::Url, A2aError> {
     Ok(url)
 }
 
+/// Userinfo is a credential channel: reqwest turns it into an
+/// `Authorization: Basic` header on whatever the URL reaches. Refused for
+/// every request the client builds.
+fn reject_userinfo(url: &url::Url) -> Result<(), A2aError> {
+    if url.username().is_empty() && url.password().is_none() {
+        return Ok(());
+    }
+    Err(A2aError::UnsafeUrl {
+        reason: "URLs carrying credentials are refused".to_owned(),
+    })
+}
+
 fn validate_url(url: &url::Url) -> Result<(), A2aError> {
+    reject_userinfo(url)?;
     let host = url.host().ok_or_else(|| A2aError::UnsafeUrl {
         reason: "URL has no host".to_owned(),
     })?;
@@ -886,5 +993,35 @@ mod tests {
             crate::adapters::a2a::error::A2aError::CredentialOutOfScope { .. }
         ));
         assert!(!hook_ran.load(Ordering::Relaxed));
+    }
+
+    /// S4 — the RPC POST validator refuses userinfo before any connection.
+    #[tokio::test]
+    async fn df189_an_rpc_post_to_a_userinfo_url_dials_nothing() {
+        use crate::adapters::a2a::test_fixtures::PeerFixture;
+        let target = PeerFixture::plaintext().await;
+        let spec = A2aPeerSpec::new(
+            "scoped",
+            RedactedUrl::from(target.origin.as_str()),
+            A2aPeerSource::Workspace,
+        );
+        let adapter = A2aClientAdapter::new(&spec, None).expect("adapter composes");
+        let request = crate::adapters::a2a::jsonrpc::JsonRpcRequest::new(
+            1,
+            crate::adapters::a2a::ITEMS_RETRACT_METHOD,
+            serde_json::json!({ "itemId": "ri_x" }),
+        );
+        let url = target.origin.replacen("://", "://operator:hunter2@", 1);
+
+        let error = adapter
+            .post_jsonrpc(&url, &request)
+            .await
+            .expect_err("credential-bearing endpoints are refused");
+
+        assert!(matches!(
+            error,
+            crate::adapters::a2a::error::A2aError::UnsafeUrl { .. }
+        ));
+        assert_eq!(target.accepted_connections(), 0);
     }
 }

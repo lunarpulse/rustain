@@ -1,0 +1,1273 @@
+{
+  "story": "19-26-j10-scene-capture",
+  "title": "the J10 scene capture",
+  "run_id": "20261219T181440917841Z-6189224c3fc84c779ec696525123042c",
+  "viewport": "80x24",
+  "columns": 80,
+  "rows": 24,
+  "binary": {
+    "sha256": "3366c886476d5e6659869257df79e8d4447be66c472a7fe6e218da50bf3c776c",
+    "bytes": 240203312,
+    "profile": "debug",
+    "daemon_sha256": "3366c886476d5e6659869257df79e8d4447be66c472a7fe6e218da50bf3c776c",
+    "client_sha256": "3366c886476d5e6659869257df79e8d4447be66c472a7fe6e218da50bf3c776c",
+    "client_is_daemon_binary": true,
+    "features": [
+      "a2a"
+    ],
+    "checkout_revision": "2b66fb5b9c165220036b2f85f15b393485585403",
+    "checkout_branch": "nx/j1926",
+    "build_provenance": {
+      "attested_revision": null,
+      "verified": false
+    },
+    "product_tree_dirty": false,
+    "release_tag_claim": false
+  },
+  "driver": {
+    "j10_scene_capture.py": "ea27430a423810ae16b2d051a2479de672f189629fc6bafc02a9997737840fd6",
+    "test_story_19_26_j10_scene.py": "3df9eec0a53bd44950ece1731acf0d43545075a6269c4957e751c24a7c0e5887"
+  },
+  "scene": {
+    "name": "19-26-j10-v1",
+    "path": "tests_tui/journeys/j10/scenes/19-26-j10-v1.json",
+    "sha256": "7fdf79711d30f74bb12013f85d0b02123a8b72bb4b378af585c652956394c296"
+  },
+  "requirements_sha256": "ba009fe2d90026af2dc66b489c86bcce264716d042fabc4435c32aa4232f46bf",
+  "personas": {
+    "lena-po": {
+      "file": "personas/lena-po.json",
+      "sha256": "ab73a75e4227c2106baefe63b783bf10921310fdfa16da215ade0ee07d6844f3",
+      "role": "product-owner",
+      "screens": 226
+    },
+    "marcus-arch": {
+      "file": "personas/marcus-arch.json",
+      "sha256": "b9906f0d4d9b3c88bdd25c9af54dc1652d274e19962b808acf893e86d0442992",
+      "role": "architect",
+      "screens": 9
+    },
+    "jun-dev": {
+      "file": "personas/jun-dev.json",
+      "sha256": "7d8f998e4fcc345d74b285fb1e867d4376d4617a0c0e2c926b7d75566fbf0e1b",
+      "role": "developer",
+      "screens": 21
+    },
+    "aisha-dev": {
+      "file": "personas/aisha-dev.json",
+      "sha256": "46438bec50082052bee084f6f0e60f835a3aed84a080f955ea7af4a413c1e08c",
+      "role": "developer",
+      "screens": 7
+    },
+    "tom-dev": {
+      "file": "personas/tom-dev.json",
+      "sha256": "cfec8a1d5d680a0e2a7de9debf4969d79cf2285e4f761909e05f0ed506d7a852",
+      "role": "developer",
+      "screens": 9
+    },
+    "yuki-dev": {
+      "file": "personas/yuki-dev.json",
+      "sha256": "0ccf8729be540732e7f3f485f4728931e9e29c07ac89a9ed67e6fd09339d1c20",
+      "role": "developer",
+      "screens": 6
+    },
+    "nina-ux": {
+      "file": "personas/nina-ux.json",
+      "sha256": "14275b1a1f850c975c6a050fd339b2e5ce53364a038984166adae172eb16525e",
+      "role": "ux-designer",
+      "screens": 4
+    },
+    "sami-qa": {
+      "file": "personas/sami-qa.json",
+      "sha256": "597dc5d33e64f08791f1f0fdc56d587340fb1e646b785cdbe7ac8bc3cecf500f",
+      "role": "qa",
+      "screens": 10
+    }
+  },
+  "acts": [
+    {
+      "act": "Boot",
+      "beats": [
+        "boot"
+      ]
+    },
+    {
+      "act": "Act 1 · Planning",
+      "beats": [
+        "act1-propose",
+        "act1-holders",
+        "act1-acks"
+      ]
+    },
+    {
+      "act": "Act 2 · Consultation",
+      "beats": [
+        "act2-consult",
+        "act2-busy",
+        "act2-reply",
+        "act2-adr-edit",
+        "act2-adr-fanout"
+      ]
+    },
+    {
+      "act": "Act 3 · Design",
+      "beats": [
+        "act3-select",
+        "act3-discrepancy",
+        "act3-carried-conflict"
+      ]
+    },
+    {
+      "act": "Act 4 · Status",
+      "beats": [
+        "act4-status"
+      ]
+    },
+    {
+      "act": "Act 5 · Handoff",
+      "beats": [
+        "act5-bug",
+        "act5-handoff",
+        "act5-retract"
+      ]
+    },
+    {
+      "act": "Act 6 · Reprioritization",
+      "beats": [
+        "act6-reassign",
+        "act6-defer"
+      ]
+    },
+    {
+      "act": "Act 7 · Policy",
+      "beats": [
+        "act7-policy"
+      ]
+    },
+    {
+      "act": "Resolution",
+      "beats": [
+        "res-retro"
+      ]
+    },
+    {
+      "act": "Verdict",
+      "beats": [
+        "run-controls"
+      ]
+    }
+  ],
+  "beats": {
+    "boot": {
+      "act": "Boot",
+      "title": "Configured peer misses boot discovery, starts later, is delivered to without restart",
+      "witnesses": [
+        [
+          "lena-po",
+          "catalog_recovered_after_failure"
+        ],
+        [
+          "lena-po",
+          "first_discovery_failed"
+        ],
+        [
+          "lena-po",
+          "sender_action_addressed_late_peer"
+        ],
+        [
+          "lena-po",
+          "sender_daemon_unchanged"
+        ],
+        [
+          "lena-po",
+          "status_lists_late_peer"
+        ],
+        [
+          "marcus-arch",
+          "item"
+        ],
+        [
+          "marcus-arch",
+          "no_post_before_start"
+        ],
+        [
+          "marcus-arch",
+          "scene_message_posted_once"
+        ],
+        [
+          "marcus-arch",
+          "scene_message_received_once"
+        ]
+      ],
+      "negatives": []
+    },
+    "act1-propose": {
+      "act": "Act 1 · Planning",
+      "title": "Lena's agent proposes the sprint distribution; Lena approves exact recipients and content",
+      "witnesses": [
+        [
+          "aisha-dev",
+          "authorship"
+        ],
+        [
+          "aisha-dev",
+          "received_exact_body"
+        ],
+        [
+          "jun-dev",
+          "authorship"
+        ],
+        [
+          "jun-dev",
+          "received_exact_body"
+        ],
+        [
+          "lena-po",
+          "action_recipients_in_order"
+        ],
+        [
+          "lena-po",
+          "delivery_reconciled"
+        ],
+        [
+          "lena-po",
+          "painted_proposal_exact_recipients"
+        ],
+        [
+          "marcus-arch",
+          "authorship"
+        ],
+        [
+          "marcus-arch",
+          "received_exact_body"
+        ],
+        [
+          "nina-ux",
+          "authorship"
+        ],
+        [
+          "nina-ux",
+          "received_exact_body"
+        ],
+        [
+          "sami-qa",
+          "authorship"
+        ],
+        [
+          "sami-qa",
+          "received_exact_body"
+        ],
+        [
+          "tom-dev",
+          "authorship"
+        ],
+        [
+          "tom-dev",
+          "received_exact_body"
+        ],
+        [
+          "yuki-dev",
+          "authorship"
+        ],
+        [
+          "yuki-dev",
+          "received_exact_body"
+        ]
+      ],
+      "negatives": [
+        [
+          "lena-po",
+          "no_remote_item_before_approval"
+        ]
+      ]
+    },
+    "act1-holders": {
+      "act": "Act 1 · Planning",
+      "title": "Story holders are recorded on every addressed host (operator-typed: the proposal tool carries no holders)",
+      "witnesses": [
+        [
+          "aisha-dev",
+          "story_list_exact"
+        ],
+        [
+          "jun-dev",
+          "story_list_exact"
+        ],
+        [
+          "lena-po",
+          "delivery_reconciled"
+        ],
+        [
+          "nina-ux",
+          "story_list_exact"
+        ],
+        [
+          "sami-qa",
+          "story_list_exact"
+        ],
+        [
+          "tom-dev",
+          "story_list_exact"
+        ],
+        [
+          "yuki-dev",
+          "story_list_exact"
+        ]
+      ],
+      "negatives": [
+        [
+          "marcus-arch",
+          "holder_record_not_sent_to_non_holder"
+        ]
+      ]
+    },
+    "act1-acks": {
+      "act": "Act 1 · Planning",
+      "title": "Actual acknowledgements on the sender's action board; acceptance and auto replies are not inferred acknowledgements",
+      "witnesses": [
+        [
+          "jun-dev",
+          "ack_in_own_journal"
+        ],
+        [
+          "jun-dev",
+          "received_item"
+        ],
+        [
+          "lena-po",
+          "board_acknowledged_exactly"
+        ],
+        [
+          "lena-po",
+          "board_item_jun-dev"
+        ],
+        [
+          "lena-po",
+          "board_item_nina-ux"
+        ],
+        [
+          "nina-ux",
+          "ack_in_own_journal"
+        ],
+        [
+          "nina-ux",
+          "received_item"
+        ],
+        [
+          "tom-dev",
+          "auto_sent_mark_names_this_item"
+        ],
+        [
+          "tom-dev",
+          "auto_sent_mark_painted"
+        ]
+      ],
+      "negatives": [
+        [
+          "lena-po",
+          "board_does_not_infer_ack_from_replies"
+        ],
+        [
+          "tom-dev",
+          "auto_reply_is_not_an_acknowledgement"
+        ]
+      ]
+    },
+    "act2-consult": {
+      "act": "Act 2 · Consultation",
+      "title": "Jun's agent proposes the question; Marcus receives only the approved message",
+      "witnesses": [
+        [
+          "jun-dev",
+          "action_single_recipient"
+        ],
+        [
+          "jun-dev",
+          "delivery_reconciled"
+        ],
+        [
+          "marcus-arch",
+          "authorship"
+        ],
+        [
+          "marcus-arch",
+          "received_exact_body"
+        ]
+      ],
+      "negatives": [
+        [
+          "aisha-dev",
+          "consultation_not_disclosed"
+        ],
+        [
+          "lena-po",
+          "consultation_not_disclosed"
+        ],
+        [
+          "nina-ux",
+          "consultation_not_disclosed"
+        ],
+        [
+          "sami-qa",
+          "consultation_not_disclosed"
+        ],
+        [
+          "tom-dev",
+          "consultation_not_disclosed"
+        ],
+        [
+          "yuki-dev",
+          "consultation_not_disclosed"
+        ]
+      ]
+    },
+    "act2-busy": {
+      "act": "Act 2 · Consultation",
+      "title": "Marcus defers (busy), reported to Jun as an expectation",
+      "witnesses": [
+        [
+          "jun-dev",
+          "busy_visible_as_reported_expectation"
+        ],
+        [
+          "marcus-arch",
+          "defer_recorded"
+        ]
+      ],
+      "negatives": []
+    },
+    "act2-reply": {
+      "act": "Act 2 · Consultation",
+      "title": "Marcus's real reply reaches Jun",
+      "witnesses": [
+        [
+          "jun-dev",
+          "answer_visible_to_asker"
+        ],
+        [
+          "jun-dev",
+          "thread_item"
+        ],
+        [
+          "marcus-arch",
+          "received_item"
+        ],
+        [
+          "marcus-arch",
+          "reply_human_written"
+        ]
+      ],
+      "negatives": []
+    },
+    "act2-adr-edit": {
+      "act": "Act 2 · Consultation",
+      "title": "Marcus's agent edits ADR-047 locally under the Write permission",
+      "witnesses": [
+        [
+          "marcus-arch",
+          "file_changed_by_write_tool"
+        ],
+        [
+          "marcus-arch",
+          "permission_painted_before_write"
+        ],
+        [
+          "marcus-arch",
+          "tool_result_reported_to_model"
+        ]
+      ],
+      "negatives": [
+        [
+          "marcus-arch",
+          "file_unchanged_before_approval"
+        ]
+      ]
+    },
+    "act2-adr-fanout": {
+      "act": "Act 2 · Consultation",
+      "title": "The ADR notification is separately proposed, approved and received exactly",
+      "witnesses": [
+        [
+          "aisha-dev",
+          "authorship"
+        ],
+        [
+          "aisha-dev",
+          "received_exact_adr_text"
+        ],
+        [
+          "jun-dev",
+          "authorship"
+        ],
+        [
+          "jun-dev",
+          "received_exact_adr_text"
+        ],
+        [
+          "lena-po",
+          "authorship"
+        ],
+        [
+          "lena-po",
+          "received_exact_adr_text"
+        ],
+        [
+          "marcus-arch",
+          "delivery_reconciled"
+        ],
+        [
+          "marcus-arch",
+          "separate_proposal_action"
+        ]
+      ],
+      "negatives": [
+        [
+          "marcus-arch",
+          "seeded_fixture_was_not_the_final_document"
+        ],
+        [
+          "nina-ux",
+          "adr_not_disclosed_to_unaddressed"
+        ],
+        [
+          "sami-qa",
+          "adr_not_disclosed_to_unaddressed"
+        ],
+        [
+          "tom-dev",
+          "adr_not_disclosed_to_unaddressed"
+        ],
+        [
+          "yuki-dev",
+          "adr_not_disclosed_to_unaddressed"
+        ]
+      ]
+    },
+    "act3-select": {
+      "act": "Act 3 · Design",
+      "title": "Nina addresses the recorded payment-story holders only",
+      "witnesses": [
+        [
+          "jun-dev",
+          "selected_for_own_story"
+        ],
+        [
+          "jun-dev",
+          "sender_alias_attributed"
+        ],
+        [
+          "nina-ux",
+          "addressed_exactly_holders"
+        ],
+        [
+          "nina-ux",
+          "delivery_reconciled"
+        ],
+        [
+          "tom-dev",
+          "draft_frame_names_selection"
+        ],
+        [
+          "tom-dev",
+          "selected_for_own_story"
+        ],
+        [
+          "tom-dev",
+          "sender_alias_attributed"
+        ]
+      ],
+      "negatives": [
+        [
+          "aisha-dev",
+          "non_holder_not_addressed"
+        ],
+        [
+          "lena-po",
+          "non_holder_not_addressed"
+        ],
+        [
+          "marcus-arch",
+          "non_holder_not_addressed"
+        ],
+        [
+          "sami-qa",
+          "non_holder_not_addressed"
+        ],
+        [
+          "yuki-dev",
+          "non_holder_not_addressed"
+        ]
+      ]
+    },
+    "act3-discrepancy": {
+      "act": "Act 3 · Design",
+      "title": "Jun, holding both the ADR and the design, raises the discrepancy as a consultation Marcus receives",
+      "witnesses": [
+        [
+          "jun-dev",
+          "adr_and_design_both_held"
+        ],
+        [
+          "jun-dev",
+          "delivery_reconciled"
+        ],
+        [
+          "marcus-arch",
+          "authorship"
+        ],
+        [
+          "marcus-arch",
+          "consultation_received_exact"
+        ]
+      ],
+      "negatives": []
+    },
+    "act3-carried-conflict": {
+      "act": "Act 3 · Design",
+      "title": "The 19.21h conflict witness is consumed with its own provenance, never as current delivery",
+      "witnesses": [
+        [
+          "lena-po",
+          "carried_identity_hashes"
+        ],
+        [
+          "lena-po",
+          "carried_is_historical_not_current"
+        ]
+      ],
+      "negatives": []
+    },
+    "act4-status": {
+      "act": "Act 4 · Status",
+      "title": "Status requested from members with different disclosure levels",
+      "witnesses": [
+        [
+          "aisha-dev",
+          "none_level_reply_text"
+        ],
+        [
+          "aisha-dev",
+          "none_level_shares_nothing"
+        ],
+        [
+          "aisha-dev",
+          "request_received_exact"
+        ],
+        [
+          "jun-dev",
+          "request_received_exact"
+        ],
+        [
+          "jun-dev",
+          "status_level_shows_state"
+        ],
+        [
+          "lena-po",
+          "delivery_reconciled"
+        ],
+        [
+          "lena-po",
+          "report_labels_each_member_source"
+        ],
+        [
+          "yuki-dev",
+          "minimal_level_shows_story_only"
+        ],
+        [
+          "yuki-dev",
+          "request_received_exact"
+        ]
+      ],
+      "negatives": [
+        [
+          "lena-po",
+          "withheld_state_not_painted_in_minimal_members_entry"
+        ],
+        [
+          "marcus-arch",
+          "unaddressed_member_not_asked"
+        ],
+        [
+          "nina-ux",
+          "unaddressed_member_not_asked"
+        ],
+        [
+          "sami-qa",
+          "unaddressed_member_not_asked"
+        ],
+        [
+          "tom-dev",
+          "unaddressed_member_not_asked"
+        ],
+        [
+          "yuki-dev",
+          "withheld_state_field_absent"
+        ]
+      ]
+    },
+    "act5-bug": {
+      "act": "Act 5 · Handoff",
+      "title": "QA's agent proposes the bug report; Tom's host answers under his own policy",
+      "witnesses": [
+        [
+          "sami-qa",
+          "delivery_reconciled"
+        ],
+        [
+          "tom-dev",
+          "auto_sent_mark_names_this_item"
+        ],
+        [
+          "tom-dev",
+          "received_exact"
+        ],
+        [
+          "tom-dev",
+          "recipient_sees_auto_sent_mark"
+        ]
+      ],
+      "negatives": [
+        [
+          "tom-dev",
+          "auto_reply_is_not_a_human_fix"
+        ]
+      ]
+    },
+    "act5-handoff": {
+      "act": "Act 5 · Handoff",
+      "title": "Tom's human fix reply reaches QA, distinct from the automatic reply",
+      "witnesses": [
+        [
+          "sami-qa",
+          "fix_reaches_reporter"
+        ],
+        [
+          "sami-qa",
+          "thread_item"
+        ],
+        [
+          "tom-dev",
+          "fix_human_written"
+        ],
+        [
+          "tom-dev",
+          "received_item"
+        ]
+      ],
+      "negatives": []
+    },
+    "act5-retract": {
+      "act": "Act 5 · Handoff",
+      "title": "QA retracts across hosts: the item is marked on Tom's host, never erased",
+      "witnesses": [
+        [
+          "sami-qa",
+          "confirmation_says_marks_not_deletes"
+        ],
+        [
+          "tom-dev",
+          "item_marked_retracted"
+        ],
+        [
+          "tom-dev",
+          "marked_not_erased"
+        ],
+        [
+          "tom-dev",
+          "original_still_journaled"
+        ]
+      ],
+      "negatives": []
+    },
+    "act6-reassign": {
+      "act": "Act 6 · Reprioritization",
+      "title": "Urgent reassignment with an affected-party notice; accept and discuss against the same action",
+      "witnesses": [
+        [
+          "lena-po",
+          "board_counts_each_reply_on_same_action"
+        ],
+        [
+          "lena-po",
+          "board_item_tom-dev"
+        ],
+        [
+          "lena-po",
+          "board_item_yuki-dev"
+        ],
+        [
+          "lena-po",
+          "delivery_reconciled"
+        ],
+        [
+          "lena-po",
+          "one_action_addresses_new_and_affected_holder"
+        ],
+        [
+          "lena-po",
+          "tom-dev_verdict_visible_to_sender"
+        ],
+        [
+          "lena-po",
+          "yuki-dev_verdict_visible_to_sender"
+        ],
+        [
+          "tom-dev",
+          "discuss_verdict"
+        ],
+        [
+          "tom-dev",
+          "received_item"
+        ],
+        [
+          "tom-dev",
+          "sees_new_holder"
+        ],
+        [
+          "yuki-dev",
+          "accept_verdict"
+        ],
+        [
+          "yuki-dev",
+          "now_holds_story"
+        ],
+        [
+          "yuki-dev",
+          "received_item"
+        ]
+      ],
+      "negatives": [
+        [
+          "aisha-dev",
+          "unaffected_member_not_notified"
+        ],
+        [
+          "jun-dev",
+          "unaffected_member_not_notified"
+        ],
+        [
+          "marcus-arch",
+          "unaffected_member_not_notified"
+        ],
+        [
+          "nina-ux",
+          "unaffected_member_not_notified"
+        ],
+        [
+          "sami-qa",
+          "unaffected_member_not_notified"
+        ]
+      ]
+    },
+    "act6-defer": {
+      "act": "Act 6 · Reprioritization",
+      "title": "A deferral reaches only its holder and is acknowledged by that holder",
+      "witnesses": [
+        [
+          "jun-dev",
+          "deferred_story_has_no_holder"
+        ],
+        [
+          "jun-dev",
+          "holder_acknowledged_deferral"
+        ],
+        [
+          "lena-po",
+          "delivery_reconciled"
+        ]
+      ],
+      "negatives": [
+        [
+          "aisha-dev",
+          "deferral_not_disclosed_to_others"
+        ],
+        [
+          "marcus-arch",
+          "deferral_not_disclosed_to_others"
+        ],
+        [
+          "nina-ux",
+          "deferral_not_disclosed_to_others"
+        ],
+        [
+          "sami-qa",
+          "deferral_not_disclosed_to_others"
+        ],
+        [
+          "tom-dev",
+          "deferral_not_disclosed_to_others"
+        ],
+        [
+          "yuki-dev",
+          "deferral_not_disclosed_to_others"
+        ]
+      ]
+    },
+    "act7-policy": {
+      "act": "Act 7 · Policy",
+      "title": "One interaction, distinct individual settings under a team floor",
+      "witnesses": [
+        [
+          "aisha-dev",
+          "draft_individual_matches_floor"
+        ],
+        [
+          "aisha-dev",
+          "drafted_reply_human_decided"
+        ],
+        [
+          "jun-dev",
+          "stricter_individual_stays_wait"
+        ],
+        [
+          "jun-dev",
+          "waiting_for_human_painted"
+        ],
+        [
+          "lena-po",
+          "delivery_reconciled"
+        ],
+        [
+          "tom-dev",
+          "drafted_reply_human_decided"
+        ],
+        [
+          "tom-dev",
+          "individual_file_asks_for_auto"
+        ],
+        [
+          "tom-dev",
+          "loosening_does_not_defeat_floor"
+        ],
+        [
+          "tom-dev",
+          "team_file_caps_design_update"
+        ]
+      ],
+      "negatives": [
+        [
+          "jun-dev",
+          "wait_host_produced_no_reply"
+        ],
+        [
+          "tom-dev",
+          "no_auto_reply_to_this_item"
+        ]
+      ]
+    },
+    "res-retro": {
+      "act": "Resolution",
+      "title": "Retro request proposed and approved; share, redact and decline; aggregate only",
+      "witnesses": [
+        [
+          "jun-dev",
+          "full_share_has_reply_times"
+        ],
+        [
+          "jun-dev",
+          "shared_contribution_is_retro_kind"
+        ],
+        [
+          "lena-po",
+          "aggregate_ack_time_summary_equals_consented"
+        ],
+        [
+          "lena-po",
+          "aggregate_received_counts_equal_consented"
+        ],
+        [
+          "lena-po",
+          "aggregate_reply_time_summary_equals_consented"
+        ],
+        [
+          "lena-po",
+          "delivery_reconciled"
+        ],
+        [
+          "lena-po",
+          "report_region_has_no_extra_fields"
+        ],
+        [
+          "nina-ux",
+          "shared_contribution_is_retro_kind"
+        ],
+        [
+          "sami-qa",
+          "decline_recorded_as_empty_human_decided_retro"
+        ],
+        [
+          "yuki-dev",
+          "redaction_removes_field_on_the_wire"
+        ],
+        [
+          "yuki-dev",
+          "shared_contribution_is_retro_kind"
+        ]
+      ],
+      "negatives": [
+        [
+          "aisha-dev",
+          "unaddressed_member_not_asked"
+        ],
+        [
+          "lena-po",
+          "report_does_not_name_aisha-dev"
+        ],
+        [
+          "lena-po",
+          "report_does_not_name_jun-dev"
+        ],
+        [
+          "lena-po",
+          "report_does_not_name_lena-po"
+        ],
+        [
+          "lena-po",
+          "report_does_not_name_marcus-arch"
+        ],
+        [
+          "lena-po",
+          "report_does_not_name_nina-ux"
+        ],
+        [
+          "lena-po",
+          "report_does_not_name_sami-qa"
+        ],
+        [
+          "lena-po",
+          "report_does_not_name_tom-dev"
+        ],
+        [
+          "lena-po",
+          "report_does_not_name_yuki-dev"
+        ],
+        [
+          "marcus-arch",
+          "unaddressed_member_not_asked"
+        ],
+        [
+          "sami-qa",
+          "decline_shares_no_retro_contribution"
+        ],
+        [
+          "tom-dev",
+          "unaddressed_member_not_asked"
+        ],
+        [
+          "yuki-dev",
+          "withheld_reply_times_absent"
+        ]
+      ]
+    },
+    "run-controls": {
+      "act": "Verdict",
+      "title": "Scene-wide: no desync, only scripted turns consumed, no stray provider use",
+      "witnesses": [
+        [
+          "aisha-dev",
+          "daemon_alive_at_end"
+        ],
+        [
+          "jun-dev",
+          "daemon_alive_at_end"
+        ],
+        [
+          "lena-po",
+          "daemon_alive_at_end"
+        ],
+        [
+          "lena-po",
+          "no_scene_desync"
+        ],
+        [
+          "lena-po",
+          "provider_turns_exactly_the_scripted_ones"
+        ],
+        [
+          "marcus-arch",
+          "daemon_alive_at_end"
+        ],
+        [
+          "nina-ux",
+          "daemon_alive_at_end"
+        ],
+        [
+          "sami-qa",
+          "daemon_alive_at_end"
+        ],
+        [
+          "tom-dev",
+          "daemon_alive_at_end"
+        ],
+        [
+          "yuki-dev",
+          "daemon_alive_at_end"
+        ]
+      ],
+      "negatives": []
+    }
+  },
+  "correlations": [
+    {
+      "beat": "act1-acks",
+      "a": [
+        "lena-po",
+        "board_item_jun-dev"
+      ],
+      "b": [
+        "jun-dev",
+        "received_item"
+      ],
+      "note": "board row is that host's item"
+    },
+    {
+      "beat": "act1-acks",
+      "a": [
+        "lena-po",
+        "board_item_nina-ux"
+      ],
+      "b": [
+        "nina-ux",
+        "received_item"
+      ],
+      "note": "board row is that host's item"
+    },
+    {
+      "beat": "act2-reply",
+      "a": [
+        "jun-dev",
+        "thread_item"
+      ],
+      "b": [
+        "marcus-arch",
+        "received_item"
+      ],
+      "note": "same consultation item"
+    },
+    {
+      "beat": "act5-handoff",
+      "a": [
+        "sami-qa",
+        "thread_item"
+      ],
+      "b": [
+        "tom-dev",
+        "received_item"
+      ],
+      "note": "same bug item"
+    },
+    {
+      "beat": "act6-reassign",
+      "a": [
+        "lena-po",
+        "board_item_yuki-dev"
+      ],
+      "b": [
+        "yuki-dev",
+        "received_item"
+      ],
+      "note": "board row is that host's item"
+    },
+    {
+      "beat": "act6-reassign",
+      "a": [
+        "lena-po",
+        "board_item_tom-dev"
+      ],
+      "b": [
+        "tom-dev",
+        "received_item"
+      ],
+      "note": "board row is that host's item"
+    }
+  ],
+  "carried_witnesses": {
+    "conflict": {
+      "path": "tests_tui/journeys/j10/receipts/19-21b-80x24-20261111T204303Z-51a29360ed29499d8768539cd249c85e/identity.json",
+      "sha256": "2e307c6d715ff0886d5e0d5578dd1d875e48dbac1c1d1ea77d13305ddef73c15",
+      "run": "19-21b-80x24-20261111T204303Z-51a29360ed29499d8768539cd249c85e",
+      "recorded_at": "2026-11-11T20:43:03Z",
+      "binary_sha256": "73eb417133cd9e034d72a80cdfa2cc337dfb72c7f07307366c8b959fe0c00208",
+      "source_sha256": "6439992ffab108d233951b0ed0cff5d17e2f3fb700aa97e13bb35d1738a196b3",
+      "scene_sha256": "9cdc06ba4ab105634583269c2f593757c765639cfa8d429597d6b2ae49dff35c",
+      "checkpoints_sha256": "37ed7debfa97c1eefe7d7745960c48799673e7281c36e44dea9a4655423b0537",
+      "columns": 80,
+      "rows": 24
+    }
+  },
+  "http_ledger": {
+    "file": "http-ledger.json",
+    "sha256": "5328e00abadc43dc2d5f23c80f654ecf9fe8f1ea708102934cad367832b19e2c"
+  },
+  "items_by_beat": {
+    "act1-prose": {
+      "marcus-arch": "ri_GcyzsmYwuomJUun8_suc0tHsYmSmxDtC",
+      "jun-dev": "ri_N6v6MZb9DjSUPB6Shlsul7yuBSVKxIDl",
+      "aisha-dev": "ri_q96D-jEVfyKNrccft97SqVzwVOm_CuPm",
+      "tom-dev": "ri_knpy83DR0wsGbdeL3v4YbpbDaHe-dXc2",
+      "yuki-dev": "ri_3dXpBxiMQml2EVzWqEvbV5nfzLnbUFej",
+      "nina-ux": "ri_7qqdTDVQ6onMIl-c90GMdOGhKU-kfys5",
+      "sami-qa": "ri_UjISEJNsrgjvtgk-uNCdYCEBjUs3XiWz"
+    },
+    "act1-holders": {
+      "jun-dev": "ri_M5wb41T3pAhFtmq_8XyQoy42u3cu51-z",
+      "tom-dev": "ri_k4toCytAYa6j9ap9QX5U69qFtMW7fVsJ",
+      "yuki-dev": "ri_S30cY750o7IK_oAl4BZsuQHRo8eizObe",
+      "aisha-dev": "ri_F_v10HX4GbyAxs-aI_xZzoPuj84DILL6",
+      "nina-ux": "ri_tdVvQ-BAvKfeHEILqHr0PTDtJv8oogqO",
+      "sami-qa": "ri_B9NERZFihvkVg2R2jRX4cLecFs8BYNxg"
+    },
+    "act2-consult": {
+      "marcus-arch": "ri_tOnRR8Agld6rRnJTlgHGtlMBUms90LMG"
+    },
+    "act2-adr": {
+      "lena-po": "ri_FHyStdkeQ1MJQkaL63QKWP3ZbGNbUgby",
+      "jun-dev": "ri_nexrocxjZaJqHcl6PSymIUovbcY4X16i",
+      "aisha-dev": "ri_8GwWpgBptaAPpmGnjRuyKmUHQPiyQ1tW"
+    },
+    "act3-design": {
+      "jun-dev": "ri_TZaEfmZvqemQtEgCSx-Q7E2W38cODapl",
+      "tom-dev": "ri_H25IwXajaFkcwQiKNZSn7r_4UDqj_KLw"
+    },
+    "act3-conflict": {
+      "marcus-arch": "ri_nKNwxqOearjpLfa6k3MASNylpeLLXbEm"
+    },
+    "act4-status": {
+      "jun-dev": "ri_ptukSThY-bhxHkFeZAYPir-5n3a8q-Hp",
+      "yuki-dev": "ri_ED4SYJ5ZcF-6_KBhUEzdmsm9ZdslIT9_",
+      "aisha-dev": "ri_OqzPjeTWWKviqMZ7jxDWJP5189k2v8gC"
+    },
+    "act5-bug": {
+      "tom-dev": "ri_lQRmHTdInx8xIBfCdqrYWZjX_ET3BofA"
+    },
+    "act6-urgent": {
+      "yuki-dev": "ri_m_DP1MSulMJTMsYPCz_no64-nO-Hmxc_",
+      "tom-dev": "ri_jNN5sBuKXsJOqq_DPyuQ8cVjLtRyxOUp"
+    },
+    "act7-policy": {
+      "jun-dev": "ri_hNbcZ_tcgDnXHJHvZ3J3DP1w9rHliy6K",
+      "tom-dev": "ri_-dqe9dyNGt6z0A8vwtnoWdC279dfrihC",
+      "aisha-dev": "ri_Ia8OqSTmipMBOP9CY8PbfJBTef6guZ6O"
+    },
+    "res-retro": {
+      "jun-dev": "ri_IBj6o2rDvbNIBjtHom1ZgVb43iTz7hez",
+      "yuki-dev": "ri_n1F9iswp_pAfSCop-vZozb6sHfBeYfv-",
+      "nina-ux": "ri_bslLlxCZlUmOJmKwDIdZ82l-FQLw-hNh",
+      "sami-qa": "ri_jls4ih-470gi4XqrYRshjjN5rdubocbK"
+    }
+  },
+  "verdict": {
+    "title": "the J10 scene capture",
+    "statement": "the J10 scene capture: eight personas on one host, trusted-relay posture, run 20261219T181440917841Z-6189224c3fc84c779ec696525123042c at 80x24. Every beat below is witnessed by product surfaces; scripted dialogue is never the witness.",
+    "complete": true,
+    "unsupported": [
+      "Not eight people: one operator process drives eight isolated persona hosts on one machine; loopback with TLS and pinned identities, no WAN, no real network latency and no two-machine topology.",
+      "Not the v1.0.0 binary and no build revision is claimed: the capture is identified by its binary digest; the checkout revision is recorded separately and a build revision appears only when attested. The tag is not relabelled.",
+      "Agent proposals cannot carry story holders (the proposal tool has recipients, type and body only): the holder record, the holders-of selection and the reassignment are operator-typed sends, labelled as such.",
+      "Model responses are deterministic scripted turns; they are never the witness. Witnesses are journals, team logs, painted screens, thread pulls, the HTTP ledger and the request log.",
+      "Automatic replies are the product's fixed template, not inferred text; status and retro contents are the product's own host-fact projections, not authored prose.",
+      "Trusted-relay crypto posture only: peer attribution is as strong as the credential scheme (fixture keys), not a human identity proof.",
+      "No shared team memory, Jira/Confluence/Slack integration, WAN deployment, or unsupervised agent action is claimed."
+    ]
+  }
+}

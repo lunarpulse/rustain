@@ -324,6 +324,37 @@ pub async fn run() -> Result<()> {
         }
     };
 
+    // Story 24.4 — `session work-record verify` is an offline check of one named file: it
+    // dispatches immediately after parsing, before logging (which creates the data directory
+    // and the day's log), configuration or profile selection, any directory, store or key.
+    // The effect-free `--serve-a2a` combination check comes first: `verify` is not a serve mode.
+    evaluate_serve_a2a_combination(cli.serve_a2a.is_some(), cli.command.as_ref())?;
+    if let Some(Command::Session {
+        action:
+            SessionAction::WorkRecord {
+                action:
+                    Some(crate::adapters::cli::session::WorkRecordAction::Verify {
+                        file,
+                        expect_peer,
+                        json,
+                    }),
+                ..
+            },
+    }) = &cli.command
+    {
+        let code = crate::adapters::cli::session::work_receipt::run_verify(
+            file,
+            expect_peer.as_deref(),
+            *json,
+            &mut std::io::stdout(),
+        );
+        return if code == 0 {
+            Ok(())
+        } else {
+            Err(SubcommandExit(code).into())
+        };
+    }
+
     // Story 23.8 AC4 — `export` dispatches before logging, config, paths,
     // provider or UI setup, and never records.
     if let Some(Command::Export {
@@ -738,6 +769,72 @@ pub async fn run() -> Result<()> {
                 }
                 println!("Session store active at {}", target.display());
                 return Ok(());
+            }
+            SessionAction::WorkRecord {
+                session,
+                task,
+                json,
+                action,
+            } => {
+                let workspace = paths::workspace_dir()?;
+                let exporting = matches!(
+                    action,
+                    Some(crate::adapters::cli::session::WorkRecordAction::Export { .. })
+                );
+                // An export reports a store that cannot be opened in fixed words: the lookup
+                // error can name an entry of the store, which an export must not forward.
+                let opened =
+                    crate::infrastructure::session_store::SessionStoreAddress::resolve(&workspace)
+                        .and_then(|address| address.readable_sessions().map(|dir| (address, dir)));
+                let (address, sessions_dir) = match opened {
+                    Ok(opened) => opened,
+                    Err(_) if exporting => {
+                        eprintln!(
+                            "Work record export failed: the session store could not be opened; nothing was exported"
+                        );
+                        return Err(SubcommandExit(SubcommandExit::GENERIC).into());
+                    }
+                    Err(error) => return Err(error),
+                };
+                let storage = FileSystemStorage::with_workspace_root(sessions_dir, workspace);
+                let mut stdout = std::io::stdout();
+                if let Some(crate::adapters::cli::session::WorkRecordAction::Export {
+                    session,
+                    task,
+                    output,
+                }) = action
+                {
+                    return crate::adapters::cli::session::work_receipt::run_export(
+                        session,
+                        task,
+                        output,
+                        &storage,
+                        &paths::data_dir()?,
+                        address.namespace(),
+                        &mut stdout,
+                    )
+                    .await
+                    .map_err(|e| {
+                        eprintln!("Work record export failed: {e:#}");
+                        SubcommandExit(SubcommandExit::GENERIC).into()
+                    });
+                }
+                let Some(session) = session else {
+                    // Unreachable: clap requires a session unless a subcommand is given.
+                    return Err(SubcommandExit(2).into());
+                };
+                return crate::adapters::cli::session::work_record::run_session_work_record(
+                    session,
+                    task.as_deref(),
+                    *json,
+                    &storage,
+                    &mut stdout,
+                )
+                .await
+                .map_err(|e| {
+                    eprintln!("Work record failed: {e:#}");
+                    SubcommandExit(SubcommandExit::GENERIC).into()
+                });
             }
             SessionAction::List { json, all } => {
                 let workspace = paths::workspace_dir()?;
@@ -2774,6 +2871,24 @@ pub async fn run() -> Result<()> {
             .with_isolation(workspace_path.clone(), isolation_provider, tools_factory)
             .with_ledger(usage_ledger.clone())
             .with_effort_config(Arc::new(app_config.clone()));
+            // Story 24.5: the operator's external ACP agents, only when they registered some.
+            // Their peers run under the session sandbox's limits and never see the workspace
+            // except through the broker.
+            #[cfg(all(target_os = "linux", feature = "sandbox"))]
+            let runner = match crate::infrastructure::paths::data_dir_path()
+                .ok()
+                .and_then(|data| {
+                    crate::adapters::acp_client::ExternalAgents::load(
+                        &config_dir,
+                        &workspace_path,
+                        vec![data.clone(), tools_sessions_dir.clone()],
+                        data.join("acp-runtime"),
+                        resolved_sandbox.slot(),
+                    )
+                }) {
+                Some(agents) => runner.with_external_agents(agents),
+                None => runner,
+            };
             // Story 23.7 (AC5): per-child allowances apply only when configured.
             let child_budget = crate::infrastructure::subagent::ChildBudgetPolicy::new(
                 app_config.subagents.child_token_limit,
@@ -2946,7 +3061,33 @@ pub async fn run() -> Result<()> {
                 .with_patch_merge_back(patch_merge_back)
                 .with_merge_back_policy(merge_back_policy)
                 .with_permission_source(security.clone())
-                .with_spoke_router(subagent_provider.clone()),
+                .with_spoke_router(subagent_provider.clone())
+                // Story 24.5: each governed dispatch group opens its own durable work-record
+                // task under the live coordinator grant, when this host records work.
+                .with_dispatch_admitter(tools_storage.work_records().map(|port| {
+                    let scope = crate::infrastructure::runtime::work_record::WorkScope::new(
+                        crate::domain::models::work_record::Surface::Tui,
+                        Arc::new(resolved_sandbox.session.clone()),
+                        &workspace_path,
+                        &app_config,
+                    );
+                    let route_provider = router.clone();
+                    let route_security = security.clone();
+                    let route_model = app_config.model.clone();
+                    crate::infrastructure::runtime::work_record::HostDispatchAdmitter::new(
+                        port,
+                        scope,
+                        Arc::new(
+                            move || crate::infrastructure::runtime::work_record::HostRoute {
+                                provider: route_provider.provider_id(),
+                                model: route_model.clone(),
+                                tier: crate::domain::models::work_record::Tier::Flagship,
+                                mode: route_security.current_mode(),
+                            },
+                        ),
+                        domain_tx.clone(),
+                    ) as Arc<dyn crate::domain::ports::DispatchAdmitter>
+                })),
             );
             let orchestrator_inner: Arc<dyn crate::domain::ports::Orchestrator> =
                 fork_join_executor.clone();

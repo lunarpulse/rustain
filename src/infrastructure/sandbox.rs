@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::adapters::sandbox::NoOpSandbox;
+use crate::adapters::sandbox::macos::{MacosApplier, MacosRefusal, MacosSandbox, translate};
 use crate::domain::models::sandbox::{SandboxPolicy, SandboxScope, SandboxSession, SandboxStatus};
 use crate::domain::models::{AppConfig, PermissionMode};
 use crate::domain::ports::SandboxManager;
@@ -131,6 +132,36 @@ impl LandlockProbe {
     }
 }
 
+/// What the macOS probe found (Story 23.16).
+///
+/// `NotSupported` is the dormant state: no applier is built (this slice ships
+/// none, and [`MacosProbe::detect`] always reports it), so a macOS host behaves
+/// as before. The other three model a feature-enabled build (Story 23.5):
+/// `auto` either enforces or refuses tool commands, never runs them unconfined.
+#[derive(Clone, Debug, Default)]
+pub enum MacosProbe {
+    /// No applier in this build or the feature is off.
+    #[default]
+    NotSupported,
+    /// A working applier whose self-check passed.
+    Available {
+        /// The mechanism's name as shown to the user.
+        mechanism: String,
+        applier: Arc<dyn MacosApplier>,
+    },
+    /// No mechanism exists on this host.
+    Unavailable { reason: String },
+    /// A mechanism exists but its self-check failed.
+    SelfCheckFailed { reason: String },
+}
+
+impl MacosProbe {
+    /// The running build. Dormant until Story 23.5 supplies an applier.
+    pub fn detect() -> Self {
+        MacosProbe::NotSupported
+    }
+}
+
 const NOT_BUILT: &str = "this build does not include the `sandbox` feature";
 
 /// The probe seam of [`resolve_sandbox`] (pattern: `ChildHandle::open_with`).
@@ -138,6 +169,8 @@ const NOT_BUILT: &str = "this build does not include the `sandbox` feature";
 pub struct SandboxProbe {
     pub landlock: LandlockProbe,
     pub host: HostPaths,
+    /// Consulted only where Landlock does not exist (`LandlockProbe::NotSupported`).
+    pub macos: MacosProbe,
     /// Test seam: the Landlock `pre_exec` check sees a not-enforced status.
     #[doc(hidden)]
     pub inject_not_enforced: bool,
@@ -150,6 +183,7 @@ impl SandboxProbe {
             landlock: LandlockProbe::detect(),
             host: HostPaths::detect(),
             inject_not_enforced: false,
+            macos: MacosProbe::detect(),
         }
     }
 }
@@ -647,6 +681,12 @@ pub fn resolve_sandbox(
                 ))
             }
         };
+    let macos_refused = |reason: String| {
+        (
+            Arc::new(MacosRefusal::new(reason.clone())) as Arc<dyn SandboxManager>,
+            SandboxStatus::MacosRefused { reason },
+        )
+    };
     let (manager, status) = match &probe.landlock {
         LandlockProbe::Available { abi } => {
             let (protected, unprotected, credentials_unprotected) =
@@ -685,10 +725,49 @@ pub fn resolve_sandbox(
                     reason: format!("Landlock does not exist on {os}"),
                 });
             }
-            (
-                Arc::new(NoOpSandbox) as Arc<dyn SandboxManager>,
-                SandboxStatus::NotSupported { os: os.clone() },
-            )
+            match &probe.macos {
+                MacosProbe::NotSupported => (
+                    Arc::new(NoOpSandbox) as Arc<dyn SandboxManager>,
+                    SandboxStatus::NotSupported { os: os.clone() },
+                ),
+                MacosProbe::Unavailable { reason } => {
+                    macos_refused(format!("no sandbox mechanism is available: {reason}"))
+                }
+                MacosProbe::SelfCheckFailed { reason } => {
+                    macos_refused(format!("the sandbox self-check failed: {reason}"))
+                }
+                MacosProbe::Available { mechanism, applier } => {
+                    // The profile subtracts, so it carries the complete deny set,
+                    // never the list Landlock needs filtered (Story 23.16 AC1).
+                    match full_deny_set(config, workspace, host).and_then(|deny| {
+                        // Every policy derived from this scope has these paths and
+                        // roots: a bound that cannot be translated refuses now.
+                        translate(&scope.ceiling(), &deny)
+                            .map(|_| deny)
+                            .map_err(|e| e.to_string())
+                    }) {
+                        Err(error) => {
+                            macos_refused(format!("the sandbox profile cannot be built: {error}"))
+                        }
+                        Ok(deny) => (
+                            Arc::new(MacosSandbox::new(Arc::clone(applier), deny))
+                                as Arc<dyn SandboxManager>,
+                            SandboxStatus::MacosEnforced {
+                                mechanism: mechanism.clone(),
+                                missing_roots,
+                                broad_roots: broad_roots(
+                                    &scope.writable_roots,
+                                    host.home.as_deref(),
+                                ),
+                                exposed_config: exposed_config(
+                                    &config.provenance.trusted_files,
+                                    &scope.writable_roots,
+                                ),
+                            },
+                        ),
+                    }
+                }
+            }
         }
     };
     let policy = SandboxPolicy::from_mode(mode, &scope);
@@ -1095,6 +1174,72 @@ fn writable_set(
         }
     }
     (roots, missing)
+}
+
+/// A path with its deepest existing ancestor canonicalized and the missing
+/// suffix re-appended, so a not-yet-existing path below a symlinked directory
+/// is spelled by its physical location (a profile matches physical paths).
+/// `Err` when the ancestor's identity cannot be established.
+fn physical_path(path: &Path) -> Result<PathBuf, String> {
+    let mut ancestor = path;
+    let mut missing: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        match std::fs::canonicalize(ancestor) {
+            Ok(mut resolved) => {
+                for name in missing.iter().rev() {
+                    resolved.push(name);
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match (ancestor.parent(), ancestor.file_name()) {
+                    (Some(parent), Some(name)) if parent != ancestor => {
+                        missing.push(name);
+                        ancestor = parent;
+                    }
+                    _ => return Err(format!("{} has no existing ancestor", path.display())),
+                }
+            }
+            Err(error) => {
+                return Err(format!("cannot resolve {}: {error}", ancestor.display()));
+            }
+        }
+    }
+}
+
+/// Every path the deny set considers before any filtering, in physical form:
+/// `HostPaths::credential_files` (the credential store and its temporary, the
+/// session-store namespace, the MCP OAuth subtree) then `[sandbox].deny_read`.
+fn deny_candidates(
+    config: &crate::domain::models::SandboxConfig,
+    workspace: &Path,
+    host: &HostPaths,
+) -> Result<Vec<PathBuf>, String> {
+    let credentials = host.credential_files.iter().cloned();
+    let configured = config
+        .deny_read
+        .iter()
+        .map(|p| expand(p, workspace, host.home.as_deref()));
+    credentials
+        .chain(configured)
+        .map(|path| physical_path(&path))
+        .collect()
+}
+
+/// The complete deny set for a macOS profile, which can subtract a path that
+/// lies inside a writable root: [`deny_candidates`] without duplicates.
+fn full_deny_set(
+    config: &crate::domain::models::SandboxConfig,
+    workspace: &Path,
+    host: &HostPaths,
+) -> Result<Vec<PathBuf>, String> {
+    let mut all: Vec<PathBuf> = Vec::new();
+    for path in deny_candidates(config, workspace, host)? {
+        if !all.contains(&path) {
+            all.push(path);
+        }
+    }
+    Ok(all)
 }
 
 /// The deny set, canonical: (protected, unprotected, credentials exposed). A
@@ -1647,6 +1792,7 @@ mod tests {
             landlock,
             host: host(root),
             inject_not_enforced: false,
+            macos: Default::default(),
         }
     }
 
@@ -2167,6 +2313,7 @@ mod tests {
                 credential_files: vec![],
             },
             inject_not_enforced: false,
+            macos: Default::default(),
         };
         let resolved =
             resolve_sandbox(&config("auto"), ws.path(), PermissionMode::Normal, &p).unwrap();
@@ -2293,6 +2440,7 @@ mod tests {
             },
             host: HostPaths::default(),
             inject_not_enforced: false,
+            macos: Default::default(),
         };
         // A workspace that contains the configuration directory: starting in Plan (a plan
         // approval would later grant writes) or in a writing mode is refused alike, and the
@@ -2308,5 +2456,455 @@ mod tests {
                 "{mode:?}"
             );
         }
+    }
+
+    // ---- Story 23.16: macOS profile translation, status and refusal path ----
+
+    #[derive(Debug, Default)]
+    struct RecordingApplier {
+        profiles: std::sync::Mutex<Vec<String>>, // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: test recorder, short sync critical section, never across .await (Story 23.16)
+    }
+
+    impl MacosApplier for RecordingApplier {
+        fn apply_profile(
+            &self,
+            _cmd: &mut tokio::process::Command,
+            profile: &str,
+        ) -> Result<(), crate::adapters::sandbox::SandboxError> {
+            self.profiles.lock().unwrap().push(profile.to_string());
+            Ok(())
+        }
+    }
+
+    fn macos_probe(root: &Path, macos: MacosProbe) -> SandboxProbe {
+        let mut p = probe(root, LandlockProbe::NotSupported { os: "macos".into() });
+        p.macos = macos;
+        p
+    }
+
+    fn macos_available(applier: &Arc<RecordingApplier>) -> MacosProbe {
+        MacosProbe::Available {
+            mechanism: "Seatbelt".into(),
+            applier: Arc::clone(applier) as Arc<dyn MacosApplier>,
+        }
+    }
+
+    const MODES: [PermissionMode; 4] = [
+        PermissionMode::Plan,
+        PermissionMode::Normal,
+        PermissionMode::AutoEdit,
+        PermissionMode::Yolo,
+    ];
+
+    /// The text the resolved manager hands its applier for the resolved policy.
+    async fn applied_profile(resolved: &ResolvedSandbox, applier: &RecordingApplier) -> String {
+        let mut cmd = tokio::process::Command::new("/bin/true");
+        resolved
+            .manager
+            .apply(&mut cmd, &resolved.policy)
+            .await
+            .expect("the enforced macOS manager applies");
+        applier.profiles.lock().unwrap().last().cloned().unwrap()
+    }
+
+    /// AC1: the complete deny set reaches the profile through `resolve_sandbox`: an in-W
+    /// credential, a credential temp file that does not exist, a configured in-W path, the
+    /// session-store namespace and the OAuth subtree. Linux would move the in-W ones to
+    /// `unprotected`; the macOS status reports nothing unprotected because the profile
+    /// carries them all.
+    #[tokio::test]
+    async fn the_macos_profile_carries_the_complete_unfiltered_deny_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws = std::fs::canonicalize(&ws).unwrap();
+        let mut p = macos_probe(dir.path(), MacosProbe::NotSupported);
+        let data = p.host.home.clone().unwrap().join(".rustain");
+        let data = std::fs::canonicalize(&data).unwrap();
+        std::fs::write(ws.join("creds.json"), "x").unwrap();
+        p.host.credential_files = vec![
+            data.join("auth.json"),
+            data.join("auth.json.tmp"),
+            ws.join("creds.json"),
+            ws.join("creds.json.tmp"),
+            data.join("session-stores"),
+            data.join("mcp-oauth"),
+        ];
+        let applier = Arc::new(RecordingApplier::default());
+        p.macos = macos_available(&applier);
+        let mut cfg = config("auto");
+        cfg.sandbox.deny_read = vec![ws.join("notes-private.txt")];
+        for mode in MODES {
+            let r = resolve_sandbox(&cfg, &ws, mode, &p).unwrap();
+            assert!(
+                matches!(r.session.status, SandboxStatus::MacosEnforced { .. }),
+                "{:?}",
+                r.session.status
+            );
+            assert_eq!(
+                r.manager.kind(),
+                crate::adapters::sandbox::SandboxAdapterKind::MacosSeatbelt
+            );
+            let text = applied_profile(&r, &applier).await;
+            let (writes, denies) = profile_operands(&text);
+            for denied in [
+                data.join("auth.json"),
+                data.join("auth.json.tmp"),
+                ws.join("creds.json"),
+                ws.join("creds.json.tmp"),
+                data.join("session-stores"),
+                data.join("mcp-oauth"),
+                ws.join("notes-private.txt"),
+            ] {
+                let denied = denied.display().to_string();
+                assert!(
+                    denies.contains(&denied),
+                    "{mode:?}: {denied} not an operand of the deny rule in\n{text}"
+                );
+                assert!(
+                    !writes.contains(&denied),
+                    "{mode:?}: {denied} is granted write in\n{text}"
+                );
+            }
+        }
+    }
+
+    /// The quoted operands of the profile's write grants and of its
+    /// `deny file-read* file-write*` rules.
+    fn profile_operands(profile: &str) -> (Vec<String>, Vec<String>) {
+        let quoted = |line: &str| -> Vec<String> {
+            line.split('"')
+                .skip(1)
+                .step_by(2)
+                .map(String::from)
+                .collect()
+        };
+        let (mut writes, mut denies) = (Vec::new(), Vec::new());
+        for line in profile.lines().filter(|l| !l.starts_with(';')) {
+            if line.starts_with("(allow file-write*") {
+                writes.extend(quoted(line));
+            } else if line.starts_with("(deny file-read* file-write*") {
+                denies.extend(quoted(line));
+            }
+        }
+        (writes, denies)
+    }
+
+    /// AC1/AC3: a deny path below a symlinked directory with two missing trailing
+    /// components is emitted by its physical location, and the status is enforced.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_deny_path_below_a_symlinked_dir_is_emitted_physically() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let real = std::fs::canonicalize(dir.path()).unwrap().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let applier = Arc::new(RecordingApplier::default());
+        let mut cfg = config("auto");
+        cfg.sandbox.deny_read = vec![link.join("missing-a").join("missing-b")];
+        let r = resolve_sandbox(
+            &cfg,
+            &ws,
+            PermissionMode::Normal,
+            &macos_probe(dir.path(), macos_available(&applier)),
+        )
+        .unwrap();
+        assert!(
+            matches!(r.session.status, SandboxStatus::MacosEnforced { .. }),
+            "{:?}",
+            r.session.status
+        );
+        let (_, denies) = profile_operands(&applied_profile(&r, &applier).await);
+        let physical = real
+            .join("missing-a")
+            .join("missing-b")
+            .display()
+            .to_string();
+        assert!(denies.contains(&physical), "{denies:?}");
+        assert!(
+            !denies.iter().any(|d| d.contains("/link/")),
+            "the symlink spelling must not appear: {denies:?}"
+        );
+    }
+
+    /// AC1: policy parity at the resolver front door, per mode.
+    #[tokio::test]
+    async fn the_macos_profile_writes_only_to_the_writable_set_per_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let applier = Arc::new(RecordingApplier::default());
+        let p = macos_probe(dir.path(), macos_available(&applier));
+        let home = std::fs::canonicalize(p.host.home.clone().unwrap()).unwrap();
+        for mode in MODES {
+            let r = resolve_sandbox(&config("auto"), &ws, mode, &p).unwrap();
+            let text = applied_profile(&r, &applier).await;
+            let writes: Vec<&str> = text
+                .lines()
+                .filter(|l| l.starts_with("(allow file-write*") && l.contains("(subpath"))
+                .collect();
+            if mode == PermissionMode::Plan {
+                assert!(writes.is_empty(), "{text}");
+                continue;
+            }
+            assert_eq!(writes.len(), 1, "{text}");
+            for root in &r.session.scope.writable_roots {
+                assert!(writes[0].contains(&format!("(subpath \"{}\")", root.display())));
+            }
+            assert!(
+                !writes[0].contains(&format!("(subpath \"{}\")", home.display())),
+                "no write grant for the home directory: {text}"
+            );
+            let rules: String = text.lines().filter(|l| !l.starts_with(';')).collect();
+            assert!(rules.contains("(deny network*)") == !r.session.scope.network);
+        }
+    }
+
+    /// AC4 (i)-(iii) and the dormant state, in every permission mode.
+    #[tokio::test]
+    async fn auto_on_macos_enforces_refuses_or_stays_dormant() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let applier = Arc::new(RecordingApplier::default());
+        for mode in MODES {
+            // (i) a working applier.
+            let r = resolve_sandbox(
+                &config("auto"),
+                &ws,
+                mode,
+                &macos_probe(dir.path(), macos_available(&applier)),
+            )
+            .unwrap();
+            match &r.session.status {
+                SandboxStatus::MacosEnforced { mechanism, .. } => assert_eq!(mechanism, "Seatbelt"),
+                other => panic!("{mode:?}: expected MacosEnforced, got {other:?}"),
+            }
+            assert!(r.session.notice().text.contains("macOS Seatbelt"));
+            assert!(r.policy == SandboxPolicy::from_mode(mode, &r.session.scope));
+            let mut cmd = tokio::process::Command::new("/bin/true");
+            assert!(r.manager.apply(&mut cmd, &r.policy).await.is_ok());
+
+            // (ii) no mechanism, (iii) a failed self-check: refused, every apply rejected.
+            for macos in [
+                MacosProbe::Unavailable {
+                    reason: "no sandbox_init".into(),
+                },
+                MacosProbe::SelfCheckFailed {
+                    reason: "canary write escaped".into(),
+                },
+            ] {
+                let r =
+                    resolve_sandbox(&config("auto"), &ws, mode, &macos_probe(dir.path(), macos))
+                        .unwrap();
+                assert!(
+                    matches!(r.session.status, SandboxStatus::MacosRefused { .. }),
+                    "{mode:?}: {:?}",
+                    r.session.status
+                );
+                assert!(!r.session.status.is_enforced());
+                assert_eq!(
+                    r.manager.kind(),
+                    crate::adapters::sandbox::SandboxAdapterKind::MacosRefusal
+                );
+                for policy in [
+                    r.policy.clone(),
+                    SandboxPolicy::ReadOnly { network: false },
+                    SandboxPolicy::from_mode(PermissionMode::Yolo, &r.session.scope),
+                ] {
+                    let mut cmd = tokio::process::Command::new("/bin/true");
+                    assert!(
+                        matches!(
+                            r.manager.apply(&mut cmd, &policy).await,
+                            Err(crate::adapters::sandbox::SandboxError::Refused(_))
+                        ),
+                        "{mode:?} {policy:?}"
+                    );
+                }
+                assert!(crate::domain::models::yolo_permitted(&r.session).is_err());
+            }
+        }
+    }
+
+    /// AC8: the dormant build (what `MacosProbe::detect` reports) keeps today's behaviour.
+    #[test]
+    fn a_dormant_macos_build_is_unchanged() {
+        assert!(matches!(MacosProbe::detect(), MacosProbe::NotSupported));
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        for mode in MODES {
+            let r = resolve_sandbox(
+                &config("auto"),
+                &ws,
+                mode,
+                &macos_probe(dir.path(), MacosProbe::NotSupported),
+            )
+            .unwrap();
+            assert_eq!(
+                r.session.status,
+                SandboxStatus::NotSupported { os: "macos".into() }
+            );
+            assert_eq!(
+                r.manager.kind(),
+                crate::adapters::sandbox::SandboxAdapterKind::NoOp
+            );
+            assert!(crate::domain::models::yolo_permitted(&r.session).is_ok());
+            assert_eq!(
+                r.session.status.notice().text,
+                "Sandbox not available on macos: tool commands run without OS confinement."
+            );
+        }
+    }
+
+    /// AC4: `noop` still gives `Off`, and `landlock` on macOS is still an error, even when a
+    /// feature-enabled mechanism is present.
+    #[test]
+    fn noop_and_landlock_adapters_ignore_the_macos_mechanism() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let applier = Arc::new(RecordingApplier::default());
+        let p = macos_probe(dir.path(), macos_available(&applier));
+        let off = resolve_sandbox(&config("noop"), &ws, PermissionMode::Normal, &p).unwrap();
+        assert_eq!(off.session.status, SandboxStatus::Off);
+        let err = resolve_sandbox(&config("landlock"), &ws, PermissionMode::Normal, &p)
+            .expect_err("landlock does not exist on macOS");
+        assert!(matches!(err, SandboxResolveError::LandlockRequired { .. }));
+    }
+
+    /// AC2/AC4: a bound the translator refuses (overlapping deny paths) becomes the
+    /// refusal status at resolve, never a manager that would apply a wider profile.
+    #[tokio::test]
+    async fn an_untranslatable_macos_bound_refuses_at_resolve() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        let applier = Arc::new(RecordingApplier::default());
+        let mut cfg = config("auto");
+        cfg.sandbox.deny_read = vec![ws.join("sub"), ws.join("sub").join("file")];
+        let r = resolve_sandbox(
+            &cfg,
+            &ws,
+            PermissionMode::Normal,
+            &macos_probe(dir.path(), macos_available(&applier)),
+        )
+        .unwrap();
+        assert!(
+            matches!(r.session.status, SandboxStatus::MacosRefused { .. }),
+            "{:?}",
+            r.session.status
+        );
+        let mut cmd = tokio::process::Command::new("/bin/true");
+        assert!(r.manager.apply(&mut cmd, &r.policy).await.is_err());
+        assert!(applier.profiles.lock().unwrap().is_empty());
+    }
+
+    /// AC7: doctor renders the one notice for the enforced and refusal statuses.
+    #[tokio::test]
+    async fn doctor_renders_the_macos_notice() {
+        use crate::adapters::cli::doctor::HealthCheck as _;
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let applier = Arc::new(RecordingApplier::default());
+        for (macos, expect_ok) in [
+            (macos_available(&applier), true),
+            (
+                MacosProbe::Unavailable {
+                    reason: "none".into(),
+                },
+                false,
+            ),
+        ] {
+            let check = doctor_sandbox_check(&config("auto"), &ws, &macos_probe(dir.path(), macos));
+            let session = check.outcome.clone().unwrap();
+            let result = check.run().await;
+            let _ = &session;
+            let expected: &[&str] = if expect_ok {
+                &["macOS Seatbelt", "Only outbound TCP blocking is verified"]
+            } else {
+                &[
+                    "Seatbelt",
+                    "no Seatbelt confinement is active",
+                    "tool commands will not run",
+                    "outbound TCP blocking only",
+                ]
+            };
+            for part in expected {
+                assert!(result.message.contains(part), "{part}: {}", result.message);
+            }
+            assert!(!result.message.contains("Landlock"), "{}", result.message);
+            assert_eq!(
+                result.status == crate::adapters::cli::doctor::CheckStatus::Pass,
+                expect_ok,
+                "{:?}",
+                result.status
+            );
+        }
+    }
+
+    /// AC6, TUI seam: `/mode yolo` under the macOS refusal status keeps the mode and shows
+    /// the notice; under the enforced status it is applied.
+    #[tokio::test]
+    async fn macos_refusal_blocks_the_yolo_mode_switch_and_enforced_permits_it() {
+        use crate::domain::ports::SecurityPort;
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let applier = Arc::new(RecordingApplier::default());
+        let security = crate::adapters::security_adapter::SecurityAdapter::new(ws.clone());
+        let (bus, mut rx) = crate::infrastructure::runtime::event_bus::EventBus::new(8);
+
+        let refused = resolve_sandbox(
+            &config("auto"),
+            &ws,
+            PermissionMode::Normal,
+            &macos_probe(
+                dir.path(),
+                MacosProbe::Unavailable {
+                    reason: "none".into(),
+                },
+            ),
+        )
+        .unwrap();
+        let cell = refused.policy_cell();
+        let applied = apply_permission_mode(
+            PermissionMode::Yolo,
+            &security,
+            &refused.session,
+            &cell,
+            &bus,
+        )
+        .await;
+        assert!(!applied);
+        assert_eq!(security.current_mode(), PermissionMode::Normal);
+        match rx.try_recv() {
+            Ok(crate::domain::events::AppEvent::SystemNotice { message, .. }) => {
+                assert_eq!(message, refused.session.notice().text)
+            }
+            other => panic!("expected the sandbox notice, got {other:?}"),
+        }
+
+        let enforced = resolve_sandbox(
+            &config("auto"),
+            &ws,
+            PermissionMode::Normal,
+            &macos_probe(dir.path(), macos_available(&applier)),
+        )
+        .unwrap();
+        let applied = apply_permission_mode(
+            PermissionMode::Yolo,
+            &security,
+            &enforced.session,
+            &cell,
+            &bus,
+        )
+        .await;
+        assert!(applied);
+        assert_eq!(security.current_mode(), PermissionMode::Yolo);
     }
 }

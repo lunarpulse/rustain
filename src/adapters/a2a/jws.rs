@@ -164,6 +164,14 @@ pub(crate) fn decode_verifying_key(pinned: &PinnedKey) -> Result<VerifyingKey, A
     VerifyingKey::from_bytes(&key_bytes).map_err(|_| A2aError::InvalidPinnedKey)
 }
 
+/// Most signature entries one card may carry. Each eligible entry costs a
+/// full signing-input rebuild and an Ed25519 verification over a card of up to
+/// 1 MiB, so the count is bounded before any entry is touched.
+pub(crate) const MAX_SIGNATURES: usize = 8;
+/// A JWS protected header is a few dozen bytes; anything larger is refused
+/// before it is decoded or hashed.
+const MAX_PROTECTED_HEADER_B64: usize = 1024;
+
 pub fn verify_card(raw_bytes: &str, pinned: &PinnedKey) -> Result<(), A2aError> {
     verify_card_value(raw_bytes, pinned).map(drop)
 }
@@ -190,6 +198,11 @@ pub fn verify_card_value(
         .and_then(|value| value.as_array().cloned())
         .filter(|entries| !entries.is_empty())
         .ok_or(A2aError::MissingSignatures)?;
+    if signatures.len() > MAX_SIGNATURES {
+        return Err(A2aError::TooManySignatures {
+            max: MAX_SIGNATURES,
+        });
+    }
 
     let payload =
         serde_jcs::to_vec(&card).map_err(|error| A2aError::Canonicalization(error.to_string()))?;
@@ -204,6 +217,10 @@ pub fn verify_card_value(
                 continue;
             }
         };
+        if entry.protected.len() > MAX_PROTECTED_HEADER_B64 {
+            last_error = A2aError::InvalidProtectedHeader;
+            continue;
+        }
         let protected_bytes = match URL_SAFE_NO_PAD.decode(entry.protected.as_bytes()) {
             Ok(bytes) => bytes,
             Err(_) => {

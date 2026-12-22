@@ -164,6 +164,43 @@ struct StreamLinesContext {
     /// Progress is count-only: no line text reaches an observer before the whole result is
     /// cleared at publication (Epic 23 R5: the tail is a publication point before it).
     bounded_tail: bool,
+    /// An external agent's command: the most one read, and the most retained, in bytes.
+    caps: Option<(usize, usize)>,
+}
+
+/// The longest single read of an external agent's command output (a test seam for the
+/// memory bound: no read ever holds more than the negotiated limit).
+#[doc(hidden)]
+pub static EXTERNAL_READ_HIGH_WATER: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Read up to and including the next newline, but never more than `max` bytes: a line longer
+/// than `max` arrives as several chunks, so memory stays bounded while reading.
+async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<usize> {
+    use tokio::io::AsyncBufReadExt;
+    let mut total = 0;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        let room = max - total;
+        let window = &available[..available.len().min(room)];
+        let (used, done) = match window.iter().position(|b| *b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (window.len(), false),
+        };
+        buf.extend_from_slice(&window[..used]);
+        reader.consume(used);
+        total += used;
+        if done || total >= max {
+            return Ok(total);
+        }
+    }
 }
 
 async fn stream_lines(
@@ -175,20 +212,44 @@ async fn stream_lines(
         let mut buf = Vec::new();
         loop {
             buf.clear();
-            match reader.read_until(b'\n', &mut buf).await {
+            let read = match ctx.caps {
+                Some((line_cap, _)) => read_line_bounded(&mut reader, &mut buf, line_cap).await,
+                None => reader.read_until(b'\n', &mut buf).await,
+            };
+            match read {
                 Ok(0) => break,
                 Ok(_) => {
+                    if ctx.caps.is_some() {
+                        EXTERNAL_READ_HIGH_WATER
+                            .fetch_max(buf.len(), std::sync::atomic::Ordering::Relaxed);
+                    }
                     // Decode lossily so invalid UTF-8 does not truncate the stream.
                     let line = String::from_utf8_lossy(&buf);
                     let line = line.strip_suffix('\n').unwrap_or(&line);
                     let line = line.strip_suffix('\r').unwrap_or(line);
                     let line_owned = line.to_string();
+                    // A bounded read that stopped inside a line: the next chunk continues it.
+                    let split_mid = ctx
+                        .caps
+                        .is_some_and(|(cap, _)| buf.len() >= cap && !buf.ends_with(b"\n"));
 
                     // Accumulate for the final result in a single lock acquisition.
                     {
                         let mut acc = ctx.accumulator.lock().await;
                         acc.push_str(&line_owned);
-                        acc.push('\n');
+                        if !split_mid {
+                            acc.push('\n');
+                        }
+                        if let Some((_, total_cap)) = ctx.caps {
+                            // Keep the tail: drop the oldest bytes beyond the retained bound.
+                            if acc.len() > total_cap {
+                                let mut cut = acc.len() - total_cap;
+                                while !acc.is_char_boundary(cut) {
+                                    cut += 1;
+                                }
+                                acc.drain(..cut);
+                            }
+                        }
                     }
                     let k = ctx.counter.fetch_add(1, Ordering::Relaxed) + 1;
                     // Ring buffer
@@ -259,6 +320,56 @@ async fn stream_lines(
     }
 }
 
+/// The most text a brokered raw read returns (the ACP frame limit's order of magnitude).
+pub const RAW_READ_MAX_BYTES: usize = 1 << 20;
+
+/// The selected lines of `text` as the file's own text (Story 24.5), found by one pass with
+/// no per-line storage: memory is bounded by `max_bytes`, not by the file. A selection that
+/// reaches the end of the file keeps its endings and final newline; a bounded range does not
+/// carry the delimiter of its last selected line. `limit: None` selects to the end. A
+/// selection larger than `max_bytes` is an explicit error, never a truncated success.
+#[doc(hidden)]
+pub fn select_raw_text(
+    text: &str,
+    offset: usize,
+    limit: Option<usize>,
+    max_bytes: usize,
+) -> Result<String, ToolError> {
+    let too_large = || ToolError::ExecutionFailed("the selected text is too large".into());
+    let mut lines = text.split_inclusive('\n').skip(offset);
+    let mut selected = String::new();
+    let mut taken = 0usize;
+    while limit.is_none_or(|limit| taken < limit) {
+        let Some(line) = lines.next() else {
+            return Ok(selected);
+        };
+        if selected.len().saturating_add(line.len()) > max_bytes {
+            return Err(too_large());
+        }
+        selected.push_str(line);
+        taken += 1;
+    }
+    // The range stopped before the end: a further line means its last delimiter is not ours.
+    if lines.next().is_some() && selected.ends_with('\n') {
+        selected.pop();
+        if selected.ends_with('\r') {
+            selected.pop();
+        }
+    }
+    Ok(selected)
+}
+
+#[doc(hidden)]
+pub fn group_absent_for_test(probe_result: i32, errno: i32) -> bool {
+    group_absent(probe_result, errno)
+}
+
+/// Whether one signal-zero probe of a process group proves it empty: only `ESRCH` does. Any
+/// other failure (`EPERM`) says nothing about the members.
+fn group_absent(probe_result: i32, errno: i32) -> bool {
+    probe_result != 0 && errno == libc::ESRCH
+}
+
 /// Detect the dominant line ending of a file's contents: `\r\n` if any CRLF is
 /// present, otherwise `\n`. Used so an `old_string`/patch `old_text` (always
 /// `\n`-joined because the model emits `\n` and `str::lines` strips a trailing
@@ -293,24 +404,29 @@ fn kill_group(leader: Option<u32>) {
 /// until no member of its group is left. Members are reparented, so they cannot
 /// be `wait`ed for; the signal-0 probe is the only observable.
 #[cfg(unix)]
-async fn wait_group_gone(leader: Option<u32>) {
+async fn wait_group_gone(leader: Option<u32>) -> bool {
     let Some(pgid) = leader.and_then(|pid| i32::try_from(pid).ok()) else {
-        return;
+        return true;
     };
     for _ in 0..50 {
         // SAFETY: signal 0 only probes for existence.
-        if unsafe { libc::kill(-pgid, 0) } != 0 {
-            return;
+        let probe = unsafe { libc::kill(-pgid, 0) };
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if group_absent(probe, errno) {
+            return true;
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+    false
 }
 
 #[cfg(not(unix))]
 fn kill_group(_leader: Option<u32>) {}
 
 #[cfg(not(unix))]
-async fn wait_group_gone(_leader: Option<u32>) {}
+async fn wait_group_gone(_leader: Option<u32>) -> bool {
+    true
+}
 
 impl ToolSetAdapter {
     pub fn new(
@@ -845,16 +961,20 @@ impl ToolSetAdapter {
         cancel: CancellationToken,
     ) -> Result<ToolResult, ToolError> {
         let progress_tx = self.progress_tx.lock().await.clone();
-        self.execute_bash_with_progress(input, cancel, "", progress_tx)
+        self.execute_bash_with_progress(input, cancel, "", progress_tx, None)
             .await
     }
 
+    /// Run a `Bash` command. `confined` is host-constructed execution context (a delegated
+    /// external agent's ceilings): it is never read from the tool call's JSON, so a model
+    /// cannot supply it.
     async fn execute_bash_with_progress(
         &self,
         input: &serde_json::Value,
         cancel: CancellationToken,
         tool_use_id: &str,
         progress_tx: Option<tokio::sync::mpsc::UnboundedSender<ToolProgressEvent>>,
+        confined: Option<&crate::domain::ports::CommandCeilings>,
     ) -> Result<ToolResult, ToolError> {
         let command = input
             .get("command")
@@ -874,7 +994,17 @@ impl ToolSetAdapter {
         // Drop the lock before spawning child
         let _ = cfg;
 
+        // A delegated external agent's command (Story 24.5): host-set, never the peer's. Exactly
+        // the profile's variables, no sockets, no new session or process group, the whole
+        // process tree reaped, and the output bounded while it is read.
+        let external = confined;
+        let external_cap = confined.map(|c| c.output_cap);
         let mut child = tokio::process::Command::new("bash");
+        if let Some(ceilings) = confined {
+            child
+                .env_clear()
+                .envs(ceilings.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        }
         child
             .arg("-c")
             .arg(command)
@@ -899,6 +1029,10 @@ impl ToolSetAdapter {
         // inherits an app-owned credential, whatever the permission mode.
         crate::adapters::child_env::new_session(&mut child);
         crate::adapters::child_env::omit_app_credentials(&mut child);
+        if external.is_some() {
+            crate::adapters::sandbox::deny_network_and_detach(&mut child)
+                .map_err(|e| ToolError::ExecutionFailed(format!("command confinement: {e}")))?;
+        }
         if cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
@@ -947,6 +1081,7 @@ impl ToolSetAdapter {
             spawn_instant,
             emit_enabled,
             bounded_tail: self.storage.tool_output_threshold().is_some(),
+            caps: external_cap.map(|cap| (cap.max(1), cap.max(1))),
         };
         let mut stdout_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(stream_lines(
             child_stdout.map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
@@ -966,8 +1101,14 @@ impl ToolSetAdapter {
             stop: Option<CancellationToken>,
             timeout_ms: u64,
             reap_descendants: bool,
-        ) -> (Option<std::process::ExitStatus>, bool, Option<ToolError>) {
+        ) -> (
+            Option<std::process::ExitStatus>,
+            bool,
+            Option<ToolError>,
+            bool,
+        ) {
             let group = child.id();
+            let mut gone = true;
             let timed =
                 tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), child.wait());
             tokio::select! {
@@ -979,9 +1120,9 @@ impl ToolSetAdapter {
                     let _ = child.start_kill();
                     let _ = child.wait().await;
                     if reap_descendants {
-                        wait_group_gone(group).await;
+                        gone = wait_group_gone(group).await;
                     }
-                    (None, true, None)
+                    (None, true, None, gone)
                 }
                 _ = async {
                     match stop {
@@ -995,19 +1136,19 @@ impl ToolSetAdapter {
                     let _ = child.start_kill();
                     let _ = child.wait().await;
                     if reap_descendants {
-                        wait_group_gone(group).await;
+                        gone = wait_group_gone(group).await;
                     }
-                    (None, true, None)
+                    (None, true, None, gone)
                 }
                 res = timed => match res {
                     Ok(Ok(status)) => {
                         if reap_descendants {
                             kill_group(group);
-                            wait_group_gone(group).await;
+                            gone = wait_group_gone(group).await;
                         }
-                        (Some(status), false, None)
+                        (Some(status), false, None, gone)
                     }
-                    Ok(Err(e)) => (None, false, Some(ToolError::ExecutionFailed(format!("wait: {e}")))),
+                    Ok(Err(e)) => (None, false, Some(ToolError::ExecutionFailed(format!("wait: {e}"))), true),
                     Err(_) => {
                         if reap_descendants {
                             kill_group(group);
@@ -1015,15 +1156,15 @@ impl ToolSetAdapter {
                         let _ = child.start_kill();
                         let _ = child.wait().await;
                         if reap_descendants {
-                            wait_group_gone(group).await;
+                            gone = wait_group_gone(group).await;
                         }
-                        (None, false, None)
+                        (None, false, None, gone)
                     }
                 }
             }
         }
-        let reap_descendants = self.reap_descendants;
-        let (exit_status, was_cancelled, wait_error) = match registration {
+        let reap_descendants = self.reap_descendants || external.is_some();
+        let (exit_status, was_cancelled, wait_error, gone) = match registration {
             Some((permit, stop)) => {
                 // The owner outlives a dropped turn and releases the permit
                 // immediately after waiting for the direct child, not pipe EOF.
@@ -1046,6 +1187,18 @@ impl ToolSetAdapter {
             None => wait_child(child, cancel.clone(), None, timeout_ms, reap_descendants).await,
         };
 
+        #[cfg(feature = "test-acp-fixture")]
+        let gone = gone && !confined.is_some_and(|c| c.inject_group_present);
+        if confined.is_some() && !gone {
+            // The command's process group could not be proved empty: that is an unproved
+            // stop, never an ordinary completion, cancellation or timeout.
+            stdout_task.abort();
+            stderr_task.abort();
+            let _ = tokio::join!(stdout_task, stderr_task);
+            return Err(ToolError::ExecutionFailed(
+                crate::domain::ports::CONTAINMENT_UNPROVED.into(),
+            ));
+        }
         if was_cancelled {
             stdout_task.abort();
             stderr_task.abort();
@@ -1179,8 +1332,29 @@ impl ToolSetAdapter {
             _ = cancel.cancelled() => return Err(ToolError::Cancelled),
             res = tokio::fs::read(&path) => res.map_err(|e| ToolError::ExecutionFailed(format!("Failed to read '{}': {}", file_path, e)))?,
         };
+        // Story 24.5: the host's ACP broker asks the same authorized read for the selected
+        // text itself (one-based line selection already applied as `offset`), not the
+        // numbered display form a model sees. An absent `limit` means no line limit.
+        if input
+            .get("raw_text")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            let text = std::str::from_utf8(&bytes).map_err(|_| {
+                ToolError::ExecutionFailed("the file is not valid UTF-8 text".into())
+            })?;
+            let line_limit = input
+                .get("limit")
+                .and_then(serde_json::Value::as_u64)
+                .map(|l| l as usize);
+            return Ok(ToolResult {
+                tool_use_id: String::new(),
+                content: select_raw_text(text, offset, line_limit, RAW_READ_MAX_BYTES)?,
+                is_error: false,
+                images: Vec::new(),
+            });
+        }
         let content = String::from_utf8_lossy(&bytes);
-
         let lines: Vec<&str> = content.lines().collect();
         let total = lines.len();
         let selected: Vec<String> = lines
@@ -2130,6 +2304,18 @@ impl ToolSetPort for ToolSetAdapter {
         }
     }
 
+    async fn execute_confined_command(
+        &self,
+        tool_use_id: &str,
+        input: serde_json::Value,
+        cancel: CancellationToken,
+        progress_tx: Option<tokio::sync::mpsc::UnboundedSender<ToolProgressEvent>>,
+        ceilings: &crate::domain::ports::CommandCeilings,
+    ) -> Result<ToolResult, ToolError> {
+        self.execute_bash_with_progress(&input, cancel, tool_use_id, progress_tx, Some(ceilings))
+            .await
+    }
+
     async fn execute_with_id(
         &self,
         tool_name: &str,
@@ -2140,7 +2326,7 @@ impl ToolSetPort for ToolSetAdapter {
     ) -> Result<ToolResult, ToolError> {
         match tool_name {
             "Bash" | "bash" => {
-                self.execute_bash_with_progress(&input, cancel, tool_use_id, progress_tx)
+                self.execute_bash_with_progress(&input, cancel, tool_use_id, progress_tx, None)
                     .await
             }
             "skill_view" => self.execute_skill_view(&input, tool_use_id, cancel).await,
@@ -3570,6 +3756,7 @@ mod tests {
                 CancellationToken::new(),
                 "test-below",
                 Some(tx),
+                None,
             )
             .await
             .unwrap();
@@ -3577,6 +3764,30 @@ mod tests {
         assert!(
             rx.try_recv().is_err(),
             "zero events should be emitted below threshold"
+        );
+    }
+
+    /// A model-issued `Bash` call cannot supply host-only execution settings: an `external`
+    /// object in its JSON changes neither the environment nor the output bound.
+    #[tokio::test]
+    async fn a_bash_call_cannot_supply_host_only_ceilings() {
+        let dir = std::env::current_dir().unwrap();
+        let adapter = make_adapter(&dir);
+        let result = ToolSetPort::execute(
+            &adapter,
+            "Bash",
+            serde_json::json!({
+                "command": "echo \"PATH_SET=${PATH:+yes}\"; echo second-line-of-output",
+                "external": {"env": [["ONLY", "1"]], "output_cap": 2, "env_clear": true},
+            }),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            result.content.contains("PATH_SET=yes") && result.content.contains("second-line"),
+            "{:?}",
+            result.content
         );
     }
 
@@ -3599,8 +3810,8 @@ mod tests {
                 &serde_json::json!({"command": "for i in 1 2 3 4 5 6 7 8 9 10; do echo line $i; sleep 0.4; done"}),
                 CancellationToken::new(),
                 "test-above",
-                Some(tx),
-            )
+                Some(tx), None,
+)
             .await
             .unwrap();
 
@@ -3635,8 +3846,8 @@ mod tests {
                 &serde_json::json!({"command": "echo a; sleep 0.5; echo b; sleep 0.5; echo c; sleep 1; echo d; echo e; echo f; exit 1"}),
                 CancellationToken::new(),
                 "test-failure",
-                Some(tx),
-            )
+                Some(tx), None,
+)
             .await
             .unwrap();
 

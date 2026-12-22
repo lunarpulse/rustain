@@ -362,6 +362,11 @@ def _scenario(monkeypatch, stack, root, data, extra_args, plan=False, allowed_to
     workspace.mkdir()
     home.mkdir()
     (workspace / ".rustain").mkdir()
+    # The operator config is a private copy taken now, so the grants must be in the workspace
+    # config first: the harness writes them only in start(), after the copy, which would leave
+    # the copy without them and park every Bash call on a permission decision.
+    (workspace / ".rustain" / "config.toml").write_text(harness.workspace_config_text(list(allowed_tools)))
+    (workspace / ".rustain" / "permissions.toml").write_text("")
     (workspace / ".env").write_text("")  # never copy a developer .env into the workspace
     if prepare is not None:
         prepare(workspace)

@@ -57,10 +57,12 @@ impl std::fmt::Display for SendError {
             Self::CardNotCached { peer } => write!(
                 f,
                 "peer `{peer}` is configured but its AgentCard is not cached — discovery \
-                 runs once at startup and may still be in flight, or the peer was \
-                 unreachable when this session started. If it stays refused, restart \
-                 the daemon with the peer up; the card is not refreshed while the \
-                 daemon runs."
+                 starts at startup and keeps retrying in the background (after 1 s, \
+                 backing off to every 60 s, at the configured address only) until the \
+                 peer answers with a valid card, so it may still be in flight. This send \
+                 was not queued; send again once the peer is up. If it stays refused, \
+                 check the peer's address, pin and certificate: roster, pin and local \
+                 anchor changes need a restart."
             ),
             Self::Endpoint { peer, source } => {
                 write!(f, "peer `{peer}` has no usable A2A endpoint: {source}")
@@ -1581,13 +1583,13 @@ pub(crate) fn parse_thread(result: &serde_json::Value) -> Option<ServedThread> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn story21_14_a_peer_without_a_cached_card_is_told_to_restart_the_daemon() {
+    fn df189_a_peer_without_a_cached_card_is_told_recovery_is_automatic() {
         let error = super::SendError::CardNotCached {
             peer: "alpha".to_owned(),
         };
         assert_eq!(
             error.to_string(),
-            "peer `alpha` is configured but its AgentCard is not cached — discovery runs once at startup and may still be in flight, or the peer was unreachable when this session started. If it stays refused, restart the daemon with the peer up; the card is not refreshed while the daemon runs."
+            "peer `alpha` is configured but its AgentCard is not cached — discovery starts at startup and keeps retrying in the background (after 1 s, backing off to every 60 s, at the configured address only) until the peer answers with a valid card, so it may still be in flight. This send was not queued; send again once the peer is up. If it stays refused, check the peer's address, pin and certificate: roster, pin and local anchor changes need a restart."
         );
     }
 
@@ -2128,10 +2130,7 @@ mod tests {
         };
         assert!(text.contains("AgentCard is not cached"), "{text}");
         assert!(text.contains("may still be in flight"), "{text}");
-        assert!(
-            text.contains("the card is not refreshed while the daemon runs"),
-            "{text}"
-        );
+        assert!(text.contains("keeps retrying in the background"), "{text}");
     }
 
     #[tokio::test]

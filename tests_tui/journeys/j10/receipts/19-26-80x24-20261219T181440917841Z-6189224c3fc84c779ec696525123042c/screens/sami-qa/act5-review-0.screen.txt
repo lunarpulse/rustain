@@ -1,0 +1,24 @@
+┌ Decision: Team proposal ─────────────────────────────────────────────────────┐
+│Needs you › Team proposal tom-dev | 3 pending                                 │
+│Proposed message (not sent) · bug_report                                      │
+│To: tom-dev                                                                   │
+││ J10-BUG PAY-8: refund webhook retries twice on 504.                         │
+││ Expected: single refund. Observed: two ledger rows.                         │
+│[Esc] Back                                                                    │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+Decisions 3
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready        Needs you (3) ^X q log: 8
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

@@ -775,6 +775,8 @@ async fn finish_turn(
     turn: Option<tokio::task::JoinHandle<()>>,
     limited: bool,
     interrupt: &CancellationToken,
+    settle: Option<&OffloadSettle>,
+    err: &mut dyn Write,
 ) -> ExitCode {
     cancel.cancel();
     // The tap stops waiting for a boundary nobody takes.
@@ -785,7 +787,12 @@ async fn finish_turn(
         } else {
             tokio::select! {
                 biased;
-                _ = interrupt.cancelled() => { let _ = turn.await; }
+                _ = interrupt.cancelled() => {
+                    match settle {
+                        Some(settle) => settle.join_interrupted(turn).await,
+                        None => { let _ = turn.await; }
+                    }
+                }
                 _ = &mut turn => {}
                 _ = tokio::time::sleep(TURN_DRAIN_GRACE) => {
                     // Dropping the aborted future runs its destructors (an open
@@ -801,8 +808,90 @@ async fn finish_turn(
             }
         }
     }
-    exit
+    match settle {
+        Some(settle) => settle.run(exit, err).await,
+        None => exit,
+    }
 }
+
+/// Story 23.3r: the history owner's last act on every post-dispatch exit. The producer is
+/// joined (or aborted and joined) and the save decision is made, so the tool output this
+/// process issued that accepted history does not carry is deleted before the exit status is
+/// returned, and nothing is left for a later prompt to find. A failure to establish what
+/// accepted history owns is reported and never turns a failed run into a success.
+struct OffloadSettle {
+    storage: Arc<dyn StoragePort>,
+    conversation_id: String,
+    /// The turn's direct-child barrier: once it reports no owner, aborting the producer can
+    /// no longer skip a kill-and-wait.
+    children: crate::adapters::stop_signal::ChildCleanupBarrier,
+    /// Raised when the settlement has actually run.
+    done: CancellationToken,
+}
+
+impl OffloadSettle {
+    /// Join an interrupted producer. Its direct children are stopped and reaped first; a
+    /// producer parked on a provider stream that ignores cancellation is then aborted after the
+    /// drain grace and joined, so the settlement below never waits on (or races) it.
+    async fn join_interrupted(&self, mut turn: tokio::task::JoinHandle<()>) {
+        self.children.close_and_wait().await;
+        tokio::select! {
+            _ = &mut turn => {}
+            _ = tokio::time::sleep(TURN_DRAIN_GRACE) => {
+                turn.abort();
+                let _ = turn.await;
+                crate::infrastructure::runtime::tui_turn_lifecycle::await_outstanding_receipts()
+                    .await;
+            }
+        }
+    }
+
+    async fn run(&self, exit: ExitCode, err: &mut dyn Write) -> ExitCode {
+        let settled = self
+            .storage
+            .settle_tool_outputs(&self.conversation_id)
+            .await;
+        self.done.cancel();
+        match settled {
+            Ok(()) => exit,
+            Err(error) => {
+                let _ = writeln!(err, "Error: tool-output settlement failed: {error}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+/// Lets the stop supervisor know whether a settlement is owed and when it is done. `owed` is
+/// true only once the turn issued tool output that still needs settling; `done` is raised by the
+/// settlement itself, not by the rendering future returning (a blocked renderer must never
+/// hold the default signal path).
+#[derive(Clone, Default)]
+struct SettleBarrier {
+    /// Whether the turn has issued tool output that is still owed a settlement.
+    owed: Arc<std::sync::OnceLock<Arc<dyn Fn() -> bool + Send + Sync>>>,
+    /// Raised when the producer's future is gone (finished, or dropped by an abort), so `owed`
+    /// is sampled only when nothing can issue any more.
+    drained: CancellationToken,
+    /// Lets the stop supervisor abort a producer that ignores the interrupt, without needing
+    /// the (possibly blocked) rendering loop that normally joins it.
+    producer: Arc<std::sync::OnceLock<tokio::task::AbortHandle>>,
+    done: CancellationToken,
+}
+
+impl SettleBarrier {
+    /// Whether a settlement will run on this exit at all (not a dry run, turn dispatched).
+    fn armed(&self) -> bool {
+        self.owed.get().is_some()
+    }
+
+    fn owed(&self) -> bool {
+        self.owed.get().is_some_and(|owed| owed())
+    }
+}
+
+/// How long a signalled `ask` waits for its turn's settlement before the hard exit.
+const SETTLE_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// First action of every failing exit after the turn is spawned: cancel the
 /// turn, then write the error text. No write may sit between the failure and
@@ -923,10 +1012,12 @@ pub async fn run_ask_core_hooked(
         out,
         err,
         CancellationToken::new(),
+        SettleBarrier::default(),
         crate::adapters::stop_signal::ChildCleanupBarrier::default(),
         None,
         None,
         hooks,
+        None,
     )
     .await
 }
@@ -943,17 +1034,34 @@ async fn run_ask_core_with_interrupt(
     out: &mut dyn Write,
     err: &mut dyn Write,
     interrupt: CancellationToken,
+    // The stop supervisor may hard-exit the process on a signal only after an owed
+    // tool-output settlement has run (Story 23.3r).
+    barrier: SettleBarrier,
     children: crate::adapters::stop_signal::ChildCleanupBarrier,
     activate: Option<crate::infrastructure::composition::SessionStoreActivation>,
     recording: Option<TraceRecorder>,
     hooks: Option<Arc<dyn crate::domain::ports::HookRunner>>,
+    // The sandbox facts the work record states (Story 24.3); `None` records nothing.
+    work_sandbox: Option<Arc<crate::domain::models::sandbox::SandboxSession>>,
 ) -> ExitCode {
     let turn_hooks = hooks
         .as_ref()
         .map(|runner| crate::domain::services::tool_scheduler::TurnHooks::new(Arc::clone(runner)));
     let code = ask_core_body(
-        provider, core, opts, app_config, workspace, out, err, interrupt, children, activate,
-        recording, turn_hooks,
+        provider,
+        core,
+        opts,
+        app_config,
+        workspace,
+        out,
+        err,
+        interrupt,
+        children,
+        activate,
+        recording,
+        turn_hooks,
+        work_sandbox,
+        barrier,
     )
     .await;
     let Some(runner) = hooks else {
@@ -987,6 +1095,8 @@ async fn ask_core_body(
     // A dry run records nothing, whatever the caller passed.
     recording: Option<TraceRecorder>,
     turn_hooks: Option<Arc<crate::domain::services::tool_scheduler::TurnHooks>>,
+    work_sandbox: Option<Arc<crate::domain::models::sandbox::SandboxSession>>,
+    barrier: SettleBarrier,
 ) -> ExitCode {
     // Destructure core up front; clone Arcs we need after the turn.
     let CliCore {
@@ -1311,11 +1421,41 @@ async fn ask_core_body(
         recording,
         route,
     );
+    let settle_children = children.clone();
+    let drained_on_drop = barrier.drained.clone().drop_guard();
     let turn_task = tokio::spawn(crate::adapters::stop_signal::CHILD_CLEANUP.scope(
         children,
-        turn::with_hooks(turn_hooks.map(turn::HookScope::Active), turn_future),
+        crate::infrastructure::runtime::work_record::with_work_record(
+            work_sandbox.map(|sandbox| {
+                crate::infrastructure::runtime::work_record::WorkScope::new(
+                    crate::domain::models::work_record::Surface::Ask,
+                    sandbox,
+                    workspace,
+                    app_config,
+                )
+            }),
+            async move {
+                // Dropped with the future, whether it finished or was aborted.
+                let _drained = drained_on_drop;
+                turn::with_hooks(turn_hooks.map(turn::HookScope::Active), turn_future).await
+            },
+        ),
     ));
+    let _ = barrier.producer.set(turn_task.abort_handle());
     let mut turn_task = Some(turn_task);
+    // Every exit below finalizes through this (Story 23.3r); a dry run issues nothing.
+    let settle = (!opts.dry_run).then(|| OffloadSettle {
+        storage: Arc::clone(&storage),
+        conversation_id: conversation.id.clone(),
+        children: settle_children,
+        done: barrier.done.clone(),
+    });
+    if settle.is_some() {
+        let (owed_storage, owed_id) = (Arc::clone(&storage), conversation.id.clone());
+        let _ = barrier
+            .owed
+            .set(Arc::new(move || owed_storage.tool_output_owed(&owed_id)));
+    }
 
     let mut assistant_text = String::new();
     let mut last_block_start = 0usize;
@@ -1390,6 +1530,8 @@ async fn ask_core_body(
                             turn_task,
                             limited,
                             &interrupt,
+                            settle.as_ref(),
+                            err,
                         )
                         .await;
                     }
@@ -1405,12 +1547,17 @@ async fn ask_core_body(
                     drop(pending_boundary);
                     drop(call_usage_rx);
                     if let Some(task) = turn_task.take() {
-                        let _ = task.await;
+                        match &settle {
+                            Some(settle) if !limited => settle.join_interrupted(task).await,
+                            _ => {
+                                let _ = task.await;
+                            }
+                        }
                     }
-                    if !opts.dry_run {
-                        storage.settle_tool_outputs(&conversation.id).await;
-                    }
-                    return ExitCode::FAILURE;
+                    return match &settle {
+                        Some(settle) => settle.run(ExitCode::FAILURE, err).await,
+                        None => ExitCode::FAILURE,
+                    };
                 }
                 Some(result) = async {
                     match turn_task.as_mut() {
@@ -1520,6 +1667,8 @@ async fn ask_core_body(
                                 turn_task,
                                 limited,
                                 &interrupt,
+                                settle.as_ref(),
+                                err,
                             )
                             .await;
                         }
@@ -1560,6 +1709,8 @@ async fn ask_core_body(
                                 turn_task,
                                 limited,
                                 &interrupt,
+                                settle.as_ref(),
+                                err,
                             )
                             .await;
                         }
@@ -1609,6 +1760,8 @@ async fn ask_core_body(
                                 turn_task,
                                 limited,
                                 &interrupt,
+                                settle.as_ref(),
+                                err,
                             )
                             .await;
                         }
@@ -1687,6 +1840,7 @@ async fn ask_core_body(
                     break;
                 } else if crate::domain::models::failover::is_failover_notice(message)
                     || message.starts_with(crate::domain::models::hooks::NOTICE_PREFIX)
+                    || message.starts_with(crate::domain::models::work_record::NOTICE_PREFIX)
                 {
                     // Story 23.6 AC8: one body-free notice on the diagnostics channel,
                     // never on answer stdout, before any replacement answer content.
@@ -1744,6 +1898,8 @@ async fn ask_core_body(
             turn_task,
             limited,
             &interrupt,
+            settle.as_ref(),
+            err,
         )
         .await;
     }
@@ -1776,6 +1932,8 @@ async fn ask_core_body(
                 turn_task,
                 limited,
                 &interrupt,
+                settle.as_ref(),
+                err,
             )
             .await;
         }
@@ -1792,6 +1950,8 @@ async fn ask_core_body(
             turn_task,
             limited,
             &interrupt,
+            settle.as_ref(),
+            err,
         )
         .await;
     }
@@ -1811,6 +1971,8 @@ async fn ask_core_body(
             turn_task,
             limited,
             &interrupt,
+            settle.as_ref(),
+            err,
         )
         .await;
     }
@@ -1832,6 +1994,8 @@ async fn ask_core_body(
             turn_task,
             limited,
             &interrupt,
+            settle.as_ref(),
+            err,
         )
         .await;
     }
@@ -1881,19 +2045,29 @@ async fn ask_core_body(
             turn_task,
             limited,
             &interrupt,
+            settle.as_ref(),
+            err,
         )
         .await;
     }
     if ask_stop.is_some() {
-        if !opts.dry_run {
-            storage.settle_tool_outputs(&conversation.id).await;
-        }
-        return ExitCode::FAILURE;
+        return finish_turn(
+            ExitCode::FAILURE,
+            drain_cancel,
+            call_usage_rx,
+            turn_task,
+            limited,
+            &interrupt,
+            settle.as_ref(),
+            err,
+        )
+        .await;
     }
 
     // Story 13.1c (AC7): dry-run saves no reply and prints no resume hint. Its
     // provider calls are still recorded in the usage ledger, as for every run.
     let mut session_saved = !opts.dry_run;
+    let mut final_save_failed = false;
     if !opts.dry_run {
         provider_replay.extend(spans);
         conversation.messages.push(ChatMessage {
@@ -1920,14 +2094,18 @@ async fn ask_core_body(
             session_saved = false;
             if !opts.final_message_only {
                 let _ = writeln!(err, "Warning: failed to save session: {}", e);
+            } else {
+                // The one-line output mode never hides a lost history: say so and fail.
+                begin_exit(
+                    &drain_cancel,
+                    err,
+                    format_args!("Error: failed to save session: {}", e),
+                );
+                final_save_failed = true;
             }
         }
     }
 
-    // The save decision is made: whatever accepted history does not carry is deleted.
-    if !opts.dry_run {
-        storage.settle_tool_outputs(&conversation.id).await;
-    }
     let dc = approval.rejected_count();
     if dc > 0 && !opts.final_message_only {
         let _ = writeln!(err, "{} tool call(s) auto-denied", dc);
@@ -1942,13 +2120,21 @@ async fn ask_core_body(
         );
     }
 
+    // `finish_turn` joins the producer and then settles: the save decision is made, so whatever
+    // accepted history does not carry is deleted before the status is returned.
     finish_turn(
-        ExitCode::SUCCESS,
+        if final_save_failed {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        },
         drain_cancel,
         call_usage_rx,
         turn_task,
         limited,
         &interrupt,
+        settle.as_ref(),
+        err,
     )
     .await
 }
@@ -1961,6 +2147,7 @@ struct AskStopSupervisor {
 impl AskStopSupervisor {
     fn start(
         interrupt: CancellationToken,
+        barrier: SettleBarrier,
         children: crate::adapters::stop_signal::ChildCleanupBarrier,
     ) -> Result<Self> {
         let finished = CancellationToken::new();
@@ -1980,6 +2167,30 @@ impl AskStopSupervisor {
                             crate::adapters::stop_signal::exit_on_second_signal();
                             interrupt.cancel();
                             children.close_and_wait().await;
+                            // The hard exit must not outrun the history owner's settlement of
+                            // this turn's tool output. `owed` is sampled only once the producer
+                            // is gone (it finished, or is aborted here after the drain grace),
+                            // so nothing can issue later; the whole wait is bounded: a stuck
+                            // store never holds the exit.
+                            if barrier.armed() {
+                                let _ = tokio::time::timeout(SETTLE_GRACE, async {
+                                    if tokio::time::timeout(
+                                        TURN_DRAIN_GRACE,
+                                        barrier.drained.cancelled(),
+                                    )
+                                    .await
+                                    .is_err()
+                                        && let Some(producer) = barrier.producer.get()
+                                    {
+                                        producer.abort();
+                                        barrier.drained.cancelled().await;
+                                    }
+                                    if barrier.owed() {
+                                        barrier.done.cancelled().await;
+                                    }
+                                })
+                                .await;
+                            }
                             std::process::exit(128 + signo);
                         }
                         _ = async {
@@ -2061,7 +2272,18 @@ pub async fn run_ask_recorded(
     // write must not prevent the first signal from closing child admission.
     let interrupt = CancellationToken::new();
     let children = crate::adapters::stop_signal::ChildCleanupBarrier::default();
-    let _supervisor = AskStopSupervisor::start(interrupt.clone(), children.clone())?;
+    // Story 23.3r: a closed output pipe is a write failure `ask` handles (it cancels the turn,
+    // settles the tool output the turn issued and exits non-zero), not a signal that ends the
+    // process before it can settle. Spawned children are unaffected: the standard library
+    // restores the default disposition in every child it starts.
+    #[cfg(unix)]
+    // SAFETY: `signal` with `SIG_IGN` installs no handler code.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+    let barrier = SettleBarrier::default();
+    let _supervisor =
+        AskStopSupervisor::start(interrupt.clone(), barrier.clone(), children.clone())?;
     let workspace = std::fs::canonicalize(std::env::current_dir()?)?;
 
     let resolved_output_format = OutputFormat::parse(&output_format).unwrap_or(OutputFormat::Text);
@@ -2155,6 +2377,7 @@ pub async fn run_ask_recorded(
     };
 
     let provider = core.provider.clone();
+    let work_sandbox = Arc::new(sandbox.clone());
 
     let opts = AskOpts {
         query,
@@ -2181,10 +2404,12 @@ pub async fn run_ask_recorded(
             &mut stdout,
             &mut stderr,
             interrupt,
+            barrier,
             children,
             Some(activate),
             recording,
             hooks,
+            Some(work_sandbox),
         ))
     })
     .await?;
@@ -2242,6 +2467,8 @@ mod exit_order_tests {
             Some(turn),
             false,
             &CancellationToken::new(),
+            None,
+            &mut Vec::new(),
         )
         .await;
         assert_eq!(exit, ExitCode::FAILURE);

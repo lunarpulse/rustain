@@ -105,7 +105,13 @@ impl TurnHooks {
         }
         self.running.lock().unwrap().push(request.phase);
         let _in_flight = InFlight(&self.running, request.phase);
-        self.runner.run(request).await
+        let (phase, call_id) = (request.phase, request.call_id.clone());
+        let outcome = self.runner.run(request).await;
+        // The task's work record learns the settled outcome class (Story 24.3), never its text.
+        if let Some(events) = crate::domain::ports::work_events() {
+            events.hook(phase, &outcome, call_id.as_deref());
+        }
+        outcome
     }
 
     /// The phases of the checks running at this instant.
@@ -591,6 +597,17 @@ impl ToolScheduler {
                     }
                 }
 
+                // The task's work record learns who decided what (Story 24.3): tool, risk,
+                // outcome class and resolver, never the input.
+                if let Some(events) = crate::domain::ports::work_events() {
+                    events.decision(
+                        &req.tool_name,
+                        risk,
+                        &resolved.outcome,
+                        resolved.resolution,
+                        resolved.channel.as_ref(),
+                    );
+                }
                 match resolved.outcome {
                     crate::domain::models::ApprovalOutcome::Once
                     | crate::domain::models::ApprovalOutcome::AlwaysTool { .. }
@@ -658,6 +675,7 @@ impl ToolScheduler {
                                 cancel: cancel.clone(),
                                 deadline: bound.and_then(|bound| bound.deadline),
                                 admission: Arc::clone(&hook_admission),
+                                call_id: Some(req.id.clone()),
                             })
                             .await;
                         match outcome {
@@ -798,7 +816,14 @@ impl ToolScheduler {
                 }
             }
         };
-        if is_bash && cancel.is_cancelled() {
+        // A command whose process group could not be proved empty keeps that verdict: it is
+        // never downgraded to an ordinary cancellation.
+        let unproved = matches!(
+            &exec,
+            Err(crate::domain::errors::ToolError::ExecutionFailed(message))
+                if message.contains(crate::domain::ports::CONTAINMENT_UNPROVED)
+        );
+        if is_bash && cancel.is_cancelled() && !unproved {
             return self.terminal(
                 &conversation_id,
                 ToolCall::Cancelled {
@@ -809,12 +834,77 @@ impl ToolScheduler {
             );
         }
         let duration_ms = (chrono::Utc::now().timestamp_millis() - started_ms).max(0) as u64;
+        #[cfg(any(test, feature = "test-instrumentation"))]
+        crate::domain::services::tool_output_offload::trace_step(
+            "executed",
+            &req.id,
+            match &exec {
+                Ok(out) if out.is_error => "result-flagged-error",
+                Ok(_) => "result-ok",
+                Err(_) => "invocation-error",
+            },
+        );
+
+        // Peer content this call returned is in the turn's context from now on: this call's own
+        // after-check and every later admission of the turn see it. Judged on the result the tool
+        // produced, never on its projection: a peer result the store later refuses to publish
+        // still entered the turn, so no check may run on that authority.
+        if let (Some(turn_hooks), Ok(out)) = (tool_hooks.as_ref(), &exec)
+            && (crate::domain::models::tool_output::result_taints_context(
+                &req.tool_name,
+                out.is_error,
+            )
+                // Stored output may carry its producer's peer taint, resolved only after the batch:
+                // until then fail closed, so neither this call's after-check nor a later check of the
+                // batch runs on stale authority.
+                || (req.tool_name == crate::domain::models::tool_output::READ_TOOL_NAME
+                    && !out.is_error))
+        {
+            turn_hooks.note_taint();
+        }
+        // Story 23.2b: the operator's after-tool check reports on a real, settled invocation
+        // (a tool-reported error included), once, on the result as the tool produced it. A failure
+        // is reported beside the result and never alters it, its error, its attachments or its
+        // effects. Story 23.3r: it settles before the result is projected, so no reference exists
+        // while a check runs, and the check never sees (or can change) the stored body.
+        if let Some(turn_hooks) = tool_hooks
+            .as_ref()
+            .filter(|hooks| hooks.is_registered(HookPhase::AfterTool))
+            && !cancel.is_cancelled()
+            && !matches!(exec, Err(crate::domain::errors::ToolError::Cancelled))
+        {
+            let outcome = turn_hooks
+                .run(HookRequest {
+                    phase: HookPhase::AfterTool,
+                    cancel: cancel.clone(),
+                    deadline: bound.and_then(|bound| bound.deadline),
+                    admission: Arc::clone(&hook_admission),
+                    call_id: Some(req.id.clone()),
+                })
+                .await;
+            if !matches!(
+                outcome,
+                HookOutcome::Passed | HookOutcome::NotConfigured | HookOutcome::NotApplicable(_)
+            ) {
+                turn_hooks.notes.lock().unwrap().push(format!(
+                    "{}the after-tool check for {} did not pass: {}",
+                    crate::domain::models::hooks::NOTICE_PREFIX,
+                    req.tool_name,
+                    outcome.reason()
+                ));
+            }
+        }
+        #[cfg(any(test, feature = "test-instrumentation"))]
+        crate::domain::services::tool_output_offload::trace_step("settled", &req.id, "");
 
         // The only door to every observer: an oversized result is committed to the session's
-        // store here, before the terminal transition is emitted (Epic 23 R5).
+        // store here, after the after-tool check settled and before the terminal transition is
+        // emitted (Epic 23 R5). A call whose turn was cancelled in the meantime commits nothing;
+        // a command whose process group could not be proved empty keeps that verdict.
         let exec = if self
             .publish_results
             .load(std::sync::atomic::Ordering::Relaxed)
+            && !(unproved && cancel.is_cancelled())
         {
             self.tools
                 .publish_result(&req, &invocation, provenance, &cancel, exec)
@@ -834,51 +924,6 @@ impl ToolScheduler {
                     reason: "cancelled-during-publication".into(),
                 },
             );
-        }
-
-        // Peer content this call returned is in the turn's context from now on: this call's own
-        // after-check and every later admission of the turn see it.
-        if let (Some(turn_hooks), Ok(out)) = (tool_hooks.as_ref(), &exec)
-            && (crate::domain::models::tool_output::result_taints_context(
-                &req.tool_name,
-                out.is_error,
-            )
-                // Stored output may carry its producer's peer taint, resolved only after the batch:
-                // until then fail closed, so neither this call's after-check nor a later check of the
-                // batch runs on stale authority.
-                || (req.tool_name == crate::domain::models::tool_output::READ_TOOL_NAME
-                    && !out.is_error))
-        {
-            turn_hooks.note_taint();
-        }
-        // Story 23.2b: the operator's after-tool check reports on a real, settled invocation
-        // (a tool-reported error included), once. A failure is reported beside the result and
-        // never alters it, its error, its attachments or its effects.
-        if let Some(turn_hooks) = tool_hooks
-            .as_ref()
-            .filter(|hooks| hooks.is_registered(HookPhase::AfterTool))
-            && !cancel.is_cancelled()
-            && !matches!(exec, Err(crate::domain::errors::ToolError::Cancelled))
-        {
-            let outcome = turn_hooks
-                .run(HookRequest {
-                    phase: HookPhase::AfterTool,
-                    cancel: cancel.clone(),
-                    deadline: bound.and_then(|bound| bound.deadline),
-                    admission: Arc::clone(&hook_admission),
-                })
-                .await;
-            if !matches!(
-                outcome,
-                HookOutcome::Passed | HookOutcome::NotConfigured | HookOutcome::NotApplicable(_)
-            ) {
-                turn_hooks.notes.lock().unwrap().push(format!(
-                    "{}the after-tool check for {} did not pass: {}",
-                    crate::domain::models::hooks::NOTICE_PREFIX,
-                    req.tool_name,
-                    outcome.reason()
-                ));
-            }
         }
 
         // Phase 5: Terminal
@@ -1132,6 +1177,158 @@ mod tests {
             captures.get("cascade"),
             Some(&Some(PermissionResolution::Policy)),
             "cascade-released request must execute with Policy"
+        );
+    }
+
+    /// Story 24.3 AC7: every resolved tool approval is reported to the current task's record
+    /// with its tool, risk, outcome and resolver; a channel decision carries the sender as a
+    /// digest and length only; a call a session grant released is a policy decision.
+    #[tokio::test]
+    async fn story24_3_each_resolved_approval_is_reported_to_the_task_record() {
+        use crate::domain::models::work_record::{ChannelName, ChannelRef, sender_ref};
+        use crate::domain::models::{
+            ApprovalOutcome, PermissionMode, PermissionResolution, ToolRisk,
+        };
+        use crate::domain::ports::WorkEvents;
+        use crate::domain::services::approval_runtime::ApprovalRuntimeEvent;
+        type Decision = (
+            String,
+            ToolRisk,
+            bool,
+            PermissionResolution,
+            Option<ChannelRef>,
+        );
+        #[derive(Debug, Default)]
+        struct Seen(std::sync::Mutex<Vec<Decision>>);
+        impl WorkEvents for Seen {
+            fn hook(&self, _: HookPhase, _: &HookOutcome, _: Option<&str>) {}
+            fn decision(
+                &self,
+                tool: &str,
+                risk: ToolRisk,
+                outcome: &ApprovalOutcome,
+                resolution: PermissionResolution,
+                channel: Option<&ChannelRef>,
+            ) {
+                self.0.lock().unwrap().push((
+                    tool.to_owned(),
+                    risk,
+                    matches!(outcome, ApprovalOutcome::Reject { .. }),
+                    resolution,
+                    channel.cloned(),
+                ));
+            }
+            fn child(&self, _: crate::domain::ports::ChildSettlement) {}
+            fn limit(&self, _: bool) {}
+        }
+        let approval =
+            ApprovalRuntime::new(16, Arc::new(crate::adapters::noop::NoOpApprovalPersistence));
+        let mut requests = approval.subscribe();
+        let scheduler = ToolScheduler::new(
+            Arc::new(MockSecurity {
+                mode: PermissionMode::Normal,
+            }),
+            Arc::new(MockToolSet {
+                parallel_safe: false,
+                delay_ms: 0,
+            }),
+            approval.clone(),
+            16,
+        );
+        let seen = Arc::new(Seen::default());
+        let sender = "U0SECRETSENDER";
+        for step in 0..4 {
+            let scheduler = scheduler.clone();
+            let events: Arc<dyn WorkEvents> = seen.clone();
+            let call = tokio::spawn(crate::domain::ports::WORK_EVENTS.scope(events, async move {
+                scheduler
+                    .schedule(
+                        ApprovalSource::ForegroundTurn {
+                            conversation_id: "c".into(),
+                        },
+                        vec![ToolCallRequest {
+                            id: format!("call-{step}"),
+                            tool_name: "Bash".into(),
+                            input: serde_json::json!({"command": format!("echo {step}")}),
+                        }],
+                        CancellationToken::new(),
+                        None,
+                    )
+                    .await
+            }));
+            if step < 3 {
+                let id = loop {
+                    if let ApprovalRuntimeEvent::Requested { id, .. } =
+                        tokio::time::timeout(Duration::from_secs(3), requests.recv())
+                            .await
+                            .unwrap()
+                            .unwrap()
+                    {
+                        break id;
+                    }
+                };
+                match step {
+                    0 => {
+                        approval
+                            .resolve(&id, ApprovalOutcome::Once, PermissionResolution::Operator)
+                            .await;
+                    }
+                    1 => {
+                        approval
+                            .resolve_from_channel(
+                                &id,
+                                ApprovalOutcome::Reject { feedback: None },
+                                sender_ref(ChannelName::Slack, sender),
+                            )
+                            .await;
+                    }
+                    _ => {
+                        approval
+                            .resolve(
+                                &id,
+                                ApprovalOutcome::AlwaysTool {
+                                    tool_name: "Bash".into(),
+                                },
+                                PermissionResolution::Operator,
+                            )
+                            .await;
+                    }
+                }
+            }
+            call.await.unwrap();
+        }
+        let seen = seen.0.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        let risk = ToolRisk::Elevated;
+        assert_eq!(
+            seen[0],
+            (
+                "Bash".into(),
+                risk,
+                false,
+                PermissionResolution::Operator,
+                None
+            )
+        );
+        assert!(seen[1].2, "the channel user rejected");
+        assert_eq!(seen[1].3, PermissionResolution::Channel);
+        let channel = seen[1]
+            .4
+            .as_ref()
+            .expect("a channel decision names its sender");
+        assert_eq!(
+            (channel.kind, channel.sender_len),
+            (ChannelName::Slack, sender.len() as u8)
+        );
+        assert!(
+            !format!("{channel:?}").contains(sender),
+            "the raw sender id is never carried"
+        );
+        assert_eq!(seen[2].3, PermissionResolution::Operator);
+        assert_eq!(
+            (seen[3].3, seen[3].4.as_ref()),
+            (PermissionResolution::Policy, None),
+            "released by the session grant: a policy decision"
         );
     }
 

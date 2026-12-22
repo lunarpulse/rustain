@@ -194,11 +194,14 @@ def test_chord_panel_chip_and_the_next_turns_request_at_80x24(stub, tmp_path, mo
         assert _saved_effort(tui) == "medium"
 
 
-def test_the_chip_spells_itself_out_at_120_columns(stub, tmp_path, monkeypatch):
-    workspace, tui = _tui(stub, tmp_path, monkeypatch, 120, 30)
+def test_the_chip_spells_itself_out_at_wide_columns(stub, tmp_path, monkeypatch):
+    # The words are for a row with room: the `^X menu` tail outranks the chip, so the
+    # spelled-out form (34 cells) needs the tail and the facts beside it (a profile, a long
+    # model) to leave that much; 140 columns does on every host configuration.
+    workspace, tui = _tui(stub, tmp_path, monkeypatch, 140, 30)
     with tui:
         (workspace / ".env").unlink(missing_ok=True)
-        assert (tui._screen.columns, len(tui._screen.display)) == (120, 30)
+        assert (tui._screen.columns, len(tui._screen.display)) == (140, 30)
         screen = _wait(tui, lambda s: "effort default" in s, "the default chip")
         assert "effort default" in _status_row(screen), screen
         tui.send(CTRL_X + "f")

@@ -5,7 +5,7 @@
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](#license)
 [![Rust](https://img.shields.io/badge/rust-edition_2024-orange.svg)](Cargo.toml)
-[![Status](https://img.shields.io/badge/status-v1.0.0-green.svg)](#project-status--roadmap)
+[![Status](https://img.shields.io/badge/status-v1.0.2-green.svg)](#project-status--roadmap)
 
 Rustain is a standalone Rust terminal application. By default it's an AI coding
 agent — streaming responses, tool execution, collapsible content blocks,
@@ -186,6 +186,9 @@ catalog including unconfigured and keyless providers.
 rustain session list              # show saved sessions in current workspace
 rustain session list --json       # structured output for scripts
 rustain session list --all        # merge sessions across registered workspaces
+rustain session work-record <id>  # the durable per-task record of what the agent did
+rustain session work-record export <id> --task T --output F  # one ended task, signed by this node
+rustain session work-record verify F --expect-peer PEER      # check such a file offline
 rustain session list --all --json # same, with absolute workspace addresses
 
 rustain session delete <id>       # delete by exact id or unique prefix
@@ -286,6 +289,10 @@ enumeration. They are the primary guard against architectural drift.
 **Tracing:** logs route to `~/.rustain/rustain.log` (10MB rolling rotation)
 because stdout is owned by the ratatui terminal. Set `RUST_LOG=debug` for
 verbose output.
+
+### The J10 scene (eight scripted personas, one host)
+
+A recorded end-to-end team scene — seven acts and a Resolution across eight real daemons and attached terminals driven by one operator, with a local scripted model — is checked in as a receipt under [`tests_tui/journeys/j10/receipts/`](tests_tui/journeys/j10/receipts/) (the canonical receipt is [`19-26-80x24-20261219T181440917841Z-6189224c3fc84c779ec696525123042c/`](tests_tui/journeys/j10/receipts/19-26-80x24-20261219T181440917841Z-6189224c3fc84c779ec696525123042c/); any later `19-26-80x24-*` directory is a recapture, not the canonical result; open its `index.json` for the per-beat witnesses and the `verdict.unsupported` limits). Replay it with `tests_tui/test_story_19_26_j10_scene.py` against a `--features a2a` build and verify a receipt with `python3 tests_tui/j10_scene_capture.py check <receipt>`; the driver is [`tests_tui/j10_scene_capture.py`](tests_tui/j10_scene_capture.py). It is single-host, trusted-relay evidence for eight scripted personas — not eight independent operators, a two-machine deployment, production security or live-model fidelity. The capture identifies its debug binary by `binary.sha256` and records `binary.checkout_revision` separately. No build revision is attested or claimed. The step-by-step replay, prerequisites and variant status are in the workspace guide `docs/running-multi-node-rustain.md` (outer workspace repository), Part 4 — “the J10 scene”.
 
 ### 📚 Understand Rustain
 
@@ -614,7 +621,7 @@ stays confined to the workspace by the [sandbox](#sandbox)), and Plan
 
 ## Project status & roadmap
 
-**Status: v1.0.0.** The previous published release is v0.8.0. Epics 1–18 and 21 are closed in
+**Status: v1.0.2.** The previous published release is v1.0.1. Epics 1–18 and 21 are closed in
 the sprint ledger; Epics 19 (team journeys) and 20 (OAuth sign-in for the
 supported providers) are still open there for their remaining rows. The release
 assets carry the `self-update`, `relay-server`, `a2a`, `p2p`, `telegram`,
@@ -632,7 +639,9 @@ assets carry the `self-update`, `relay-server`, `a2a`, `p2p`, `telegram`,
 | **v0.6.0** | Slack channel (C-12) in the release assets: Socket Mode direct messages from allowlisted users, a `rustain init` channel step and attached adapter link health; startup sweep of orphaned session temp files (d-24b); the daemon child and service unit use the CLI-resolved `--profile` | Shipped |
 | **v0.7.0** | Signed release assets for Linux and macOS | Shipped |
 | **v0.8.0** | Confined default-off hooks, reasoning-effort controls across providers and surfaces, mid-turn steering, per-child spend allowances, loopback-only OAuth for MCP HTTP servers | Shipped |
-| **v1.0.0** | Hardening: containment and cost control; hooks on the TUI, ACP and daemon surfaces, syntax-highlighted code blocks, provider stream-completion fidelity (an incomplete reply is never reported as complete) | Current release |
+| **v1.0.0** | Hardening: containment and cost control; hooks on the TUI, ACP and daemon surfaces, syntax-highlighted code blocks, provider stream-completion fidelity (an incomplete reply is never reported as complete) | Shipped |
+| **v1.0.1** | Patch: on narrow terminals (80 columns) the status bar drops the reasoning-effort chip before it would hide the `^X menu` hint or the log badge; hosted CI runs only the release-anchoring lanes (default-off feature lanes run on manual dispatch) | Shipped |
+| **v1.0.2** | Patch: an attached terminal no longer loses frame sync when a key or tick arrives mid-frame (no more `frame too large` disconnects); the status bar measures mixed-script model names the way they are painted, so the effort chip never pushes `Ready` off the row | Current release |
 | **v2.0** | Dynamic adapter loading, community hub | Planned |
 
 Detailed sprint tracking in

@@ -124,6 +124,9 @@ mod tests {
             tools_summary: String::new(),
             tokens_in: 0,
             tokens_out: 0,
+            cache_creation_tokens: None,
+            cache_read_tokens: None,
+            reasoning_tokens: None,
             turns: 0,
             wait_reason: None,
         }

@@ -1,0 +1,24 @@
+[terminal] ⤷ System:
+— session start — · Earlier sessions not loaded
+
+
+
+[terminal] You:
+J10-L1-DISTRIBUTE
+
+
+
+[terminal]
+│ The sprint-7 distribution is a draft awaiting your decision.
+│
+│
+
+
+│ ℹ Team interaction policy│
+│   Response mode: notify-and-wait│
+│   Notification urgency: immediate│
+^X l Messages
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready      ^X d detach log: 19 ^X menu
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

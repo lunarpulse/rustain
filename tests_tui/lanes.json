@@ -22,6 +22,8 @@
     "test_story_19_21c_attached_parity.py": "native_nightly",
     "test_story_19_21e_panel_paths.py": "core",
     "test_story_19_22_scope_change.py": "native_nightly",
+    "test_story_19_26_j10_receipt_controls.py": "governance",
+    "test_story_19_26_j10_scene.py": "native_nightly",
     "test_story_19_29_redirect_refusal_smoke.py": "core",
     "test_story_19_7_scene_provider.py": "core",
     "test_story_19_9_openai_wire_arm.py": "core",

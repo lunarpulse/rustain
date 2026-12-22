@@ -126,7 +126,8 @@ pub(super) fn launch_wave_request(
 /// without constructing a full `AppState` / `TuiState`. `wave_cancel` IS the
 /// root wave-cancel token that `state.request_wave_cancel` fires; its
 /// child-token tree terminates every descendant.
-pub(crate) fn spawn_wave_run(
+#[doc(hidden)]
+pub fn spawn_wave_run(
     orchestrator: Arc<dyn crate::domain::ports::Orchestrator>,
     event_bus: Arc<crate::infrastructure::runtime::event_bus::EventBus>,
     conversation_id: crate::domain::models::tab::ConversationId,
@@ -810,6 +811,8 @@ pub async fn run(
     macro_rules! submit_turn {
         (@rec $recording:expr, $track_children:expr; $text:expr, $images:expr, $synthetic:expr, $activation:expr, $agent:expr, $cancel:expr $(,)?) => {
             async {
+                // A new producer starts only after the last turn's save and settlement joined.
+                super::tui_turn_lifecycle::fence_final_save(&mut _pending_save).await;
                 #[cfg(feature = "a2a")]
                 synchronize_surface(&mut state, &app_state, &tab_manager, &conversation).await;
                 // Replacement origins (retry/plan/fallback) retire the previous owner too.
@@ -1531,6 +1534,10 @@ pub async fn run(
                                     }
                                     if streaming.is_streaming || turn_lifecycle.is_live(&conversation.id) || tab_manager.active_tab().reducer.open_turn.is_some() {
                                         turn_lifecycle.interrupt_active(&mut tab_manager, &mut conversation, &mut streaming, &mut state.pending_resolved_model);
+                                        // The interrupted turn's history decision is made now: save it, then settle its tool output.
+                                        if !tab_manager.active_tab().read_only && !conversation.messages.is_empty() {
+                                            super::tui_turn_lifecycle::spawn_final_save(&mut _pending_save, &storage, conversation.capture(), &app_state.event_bus).await;
+                                        }
                                         // Clear TurnQueue entirely
                                         while turn_queue.dequeue().is_some() {}
                                         // Ready for next input
@@ -4365,6 +4372,7 @@ pub async fn run(
                                                     / per_coordinator;
                                                 *coordinators = effective_n.min(cap.max(1));
                                             }
+                                            external @ crate::adapters::tui::fanout_spec::FanOutSpec::External { .. } => external.apply_confirmed_total(effective_n),
                                         }
                                         match crate::adapters::tui::fanout_spec::to_request(&pending.spec, state.selected_model.as_deref().unwrap_or("")) {
                                             Ok(request) => {
@@ -4680,6 +4688,15 @@ pub async fn run(
                                     state.retry_state = None;
                                     state.needs_redraw = true;
 
+                                    // Persist conversation on turn complete, and settle this turn's tool output,
+                                    // before any follow-up turn (the fence in `submit_turn!`) can start.
+                                    if persist {
+                                        let now = crate::domain::models::session_meta::now_unix();
+                                        conversation.updated_at = now;
+                                        conversation.last_response_at = Some(now);
+                                        super::tui_turn_lifecycle::spawn_final_save(&mut _pending_save, &storage, conversation.capture(), &app_state.event_bus).await;
+                                    }
+
                                     // Dispatch any deferred untyped AgentThenSubmit (Story 6-2a race fix),
                                     // unless a finished plan task still awaits classification: a generic
                                     // turn must not become that task's outcome. The idle tick drains it
@@ -4724,32 +4741,6 @@ pub async fn run(
                                         if conversation.title.is_empty() { None } else { Some(conversation.title.clone()) },
                                         Some(conversation.messages.len()),
                                     );
-
-                                    // Persist conversation on turn complete
-                                    if persist {
-                                        let now = crate::domain::models::session_meta::now_unix();
-                                        conversation.updated_at = now;
-                                        conversation.last_response_at = Some(now);
-                                        if let Some(prev) = _pending_save.take() {
-                                            let _ = prev.await;
-                                        }
-                                        let storage_ref = storage.clone();
-                                        let conv_clone = conversation.capture();
-                                        _pending_save = Some(tokio::spawn(async move {
-                                            match tokio::time::timeout(
-                                                BACKGROUND_TASK_TIMEOUT,
-                                                storage_ref.save_conversation(&conv_clone),
-                                            ).await {
-                                                Ok(Ok(())) => {}
-                                                Ok(Err(e)) => {
-                                                    tracing::error!("Failed to persist session: {}", e);
-                                                }
-                                                Err(_) => {
-                                                    tracing::warn!("Background task 'session_save' timed out after {}s", BACKGROUND_TASK_TIMEOUT.as_secs());
-                                                }
-                                            }
-                                        }));
-                                    }
 
                                     // Spawn background title generation (AC1, AC3, AC5)
                                     if let Some((user_msg, assistant_msg)) = title_trigger.then(|| title_messages(&conversation)).flatten() {
@@ -4870,21 +4861,7 @@ pub async fn run(
                                     let now = crate::domain::models::session_meta::now_unix();
                                     tab.conversation.updated_at = now;
                                     tab.conversation.last_response_at = Some(now);
-                                    if let Some(prev) = _pending_save.take() {
-                                        let _ = prev.await;
-                                    }
-                                    let storage_ref = storage.clone();
-                                    let conv_clone = tab.conversation.capture();
-                                    _pending_save = Some(tokio::spawn(async move {
-                                        match tokio::time::timeout(
-                                            BACKGROUND_TASK_TIMEOUT,
-                                            storage_ref.save_conversation(&conv_clone),
-                                        ).await {
-                                            Ok(Ok(())) => {}
-                                            Ok(Err(e)) => tracing::error!("Failed to persist background tab: {}", e),
-                                            Err(_) => tracing::warn!("Background tab save timed out"),
-                                        }
-                                    }));
+                                    super::tui_turn_lifecycle::spawn_final_save(&mut _pending_save, &storage, tab.conversation.capture(), &app_state.event_bus).await;
                                 }
                                 if let Some((user_msg, assistant_msg)) = bg_title_trigger.then(|| title_messages(&tab.conversation)).flatten() {
                                     let provider_ref = provider.clone();
@@ -6909,11 +6886,15 @@ pub async fn run(
         )
         .await
         {
-            Ok(Ok(())) => {
-                tracing::info!("Session persisted on shutdown (clean_exit=true)");
-            }
-            Ok(Err(e)) => {
-                tracing::error!("Failed to persist session on shutdown: {}", e);
+            Ok(saved) => {
+                match saved {
+                    Ok(()) => tracing::info!("Session persisted on shutdown (clean_exit=true)"),
+                    Err(e) => tracing::error!("Failed to persist session on shutdown: {}", e),
+                }
+                // The save is resolved: this run's unadopted tool output is settled before exit.
+                if let Err(e) = fs_storage.settle_tool_outputs(&conversation.id).await {
+                    tracing::error!("Tool-output settlement failed on shutdown: {e}");
+                }
             }
             Err(_) => {
                 tracing::warn!(

@@ -20,6 +20,7 @@ fn cr231_07_acp_session_refusal_carries_the_sandbox_notice() {
         },
         host: HostPaths::default(),
         inject_not_enforced: false,
+        macos: Default::default(),
     };
     let factory = rustain::adapters::acp::run::acp_core_factory(
         config,
