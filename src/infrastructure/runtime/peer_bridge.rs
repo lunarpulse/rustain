@@ -1461,12 +1461,15 @@ impl OwnerCore {
                         ),
                     };
                 }
-                drop(guard);
+                // Installation is judged while the roster lock is still held: a writer cannot
+                // land between "current" and "installed" and be reported as both.
                 let held = current
                     && PeerId::parse(&tuple.peer).is_ok_and(|peer| {
                         self.installed.lock().get(&peer) == Some(&tuple)
                             && self.transport.has_route(&peer)
                     });
+                self.holds.hold("ready-before-release").await;
+                drop(guard);
                 if held {
                     PeerOwnerOutcome::Handed {
                         tuple: Box::new(tuple),
