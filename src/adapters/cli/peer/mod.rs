@@ -46,6 +46,7 @@ pub mod invite;
 pub mod list;
 pub mod ping;
 pub mod probe;
+pub mod reaffirm;
 pub mod revoke;
 pub mod rows;
 pub mod share;
@@ -171,6 +172,20 @@ pub enum PeerAction {
     /// not a comparison aid.
     Show {
         /// The alias to show.
+        alias: String,
+    },
+    /// Confirm that a pin on this host's roster is yours.
+    ///
+    /// Shows the fingerprint **already pinned** under the alias and, on an explicit
+    /// confirm, records you as that pin's owner, independent of any pairing: a pairing's
+    /// revoke then never removes it. Needed for a pin typed into `.rustain/p2p.json` by
+    /// hand, or written by an older `peer add`, after a pairing journal exists here: such
+    /// a pin has no owner on record and is not admitted until reaffirmed. Takes no ticket.
+    ///
+    /// Requires an interactive terminal; there is no flag that skips the confirm. A key
+    /// that changed since the card was shown is refused and nothing is written.
+    Reaffirm {
+        /// The alias whose currently pinned key you confirm.
         alias: String,
     },
     /// Remove a peer from the transport allowlist and record it.

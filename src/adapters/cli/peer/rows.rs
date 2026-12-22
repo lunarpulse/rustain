@@ -309,6 +309,26 @@ pub fn confirm_card_text(alias: &str, ticket: &PeerTicket, peer_id: &PeerId) -> 
     out
 }
 
+/// The confirm card of `peer reaffirm`: the fingerprint **already pinned** under `alias`.
+/// Nothing on it is new or claimed: no ticket, no address, no expiry.
+#[must_use]
+pub fn reaffirm_card_text(alias: &str, peer_id: &PeerId) -> String {
+    let alias = sanitize_for_terminal(alias);
+    let fingerprint = peer_fingerprint(peer_id);
+    let mut out = format!("Reaffirm peer — {alias}\n\n");
+    let _ = writeln!(
+        out,
+        "  fingerprint    {fingerprint}   ({FINGERPRINT_ENCODING})   (pinned now)"
+    );
+    out.push_str(
+        "\nThis key is already pinned under that alias and is not changing.\n\
+         Confirming records you as its owner, independent of any pairing: a pairing's\n\
+         revoke will no longer remove it. It does not say what the peer sends is true.\n\n\
+         Awaiting your decision.  [y] Confirm  [n] Cancel\n",
+    );
+    out
+}
+
 /// The key-mismatch alarm (`UX-DR-PT-01`, test gate 13) — AC4's headline.
 ///
 /// Rendered as a never-truncated `FeedbackLevel::Error` block. ⛔ It binds **no

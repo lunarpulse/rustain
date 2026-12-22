@@ -19,8 +19,8 @@ cargo build --features p2p
 
 The verbs themselves compile in every build. In a build without the feature,
 `peer ping` and `peer share` refuse with "this build was compiled without the
-peer transport", while `peer invite`, `peer add`, `peer list`, `peer show`,
-and `peer revoke` are transport-independent and work normally.
+peer transport", while `peer invite`, `peer add`, `peer reaffirm`, `peer list`,
+`peer show`, and `peer revoke` are transport-independent and work normally.
 
 ## What `peer` manages
 
@@ -206,6 +206,40 @@ Prints one entry's pinned key and peer id **in full**. The short
 head…tail form used in roster rows is a recognition aid, not a comparison
 aid, so fingerprint comparisons happen here. An unknown alias prints the
 same four-state copy as `peer list` plus the configured count.
+
+### `rustain peer reaffirm <alias>`
+
+Confirms that a pin already on your roster is **yours**. It takes no ticket and
+shows the fingerprint that is pinned now under the alias; only an explicit `y`
+records you as the pin's owner. As with `add`, there is no `--yes` and no
+`--force`, and without a terminal it refuses with a named reason and writes
+nothing.
+
+Why it exists: a pairing (`rustain pair`) pins its peer, and revoking or
+cancelling that pairing removes only what the pairing owns. Each pin therefore
+has a durable owner on record, in `.rustain/p2p-provenance.json` beside
+`p2p.json` (a versioned file; do not edit it):
+
+- **Yours** — a pin `peer add` wrote, one you reaffirmed, or any pin that was
+  already on the roster when this version first ran in a workspace that had
+  never paired. Nothing to do for those: an existing install keeps working
+  across the upgrade, and a pairing never removes or takes over such a pin.
+- **A pairing's** — written by `rustain pair`, owned by that exact pairing, and
+  removed by its revoke.
+- **Nobody's on record** — a pin you typed into `p2p.json` by hand, or one an
+  older `peer add` wrote, **after** a pairing has ever been recorded in the
+  workspace. It cannot be told from a pairing's pin whose revoke is still owed,
+  so it is **not admitted** until you run `rustain peer reaffirm <alias>`. Until
+  then the refusal names that command. (While no pairing has ever been
+  recorded here, such a pin still admits as yours.)
+
+`reaffirm` runs as one transaction under the roster lock: it revalidates that
+the alias still pins exactly the key you confirmed (a changed key is refused,
+never adopted), settles any revoke still owed, puts back **only** the key you
+confirmed if that settlement removed it, and records you as its owner before it
+reports success. It refuses, and changes nothing, when the roster, the pairing
+state or the provenance file cannot be read. `rustain peer revoke` ends your
+ownership of the pin together with the pin.
 
 ### `rustain peer invite`
 

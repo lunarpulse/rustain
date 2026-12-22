@@ -28,7 +28,7 @@ use std::io::Write as _;
 
 use crate::adapters::cli::peer::PeerAction;
 use crate::adapters::cli::peer::rows;
-use crate::adapters::cli::peer::{add, invite, list, ping, revoke, show};
+use crate::adapters::cli::peer::{add, invite, list, ping, reaffirm, revoke, show};
 use crate::adapters::daemon::protocol::{PeerOwnerOutcome, PeerOwnerRequest};
 use crate::adapters::p2p_reach::RouteClear;
 use crate::adapters::pair_journal::{JournalError, PairJournal, RevokeOutcome};
@@ -206,6 +206,18 @@ pub(crate) async fn run_cli(action: &PeerAction) -> anyhow::Result<()> {
             let config = peer_authority::roster_at(&config_path);
             show::render_peer_show(alias, &config, &relay, &mut stdout)
         }
+        PeerAction::Reaffirm { alias } => {
+            let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin());
+            let mut stdin = std::io::BufReader::new(std::io::stdin());
+            run_cli_reaffirm(
+                &workspace,
+                &config_path,
+                alias,
+                interactive,
+                &mut stdin,
+                &mut stdout,
+            )
+        }
         PeerAction::Revoke { target, now } => {
             if *now {
                 writeln!(stdout, "{}", revoke::NOW_IS_A_NO_OP)?;
@@ -216,6 +228,72 @@ pub(crate) async fn run_cli(action: &PeerAction) -> anyhow::Result<()> {
                 anyhow::bail!("peer revoke did not complete");
             }
             Ok(())
+        }
+    }
+}
+
+/// `peer reaffirm` on the CLI (R8b): show the fingerprint **already pinned** under `alias`,
+/// take an explicit confirm, and record the operator's ownership of exactly that key in one
+/// roster-locked transaction ([`peer_authority::reaffirm`]). No ticket is taken. It writes
+/// no room-journal event: it adds no pin and no revocation, and the allowlist's bytes do not
+/// change unless settling an owed revoke removed the confirmed pin and it is put back.
+///
+/// ⛔ Without a terminal it refuses and writes nothing, exactly as `peer add` does. `input`
+/// and `interactive` are what the terminal would be, so the refusal and the confirm are
+/// testable without one.
+pub(crate) fn run_cli_reaffirm(
+    workspace: &std::path::Path,
+    config_path: &std::path::Path,
+    alias: &str,
+    interactive: bool,
+    input: &mut impl std::io::BufRead,
+    out: &mut impl std::io::Write,
+) -> anyhow::Result<()> {
+    let config = peer_authority::roster_at(config_path);
+    let key = match &config {
+        P2pConfigState::Malformed { reason } => {
+            writeln!(out, "{}", reaffirm::unreadable_text(reason))?;
+            anyhow::bail!("peer reaffirm refused an unreadable allowlist");
+        }
+        P2pConfigState::Absent => None,
+        P2pConfigState::Present(peers) => peers
+            .iter()
+            .find(|peer| peer.id == alias)
+            .and_then(|peer| peer.pinned_key.clone()),
+    };
+    let Some(key) = key else {
+        writeln!(out, "{}", reaffirm::not_pinned_text(alias))?;
+        anyhow::bail!("peer reaffirm found no pin under that alias");
+    };
+    let peer_id = key
+        .peer_id()
+        .map_err(|error| anyhow::anyhow!("the pinned key does not derive a peer id: {error}"))?;
+    // ⛔ No terminal is not permission to proceed.
+    if !interactive {
+        writeln!(out, "{}", reaffirm::NO_TERMINAL_REFUSAL)?;
+        anyhow::bail!("peer reaffirm needs an interactive terminal");
+    }
+    let card = rows::reaffirm_card_text(alias, &peer_id);
+    if !add::confirm_on_terminal(&card, input, out)? {
+        writeln!(out, "{}", reaffirm::DECLINED)?;
+        anyhow::bail!("peer reaffirm was cancelled at the confirm");
+    }
+    match peer_authority::reaffirm(workspace, alias, &key) {
+        Ok(peer_authority::ReaffirmOutcome::Recorded { restored }) => {
+            writeln!(
+                out,
+                "{}",
+                reaffirm::recorded_text(alias, &peer_id, restored)
+            )?;
+            Ok(())
+        }
+        Ok(peer_authority::ReaffirmOutcome::Changed(why)) => {
+            writeln!(out, "{}", reaffirm::changed_text(alias, &why))?;
+            anyhow::bail!("peer reaffirm refused: the pinned key changed");
+        }
+        Err(error) => {
+            writeln!(out, "{}", reaffirm::unreadable_text(&error.to_string()))?;
+            anyhow::bail!("peer reaffirm could not complete");
         }
     }
 }

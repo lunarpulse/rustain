@@ -17,8 +17,12 @@
 //!
 //! * [`Standing::Pairing`]: the exact current pairing tuple, whose marker, pin and route
 //!   revision joined in one snapshot;
-//! * [`Standing::Independent`]: a pin (and perhaps a route) that no ceremony claims: the
-//!   operator's own, usable within its own scope;
+//! * [`Standing::Independent`]: a pin (and perhaps a route) the operator owns: an explicit
+//!   `peer add` or `peer reaffirm`, a pin stamped when provenance was first initialized,
+//!   or, while no pairing journal exists, one nothing could have claimed (a hand-edited
+//!   roster, an older writer). Usable within its own scope. Who owns a pin is the durable
+//!   provenance record (`pin_provenance`); beside a journal a pin without an owner is
+//!   `Unknown` until a current joined committed tuple or `peer reaffirm` establishes it;
 //! * [`Standing::Absent`]: confirmed absence, with the reason;
 //! * [`Standing::Unknown`]: a component that cannot be read, or whose durability cannot
 //!   be confirmed, or a ceremony that wrote its pin and has not durably committed. It
@@ -48,6 +52,7 @@ use std::time::Duration;
 
 use crate::adapters::p2p_config::{DecisionLock, P2pConfigWriteLock};
 use crate::adapters::pair_journal::{JournalError, LedgerState, PairJournal, Snapshot};
+use crate::adapters::pin_provenance::ProvenanceState;
 use crate::domain::models::{P2pConfigState, PeerId, PeerReachState, PinnedKey, RelaySet};
 use crate::domain::ports::PeerAddress;
 use crate::domain::services::pairing::{AuthorityTuple, GrantState};
@@ -55,6 +60,7 @@ use crate::domain::services::peer_dial::{PeerDialRefusal, PeerDialVerdict, peer_
 use crate::infrastructure::paths::{workspace_p2p_config_path, workspace_p2p_reach_path};
 
 pub use crate::adapters::p2p_reach::{OwnerRouting, PeerDialMap};
+pub use crate::adapters::pair_journal::ReaffirmOutcome;
 
 /// How long a reader on a worker thread waits for the roster lock before it answers
 /// *unknown*: a holder across an await (the owner's handoff) can only make a frame
@@ -76,6 +82,10 @@ pub enum Component {
     Lock,
     /// A ceremony wrote this peer's pin and its committed marker is not confirmed.
     Marker,
+    /// Who owns the pin cannot be established (R8b): the provenance record is unreadable
+    /// or not initialized, the pin carries none and a pairing journal exists, or only a
+    /// pairing that is no longer current ever claimed it.
+    Provenance,
 }
 
 /// Why an answer is unknown, and what it concerns.
@@ -105,6 +115,7 @@ impl Unconfirmed {
         let component = match error {
             JournalError::DurabilityUnknown(_) => Component::Barrier,
             JournalError::Unreadable(_) => Component::Ledger,
+            JournalError::Provenance(_) => Component::Provenance,
             _ => Component::Lock,
         };
         Self::new(component, error.to_string())
@@ -121,7 +132,8 @@ pub enum Standing {
         /// The exact current tuple.
         tuple: Box<AuthorityTuple>,
     },
-    /// The roster pins the peer and no ceremony claims the pin: the operator's own.
+    /// The roster pins the peer and the operator owns that exact pin (or, with no pairing
+    /// journal, nothing could have claimed it): the operator's own.
     Independent {
         /// The alias the roster gives it.
         alias: String,
@@ -260,6 +272,7 @@ pub(crate) fn gather(workspace: &Path) -> Gathered {
                 ledger: LedgerState::Absent,
                 config: P2pConfigState::Absent,
                 reach: PeerReachState::Absent,
+                provenance: ProvenanceState::Absent,
             },
         })),
         Ok(DecisionLock::Held(lock)) => {
@@ -287,20 +300,6 @@ pub(crate) fn gather(workspace: &Path) -> Gathered {
     gathered
 }
 
-/// Whether a recorded ceremony claims the pin of `alias` for `peer` in any state past
-/// `Proving`: its commit marker (or its intent) then decides whether that pin is the
-/// roster's own or a ceremony's.
-fn claims(snapshot: &Snapshot, alias: &str, peer: &PeerId) -> bool {
-    let LedgerState::Present(ledger) = &snapshot.ledger else {
-        return false;
-    };
-    ledger.grants().any(|grant| {
-        grant.alias == alias
-            && grant.remote == peer.as_str()
-            && matches!(grant.state, GrantState::Committing | GrantState::Committed)
-    })
-}
-
 /// The alias the roster pins `peer` under, when it does.
 fn pinned_alias(config: &P2pConfigState, peer: &PeerId) -> Option<String> {
     let P2pConfigState::Present(peers) = config else {
@@ -312,7 +311,34 @@ fn pinned_alias(config: &P2pConfigState, peer: &PeerId) -> Option<String> {
         .map(|entry| entry.id.clone())
 }
 
+/// The words for a pin whose owner is not established: they name the one command that
+/// establishes it.
+fn unowned(alias: &str, why: &str) -> Unconfirmed {
+    Unconfirmed::new(
+        Component::Provenance,
+        format!(
+            "the pin for {alias} has no recorded operator owner ({why}), so it does not admit.              If it is yours, confirm it with `rustain peer reaffirm {alias}`"
+        ),
+    )
+}
+
+/// Whether the operator owns exactly this pin, and whether any pairing has claimed it, from
+/// the provenance the snapshot read.
+fn owners(snapshot: &Snapshot, alias: &str, peer: &PeerId) -> (bool, bool) {
+    snapshot
+        .provenance
+        .owners(alias, peer.as_str())
+        .map_or((false, false), |owners| {
+            (owners.operator, !owners.ceremonies.is_empty())
+        })
+}
+
 /// What `snapshot` says `peer` stands at (the snapshot was confirmed).
+///
+/// A pin is admitted as the operator's own only when the operator owns that exact alias and
+/// key (R8b), or when nothing could ever have claimed it: no provenance entry and no pairing
+/// journal. With a journal present, a pin without an owner is unknown unless a current,
+/// fully joined, committed tuple establishes it as a pairing's.
 pub(crate) fn judge(snapshot: &Snapshot, peer: &PeerId) -> Standing {
     if let P2pConfigState::Malformed { reason } = &snapshot.config {
         return Standing::Unknown(Unconfirmed::new(Component::Roster, reason.clone()));
@@ -325,20 +351,36 @@ pub(crate) fn judge(snapshot: &Snapshot, peer: &PeerId) -> Standing {
             peer_id: peer.clone(),
         });
     };
+    if let ProvenanceState::Unreadable(reason) = &snapshot.provenance {
+        return Standing::Unknown(Unconfirmed::new(
+            Component::Provenance,
+            format!("pin provenance is not readable ({reason}); nothing is admitted on it"),
+        ));
+    }
+    let (operator, claimed) = owners(snapshot, &alias, peer);
     let ledger = match &snapshot.ledger {
-        LedgerState::Absent => return Standing::Independent { alias },
+        // No journal: a pin nobody's ceremony can have claimed is the operator's own (a
+        // hand-edited roster, an older `peer add`). One a pairing recorded a claim on, whose
+        // journal is gone, is not independent.
+        LedgerState::Absent if operator || !claimed => return Standing::Independent { alias },
+        LedgerState::Absent => {
+            return Standing::Unknown(unowned(&alias, "its pairing's record is gone"));
+        }
         LedgerState::Unreadable(reason) => {
             return Standing::Unknown(Unconfirmed::new(Component::Ledger, reason.clone()));
         }
         LedgerState::Present(ledger) => ledger,
     };
     // A ceremony that wrote this pin and has not recorded its committed marker has not
-    // made the pin ordinary authority: the pin is visible, the commit point is not.
-    if ledger.grants().any(|grant| {
-        grant.alias == alias
-            && grant.remote == peer.as_str()
-            && grant.state == GrantState::Committing
-    }) {
+    // made the pin ordinary authority: the pin is visible, the commit point is not. The
+    // operator's own pin of the same key is not suppressed by it.
+    if !operator
+        && ledger.grants().any(|grant| {
+            grant.alias == alias
+                && grant.remote == peer.as_str()
+                && grant.state == GrantState::Committing
+        })
+    {
         return Standing::Unknown(Unconfirmed::new(
             Component::Marker,
             format!(
@@ -356,21 +398,31 @@ pub(crate) fn judge(snapshot: &Snapshot, peer: &PeerId) -> Standing {
             alias,
             tuple: Box::new(grant.tuple()),
         },
-        None => Standing::Independent { alias },
+        None if operator => Standing::Independent { alias },
+        None if claimed => Standing::Unknown(unowned(
+            &alias,
+            "the pairing that wrote it is revoked, cancelled or no longer joined to its route",
+        )),
+        None => Standing::Unknown(unowned(&alias, "no owner was ever recorded for it")),
     }
 }
 
-/// [`judge`] for a snapshot whose barrier could **not** be taken: a peer no ceremony
-/// claims is judged as the operator's own pin (what the roster says, which every writer
-/// of it syncs itself); a peer a ceremony claims in any recorded state is unknown.
+/// [`judge`] for a snapshot whose barrier could **not** be taken: a pin the operator owns
+/// (or, with no journal, one nothing could have claimed) is judged as the operator's own
+/// (what the roster says, which every writer of it syncs itself); a pin a pairing claims,
+/// or one with no recorded owner beside a journal, is unknown.
 pub(crate) fn judge_unconfirmed(why: &Unconfirmed, visible: &Snapshot, peer: &PeerId) -> Standing {
     if let LedgerState::Unreadable(reason) = &visible.ledger {
         return Standing::Unknown(Unconfirmed::new(Component::Ledger, reason.clone()));
     }
-    if let Some(alias) = pinned_alias(&visible.config, peer)
-        && claims(visible, &alias, peer)
-    {
-        return Standing::Unknown(why.clone());
+    if let ProvenanceState::Unreadable(reason) = &visible.provenance {
+        return Standing::Unknown(Unconfirmed::new(Component::Provenance, reason.clone()));
+    }
+    if let Some(alias) = pinned_alias(&visible.config, peer) {
+        let (operator, claimed) = owners(visible, &alias, peer);
+        if !operator && (claimed || !matches!(visible.ledger, LedgerState::Absent)) {
+            return Standing::Unknown(why.clone());
+        }
     }
     if let P2pConfigState::Malformed { reason } = &visible.config {
         return Standing::Unknown(Unconfirmed::new(Component::Roster, reason.clone()));
@@ -665,6 +717,22 @@ pub fn route_stamp(reach_path: &Path, alias: &str) -> Result<String, String> {
 /// The reason; nothing was written.
 pub fn pin(config_path: &Path, alias: &str, key: &PinnedKey) -> Result<(), String> {
     crate::adapters::p2p_config::pin_peer_in_workspace_config(config_path, alias, key)
+}
+
+/// `rustain peer reaffirm`: the operator confirmed that exactly `confirmed` is the pin under
+/// `alias` and is theirs. One roster-locked transaction: it revalidates the exact key,
+/// settles owed revokes, puts back only that confirmed key if settlement removed it, and
+/// records the operator's ownership durably.
+///
+/// # Errors
+///
+/// The ledger, roster or provenance cannot be read, or a write failed.
+pub fn reaffirm(
+    workspace: &Path,
+    alias: &str,
+    confirmed: &PinnedKey,
+) -> Result<ReaffirmOutcome, JournalError> {
+    PairJournal::for_workspace(workspace).reaffirm(alias, confirmed)
 }
 
 /// Remove `alias`'s pin, under the roster lock.

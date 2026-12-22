@@ -58,12 +58,13 @@ use std::path::{Path, PathBuf};
 use base64::Engine as _;
 
 use crate::adapters::p2p_config::{
-    P2pConfigWriteLock, load_workspace_p2p_config, pin_peer_locked, remove_peer_locked,
-    sync_directory_of, write_config_atomically,
+    P2pConfigWriteLock, load_workspace_p2p_config, pin_peer_locked, pin_peer_operator_locked,
+    remove_peer_locked, sync_directory_of, write_config_atomically,
 };
 use crate::adapters::p2p_reach::{
     fresh_revision, legacy_entry_digest, load_workspace_p2p_reach, route_base_of,
 };
+use crate::adapters::pin_provenance::{self, ProvenanceState};
 use crate::domain::models::PeerId;
 use crate::domain::models::{P2pConfigState, PeerReachState, PinnedKey};
 use crate::domain::services::pairing::{
@@ -90,6 +91,24 @@ pub enum JournalError {
     /// settle it failed: nothing was consumed, activated or reported saved.
     #[error("pairing state could not be confirmed durable: {0}")]
     DurabilityUnknown(String),
+    /// The pin provenance record (who owns each pin) cannot be read, initialized or
+    /// written. Nothing that depends on it was consumed, activated or pinned.
+    #[error("pin provenance could not be established: {0}")]
+    Provenance(String),
+}
+
+/// What `rustain peer reaffirm` found and did under the roster lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReaffirmOutcome {
+    /// The operator now durably owns exactly this alias and key. `restored` when settling
+    /// an owed revoke removed the confirmed pin and it was put back.
+    Recorded {
+        /// The confirmed pin had to be written again after settlement.
+        restored: bool,
+    },
+    /// The roster no longer pins exactly the confirmed key under the alias: nothing was
+    /// changed, and a changed key is never treated as confirmed.
+    Changed(String),
 }
 
 /// What a revoke found and did under the roster lock.
@@ -180,6 +199,8 @@ pub(crate) struct Snapshot {
     pub config: P2pConfigState,
     /// The saved routes.
     pub reach: PeerReachState,
+    /// Who owns each pin.
+    pub provenance: ProvenanceState,
 }
 
 impl Snapshot {
@@ -201,6 +222,9 @@ impl Snapshot {
             return Some(reason.clone());
         }
         if let PeerReachState::Malformed { reason } = &self.reach {
+            return Some(reason.clone());
+        }
+        if let ProvenanceState::Unreadable(reason) = &self.provenance {
             return Some(reason.clone());
         }
         None
@@ -573,6 +597,7 @@ impl PairJournal {
             ledger,
             config: load_workspace_p2p_config(&self.config_path),
             reach: load_workspace_p2p_reach(&self.reach_path),
+            provenance: pin_provenance::load(&pin_provenance::path_for(&self.config_path)),
         }
     }
 
@@ -590,7 +615,26 @@ impl PairJournal {
         &self,
         lock: &P2pConfigWriteLock,
     ) -> Result<Snapshot, (JournalError, Box<Snapshot>)> {
-        let snapshot = self.read_locked(lock);
+        let mut snapshot = self.read_locked(lock);
+        // Owner decision 42=A: before a decision consumes a pin, the provenance store is
+        // initialized under this lock, from what this very read found (a journal that is
+        // visible here is never stamped over). An initialization that cannot complete is
+        // unknown, never "nothing to say".
+        if matches!(snapshot.provenance, ProvenanceState::Absent) {
+            let journal_exists = !matches!(snapshot.ledger, LedgerState::Absent);
+            match pin_provenance::ensure_initialized(&self.config_path, journal_exists, lock) {
+                Ok(_) => {
+                    snapshot.provenance =
+                        pin_provenance::load(&pin_provenance::path_for(&self.config_path))
+                }
+                Err(reason) => {
+                    snapshot.provenance = ProvenanceState::Unreadable(format!(
+                        "pin provenance could not be initialized: {reason}"
+                    ));
+                    return Err((JournalError::Provenance(reason), Box::new(snapshot)));
+                }
+            }
+        }
         if matches!(snapshot.ledger, LedgerState::Absent) {
             return Ok(snapshot);
         }
@@ -643,9 +687,26 @@ impl PairJournal {
         }
         let result = step(&mut ledger);
         if ledger != before {
+            // Owner decision 42=A: the store exists, stamped from the pins that are
+            // here now, before the first journal does.
+            self.initialize_before_first_journal(&lock)?;
             self.save(&ledger)?;
         }
         result
+    }
+
+    /// Under the roster lock, before this journal's file is created: initialize the pin
+    /// provenance store (a no-op once the journal exists or the marker is written).
+    fn initialize_before_first_journal(
+        &self,
+        lock: &P2pConfigWriteLock,
+    ) -> Result<(), JournalError> {
+        if self.path.exists() {
+            return Ok(());
+        }
+        pin_provenance::ensure_initialized(&self.config_path, false, lock)
+            .map(drop)
+            .map_err(JournalError::Provenance)
     }
 
     fn save(&self, ledger: &EndpointLedger) -> Result<(), JournalError> {
@@ -712,7 +773,7 @@ impl PairJournal {
             P2pConfigState::Malformed { reason } => return Err(JournalError::Unreadable(reason)),
             P2pConfigState::Present(peers) => peers,
         };
-        let mut aliases: Vec<String> = peers
+        let covered: Vec<_> = peers
             .iter()
             .filter(|peer| {
                 fence.alias.as_deref() == Some(peer.id.as_str())
@@ -720,11 +781,31 @@ impl PairJournal {
                         .pinned_identity()
                         .is_some_and(|id| fence.peer.as_deref() == Some(id.as_str()))
             })
-            .map(|peer| peer.id.clone())
             .collect();
-        for alias in &aliases {
-            remove_peer_locked(&self.config_path, alias, lock).map_err(JournalError::Write)?;
+        let mut aliases: Vec<String> = covered.iter().map(|peer| peer.id.clone()).collect();
+        for peer in &covered {
+            // An owed revoke fences the ceremony owner of a pin, never an operator who owns
+            // the very same alias and key independently (R8b): that pin stays. An explicit
+            // operator revoke dropped the operator's ownership before it recorded its fence.
+            let independent = peer.pinned_identity().is_some_and(|identity| {
+                pin_provenance::operator_owns(&self.config_path, &peer.id, identity.as_str())
+            });
+            if !independent {
+                remove_peer_locked(&self.config_path, &peer.id, lock)
+                    .map_err(JournalError::Write)?;
+            }
         }
+        // The ceremony owners go only now that the removal is durable, and the entries of
+        // pins that are gone with them.
+        pin_provenance::settle_revoke(
+            &self.config_path,
+            |entry| {
+                fence.alias.as_deref() == Some(entry.alias.as_str())
+                    || fence.peer.as_deref() == Some(entry.peer.as_str())
+            },
+            lock,
+        )
+        .map_err(JournalError::Provenance)?;
         aliases.extend(fence.alias.clone());
         aliases.sort();
         aliases.dedup();
@@ -752,7 +833,7 @@ impl PairJournal {
             .map_err(|error| JournalError::Unreadable(error.to_string()))?;
         let config = load_workspace_p2p_config(&self.config_path);
         match peer_import_verdict(&grant.alias, &key, &config) {
-            PeerImportVerdict::Pin | PeerImportVerdict::AlreadyPinned => {
+            verdict @ (PeerImportVerdict::Pin | PeerImportVerdict::AlreadyPinned) => {
                 // A predecessor's intent is given its revision and base first, durably;
                 // a record that cannot be migrated ends here with nothing written.
                 let Some(grant) = self.settle_route_intent(ledger, grant)? else {
@@ -777,6 +858,16 @@ impl PairJournal {
                         return Ok(());
                     }
                 }
+                // The exact ceremony claim is durable before the pin can appear, and stays
+                // until an owed revoke has removed the pin durably (R8b). A pin already on
+                // the roster is claimed, never converted: whoever owned it still does.
+                pin_provenance::claim_ceremony(
+                    &self.config_path,
+                    &grant.tuple(),
+                    verdict == PeerImportVerdict::AlreadyPinned,
+                    lock,
+                )
+                .map_err(JournalError::Provenance)?;
                 pin_peer_locked(&self.config_path, &grant.alias, &key, lock)
                     .map_err(JournalError::Write)?;
                 ledger.finish_commit(&grant.ceremony);
@@ -1252,8 +1343,8 @@ impl PairJournal {
             .iter()
             .map(|(alias, standing)| match standing {
                 PinStanding::Matching => format!(
-                    "{alias}: this machine's roster still pins that peer, so it is still \
-                     admitted"
+                    "{alias}: this machine's roster still pins that peer; it admits only a pin \
+                     you own, and `rustain peer reaffirm {alias}` confirms it"
                 ),
                 PinStanding::Absent => {
                     format!("{alias}: no pin for that peer is on this machine's roster now")
@@ -1315,7 +1406,33 @@ impl PairJournal {
     /// exists. Recovery does **not** run first: it would stage the very pin this
     /// fence exists to refuse. `Ok(None)` and no file touched when this workspace
     /// never paired.
+    ///
+    /// This is the operator's revoke (what [`Self::revoke`] records): the operator's own
+    /// ownership of what it covers ends under the same lock, before the fence is
+    /// recorded, so the removal that is owed takes every owner of the pin.
+    /// [`Self::fence_ceremonies`] is the revoke of a pairing alone.
     pub fn fence_revoke(
+        &self,
+        alias: Option<&str>,
+        peer: Option<&str>,
+    ) -> Result<Option<u64>, JournalError> {
+        if !self.exists() {
+            return Ok(None);
+        }
+        let lock = P2pConfigWriteLock::acquire(&self.config_path).map_err(JournalError::Write)?;
+        pin_provenance::drop_operator_covering(&self.config_path, alias, peer, &lock)
+            .map_err(JournalError::Provenance)?;
+        let mut ledger = self.load()?;
+        let generation = ledger.revoke(alias, peer);
+        self.save(&ledger)?;
+        Ok(Some(generation))
+    }
+
+    /// The revoke of a **pairing** alone: every covered grant ends and its pin removal is
+    /// owed, but an operator who independently owns the very same alias and key keeps the
+    /// pin (R8b). The pin's ceremony owners are fenced before any admission or removal:
+    /// nothing admits it as a pairing from the moment the fence is durable.
+    pub fn fence_ceremonies(
         &self,
         alias: Option<&str>,
         peer: Option<&str>,
@@ -1337,7 +1454,75 @@ impl PairJournal {
         self.barrier()?;
         let mut ledger = self.load()?;
         self.settle_revokes(&mut ledger, &lock)?;
-        pin_peer_locked(&self.config_path, alias, key, &lock).map_err(JournalError::Write)
+        pin_peer_operator_locked(&self.config_path, alias, key, &lock).map_err(JournalError::Write)
+    }
+
+    /// `rustain peer reaffirm`: the operator confirmed that **exactly** `confirmed` is the
+    /// key pinned under `alias` and is theirs. Under the roster lock: the exact key is
+    /// revalidated, every owed revoke is settled, and the pin is read again; only when
+    /// settlement removed that very pin is the confirmed key put back (never over a
+    /// successor, never a changed key); then the operator's ownership of the exact alias and
+    /// key is recorded durably. The ceremony owners of a live pairing are left as they are.
+    ///
+    /// # Errors
+    ///
+    /// The ledger, the roster or the provenance store cannot be read, or something could not
+    /// be written. Nothing confers ownership on a state this call could not establish.
+    pub fn reaffirm(
+        &self,
+        alias: &str,
+        confirmed: &PinnedKey,
+    ) -> Result<ReaffirmOutcome, JournalError> {
+        let identity = confirmed
+            .peer_id()
+            .map_err(|error| JournalError::Unreadable(error.to_string()))?;
+        let lock = P2pConfigWriteLock::acquire(&self.config_path).map_err(JournalError::Write)?;
+        let journal_exists = self.path.exists();
+        if journal_exists {
+            self.barrier()?;
+        }
+        if let ProvenanceState::Unreadable(reason) =
+            pin_provenance::load(&pin_provenance::path_for(&self.config_path))
+        {
+            return Err(JournalError::Provenance(reason));
+        }
+        let pins_confirmed = |config: &P2pConfigState| match config {
+            P2pConfigState::Present(peers) => peers
+                .iter()
+                .any(|peer| peer.id == alias && peer.pinned_identity().as_ref() == Some(&identity)),
+            _ => false,
+        };
+        let config = load_workspace_p2p_config(&self.config_path);
+        if let P2pConfigState::Malformed { reason } = &config {
+            return Err(JournalError::Unreadable(reason.clone()));
+        }
+        if !pins_confirmed(&config) {
+            return Ok(ReaffirmOutcome::Changed(format!(
+                "the roster no longer pins the confirmed key under {alias:?}"
+            )));
+        }
+        if journal_exists {
+            let mut ledger = self.load()?;
+            self.settle_revokes(&mut ledger, &lock)?;
+        }
+        let config = load_workspace_p2p_config(&self.config_path);
+        match peer_import_verdict(alias, confirmed, &config) {
+            PeerImportVerdict::AlreadyPinned => {
+                pin_provenance::record_operator(&self.config_path, alias, identity.as_str(), &lock)
+                    .map_err(JournalError::Provenance)?;
+                Ok(ReaffirmOutcome::Recorded { restored: false })
+            }
+            PeerImportVerdict::Pin => {
+                pin_peer_operator_locked(&self.config_path, alias, confirmed, &lock)
+                    .map_err(JournalError::Write)?;
+                Ok(ReaffirmOutcome::Recorded { restored: true })
+            }
+            PeerImportVerdict::RefuseUnreadable { reason } => Err(JournalError::Unreadable(reason)),
+            _ => Ok(ReaffirmOutcome::Changed(format!(
+                "after settling owed revokes the roster pins another key (or another alias) for \
+                 {alias:?}"
+            ))),
+        }
     }
 
     /// The whole revoke of `target` (an alias or a peer identity) under one roster
@@ -1368,7 +1553,21 @@ impl PairJournal {
                     return Ok(RevokeOutcome::RosterUnreadable(reason));
                 }
             };
+        if matches!(outcome, RevokeOutcome::Removed { .. }) {
+            // The operator's own ownership of what this revoke covers ends with it, under
+            // this lock and **before** the fence: the settlement that follows then fences
+            // every owner. The store exists before the first journal does.
+            self.initialize_before_first_journal(&lock)?;
+            pin_provenance::drop_operator_covering(
+                &self.config_path,
+                Some(&alias),
+                peer.as_ref().map(PeerId::as_str),
+                &lock,
+            )
+            .map_err(JournalError::Provenance)?;
+        }
         ledger.revoke(Some(&alias), peer.as_ref().map(PeerId::as_str));
+        self.initialize_before_first_journal(&lock)?;
         self.save(&ledger)?;
         self.settle_revokes(&mut ledger, &lock)?;
         Ok(outcome)
@@ -1532,6 +1731,10 @@ mod round6_tests;
 #[cfg(all(test, feature = "p2p"))]
 #[path = "peer_authority_round8_tests.rs"]
 pub(crate) mod round8_tests;
+
+#[cfg(all(test, feature = "p2p"))]
+#[path = "pin_provenance_tests.rs"]
+mod provenance_tests;
 
 /// The registrar's persisted [`Registry`].
 #[derive(Debug, Clone)]

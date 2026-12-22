@@ -25,6 +25,8 @@ const STORAGE: &[&str] = &[
     "src/adapters/p2p_config.rs",
     "src/adapters/p2p_reach.rs",
     "src/adapters/pair_journal.rs",
+    // Who owns each pin: its own file, written only under the roster lock the storage takes.
+    "src/adapters/pin_provenance.rs",
     // The definition of where the files are, with no read of them.
     "src/infrastructure/paths.rs",
 ];
@@ -37,6 +39,7 @@ const TEST_ONLY_FILES: &[&str] = &[
     "src/adapters/pair_journal_round4_tests.rs",
     "src/adapters/peer_authority_round6_tests.rs",
     "src/adapters/peer_authority_round8_tests.rs",
+    "src/adapters/pin_provenance_tests.rs",
 ];
 
 /// The identifiers only the accessor and storage may name in production: the raw reads of
@@ -52,6 +55,14 @@ const FORBIDDEN: &[&str] = &[
     "write_config_atomically",
     "pin_peer_in_workspace_config",
     "pin_peer_locked",
+    "pin_peer_operator_locked",
+    "record_operator",
+    "claim_ceremony",
+    "drop_operator_covering",
+    "forget_alias",
+    "settle_revoke",
+    "operator_owns",
+    "ensure_initialized",
     "remove_peer_from_workspace_config",
     "remove_peer_locked",
     "record_peer_reach",
@@ -94,6 +105,7 @@ const TRANSACTIONS_ANY_RECEIVER: &[&str] = &[
     "begin_pending_routed",
     "begin_proving",
     "fence_revoke",
+    "fence_ceremonies",
     "pin_after_owed_revokes",
     "finish_revoke",
     "recover_at_start",

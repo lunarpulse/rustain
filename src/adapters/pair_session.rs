@@ -2174,18 +2174,19 @@ mod tests {
             Conclusion::Paired { .. }
         ));
         let total = dir_sync_fault::attempts(&rustain) - *started.lock();
-        // After the probe: barrier and intent, barrier, route, pin and marker, the barrier
-        // that reads the result back, and the snapshot the handoff is judged on.
-        assert_eq!(total, 8, "the sequence of syncs changed: {total}");
+        // After the probe: barrier and intent, barrier, route, the pairing's provenance
+        // claim, pin and marker, the barrier that reads the result back, and the snapshot
+        // the handoff is judged on.
+        assert_eq!(total, 9, "the sequence of syncs changed: {total}");
 
         let dir = tempfile::tempdir().expect("dir");
         let (journal, id) = provisional(dir.path());
         let rustain = dir.path().join(".rustain");
         let mut owner = FakeOwner::new(vec![proved(evidence(&journal, &id), 3)]);
         let armed = rustain.clone();
-        // The marker's sync is the sixth after the probe: five succeed, then every sync
+        // The marker's sync is the seventh after the probe: six succeed, then every sync
         // fails until it is healed.
-        owner.during = Box::new(move || dir_sync_fault::inject_after(&armed, 5, None));
+        owner.during = Box::new(move || dir_sync_fault::inject_after(&armed, 6, None));
         let outcome = conclude(&journal, &owner, &id, BUDGET, PAUSE);
         let Conclusion::Uncertain { detail } = &outcome else {
             panic!("an undurable marker was reported as {outcome:?}");

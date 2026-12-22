@@ -460,7 +460,53 @@ pub fn pin_peer_in_workspace_config(
     // Validate before touching the filesystem, as the writer always has.
     let offered_id = offered_identity(alias, key)?;
     let lock = P2pConfigWriteLock::acquire(path)?;
-    pin_offered(path, alias, key, &offered_id, &lock)
+    pin_offered_by_operator(path, alias, key, &offered_id, &lock)
+}
+
+/// [`pin_peer_in_workspace_config`] for a caller that already holds the roster lock and
+/// pins on the operator's behalf (a manual pin after owed revokes, a confirmed
+/// reaffirmation): the operator's ownership is durable before the pin is.
+pub(crate) fn pin_peer_operator_locked(
+    path: &Path,
+    alias: &str,
+    key: &PinnedKey,
+    lock: &P2pConfigWriteLock,
+) -> Result<(), String> {
+    pin_offered_by_operator(path, alias, key, &offered_identity(alias, key)?, lock)
+}
+
+/// The explicit operator pin (R8b): the operator owner of exactly this alias and key is
+/// recorded durably **before** the pin can appear, and also when the same key is already
+/// pinned (an explicit add of a key that is being paired makes an independent owner; the
+/// pairing never does).
+fn pin_offered_by_operator(
+    path: &Path,
+    alias: &str,
+    key: &PinnedKey,
+    offered_id: &PeerId,
+    lock: &P2pConfigWriteLock,
+) -> Result<(), String> {
+    rewrite_p2p_config(
+        path,
+        |agents, current| {
+            let decision =
+                decide_pin(alias, offered_id, current).map_err(|conflict| conflict.to_string())?;
+            crate::adapters::pin_provenance::record_operator(
+                path,
+                alias,
+                offered_id.as_str(),
+                lock,
+            )?;
+            match decision {
+                PinDecision::AlreadyPinned => Ok(false),
+                PinDecision::Pin => {
+                    apply_pin(agents, alias, key);
+                    Ok(true)
+                }
+            }
+        },
+        lock,
+    )
 }
 
 fn offered_identity(alias: &str, key: &PinnedKey) -> Result<PeerId, String> {
@@ -593,9 +639,12 @@ pub(crate) fn apply_pin(agents: &mut Vec<AgentEntry>, alias: &str, key: &PinnedK
     }
 }
 
-/// Remove `alias` from `.rustain/p2p.json`.
+/// Remove `alias` from `.rustain/p2p.json`: the operator's own removal, which also ends
+/// every recorded owner of the pin (the ownership goes first, so a pin whose removal
+/// failed is never left owned by someone who revoked it).
 pub fn remove_peer_from_workspace_config(path: &Path, alias: &str) -> Result<(), String> {
     let lock = P2pConfigWriteLock::acquire(path)?;
+    crate::adapters::pin_provenance::forget_alias(path, alias, &lock)?;
     remove_peer_locked(path, alias, &lock)
 }
 

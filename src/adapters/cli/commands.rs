@@ -510,10 +510,12 @@ pub enum Command {
     /// Control which peers may reach this host over the QUIC transport.
     ///
     /// `peer invite` mints a ticket, `peer add` imports one after a fingerprint
-    /// confirm, `peer list` and `peer show` read the roster, and `peer revoke`
-    /// removes an entry. All five read and write only `.rustain/p2p.json` —
-    /// never the independent `.rustain/a2a.json` HTTP allowlist. Offline-safe
-    /// and non-billable; `peer add` additionally needs an interactive terminal.
+    /// confirm, `peer reaffirm` confirms a pin you already have, `peer list` and
+    /// `peer show` read the roster, and `peer revoke` removes an entry. All of
+    /// them read and write only `.rustain/p2p.json` and its pairing and
+    /// provenance siblings — never the independent `.rustain/a2a.json` HTTP
+    /// allowlist. Offline-safe and non-billable; `peer add` and `peer reaffirm`
+    /// additionally need an interactive terminal.
     Peer {
         #[command(subcommand)]
         action: PeerAction,

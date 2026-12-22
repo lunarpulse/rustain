@@ -365,13 +365,35 @@ fn unreadable_pairing_state_is_unknown_and_a_workspace_that_never_paired_is_ordi
 #[test]
 fn a_replacement_changes_metadata_before_the_final_file_sync() {
     let fx = Fx::new();
+    let lock = P2pConfigWriteLock::acquire(&fx.config()).unwrap();
     let _ = atomic_trace::take();
-    pin_peer_in_workspace_config(&fx.config(), "mine", &pinned(4)).unwrap();
+    pin_peer_locked(&fx.config(), "mine", &pinned(4), &lock).unwrap();
     let steps = atomic_trace::take();
     assert_eq!(
         steps,
         ["write", "metadata", "file-sync", "rename", "dir-sync"],
         "{steps:?}"
+    );
+}
+
+/// R8b: the operator's ownership is its own complete replacement (marker and entry
+/// together), durable **before** the replacement that writes the pin.
+#[test]
+fn an_operator_pin_writes_its_ownership_in_a_complete_replacement_before_the_pin() {
+    let fx = Fx::new();
+    let _ = atomic_trace::take();
+    pin_peer_in_workspace_config(&fx.config(), "mine", &pinned(4)).unwrap();
+    let steps = atomic_trace::take();
+    let one = ["write", "metadata", "file-sync", "rename", "dir-sync"];
+    assert_eq!(steps, [one, one].concat(), "{steps:?}");
+    let owners = crate::adapters::pin_provenance::load(&crate::adapters::pin_provenance::path_for(
+        &fx.config(),
+    ));
+    assert!(
+        owners
+            .owners("mine", peer(4).as_str())
+            .is_some_and(|owners| owners.operator),
+        "{owners:?}"
     );
 }
 

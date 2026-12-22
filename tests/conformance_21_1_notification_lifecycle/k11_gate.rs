@@ -31,6 +31,7 @@ const TEST_ONLY_FILES: &[&str] = &[
     "src/adapters/pair_journal_round4_tests.rs",
     "src/adapters/peer_authority_round6_tests.rs",
     "src/adapters/peer_authority_round8_tests.rs",
+    "src/adapters/pin_provenance_tests.rs",
     "src/adapters/tui/auth_outcome_tests.rs",
     "src/adapters/tui/decision_queue/cards_tests.rs",
     "src/adapters/tui/story21_2_slash_tests.rs",
