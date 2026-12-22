@@ -82,6 +82,47 @@ const JOURNAL_READS: &[&str] = &[
     "proving_peer",
 ];
 
+/// The journal's ceremony transactions. Calling one is a write of the pin, the route and
+/// the ledger together, so it is allowed only in the files named in [`TRANSACTION_CALLERS`],
+/// and only for the transactions listed there. `UNAMBIGUOUS` names are matched on any
+/// receiver; the others (`cancel`, `grant`, `promote`, `revoke`, `recover`) are common
+/// method names and are matched on a journal-like receiver or a `PairJournal::..(..)` chain.
+const TRANSACTIONS_ANY_RECEIVER: &[&str] = &[
+    "begin_pending",
+    "begin_pending_routed",
+    "begin_proving",
+    "fence_revoke",
+    "pin_after_owed_revokes",
+    "finish_revoke",
+    "recover_at_start",
+    "legacy_unproven_aliases",
+];
+const TRANSACTIONS_JOURNAL_RECEIVER: &[&str] = &["cancel", "grant", "promote", "revoke", "recover"];
+
+/// Production files that conduct a ceremony, a revoke or start-up recovery through the
+/// journal, and exactly the transactions each one may call. A new caller, or a new
+/// transaction in an old caller, is a violation until this table is edited in review.
+const TRANSACTION_CALLERS: &[(&str, &[&str])] = &[
+    (
+        "src/adapters/pair_session.rs",
+        &[
+            "begin_pending_routed",
+            "begin_proving",
+            "cancel",
+            "grant",
+            "promote",
+        ],
+    ),
+    (
+        "src/infrastructure/runtime/peer_bridge.rs",
+        &["pin_after_owed_revokes", "revoke"],
+    ),
+    (
+        "src/adapters/daemon/mod.rs",
+        &["recover", "recover_at_start"],
+    ),
+];
+
 #[derive(Debug, PartialEq, Eq)]
 struct Violation {
     file: String,
@@ -266,6 +307,18 @@ fn line_of(code: &str, at: usize) -> usize {
 static IDENT: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"\b(?:{})\b", FORBIDDEN.join("|"))));
 static JOURNAL_CALL: LazyLock<Regex> =
     LazyLock::new(|| re(&format!(r"\.\s*(?:{})\s*\(", JOURNAL_READS.join("|"))));
+static TX_ANY: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        r"\.\s*({})\s*\(",
+        TRANSACTIONS_ANY_RECEIVER.join("|")
+    ))
+});
+static TX_JOURNAL: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        r"(?:\b\w*[jJ]ournal\w*|\bpairing|\bPairJournal\s*::\s*\w+\s*\([^;{{}}]*\))\s*\.\s*({})\s*\(",
+        TRANSACTIONS_JOURNAL_RECEIVER.join("|")
+    ))
+});
 static JOURNAL_TYPE: LazyLock<Regex> = LazyLock::new(|| re(r"\bPairJournal\b"));
 static GLOB_IMPORT: LazyLock<Regex> =
     LazyLock::new(|| re(r"\buse\s+[\w:]*(?:p2p_config|p2p_reach|pair_journal)::\*"));
@@ -305,6 +358,23 @@ fn scan(files: &[(String, String)], allowed: &[&str]) -> Vec<Violation> {
             });
         }
         if JOURNAL_TYPE.is_match(&code) {
+            let permitted: &[&str] = TRANSACTION_CALLERS
+                .iter()
+                .find(|(file, _)| file == path)
+                .map_or(&[], |(_, names)| names);
+            for hit in TX_ANY
+                .captures_iter(&code)
+                .chain(TX_JOURNAL.captures_iter(&code))
+            {
+                let name = hit.get(1).unwrap().as_str();
+                if !permitted.contains(&name) {
+                    found.push(Violation {
+                        file: path.clone(),
+                        line: line_of(&code, hit.get(0).unwrap().start()),
+                        what: format!("journal transaction `{name}` outside its named callers"),
+                    });
+                }
+            }
             for hit in JOURNAL_CALL.find_iter(&code) {
                 found.push(Violation {
                     file: path.clone(),
@@ -348,6 +418,57 @@ fn production_tree() -> Vec<(String, String)> {
     let mut out = Vec::new();
     sources_under(&root().join("src"), &mut out);
     out
+}
+
+/// True when a `cfg` predicate holds only in a test build: `test`, or `all(..)` with `test`
+/// as one direct argument. `not(..)`, `any(..)`, a feature or an empty predicate never do,
+/// so a declaration under them cannot exempt a module that production compiles.
+fn predicate_excludes_production(predicate: &str) -> bool {
+    let p: String = predicate.chars().filter(|c| !c.is_whitespace()).collect();
+    if p == "test" {
+        return true;
+    }
+    let Some(inner) = p
+        .strip_prefix("all(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return false;
+    };
+    let (mut depth, mut start, mut args) = (0_i32, 0, Vec::new());
+    for (at, c) in inner.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                args.push(&inner[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    args.push(&inner[start..]);
+    depth == 0 && args.contains(&"test")
+}
+
+/// Every `#[cfg(P)] [#[path = "<file>"]] mod <stem>;` declaration in `text` has a
+/// test-only predicate `P`, and there is at least one. `path_file` selects the
+/// `#[path]` form; `stem` is a regex for the module name.
+fn declared_test_only(text: &str, stem: &str, path_file: Option<&str>) -> bool {
+    let path_attr = path_file.map_or(String::new(), |file| {
+        format!(r#"#\s*\[\s*path\s*=\s*"{}"\s*\]\s*"#, regex::escape(file))
+    });
+    let pattern = re(&format!(
+        r"#\s*\[\s*cfg\s*\(([^\]]*)\)\s*\]\s*{path_attr}(?:pub(?:\([^)]*\))?\s+)?mod\s+{stem}\s*;"
+    ));
+    let masked = code_only_with(text, true);
+    let mut seen = false;
+    for found in pattern.captures_iter(&masked) {
+        seen = true;
+        if !predicate_excludes_production(&found[1]) {
+            return false;
+        }
+    }
+    seen
 }
 
 fn allowed() -> Vec<&'static str> {
@@ -395,24 +516,17 @@ fn conformance_26_2_w8_allow_list_names_real_test_only_files() {
             .find(|(candidate, _)| declaring.contains(candidate))
             .map(|(_, source)| source.as_str())
             .unwrap_or_else(|| panic!("no parent module declares {entry}"));
-        let declared = re(&format!(
-            r"#\s*\[\s*cfg\s*\(\s*(?:all\s*\()?[^\]]*\btest\b[^\]]*\)\s*\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+{stem}\s*;"
-        ));
-        // Or declared by `#[cfg(..test..)] #[path = "<file>"] mod x;` in the sibling module
-        // that owns it.
+        // Or declared by `#[cfg(..)] #[path = "<file>"] mod x;` in the sibling module that owns it.
         let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
-        let by_path = re(&format!(
-            r#"#\s*\[\s*cfg\s*\(\s*(?:all\s*\()?[^\]]*\btest\b[^\]]*\)\s*\]\s*#\s*\[\s*path\s*=\s*"{}"\s*\]\s*mod\s+\w+\s*;"#,
-            regex::escape(&file_name)
-        ));
+        let declared = declared_test_only(source, &stem, None);
         let sibling = tree
             .iter()
             .filter(|(candidate, _)| {
                 Path::new(candidate).parent() == path.parent() && candidate.as_str() != *entry
             })
-            .any(|(_, text)| by_path.is_match(text));
+            .any(|(_, text)| declared_test_only(text, r"\w+", Some(&file_name)));
         assert!(
-            declared.is_match(source) || sibling,
+            declared || sibling,
             "{entry} is on the test-only allow-list but its parent does not declare it under \
              #[cfg(test)]: a production module cannot be exempted"
         );
@@ -541,15 +655,100 @@ fn conformance_26_2_w8_the_gate_catches_direct_reads_and_accepts_the_boundary() 
 
     // An entry on the allow-list hides nothing it should not: a production module named
     // as an exemption is rejected by the declaration check, not accepted by name.
-    let production_in_disguise = file(
-        "src/adapters/iroh/ingress.rs",
-        "mod ingress_cases;\nfn x() { load_workspace_p2p_config(p); }\n",
-    );
-    let declared = re(
-        r"#\s*\[\s*cfg\s*\(\s*(?:all\s*\()?[^\]]*\btest\b[^\]]*\)\s*\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+ingress_cases\s*;",
-    );
-    assert!(
-        !declared.is_match(&production_in_disguise.1),
-        "an undeclared-under-cfg(test) module cannot satisfy the test-only check"
-    );
+    for text in [
+        "mod ingress_cases;\n",
+        "#[cfg(not(test))]\nmod ingress_cases;\n",
+        "#[cfg(any(test, feature = \"x\"))]\nmod ingress_cases;\n",
+        "#[cfg(feature = \"test\")]\nmod ingress_cases;\n",
+        "#[cfg(all(any(test, unix), unix))]\nmod ingress_cases;\n",
+        "#[cfg(test)]\nmod ingress_cases;\nmod ingress_cases;\n#[cfg(not(test))]\nmod ingress_cases;\n",
+    ] {
+        assert!(
+            !declared_test_only(text, "ingress_cases", None),
+            "a declaration production can compile must not exempt a module: {text}"
+        );
+    }
+    for text in [
+        "#[cfg(test)]\nmod ingress_cases;\n",
+        "#[cfg(all(test, unix))]\nmod ingress_cases;\n",
+        "#[cfg( all( unix , test ) )]\npub(crate) mod ingress_cases;\n",
+    ] {
+        assert!(
+            declared_test_only(text, "ingress_cases", None),
+            "a test-only declaration is accepted: {text}"
+        );
+    }
+    assert!(!declared_test_only(
+        "#[cfg(not(test))]\n#[path = \"cases.rs\"]\nmod x;\n",
+        r"\w+",
+        Some("cases.rs")
+    ));
+    assert!(declared_test_only(
+        "#[cfg(test)]\n#[path = \"cases.rs\"]\nmod x;\n",
+        r"\w+",
+        Some("cases.rs")
+    ));
+}
+
+/// A direct journal transaction (a write of the pin, route and ledger together) is caught
+/// in any file that is not a named caller, and a named caller cannot call one it is not
+/// listed for.
+#[test]
+fn conformance_26_2_w8_the_gate_catches_direct_journal_transactions() {
+    let file = |path: &str, text: &str| (path.to_owned(), text.to_owned());
+    for (path, text) in [
+        (
+            "src/adapters/foo.rs",
+            "fn f(j: &PairJournal) { let _ = j.begin_proving(&c); }\n",
+        ),
+        (
+            "src/adapters/foo.rs",
+            "fn f(w: &Path) { let _ = PairJournal::for_workspace(w).promote(&proof); }\n",
+        ),
+        (
+            "src/adapters/foo.rs",
+            "fn f(journal: &PairJournal) { let _ = journal\n    .revoke(\"a\"); }\n",
+        ),
+        (
+            "src/adapters/iroh/ingress.rs",
+            "fn f(j: &PairJournal) { let _ = j.begin_pending_routed(c, \"a\", k, None); }\n",
+        ),
+        (
+            "src/adapters/pair_session.rs",
+            "fn f(j: &PairJournal) { let _ = j.fence_revoke(1); }\n",
+        ),
+        (
+            "src/adapters/pair_session.rs",
+            "fn f(journal: &PairJournal) { let _ = journal.revoke(\"a\"); }\n",
+        ),
+    ] {
+        assert_eq!(
+            scan(&[file(path, text)], &allowed()).len(),
+            1,
+            "caught: {path}: {text}"
+        );
+    }
+    for (path, text) in [
+        (
+            "src/adapters/pair_session.rs",
+            "fn f(journal: &PairJournal) { let _ = journal.begin_proving(&c); let _ = journal.promote(&p); }\n",
+        ),
+        (
+            "src/adapters/daemon/mod.rs",
+            "fn f(pairing: &PairJournal, shutdown: &Token) { let _ = pairing.recover(); shutdown.cancel(); }\n",
+        ),
+        (
+            "src/adapters/foo.rs",
+            "fn f(t: &Token, j: &PairJournal) { t.cancel(); }\n",
+        ),
+        (
+            "src/adapters/foo.rs",
+            "#[cfg(test)]\nmod tests { fn t(j: &PairJournal) { let _ = j.begin_proving(&c); } }\n",
+        ),
+    ] {
+        assert!(
+            scan(&[file(path, text)], &allowed()).is_empty(),
+            "accepted: {path}: {text}"
+        );
+    }
 }
